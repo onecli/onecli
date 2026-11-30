@@ -67,6 +67,7 @@ export const APP_CATEGORIES: Record<string, AppCategory> = {
   aws: "cloud-data",
   "aws-role": "cloud-data",
   supabase: "cloud-data",
+  neon: "cloud-data",
   "mongodb-atlas": "cloud-data",
   dropbox: "cloud-data",
   datadog: "cloud-data",

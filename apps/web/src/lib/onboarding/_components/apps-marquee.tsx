@@ -82,6 +82,7 @@ const ROWS: { logos: Logo[]; duration: string; reverse: boolean }[] = [
       { name: "Webflow", icon: "/icons/webflow.svg" },
       { name: "Zoho CRM", icon: "/icons/zoho-crm.svg" },
       { name: "Supabase", icon: "/icons/supabase.svg" },
+      { name: "Neon", icon: "/icons/neon.svg" },
       {
         name: "Sentry",
         icon: "/icons/sentry.svg",
