@@ -127,6 +127,23 @@ const SENSITIVE_READS: Record<string, SensitiveRead[]> = {
       why: "returns the project's API keys",
     },
   ],
+  neon: [
+    {
+      host: "console.neon.tech",
+      path: "/api/v2/projects/abc/connection_uri?database_name=neondb&role_name=neondb_owner",
+      why: "returns a connection string with the role's password",
+    },
+    {
+      host: "console.neon.tech",
+      path: "/api/v2/projects/abc/branches/br-main/roles/neondb_owner/reveal_password",
+      why: "returns the role's password",
+    },
+    {
+      host: "console.neon.tech",
+      path: "/api/v2/organizations/org-1/api_keys",
+      why: "lists the organization's API keys",
+    },
+  ],
   sentry: [
     {
       host: "acme.sentry.io",

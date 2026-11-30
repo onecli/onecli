@@ -369,6 +369,23 @@ static SUPABASE_REFRESH: RefreshConfig = RefreshConfig {
     stale_token_error_codes: &[],
 };
 
+/// Refresh config for Neon OAuth (oauth2.neon.tech, Ory Hydra). Credentials go in
+/// the form body (`client_secret_post`), as Neon's docs and reference app do;
+/// Hydra enforces each client's registered auth method.
+static NEON_REFRESH: RefreshConfig = RefreshConfig {
+    endpoint: TokenEndpoint::Fixed {
+        url: "https://oauth2.neon.tech/oauth2/token",
+        alternates: &[],
+    },
+    requested_lifetimes: None,
+    client_id_env: "NEON_CLIENT_ID",
+    client_secret_env: "NEON_CLIENT_SECRET",
+    body_format: TokenBodyFormat::Form,
+    client_auth: ClientCredentialMethod::Body,
+    max_lifetime_secs: None,
+    stale_token_error_codes: &[],
+};
+
 /// Refresh config for GitLab OAuth API.
 static GITLAB_REFRESH: RefreshConfig = RefreshConfig {
     endpoint: TokenEndpoint::Fixed {
@@ -1671,6 +1688,24 @@ static APP_PROVIDERS: &[AppProvider] = &[
             credential_host_field: None,
         }],
         refresh: Some(&SUPABASE_REFRESH),
+        metadata_headers: &[],
+        credential_headers: &[],
+        credential_params: &[],
+        host_rewrite: None,
+        finalizer: None,
+        body_transform: None,
+    },
+    AppProvider {
+        provider: "neon",
+        display_name: "Neon",
+        host_rules: &[HostRule {
+            pattern: HostPattern::Exact("console.neon.tech"),
+            path_prefix: None,
+            strategy: AuthStrategy::Bearer,
+            intercept: false,
+            credential_host_field: None,
+        }],
+        refresh: Some(&NEON_REFRESH),
         metadata_headers: &[],
         credential_headers: &[],
         credential_params: &[],
@@ -6181,6 +6216,47 @@ Some("https://test.salesforce.com/services/oauth2/token")
     fn supabase_no_false_positives() {
         assert!(providers_for_host("supabase.com").is_empty());
         assert!(providers_for_host("www.supabase.com").is_empty());
+    }
+
+    // ── Neon ──────────────────────────────────────────────────────
+
+    #[test]
+    fn providers_for_neon_host() {
+        assert_eq!(providers_for_host("console.neon.tech"), vec!["neon"]);
+    }
+
+    #[test]
+    fn provider_for_host_neon() {
+        let result = provider_for_host("console.neon.tech");
+        assert_eq!(result, Some(("neon", "Neon")));
+    }
+
+    #[test]
+    fn neon_api_uses_bearer() {
+        let injections = build_app_injections("neon", "console.neon.tech", "neon_tok");
+        assert_eq!(injections.len(), 1);
+        assert_eq!(
+            injections[0],
+            Injection::SetHeader {
+                name: "authorization".to_string(),
+                value: "Bearer neon_tok".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn neon_refresh_uses_form_and_client_secret_post() {
+        let config = refresh_config("neon").expect("neon should have refresh config");
+        assert!(matches!(config.body_format, TokenBodyFormat::Form));
+        assert!(matches!(config.client_auth, ClientCredentialMethod::Body));
+    }
+
+    #[test]
+    fn neon_no_false_positives() {
+        assert!(providers_for_host("neon.tech").is_empty());
+        assert!(providers_for_host("neon.com").is_empty());
+        assert!(providers_for_host("oauth2.neon.tech").is_empty());
+        assert!(providers_for_host("ep-cool-1234.us-east-2.aws.neon.tech").is_empty());
     }
 
     // ── Affinity ──────────────────────────────────────────────────

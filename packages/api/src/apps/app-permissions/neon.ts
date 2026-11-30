@@ -1,0 +1,212 @@
+import type { AppPermissionDefinition } from "./types";
+
+// Neon API v2 (https://console.neon.tech/api/v2). Read tools are pinned to
+// exact depths: a raw `/projects/*` prefix would also reach
+// `/projects/{id}/connection_uri` and `.../roles/{role}/reveal_password`,
+// both of which return a database password, so a read-only grant would hand
+// out credentials. Those GETs stay outside every tool and are held for
+// approval (see catalog-unlisted-reads.test.ts).
+export const neonPermissions: AppPermissionDefinition = {
+  provider: "neon",
+  groups: [
+    {
+      category: "read",
+      tools: [
+        {
+          id: "get_current_user",
+          name: "Get current user",
+          description: "View the authorized Neon user's profile",
+          hostPattern: "console.neon.tech",
+          pathPattern: "/api/v2/users/me",
+          method: "GET",
+        },
+        {
+          id: "list_organizations",
+          name: "List organizations",
+          description: "List organizations the user belongs to",
+          hostPattern: "console.neon.tech",
+          pathPattern: "/api/v2/users/me/organizations",
+          method: "GET",
+        },
+        {
+          id: "get_organization",
+          name: "Get organization",
+          description: "Retrieve details of a specific organization",
+          hostPattern: "console.neon.tech",
+          // Trailing slash = exactly one segment: the organization itself,
+          // never `/organizations/{id}/api_keys`.
+          pathPattern: "/api/v2/organizations/*/",
+          method: "GET",
+        },
+        {
+          id: "list_regions",
+          name: "List regions",
+          description: "List regions where projects can be created",
+          hostPattern: "console.neon.tech",
+          pathPattern: "/api/v2/regions",
+          method: "GET",
+        },
+        {
+          id: "list_projects",
+          name: "List projects",
+          description: "List projects the user can access",
+          hostPattern: "console.neon.tech",
+          pathPattern: "/api/v2/projects",
+          method: "GET",
+        },
+        {
+          id: "get_project",
+          name: "Get project",
+          description: "Retrieve details of a specific project",
+          hostPattern: "console.neon.tech",
+          // Exactly one segment: never `/projects/{id}/connection_uri`.
+          pathPattern: "/api/v2/projects/*/",
+          method: "GET",
+        },
+        {
+          id: "list_branches",
+          name: "List branches",
+          description: "List branches in a project",
+          hostPattern: "console.neon.tech",
+          pathPattern: "/api/v2/projects/*/branches",
+          method: "GET",
+        },
+        {
+          id: "get_branch",
+          name: "Get branch",
+          description: "Retrieve details of a specific branch",
+          hostPattern: "console.neon.tech",
+          pathPattern: "/api/v2/projects/*/branches/*/",
+          method: "GET",
+        },
+        {
+          id: "get_branch_schema",
+          name: "Get branch schema",
+          description: "View the database schema (DDL) of a branch",
+          hostPattern: "console.neon.tech",
+          pathPattern: "/api/v2/projects/*/branches/*/schema",
+          method: "GET",
+        },
+        {
+          id: "list_databases",
+          name: "List databases",
+          description: "List databases on a branch",
+          hostPattern: "console.neon.tech",
+          pathPattern: "/api/v2/projects/*/branches/*/databases",
+          method: "GET",
+        },
+        {
+          id: "list_roles",
+          name: "List roles",
+          description: "List Postgres roles on a branch (passwords excluded)",
+          hostPattern: "console.neon.tech",
+          // Exact: never `/roles/{role}/reveal_password`.
+          pathPattern: "/api/v2/projects/*/branches/*/roles",
+          method: "GET",
+        },
+        {
+          id: "list_endpoints",
+          name: "List computes",
+          description: "List compute endpoints in a project",
+          hostPattern: "console.neon.tech",
+          pathPattern: "/api/v2/projects/*/endpoints",
+          method: "GET",
+        },
+        {
+          id: "list_operations",
+          name: "List operations",
+          description: "List recent operations in a project",
+          hostPattern: "console.neon.tech",
+          pathPattern: "/api/v2/projects/*/operations",
+          method: "GET",
+        },
+      ],
+    },
+    {
+      category: "write",
+      wildcard: {
+        id: "write_all",
+        name: "All write operations",
+        description:
+          "Create, modify, or delete projects, branches, databases, roles, and computes",
+        hostPattern: "console.neon.tech",
+        pathPattern: "/api/v2/*",
+        methods: ["POST", "PUT", "PATCH", "DELETE"],
+      },
+      tools: [
+        {
+          id: "create_project",
+          name: "Create project",
+          description: "Create a new Neon project",
+          hostPattern: "console.neon.tech",
+          pathPattern: "/api/v2/projects",
+          method: "POST",
+        },
+        {
+          id: "update_project",
+          name: "Update project",
+          description: "Modify project settings",
+          hostPattern: "console.neon.tech",
+          pathPattern: "/api/v2/projects/*/",
+          method: "PATCH",
+        },
+        {
+          id: "delete_project",
+          name: "Delete project",
+          description: "Delete a project and all of its data",
+          hostPattern: "console.neon.tech",
+          pathPattern: "/api/v2/projects/*/",
+          method: "DELETE",
+        },
+        {
+          id: "create_branch",
+          name: "Create branch",
+          description: "Create a branch from a parent branch",
+          hostPattern: "console.neon.tech",
+          pathPattern: "/api/v2/projects/*/branches",
+          method: "POST",
+        },
+        {
+          id: "delete_branch",
+          name: "Delete branch",
+          description: "Delete a branch",
+          hostPattern: "console.neon.tech",
+          pathPattern: "/api/v2/projects/*/branches/*/",
+          method: "DELETE",
+        },
+        {
+          id: "create_database",
+          name: "Create database",
+          description: "Create a database on a branch",
+          hostPattern: "console.neon.tech",
+          pathPattern: "/api/v2/projects/*/branches/*/databases",
+          method: "POST",
+        },
+        {
+          id: "create_role",
+          name: "Create role",
+          description: "Create a Postgres role on a branch",
+          hostPattern: "console.neon.tech",
+          pathPattern: "/api/v2/projects/*/branches/*/roles",
+          method: "POST",
+        },
+        {
+          id: "start_endpoint",
+          name: "Start compute",
+          description: "Start a compute endpoint",
+          hostPattern: "console.neon.tech",
+          pathPattern: "/api/v2/projects/*/endpoints/*/start",
+          method: "POST",
+        },
+        {
+          id: "suspend_endpoint",
+          name: "Suspend compute",
+          description: "Suspend a compute endpoint",
+          hostPattern: "console.neon.tech",
+          pathPattern: "/api/v2/projects/*/endpoints/*/suspend",
+          method: "POST",
+        },
+      ],
+    },
+  ],
+};

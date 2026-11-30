@@ -36,6 +36,7 @@ import { cloudflare } from "./cloudflare";
 import { flyio } from "./flyio";
 import { dropbox } from "./dropbox";
 import { supabase } from "./supabase";
+import { neon } from "./neon";
 import { aws } from "./aws";
 import { linkedin } from "./linkedin";
 import { trello } from "./trello";
@@ -118,6 +119,7 @@ const staticApps: AppDefinition[] = [
   monday,
   mongodbAtlas,
   supabase,
+  neon,
   linkedin,
   trello,
   vercel,

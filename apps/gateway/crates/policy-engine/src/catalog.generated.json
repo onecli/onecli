@@ -7540,6 +7540,264 @@
       ]
     }
   },
+  "neon": {
+    "create_branch": {
+      "hosts": [
+        "console.neon.tech"
+      ],
+      "paths": [
+        "/api/v2/projects/*/branches"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "create_database": {
+      "hosts": [
+        "console.neon.tech"
+      ],
+      "paths": [
+        "/api/v2/projects/*/branches/*/databases"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "create_project": {
+      "hosts": [
+        "console.neon.tech"
+      ],
+      "paths": [
+        "/api/v2/projects"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "create_role": {
+      "hosts": [
+        "console.neon.tech"
+      ],
+      "paths": [
+        "/api/v2/projects/*/branches/*/roles"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "delete_branch": {
+      "hosts": [
+        "console.neon.tech"
+      ],
+      "paths": [
+        "/api/v2/projects/*/branches/*/"
+      ],
+      "methods": [
+        "DELETE"
+      ]
+    },
+    "delete_project": {
+      "hosts": [
+        "console.neon.tech"
+      ],
+      "paths": [
+        "/api/v2/projects/*/"
+      ],
+      "methods": [
+        "DELETE"
+      ]
+    },
+    "get_branch": {
+      "hosts": [
+        "console.neon.tech"
+      ],
+      "paths": [
+        "/api/v2/projects/*/branches/*/"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "get_branch_schema": {
+      "hosts": [
+        "console.neon.tech"
+      ],
+      "paths": [
+        "/api/v2/projects/*/branches/*/schema"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "get_current_user": {
+      "hosts": [
+        "console.neon.tech"
+      ],
+      "paths": [
+        "/api/v2/users/me"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "get_organization": {
+      "hosts": [
+        "console.neon.tech"
+      ],
+      "paths": [
+        "/api/v2/organizations/*/"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "get_project": {
+      "hosts": [
+        "console.neon.tech"
+      ],
+      "paths": [
+        "/api/v2/projects/*/"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_branches": {
+      "hosts": [
+        "console.neon.tech"
+      ],
+      "paths": [
+        "/api/v2/projects/*/branches"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_databases": {
+      "hosts": [
+        "console.neon.tech"
+      ],
+      "paths": [
+        "/api/v2/projects/*/branches/*/databases"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_endpoints": {
+      "hosts": [
+        "console.neon.tech"
+      ],
+      "paths": [
+        "/api/v2/projects/*/endpoints"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_operations": {
+      "hosts": [
+        "console.neon.tech"
+      ],
+      "paths": [
+        "/api/v2/projects/*/operations"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_organizations": {
+      "hosts": [
+        "console.neon.tech"
+      ],
+      "paths": [
+        "/api/v2/users/me/organizations"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_projects": {
+      "hosts": [
+        "console.neon.tech"
+      ],
+      "paths": [
+        "/api/v2/projects"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_regions": {
+      "hosts": [
+        "console.neon.tech"
+      ],
+      "paths": [
+        "/api/v2/regions"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_roles": {
+      "hosts": [
+        "console.neon.tech"
+      ],
+      "paths": [
+        "/api/v2/projects/*/branches/*/roles"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "start_endpoint": {
+      "hosts": [
+        "console.neon.tech"
+      ],
+      "paths": [
+        "/api/v2/projects/*/endpoints/*/start"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "suspend_endpoint": {
+      "hosts": [
+        "console.neon.tech"
+      ],
+      "paths": [
+        "/api/v2/projects/*/endpoints/*/suspend"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "update_project": {
+      "hosts": [
+        "console.neon.tech"
+      ],
+      "paths": [
+        "/api/v2/projects/*/"
+      ],
+      "methods": [
+        "PATCH"
+      ]
+    },
+    "write_all": {
+      "hosts": [
+        "console.neon.tech"
+      ],
+      "paths": [
+        "/api/v2/*"
+      ],
+      "methods": [
+        "POST",
+        "PUT",
+        "PATCH",
+        "DELETE"
+      ]
+    }
+  },
   "notion": {
     "append_blocks": {
       "hosts": [
