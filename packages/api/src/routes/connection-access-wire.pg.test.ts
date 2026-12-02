@@ -2,28 +2,25 @@
  * Acceptance walk for who a new credential is on for, over the REAL public
  * interfaces: the `/v1` routes the dashboard, the CLI and the SDK call,
  * through `createApiApp` with a signed-in workspace owner, on real
- * PostgreSQL. It plays the story a user lives through:
+ * PostgreSQL. Every agent is a vault agent (a profile row on the vault's
+ * profile), so what one agent is given, the vault gives every agent on it:
  *
- *  1. Two agents exist; the user connects an app from the WORKSPACE
- *     (POST /v1/apps/:p/connect, no agent). It is on for neither agent, and
- *     the credential reflection (built on the PUBLISHED rule set, the one the
- *     gateway enforces) lists it as injectable for neither.
- *  2. A custom secret (POST /v1/secrets) is on for no agent either, and the
- *     "choose agents" view (GET /v1/secrets/:id/agents) lists both, off.
- *  3. One agent runs on OpenAI on purpose. A new Anthropic key goes only to
- *     the agent with no key; the OpenAI agent keeps exactly its one key.
- *  4. Connecting from an AGENT (`agentId` in the body) turns the new account
- *     on for that agent alone. Re-adding the same account from the other
- *     agent turns it on for that one too, and a narrowed grant survives a
- *     re-add.
- *  5. A foreign agent id is refused (404) and leaves no connection behind.
- *  6. A new agent (POST /v1/agents) starts with nothing but the LLM key.
- *  7. Planted controls: an org-scoped secret (POST /v1/org/secrets) and an
- *     agent of ANOTHER workspace are never touched.
+ *  1. The user connects an app from the VAULT (no agent): the vault gets
+ *     the app's default permission (everything allowed), so every agent on
+ *     it reads it, and the credential reflection lists it as injectable.
+ *  2. A custom secret is on for nobody either, and the "choose agents" view
+ *     lists both agents, off.
+ *  3. Connecting from an AGENT lands the same way, and a customized
+ *     permission survives a re-add of the same account (add-only).
+ *  4. A foreign agent id is refused (404) and leaves no connection behind;
+ *     an organization connect naming an agent is a 400.
+ *  5. An agent with no profile row (from before 3.0) has no access: a
+ *     connect from it stores the connection and grants nothing.
+ *  6. Planted control: no rule ever names an agent.
  *
- * The service-level laws (add-only, one publish, fencing, deadlock, the
- * migration) are proven row by row in `agent-connect-grant-service.pg.test`;
- * this suite proves what a caller of the API observes.
+ * The service-level laws are proven row by row in
+ * `agent-connect-grant-service.pg.test`; this suite proves what a caller of
+ * the API observes.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { proofDatabaseUrl } from "../testing/pg-proof.js";
@@ -38,6 +35,8 @@ const P = "aawire-";
 const ORG = `${P}org`;
 const WORKSPACE = `${P}ws`;
 const OTHER_WORKSPACE = `${P}other-ws`;
+/** A vault: a workspace with its access profile. */
+const VAULT = `${P}vault`;
 const OWNER = `${P}owner`;
 const FOREIGN_AGENT = `${P}foreign-agent`;
 // A different ORGANIZATION entirely, with its own workspace and agent: the
@@ -48,7 +47,7 @@ const FOREIGN_ORG_AGENT = `${P}foreign-org-agent`;
 const SELF_URL = "https://api.aawire.test";
 
 let currentSession: { id: string; email: string } | null = null;
-const inWorkspace = { "x-workspace-id": WORKSPACE };
+const inWorkspace = { "x-workspace-id": VAULT };
 
 const call = async (
   method: string,
@@ -105,13 +104,25 @@ const injectableFor = async (agentId: string) => {
   };
 };
 
-const createAgent = async (identifier: string) => {
-  const res = await call("POST", "/v1/agents", {
-    name: identifier,
-    identifier,
+/** A vault agent, as connect makes one; `onProfile: false` is an agent
+ * from before 3.0, with no row and so no access. */
+const makeAgent = async (identifier: string, onProfile = true) => {
+  const agent = await db.agent.create({
+    data: { id: identifier, identifier, name: identifier, workspaceId: VAULT },
   });
-  expect(res.status).toBe(201);
-  return res.json as { id: string; llmKeys: string[] };
+  if (onProfile) {
+    const link = await db.accessProfileVault.findFirstOrThrow({
+      where: { vaultId: VAULT, organizationId: ORG },
+    });
+    await db.agentProfile.create({
+      data: {
+        agentId: agent.id,
+        profileId: link.profileId,
+        organizationId: ORG,
+      },
+    });
+  }
+  return agent;
 };
 
 const createSecret = async (
@@ -124,7 +135,7 @@ const createSecret = async (
 };
 
 const cleanup = async () => {
-  const workspaces = [WORKSPACE, OTHER_WORKSPACE, FOREIGN_ORG_WORKSPACE];
+  const workspaces = [WORKSPACE, OTHER_WORKSPACE, FOREIGN_ORG_WORKSPACE, VAULT];
   const scoped = {
     OR: [
       { workspaceId: { in: workspaces } },
@@ -148,6 +159,10 @@ const cleanup = async () => {
     where: { organizationId: { in: [ORG, FOREIGN_ORG] } },
   });
   await db.workspace.deleteMany({ where: { id: { in: workspaces } } });
+  // A vault's access profile is the organization's, not the workspace's.
+  await db.accessProfile.deleteMany({
+    where: { organizationId: { in: [ORG, FOREIGN_ORG] } },
+  });
   await db.organization.deleteMany({
     where: { id: { in: [ORG, FOREIGN_ORG] } },
   });
@@ -157,8 +172,9 @@ const cleanup = async () => {
 beforeAll(async () => {
   if (!PROOF_URL) return;
   process.env.DATABASE_URL = PROOF_URL;
-  process.env.EDITION = "onprem";
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+  (await import("../testing/build-capabilities")).installTestCapabilities(
+    false,
+  );
   process.env.SECRET_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
   // Hermetic: the connect route's metadata lookup and the gateway cache
   // flush are outbound calls this walk must not make.
@@ -196,16 +212,28 @@ beforeAll(async () => {
       role: "owner",
     },
   });
-  await db.workspaceAccess.create({
-    data: { workspaceId: WORKSPACE, userId: OWNER, role: "owner" },
+  const { vaultAccessProfileCreate } =
+    await import("../services/access-profile-service");
+  await db.workspace.create({
+    data: {
+      id: VAULT,
+      name: VAULT,
+      slug: VAULT,
+      organizationId: ORG,
+      accessProfile: vaultAccessProfileCreate(ORG),
+    },
   });
+  for (const workspaceId of [WORKSPACE, VAULT]) {
+    await db.workspaceAccess.create({
+      data: { workspaceId, userId: OWNER, role: "owner" },
+    });
+  }
   await db.agent.create({
     data: {
       id: FOREIGN_AGENT,
       identifier: FOREIGN_AGENT,
       name: "Foreign",
       workspaceId: OTHER_WORKSPACE,
-      accessToken: `aoc_${FOREIGN_AGENT}`,
     },
   });
   await db.organization.create({
@@ -224,7 +252,6 @@ beforeAll(async () => {
       identifier: FOREIGN_ORG_AGENT,
       name: "Other Org",
       workspaceId: FOREIGN_ORG_WORKSPACE,
-      accessToken: `aoc_${FOREIGN_ORG_AGENT}`,
     },
   });
   currentSession = { id: OWNER, email: `${OWNER}@example.com` };
@@ -239,32 +266,11 @@ afterAll(async () => {
 describe.skipIf(!PROOF_URL)(
   "who a new credential is on for, as the API's callers see them",
   () => {
-    it("on for nobody from the workspace, for the connecting agent alone from an agent", async () => {
-      // ── Two agents, one deliberately on OpenAI.
-      const alpha = await createAgent(`${P}alpha`);
-      const beta = await createAgent(`${P}beta`);
-      expect(alpha.llmKeys).toEqual([]);
-      const openai = await createSecret("/v1/secrets", {
-        name: "OpenAI",
-        type: "openai",
-        value: "sk-openai-wire",
-        hostPattern: "api.openai.com",
-      });
-      // The first LLM key goes to every agent that had none: both.
-      expect([...(openai.attachedAgents ?? [])].sort()).toEqual(
-        [alpha.id, beta.id].sort(),
-      );
-      // Beta is narrowed to no LLM key; alpha keeps OpenAI on purpose.
-      expect(
-        (
-          await call(
-            "DELETE",
-            `/v1/agents/${beta.id}/grants/secrets/${openai.id}`,
-          )
-        ).status,
-      ).toBe(204);
+    it("on for the vault, whoever connects it, and add-only", async () => {
+      const alpha = await makeAgent(`${P}alpha`);
+      const beta = await makeAgent(`${P}beta`);
 
-      // ── 1. Connect an app from the workspace: on for nobody.
+      // ── 1. Connect an app from the vault: the vault's default, for all.
       const connect = await call("POST", "/v1/apps/resend/connect", {
         fields: { apiKey: "re_wire_key" },
         label: "mail@aawire.test",
@@ -274,8 +280,12 @@ describe.skipIf(!PROOF_URL)(
         .connection.id;
       expect(connect.json).toMatchObject({ connectionId });
       for (const agent of [alpha, beta]) {
-        expect((await grantsOf(agent.id)).connections).toEqual([]);
-        expect((await injectableFor(agent.id)).connections).toEqual([]);
+        expect((await grantsOf(agent.id)).connections).toEqual([
+          `${connectionId}:full`,
+        ]);
+        expect((await injectableFor(agent.id)).connections).toEqual([
+          connectionId,
+        ]);
       }
 
       // ── 2. A custom secret is on for nobody; its view lists both, off.
@@ -298,29 +308,8 @@ describe.skipIf(!PROOF_URL)(
           .sort(),
       ).toEqual([`${alpha.id}:false`, `${beta.id}:false`].sort());
 
-      // ── 3. A new Anthropic key: only the keyless agent gets it.
-      const anthropic = await createSecret("/v1/secrets", {
-        name: "Anthropic",
-        type: "anthropic",
-        value: "sk-ant-wire",
-        hostPattern: "api.anthropic.com",
-      });
-      expect(anthropic.attachedAgents).toEqual([beta.id]);
-      expect((await grantsOf(alpha.id)).secrets).toEqual([openai.id]);
-      expect((await grantsOf(beta.id)).secrets).toEqual([anthropic.id]);
-
-      // ── 7a. Planted control: an ORG secret attaches to nothing.
-      const orgSecret = await createSecret("/v1/org/secrets", {
-        name: "Org API",
-        type: "generic",
-        value: "org-wire-value",
-        hostPattern: "api.example.org",
-        injectionConfig: { headerName: "x-org-key" },
-      });
-      expect((await grantsOf(alpha.id)).secrets).not.toContain(orgSecret.id);
-      expect((await grantsOf(beta.id)).secrets).not.toContain(orgSecret.id);
-
-      // ── 4. Connect from alpha: on for alpha alone.
+      // ── 3. Connect from alpha: on for the vault, so for beta too.
+      const alsoOn = `${connectionId}:full`;
       const fromAlpha = await call("POST", "/v1/apps/resend/connect", {
         fields: { apiKey: "re_alpha_key" },
         label: "alpha@aawire.test",
@@ -329,25 +318,29 @@ describe.skipIf(!PROOF_URL)(
       expect(fromAlpha.status).toBe(200);
       const alphaConnection = (fromAlpha.json as { connection: { id: string } })
         .connection.id;
-      expect((await grantsOf(alpha.id)).connections).toEqual([
-        `${alphaConnection}:custom`,
-      ]);
-      expect((await injectableFor(alpha.id)).connections).toEqual([
-        alphaConnection,
-      ]);
-      expect((await grantsOf(beta.id)).connections).toEqual([]);
+      for (const agent of [alpha, beta]) {
+        expect((await grantsOf(agent.id)).connections).toEqual(
+          [alsoOn, `${alphaConnection}:full`].sort(),
+        );
+        expect((await injectableFor(agent.id)).connections).toEqual(
+          [connectionId, alphaConnection].sort(),
+        );
+      }
 
-      // Alpha narrows it to full access; beta re-adds the same account from
-      // its own page: beta gets it, alpha's choice survives.
-      expect(
-        (
-          await call(
-            "PUT",
-            `/v1/agents/${alpha.id}/grants/connections/${alphaConnection}`,
-            { access: "full" },
-          )
-        ).status,
-      ).toBe(200);
+      // Narrowed by hand; beta re-adds the same account from its own
+      // page: the choice survives.
+      const narrow = await call(
+        "PUT",
+        `/v1/agents/${alpha.id}/grants/connections/${alphaConnection}`,
+        {
+          access: "custom",
+          allow: ["list_emails"],
+          ask: [],
+          otherReads: "never",
+          otherWrites: "never",
+        },
+      );
+      expect(narrow.status, JSON.stringify(narrow.json)).toBe(200);
       const fromBeta = await call("POST", "/v1/apps/resend/connect", {
         fields: { apiKey: "re_alpha_key_rotated" },
         label: "alpha@aawire.test",
@@ -359,30 +352,15 @@ describe.skipIf(!PROOF_URL)(
         success: true,
         connectionId: alphaConnection,
       });
-      expect((await grantsOf(alpha.id)).connections).toEqual([
-        `${alphaConnection}:full`,
-      ]);
-      expect((await grantsOf(beta.id)).connections).toEqual([
-        `${alphaConnection}:custom`,
-      ]);
+      for (const agent of [alpha, beta]) {
+        expect((await grantsOf(agent.id)).connections).toEqual(
+          [alsoOn, `${alphaConnection}:custom`].sort(),
+        );
+      }
 
-      // A Reconnect of one connection by id grants nobody new.
-      const gamma = await createAgent(`${P}gamma`);
-      const byId = await call("POST", "/v1/apps/resend/connect", {
-        fields: { apiKey: "re_alpha_key_rotated_again" },
-        connectionId: alphaConnection,
-        agentId: gamma.id,
-      });
-      expect(byId.status).toBe(200);
-      expect(byId.json).toEqual({
-        success: true,
-        connectionId: alphaConnection,
-      });
-      expect((await grantsOf(gamma.id)).connections).toEqual([]);
-
-      // ── 5. A foreign agent id is refused and leaves nothing behind.
+      // ── 4. A foreign agent id is refused and leaves nothing behind.
       const before = await db.appConnection.count({
-        where: { workspaceId: WORKSPACE },
+        where: { workspaceId: VAULT },
       });
       const foreign = await call("POST", "/v1/apps/resend/connect", {
         fields: { apiKey: "re_foreign_key" },
@@ -398,7 +376,7 @@ describe.skipIf(!PROOF_URL)(
       });
       expect(otherOrg.status).toBe(404);
       expect(
-        await db.appConnection.count({ where: { workspaceId: WORKSPACE } }),
+        await db.appConnection.count({ where: { workspaceId: VAULT } }),
       ).toBe(before);
       // An org-level connect has no agent to turn on: a 400, nothing stored.
       const orgBefore = await db.appConnection.count({
@@ -410,13 +388,11 @@ describe.skipIf(!PROOF_URL)(
         {
           fields: { apiKey: "re_org_key" },
           label: "org@aawire.test",
-          agentId: (await createAgent(`${P}org-door`)).id,
+          agentId: alpha.id,
         },
         { "x-organization-id": ORG },
       );
       expect(orgConnect.status).toBe(400);
-      // Refused for the agent, not for the org-connect plumbing: the
-      // connecting-agent rule answers before the org interceptor runs.
       expect(JSON.stringify(orgConnect.json)).toContain(
         "An organization connection has no agent to turn on.",
       );
@@ -426,45 +402,41 @@ describe.skipIf(!PROOF_URL)(
         }),
       ).toBe(orgBefore);
 
-      // ── 6. A new agent starts with nothing but the LLM key.
-      const gammaGrants = await grantsOf(gamma.id);
-      expect(gammaGrants.connections).toEqual([]);
-      expect(gammaGrants.secrets).not.toContain(custom.id);
-      expect(gammaGrants.secrets).not.toContain(orgSecret.id);
-      expect((await injectableFor(gamma.id)).connections).toEqual([]);
+      // ── 5. An agent with no profile row has no access.
+      const old = await makeAgent(`${P}old`, false);
+      const fromOld = await call("POST", "/v1/apps/resend/connect", {
+        fields: { apiKey: "re_old_key" },
+        label: "old@aawire.test",
+        agentId: old.id,
+      });
+      expect(fromOld.status).toBe(200);
+      const oldConnection = (fromOld.json as { connection: { id: string } })
+        .connection.id;
+      // The connection is the vault's, but the old agent reads none of it.
+      expect(oldConnection).toBeTruthy();
+      expect(await grantsOf(old.id)).toEqual({ connections: [], secrets: [] });
 
-      // ── 7b. Planted control: the other workspace's agent saw nothing.
+      // ── 6. Planted control: no rule names an agent.
       expect(
-        await db.policyRuleV2.count({
+        await db.policyRuleIdentity.count({
           where: {
-            identities: {
-              some: { agentId: { in: [FOREIGN_AGENT, FOREIGN_ORG_AGENT] } },
+            agentId: {
+              in: [alpha.id, beta.id, old.id, FOREIGN_AGENT, FOREIGN_ORG_AGENT],
             },
           },
         }),
       ).toBe(0);
-      // The workspace connect from step 1 is still on for nobody.
-      for (const agent of [alpha, beta, gamma]) {
-        expect((await grantsOf(agent.id)).connections).not.toContain(
-          `${connectionId}:custom`,
-        );
-      }
 
-      // Every automatic grant is attributed to the acting user.
+      // Nothing in the audit carries a stored value.
       const audit = await db.auditLog.findMany({
-        where: { workspaceId: WORKSPACE, service: "grant", userId: OWNER },
+        where: { workspaceId: VAULT },
         select: { metadata: true },
       });
-      const autos = audit.map(
-        (a) => (a.metadata as { auto?: string } | null)?.auto,
-      );
-      expect(autos).toContain("agent-connect");
-      expect(autos).toContain("llm-autoattach");
-      expect(JSON.stringify(audit)).not.toMatch(/custom-wire-value|sk-/);
+      expect(JSON.stringify(audit)).not.toMatch(/custom-wire-value|re_/);
     });
 
-    it("a reconnect keeps every agent's permissions exactly as they were", async () => {
-      const keeper = await createAgent(`${P}keeper`);
+    it("a reconnect keeps the vault's permissions exactly as they were", async () => {
+      const keeper = await makeAgent(`${P}keeper`);
       const connect = await call("POST", "/v1/apps/resend/connect", {
         fields: { apiKey: "re_keep_key" },
         label: "keep@aawire.test",
@@ -483,10 +455,11 @@ describe.skipIf(!PROOF_URL)(
           access: "custom",
           allow: ["get_email", "list_emails"],
           ask: ["send_email"],
+          otherReads: "never",
           otherWrites: "never",
         },
       );
-      expect(narrowed.status).toBe(200);
+      expect(narrowed.status, JSON.stringify(narrowed.json)).toBe(200);
 
       const permissionsOf = async () => {
         const res = await call("GET", `/v1/agents/${keeper.id}/grants`);

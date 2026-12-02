@@ -10,13 +10,16 @@ import {
 import { randomBytes } from "crypto";
 
 import { proofDatabaseUrl } from "../testing/pg-proof.js";
+import { ciphertextOwner, scopedOwner } from "../lib/ciphertext-owners";
 
 // Org-admin is the one branch in the share fence; the rest is SQL. Toggle it
 // per test: true = an org admin, false = a plain member.
 const role = vi.hoisted(() => ({ admin: true }));
-vi.mock("./workspace-access-check", () => ({
-  userIsOrgAdmin: async () => role.admin,
-  canAccessWorkspaceAsUser: async () => true,
+vi.mock("../providers/access-check", () => ({
+  roleOf: async () => (role.admin ? "admin" : "member"),
+  roleAtLeast: (held: string | null, minimum: string) =>
+    held === "owner" || (held === "admin" && minimum !== "owner"),
+  canUseVault: async () => true,
 }));
 
 const USER = "ghshare-user";
@@ -139,8 +142,9 @@ const reset = async () => {
 beforeAll(async () => {
   if (!PROOF_URL) return;
   process.env.DATABASE_URL = PROOF_URL;
-  process.env.EDITION = "onprem";
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+  (await import("../testing/build-capabilities")).installTestCapabilities(
+    false,
+  );
   process.env.SECRET_ENCRYPTION_KEY ||= randomBytes(32).toString("base64");
   const { generateKeyPairSync } = await import("crypto");
   privateKey = generateKeyPairSync("rsa", { modulusLength: 2048 })
@@ -226,7 +230,13 @@ const credsOf = async (id: string) => {
   const row = await db.appConnection.findUniqueOrThrow({ where: { id } });
   return {
     row,
-    creds: JSON.parse(await getCrypto().decrypt(row.credentials ?? "")),
+    // Opened as the row that owns it, in the organization it resolves to.
+    creds: JSON.parse(
+      await getCrypto().decrypt(
+        row.credentials ?? "",
+        await scopedOwner("appConnection", row, row.id),
+      ),
+    ),
   };
 };
 
@@ -384,9 +394,13 @@ describe.skipIf(!PROOF_URL)(
 
       await conns.deleteConnection({ workspaceId: WS_A }, original.id);
 
-      expect(await db.appConnection.count({ where: { id: original.id } })).toBe(
-        0,
-      );
+      // A vault connection is deleted softly: gone from every read, kept
+      // for a restore.
+      expect(
+        await db.appConnection.count({
+          where: { id: original.id, deletedAt: null },
+        }),
+      ).toBe(0);
       for (const copy of [atOrg, inB]) {
         const { row, creds } = await credsOf(copy.id);
         // Kept, unlinked, and now holding the key, so it keeps working.
@@ -482,6 +496,7 @@ describe.skipIf(!PROOF_URL)(
         data: {
           credentials: await getCrypto().encrypt(
             `{"access_token":"${sentinel}",INVALID}`,
+            ciphertextOwner("appConnection", ORG, original.id),
           ),
         },
       });
@@ -750,6 +765,7 @@ describe.skipIf(!PROOF_URL)(
             repositories: ["acme/web"],
             access_token: "concurrent-token",
           }),
+          ciphertextOwner("appConnection", ORG, original.id),
         );
         let edited = false;
         vi.stubGlobal(

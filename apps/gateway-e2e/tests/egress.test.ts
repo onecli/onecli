@@ -43,6 +43,7 @@ const expectRefused = (res: {
 }) => {
   expect(res.status).toBe(403);
   expect(res.header("x-should-retry")).toBe("false");
+  expect(res.header("x-onecli-decision")).toBe("destination_refused");
   expect(res.json()).toMatchObject({ error: "destination_not_allowed" });
   expect(JSON.stringify(res.json())).toContain(
     "GATEWAY_ALLOW_PRIVATE_DESTINATIONS",

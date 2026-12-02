@@ -6,8 +6,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // including, at org scope, the workspace connections those legacy rows
 // minted, before SetNull would orphan them.
 
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "cloud";
+await vi.hoisted(async () => {
+  const { installTestCapabilities } =
+    await import("../testing/build-capabilities");
+  installTestCapabilities(true);
 });
 
 type Where = Record<string, unknown>;
@@ -43,6 +45,8 @@ const inProviders = (where: Where) =>
 vi.mock("@onecli/db", () => ({
   Prisma: {},
   db: {
+    // Every workspace here is org-1's (the ciphertext owner lookup).
+    workspace: { findUnique: async () => ({ organizationId: "org-1" }) },
     appConfig: {
       findUnique: async ({ where }: { where: Where }) => {
         const row = store.configs.find((c) => c.key === keyOf(where));
@@ -81,12 +85,15 @@ vi.mock("@onecli/db", () => ({
 }));
 
 vi.mock("../providers", () => ({
-  getCrypto: () => ({ encrypt: async (s: string) => `enc:${s}` }),
+  getCrypto: () => ({
+    encrypt: async (s: string) => `enc:${s}`,
+    decrypt: async (s: string) => s.slice(4),
+  }),
 }));
 
 import { upsertAppConfig, listConfiguredProviders } from "./app-config-service";
 import { googleConfigFields } from "../apps/oauth/google";
-import { groupMembers } from "../apps/oauth/groups";
+import { vendorApps } from "../apps/oauth/groups";
 
 const values = { clientId: "cid", clientSecret: "sec" };
 
@@ -120,7 +127,7 @@ describe("upsertAppConfig on a grouped app", () => {
     );
     expect(store.connDeletes[0]).toEqual({
       workspaceId: "ws-1",
-      provider: { in: groupMembers("google") },
+      provider: { in: vendorApps("google") },
     });
   });
 
@@ -132,7 +139,7 @@ describe("upsertAppConfig on a grouped app", () => {
       googleConfigFields,
     );
     expect(store.configDeletes).toEqual([
-      { workspaceId: "ws-1", provider: { in: groupMembers("google") } },
+      { workspaceId: "ws-1", provider: { in: vendorApps("google") } },
     ]);
   });
 
@@ -174,10 +181,12 @@ describe("upsertAppConfig on a grouped app", () => {
       { clientId: "cid", clientSecret: "" },
       googleConfigFields,
     );
+    // Sealed again for the new group row (a fresh id), never copied as is.
     expect(store.upserts[0]!.create).toMatchObject({
       provider: "google",
       credentials: "enc:legacy-secret",
     });
+    expect(store.upserts[0]!.create).not.toMatchObject({ id: "legacy-gmail" });
   });
 
   it("keeps the group row's own secret over a legacy row's", async () => {

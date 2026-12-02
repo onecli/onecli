@@ -1,8 +1,8 @@
 import { Hono } from "hono";
-import { db } from "@onecli/db";
 import { getSelfUrl } from "../providers";
 import { appOrigin } from "../lib/public-origins";
 import { markOnboardingCompleteByApiKey } from "../services/onboarding-service";
+import { findOldKeyOwner } from "../services/old-key-owner";
 import { deviceAuthBlock } from "./shell-fragments";
 
 const API_KEY_PATTERN = /^oc_[a-f0-9]{64}$/;
@@ -25,11 +25,9 @@ export const migrateNanoclawRoutes = () => {
 
     let workspaceId: string | null = null;
     if (key) {
-      const record = await db.apiKey.findUnique({
-        where: { key },
-        select: { workspaceId: true },
-      });
-      workspaceId = record?.workspaceId ?? null;
+      // Hashed by the data move, or still in the plain table.
+      const owner = await findOldKeyOwner(key);
+      workspaceId = owner?.workspaceId ?? null;
 
       // Running the script = leaving onboarding. Mark it the instant the curl is
       // fetched (not when the agent later connects), so migrating exits

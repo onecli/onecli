@@ -5,21 +5,19 @@ import {
   LEGACY_LOCAL_EMAIL,
 } from "./legacy-local-identity";
 import { logger } from "./logger";
+import { buildFeaturesOn } from "./build-features";
 
 /**
- * Who is allowed to create an account on a self-hosted deployment: anyone.
+ * Who is allowed to create an account on a self-hosted deployment.
  *
- * Registration is open by design. Every account is provisioned its own
- * organization on first sign-in (`ensureUserOrganization`), fenced from
- * everyone else's, so a new registration takes nothing from existing users —
- * the same posture as the hosted platform. Joining somebody ELSE's
- * organization still goes through an invitation; registering without one
- * simply starts a fresh org of your own. A deployment that must not accept
- * strangers keeps its dashboard behind the network boundary — the product
- * deliberately offers no registration switch.
+ * A build with a team (`buildFeaturesOn()`) takes anyone: every account is
+ * provisioned its own organization on first sign-in
+ * (`ensureUserOrganization`), fenced from everyone else's. The public copy
+ * has one person: the first account owns the instance and every later
+ * sign-up is refused (`assertOnePersonFree`, below).
  *
- * One narrow refusal survives: the pre-2.0 upgrade window, below. It exists to
- * protect an upgrading operator's data, not to keep people out.
+ * One more refusal: the pre-2.0 upgrade window, below. It exists to protect
+ * an upgrading operator's data.
  */
 
 /**
@@ -120,7 +118,7 @@ export const signupBlockedByUpgradeError = (): APIError =>
  * adoption (seconds, normally), which overwrites the placeholder's identity
  * and disarms this guard for good. Without the refusal, a second registrant
  * arriving in that window would make the adoption impossible forever — the
- * operator's organization, agents and conversations would be orphaned with no
+ * operator's organization, agents and secrets would be orphaned with no
  * way back.
  *
  * Called from the identity layer's user-creation hook, which fires for the
@@ -184,4 +182,37 @@ export const assertUpgradeWindowClear = async (
     );
   }
   throw signupBlockedByUpgradeError();
+};
+
+/**
+ * The refusal of a second person on a build with no team, as a token for
+ * the same reason as `SIGNUP_BLOCKED_BY_UPGRADE`: the social path carries
+ * it in `?error=`. The dashboard maps it to the sentence.
+ */
+export const SIGNUP_ONE_PERSON = "SIGNUP_ONE_PERSON";
+
+export const signupOnePersonError = (): APIError =>
+  new APIError("FORBIDDEN", {
+    code: SIGNUP_ONE_PERSON,
+    message: SIGNUP_ONE_PERSON,
+  });
+
+/**
+ * One person on a build with no team (no access check was installed, so
+ * `buildFeaturesOn()` is off: the public copy). A sign-up is let through
+ * only while this install is still waiting for its first account
+ * (`registrationState`), which also covers the 2.x operator claiming the
+ * placeholder row. Every other sign-up is refused, whichever route it came
+ * by.
+ *
+ * Only a NEW person is refused. It runs on user creation, never on sign-in,
+ * so an install upgraded from 2.x with several people keeps all of them.
+ */
+export const assertOnePersonFree = async (
+  prisma: typeof db = db,
+): Promise<void> => {
+  if (buildFeaturesOn()) return;
+  const { firstAccount } = await registrationState(prisma);
+  if (firstAccount) return;
+  throw signupOnePersonError();
 };

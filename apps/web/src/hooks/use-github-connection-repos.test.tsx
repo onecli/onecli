@@ -9,7 +9,10 @@ import {
 } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useGitHubConnectionRepos } from "./use-github-app-share";
-import { queryKeys } from "@/lib/api/keys";
+import { queryKeysFor } from "@/lib/api/keys";
+
+// Rendered without `ApiScopeProvider`: the keys of a page naming no scope.
+const queryKeys = queryKeysFor({});
 
 const refresh = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/api", () => ({

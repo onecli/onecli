@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { profileOf, vaultProfileRows } from "../../testing/vault-profile-mock";
 
 // The effective-credentials reflection's contracts (step 9.7b, EFFECTIVE-access
 // framing): each credential the agent can inject is tagged with what it can DO
@@ -40,6 +41,8 @@ vi.mock("@onecli/db", () => {
       workspaceAccess: model("workspaceAccess"),
       group: model("group"),
       groupMember: model("groupMember"),
+      // No agent has a profile row: every agent takes the per-agent path.
+      agentProfile: model("agentProfile"),
       organizationMember: model("organizationMember"),
       secret: model("secret"),
       appConnection: model("appConnection"),
@@ -54,6 +57,11 @@ import type { SimRuleRow } from "../policy-simulate/load-rules";
 beforeEach(() => {
   state.calls = [];
   state.responders = new Map();
+  // Every agent is on a vault profile of its own (`profileOf`).
+  state.responders.set(
+    "agentProfile.findMany",
+    vaultProfileRows("org-1", "p1"),
+  );
   state.aggregate = { _max: { generation: 1 } };
 });
 
@@ -144,6 +152,8 @@ const armStubs = (opts: {
   ruleConnections?: ConnRow[];
   scopeSecrets?: SecretRow[];
   scopeConnections?: ConnRow[];
+  /** What `loadSecretHosts` reads: the fenced id → host map. */
+  hostSecrets?: SecretRow[];
 }) => {
   state.responders.set("agent.findFirst", () =>
     opts.agent !== undefined ? opts.agent : { id: "agent-1" },
@@ -173,7 +183,12 @@ const armStubs = (opts: {
       select: Record<string, boolean>;
     };
     if (a.where.id) return opts.ruleSecrets ?? [];
-    if (a.select.scope && !a.select.name) return []; // loadSecretHosts
+    if (a.select.scope && !a.select.name)
+      return (opts.hostSecrets ?? []).map((s) => ({
+        id: s.id,
+        hostPattern: s.hostPattern,
+        scope: s.scope ?? "workspace",
+      })); // loadSecretHosts
     if (a.select.scope && a.select.name) return opts.scopeSecrets ?? []; // scope-expand
     return opts.poolSecrets ?? [];
   });
@@ -205,7 +220,7 @@ describe("the effective-access framing (the user's case)", () => {
       logicalId: "block-gmail",
       name: "Block NanoClaw from gmail",
       action: "block",
-      identities: [identityRow({ agentId: "agent-1" })],
+      identities: [identityRow({ profileId: profileOf("agent-1") })],
       targets: [
         targetRow({
           kind: "app",
@@ -222,7 +237,9 @@ describe("the effective-access framing (the user's case)", () => {
           id: "r-g1",
           logicalId: "grant-gmail",
           name: "Grant gmail",
-          identities: [identityRow({ id: "i-g1", agentId: "agent-1" })],
+          identities: [
+            identityRow({ id: "i-g1", profileId: profileOf("agent-1") }),
+          ],
           targets: [
             targetRow({
               id: "t-g1",
@@ -235,7 +252,9 @@ describe("the effective-access framing (the user's case)", () => {
           id: "r-g2",
           logicalId: "grant-gh",
           name: "Grant github",
-          identities: [identityRow({ id: "i-g2", agentId: "agent-1" })],
+          identities: [
+            identityRow({ id: "i-g2", profileId: profileOf("agent-1") }),
+          ],
           targets: [
             targetRow({
               id: "t-g2",
@@ -269,7 +288,7 @@ describe("the effective-access framing (the user's case)", () => {
       name: "Approve all gmail",
       action: "allow",
       requireApproval: true,
-      identities: [identityRow({ agentId: "agent-1" })],
+      identities: [identityRow({ profileId: profileOf("agent-1") })],
       targets: [targetRow({ kind: "app", appProvider: "gmail" })],
     });
     armStubs({
@@ -280,7 +299,9 @@ describe("the effective-access framing (the user's case)", () => {
           id: "r-g1",
           logicalId: "grant-gmail",
           name: "Grant gmail",
-          identities: [identityRow({ id: "i-g1", agentId: "agent-1" })],
+          identities: [
+            identityRow({ id: "i-g1", profileId: profileOf("agent-1") }),
+          ],
           targets: [
             targetRow({
               id: "t-g1",
@@ -304,7 +325,7 @@ describe("the effective-access framing (the user's case)", () => {
       logicalId: "block-host",
       name: "Block the API host",
       action: "block",
-      identities: [identityRow({ agentId: "agent-1" })],
+      identities: [identityRow({ profileId: profileOf("agent-1") })],
       targets: [
         targetRow({
           kind: "network",
@@ -321,14 +342,18 @@ describe("the effective-access framing (the user's case)", () => {
           id: "r-s1",
           logicalId: "grant-s1",
           name: "Grant API_KEY",
-          identities: [identityRow({ id: "i-s1", agentId: "agent-1" })],
+          identities: [
+            identityRow({ id: "i-s1", profileId: profileOf("agent-1") }),
+          ],
           targets: [targetRow({ id: "t-s1", kind: "secret", secretId: "s1" })],
         }),
         simRow({
           id: "r-s2",
           logicalId: "grant-s2",
           name: "Grant OTHER",
-          identities: [identityRow({ id: "i-s2", agentId: "agent-1" })],
+          identities: [
+            identityRow({ id: "i-s2", profileId: profileOf("agent-1") }),
+          ],
           targets: [targetRow({ id: "t-s2", kind: "secret", secretId: "s2" })],
         }),
       ],
@@ -358,13 +383,13 @@ describe("the injectable set (inject_select mirror)", () => {
           logicalId: "equip-gmail",
           name: "Gmail",
           source: "equipment",
-          identities: [identityRow({ agentId: "agent-1" })],
+          identities: [identityRow({ profileId: profileOf("agent-1") })],
           targets: [targetRow({ kind: "connection", appConnectionId: "c1" })],
         }),
         simRow({
           logicalId: "grant-gh",
           name: "GitHub for agent-1",
-          identities: [identityRow({ agentId: "agent-1" })],
+          identities: [identityRow({ profileId: profileOf("agent-1") })],
           targets: [targetRow({ kind: "connection", appConnectionId: "c2" })],
         }),
       ],
@@ -420,7 +445,7 @@ describe("the injectable set (inject_select mirror)", () => {
         simRow({
           logicalId: "pool",
           name: "All workspace secrets",
-          identities: [identityRow({ agentId: "agent-1" })],
+          identities: [identityRow({ profileId: profileOf("agent-1") })],
           targets: [targetRow({ kind: "secret", secretScope: "workspace" })],
         }),
       ],
@@ -473,7 +498,7 @@ describe("fencing + redaction", () => {
         simRow({
           logicalId: "evil",
           name: "Names a foreign secret",
-          identities: [identityRow({ agentId: "agent-1" })],
+          identities: [identityRow({ profileId: profileOf("agent-1") })],
           targets: [targetRow({ kind: "secret", secretId: "foreign-secret" })],
         }),
       ],
@@ -481,17 +506,19 @@ describe("fencing + redaction", () => {
     });
     const result = await effectiveCredentials("agent-1", CTX);
     expect(result.secrets).toHaveLength(0);
-    // the resolve carried the org+workspace fence.
+    // the resolve carried the vault fence: the vault's own, and only the
+    // organization's shared with it (none here).
     const resolve = state.calls.filter(
       (c) =>
         c.model === "secret" &&
         (c.args as { where: { id?: unknown } }).where.id,
     )[0];
     expect((resolve?.args as { where: unknown }).where).toEqual({
+      deletedAt: null,
       id: { in: ["foreign-secret"] },
       OR: [
         { workspaceId: "p1" },
-        { organizationId: "org-1", scope: "organization" },
+        { organizationId: "org-1", scope: "organization", id: { in: [] } },
       ],
     });
   });
@@ -505,7 +532,9 @@ describe("fencing + redaction", () => {
       organizationId: "org-1",
       logicalId,
       name,
-      identities: [identityRow({ id: logicalId, agentId: "agent-1" })],
+      identities: [
+        identityRow({ id: logicalId, profileId: profileOf("agent-1") }),
+      ],
       targets: [
         targetRow({ id: logicalId, kind: "connection", appConnectionId: "c1" }),
       ],
@@ -547,7 +576,9 @@ describe("fencing + redaction", () => {
         organizationId: "org-1",
         logicalId: "org-b",
         name: `${BAIT}-2`,
-        identities: [identityRow({ id: "org-b", agentId: "agent-1" })],
+        identities: [
+          identityRow({ id: "org-b", profileId: profileOf("agent-1") }),
+        ],
         targets: [
           targetRow({
             id: "org-b-c",
@@ -563,7 +594,9 @@ describe("fencing + redaction", () => {
         id: "ws-a",
         logicalId: "ws-a",
         name: "Workspace grant A",
-        identities: [identityRow({ id: "ws-a", agentId: "agent-1" })],
+        identities: [
+          identityRow({ id: "ws-a", profileId: profileOf("agent-1") }),
+        ],
         targets: [
           targetRow({
             id: "ws-a-c",
@@ -583,7 +616,9 @@ describe("fencing + redaction", () => {
         id: "ws-b",
         logicalId: "ws-b",
         name: "Workspace grant B",
-        identities: [identityRow({ id: "ws-b", agentId: "agent-1" })],
+        identities: [
+          identityRow({ id: "ws-b", profileId: profileOf("agent-1") }),
+        ],
         targets: [
           targetRow({
             id: "ws-b-c",
@@ -708,7 +743,9 @@ describe("fencing + redaction", () => {
           organizationId: "org-1",
           logicalId: "org-pool",
           name: BAIT,
-          identities: [identityRow({ id: "org-pool", agentId: "agent-1" })],
+          identities: [
+            identityRow({ id: "org-pool", profileId: profileOf("agent-1") }),
+          ],
           targets: [
             targetRow({
               id: "org-pool",
@@ -724,7 +761,9 @@ describe("fencing + redaction", () => {
           id: "ws-a",
           logicalId: "ws-a",
           name: "Workspace grant A",
-          identities: [identityRow({ id: "ws-a", agentId: "agent-1" })],
+          identities: [
+            identityRow({ id: "ws-a", profileId: profileOf("agent-1") }),
+          ],
           targets: [
             targetRow({
               id: "ws-a",
@@ -771,5 +810,51 @@ describe("fencing + redaction", () => {
       scope: "organization",
       rule: { logicalId: "org-a", name: BAIT },
     });
+  });
+});
+
+describe("item permissions on keys that share a host", () => {
+  const KEYS: SecretRow[] = [
+    { id: "s1", name: "KEY_A", hostPattern: "httpbin.org" },
+    { id: "s2", name: "KEY_B", hostPattern: "httpbin.org" },
+  ];
+  const permission = (
+    secretId: string,
+    priority: number,
+    level: "allow" | "ask" | "never",
+  ): SimRuleRow =>
+    simRow({
+      id: `r-${secretId}`,
+      logicalId: `perm-${secretId}`,
+      name: `Permission ${secretId}`,
+      source: "permission",
+      priority,
+      action: level === "never" ? "block" : "allow",
+      requireApproval: level === "ask",
+      identities: [
+        identityRow({ id: `i-${secretId}`, profileId: profileOf("agent-1") }),
+      ],
+      targets: [targetRow({ id: `t-${secretId}`, kind: "secret", secretId })],
+    });
+
+  // The never key is not handed to the agent, so it cannot refuse the
+  // allow key, whichever was written first (the gateway's own law).
+  it.each([
+    ["never written first", 1, 2],
+    ["allow written first", 2, 1],
+  ])("a never sibling does not block an allow key (%s)", async (_, n, a) => {
+    armStubs({
+      agent: { id: "agent-1" },
+      workspaceRows: [
+        permission("s2", n, "never"),
+        permission("s1", a, "allow"),
+      ],
+      ruleSecrets: [KEYS[0]!],
+      hostSecrets: KEYS,
+    });
+    const result = await effectiveCredentials("agent-1", CTX);
+    expect(result.secrets.map((s) => [s.id, s.status])).toEqual([
+      ["s1", "usable"],
+    ]);
   });
 });

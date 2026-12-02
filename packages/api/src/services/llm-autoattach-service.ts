@@ -1,8 +1,8 @@
 import { db } from "@onecli/db";
 import { logger } from "../lib/logger";
-import { LLM_PROVIDER_IDS, isLlmProviderId } from "../llm/registry";
+import { isLlmProviderId } from "../llm/registry";
 import { resolveAgentLlmCredential } from "./llm-credential-service";
-import { setSecretGrant, type GrantScope } from "./grants-service";
+import { attachDefaultSecretGrant, type GrantScope } from "./grants-service";
 import {
   recordAuditEvent,
   AUDIT_ACTIONS,
@@ -11,35 +11,37 @@ import {
 } from "./audit-service";
 
 /**
- * "A new agent can actually run" — the auto-attach.
+ * "The vault's agents can actually run": the LLM key auto-attach.
  *
  * Every agent is rule-selected and fails closed (`injectableSecretWhere`
- * selects NOTHING without grants), which is the right default for arbitrary
- * credentials and the wrong one for the single credential that makes an agent
- * an agent. Without this, creating an agent produced one that 401s at the
- * gateway until someone found the Models tab and attached a key by hand.
+ * selects NOTHING without permissions), which is the right default for
+ * arbitrary credentials and the wrong one for the single credential that makes
+ * an agent an agent. Without this, the first LLM key added to a vault would
+ * reach no agent there until someone allowed it by hand.
  *
  * Its OWN module rather than a corner of `grants-service` for the same reason
  * `injectable-secrets` is: this is a POLICY about who should hold a key,
  * composed from the grant writer and the credential resolver, while
  * `grants-service` is the mechanism that executes an already-made decision.
- * Keeping the policy out of the mechanism is also what stops the two
- * creation surfaces (the /v1 routes and the web server actions) from growing
- * separate copies of it.
+ * Keeping the policy out of the mechanism is also what stops the creation
+ * surfaces from growing separate copies of it.
  *
- * Two laws hold across both directions:
+ * Two laws hold:
  *  - **Typed LLM keys only.** Connections and custom secrets are never
- *    granted automatically: a workspace's new ones are on for no agent, and
- *    one connected from an agent's context is on for that agent alone
+ *    granted automatically: a vault's new ones are on for no agent, and
+ *    one connected from an agent's context is on for that agent's vault
  *    (`agent-connect-grant-service`). LLM keys are the exception because one
  *    is what an agent RUNS on: granting a second key re-points the agent's
- *    provider and respawns its sandbox.
+ *    provider.
  *  - **Widen only into emptiness.** Nothing here ever re-points an agent
  *    someone deliberately configured; it only turns "cannot run" into
- *    "can run".
+ *    "can run". In a vault a key's permission is shared by every agent
+ *    there, so a level someone set on a key (never, ask, or switched off)
+ *    is never written over (`attachDefaultSecretGrant`). Where the key has
+ *    no permission yet, the attach allows it for every agent on the vault.
  *
- * Best-effort by contract, and that is deliberate: creating an agent or a key
- * must never fail because a convenience grant did. Callers get back what
+ * Best-effort by contract, and that is deliberate: creating a key must never
+ * fail because a convenience grant did. Callers get back what
  * actually happened so the UI can say so rather than guess.
  */
 
@@ -116,55 +118,6 @@ export const auditAutoGrants = async (
 };
 
 /**
- * Attach every LLM key the workspace already has to a NEWLY CREATED agent.
- *
- * Idempotent per key (`setSecretGrant` writes nothing when the desired stack
- * already exists), so re-running it — or re-creating an identifier — is free.
- * An empty result is the honest signal that the workspace has no key yet, and
- * the dashboard turns it into a guided "add one now" instead of a silent dead
- * agent.
- */
-export const autoAttachLlmKeys = async (
-  workspaceId: string,
-  agentId: string,
-  userId: string | null,
-): Promise<{ secretIds: string[] }> => {
-  const scope = await autoAttachScope(workspaceId);
-  if (!scope) return { secretIds: [] };
-
-  const keys = await db.secret.findMany({
-    where: { ...poolWhere(scope), type: { in: LLM_PROVIDER_IDS } },
-    select: { id: true },
-    orderBy: { createdAt: "asc" },
-  });
-  const secretIds: string[] = [];
-  // SEQUENTIAL on purpose, here and below: `setSecretGrant` takes the
-  // per-scope advisory lock and republishes the whole draft rule set, so
-  // running these concurrently would serialize on the lock anyway — and race
-  // to publish. The counts are small (the LLM keys of one workspace).
-  for (const key of keys) {
-    try {
-      await setSecretGrant(scope, agentId, key.id, userId);
-      secretIds.push(key.id);
-    } catch (err) {
-      // One unattachable key must not cost the others, nor the agent — but a
-      // silent swallow would make "my agent still cannot run" undiagnosable.
-      log.warn(
-        { err, agentId, secretId: key.id },
-        "auto-attach of LLM key failed",
-      );
-    }
-  }
-  if (secretIds.length > 0) {
-    await auditAutoGrants(scope, userId, "llm-autoattach", {
-      agentId,
-      secretIds,
-    });
-  }
-  return { secretIds };
-};
-
-/**
  * The mirror, for the other order of events: the key arrives AFTER the agents
  * do (the common first run — create an agent, discover it has no key, add
  * one).
@@ -176,6 +129,12 @@ export const autoAttachLlmKeys = async (
  * prevent: an agent the dashboard calls ready that the gateway 401s. Adding a
  * second key therefore widens nothing, and a deliberate per-agent choice is
  * never overridden.
+ *
+ * The result, and the audit row, name EVERY agent that held no key before
+ * and holds this one after. In a vault one write allows the key for every
+ * agent there, so the agents after the first gain it without a write of
+ * their own, and are named all the same. The agents are read oldest first
+ * (then by id), so the list has one order.
  */
 export const attachLlmKeyToKeylessAgents = async (
   workspaceId: string,
@@ -186,7 +145,7 @@ export const attachLlmKeyToKeylessAgents = async (
   if (!scope) return { agentIds: [] };
 
   const secret = await db.secret.findFirst({
-    where: { id: secretId, ...poolWhere(scope) },
+    where: { deletedAt: null, id: secretId, ...poolWhere(scope) },
     select: { id: true, type: true },
   });
   if (!secret || !isLlmProviderId(secret.type)) return { agentIds: [] };
@@ -194,25 +153,43 @@ export const attachLlmKeyToKeylessAgents = async (
   const agents = await db.agent.findMany({
     where: { workspaceId: scope.workspaceId },
     select: { id: true, workspaceId: true },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
   });
-  const agentIds: string[] = [];
+  // Who can reach no key before anything is written. Only these are
+  // touched, and only these are ever reported.
+  const keyless: typeof agents = [];
   for (const agent of agents) {
     try {
+      if (!(await resolveAgentLlmCredential(agent, scope.organizationId))) {
+        keyless.push(agent);
+      }
+    } catch (err) {
+      log.warn(
+        { err, agentId: agent.id, secretId: secret.id },
+        "auto-attach of new LLM key to keyless agent failed",
+      );
+    }
+  }
+  const agentIds: string[] = [];
+  for (const agent of keyless) {
+    try {
+      // Asked again: in a vault an earlier agent's write has already given
+      // this one the key. It gained it in this run, so it is named.
       const current = await resolveAgentLlmCredential(
         agent,
         scope.organizationId,
       );
-      // The platform trial credential must NOT count as "has a key" here.
-      // Today this arm is defense: the key being attached is already in the
-      // pool, which makes the trial ineligible, so `current` can't be the
-      // platform credential in this loop. But if the eligibility rule ever
-      // loosens, skipping the attach would strand the agent — running on
-      // trial credit until the real key's presence turns the trial off, then
-      // holding no credential at all. Pinned so that change can't ship this
-      // bug silently.
-      if (current && current.scope !== "platform") continue;
-      await setSecretGrant(scope, agent.id, secret.id, userId);
-      agentIds.push(agent.id);
+      if (current) {
+        if (current.secretId === secret.id) agentIds.push(agent.id);
+        continue;
+      }
+      const { held } = await attachDefaultSecretGrant(
+        scope,
+        agent.id,
+        secret.id,
+        userId,
+      );
+      if (held) agentIds.push(agent.id);
     } catch (err) {
       // Best-effort: one agent's failure must not cost the key's creation.
       log.warn(

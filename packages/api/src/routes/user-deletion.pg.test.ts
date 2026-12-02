@@ -6,8 +6,8 @@ import { proofDatabaseUrl } from "../testing/pg-proof.js";
  * Deleting an account over the REAL HTTP surface against REAL PostgreSQL.
  *
  * The mocked suites prove the plan and the ordering. What only real rows can
- * prove is the foreign-key path: `users` has RESTRICT children (`api_keys`,
- * `audit_logs`, `invitations.invited_by_id`, `user_provisions`), and the whole
+ * prove is the foreign-key path: `users` has RESTRICT children (`audit_logs`,
+ * `invitations.invited_by_user_id`, `vaults.personal_user_id`), and the whole
  * point of the feature is to make `DELETE /v1/user` reachable for a user who
  * used the product — an admin who sent an invitation, say — not just for a
  * pristine row. A teardown that forgets one of those children looks perfect
@@ -32,7 +32,6 @@ type Db = typeof import("@onecli/db").db;
 
 let db: Db;
 let app: Awaited<ReturnType<typeof import("../app.js").createApiApp>>;
-let createInvitation: typeof import("../services/invitation-service.js").createInvitation;
 let bootstrapOrganization: typeof import("../services/organization-service.js").bootstrapOrganization;
 
 const P = "acctproof-";
@@ -46,16 +45,20 @@ const as = (who: string) => ({ headers: { "x-test-user": who } });
 describe.skipIf(!PROOF_URL)("DELETE /v1/user (real PostgreSQL)", () => {
   beforeAll(async () => {
     process.env.DATABASE_URL = PROOF_URL;
-    process.env.NEXT_PUBLIC_EDITION = "onprem";
+    (await import("../testing/build-capabilities")).installTestCapabilities(
+      false,
+    );
     process.env.SECRET_ENCRYPTION_KEY =
       "7eeHVTcHkPw4rfI6wb0LSZje0mKDphzuz8QLocq0Egw=";
     process.env.OAUTH_STATE_SECRET = "proof-oauth-state-secret";
 
     ({ db } = await import("@onecli/db"));
     const { createApiApp } = await import("../app.js");
-    ({ createInvitation } = await import("../services/invitation-service.js"));
     ({ bootstrapOrganization } =
       await import("../services/organization-service.js"));
+
+    // No access check is installed: who inherits a leaving person's rows is
+    // answered by the default, as on a build with no check of its own.
 
     // A session provider driven by a header the test controls (the
     // invitation proof's precedent): the id is the externalAuthId, exactly
@@ -91,15 +94,6 @@ describe.skipIf(!PROOF_URL)("DELETE /v1/user (real PostgreSQL)", () => {
     });
     const workspaceIds = workspaces.map((w) => w.id);
     await db.agent.deleteMany({ where: { workspaceId: { in: workspaceIds } } });
-    await db.apiKey.deleteMany({
-      where: {
-        OR: [
-          { workspaceId: { in: workspaceIds } },
-          { organizationId: { in: orgIds } },
-          { userId: { in: userIds } },
-        ],
-      },
-    });
     await db.policyRuleV2.deleteMany({
       where: {
         OR: [
@@ -140,7 +134,7 @@ describe.skipIf(!PROOF_URL)("DELETE /v1/user (real PostgreSQL)", () => {
       });
     }
     // A shared org the OWNER owns, where the LEAVER is an admin who did
-    // real work: sent an invitation (invited_by_id → users, RESTRICT).
+    // real work: sent an invitation (invited_by_user_id → users, RESTRICT).
     await db.organization.create({
       data: { id: SHARED_ORG, name: "Shared", slug: SHARED_ORG },
     });
@@ -160,12 +154,18 @@ describe.skipIf(!PROOF_URL)("DELETE /v1/user (real PostgreSQL)", () => {
         },
       ],
     });
-    await createInvitation({
-      organizationId: SHARED_ORG,
-      email: `${P}newcomer@example.com`,
-      role: "member",
-      invitedById: LEAVER,
-      invitedByEmail: email(LEAVER),
+    // The row an invite leaves, written by hand: the service that makes one
+    // is not in every build, and deletion only reads who authored the row.
+    await db.invitation.create({
+      data: {
+        organizationId: SHARED_ORG,
+        email: `${P}newcomer@example.com`,
+        role: "member",
+        tokenHash: `${P}hash`,
+        invitedById: LEAVER,
+        invitedByEmail: email(LEAVER),
+        expiresAt: new Date(Date.now() + 7 * 86_400_000),
+      },
     });
   });
 
@@ -176,7 +176,7 @@ describe.skipIf(!PROOF_URL)("DELETE /v1/user (real PostgreSQL)", () => {
 
   it("deletes a user who owns a solo org, left a shared org, and sent an invitation there", async () => {
     // The self-host default: the leaver also owns a personal org with a
-    // default workspace and an API key (api_keys.user_id → users, RESTRICT).
+    // personal vault (vaults.personal_user_id → users, RESTRICT).
     const { organization: solo } = await bootstrapOrganization(
       LEAVER,
       email(LEAVER),

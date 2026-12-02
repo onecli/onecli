@@ -4,8 +4,10 @@ import { connect as netConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { assertEdition, gatewayBinary } from "./binary.js";
+import { assertEdition, gatewayBinary, gatewayTarget } from "./binary.js";
+import { E2E_PEPPER } from "./credentials.js";
 import { secretEncryptionKey, type E2EConfig } from "./env.js";
+import { localHeader, plainGet, rawExchange } from "./proxy-protocol.js";
 
 /** How a gateway process ended, as observed from outside. */
 export interface GatewayExit {
@@ -69,8 +71,12 @@ export interface GatewayOptions {
   readonly dataDir?: string;
   /** Additional or overriding environment for this instance. */
   readonly env?: Readonly<Record<string, string>>;
-  /** The edition the boot line must report (default Onprem — the suite's
-   * standard enterprise lane; the cloud lane starts Cloud gateways). */
+  /** Variables to leave out of the child's environment entirely, after
+   * `env` is applied. For a variable whose absence means something other
+   * than a blank value (`SECRET_ENCRYPTION_KEY`), and for a gateway that
+   * must run with no pepper at all (`CREDENTIAL_PEPPER_SECRET`). */
+  readonly unsetEnv?: readonly string[];
+  /** The edition the boot line must report (default Onprem). */
   readonly expectedEdition?: "Cloud" | "Onprem";
 }
 
@@ -149,6 +155,27 @@ const messageIs =
 const STARTUP_TIMEOUT_MS = 30_000;
 
 /**
+ * One look at `/healthz`. A gateway that requires a PROXY protocol header
+ * closes a connection without one unanswered, so the look then goes on a
+ * raw socket behind a LOCAL header, as a load balancer's own check does.
+ */
+const healthz = async (
+  origin: string,
+  port: number,
+  proxyProtocol: string | undefined,
+): Promise<{ status: number }> => {
+  if (proxyProtocol?.toLowerCase() !== "required")
+    return fetch(`${origin}/healthz`);
+  const { reply } = await rawExchange(
+    port,
+    Buffer.concat([localHeader(), plainGet("/healthz")]),
+    2_000,
+  );
+  const status = Number.parseInt(reply.slice(9, 12), 10);
+  return { status: Number.isInteger(status) ? status : 0 };
+};
+
+/**
  * Poll until the gateway's listener refuses new TCP connections.
  *
  * Raw `net.connect`, no bytes written: `throughProxy`/`connectThroughProxy`
@@ -212,31 +239,33 @@ export const startGateway = async (
     opts.dataDir ?? mkdtempSync(join(tmpdir(), "onecli-gateway-e2e-"));
 
   // An explicit environment, never a `process.env` spread: a developer's local
-  // REDIS_PASSWORD or DATABASE_URL would otherwise silently change what is
+  // SHARED_STORE_URL or DATABASE_URL would otherwise silently change what is
   // under test.
   const env: Record<string, string> = {
     PATH: process.env.PATH ?? "",
     HOME: process.env.HOME ?? "",
-    // The binary is edition-less; the suite defaults to the ENTERPRISE
-    // edition — an entitled self-host (`EDITION=onprem` +
-    // `ENTERPRISE_ENABLED=true`), the canonical licensed deployment — so the
-    // runtime switch must reach the child (assertEdition guards it did; the
-    // unlicensed and cloud lanes override per test).
-    EDITION: "onprem",
-    ENTERPRISE_ENABLED: "true",
+    // Both binaries are edition-less; the runtime env selects behavior. This
+    // env names no edition, so both run the self-host default, and
+    // assertEdition proves it. The public target is a plain self-host on the
+    // in-memory stores. The private target is the build with the private
+    // features, run as a self-host with them all on and the shared stores,
+    // named by the one shared-store URL.
     DATABASE_URL: databaseUrl,
-    // The licensed HA stores: multi-instance operation is an entitled
-    // feature, and this lane is entitled — so it runs the Redis-backed cache
-    // and approval stores, not the in-memory fallback. (The unlicensed lane
-    // overrides REDIS_HOST to empty and runs in-memory.)
-    REDIS_HOST: config.redisHost,
-    REDIS_PORT: config.redisPort,
-    // The self-host default is plain TCP; a plain container speaks TCP.
-    REDIS_TLS: "false",
+    ...(gatewayTarget() === "private"
+      ? {
+          // A plain container speaks plain TCP.
+          SHARED_STORE_URL: `redis://${config.sharedStoreHost ?? ""}:${config.sharedStorePort}`,
+        }
+      : {}),
     // Local AES-256-GCM — the self-host crypto backend. The fixtures encrypt
     // with the same key (vitest pins it), which is what keeps the TS→Rust
     // 3-part format a real cross-language assertion.
     SECRET_ENCRYPTION_KEY: secretEncryptionKey(),
+    // The pepper every hashed credential of the fixtures is made with. An
+    // old key is stored only as its hash, so a gateway with no pepper finds
+    // none of the fixture keys. A test of that gateway leaves it out with
+    // `unsetEnv`, or passes a blank or short value in `env`.
+    CREDENTIAL_PEPPER_SECRET: E2E_PEPPER,
     // Host-scoped, matched against the port-stripped host — narrower than the
     // global GATEWAY_DANGER_ACCEPT_INVALID_CERTS, so only the stub is exempt.
     GATEWAY_SKIP_VERIFY_HOSTS: "127.0.0.1",
@@ -250,6 +279,7 @@ export const startGateway = async (
     RUST_LOG: process.env.GATEWAY_E2E_RUST_LOG ?? "info",
     ...opts.env,
   };
+  for (const name of opts.unsetEnv ?? []) delete env[name];
 
   // stdin is deliberately closed; stdout/stderr are piped so the child's own
   // account of a failure can be attached to the assertion.
@@ -351,7 +381,7 @@ export const startGateway = async (
       );
     }
     try {
-      const res = await fetch(`${origin}/healthz`);
+      const res = await healthz(origin, port, env.GATEWAY_PROXY_PROTOCOL);
       if (res.status === 200) {
         return {
           port,

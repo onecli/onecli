@@ -13,6 +13,7 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readApiSurfacePrefixes } from "./lib/api-surface.mjs";
 
 const REPO = fileURLToPath(new URL("..", import.meta.url));
 const read = (rel) => readFileSync(join(REPO, rel), "utf8");
@@ -71,8 +72,8 @@ const caddyPathMatches = (pattern, path) =>
     ? path.startsWith(pattern.slice(0, -1))
     : path === pattern;
 
-const caddyUpstream = (prefix) => {
-  const block = CADDY.match(
+const caddyUpstream = (prefix, caddy = CADDY) => {
+  const block = caddy.match(
     new RegExp(
       `handle(?:_path)?\\s+${prefix.replace(/[/*]/g, "\\$&")}\\s*\\{\\s*reverse_proxy\\s+127\\.0\\.0\\.1:(\\d+)`,
     ),
@@ -192,31 +193,51 @@ test("nginx: X-Forwarded-For is overwritten, never appended", () => {
 // Every outer-root surface the api-server mounts must be routed to it.
 
 const apiMounts = () => {
-  const mounts = new Set(["/v1"]); // apiApp's basePath
+  // Each API version prefix (`API_SURFACE_PREFIXES`, what createApiApp mounts).
+  const mounts = new Set(readApiSurfacePrefixes(REPO));
   for (const m of API_SERVER.matchAll(/app\.route\("(\/[^"]+)"/g))
     mounts.add(m[1]);
   if (/BETTER_AUTH_BASE_PATH\}\/\*/.test(API_SERVER)) mounts.add("/auth");
+  mounts.delete("/");
   return [...mounts];
+};
+
+// The mounts a pair of configs fails to send to the api, as messages.
+const unroutedMounts = (caddy, nginx, mounts) => {
+  const missing = [];
+  for (const mount of mounts) {
+    if (caddyUpstream(`${mount}/*`, caddy) !== API)
+      missing.push(`Caddy does not route ${mount}/* to the api`);
+    const nginxRoute = new RegExp(
+      `location ${mount.replace(/\//g, "\\/")}\\/ \\{ proxy_pass http://127\\.0\\.0\\.1:${API};`,
+    );
+    if (!nginxRoute.test(nginx))
+      missing.push(`nginx does not route ${mount}/ to the api`);
+  }
+  return missing;
 };
 
 test("both configs route every api-server mount to the api", () => {
   const mounts = apiMounts();
-  assert.ok(
-    mounts.includes("/scim/v2"),
-    "expected the SCIM mount in apps/api-server/src/app.ts",
-  );
-  for (const mount of mounts) {
-    assert.equal(
-      caddyUpstream(`${mount}/*`),
-      API,
-      `Caddy does not route ${mount}/* to the api`,
-    );
-    assert.match(
-      NGINX,
-      new RegExp(
-        `location ${mount.replace(/\//g, "\\/")}\\/ \\{ proxy_pass http://127\\.0\\.0\\.1:${API};`,
-      ),
-      `nginx does not route ${mount}/ to the api`,
-    );
+  // Positive controls: the better-auth surface and both API versions.
+  for (const expected of ["/auth", "/v1", "/v2"]) {
+    assert.ok(mounts.includes(expected), `expected the ${expected} mount`);
   }
+  assert.deepEqual(unroutedMounts(CADDY, NGINX, mounts), []);
+});
+
+test("positive control: a config without /v2 fails the route check", () => {
+  const caddy = CADDY.replace(
+    /\n\s*handle \/v2\/\* \{\s*reverse_proxy[^\n]*\n\s*\}/,
+    "",
+  );
+  const nginx = NGINX.replace(/\n\s*location \/v2\/ \{[^\n]*\}/, "");
+  assert.notEqual(caddy, CADDY);
+  assert.notEqual(nginx, NGINX);
+  assert.deepEqual(unroutedMounts(caddy, NGINX, apiMounts()), [
+    "Caddy does not route /v2/* to the api",
+  ]);
+  assert.deepEqual(unroutedMounts(CADDY, nginx, apiMounts()), [
+    "nginx does not route /v2/ to the api",
+  ]);
 });

@@ -5,7 +5,7 @@ import type { AppPermissionDefinition } from "./types";
 // fail-closed body classifier discriminates them: read rows match only
 // provably pure query documents; write rows govern everything else. Within a
 // kind the tools remain aliases of the same endpoint (allowing one read tool
-// allows all reads) - per-field granularity is not modeled.
+// allows all reads) - per-field detail is not modeled.
 export const linearPermissions: AppPermissionDefinition = {
   provider: "linear",
   unlistedReads: "allow",

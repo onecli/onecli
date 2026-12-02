@@ -1,22 +1,21 @@
 //! Request telemetry.
 //!
 //! Combines the sinks in one background flush loop:
-//! 1. **Postgres** batch INSERT — request audit log (every edition)
-//! 2. **PostHog** batch analytics — fire-and-forget event capture,
-//!    self-disabled unless both `POSTHOG_API_KEY` and `POSTHOG_HOST` are set
-//! 3. **Redis** daily credit counters — for billing usage display (2xx only);
+//! 1. **Postgres** batch INSERT: request audit log (every build)
+//! 2. **Product analytics** batch capture: fire-and-forget, off unless the
+//!    build passes an [`Analytics`] destination with both a key and a host
+//! 3. **Redis** daily credit counters, for the usage display (2xx only);
 //!    on an OSS deployment without Redis these land in the in-memory cache
-//! 4. **Budget spend** — metered charges persisted via the budget module
 //!
 //! Zero latency impact on the request path: events are buffered in a channel
 //! and flushed every 5 seconds or when the buffer reaches 500 events.
 //!
 //! The [`core`] submodule holds the event types, the channel, and the flush
-//! plumbing shared with the budget meter; this crate owns the sinks.
+//! plumbing the request hooks share; this crate owns the sinks.
 
 pub mod core;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use futures_util::{stream, StreamExt};
@@ -26,10 +25,11 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::core::{
-    collect_batch, extract_columns, CHANNEL_CAPACITY, DESTINATION_GUARD_RULE_NAME,
-    FLUSH_BATCH_SIZE, SENDER,
+    collect_batch, extract_columns, CHANNEL_CAPACITY, CLEARTEXT_GUARD_RULE_NAME,
+    DESTINATION_GUARD_RULE_NAME, FLUSH_BATCH_SIZE, SENDER,
 };
 use cache::CacheStore;
+use common::item_ref::ItemKind;
 
 // Re-export shared types for consumer code
 pub use crate::core::{on_request, RequestEvent};
@@ -43,21 +43,27 @@ fn is_llm_provider(provider: &str) -> bool {
     ) || policy::is_llm_host(provider)
 }
 
-/// Whether an event is written to `request_logs`, per edition. Cloud
-/// additionally logs un-injected, allowed LLM-provider traffic (token usage /
-/// spend visibility); onprem keeps its historical, narrower audit — injected
-/// or non-allowed requests only — so the merged module never writes rows a
-/// self-hosted deployment did not log before. Takes `Edition` as a parameter
-/// so both arms are table-tested (`edition()` is read only at the call site).
-fn keeps_event(e: &RequestEvent, edition: common::edition::Edition) -> bool {
+/// Whether an event is written to `request_logs`. Injected or non-allowed
+/// requests always are. With `keeps_model_calls`, so is un-injected, allowed
+/// traffic to a model provider (token usage and spend visibility); without
+/// it the audit stays the narrower one, so a deployment that did not log
+/// those rows before never starts to. The answer is a parameter so both
+/// arms are table-tested.
+fn keeps_event(e: &RequestEvent, keeps_model_calls: bool) -> bool {
     e.injected
         || !matches!(e.decision, crate::core::RequestDecision::Allowed)
-        || (edition == common::edition::Edition::Cloud && is_llm_provider(&e.provider))
+        || (keeps_model_calls && is_llm_provider(&e.provider))
 }
 
-async fn insert_batch(pool: &PgPool, events: &[RequestEvent]) -> Result<(), sqlx::Error> {
-    let edition = common::edition::edition();
-    let injected: Vec<&RequestEvent> = events.iter().filter(|e| keeps_event(e, edition)).collect();
+async fn insert_batch(
+    pool: &PgPool,
+    events: &[RequestEvent],
+    keeps_model_calls: bool,
+) -> Result<(), sqlx::Error> {
+    let injected: Vec<&RequestEvent> = events
+        .iter()
+        .filter(|e| keeps_event(e, keeps_model_calls))
+        .collect();
     if injected.is_empty() {
         return Ok(());
     }
@@ -66,10 +72,10 @@ async fn insert_batch(pool: &PgPool, events: &[RequestEvent]) -> Result<(), sqlx
         injected.iter().map(|e| serialize_extra_data(e)).collect();
 
     sqlx::query(
-        "INSERT INTO request_logs (id, workspace_id, agent_id, method, host, path, provider, status, latency_ms, injection_count, extra_data, matched_rule_logical_id)
-         SELECT id, workspace_id, agent_id, method, host, path, provider, status, latency_ms, injection_count, ed::jsonb, matched_rule_logical_id
-         FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::int4[], $9::int4[], $10::int4[], $11::text[], $12::text[])
-         AS t(id, workspace_id, agent_id, method, host, path, provider, status, latency_ms, injection_count, ed, matched_rule_logical_id)",
+        "INSERT INTO request_logs (id, vault_id, agent_id, method, host, path, provider, status, latency_ms, injection_count, extra_data, matched_rule_logical_id, item_ids, credential_id, decision)
+         SELECT id, vault_id, agent_id, method, host, path, provider, status, latency_ms, injection_count, ed::jsonb, matched_rule_logical_id, item_ids::text[], credential_id, decision
+         FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::int4[], $9::int4[], $10::int4[], $11::text[], $12::text[], $13::text[], $14::text[], $15::text[])
+         AS t(id, vault_id, agent_id, method, host, path, provider, status, latency_ms, injection_count, ed, matched_rule_logical_id, item_ids, credential_id, decision)",
     )
     .bind(&c.ids)
     .bind(&c.workspace_ids)
@@ -83,10 +89,79 @@ async fn insert_batch(pool: &PgPool, events: &[RequestEvent]) -> Result<(), sqlx
     .bind(&c.injections)
     .bind(&extra_data)
     .bind(&c.matched_rule_logical_ids)
+    .bind(&c.item_ids)
+    .bind(&c.credential_ids)
+    .bind(&c.decisions)
     .execute(pool)
     .await?;
 
     Ok(())
+}
+
+/// The `(id, kind, organization)` of every item a flush window used, once
+/// each. Pure so the dedup is unit-testable.
+fn used_items(events: &[RequestEvent]) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut seen: HashSet<(&str, ItemKind, &str)> = HashSet::new();
+    let mut order: Vec<(&str, ItemKind, &str)> = Vec::new();
+    for event in events {
+        for item in &event.item_refs {
+            let key = (item.id.as_str(), item.kind, event.org_id.as_str());
+            if seen.insert(key) {
+                order.push(key);
+            }
+        }
+    }
+    let seen = order;
+    let kind = |k: ItemKind| match k {
+        ItemKind::Secret => "secret",
+        ItemKind::AppConnection => "app_connection",
+    };
+    (
+        seen.iter().map(|(id, _, _)| (*id).to_string()).collect(),
+        seen.iter().map(|(_, k, _)| kind(*k).to_string()).collect(),
+        seen.iter().map(|(_, _, org)| (*org).to_string()).collect(),
+    )
+}
+
+/// Stamp `last_used_at` on the items a flush window used, at most once per
+/// item per hour: one statement per flush, whatever the window holds. Each
+/// id is fenced by the organization of the request that used it, so an id
+/// can never touch another organization's row. Returns the rows written.
+async fn touch_last_used(pool: &PgPool, events: &[RequestEvent]) -> Result<u64, sqlx::Error> {
+    let (ids, kinds, orgs) = used_items(events);
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let (written,): (i64,) = sqlx::query_as(
+        r#"WITH used AS (
+             SELECT DISTINCT id, kind, org FROM UNNEST($1::text[], $2::text[], $3::text[]) AS t(id, kind, org)
+           ), s AS (
+             UPDATE secrets s SET last_used_at = now()
+             FROM used u
+             WHERE u.kind = 'secret' AND s.id = u.id
+               AND (s.last_used_at IS NULL OR s.last_used_at < now() - interval '1 hour')
+               AND (s.organization_id = u.org
+                    OR EXISTS (SELECT 1 FROM vaults w
+                               WHERE w.id = s.vault_id AND w.organization_id = u.org))
+             RETURNING s.id
+           ), c AS (
+             UPDATE app_connections c SET last_used_at = now()
+             FROM used u
+             WHERE u.kind = 'app_connection' AND c.id = u.id
+               AND (c.last_used_at IS NULL OR c.last_used_at < now() - interval '1 hour')
+               AND (c.organization_id = u.org
+                    OR EXISTS (SELECT 1 FROM vaults w
+                               WHERE w.id = c.vault_id AND w.organization_id = u.org))
+             RETURNING c.id
+           )
+           SELECT (SELECT count(*) FROM s) + (SELECT count(*) FROM c)"#,
+    )
+    .bind(&ids)
+    .bind(&kinds)
+    .bind(&orgs)
+    .fetch_one(pool)
+    .await?;
+    Ok(u64::try_from(written).unwrap_or(0))
 }
 
 async fn update_batch(pool: &PgPool, events: &[RequestEvent]) {
@@ -95,16 +170,24 @@ async fn update_batch(pool: &PgPool, events: &[RequestEvent]) {
             continue;
         };
         let extra = serialize_extra_data(event).unwrap_or_else(|| "{}".to_string());
+        // The resolution sets the final decision word too (an approval row
+        // stays `approval`). An approved request injects only after the
+        // pending row was written, so its items arrive here.
         if let Err(e) = sqlx::query(
             "UPDATE request_logs \
              SET status = $1, latency_ms = $2, \
-                 extra_data = COALESCE(extra_data, '{}'::jsonb) || $3::jsonb \
+                 extra_data = COALESCE(extra_data, '{}'::jsonb) || $3::jsonb, \
+                 decision = $5, \
+                 item_ids = CASE WHEN cardinality($6::text[]) > 0 \
+                                 THEN $6::text[] ELSE item_ids END \
              WHERE id = $4",
         )
         .bind(event.status as i32)
         .bind(event.latency_ms as i32)
         .bind(&extra)
         .bind(log_id)
+        .bind(event.decision.column())
+        .bind(crate::core::pg_text_array(&event.item_refs))
         .execute(pool)
         .await
         {
@@ -120,9 +203,14 @@ fn serialize_extra_data(event: &RequestEvent) -> Option<String> {
     let has_label = event.connection_label.is_some();
     // A rule-decided ALLOW carries no decision label but still needs its
     // matched-rule name recorded (prod byte-compat: only fires when Some,
-    // which requires the v2 engine — flag-gated — to have decided).
+    // which requires the flag-gated v2 engine to have decided).
     let has_matched = event.matched_rule.is_some();
-    if !has_decision && !has_label && !has_matched && event.statement.is_none() {
+    if !has_decision
+        && !has_label
+        && !has_matched
+        && event.statement.is_none()
+        && !event.credential_unavailable
+    {
         return None;
     }
     let mut obj = serde_json::json!({});
@@ -171,16 +259,6 @@ fn serialize_extra_data(event: &RequestEvent) -> Option<String> {
             obj["resolved_at"] = serde_json::json!(resolved_at);
             obj["approved_by"] = serde_json::json!(approved_by);
         }
-        // Its own key, never `approval_id`: that one names the single row a
-        // card settles from, and this request had no card of its own.
-        RequestDecision::ApprovedBySimilar {
-            ref approval_id,
-            ref approved_by,
-        } => {
-            obj["decision"] = serde_json::json!("approval_approved");
-            obj["approved_via_similar"] = serde_json::json!(approval_id);
-            obj["approved_by"] = serde_json::json!(approved_by);
-        }
         RequestDecision::BlockedByDefaultPolicy => {
             obj["decision"] = serde_json::json!("blocked_by_default_policy");
         }
@@ -194,6 +272,12 @@ fn serialize_extra_data(event: &RequestEvent) -> Option<String> {
         RequestDecision::DestinationRefused => {
             obj["decision"] = serde_json::json!("blocked");
             obj["blocked_by_rule"] = serde_json::json!(DESTINATION_GUARD_RULE_NAME);
+        }
+        // A block by fixed behavior too: the label names no item, so
+        // the row says why without saying which credential was held back.
+        RequestDecision::CleartextRefused => {
+            obj["decision"] = serde_json::json!("blocked");
+            obj["blocked_by_rule"] = serde_json::json!(CLEARTEXT_GUARD_RULE_NAME);
         }
         // The tunnel's one row: the feed renders the decision, the byte counts
         // are what an operator has instead of a URL and a body.
@@ -212,14 +296,19 @@ fn serialize_extra_data(event: &RequestEvent) -> Option<String> {
     }
     // The display name + scope beside the typed column (the name survives rule
     // deletion; the logical id survives republishes; the scope lets the API
-    // read side redact ORG rule names for non-admin viewers — the reflections'
-    // redaction contract).
+    // read side redact ORG rule names for non-admin viewers, per the
+    // reflections' redaction contract).
     if let Some(ref matched) = event.matched_rule {
         obj["matched_rule_name"] = serde_json::json!(matched.name);
         obj["matched_rule_scope"] = serde_json::json!(matched.scope);
     }
     if let Some(ref statement) = event.statement {
         obj["statement"] = serde_json::json!(statement);
+    }
+    // Decision detail beside the `decision` column, whose words stay as they
+    // are: a granted secret was skipped. A flag only, never which or why.
+    if event.credential_unavailable {
+        obj["credential_unavailable"] = serde_json::json!(true);
     }
     Some(obj.to_string())
 }
@@ -235,16 +324,32 @@ struct FlushContext {
     environment: String,
     version: String,
     http_client: reqwest::Client,
+    keeps_model_calls: bool,
+}
+
+/// Where product analytics go: a batch endpoint's host and its project key.
+/// The build that carries a destination reads it from its own settings.
+#[derive(Debug, Clone, Default)]
+pub struct Analytics {
+    pub api_key: String,
+    pub host: String,
 }
 
 /// Initialize the telemetry background flush task.
-/// Must be called once at startup from `main()`.
-pub fn init(pool: PgPool, cache: Arc<dyn CacheStore>) {
-    // No baked-in defaults: both come from the deployment env, and PostHog
-    // stays self-disabled unless BOTH are
-    // present — an API key with nowhere to send it is still off.
-    let api_key = std::env::var("POSTHOG_API_KEY").unwrap_or_default();
-    let api_host = std::env::var("POSTHOG_HOST").unwrap_or_default();
+/// Must be called once at startup from `main()`. `keeps_model_calls`: also
+/// log un-injected, allowed calls to model providers (see `keeps_event`).
+pub fn init(
+    pool: PgPool,
+    cache: Arc<dyn CacheStore>,
+    analytics: Option<Analytics>,
+    keeps_model_calls: bool,
+) {
+    // No baked-in defaults: analytics stay off unless BOTH a key and a host
+    // are present. An API key with nowhere to send it is still off.
+    let Analytics {
+        api_key,
+        host: api_host,
+    } = analytics.unwrap_or_default();
     let api_key = if api_host.is_empty() {
         String::new()
     } else {
@@ -265,10 +370,11 @@ pub fn init(pool: PgPool, cache: Arc<dyn CacheStore>) {
         environment,
         version,
         http_client: reqwest::Client::new(),
+        keeps_model_calls,
     };
 
     crate::core::spawn_flush_loop(flush_loop(rx, ctx));
-    info!("telemetry initialized (postgres + posthog + redis)");
+    info!("telemetry initialized");
 }
 
 async fn flush_loop(mut rx: mpsc::Receiver<RequestEvent>, ctx: FlushContext) {
@@ -296,7 +402,7 @@ async fn flush_loop(mut rx: mpsc::Receiver<RequestEvent>, ctx: FlushContext) {
         }
 
         // 1a. Postgres batch INSERT (regular events)
-        if let Err(e) = insert_batch(&ctx.pool, &regular).await {
+        if let Err(e) = insert_batch(&ctx.pool, &regular, ctx.keeps_model_calls).await {
             warn!(count = regular.len(), error = %e, "telemetry postgres batch failed");
         }
 
@@ -309,6 +415,11 @@ async fn flush_loop(mut rx: mpsc::Receiver<RequestEvent>, ctx: FlushContext) {
         buffer.extend(regular);
         buffer.extend(updates);
 
+        // 1c. When each used item was last used (at most hourly per item)
+        if let Err(e) = touch_last_used(&ctx.pool, &buffer).await {
+            warn!(error = %e, "telemetry last used update failed");
+        }
+
         // 2. PostHog batch analytics (self-disabled without an API key)
         if !ctx.posthog_api_key.is_empty() {
             flush_posthog(&ctx, &buffer).await;
@@ -316,9 +427,6 @@ async fn flush_loop(mut rx: mpsc::Receiver<RequestEvent>, ctx: FlushContext) {
 
         // 3. Redis credit counters (2xx only)
         flush_redis(&ctx, &buffer).await;
-
-        // 4. Budget spend (priced by the meter; off the request hot path)
-        flush_budget(&ctx, &buffer).await;
 
         buffer.clear();
     }
@@ -360,8 +468,8 @@ async fn flush_posthog(ctx: &FlushContext, events: &[RequestEvent]) {
 
     // A flush window with no injected events must not POST at all: PostHog's
     // ingestion rejects `"batch": []` with 400 "request holds no event", and
-    // every quiet window used to trip exactly that. Same guard the redis and
-    // budget sinks carry.
+    // every quiet window used to trip exactly that. Same guard the redis sink
+    // carries.
     if batch.is_empty() {
         return;
     }
@@ -382,7 +490,7 @@ async fn flush_posthog(ctx: &FlushContext, events: &[RequestEvent]) {
         Ok(resp) if resp.status().is_success() => {}
         Ok(resp) => {
             // The body is PostHog's error JSON (e.g. a validation_error
-            // detail) — small, secret-free, and the difference between a
+            // detail): small, secret-free, and the difference between a
             // diagnosable failure and a bare status code.
             let status = resp.status();
             let body: String = resp
@@ -401,7 +509,7 @@ async fn flush_posthog(ctx: &FlushContext, events: &[RequestEvent]) {
 }
 
 // ── Redis credit counters ────────────────────────────────────────────────
-// Key format must match packages/api/src/ee/clients/redis-keys.ts
+// Key format must match the API's `redis-keys.ts` (the hosted build's clients)
 
 async fn flush_redis(ctx: &FlushContext, events: &[RequestEvent]) {
     use std::fmt::Write;
@@ -450,91 +558,8 @@ async fn flush_redis(ctx: &FlushContext, events: &[RequestEvent]) {
                     .await
                     .is_none()
                 {
-                    warn!(key = %key, "redis credit counter increment failed");
+                    warn!(key = %cache::loggable_key(&key), "redis credit counter increment failed");
                 }
-            }
-        })
-        .collect();
-
-    stream::iter(futs)
-        .buffer_unordered(REDIS_FLUSH_CONCURRENCY)
-        .for_each(|()| async {})
-        .await;
-}
-
-// ── Budget spend (licensed budget feature) ───────────────────────────────
-
-/// The budget-spend persistence seam. The licensed budget module implements
-/// this (Redis hot counter + durable Postgres floor); the composition root
-/// installs it at startup. Telemetry itself never names the licensed code —
-/// it only aggregates the plain-data charges events carry.
-#[async_trait::async_trait]
-pub trait SpendSink: Send + Sync {
-    async fn add_spend(
-        &self,
-        cache: &dyn CacheStore,
-        pool: &sqlx::PgPool,
-        secret_id: &str,
-        subject: &str,
-        period_key: &str,
-        nanos: i64,
-    );
-}
-
-static SPEND_SINK: std::sync::OnceLock<Box<dyn SpendSink>> = std::sync::OnceLock::new();
-
-/// Install the spend sink. Called once at startup by the composition root; a
-/// second call is a startup-order bug and panics.
-pub fn install_spend_sink(sink: Box<dyn SpendSink>) {
-    if SPEND_SINK.set(sink).is_err() {
-        panic!("spend sink installed twice");
-    }
-}
-
-/// Accumulate metered spend for budgeted requests. Aggregates the per-request
-/// charges (already priced to nano-dollars by the meter) per (secret, org,
-/// period) and persists each via the budget module (Redis hot counter + durable
-/// Postgres floor). Runs off the request hot path; errors are logged, not fatal.
-///
-/// Charges ride the same bounded telemetry channel as request events
-/// (`on_request` uses `try_send`), so under sustained backpressure a charge can
-/// be dropped — a soft undercount, consistent with this being a best-effort cap
-/// (the gate is already eventually-consistent with a small in-flight overshoot).
-async fn flush_budget(ctx: &FlushContext, events: &[RequestEvent]) {
-    let mut totals: HashMap<(String, String, String), i64> = HashMap::new();
-    for ev in events {
-        let Some(charge) = &ev.budget_charge else {
-            continue;
-        };
-        if charge.cost_nanos <= 0 {
-            continue;
-        }
-        *totals
-            .entry((
-                charge.secret_id.clone(),
-                charge.subject.clone(),
-                charge.period_key.clone(),
-            ))
-            .or_default() += charge.cost_nanos;
-    }
-    if totals.is_empty() {
-        return;
-    }
-
-    let Some(sink) = SPEND_SINK.get() else {
-        // No sink installed is a startup-order bug (main wires it before
-        // telemetry starts); a charge must never be dropped silently.
-        warn!("budget spend flush: no spend sink installed — charges dropped");
-        return;
-    };
-    let futs: Vec<_> = totals
-        .into_iter()
-        .map(|((secret_id, subject, period_key), nanos)| {
-            let cache = Arc::clone(&ctx.cache);
-            let pool = ctx.pool.clone();
-            async move {
-                sink.add_spend(&*cache, &pool, &secret_id, &subject, &period_key, nanos)
-                    .await;
             }
         })
         .collect();
@@ -580,9 +605,12 @@ mod tests {
             connection_label: None,
             existing_log_id: None,
             log_id: None,
-            budget_charge: None,
             matched_rule: None,
             statement: None,
+            item_refs: Vec::new(),
+            credential_id: None,
+            vault_id: None,
+            credential_unavailable: false,
         }
     }
 
@@ -599,36 +627,35 @@ mod tests {
         assert!(!batch[0].to_string().contains("orders"));
     }
 
-    // The one edition branch in this module, both arms: injected and
-    // non-allowed events are logged everywhere; un-injected allowed LLM
-    // traffic is a CLOUD-only row (spend visibility) — onprem keeps its
-    // historical narrower audit. Pinned per arm so a filter change is a loud
-    // decision, not a silent audit-surface shift.
+    // The one build choice in this module, both answers: injected and
+    // non-allowed events are logged always; un-injected allowed model
+    // traffic is a row only with `keeps_model_calls` (spend visibility),
+    // without it the narrower audit stays. Pinned per answer so a filter
+    // change is a loud decision, not a silent audit-surface shift.
     #[test]
-    fn keeps_event_logs_llm_passthrough_only_on_cloud() {
-        use common::edition::Edition;
+    fn keeps_event_logs_model_passthrough_only_when_asked() {
         let mut llm_passthrough = base_event();
         llm_passthrough.injected = false; // allowed + un-injected + LLM provider
-        assert!(keeps_event(&llm_passthrough, Edition::Cloud));
-        assert!(!keeps_event(&llm_passthrough, Edition::Onprem));
+        assert!(keeps_event(&llm_passthrough, true));
+        assert!(!keeps_event(&llm_passthrough, false));
 
         let mut non_llm_passthrough = base_event();
         non_llm_passthrough.injected = false;
         non_llm_passthrough.provider = "github".into();
-        assert!(!keeps_event(&non_llm_passthrough, Edition::Cloud));
+        assert!(!keeps_event(&non_llm_passthrough, true));
 
-        // Injected, and blocked, events are audit rows in EVERY edition.
-        assert!(keeps_event(&base_event(), Edition::Onprem));
+        // Injected, and blocked, events are audit rows with either answer.
+        assert!(keeps_event(&base_event(), false));
         let mut blocked = base_event();
         blocked.injected = false;
         blocked.decision = crate::core::RequestDecision::Blocked {
             rule_name: "r".into(),
         };
-        assert!(keeps_event(&blocked, Edition::Onprem));
+        assert!(keeps_event(&blocked, false));
     }
 
     /// A gateway guidance answer (the agent hit the wrong Salesforce host)
-    /// is un-injected and not a block — as `Allowed` it was silently dropped
+    /// is un-injected and not a block. As `Allowed` it was silently dropped
     /// and the failure never reached the activity feed. It must persist in
     /// every edition, and say which guidance the agent got.
     #[test]
@@ -639,8 +666,8 @@ mod tests {
         ev.decision = crate::core::RequestDecision::NeedsConnection {
             error: "connection_host_mismatch".into(),
         };
-        assert!(keeps_event(&ev, common::edition::Edition::Cloud));
-        assert!(keeps_event(&ev, common::edition::Edition::Onprem));
+        assert!(keeps_event(&ev, true));
+        assert!(keeps_event(&ev, false));
         let extra: serde_json::Value =
             serde_json::from_str(&serialize_extra_data(&ev).expect("extra data")).unwrap();
         assert_eq!(extra["decision"], "needs_connection");
@@ -664,24 +691,6 @@ mod tests {
         }
     }
 
-    /// A window's request carries the opening approval under its own key,
-    /// never `approval_id` (that one names the row a card settles), and
-    /// still reads as approved, by whom.
-    #[test]
-    fn similar_window_requests_name_the_approval_that_opened_it() {
-        let mut ev = base_event();
-        ev.decision = crate::core::RequestDecision::ApprovedBySimilar {
-            approval_id: "ap1".into(),
-            approved_by: Some("u1".into()),
-        };
-        let extra: serde_json::Value =
-            serde_json::from_str(&serialize_extra_data(&ev).expect("extra data")).unwrap();
-        assert_eq!(extra["decision"], "approval_approved");
-        assert_eq!(extra["approved_via_similar"], "ap1");
-        assert_eq!(extra["approved_by"], "u1");
-        assert!(extra.get("approval_id").is_none());
-    }
-
     /// A destination-guard refusal is un-injected (nothing was dialed) and
     /// must still persist as a block in every edition, attributed to the
     /// guard so the feed's "Blocked by" slot explains the 403.
@@ -691,12 +700,28 @@ mod tests {
         ev.injected = false;
         ev.provider = "10.0.0.5".into();
         ev.decision = crate::core::RequestDecision::DestinationRefused;
-        assert!(keeps_event(&ev, common::edition::Edition::Cloud));
-        assert!(keeps_event(&ev, common::edition::Edition::Onprem));
+        assert!(keeps_event(&ev, true));
+        assert!(keeps_event(&ev, false));
         let extra: serde_json::Value =
             serde_json::from_str(&serialize_extra_data(&ev).expect("extra data")).unwrap();
         assert_eq!(extra["decision"], "blocked");
         assert_eq!(extra["blocked_by_rule"], DESTINATION_GUARD_RULE_NAME);
+    }
+
+    /// A cleartext refusal is un-injected and must still persist as a
+    /// block, attributed to the fixed "Plain HTTP" label. Its keep is not
+    /// edition-gated (any non-Allowed decision persists).
+    #[test]
+    fn cleartext_refusals_are_persisted_as_guard_blocks() {
+        let mut ev = base_event();
+        ev.injected = false;
+        ev.decision = crate::core::RequestDecision::CleartextRefused;
+        assert!(keeps_event(&ev, false));
+        let extra: serde_json::Value =
+            serde_json::from_str(&serialize_extra_data(&ev).expect("extra data")).unwrap();
+        assert_eq!(extra["decision"], "blocked");
+        assert_eq!(extra["blocked_by_rule"], CLEARTEXT_GUARD_RULE_NAME);
+        assert_eq!(CLEARTEXT_GUARD_RULE_NAME, "Plain HTTP");
     }
 
     /// An open-lane tunnel is un-injected and allowed, which is exactly the
@@ -713,8 +738,8 @@ mod tests {
             bytes_up: 1_234,
             bytes_down: 56_789,
         };
-        assert!(keeps_event(&ev, common::edition::Edition::Cloud));
-        assert!(keeps_event(&ev, common::edition::Edition::Onprem));
+        assert!(keeps_event(&ev, true));
+        assert!(keeps_event(&ev, false));
         let extra: serde_json::Value =
             serde_json::from_str(&serialize_extra_data(&ev).expect("extra data")).unwrap();
         assert_eq!(extra["decision"], "tunneled");
@@ -781,6 +806,7 @@ mod tests {
             environment: "test".into(),
             version: "0.0.0".into(),
             http_client: reqwest::Client::new(),
+            keeps_model_calls: false,
         };
 
         let mut non_injected = base_event();
@@ -799,19 +825,249 @@ mod tests {
 
     #[test]
     fn serialize_extra_data_records_matched_rule_name_and_scope() {
-        // A rule-decided ALLOW writes exactly the attribution pair — the name
-        // (display snapshot) and the scope (lets the API read side redact ORG
-        // rule names for non-admin viewers) — and nothing else.
+        // A rule-decided ALLOW writes exactly the attribution pair and nothing
+        // else: the name (display snapshot) and the scope (lets the API read
+        // side redact ORG rule names for non-admin viewers).
         let mut event = base_event();
         event.matched_rule = Some(policy::MatchedRule {
             logical_id: "l1".into(),
             name: "Allow gmail".into(),
             scope: "organization".into(),
+            grant_tool: None,
         });
         let extra = serialize_extra_data(&event).expect("extra data");
         let obj: serde_json::Value = serde_json::from_str(&extra).unwrap();
         assert_eq!(obj["matched_rule_name"], "Allow gmail");
         assert_eq!(obj["matched_rule_scope"], "organization");
         assert_eq!(obj.as_object().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_skipped_credential_is_one_flag_and_keeps_the_decision_words() {
+        let mut event = base_event();
+        event.credential_unavailable = true;
+        let extra = serialize_extra_data(&event).expect("an allowed row still records it");
+        let obj: serde_json::Value = serde_json::from_str(&extra).unwrap();
+        assert_eq!(obj, serde_json::json!({ "credential_unavailable": true }));
+        assert_eq!(event.decision.column(), "allowed");
+        // Off, an allowed row writes no extra data at all, as before.
+        event.credential_unavailable = false;
+        assert!(serialize_extra_data(&event).is_none());
+    }
+
+    // ── the writer against a real Postgres ──────────────────────────────────
+
+    /// Gated on `GATEWAY_TEST_DATABASE_URL` like the other gateway DB suites:
+    /// skipped locally when unset, required in CI. `request_logs` has no
+    /// foreign keys, so rows under a random workspace id need no fixtures;
+    /// they are deleted at the end.
+    async fn test_pool() -> Option<PgPool> {
+        let Ok(url) = std::env::var("GATEWAY_TEST_DATABASE_URL") else {
+            assert!(
+                std::env::var("CI").is_err(),
+                "GATEWAY_TEST_DATABASE_URL must be set in CI"
+            );
+            eprintln!("skipping: GATEWAY_TEST_DATABASE_URL unset");
+            return None;
+        };
+        Some(
+            PgPool::connect(&url)
+                .await
+                .expect("connect to test database"),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_writer_binds_the_item_credential_vault_and_decision_columns() {
+        use crate::core::{ItemRef, RequestDecision};
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let workspace = format!("ws_{}", uuid::Uuid::new_v4());
+        let injected_id = uuid::Uuid::new_v4().to_string();
+        let blocked_id = uuid::Uuid::new_v4().to_string();
+        let mut injected = base_event();
+        injected.workspace_id = workspace.clone();
+        injected.log_id = Some(injected_id.clone());
+        injected.item_refs = vec![ItemRef::secret("sec_1"), ItemRef::app_connection("conn_1")];
+        injected.credential_id = Some("agent_1".into());
+        let mut blocked = base_event();
+        blocked.workspace_id = workspace.clone();
+        blocked.log_id = Some(blocked_id.clone());
+        blocked.injected = false;
+        blocked.decision = RequestDecision::Blocked {
+            rule_name: "r".into(),
+        };
+        insert_batch(&pool, &[injected, blocked], false)
+            .await
+            .expect("insert");
+
+        type Row = (
+            Vec<String>,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<Value>,
+        );
+        let read = |id: String| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, Row>(
+                    "SELECT item_ids, credential_id, vault_id, decision, extra_data \
+                     FROM request_logs WHERE id = $1",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("read")
+            }
+        };
+        let first = read(injected_id.clone()).await;
+        let second = read(blocked_id).await;
+        // The GIN index answers "every request that used this item".
+        let (by_item,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM request_logs WHERE vault_id = $1 AND item_ids @> ARRAY['conn_1']",
+        )
+        .bind(&workspace)
+        .fetch_one(&pool)
+        .await
+        .expect("by item");
+
+        // An approval's resolution updates its row: the decision word, and
+        // the items it injected once approved.
+        let mut resolved = base_event();
+        resolved.existing_log_id = Some(injected_id.clone());
+        resolved.item_refs = vec![ItemRef::secret("sec_2")];
+        resolved.decision = RequestDecision::ApprovalApproved {
+            approval_id: "ap".into(),
+            triggered_at: "t".into(),
+            resolved_at: "t".into(),
+            approved_by: None,
+        };
+        update_batch(&pool, &[resolved]).await;
+        let updated = read(injected_id).await;
+
+        sqlx::query("DELETE FROM request_logs WHERE vault_id = $1")
+            .bind(&workspace)
+            .execute(&pool)
+            .await
+            .expect("clean up");
+
+        let (items, credential, vault, decision, _) = &first;
+        assert_eq!(items, &vec!["sec_1".to_string(), "conn_1".to_string()]);
+        assert_eq!(credential.as_deref(), Some("agent_1"));
+        // `vault_id` is the request's own vault, on every row.
+        assert_eq!(vault, &workspace);
+        assert_eq!(decision.as_deref(), Some("allowed"));
+        let (items, _, _, decision, extra) = &second;
+        assert!(items.is_empty());
+        assert_eq!(decision.as_deref(), Some("blocked"));
+        // The finer word stays in extra_data for its readers.
+        assert_eq!(extra.as_ref().unwrap()["decision"], "blocked");
+        assert_eq!(by_item, 1);
+        assert_eq!(updated.0, vec!["sec_2".to_string()]);
+        assert_eq!(updated.3.as_deref(), Some("approval"));
+    }
+
+    #[test]
+    fn used_items_lists_each_item_once_with_its_organization() {
+        use crate::core::ItemRef;
+        let mut a = base_event();
+        a.item_refs = vec![ItemRef::secret("s1"), ItemRef::app_connection("c1")];
+        let mut b = base_event();
+        b.item_refs = vec![ItemRef::secret("s1")];
+        let mut other_org = base_event();
+        other_org.org_id = "org2".into();
+        other_org.item_refs = vec![ItemRef::secret("s1")];
+        let (ids, kinds, orgs) = used_items(&[a, b, other_org, base_event()]);
+        assert_eq!(ids, vec!["s1", "c1", "s1"]);
+        assert_eq!(kinds, vec!["secret", "app_connection", "secret"]);
+        assert_eq!(orgs, vec!["org1", "org1", "org2"]);
+        assert_eq!(used_items(&[base_event()]).0.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn last_used_is_written_at_most_hourly_and_only_in_the_requests_organization() {
+        use crate::core::ItemRef;
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let n = uuid::Uuid::new_v4().simple().to_string();
+        let (org, other_org) = (format!("org_{n}"), format!("org2_{n}"));
+        let (ws, other_ws) = (format!("ws_{n}"), format!("ws2_{n}"));
+        let (secret, conn, foreign) = (format!("s_{n}"), format!("c_{n}"), format!("f_{n}"));
+        for (o, w) in [(&org, &ws), (&other_org, &other_ws)] {
+            sqlx::query("INSERT INTO organizations (id, name, slug, created_at, updated_at) VALUES ($1, $1, $1, now(), now())")
+                .bind(o).execute(&pool).await.expect("org");
+            sqlx::query("INSERT INTO vaults (id, organization_id, created_at, updated_at) VALUES ($1, $2, now(), now())")
+                .bind(w).bind(o).execute(&pool).await.expect("workspace");
+        }
+        for (id, w) in [(&secret, &ws), (&foreign, &other_ws)] {
+            sqlx::query("INSERT INTO secrets (id, scope, vault_id, name, type, encrypted_value, host_pattern, updated_at) VALUES ($1, 'workspace', $2, $1, 'generic', 'x', 'a.example', now())")
+                .bind(id).bind(w).execute(&pool).await.expect("secret");
+        }
+        sqlx::query("INSERT INTO app_connections (id, scope, vault_id, provider, updated_at) VALUES ($1, 'workspace', $2, 'github', now())")
+            .bind(&conn).bind(&ws).execute(&pool).await.expect("connection");
+
+        let mut used = base_event();
+        used.org_id = org.clone();
+        // The foreign id rides on a request of `org`: it must not be stamped.
+        used.item_refs = vec![
+            ItemRef::secret(&secret),
+            ItemRef::app_connection(&conn),
+            ItemRef::secret(&foreign),
+        ];
+        let first = touch_last_used(&pool, std::slice::from_ref(&used))
+            .await
+            .expect("first");
+        let second = touch_last_used(&pool, std::slice::from_ref(&used))
+            .await
+            .expect("second");
+        let foreign_used: (bool,) =
+            sqlx::query_as("SELECT last_used_at IS NOT NULL FROM secrets WHERE id = $1")
+                .bind(&foreign)
+                .fetch_one(&pool)
+                .await
+                .expect("read");
+        // An hour later the item is stamped again.
+        sqlx::query(
+            "UPDATE secrets SET last_used_at = now() - interval '61 minutes' WHERE id = $1",
+        )
+        .bind(&secret)
+        .execute(&pool)
+        .await
+        .expect("age");
+        let later = touch_last_used(&pool, std::slice::from_ref(&used))
+            .await
+            .expect("later");
+
+        sqlx::query("DELETE FROM secrets WHERE id = ANY($1)")
+            .bind(vec![secret.clone(), foreign.clone()])
+            .execute(&pool)
+            .await
+            .expect("clean");
+        sqlx::query("DELETE FROM app_connections WHERE id = $1")
+            .bind(&conn)
+            .execute(&pool)
+            .await
+            .expect("clean");
+        sqlx::query("DELETE FROM vaults WHERE id = ANY($1)")
+            .bind(vec![ws.clone(), other_ws.clone()])
+            .execute(&pool)
+            .await
+            .expect("clean");
+        sqlx::query("DELETE FROM organizations WHERE id = ANY($1)")
+            .bind(vec![org.clone(), other_org.clone()])
+            .execute(&pool)
+            .await
+            .expect("clean");
+
+        assert_eq!(
+            first, 2,
+            "the secret and the connection, not the foreign row"
+        );
+        assert_eq!(second, 0, "within the hour nothing is written again");
+        assert!(!foreign_used.0);
+        assert_eq!(later, 1);
     }
 }

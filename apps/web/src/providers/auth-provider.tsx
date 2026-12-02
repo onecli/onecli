@@ -18,6 +18,11 @@ export const useAuth = () => {
   return context;
 };
 
-export const AuthProvider = ({ children }: { children: ReactNode }) => (
-  <AuthProviderImpl>{children}</AuthProviderImpl>
-);
+export const AuthProvider = ({
+  children,
+  localSignIn,
+}: {
+  children: ReactNode;
+  /** The server's `localSignIn` answer, read by the root layout. */
+  localSignIn: boolean;
+}) => <AuthProviderImpl localSignIn={localSignIn}>{children}</AuthProviderImpl>;

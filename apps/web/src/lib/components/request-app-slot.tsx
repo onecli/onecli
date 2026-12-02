@@ -1,7 +1,9 @@
 "use client";
 
-import { IS_CLOUD } from "@/lib/env";
-import { RequestAppSlot as CloudRequestAppSlot } from "@/ee/apps/request-app-slot";
+import {
+  inAppRequests,
+  RequestAppSlot as InAppRequestSlot,
+} from "@private/request-app";
 import { LocalRequestAppSlot } from "@/lib/components/request-app-slot-local";
 
 /**
@@ -26,8 +28,8 @@ export interface RequestAppSlotProps {
 }
 
 export const RequestAppSlot = (props: RequestAppSlotProps = {}) =>
-  IS_CLOUD ? (
-    <CloudRequestAppSlot {...props} />
+  inAppRequests() ? (
+    <InAppRequestSlot {...props} />
   ) : (
     <LocalRequestAppSlot {...props} />
   );

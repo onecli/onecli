@@ -230,6 +230,51 @@ describe("ConnectFlow ready screen", () => {
     expect(params.get("_workspace")).toBe("ws-2");
   });
 
+  // An agent's link opens this page as a tab of its own, which the browser
+  // will not let a script close: it goes to the vault instead.
+  it("sends a tab no window opened to its vault after the countdown", async () => {
+    // The browser refuses the close. jsdom would really close the window.
+    vi.stubGlobal("close", vi.fn());
+    render(
+      <ConnectFlow
+        app={baseApp}
+        hasDefaults
+        status="success"
+        connectedId="conn-1"
+        agentName="my-agent"
+        workspaceId="ws-2"
+      />,
+    );
+    expect(screen.getByText("Opening your vault in 3s")).toBeInTheDocument();
+    await advance(2000);
+    expect(fakeLocation.href).toBe("http://localhost/");
+    await advance(1000);
+    await advance(300);
+    expect(fakeLocation.href).toBe("/w/ws-2");
+  });
+
+  it("closes a popup and never navigates it", async () => {
+    vi.stubGlobal("opener", { postMessage: vi.fn() });
+    const close = vi.fn();
+    vi.stubGlobal("close", close);
+    render(
+      <ConnectFlow
+        app={baseApp}
+        hasDefaults
+        status="success"
+        connectedId="conn-1"
+        workspaceId="ws-2"
+      />,
+    );
+    expect(
+      screen.getByText("This window will close in 3s"),
+    ).toBeInTheDocument();
+    await advance(3000);
+    await advance(300);
+    expect(close).toHaveBeenCalled();
+    expect(fakeLocation.href).toBe("http://localhost/");
+  });
+
   it("links the setup guide on the ready screen", () => {
     render(
       <ConnectFlow

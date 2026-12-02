@@ -1,6 +1,7 @@
 import type { SimRuleRow } from "../policy-simulate/load-rules";
 import type { PrincipalSet } from "../policy-simulate/principal-set";
 import type { SecretHostSet } from "../policy-simulate/secret-hosts";
+import type { VaultPool } from "../policy-simulate/vault-pool";
 import { hostMatches } from "../../lib/path-match";
 import { providerHostMatches } from "../policy-translation/translate/app-catalog";
 
@@ -11,22 +12,26 @@ import { providerHostMatches } from "../policy-translation/translate/app-catalog
 
 /**
  * `inject_select.rs::identity_matches`: injection requires an EXPLICIT identity
- * in the agent's principal set (own id, or an inherited user / group). Unlike
- * the block/allow engine — where empty identities mean "any" — an
- * EMPTY identity here NEVER matches (a credential must not inject to every
- * agent; also the orphan guard: a deleted agent's cascaded-empty rule must not
- * widen to "any").
+ * in the agent's principal set (an inherited user / group, or its vault
+ * profile). Unlike the block/allow engine, where empty identities mean
+ * "any", an EMPTY identity here NEVER matches (a credential must not inject
+ * to every agent; also the orphan guard: a deleted agent's cascaded-empty
+ * rule must not widen to "any"). A row naming one agent matches nobody.
  */
 export const injectionIdentityMatches = (
   identities: SimRuleRow["identities"],
-  agentId: string,
   principals: PrincipalSet,
 ): boolean =>
   identities.length > 0 &&
   identities.some((i) => {
-    if (i.agentId != null) return i.agentId === agentId;
+    if (i.agentId != null) return false;
     if (i.userId != null) return principals.userIds.includes(i.userId);
     if (i.groupId != null) return principals.groupIds.includes(i.groupId);
+    if (i.profileId != null)
+      return (
+        principals.profileId !== undefined &&
+        i.profileId === principals.profileId
+      );
     // No principal (the DB one_principal CHECK makes this unreachable) — never
     // widen to "any".
     return false;
@@ -40,13 +45,11 @@ export const injectionIdentityMatches = (
  */
 const injectingTargets = function* (
   rules: SimRuleRow[],
-  agentId: string,
   principals: PrincipalSet,
 ): Generator<SimRuleRow["targets"][number]> {
   for (const row of rules) {
     if (row.isDefault || row.action !== "allow") continue;
-    if (!injectionIdentityMatches(row.identities, agentId, principals))
-      continue;
+    if (!injectionIdentityMatches(row.identities, principals)) continue;
     yield* row.targets;
   }
 };
@@ -55,67 +58,24 @@ const injectingTargets = function* (
  * Which SECRETS a selective agent's published rules grant it: specific ids, plus
  * any whole-level grants (a `secretScope` target widens to that level's pool).
  * The id-level counterpart of `buildInjectionProbe`, for callers that need the
- * secrets themselves rather than a host predicate — the container config picks
- * the agent's LLM credential this way.
+ * secrets themselves rather than a host predicate.
  *
  * Pure: the caller supplies the already-fenced rules, so a foreign id can only
  * come back if it was already in the caller's own scope.
  */
 export const grantedSecretSelection = (
   rules: SimRuleRow[],
-  agentId: string,
   principals: PrincipalSet,
 ): { ids: string[]; levels: Set<"workspace" | "organization"> } => {
   const ids = new Set<string>();
   const levels = new Set<"workspace" | "organization">();
-  for (const t of injectingTargets(rules, agentId, principals)) {
+  for (const t of injectingTargets(rules, principals)) {
     if (t.kind !== "secret") continue;
     if (t.secretId) ids.add(t.secretId);
     else if (t.secretScope === "workspace") levels.add("workspace");
     else if (t.secretScope === "organization") levels.add("organization");
   }
   return { ids: [...ids], levels };
-};
-
-/** The key a provider-level grant selects connections by: every connection of
- * `provider` at that level (org- or workspace-scoped) injects. */
-export const providerLevelKey = (
-  provider: string,
-  level: "workspace" | "organization",
-): string => `${provider}\n${level}`;
-
-/**
- * Which CONNECTIONS a selective agent's published rules grant it: specific
- * ids (`connection` targets), plus provider-level grants (`app` targets with
- * a `connectionScope`, keyed by `providerLevelKey`) that widen to every
- * connection of that provider at that level. The connection twin of
- * `grantedSecretSelection`, so the grants summary and the agent's
- * connected-apps list read one law.
- *
- * Pure: the caller supplies the already-fenced rules and resolves the ids
- * and levels through its own org/workspace-fenced pool, so a foreign id can
- * only come back if it was already in the caller's scope.
- */
-export const grantedConnectionSelection = (
-  rules: SimRuleRow[],
-  agentId: string,
-  principals: PrincipalSet,
-): { ids: Set<string>; providerLevels: Set<string> } => {
-  const ids = new Set<string>();
-  const providerLevels = new Set<string>();
-  for (const t of injectingTargets(rules, agentId, principals)) {
-    if (t.kind === "connection") {
-      if (t.appConnectionId) ids.add(t.appConnectionId);
-    } else if (
-      t.kind === "app" &&
-      t.appProvider &&
-      (t.appConnectionScope === "workspace" ||
-        t.appConnectionScope === "organization")
-    ) {
-      providerLevels.add(providerLevelKey(t.appProvider, t.appConnectionScope));
-    }
-  }
-  return { ids, providerLevels };
 };
 
 /**
@@ -141,28 +101,52 @@ export const buildInjectionProbe = (params: {
   principals: PrincipalSet;
   secretHosts: SecretHostSet;
   connectionProviders: Map<string, string>;
+  /** Set for an agent: never outside the vault, as the gateway loads its
+   * credentials. Only the vault's own items and the organization's shared
+   * with it count (`loadVaultPool`). */
+  vault?: VaultPool;
 }): ((host: string) => boolean) => {
   const secretPatterns = [...params.poolSecretHostPatterns];
   const providers = new Set(params.poolProviders);
+  const vault = params.vault;
+  const hostsOf = (ids: readonly string[]) =>
+    ids.flatMap((id) => {
+      const host = params.secretHosts.byId.get(id);
+      return host === undefined ? [] : [host];
+    });
+  // An organization-level rule reaches only the shared items, as the
+  // gateway's `within_vault` keeps them.
+  const orgSecretHosts = vault
+    ? hostsOf(vault.shared.secretIds)
+    : params.secretHosts.orgHosts;
+  const sharedProviders = new Set(
+    vault
+      ? vault.shared.connectionIds.flatMap((id) => {
+          const provider = params.connectionProviders.get(id);
+          return provider === undefined ? [] : [provider];
+        })
+      : [],
+  );
 
   if (params.agent) {
-    const agentId = params.agent.id;
     for (const row of params.rules) {
       if (row.isDefault || row.action !== "allow") continue;
-      if (!injectionIdentityMatches(row.identities, agentId, params.principals))
+      if (!injectionIdentityMatches(row.identities, params.principals))
         continue;
       for (const t of row.targets) {
         if (t.kind === "secret") {
           if (t.secretId) {
+            if (vault && !vault.secretIds.has(t.secretId)) continue;
             const host = params.secretHosts.byId.get(t.secretId);
             if (host !== undefined) secretPatterns.push(host);
           } else if (t.secretScope === "workspace") {
             secretPatterns.push(...params.secretHosts.workspaceHosts);
           } else if (t.secretScope === "organization") {
-            secretPatterns.push(...params.secretHosts.orgHosts);
+            secretPatterns.push(...orgSecretHosts);
           }
         } else if (t.kind === "connection") {
           if (t.appConnectionId) {
+            if (vault && !vault.connectionIds.has(t.appConnectionId)) continue;
             const provider = params.connectionProviders.get(t.appConnectionId);
             if (provider !== undefined) providers.add(provider);
           }
@@ -170,7 +154,8 @@ export const buildInjectionProbe = (params: {
           if (
             t.appProvider &&
             (t.appConnectionScope === "workspace" ||
-              t.appConnectionScope === "organization")
+              (t.appConnectionScope === "organization" &&
+                (!vault || sharedProviders.has(t.appProvider))))
           ) {
             // Provider-level: we fold the provider without checking that a live
             // connection of it exists, so a scope grant with zero connected
@@ -192,4 +177,25 @@ export const buildInjectionProbe = (params: {
   return (host: string) =>
     secretPatterns.some((p) => hostMatches(host, p)) ||
     providerList.some((p) => providerHostMatches(host, p));
+};
+
+/**
+ * The secrets an agent's rules name that inject on a host: what a request
+ * there carries, by id. An item permission rule decides only for a secret a
+ * request carries, so the reflections pass this as `injectedSecretIds`.
+ * Specific ids only (a permission row always names its one key); resolved
+ * through the already-fenced `secretHosts`, so a foreign id names nothing.
+ */
+export const grantedSecretIdsOn = (
+  rules: SimRuleRow[],
+  principals: PrincipalSet,
+  secretHosts: SecretHostSet,
+): ((host: string) => string[]) => {
+  const { ids } = grantedSecretSelection(rules, principals);
+  const known = ids.flatMap((id) => {
+    const pattern = secretHosts.byId.get(id);
+    return pattern === undefined ? [] : [{ id, pattern }];
+  });
+  return (host) =>
+    known.filter((s) => hostMatches(host, s.pattern)).map((s) => s.id);
 };

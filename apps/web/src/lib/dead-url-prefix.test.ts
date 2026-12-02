@@ -9,7 +9,7 @@ import { describe, expect, it } from "vitest";
  *
  * The project→workspace rename shipped exactly that bug — a mis-filtered
  * codemod left eight dead links inside the renamed route tree (the workspace
- * index redirect, the agent Chat button, post-create navigation, four
+ * index redirect, an agent link, post-create navigation, four
  * deep-link redirects), invisible to `tsc` and to every component test. So the
  * source itself is the assertion. Grep, not import: the point is to see
  * strings no module graph reaches.

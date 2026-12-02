@@ -1,17 +1,21 @@
 import { db, type Prisma } from "@onecli/db";
+import { getItemLinkHooks } from "../providers/hooks/item-link-hooks";
 import { grantedSecretSelection } from "./policy-reflect/injection";
 import { loadInjectionRules } from "./policy-simulate/load-rules";
-import { resolvePrincipalSet } from "./policy-simulate/principal-set";
+import {
+  agentProfilesOf,
+  credentialPoolWhere,
+  principalsForAgent,
+  resolvePrincipalSet,
+} from "./policy-simulate/principal-set";
 
 /**
  * Which secrets an agent may actually be handed — the gateway's own selection,
  * reproduced.
  *
- * Its own module rather than a corner of the container-config builder because
- * it now has two consumers with opposite directions of dependency: the builder
- * composes a container from it, and `llm-credential-service` answers "which
- * provider does this agent hold a key for" from it. Keeping it here is what
- * stops those two importing each other.
+ * Its own module rather than a corner of `llm-credential-service`: it is the
+ * one reproduction of the gateway's secret selection, and every reader that
+ * asks "which secrets will this agent get" reads it here.
  *
  * The rule that matters is that nothing else may re-derive this. A second
  * opinion about what will inject produces an agent the dashboard calls ready
@@ -22,8 +26,7 @@ import { resolvePrincipalSet } from "./policy-simulate/principal-set";
  * A `where` selecting exactly the secrets this agent can be handed: the
  * org+workspace fenced pool NARROWED to what its published rules grant —
  * specific secret ids plus any whole-level grants. An agent with no grants
- * selects NOTHING, the same fail-closed answer the gateway gives (step 7:
- * every agent is rule-selected; there is no all-mode whole-pool arm).
+ * selects NOTHING, the same fail-closed answer the gateway gives.
  *
  * The pool is ANDed in rather than trusted away: the gateway selects by fetching
  * the org/workspace-fenced pool and RETAINING the named ids (`connect.rs`), so a
@@ -37,20 +40,35 @@ export const injectableSecretWhere = async (
   workspaceId: string,
   organizationId: string,
 ): Promise<Prisma.SecretWhereInput> => {
-  const [principals, orgRules, workspaceRules] = await Promise.all([
-    resolvePrincipalSet(workspaceId, organizationId),
-    loadInjectionRules({ scope: "organization", organizationId }, "published"),
-    loadInjectionRules({ scope: "workspace", workspaceId }, "published"),
-  ]);
+  const [workspacePrincipals, profiles, orgRules, workspaceRules] =
+    await Promise.all([
+      resolvePrincipalSet(workspaceId, organizationId),
+      agentProfilesOf(workspaceId, organizationId, [agent.id]),
+      loadInjectionRules(
+        { scope: "organization", organizationId },
+        "published",
+      ),
+      loadInjectionRules({ scope: "workspace", workspaceId }, "published"),
+    ]);
+  const principals = principalsForAgent(
+    workspacePrincipals,
+    profiles,
+    agent.id,
+  );
   const granted = grantedSecretSelection(
     [...orgRules, ...workspaceRules],
-    agent.id,
     principals,
   );
 
-  const pool: Prisma.SecretWhereInput = {
-    OR: [{ workspaceId }, { organizationId, scope: "organization" }],
-  };
+  // Never outside the vault: an agent draws from its vault's own secrets
+  // and the organization secrets shared with the vault, as the gateway
+  // does. Read with `db`: no caller runs inside a transaction.
+  const linkedIds = await getItemLinkHooks().linkedItemIds(db, {
+    organizationId,
+    vaultId: workspaceId,
+    table: "secret",
+  });
+  const pool = credentialPoolWhere(workspaceId, organizationId, linkedIds);
   // Level grants match the secret's own `scope` column, which is what the
   // gateway compares (`selection.secret_scopes.contains(&s.scope)`).
   const arms: Prisma.SecretWhereInput[] = [];
@@ -91,7 +109,7 @@ export const findInjectableSecretOfType = async <S extends Prisma.SecretSelect>(
   select: S,
 ) =>
   db.secret.findFirst({
-    where: { AND: [where, { type }] },
+    where: { deletedAt: null, AND: [where, { type }] },
     select,
     orderBy: SCOPE_PRECEDENCE,
   });

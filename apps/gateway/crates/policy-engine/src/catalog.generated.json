@@ -828,7 +828,8 @@
         "/v2/lists/*/entries/*"
       ],
       "methods": [
-        "PATCH"
+        "PATCH",
+        "PUT"
       ]
     },
     "update_record": {
@@ -839,7 +840,8 @@
         "/v2/objects/*/records/*"
       ],
       "methods": [
-        "PATCH"
+        "PATCH",
+        "PUT"
       ]
     },
     "update_task": {
@@ -862,6 +864,28 @@
       ],
       "methods": [
         "PATCH"
+      ]
+    },
+    "upsert_list_entry": {
+      "hosts": [
+        "api.attio.com"
+      ],
+      "paths": [
+        "/v2/lists/*/entries"
+      ],
+      "methods": [
+        "PUT"
+      ]
+    },
+    "upsert_record": {
+      "hosts": [
+        "api.attio.com"
+      ],
+      "paths": [
+        "/v2/objects/*/records"
+      ],
+      "methods": [
+        "PUT"
       ]
     }
   },

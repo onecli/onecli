@@ -1,4 +1,3 @@
-import { existsSync } from "node:fs";
 import { build } from "esbuild";
 
 // Production bundle: inline the app plus its @onecli/* workspace deps (which
@@ -21,7 +20,10 @@ const bundle = (entry, outfile) =>
           // Bare specifiers only: relative ("./"), absolute ("/"), and
           // package-internal "#" subpath imports stay with esbuild's resolver.
           builder.onResolve({ filter: /^[^./#]/ }, (args) =>
-            args.path.startsWith("@onecli/") ? undefined : { external: true },
+            args.path.startsWith("@onecli/") ||
+            args.path.startsWith("@private/")
+              ? undefined
+              : { external: true },
           );
         },
       },
@@ -29,9 +31,7 @@ const bundle = (entry, outfile) =>
   });
 
 await bundle("src/index.ts", "dist/index.mjs");
-// A deployment's own entry, when it exists beside this file (a hosted
-// deployment keeps one; a self-host checkout has none and builds nothing
-// extra). Resolved at build time so its absence is never an error.
-if (existsSync("cloud-entrypoint.mjs")) {
-  await bundle("cloud-entrypoint.mjs", "dist/cloud.mjs");
-}
+// The vault data move, a one-shot command run from the same image.
+await bundle("src/vault-move.ts", "dist/vault-move.mjs");
+// The ciphertext re-encrypt pass, a one-shot command run from the same image.
+await bundle("src/ciphertext-rewrap.ts", "dist/ciphertext-rewrap.mjs");

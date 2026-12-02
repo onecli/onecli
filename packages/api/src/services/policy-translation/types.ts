@@ -24,9 +24,9 @@ export interface PolicyRequest {
   agentId: string;
   /**
    * The agent's resolved principal set (step 6): the human users + directory
-   * groups its workspace inherits via WorkspaceAccess.
+   * groups its workspace grants (direct rows, or rows to a group).
    * A directory-identity rule matches iff its principal is in the matching set.
-   * Optional/empty for pure-agent traffic → only agent/"any" rules match.
+   * Optional/empty for pure-agent traffic → only profile/"any" rules match.
    */
   userIds?: string[];
   groupIds?: string[];
@@ -41,6 +41,18 @@ export interface PolicyRequest {
    * against this id. Mirrors `PolicyRequest.winning_connection_id` (types.rs).
    */
   winningConnectionId?: string;
+  /**
+   * The agent's vault profile. A profile identity matches only this id.
+   * An agent with no profile row has no access and is refused before any
+   * rule is read. Mirrors `PolicyRequest.profile_id` (types.rs).
+   */
+  profileId?: string;
+  /**
+   * The secrets this request carries (after path match and secret
+   * disambiguation). An item permission rule's secret target matches only
+   * these. Absent = none. Mirrors `PolicyRequest.injected_secret_ids`.
+   */
+  injectedSecretIds?: string[];
 }
 
 /**
@@ -77,18 +89,21 @@ export type PolicyOutcome =
    * the request is unmanaged (or an LLM host), so deny-defaults were disarmed. */
   | { kind: "allow"; managed: boolean };
 
-// Internal new-model shapes for the evaluator. The TRANSLATOR only ever produces
-// agent or all-agents identities and app/network targets (the old model is
-// agent-only; equipment is step 7). The directory kinds (user/group, step 6)
+// Internal new-model shapes for the evaluator. A rule names a vault profile,
+// a directory principal, or nobody (all agents). A rule naming one agent is
+// not representable: it matches nobody. The directory kinds (user/group, step 6)
 // are matched against the request's resolved principal set — they arrive
 // on direct `PolicyRuleV2` rows, not from translation. Step 5's backfill maps
 // translated rules to real `PolicyRuleV2` rows using the API's stricter enums in
 // validations/policy; here the looser `method: string | null` carries an old
 // row's method verbatim so the matcher stays byte-faithful.
 export type NewIdentity =
-  | { type: "agent"; id: string }
   | { type: "user"; id: string }
-  | { type: "group"; id: string };
+  | { type: "group"; id: string }
+  /** A vault's access profile: the agents on it. */
+  | { type: "profile"; id: string }
+  /** A row naming one agent, or no principal. Never matches. */
+  | { type: "unresolved" };
 
 /** Where a rule came from. The retired coherence bridge re-materialized only
  * the DERIVED sources (`app_permission`/`blocklist`/`equipment`) from their live
@@ -103,7 +118,10 @@ export type RuleSource =
   | "equipment"
   // Attach-model grant stacks (step 2): compiled per-(agent, credential) by the
   // grants service; they DECIDE and inject like custom rules.
-  | "grant";
+  | "grant"
+  // A vault's item permission rows (the per-item levels). The evaluator reads
+  // them as their own layer, grouped by the item each governs.
+  | "permission";
 
 // A `connection` target names a credential to inject — AND binds decisions to
 // that specific account: a RESOLVED one (provider present, set by the gateway's
@@ -151,7 +169,11 @@ export type NewTarget =
   // to the secret's host pattern(s): a specific secret → its one host; a level
   // scope → the union of the org/workspace secrets' hosts. Permits on allow / blocks
   // on block, like `app`. Empty = unresolved (deleted) → never matches.
-  | { kind: "secret"; hostPatterns: string[] };
+  //
+  // `secretId` is the one secret a specific target names (absent for a level
+  // scope). On a `permission` rule the target governs that item: it matches
+  // only when the request carries that secret (`injectedSecretIds`).
+  | { kind: "secret"; hostPatterns: string[]; secretId?: string };
 
 /**
  * A translated new-model rule (a projected `PolicyRuleV2` + its identities +

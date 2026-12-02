@@ -1,1 +1,1 @@
-export { default } from "@/ee/account/create-org-layout";
+export { default } from "@/lib/account/create-org-layout";

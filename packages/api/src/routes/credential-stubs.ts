@@ -11,6 +11,7 @@ const resolveCodexStub = async (
 ) => {
   const openaiSecrets = await db.secret.findMany({
     where: {
+      deletedAt: null,
       type: "openai",
       OR: [{ workspaceId }, { organizationId }],
     },

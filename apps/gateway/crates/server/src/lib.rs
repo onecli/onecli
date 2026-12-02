@@ -11,8 +11,16 @@
 //! `tower::service_fn` wrapper, following the official Axum http-proxy
 //! example pattern.
 
+pub mod address_form;
 mod connection_api;
-mod vault_api;
+mod external_source_api;
+pub mod forwarded;
+pub mod hop;
+mod internal;
+pub mod internal_port;
+mod port_setting;
+pub mod proxy_protocol;
+pub mod tls_ended;
 
 pub mod entrypoint;
 pub use entrypoint::Entrypoint;
@@ -35,8 +43,7 @@ use tower_http::cors::CorsLayer;
 use tracing::{debug, info, info_span, warn, Instrument};
 
 use approval::{
-    ApprovalDecision, ApprovalStore, DecisionOutcome, DenyReason, PendingApproval,
-    APPROVAL_TIMEOUT_SECS,
+    ApprovalDecision, ApprovalStore, DecisionOutcome, PendingApproval, APPROVAL_TIMEOUT_SECS,
 };
 use ca::CertificateAuthority;
 use cache::CacheStore;
@@ -64,6 +71,15 @@ pub struct GatewayServer {
     state: GatewayState,
     port: u16,
     postgres: dbproxy_postgres::FrontDoor,
+    proxy_protocol: proxy_protocol::Mode,
+    /// The TLS hop's certificates, when a public pair is set.
+    hop: Option<Arc<hop::Configs>>,
+    /// The forwarded port ([`forwarded`]), when set.
+    forwarded_port: Option<u16>,
+    /// The TLS-ended port ([`tls_ended`]), when set.
+    tls_ended_port: Option<u16>,
+    /// The internal port ([`internal_port`]), when set.
+    internal_port: Option<u16>,
 }
 
 /// Build the HTTP client used for upstream requests.
@@ -128,18 +144,6 @@ fn parse_skip_verify_hosts() -> Vec<String> {
         .collect()
 }
 
-/// `GATEWAY_DANGER_ACCEPT_INVALID_CERTS` disables upstream TLS verification
-/// for EVERY host the gateway injects credentials into, so only an explicit
-/// truthy value (`true`/`1`, the same spellings `ENTERPRISE_ENABLED` accepts)
-/// enables it. A bare presence check would turn `=false` or an empty export
-/// into a gateway that silently verifies nothing.
-fn parse_danger_accept_invalid_certs(raw: Option<&str>) -> bool {
-    matches!(
-        raw.map(str::trim),
-        Some(v) if v.eq_ignore_ascii_case("true") || v == "1"
-    )
-}
-
 /// Returns true if `host` matches any pattern in `patterns`.
 ///
 /// - `*.example.com` matches `sub.example.com` but NOT `example.com` itself.
@@ -158,21 +162,30 @@ fn host_matches_skip_verify(host: &str, patterns: &[String]) -> bool {
     })
 }
 
+/// The stores a gateway keeps beside its database: the cache, the approval
+/// store, and the flush signal between instances.
+pub struct Stores {
+    pub cache: Arc<dyn CacheStore>,
+    pub approvals: Arc<dyn ApprovalStore>,
+    pub flush_signal: Arc<dyn cache::flush::FlushSignal>,
+}
+
 impl GatewayServer {
     pub fn new(
         ca: CertificateAuthority,
         port: u16,
         policy_engine: Arc<PolicyEngine>,
-        vault_service: Arc<vault::VaultService>,
-        cache: Arc<dyn CacheStore>,
-        approval_store: Arc<dyn ApprovalStore>,
+        external_source_service: Arc<external_source::ExternalSourceService>,
+        stores: Stores,
         parse_pool: dbproxy::parse_pool::ParsePool,
     ) -> Self {
-        let global_skip = parse_danger_accept_invalid_certs(
-            std::env::var("GATEWAY_DANGER_ACCEPT_INVALID_CERTS")
-                .ok()
-                .as_deref(),
-        );
+        let Stores {
+            cache,
+            approvals: approval_store,
+            flush_signal,
+        } = stores;
+        // One parse of the switch for the whole gateway (`common::tls_switch`).
+        let global_skip = common::tls_switch::accept_invalid_certs_from_env();
         let skip_verify_hosts = Arc::new(parse_skip_verify_hosts());
         // Load the destination guard's allowlist now, so a malformed
         // GATEWAY_ALLOW_PRIVATE_DESTINATIONS is reported at boot rather than
@@ -182,7 +195,7 @@ impl GatewayServer {
         if global_skip {
             warn!("GATEWAY_DANGER_ACCEPT_INVALID_CERTS is enabled: TLS verification disabled for ALL upstream hosts");
         } else if !skip_verify_hosts.is_empty() {
-            info!(hosts = ?skip_verify_hosts.as_ref(), "TLS verification disabled for matched hosts (GATEWAY_SKIP_VERIFY_HOSTS)");
+            warn!(hosts = ?skip_verify_hosts.as_ref(), "TLS verification disabled for matched hosts (GATEWAY_SKIP_VERIFY_HOSTS)");
         }
 
         let state = GatewayState {
@@ -194,8 +207,9 @@ impl GatewayServer {
             ws_connector_no_verify: TlsConnector::from(build_ws_tls_config(true)),
             policy_engine,
             cache,
-            vault_service,
+            external_source_service,
             approval_store,
+            flush_signal,
         };
 
         let postgres = dbproxy_postgres::FrontDoor {
@@ -206,16 +220,79 @@ impl GatewayServer {
             parse_pool,
             slots: dbproxy::limits::SessionSlots::default(),
             cancels: dbproxy_postgres::cancel::CancelKeys::default(),
+            public: None,
         };
 
         Self {
             state,
             port,
             postgres,
+            proxy_protocol: proxy_protocol::Mode::Off,
+            hop: None,
+            forwarded_port: None,
+            tls_ended_port: None,
+            internal_port: None,
         }
     }
 
+    /// Read a PROXY protocol v2 header in front of every connection
+    /// ([`proxy_protocol`]). Off unless set.
+    #[must_use]
+    pub fn with_proxy_protocol(mut self, mode: proxy_protocol::Mode) -> Self {
+        self.proxy_protocol = mode;
+        self
+    }
+
+    /// Serve TLS on this port with the gateway's public pair ([`hop`]).
+    /// Off unless set: a TLS handshake is then a database client's, as it
+    /// always was.
+    #[must_use]
+    pub fn with_public_cert(mut self, public: Arc<ca::public::PublicCert>) -> Self {
+        self.postgres.public = Some(dbproxy_postgres::client::PublicPostgres::new(Arc::clone(
+            &public,
+        )));
+        self.hop = Some(Arc::new(hop::Configs::new(public)));
+        self
+    }
+
+    /// Also listen on `port` for an HTTP load balancer, trusting its
+    /// forwarded headers there only ([`forwarded`]). Off unless set.
+    #[must_use]
+    pub fn with_forwarded_port(mut self, port: u16) -> Self {
+        self.forwarded_port = Some(port);
+        self
+    }
+
+    /// Also listen on `port` for connections a load balancer already
+    /// decrypted ([`tls_ended`]). The main port then refuses an agent
+    /// credential in plain. Off unless set.
+    #[must_use]
+    pub fn with_tls_ended_port(mut self, port: u16) -> Self {
+        self.tls_ended_port = Some(port);
+        self
+    }
+
+    /// Also listen on `port` for the API's own calls inside a private
+    /// network ([`internal_port`]): no PROXY header, no forwarded trust,
+    /// the gateway's own routes only. Off unless set.
+    #[must_use]
+    pub fn with_internal_port(mut self, port: u16) -> Self {
+        self.internal_port = Some(port);
+        self
+    }
+
+    /// Whether an agent credential sent in plain is refused: when TLS is
+    /// there to use, on this port (a public pair) or in front of another
+    /// (the TLS-ended port).
+    fn refuses_agent_on_plain(&self) -> bool {
+        self.hop.is_some() || self.tls_ended_port.is_some()
+    }
+
     /// Start the gateway TCP listener. Runs forever.
+    ///
+    /// This listener takes proxy requests in plain, the proxy credential
+    /// included. It is the self-host default for `oc_agent_` credentials
+    /// when the gateway holds no TLS pair.
     pub async fn run(&self) -> Result<()> {
         let addr = SocketAddr::from(([0, 0, 0, 0], self.port));
         let listener = TcpListener::bind(addr)
@@ -226,7 +303,48 @@ impl GatewayServer {
         // `--port 0` the OS assigns the port, and the requested address would
         // report `:0` — leaving no way to discover where the gateway is listening.
         let bound_addr = listener.local_addr().context("reading bound address")?;
+        // Bound before the main port reports: a gateway that says it is
+        // listening has both ports.
+        let forwarded_listener = match self.forwarded_port {
+            Some(port) => {
+                let addr = SocketAddr::from(([0, 0, 0, 0], port));
+                let l = TcpListener::bind(addr)
+                    .await
+                    .context("binding the forwarded port")?;
+                let bound = l.local_addr().context("reading the forwarded address")?;
+                info!(addr = %bound, "forwarded port: X-Forwarded-For and X-Forwarded-Proto are trusted here; reachable from the load balancer only");
+                Some(l)
+            }
+            None => None,
+        };
+        let tls_ended_listener = match self.tls_ended_port {
+            Some(port) => {
+                let addr = SocketAddr::from(([0, 0, 0, 0], port));
+                let l = TcpListener::bind(addr)
+                    .await
+                    .context("binding the TLS-ended port")?;
+                let bound = l.local_addr().context("reading the TLS-ended address")?;
+                info!(addr = %bound, "TLS-ended port: connections here were decrypted by the load balancer; agent credentials are taken here, not in plain on the main port");
+                Some(l)
+            }
+            None => None,
+        };
+        let internal_listener = match self.internal_port {
+            Some(port) => {
+                let addr = SocketAddr::from(([0, 0, 0, 0], port));
+                let l = TcpListener::bind(addr)
+                    .await
+                    .context("binding the internal port")?;
+                let bound = l.local_addr().context("reading the internal address")?;
+                info!(addr = %bound, "internal port: the gateway's own routes only, no PROXY header, no forwarded trust; reachable from the API only");
+                Some(l)
+            }
+            None => None,
+        };
 
+        if self.proxy_protocol == proxy_protocol::Mode::Required {
+            info!("every connection must open with a PROXY protocol v2 header");
+        }
         info!(addr = %bound_addr, "listening for connections");
 
         // CORS configuration for browser → gateway requests.
@@ -267,28 +385,28 @@ impl GatewayServer {
             )
             .route(
                 "/v1/vault/{provider}/pair",
-                axum::routing::post(vault_api::vault_pair),
+                axum::routing::post(external_source_api::external_source_pair),
             )
             .route(
                 "/v1/vault/{provider}/status",
-                axum::routing::get(vault_api::vault_status),
+                axum::routing::get(external_source_api::external_source_status),
             )
             .route(
                 "/v1/vault/{provider}/pair",
-                axum::routing::delete(vault_api::vault_disconnect),
+                axum::routing::delete(external_source_api::external_source_disconnect),
             )
             // 1Password value picker (browse vaults → items → fields)
             .route(
                 "/v1/vault/onepassword/vaults",
-                axum::routing::get(vault_api::vault_op_vaults),
+                axum::routing::get(external_source_api::external_source_op_vaults),
             )
             .route(
                 "/v1/vault/onepassword/vaults/{vaultId}/items",
-                axum::routing::get(vault_api::vault_op_items),
+                axum::routing::get(external_source_api::external_source_op_items),
             )
             .route(
                 "/v1/vault/onepassword/items/{vaultId}/{itemId}/fields",
-                axum::routing::get(vault_api::vault_op_fields),
+                axum::routing::get(external_source_api::external_source_op_fields),
             )
             .route(
                 "/v1/cache/invalidate",
@@ -305,28 +423,28 @@ impl GatewayServer {
             // /api legacy routes (backwards compatibility)
             .route(
                 "/api/vault/{provider}/pair",
-                axum::routing::post(vault_api::vault_pair),
+                axum::routing::post(external_source_api::external_source_pair),
             )
             .route(
                 "/api/vault/{provider}/status",
-                axum::routing::get(vault_api::vault_status),
+                axum::routing::get(external_source_api::external_source_status),
             )
             .route(
                 "/api/vault/{provider}/pair",
-                axum::routing::delete(vault_api::vault_disconnect),
+                axum::routing::delete(external_source_api::external_source_disconnect),
             )
             // 1Password value picker (legacy /api alias)
             .route(
                 "/api/vault/onepassword/vaults",
-                axum::routing::get(vault_api::vault_op_vaults),
+                axum::routing::get(external_source_api::external_source_op_vaults),
             )
             .route(
                 "/api/vault/onepassword/vaults/{vaultId}/items",
-                axum::routing::get(vault_api::vault_op_items),
+                axum::routing::get(external_source_api::external_source_op_items),
             )
             .route(
                 "/api/vault/onepassword/items/{vaultId}/{itemId}/fields",
-                axum::routing::get(vault_api::vault_op_fields),
+                axum::routing::get(external_source_api::external_source_op_fields),
             )
             .route(
                 "/api/cache/invalidate",
@@ -341,12 +459,46 @@ impl GatewayServer {
                 axum::routing::post(submit_approval_decision),
             );
 
-        // Org-scoped routes (`ee/org_routes.rs`) mount in every edition; an
-        // org-less credential is rejected per-handler (403).
-        let axum_router = ee::org_routes::mount(axum_router)
+        // Routes the build adds (`context::hooks::install_extra_routes`).
+        let axum_router = context::hooks::mount_extra_routes(axum_router)
             .layer(cors_layer)
+            // After the CORS layer, so outside it: the API's own door. A
+            // browser is given no leave to send the secret header here.
+            .route(
+                "/internal/cache/invalidate",
+                axum::routing::post(internal::invalidate_cache),
+            )
+            .route("/internal/check", axum::routing::post(internal::check))
+            .route(
+                "/internal/approvals/pending",
+                axum::routing::get(internal::pending_approvals),
+            )
+            .route(
+                "/internal/approvals/{id}/decision",
+                axum::routing::post(internal::decide_approval),
+            )
             .fallback(fallback)
             .with_state(self.state.clone());
+
+        if let Some(l) = forwarded_listener {
+            tokio::spawn(serve_forwarded(
+                l,
+                self.state.clone(),
+                axum_router.clone(),
+                self.refuses_agent_on_plain(),
+            ));
+        }
+        if let Some(l) = tls_ended_listener {
+            tokio::spawn(serve_tls_ended(
+                l,
+                self.proxy_protocol,
+                self.state.clone(),
+                axum_router.clone(),
+            ));
+        }
+        if let Some(l) = internal_listener {
+            tokio::spawn(serve_internal(l, self.state.clone(), axum_router.clone()));
+        }
 
         let mut shutdown_signal = shutdown::subscribe();
 
@@ -372,13 +524,52 @@ impl GatewayServer {
             let router = axum_router.clone();
             let postgres = self.postgres.clone();
             let guard = shutdown::task_guard();
+            let mode = self.proxy_protocol;
+            let hop = self.hop.clone();
+            // With TLS there to use (a public pair here, or a load balancer
+            // that ends it in front of the TLS-ended port), the plain port
+            // takes no new agent's credential: its proxy URL is https://.
+            let refuse_agent_on_plain = self.refuses_agent_on_plain();
 
             tokio::spawn(async move {
                 let _guard = guard;
-                match first_byte(&stream).await {
-                    Some(byte) if is_postgres_opening(byte) => postgres.serve(stream).await,
+                let mut stream = stream;
+                // The client's address: the socket's peer, or what the load
+                // balancer's header says it is. Read before the first byte
+                // is sorted, so every protocol on this port gets it.
+                let peer_addr = match client_addr(&mut stream, peer_addr, mode).await {
+                    Ok(addr) => addr,
+                    Err(e) => {
+                        // Closed with no answer: nothing on this connection
+                        // can be trusted to say who it is.
+                        debug!(peer = %peer_addr, error = %e, "connection closed: no valid PROXY protocol header");
+                        return;
+                    }
+                };
+                let first = first_byte(&stream).await;
+                if let (Some(dbproxy_postgres::TLS_HANDSHAKE), Some(hop)) = (first, hop.as_deref())
+                {
+                    serve_tls(stream, peer_addr, hop, postgres, state, router).await;
+                    return;
+                }
+                match first {
+                    Some(byte) if is_postgres_opening(byte) => {
+                        postgres.serve(stream, peer_addr).await
+                    }
                     Some(_) => {
-                        if let Err(e) = handle_connection(stream, peer_addr, state, router).await {
+                        let hop = Hop::Plain {
+                            agent_credential_refused: refuse_agent_on_plain,
+                        };
+                        if let Err(e) = handle_connection(
+                            stream,
+                            peer_addr,
+                            hop,
+                            forwarded::Listener::Main,
+                            state,
+                            router,
+                        )
+                        .await
+                        {
                             warn!(peer = %peer_addr, error = ?e, "connection error");
                         }
                     }
@@ -450,7 +641,7 @@ async fn invalidate_cache(
 
 /// Drop every cached CONNECT resolution (and app injection) for a workspace.
 ///
-/// The cached responses carry resolved credential VALUES, so anything that
+/// The cached responses carry resolved credentials (sealed), so anything that
 /// revokes or replaces a credential must flush them, or a stale value keeps
 /// injecting for up to the cache TTL. The cache is the shared Redis store
 /// when one is configured, so the flush reaches every gateway instance.
@@ -470,18 +661,27 @@ pub(crate) async fn flush_workspace_cache(state: &GatewayState, workspace_id: &s
             String::new()
         }
     };
+    flush_scoped_cache(state, &org_id, workspace_id).await;
+}
 
+/// The flush itself, for a workspace whose organization is already known.
+pub(crate) async fn flush_scoped_cache(state: &GatewayState, org_id: &str, workspace_id: &str) {
     state
         .cache
         .del_by_prefix(&proxy::connect::injection_cache_prefix(
-            &org_id,
+            org_id,
             workspace_id,
         ))
         .await;
     state
         .cache
-        .del_by_prefix(&proxy::connect::connect_cache_prefix(&org_id, workspace_id))
+        .del_by_prefix(&proxy::connect::connect_cache_prefix(org_id, workspace_id))
         .await;
+    // The opened rules this process holds for the workspace, then the signal
+    // that drops them in every other process. Without a signal (one gateway)
+    // the local drop is the whole flush.
+    proxy::connect::sealed::plain_cache().drop_workspace(workspace_id);
+    state.flush_signal.publish(org_id, workspace_id).await;
 }
 
 // `PendingParams` lives in `crate::approval` (wire shapes shared with the
@@ -561,13 +761,18 @@ async fn get_pending_approvals(
             long_polled, "approval poll completed"
         );
 
-        axum::Json(serde_json::json!({
-            "requests": pending.iter().map(pending_approval_row).collect::<Vec<_>>(),
-            "timeoutSeconds": APPROVAL_TIMEOUT_SECS,
-        }))
+        pending_answer(&pending)
     }
     .instrument(span)
     .await
+}
+
+/// The body every list of held approvals answers with, whichever door asked.
+pub(crate) fn pending_answer(pending: &[PendingApproval]) -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "requests": pending.iter().map(pending_approval_row).collect::<Vec<_>>(),
+        "timeoutSeconds": APPROVAL_TIMEOUT_SECS,
+    }))
 }
 
 use approval::pending_approval_row;
@@ -609,6 +814,22 @@ fn classify_decision_lookup<'a>(
     }
 }
 
+/// The organization a decision's lookup is keyed by. A workspace with none
+/// gives an empty id, so the lookup misses and the answer is 404. A database
+/// that could not answer is 503: the caller should retry, not read the
+/// approval as gone.
+fn decision_organization(
+    lookup: anyhow::Result<Option<String>>,
+) -> Result<String, (StatusCode, axum::Json<serde_json::Value>)> {
+    match lookup {
+        Ok(org_id) => Ok(org_id.unwrap_or_default()),
+        Err(_) => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({ "error": "unavailable" })),
+        )),
+    }
+}
+
 /// The wire answer for both rejection arms: identical on purpose, so a caller
 /// cannot tell "never existed" from "exists in another workspace".
 fn approval_not_found() -> (StatusCode, axum::Json<serde_json::Value>) {
@@ -636,175 +857,129 @@ async fn submit_approval_decision(
         auth_method = %auth.auth_method,
         approval_id = %approval_id,
     );
-    async move {
-        let decision_str = match body.decision {
-            ApprovalDecision::Approve => "approve",
-            ApprovalDecision::Deny => "deny",
-        };
-        // A reason qualifies a deny only: an approve carrying one is a
-        // malformed request, never silently accepted.
-        if body.reason.is_some() && body.decision != ApprovalDecision::Deny {
-            return (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                axum::Json(serde_json::json!({ "error": "reason_requires_deny" })),
-            );
-        }
-        // "Approve similar" qualifies an approve only.
-        let approve_similar = body.scope == Some(DecisionScope::Similar);
-        if approve_similar && body.decision != ApprovalDecision::Approve {
-            return (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                axum::Json(serde_json::json!({ "error": "scope_requires_approve" })),
-            );
-        }
+    deliver_decision(
+        &state,
+        &auth.workspace_id,
+        auth.user_id,
+        &approval_id,
+        body.decision,
+    )
+    .instrument(span)
+    .await
+}
 
-        // The org id is part of the Redis key. A lookup failure here would
-        // otherwise degrade silently into an empty org and a guaranteed
-        // "not found" — name it, so the two are never confused in the logs.
-        let org_id = match db::find_organization_id_by_workspace(
-            &state.policy_engine.pool,
-            &auth.workspace_id,
-        )
-        .await
-        {
-            Ok(Some(oid)) => oid,
-            Ok(None) => {
-                warn!(
-                    approval_id = %approval_id,
-                    decision = decision_str,
-                    "approval decision: workspace has no organization; lookup will miss"
-                );
-                String::new()
-            }
-            Err(e) => {
-                warn!(
-                    approval_id = %approval_id,
-                    decision = decision_str,
-                    error = ?e,
-                    "approval decision: failed to resolve organization; lookup will miss"
-                );
-                String::new()
-            }
-        };
-
-        // O(1) lookup — verify the approval exists and belongs to this workspace.
-        let found = state
-            .approval_store
-            .get_pending(&org_id, &auth.workspace_id, &approval_id)
-            .await;
-        match classify_decision_lookup(found.as_ref(), &auth.workspace_id) {
-            DecisionLookup::Pending => {}
-            DecisionLookup::NotFound => {
-                // The common shape: expired, already decided, or a client
-                // re-submitting a decision that has already been honoured.
-                // Correlate on `approval_id` against "holding request for
-                // approval" / "approval decision submitted" before reading
-                // this as a lost decision.
-                warn!(
-                    approval_id = %approval_id,
-                    decision = decision_str,
-                    "approval decision rejected: no pending approval (expired, already decided, or unknown)"
-                );
-                return approval_not_found();
-            }
-            DecisionLookup::WrongWorkspace { stored_workspace_id } => {
-                // Tenant fence. The wire answer is deliberately the same 404 —
-                // the log is where this branch is told apart.
-                warn!(
-                    approval_id = %approval_id,
-                    decision = decision_str,
-                    stored_workspace_id = %stored_workspace_id,
-                    "approval decision rejected: approval belongs to another workspace"
-                );
-                return approval_not_found();
-            }
-        }
-
-        // The scope the CARD offered, read from the held request the gateway
-        // built: a client can ask for "similar", never say what it covers.
-        let similar_scope = match found {
-            Some(a) if approve_similar => match a.similar {
-                Some(scope) => Some(scope),
-                None => {
-                    return (
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        axum::Json(serde_json::json!({ "error": "similar_not_offered" })),
-                    );
-                }
-            },
-            _ => None,
-        };
-
-        info!(
+/// Decide one held approval of `workspace_id` in the name of `user_id`.
+///
+/// The caller has already established that this person may act on this
+/// workspace now. Both doors end here, so a decision is matched, delivered
+/// and attributed the same way whichever one it came through.
+pub(crate) async fn deliver_decision(
+    state: &GatewayState,
+    workspace_id: &str,
+    user_id: String,
+    approval_id: &str,
+    decision: ApprovalDecision,
+) -> (StatusCode, axum::Json<serde_json::Value>) {
+    let decision_str = match decision {
+        ApprovalDecision::Approve => "approve",
+        ApprovalDecision::Deny => "deny",
+    };
+    // The org id is part of the Redis key. A lookup that fails is 503, never
+    // the "not found" an empty org id would give.
+    let lookup =
+        db::find_organization_id_by_workspace(&state.policy_engine.pool, workspace_id).await;
+    if let Err(e) = &lookup {
+        warn!(
             approval_id = %approval_id,
             decision = decision_str,
-            reason = ?body.reason,
-            approve_similar,
-            "approval decision submitted"
+            error = ?e,
+            "approval decision: failed to resolve organization"
         );
-        let approver = auth.user_id.clone();
+    }
+    let org_id = match decision_organization(lookup) {
+        Ok(org_id) => org_id,
+        Err(answer) => return answer,
+    };
+    if org_id.is_empty() {
+        warn!(
+            approval_id = %approval_id,
+            decision = decision_str,
+            "approval decision: workspace has no organization; lookup will miss"
+        );
+    }
 
-        let delivered = state
-            .approval_store
-            .submit_outcome(
-                &org_id,
-                &auth.workspace_id,
-                &approval_id,
-                DecisionOutcome {
-                    decision: body.decision,
-                    approved_by: Some(auth.user_id),
-                    reason: body.reason,
-                },
-            )
-            .await;
-
-        if delivered {
-            // Opened only once the decision landed: a lost race opens nothing.
-            if let Some(scope) = similar_scope {
-                let until = approval::similar::open(
-                    state.cache.as_ref(),
-                    &scope,
-                    &approval_id,
-                    Some(approver),
-                )
-                .await;
-                info!(
-                    approval_id = %approval_id,
-                    until,
-                    "approve similar: window opened"
-                );
-                return (
-                    StatusCode::OK,
-                    axum::Json(serde_json::json!({
-                        "success": true,
-                        "similar": {
-                            "label": scope.label,
-                            "until": approval::format_unix_ts(until),
-                        },
-                    })),
-                );
-            }
-            (
-                StatusCode::OK,
-                axum::Json(serde_json::json!({ "success": true })),
-            )
-        } else {
-            // Found a moment ago, gone now: the held request was released
-            // between the lookup and the delivery (timeout, or another
-            // decider won the race).
+    // O(1) lookup: verify the approval exists and belongs to this workspace.
+    let found = state
+        .approval_store
+        .get_pending(&org_id, workspace_id, approval_id)
+        .await;
+    match classify_decision_lookup(found.as_ref(), workspace_id) {
+        DecisionLookup::Pending => {}
+        DecisionLookup::NotFound => {
+            // The common shape: expired, already decided, or a client
+            // re-submitting a decision that has already been honoured.
+            // Correlate on `approval_id` against "holding request for
+            // approval" / "approval decision submitted" before reading
+            // this as a lost decision.
             warn!(
                 approval_id = %approval_id,
                 decision = decision_str,
-                "approval decision submitted but approval already expired"
+                "approval decision rejected: no pending approval (expired, already decided, or unknown)"
             );
-            (
-                StatusCode::GONE,
-                axum::Json(serde_json::json!({ "error": "approval_expired" })),
-            )
+            return approval_not_found();
+        }
+        DecisionLookup::WrongWorkspace {
+            stored_workspace_id,
+        } => {
+            // Tenant fence. The wire answer is deliberately the same 404:
+            // the log is where this branch is told apart.
+            warn!(
+                approval_id = %approval_id,
+                decision = decision_str,
+                stored_workspace_id = %stored_workspace_id,
+                "approval decision rejected: approval belongs to another workspace"
+            );
+            return approval_not_found();
         }
     }
-    .instrument(span)
-    .await
+
+    info!(
+        approval_id = %approval_id,
+        decision = decision_str,
+        "approval decision submitted"
+    );
+    let delivered = state
+        .approval_store
+        .submit_outcome(
+            &org_id,
+            workspace_id,
+            approval_id,
+            DecisionOutcome {
+                decision,
+                approved_by: Some(user_id),
+            },
+        )
+        .await;
+
+    if delivered {
+        (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({ "success": true })),
+        )
+    } else {
+        // Found a moment ago, gone now: the held request was released
+        // between the lookup and the delivery (timeout, or another
+        // decider won the race).
+        warn!(
+            approval_id = %approval_id,
+            decision = decision_str,
+            "approval decision submitted but approval already expired"
+        );
+        (
+            StatusCode::GONE,
+            axum::Json(serde_json::json!({ "error": "approval_expired" })),
+        )
+    }
 }
 
 /// Request body for the approval decision endpoint.
@@ -812,21 +987,6 @@ async fn submit_approval_decision(
 #[derive(serde::Deserialize)]
 struct DecisionBody {
     decision: ApprovalDecision,
-    /// Why a deny happened (`superseded`), when it was not a reviewer's
-    /// plain no. Optional: every existing client omits it.
-    #[serde(default)]
-    reason: Option<DenyReason>,
-    /// `similar`: approve this AND open the window the card offered (see
-    /// `approval::similar`). Optional: every existing client omits it.
-    #[serde(default)]
-    scope: Option<DecisionScope>,
-}
-
-/// What an approve covers beyond the one request.
-#[derive(serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum DecisionScope {
-    Similar,
 }
 
 /// Reject non-proxy, non-CONNECT requests to unknown routes with 400 Bad Request.
@@ -843,6 +1003,248 @@ fn is_http_proxy_request<T>(req: &Request<T>) -> bool {
 }
 
 // ── Connection handling ─────────────────────────────────────────────────
+
+/// A TLS handshake on the shared port with a public pair set: read the
+/// ClientHello, sort it ([`hop::sort_hello`]), finish the handshake with the
+/// certificate its lane takes, and serve what is inside.
+async fn serve_tls(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    hop: &hop::Configs,
+    postgres: dbproxy_postgres::FrontDoor,
+    state: GatewayState,
+    router: Router,
+) {
+    let acceptor =
+        tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream);
+    let start = match tokio::time::timeout(hop::CLIENT_HELLO_TIMEOUT, acceptor).await {
+        Ok(Ok(start)) => start,
+        Ok(Err(e)) => {
+            debug!(peer = %peer_addr, error = %e, "TLS: no readable ClientHello");
+            return;
+        }
+        Err(_) => {
+            debug!(peer = %peer_addr, "TLS: ClientHello took too long");
+            return;
+        }
+    };
+    let lane = hop::sort_hello(&start.client_hello(), |name| hop.public.covers(name));
+    let config = match lane {
+        hop::Lane::Proxy => Arc::clone(&hop.proxy),
+        hop::Lane::PostgresPublic => Arc::clone(&hop.postgres_public),
+        hop::Lane::PostgresOwn => match dbproxy_postgres::client::own_server_config(&state.ca) {
+            Ok(config) => config,
+            Err(e) => {
+                warn!(peer = %peer_addr, error = %e, "TLS: no database certificate");
+                return;
+            }
+        },
+    };
+    let handshake = tokio::time::timeout(hop::CLIENT_HELLO_TIMEOUT, start.into_stream(config));
+    let tls = match handshake.await {
+        Ok(Ok(tls)) => tls,
+        Ok(Err(e)) => {
+            debug!(peer = %peer_addr, error = %e, "TLS handshake failed");
+            return;
+        }
+        Err(_) => {
+            debug!(peer = %peer_addr, "TLS handshake took too long");
+            return;
+        }
+    };
+    match lane {
+        hop::Lane::Proxy => {
+            if let Err(e) = handle_connection(
+                tls,
+                peer_addr,
+                Hop::Tls,
+                forwarded::Listener::Main,
+                state,
+                router,
+            )
+            .await
+            {
+                warn!(peer = %peer_addr, error = ?e, "connection error");
+            }
+        }
+        hop::Lane::PostgresPublic | hop::Lane::PostgresOwn => {
+            postgres.serve_tls(tls, peer_addr).await;
+        }
+    }
+}
+
+/// Accept connections until shutdown, serving each on its own task under a
+/// drain guard. `name` labels the listener in log lines.
+async fn accept_loop<F, Fut>(listener: TcpListener, name: &'static str, serve: F)
+where
+    F: Fn(TcpStream, SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut shutdown_signal = shutdown::subscribe();
+    loop {
+        let (stream, peer_addr) = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok(conn) => conn,
+                Err(e) => {
+                    warn!(error = %e, "{name}: accept failed; retrying");
+                    tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                    continue;
+                }
+            },
+            _ = shutdown_signal.wait() => break,
+        };
+        let guard = shutdown::task_guard();
+        let served = serve(stream, peer_addr);
+        tokio::spawn(async move {
+            let _guard = guard;
+            served.await;
+        });
+    }
+}
+
+/// The forwarded port's accept loop: plain HTTP from the load balancer, no
+/// PROXY header, no TLS and no PostgreSQL. Stops with the main listener.
+async fn serve_forwarded(
+    listener: TcpListener,
+    state: GatewayState,
+    router: Router,
+    agent_credential_refused: bool,
+) {
+    accept_loop(listener, "forwarded port", |stream, peer_addr| {
+        let (state, router) = (state.clone(), router.clone());
+        async move {
+            let hop = Hop::Plain {
+                agent_credential_refused,
+            };
+            let listener = forwarded::Listener::Forwarded;
+            if let Err(e) = handle_connection(stream, peer_addr, hop, listener, state, router).await
+            {
+                warn!(peer = %peer_addr, error = ?e, "forwarded port: connection error");
+            }
+        }
+    })
+    .await;
+}
+
+/// The internal port's accept loop ([`internal_port`]): plain HTTP from the
+/// API, no PROXY header, no TLS and no PostgreSQL. A proxy request and the
+/// address form are refused, and an agent credential is never taken.
+async fn serve_internal(listener: TcpListener, state: GatewayState, router: Router) {
+    accept_loop(listener, "internal port", |stream, peer_addr| {
+        let (state, router) = (state.clone(), router.clone());
+        async move {
+            let hop = Hop::Plain {
+                agent_credential_refused: true,
+            };
+            let listener = forwarded::Listener::Internal;
+            if let Err(e) = handle_connection(stream, peer_addr, hop, listener, state, router).await
+            {
+                warn!(peer = %peer_addr, error = ?e, "internal port: connection error");
+            }
+        }
+    })
+    .await;
+}
+
+/// The TLS-ended port's accept loop ([`tls_ended`]): the load balancer
+/// decrypted the connection, so it is served as the TLS hop. The PROXY
+/// header is read as on the main port. HTTP only.
+async fn serve_tls_ended(
+    listener: TcpListener,
+    mode: proxy_protocol::Mode,
+    state: GatewayState,
+    router: Router,
+) {
+    accept_loop(listener, "TLS-ended port", |mut stream, peer_addr| {
+        let (state, router) = (state.clone(), router.clone());
+        async move {
+            let peer_addr = match client_addr(&mut stream, peer_addr, mode).await {
+                Ok(addr) => addr,
+                Err(e) => {
+                    debug!(peer = %peer_addr, error = %e, "TLS-ended port: connection closed: no valid PROXY protocol header");
+                    return;
+                }
+            };
+            match first_byte(&stream).await {
+                Some(byte) if is_postgres_opening(byte) => {
+                    debug!(peer = %peer_addr, "TLS-ended port: not a PostgreSQL port; closed");
+                }
+                Some(_) => {
+                    let listener = forwarded::Listener::Main;
+                    if let Err(e) =
+                        handle_connection(stream, peer_addr, Hop::Tls, listener, state, router)
+                            .await
+                    {
+                        warn!(peer = %peer_addr, error = ?e, "TLS-ended port: connection error");
+                    }
+                }
+                None => {
+                    debug!(peer = %peer_addr, "TLS-ended port: connection closed before speaking")
+                }
+            }
+        }
+    })
+    .await;
+}
+
+/// How a proxy request reached the gateway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hop {
+    /// Plain TCP, the proxy credential in the clear. The self-host default
+    /// when the gateway holds no TLS pair.
+    Plain {
+        /// Whether an `oc_agent_` credential is refused here: when the
+        /// gateway has a public pair, a new agent uses TLS.
+        agent_credential_refused: bool,
+    },
+    /// Inside TLS on the same port.
+    Tls,
+}
+
+impl Hop {
+    /// The refusal for an agent credential sent over plain when TLS is
+    /// there to use, or `None` to go on. Only the prefix is read, before
+    /// any lookup. Other families are refused by the usual check.
+    fn refuse_on_plain<B>(
+        self,
+        req: &Request<B>,
+        peer_addr: SocketAddr,
+    ) -> Option<Response<axum::body::Body>> {
+        let Hop::Plain {
+            agent_credential_refused: true,
+        } = self
+        else {
+            return None;
+        };
+        let credential = inject::extract_proxy_credential(req)?;
+        if context::credentials::Family::of(&credential.token)
+            != context::credentials::Family::Agent
+        {
+            return None;
+        }
+        warn!(
+            peer = %peer_addr,
+            "proxy request refused: an agent credential over plain; use the https:// proxy URL"
+        );
+        Some(proxy::response::proxy_auth_required_use_tls())
+    }
+}
+
+/// Who is on the other end of a new connection. With the PROXY protocol
+/// off it is the socket's peer. With it required, the header in front of
+/// the connection says, and a connection without a valid one is refused.
+async fn client_addr(
+    stream: &mut TcpStream,
+    socket_peer: SocketAddr,
+    mode: proxy_protocol::Mode,
+) -> Result<SocketAddr, proxy_protocol::HeaderError> {
+    match mode {
+        proxy_protocol::Mode::Off => Ok(socket_peer),
+        proxy_protocol::Mode::Required => {
+            proxy_protocol::read_client_addr(stream, socket_peer).await
+        }
+    }
+}
 
 /// How long a new connection may stay silent before its first byte decides
 /// which protocol it speaks.
@@ -871,12 +1273,17 @@ fn is_postgres_opening(byte: u8) -> bool {
 /// Uses a `service_fn` wrapper that intercepts CONNECT requests before they reach
 /// the Axum router (CONNECT URIs like `host:port` don't match Axum's path-based routing).
 /// All other HTTP routes (vault API, healthz, etc.) go through the Axum router.
-async fn handle_connection(
-    stream: TcpStream,
+async fn handle_connection<S>(
+    stream: S,
     peer_addr: SocketAddr,
+    hop: Hop,
+    listener: forwarded::Listener,
     state: GatewayState,
     router: Router,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let io = TokioIo::new(stream);
 
     let conn = http1::Builder::new()
@@ -888,9 +1295,51 @@ async fn handle_connection(
                 let state = state.clone();
                 let router = router.clone();
                 async move {
+                    let address_form = req.method() != Method::CONNECT
+                        && !is_http_proxy_request(&req)
+                        && listener != forwarded::Listener::Internal
+                        && address_form::settings()
+                            .target(
+                                req.headers()
+                                    .get(hyper::header::HOST)
+                                    .and_then(|h| h.to_str().ok()),
+                                req.uri().path_and_query().map_or("/", |pq| pq.as_str()),
+                            )
+                            .is_some();
+                    if address_form {
+                        return handle_address_form(req, peer_addr, hop, listener, state).await;
+                    }
+                    let proxied = req.method() == Method::CONNECT || is_http_proxy_request(&req);
+                    // A balancer never sends a proxy request: one on the
+                    // forwarded port would have its forwarded headers
+                    // trusted where the proxy door never trusts them.
+                    if proxied && listener == forwarded::Listener::Forwarded {
+                        return Ok(proxy::response::not_on_forwarded_port());
+                    }
+                    if proxied && listener == forwarded::Listener::Internal {
+                        return Ok(proxy::response::not_on_internal_port());
+                    }
+                    if proxied {
+                        if let Some(secs) = proxy::throttle::THROTTLE
+                            .blocked(peer_addr.ip(), std::time::Instant::now())
+                        {
+                            proxy::throttle::THROTTLE.refused(
+                                peer_addr.ip(),
+                                proxy::throttle::Refusal::Throttled,
+                                std::time::Instant::now(),
+                            );
+                            return Ok(proxy::response::throttled(secs));
+                        }
+                    }
                     if req.method() == Method::CONNECT {
+                        if let Some(refused) = hop.refuse_on_plain(&req, peer_addr) {
+                            return Ok(refused);
+                        }
                         handle_connect(req, peer_addr, state).await
                     } else if is_http_proxy_request(&req) {
+                        if let Some(refused) = hop.refuse_on_plain(&req, peer_addr) {
+                            return Ok(refused);
+                        }
                         handle_http_proxy(req, peer_addr, state).await
                     } else {
                         // Axum handles all non-proxy routes (healthz, vault API, fallback)
@@ -927,18 +1376,28 @@ async fn handle_connection(
 /// Handle a CONNECT request: authenticate, resolve, then either terminate
 /// TLS (the MITM lane, the default) or relay the bytes untouched (the open
 /// lane, selected by the proxy username `open`; see `proxy::tunnel`).
+///
+/// On the plain port the proxy credential is sent in the clear. The same
+/// handler serves the TLS hop.
 async fn handle_connect(
     req: Request<Incoming>,
     peer_addr: SocketAddr,
     state: GatewayState,
 ) -> Result<Response<axum::body::Body>, anyhow::Error> {
-    let host = req
+    // First, before the token: the host judged and the host dialed both come
+    // from this one parse (see `common::proxy_target`), never the raw string.
+    let target = req
         .uri()
         .authority()
-        .context("CONNECT request missing host:port")?
-        .to_string();
-
-    let hostname = strip_port(&host).to_string();
+        .context("CONNECT request missing host:port")
+        .map(|authority| common::proxy_target::parse(authority, 443))?;
+    let Ok(target) = target else {
+        // Peer only: the refused authority can carry a user:password.
+        warn!(peer = %peer_addr, "CONNECT rejected: invalid proxy target");
+        return Ok(proxy::response::invalid_proxy_target());
+    };
+    let host = target.authority();
+    let hostname = target.host;
 
     // Extract the agent credential from Proxy-Authorization. A CONNECT with
     // no token is refused outright, on either lane: serving it would mean a
@@ -951,6 +1410,11 @@ async fn handle_connect(
             peer = %peer_addr,
             host = %host,
             "CONNECT rejected: no agent token"
+        );
+        proxy::throttle::THROTTLE.refused(
+            peer_addr.ip(),
+            proxy::throttle::Refusal::Missing,
+            std::time::Instant::now(),
         );
         return Ok(proxy::response::proxy_auth_required());
     };
@@ -966,6 +1430,11 @@ async fn handle_connect(
         Ok(resp) => resp,
         Err(ConnectError::InvalidToken) => {
             warn!(peer = %peer_addr, host = %host, "CONNECT rejected: invalid agent token");
+            proxy::throttle::THROTTLE.refused(
+                peer_addr.ip(),
+                proxy::throttle::Refusal::of_token(&agent_token),
+                std::time::Instant::now(),
+            );
             return Ok(proxy::response::proxy_auth_required());
         }
         Err(ConnectError::Internal(e)) => {
@@ -980,13 +1449,18 @@ async fn handle_connect(
     // repeated per request. DB secrets (re-resolved per request from cache)
     // take precedence when available. The open lane never injects, so it
     // never asks.
-    let mut vault_injection_rules = vec![];
+    let mut external_source_injection_rules = vec![];
     if lane == inject::ProxyLane::Mitm && !resp.intercept {
         if let Some(ref aid) = resp.workspace_id {
-            if let Some(cred) = state.vault_service.request_credential(aid, &hostname).await {
-                let vault_rules = inject::vault_credential_to_rules(&hostname, &cred);
-                if !vault_rules.is_empty() {
-                    vault_injection_rules = vault_rules;
+            if let Some(cred) = state
+                .external_source_service
+                .request_credential(aid, &hostname)
+                .await
+            {
+                let external_source_rules =
+                    inject::external_source_credential_to_rules(&hostname, &cred);
+                if !external_source_rules.is_empty() {
+                    external_source_injection_rules = external_source_rules;
                     info!(
                         host = %hostname,
                         workspace_id = %aid,
@@ -1003,6 +1477,7 @@ async fn handle_connect(
     // app_not_connected, access_restricted). The open lane trades that for
     // an untouched TLS session: host-level policy and the destination guard
     // still decide the CONNECT, but nothing inside it is seen or injected.
+    let vault_id = resp.vault_id();
     let connect::ConnectResponse {
         workspace_id,
         organization_id,
@@ -1010,7 +1485,7 @@ async fn handle_connect(
         agent_name,
         agent_identifier,
         policy_rules_v2,
-        available_apps,
+        reachable_apps,
         ..
     } = resp;
 
@@ -1033,6 +1508,7 @@ async fn handle_connect(
         agent_name,
         agent_identifier,
         agent_token,
+        vault_id,
     });
 
     // The open lane decides everything before the 200: a refusal has to be
@@ -1045,7 +1521,7 @@ async fn handle_connect(
                 &proxy_ctx,
                 &host,
                 &policy_rules_v2,
-                &available_apps,
+                &reachable_apps,
                 &*state.cache,
             )
             .instrument(session_span.clone())
@@ -1100,7 +1576,7 @@ async fn handle_connect(
                                 &ca,
                                 http_client,
                                 ws_connector,
-                                vault_injection_rules,
+                                external_source_injection_rules,
                                 cache,
                                 proxy_ctx,
                                 approval_store,
@@ -1141,22 +1617,33 @@ enum Session {
 /// Unlike CONNECT, there is no tunnel upgrade — the gateway reads the request
 /// directly, applies credential injection, and forwards upstream over the
 /// original scheme (reqwest handles TLS transparently for `https://`).
+///
+/// On the plain port the proxy credential is sent in the clear, as for
+/// [`handle_connect`].
 async fn handle_http_proxy(
     req: Request<Incoming>,
     peer_addr: SocketAddr,
     state: GatewayState,
 ) -> Result<Response<axum::body::Body>, anyhow::Error> {
-    let authority = req
-        .uri()
-        .authority()
-        .context("HTTP proxy request missing authority")?
-        .to_string();
     // Static-map to avoid borrowing from `req`, which is moved below.
     let scheme: &'static str = match req.uri().scheme_str() {
         Some("https") => "https",
         _ => "http",
     };
-    let hostname = strip_port(&authority).to_string();
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    // First, before the token, exactly as CONNECT: judged and dialed host
+    // come from one parse, and the forward target is rebuilt from it.
+    let target = req
+        .uri()
+        .authority()
+        .context("HTTP proxy request missing authority")
+        .map(|authority| common::proxy_target::parse(authority, default_port))?;
+    let Ok(target) = target else {
+        // Peer only: the refused authority can carry a user:password.
+        warn!(peer = %peer_addr, "HTTP proxy rejected: invalid proxy target");
+        return Ok(proxy::response::invalid_proxy_target());
+    };
+    let authority = target.authority();
 
     // The same refusal as CONNECT. Absolute-form is the OTHER way a client
     // reaches an arbitrary host through this proxy — a plain
@@ -1173,8 +1660,58 @@ async fn handle_http_proxy(
             host = %authority,
             "HTTP proxy rejected: no agent token"
         );
+        proxy::throttle::THROTTLE.refused(
+            peer_addr.ip(),
+            proxy::throttle::Refusal::Missing,
+            std::time::Instant::now(),
+        );
         return Ok(proxy::response::proxy_auth_required());
     };
+    serve_proxied(
+        req,
+        target,
+        scheme,
+        agent_token,
+        peer_addr,
+        state,
+        Door::Proxy,
+    )
+    .await
+}
+
+/// Which way a request came in: its credential and the refusal it gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Door {
+    /// `Proxy-Authorization`, refused with a 407.
+    Proxy,
+    /// The address form's `Authorization: Bearer`, refused with a 401.
+    Address,
+}
+
+impl Door {
+    fn unauthenticated(self) -> Response<axum::body::Body> {
+        match self {
+            Self::Proxy => proxy::response::proxy_auth_required(),
+            Self::Address => proxy::response::bearer_required(),
+        }
+    }
+}
+
+/// A request with its upstream and its agent credential, served the way
+/// every proxied request is: the token check, the policy, the injection,
+/// the request log. `target` and `scheme` are the upstream the gateway
+/// dials. Shared by the HTTP proxy and the address form.
+async fn serve_proxied(
+    req: Request<Incoming>,
+    target: common::proxy_target::ProxyTarget,
+    scheme: &'static str,
+    agent_token: String,
+    peer_addr: SocketAddr,
+    state: GatewayState,
+    door: Door,
+) -> Result<Response<axum::body::Body>, anyhow::Error> {
+    let authority = target.authority();
+    let hostname = target.host;
 
     let connection_id = connect::extract_connection_id(req.headers());
     // Owned: `req` is moved into forwarding below, and the transport-failure
@@ -1194,7 +1731,12 @@ async fn handle_http_proxy(
         Ok(resp) => resp,
         Err(ConnectError::InvalidToken) => {
             warn!(peer = %peer_addr, host = %authority, "HTTP proxy rejected: invalid agent token");
-            return Ok(proxy::response::proxy_auth_required());
+            proxy::throttle::THROTTLE.refused(
+                peer_addr.ip(),
+                proxy::throttle::Refusal::of_token(&agent_token),
+                std::time::Instant::now(),
+            );
+            return Ok(door.unauthenticated());
         }
         Err(ConnectError::Internal(e)) => {
             warn!(peer = %peer_addr, host = %authority, error = %e, "HTTP proxy rejected: internal error");
@@ -1204,6 +1746,7 @@ async fn handle_http_proxy(
 
     // Who is asking, for every answer from here on (the request log, the
     // agent-facing links). Taken out of `resolved` once.
+    let vault_id = resolved.vault_id();
     let proxy_ctx = ProxyContext {
         workspace_id: resolved.workspace_id.take(),
         organization_id: resolved.organization_id.take(),
@@ -1211,6 +1754,7 @@ async fn handle_http_proxy(
         agent_name: resolved.agent_name.take(),
         agent_identifier: resolved.agent_identifier.take(),
         agent_token,
+        vault_id,
     };
 
     // Custom secrets filling the same slot are disambiguated first (same law
@@ -1250,9 +1794,9 @@ async fn handle_http_proxy(
     let mut resolved_finalizer: Option<apps::RequestFinalizer> = None;
     let mut resolved_body_transform: Option<apps::BodyTransform> = None;
     // Granular-access policy of the connection that wins injection (if any).
-    let mut resolved_session_policy: Option<serde_json::Value> = None;
+    let mut resolved_access_limit: Option<serde_json::Value> = None;
     // Id of the connection that wins injection — same attribution law as
-    // `resolved_session_policy`; unlike `connection_label` below, it MUST be
+    // `resolved_access_limit`; unlike `connection_label` below, it MUST be
     // threaded (policy decisions bind to it).
     let mut resolved_connection_id: Option<String> = None;
     // Its provider, for request-log attribution (see `ResolvedRules`).
@@ -1286,7 +1830,7 @@ async fn handle_http_proxy(
                 rules,
                 finalizer,
                 body_transform,
-                session_policy,
+                access_limit,
                 connection_id: winning_connection_id,
                 provider,
                 pending,
@@ -1296,7 +1840,7 @@ async fn handle_http_proxy(
                 pending_injections = pending;
                 resolved_finalizer = finalizer;
                 resolved_body_transform = body_transform;
-                resolved_session_policy = session_policy;
+                resolved_access_limit = access_limit;
                 resolved_provider = winning_connection_id.is_some().then_some(provider);
                 resolved_connection_id = winning_connection_id;
             }
@@ -1361,14 +1905,56 @@ async fn handle_http_proxy(
     // land on the same host alongside it.
     if resolved.injection_rules.is_empty() && pending_injections.is_empty() {
         if let Some(ref aid) = proxy_ctx.workspace_id {
-            if let Some(cred) = state.vault_service.request_credential(aid, &hostname).await {
-                let vault_rules = inject::vault_credential_to_rules(&hostname, &cred);
-                if !vault_rules.is_empty() {
-                    resolved.injection_rules = vault_rules;
+            if let Some(cred) = state
+                .external_source_service
+                .request_credential(aid, &hostname)
+                .await
+            {
+                let external_source_rules =
+                    inject::external_source_credential_to_rules(&hostname, &cred);
+                if !external_source_rules.is_empty() {
+                    resolved.injection_rules = external_source_rules;
                     info!(host = %hostname, workspace_id = %aid, "http_proxy: using vault credential");
                 }
             }
         }
+    }
+
+    // The address form sends nothing without an item for the host: the
+    // agent named the host itself, so a request the gateway adds nothing
+    // to would make it an open relay. Refused before anything is dialed.
+    if door == Door::Address && resolved.injection_rules.is_empty() && pending_injections.is_empty()
+    {
+        let path = req_path.as_deref().unwrap_or("/");
+        let log_path = path.split('?').next().unwrap_or(path);
+        warn!(peer = %peer_addr, host = %authority, path = %log_path, "address form: no credential for this host; request not forwarded");
+        return Ok(proxy::response::credential_not_found_axum(
+            &hostname,
+            log_path,
+            proxy_ctx.workspace_id.as_deref(),
+        ));
+    }
+
+    // No credential over plain http://. Here, after every source of a
+    // credential (secrets, app connections, pending mints, the vault) and
+    // before anything is dialed: a request that would carry one is refused
+    // unless each was allowed over clear text. A skipped credential refuses
+    // too, so the answer does not flip when its key comes back. A websocket
+    // upgrade over http:// takes this branch as well.
+    if scheme == "http"
+        && !inject::cleartext_allowed(
+            &resolved.injection_rules,
+            pending_injections.iter().map(|p| &p.conn.allow_plain_http),
+            resolved.credential_skipped,
+        )
+    {
+        let path = req_path.as_deref().unwrap_or("/");
+        let log_path = path.split('?').next().unwrap_or(path);
+        warn!(peer = %peer_addr, host = %authority, path = %log_path, "HTTP proxy: credential refused over plain http; request not forwarded");
+        proxy::hooks::record_cleartext_refused(&proxy_ctx, &hostname, req_method.as_str(), path);
+        return Ok(proxy::response::cleartext_refused_axum(
+            &hostname, &authority, path,
+        ));
     }
 
     let session_span = info_span!("session",
@@ -1395,23 +1981,23 @@ async fn handle_http_proxy(
         injection_rules: resolved.injection_rules,
         pending_injections,
         policy_rules_v2: resolved.policy_rules_v2,
-        available_apps: resolved.available_apps,
+        reachable_apps: resolved.reachable_apps,
         access_restricted: resolved.access_restricted,
         credential_unavailable: resolved.credential_unavailable,
+        credential_skipped: resolved.credential_skipped,
         intercept_token: None,
         plan: resolved.plan,
         rewrite_host: None,
         connection_label: None,
         finalizer: resolved_finalizer,
         body_transform: resolved_body_transform,
-        session_policy: resolved_session_policy,
+        access_limit: resolved_access_limit,
         github_org_access: proxy::github_org_access::record_for(
             &resolved.app_connections,
             resolved_connection_id.as_deref(),
         ),
         winning_connection_id: resolved_connection_id,
         winning_provider: resolved_provider,
-        budget_bindings: resolved.budget_bindings,
         host_mismatch,
     };
 
@@ -1468,8 +2054,127 @@ async fn handle_http_proxy(
     };
 
     connect::inject_connections_header(&mut resp, &resolved.app_connections, &secret_choices);
+    connect::mark_credential_unavailable(&mut resp, rules.credential_skipped);
 
     Ok(resp.map(axum::body::Body::new))
+}
+
+// ── The address form ────────────────────────────────────────────────────
+
+/// `https://<gateway>/<host>/<path>` or `/r/<host>/<path>`: the upstream
+/// named in the path, the agent's credential as a bearer token. Served by
+/// [`serve_proxied`] exactly as a proxied request, then its answer's
+/// `Location`, `Link` and `Set-Cookie` are rewritten ([`address_form`]).
+async fn handle_address_form(
+    mut req: Request<Incoming>,
+    socket_peer: SocketAddr,
+    hop: Hop,
+    listener: forwarded::Listener,
+    state: GatewayState,
+) -> Result<Response<axum::body::Body>, anyhow::Error> {
+    let settings = address_form::settings();
+    // The client: the socket's peer (the PROXY header's address when that
+    // is required), or the balancer's last X-Forwarded-For entry on the
+    // forwarded port. Read before anything, for the throttle.
+    let peer_addr = listener.client_addr(req.headers(), socket_peer);
+    // The client's own hop: TLS here, or ended by the balancer in front of
+    // the forwarded port.
+    let encrypted = hop == Hop::Tls || listener.client_hop_encrypted(req.headers());
+    let now = std::time::Instant::now();
+    if let Some(secs) = proxy::throttle::THROTTLE.blocked(peer_addr.ip(), now) {
+        proxy::throttle::THROTTLE.refused(peer_addr.ip(), proxy::throttle::Refusal::Throttled, now);
+        return Ok(proxy::response::throttled(secs));
+    }
+
+    let host_header = req
+        .headers()
+        .get(hyper::header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .map(str::to_string);
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map_or_else(|| "/".to_string(), |pq| pq.as_str().to_string());
+    let Some(form) = settings.target(host_header.as_deref(), &path_and_query) else {
+        return Ok(proxy::response::invalid_proxy_target());
+    };
+    let upstream = match form.upstream(settings) {
+        Ok(upstream) => upstream,
+        Err(reason) => {
+            // Peer only: the refused path can carry anything.
+            warn!(peer = %peer_addr, reason = ?reason, "address form rejected: not a plain host");
+            return Ok(proxy::response::invalid_proxy_target());
+        }
+    };
+    // The address form's own start, for the rewritten links: the scheme the
+    // client used, the host it named.
+    let base = {
+        let proto = if encrypted { "https" } else { "http" };
+        let host = host_header.as_deref().unwrap_or("localhost");
+        if form.prefixed {
+            format!("{proto}://{host}/r/")
+        } else {
+            format!("{proto}://{host}/")
+        }
+    };
+
+    // The credential: a bearer oc_agent_ only. Every other family, and none,
+    // is the same 401.
+    let token = address_form::bearer(req.headers()).map(str::to_string);
+    let refusal = match token.as_deref() {
+        None => Some(proxy::throttle::Refusal::Missing),
+        Some(t) if context::credentials::Family::of(t) != context::credentials::Family::Agent => {
+            Some(proxy::throttle::Refusal::of_token(t))
+        }
+        Some(_) => None,
+    };
+    if let Some(kind) = refusal {
+        warn!(peer = %peer_addr, host = %upstream.authority, "address form rejected: no agent credential");
+        proxy::throttle::THROTTLE.refused(peer_addr.ip(), kind, now);
+        return Ok(proxy::response::bearer_required());
+    }
+    let agent_token = token.unwrap_or_default();
+    // An agent credential over plain, to a gateway that serves TLS: refused,
+    // the same rule as the proxy's (`Hop::refuse_on_plain`), unless the
+    // balancer in front of the forwarded port ended TLS.
+    let refusing = hop
+        == (Hop::Plain {
+            agent_credential_refused: true,
+        });
+    if refusing && !encrypted {
+        warn!(peer = %peer_addr, "address form rejected: an agent credential over plain; use the https:// address");
+        return Ok(proxy::response::bearer_required_use_tls());
+    }
+
+    // Never sent on: the agent's credential and the balancer's headers.
+    for name in address_form::REMOVED_REQUEST_HEADERS {
+        req.headers_mut().remove(*name);
+    }
+    let Ok(uri) =
+        format!("https://{}{}", upstream.authority, upstream.path_and_query).parse::<hyper::Uri>()
+    else {
+        return Ok(proxy::response::invalid_proxy_target());
+    };
+    *req.uri_mut() = uri;
+    let Ok(authority) = upstream.authority.parse::<hyper::http::uri::Authority>() else {
+        return Ok(proxy::response::invalid_proxy_target());
+    };
+    let Ok(target) = common::proxy_target::parse(&authority, 443) else {
+        return Ok(proxy::response::invalid_proxy_target());
+    };
+
+    let mut resp = serve_proxied(
+        req,
+        target,
+        "https",
+        agent_token,
+        peer_addr,
+        state,
+        Door::Address,
+    )
+    .await?;
+    address_form::rewrite_response_headers(resp.headers_mut(), &base, &upstream.authority);
+    Ok(resp)
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────
@@ -1492,21 +2197,6 @@ mod tests {
         INIT_CRYPTO.call_once(|| {
             let _ = rustls::crypto::ring::default_provider().install_default();
         });
-    }
-
-    /// The global kill-switch must demand an explicit truthy value: under the
-    /// old presence-check semantics, `=false`, `=0`, or an empty export
-    /// silently disabled TLS verification for every upstream host.
-    #[test]
-    fn danger_accept_invalid_certs_requires_explicit_truthy_value() {
-        assert!(parse_danger_accept_invalid_certs(Some("true")));
-        assert!(parse_danger_accept_invalid_certs(Some("TRUE")));
-        assert!(parse_danger_accept_invalid_certs(Some(" 1 ")));
-        assert!(!parse_danger_accept_invalid_certs(Some("false")));
-        assert!(!parse_danger_accept_invalid_certs(Some("0")));
-        assert!(!parse_danger_accept_invalid_certs(Some("")));
-        assert!(!parse_danger_accept_invalid_certs(Some("yes")));
-        assert!(!parse_danger_accept_invalid_certs(None));
     }
 
     /// Named for what it actually checks. An earlier version looped over both
@@ -1625,6 +2315,59 @@ mod tests {
         assert!(!host_matches_skip_verify("anything.com", &[]));
     }
 
+    // ── the plain-port rule ─────────────────────────────────────────────
+
+    fn proxy_request(token: &str) -> Request<()> {
+        use base64::Engine as _;
+        let auth = base64::engine::general_purpose::STANDARD.encode(format!("x:{token}"));
+        Request::builder()
+            .method(Method::CONNECT)
+            .uri("api.example.test:443")
+            .header("proxy-authorization", format!("Basic {auth}"))
+            .body(())
+            .unwrap()
+    }
+
+    #[test]
+    fn the_plain_port_refuses_only_an_agent_credential_and_only_with_tls_set() {
+        let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let refusing = Hop::Plain {
+            agent_credential_refused: true,
+        };
+        let open = Hop::Plain {
+            agent_credential_refused: false,
+        };
+        let agent = proxy_request("oc_agent_abc_def");
+        let refused = refusing.refuse_on_plain(&agent, peer).expect("refused");
+        assert_eq!(refused.status(), StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+        assert!(open.refuse_on_plain(&agent, peer).is_none());
+        assert!(Hop::Tls.refuse_on_plain(&agent, peer).is_none());
+        // Every other family goes on to the usual check, which refuses
+        // the ones that are not an agent's with today's plain 407.
+        for token in [
+            "aoc_old",
+            "oat_older",
+            "oc_connect_x_y",
+            "oc_key_x_y",
+            "oc_x",
+            "junk",
+        ] {
+            assert!(
+                refusing
+                    .refuse_on_plain(&proxy_request(token), peer)
+                    .is_none(),
+                "{token}"
+            );
+        }
+        // No credential at all: the handler's own refusal.
+        let bare = Request::builder()
+            .method(Method::CONNECT)
+            .uri("api.example.test:443")
+            .body(())
+            .unwrap();
+        assert!(refusing.refuse_on_plain(&bare, peer).is_none());
+    }
+
     // ── is_http_proxy_request ──────────────────────────────────────────
 
     #[test]
@@ -1663,6 +2406,21 @@ mod tests {
         assert!(!is_http_proxy_request(&req));
     }
 
+    #[test]
+    fn a_decision_whose_organization_cannot_be_read_is_503_not_404() {
+        let (status, _) = decision_organization(Err(anyhow::anyhow!("db down")))
+            .expect_err("a failed lookup refuses");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            decision_organization(Ok(None)).expect("no organization"),
+            ""
+        );
+        assert_eq!(
+            decision_organization(Ok(Some("org-1".into()))).expect("found"),
+            "org-1"
+        );
+    }
+
     // ── classify_decision_lookup ───────────────────────────────────────
 
     fn pending_in(workspace_id: &str) -> PendingApproval {
@@ -1683,7 +2441,8 @@ mod tests {
             raw_body: None,
             app: None,
             batch: None,
-            similar: None,
+            rule_id: None,
+            grant_tool: None,
             created_at: 0,
             expires_at: u64::MAX,
         }

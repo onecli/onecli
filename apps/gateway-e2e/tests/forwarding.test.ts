@@ -65,6 +65,58 @@ describe("response passthrough", () => {
     expect(res.header("x-passthrough")).toBe("kept");
   });
 
+  // RFC 9110 7.6.1: a header the Connection header names is hop-by-hop for
+  // that message, like the fixed list. A client can name any header there,
+  // so the gateway has to read the list rather than rely on its own.
+  scenario("drops a request header the Connection header names", async (cx) => {
+    const upstream = await cx.upstream();
+    upstream.respond({ status: 200, body: "{}" });
+    await cx.seed();
+    const gw = await cx.startGateway();
+
+    const res = await throughProxy(gw.origin, {
+      url: upstream.url("/v1/models"),
+      token: cx.ids.agentToken,
+      headers: {
+        connection: "x-secret-hop",
+        "x-secret-hop": "hop-only",
+        "x-passthrough": "kept",
+      },
+    });
+
+    expect(res.status).toBe(200);
+    const [seen] = upstream.requests();
+    expect(seen?.headers["x-secret-hop"]).toBeUndefined();
+    expect(seen?.headers["x-passthrough"]).toBe("kept");
+  });
+
+  scenario(
+    "drops a response header the Connection header names",
+    async (cx) => {
+      const upstream = await cx.upstream();
+      upstream.respond({
+        status: 200,
+        headers: {
+          connection: "x-secret-hop",
+          "x-secret-hop": "hop-only",
+          "x-passthrough": "kept",
+        },
+        body: "{}",
+      });
+      await cx.seed();
+      const gw = await cx.startGateway();
+
+      const res = await throughProxy(gw.origin, {
+        url: upstream.url("/v1/models"),
+        token: cx.ids.agentToken,
+      });
+
+      expect(res.status).toBe(200);
+      expect(res.header("x-secret-hop")).toBeUndefined();
+      expect(res.header("x-passthrough")).toBe("kept");
+    },
+  );
+
   scenario("streams a chunked response without buffering it", async (cx) => {
     const upstream = await cx.upstream();
     upstream.respondStream({

@@ -46,12 +46,27 @@ pub struct PolicyRule {
 /// (row ids regenerate on every publish); the name is a display snapshot;
 /// `scope` ("organization" | "workspace") lets the read side apply per-viewer
 /// visibility to org rule names. Legacy decisions carry `None` (old-model
-/// rules have no logical id).
+/// rules have no logical id). `grant_tool` is set only when the rule is a
+/// connection GRANT row that holds for approval and the request hit one of
+/// the catalog tools it lists: the tool an "Always allow" click flips to
+/// allowed (see `common::grant_tool`).
 #[derive(Debug, Clone)]
 pub struct MatchedRule {
     pub logical_id: String,
     pub name: String,
     pub scope: String,
+    pub grant_tool: Option<common::grant_tool::GrantTool>,
+}
+
+impl MatchedRule {
+    /// The rule's logical id when it is a WORKSPACE rule, for a held
+    /// request's pending row. Every workspace member reads that row, while
+    /// an organization rule's identity is shown to org admins only (the
+    /// reflections redact it), so an org rule is never named there.
+    #[must_use]
+    pub fn workspace_logical_id(&self) -> Option<String> {
+        (self.scope == "workspace").then(|| self.logical_id.clone())
+    }
 }
 
 /// Result of policy evaluation for a single request.
@@ -79,12 +94,13 @@ pub enum PolicyDecision {
 /// Increment the sliding-window rate counter for a matched rate-limit rule and
 /// return a `RateLimited` decision if the request is now over the limit (else
 /// `None` = under limit → allow through). Shared by `evaluate` (Pass 3) and the
-/// step-5 first-match engine so the key STRUCTURE and window math are identical.
+/// first-match policy engine so the key STRUCTURE and window math are identical.
 /// The `rule_id` component is the caller's rule identity — a stable
-/// `policy_rules_v2.logical_id` for the v2 engine and `policy_rules.id` for
+/// `policy_rules.logical_id` for the v2 engine and the old rule table's `id` for
 /// legacy — so a v2 rule's counter survives republishes; the one-time cutover
 /// flip (legacy id → logical id) resets it. Only one path decides per request, so
-/// there is never a live double-count.
+/// there is never a live double-count. The counter is per agent, keyed by the
+/// agent's id: a token never goes into a cache key.
 #[allow(clippy::too_many_arguments)]
 pub async fn check_rate_limit(
     org_id: &str,
@@ -93,7 +109,7 @@ pub async fn check_rate_limit(
     rule_name: &str,
     max_requests: u64,
     window_secs: u64,
-    agent_token: &str,
+    agent_id: &str,
     cache: &dyn CacheStore,
 ) -> Option<PolicyDecision> {
     let now = std::time::SystemTime::now()
@@ -101,7 +117,7 @@ pub async fn check_rate_limit(
         .unwrap_or_default()
         .as_secs();
     let window_id = now / window_secs.max(1);
-    let key = format!("rate:{org_id}:{workspace_id}:{rule_id}:{agent_token}:{window_id}");
+    let key = format!("rate:{org_id}:{workspace_id}:{rule_id}:{agent_id}:{window_id}");
 
     match cache.incr(&key, window_secs).await {
         Some(count) if count > max_requests => {
@@ -220,6 +236,60 @@ pub fn is_blocked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rate counter is keyed by the agent's id, never its token.
+    #[tokio::test]
+    async fn rate_counter_key_holds_the_agent_id() {
+        let store = cache::in_memory();
+        let decision = check_rate_limit(
+            "o1",
+            "w1",
+            "lr-1",
+            "n",
+            1,
+            86_400,
+            "agent_1",
+            store.as_ref(),
+        )
+        .await;
+        assert!(decision.is_none(), "first request is under the limit");
+        let window = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs()
+            / 86_400;
+        // The counter lives under the id-only key (2 = it already held 1).
+        let key = format!("rate:o1:w1:lr-1:agent_1:{window}");
+        assert_eq!(store.incr(&key, 86_400).await, Some(2));
+        // Another agent has its own counter.
+        let decision = check_rate_limit(
+            "o1",
+            "w1",
+            "lr-1",
+            "n",
+            1,
+            86_400,
+            "agent_2",
+            store.as_ref(),
+        )
+        .await;
+        assert!(decision.is_none());
+    }
+
+    #[test]
+    fn only_a_workspace_rule_is_named_on_a_pending_row() {
+        let rule = |scope: &str| MatchedRule {
+            logical_id: "lr-1".into(),
+            name: "n".into(),
+            scope: scope.into(),
+            grant_tool: None,
+        };
+        assert_eq!(
+            rule("workspace").workspace_logical_id().as_deref(),
+            Some("lr-1")
+        );
+        assert_eq!(rule("organization").workspace_logical_id(), None);
+    }
 
     fn block_rule(path: &str, method: Option<&str>) -> PolicyRule {
         PolicyRule {

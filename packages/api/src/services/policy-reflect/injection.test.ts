@@ -1,17 +1,28 @@
 import { describe, expect, it } from "vitest";
 import type { SimRuleRow } from "../policy-simulate/load-rules";
 import type { PrincipalSet } from "../policy-simulate/principal-set";
-import {
-  grantedConnectionSelection,
-  grantedSecretSelection,
-  providerLevelKey,
-} from "./injection";
+import { grantedSecretSelection, injectionIdentityMatches } from "./injection";
 
 const AGENT = "agent-1";
-const PRINCIPALS: PrincipalSet = { userIds: ["user-1"], groupIds: ["group-1"] };
+const PROFILE = "profile-1";
+const PRINCIPALS: PrincipalSet = {
+  userIds: ["user-1"],
+  groupIds: ["group-1"],
+  profileId: PROFILE,
+};
 
 type Target = Partial<SimRuleRow["targets"][number]> & { kind: string };
 type Identity = Partial<SimRuleRow["identities"][number]>;
+
+const identity = (i: Identity): SimRuleRow["identities"][number] => ({
+  agentId: null,
+  userId: null,
+  groupId: null,
+  profileId: null,
+  id: "identity-1",
+  ruleId: "rule-1",
+  ...i,
+});
 
 const rule = (over: {
   action?: string;
@@ -22,12 +33,7 @@ const rule = (over: {
   ({
     action: over.action ?? "allow",
     isDefault: over.isDefault ?? false,
-    identities: (over.identities ?? [{ agentId: AGENT }]).map((i) => ({
-      agentId: null,
-      userId: null,
-      groupId: null,
-      ...i,
-    })),
+    identities: (over.identities ?? [{ profileId: PROFILE }]).map(identity),
     targets: over.targets.map((t) => ({
       appConnectionId: null,
       appProvider: null,
@@ -38,105 +44,118 @@ const rule = (over: {
     })),
   }) as unknown as SimRuleRow;
 
-describe("grantedConnectionSelection", () => {
-  it("collects named connections and provider-level grants for the agent", () => {
-    const { ids, providerLevels } = grantedConnectionSelection(
-      [
-        rule({ targets: [{ kind: "connection", appConnectionId: "c1" }] }),
-        rule({
-          identities: [{ groupId: "group-1" }],
-          targets: [
-            {
-              kind: "app",
-              appProvider: "github",
-              appConnectionScope: "organization",
-            },
-          ],
-        }),
-      ],
-      AGENT,
-      PRINCIPALS,
-    );
-    expect([...ids]).toEqual(["c1"]);
-    expect([...providerLevels]).toEqual([
-      providerLevelKey("github", "organization"),
-    ]);
+describe("injectionIdentityMatches", () => {
+  it("matches the agent's profile, user and group", () => {
+    for (const i of [
+      { profileId: PROFILE },
+      { userId: "user-1" },
+      { groupId: "group-1" },
+    ]) {
+      expect(injectionIdentityMatches([identity(i)], PRINCIPALS)).toBe(true);
+    }
   });
 
-  it("ignores default rules, non-allow rules, other agents, and app targets without a connection level", () => {
-    const { ids, providerLevels } = grantedConnectionSelection(
-      [
-        rule({
-          isDefault: true,
-          targets: [{ kind: "connection", appConnectionId: "default" }],
-        }),
-        rule({
-          action: "block",
-          targets: [{ kind: "connection", appConnectionId: "blocked" }],
-        }),
-        rule({
-          identities: [{ agentId: "someone-else" }],
-          targets: [{ kind: "connection", appConnectionId: "foreign" }],
-        }),
-        // An empty identity list never matches for injection.
-        rule({
-          identities: [],
-          targets: [{ kind: "connection", appConnectionId: "anyone" }],
-        }),
-        // An app target with no connection level is block/allow only.
-        rule({ targets: [{ kind: "app", appProvider: "slack" }] }),
-      ],
-      AGENT,
-      PRINCIPALS,
-    );
-    expect(ids.size).toBe(0);
-    expect(providerLevels.size).toBe(0);
+  it("never matches a row naming one agent, even that agent", () => {
+    expect(
+      injectionIdentityMatches([identity({ agentId: AGENT })], PRINCIPALS),
+    ).toBe(false);
+  });
+
+  it("never matches an empty identity list, another profile, or no principal", () => {
+    expect(injectionIdentityMatches([], PRINCIPALS)).toBe(false);
+    expect(
+      injectionIdentityMatches(
+        [identity({ profileId: "profile-2" })],
+        PRINCIPALS,
+      ),
+    ).toBe(false);
+    expect(injectionIdentityMatches([identity({})], PRINCIPALS)).toBe(false);
+  });
+
+  it("never matches a profile row for an agent with no profile", () => {
+    expect(
+      injectionIdentityMatches([identity({ profileId: PROFILE })], {
+        userIds: [],
+        groupIds: [],
+      }),
+    ).toBe(false);
   });
 });
 
-// The grants summary and the agent's connected-apps list used to walk the
-// rules inline. This replays that exact walk (copied from the pre-refactor
-// grants-summary-service) against the shared helpers over random rule sets,
-// so the extraction is pinned as a pure refactor.
-describe("the shared selections match the pre-refactor inline walk", () => {
-  const legacyWalk = (rows: SimRuleRow[]) => {
+describe("grantedSecretSelection", () => {
+  it("collects named secrets and whole levels granted to the profile", () => {
+    const { ids, levels } = grantedSecretSelection(
+      [
+        rule({ targets: [{ kind: "secret", secretId: "s1" }] }),
+        rule({
+          identities: [{ groupId: "group-1" }],
+          targets: [{ kind: "secret", secretScope: "organization" }],
+        }),
+      ],
+      PRINCIPALS,
+    );
+    expect(ids).toEqual(["s1"]);
+    expect([...levels]).toEqual(["organization"]);
+  });
+
+  it("ignores default rules, non-allow rules, rows naming one agent, and empty identities", () => {
+    const { ids, levels } = grantedSecretSelection(
+      [
+        rule({
+          isDefault: true,
+          targets: [{ kind: "secret", secretId: "default" }],
+        }),
+        rule({
+          action: "block",
+          targets: [{ kind: "secret", secretId: "blocked" }],
+        }),
+        rule({
+          identities: [{ agentId: AGENT }],
+          targets: [{ kind: "secret", secretId: "one-agent" }],
+        }),
+        rule({
+          identities: [],
+          targets: [{ kind: "secret", secretScope: "workspace" }],
+        }),
+      ],
+      PRINCIPALS,
+    );
+    expect(ids).toEqual([]);
+    expect(levels.size).toBe(0);
+  });
+});
+
+// A reference walk, written out plainly, against the shared helper over
+// random rule sets.
+describe("grantedSecretSelection matches a plain walk", () => {
+  const plainWalk = (rows: SimRuleRow[]) => {
     const secretIds = new Set<string>();
-    const connectionIds = new Set<string>();
     const secretLevels = new Set<string>();
-    const providerLevels = new Set<string>();
     for (const row of rows) {
       if (row.isDefault || row.action !== "allow") continue;
       const named = row.identities.some((i) =>
         i.agentId != null
-          ? i.agentId === AGENT
+          ? false
           : i.userId != null
             ? PRINCIPALS.userIds.includes(i.userId)
             : i.groupId != null
               ? PRINCIPALS.groupIds.includes(i.groupId)
-              : false,
+              : i.profileId != null
+                ? i.profileId === PRINCIPALS.profileId
+                : false,
       );
-      if (row.identities.length === 0 || !named) continue;
+      if (!named) continue;
       for (const t of row.targets) {
-        if (t.kind === "secret") {
-          if (t.secretId) secretIds.add(t.secretId);
-          else if (
-            t.secretScope === "organization" ||
-            t.secretScope === "workspace"
-          )
-            secretLevels.add(t.secretScope);
-        } else if (t.kind === "connection" && t.appConnectionId) {
-          connectionIds.add(t.appConnectionId);
-        } else if (
-          t.kind === "app" &&
-          t.appProvider &&
-          (t.appConnectionScope === "organization" ||
-            t.appConnectionScope === "workspace")
-        ) {
-          providerLevels.add(`${t.appProvider}\n${t.appConnectionScope}`);
-        }
+        if (t.kind !== "secret") continue;
+        if (t.secretId) secretIds.add(t.secretId);
+        else if (
+          t.secretScope === "organization" ||
+          t.secretScope === "workspace"
+        )
+          secretLevels.add(t.secretScope);
       }
     }
-    return { secretIds, connectionIds, secretLevels, providerLevels };
+    return { secretIds, secretLevels };
   };
 
   // Deterministic PRNG so a failure is reproducible.
@@ -148,17 +167,12 @@ describe("the shared selections match the pre-refactor inline walk", () => {
   const pick = <T>(xs: readonly T[]): T => xs[Math.floor(rand() * xs.length)]!;
   const maybe = <T>(x: T): T | null => (rand() < 0.3 ? null : x);
 
-  const randomTarget = (): Target => {
-    const kind = pick(["connection", "app", "secret", "other"]);
-    return {
-      kind,
-      appConnectionId: maybe(pick(["c1", "c2", "c3"])),
-      appProvider: maybe(pick(["github", "gmail", "salesforce"])),
-      appConnectionScope: maybe(pick(["organization", "workspace", "bogus"])),
-      secretId: maybe(pick(["s1", "s2"])),
-      secretScope: maybe(pick(["organization", "workspace", "bogus"])),
-    } as Target;
-  };
+  const randomTarget = (): Target => ({
+    kind: pick(["connection", "app", "secret", "other"]),
+    appConnectionId: maybe(pick(["c1", "c2", "c3"])),
+    secretId: maybe(pick(["s1", "s2"])),
+    secretScope: maybe(pick(["organization", "workspace", "bogus"])),
+  });
   const randomIdentity = (): Identity =>
     pick([
       { agentId: AGENT },
@@ -167,6 +181,8 @@ describe("the shared selections match the pre-refactor inline walk", () => {
       { userId: "user-2" },
       { groupId: "group-1" },
       { groupId: "group-2" },
+      { profileId: PROFILE },
+      { profileId: "profile-2" },
       {},
     ]);
 
@@ -186,13 +202,10 @@ describe("the shared selections match the pre-refactor inline walk", () => {
           ),
         }),
       );
-      const legacy = legacyWalk(rows);
-      const connections = grantedConnectionSelection(rows, AGENT, PRINCIPALS);
-      const secrets = grantedSecretSelection(rows, AGENT, PRINCIPALS);
-      expect(connections.ids).toEqual(legacy.connectionIds);
-      expect(connections.providerLevels).toEqual(legacy.providerLevels);
-      expect(new Set(secrets.ids)).toEqual(legacy.secretIds);
-      expect(secrets.levels).toEqual(legacy.secretLevels);
+      const plain = plainWalk(rows);
+      const secrets = grantedSecretSelection(rows, PRINCIPALS);
+      expect(new Set(secrets.ids)).toEqual(plain.secretIds);
+      expect(secrets.levels).toEqual(plain.secretLevels);
     }
   });
 });

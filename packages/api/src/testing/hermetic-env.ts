@@ -75,56 +75,28 @@
  * or deliberately preserved — a new env read fails the suite until placed.
  */
 export const AMBIENT_HAZARD_VARS: readonly string[] = [
-  // Entitlement — flips CAPS.rbac at module load on onprem
-  "ENTERPRISE_ENABLED",
-  // Platform trial credit — presence flips container-config advertisement
-  "PLATFORM_ANTHROPIC_API_KEY",
   // Secrets
   "BETTER_AUTH_SECRET",
   "AUTH_SECRET",
   "UNSUBSCRIBE_TOKEN_SECRET",
   "SECRET_ENCRYPTION_KEY",
+  "SECRET_ENCRYPTION_KEYS_OLD",
+  "SECRET_ENCRYPTION_FORMAT",
   "GATEWAY_INTERNAL_SECRET",
+  "CREDENTIAL_PEPPER_SECRET",
+  "CREDENTIAL_PEPPER_SECRET_OLD",
   "OAUTH_STATE_SECRET",
-  "KMS_KEY_ARN",
-  // Cognito
+  // Hosted sign-in provider (private build only)
   "COGNITO_CLIENT_ID",
   "NEXT_PUBLIC_COGNITO_CLIENT_ID",
   "COGNITO_DOMAIN",
   "NEXT_PUBLIC_COGNITO_DOMAIN",
   "COGNITO_USER_POOL_ID",
   "NEXT_PUBLIC_COGNITO_USER_POOL_ID",
-  // Stripe (lib/env.ts + ee/billing/env.ts)
-  "STRIPE_SECRET_KEY",
-  "STRIPE_WEBHOOK_SECRET",
-  "STRIPE_PRO_PRICE_ID",
-  "STRIPE_PRO_YEARLY_PRICE_ID",
-  "STRIPE_TEAM_BASE_PRICE_ID",
-  "STRIPE_TEAM_YEARLY_PRICE_ID",
-  "STRIPE_TEAM_LEGACY_199_PRICE_ID",
-  "STRIPE_TEAM_LEGACY_199_YEARLY_PRICE_ID",
-  "STRIPE_TEAM_LEGACY_PRICE_ID",
-  "STRIPE_TEAM_HOSTED_PRICE_ID",
-  "STRIPE_TEAM_HOSTED_YEARLY_PRICE_ID",
-  "STRIPE_SCALE_PRICE_ID",
-  "STRIPE_SCALE_YEARLY_PRICE_ID",
-  "STRIPE_SCALE_SELF_HOSTED_PRICE_ID",
-  "STRIPE_SCALE_SELF_HOSTED_YEARLY_PRICE_ID",
-  "STRIPE_ENTERPRISE_PRICE_ID",
-  // AWS Marketplace SaaS listing (ee/billing/aws-marketplace/env.ts) —
-  // ambient values would flip the marketplace flows live and aim the real
-  // AWS APIs, so tests always clear them.
-  "AWS_MARKETPLACE_PRODUCT_CODE",
-  "AWS_MARKETPLACE_CONTRACT_DIMENSION",
-  "AWS_MARKETPLACE_OVERAGE_DIMENSION",
-  "AWS_MARKETPLACE_REGION",
-  "AWS_MARKETPLACE_SNS_TOPIC_ARN",
   // Outbound comms
   "RESEND_API_KEY",
   "RESEND_WEBHOOK_SECRET",
   "RESEND_INBOUND_WEBHOOK_SECRET",
-  "DISCORD_WEBHOOK_URL",
-  "DISCORD_REVIEW_WEBHOOK_URL",
   "ENVIRONMENT",
   // Stores — ambient values reach real infrastructure
   "REDIS_HOST",
@@ -149,7 +121,12 @@ export const AMBIENT_HAZARD_VARS: readonly string[] = [
   "API_INTERNAL_URL",
   "GATEWAY_BASE_URL",
   "ONECLI_AGENT_PROXY_ADDRESS",
+  "ONECLI_AGENT_PROXY_SCHEME",
+  "ONECLI_AGENT_PROXY_TLS_ADDRESS",
   "ONECLI_TRUSTED_ORIGINS",
+  // Which peers' X-Forwarded-For counts (client-address.ts): an ambient
+  // value would change which address a test is counted under.
+  "ONECLI_TRUSTED_PROXIES",
   // Publish plane, read only by the resolver's legacy bind seed and the
   // ports-mode derivation (public-origins.ts).
   "ONECLI_BIND_HOST",
@@ -161,55 +138,11 @@ export const AMBIENT_HAZARD_VARS: readonly string[] = [
   "DEV_TRUST_ANY_AUTH_ORIGIN",
   "BETTER_AUTH_COOKIE_DOMAIN",
   "MAX_ORGS_PER_USER",
-  "RUNNER_TOKEN",
-  "CHANNEL_ADAPTER_TOKEN",
-  "RUNNER_ONLINE_THRESHOLD_SECONDS",
-  "SANDBOX_IDLE_STOP_SECONDS",
-  "SANDBOX_BACKGROUND_CAP_SECONDS",
-  "TURN_CEILING_SECONDS",
-  "TURN_CEILING_WARNING_SECONDS",
-  "TURN_STALL_SECONDS",
-  "STALE_DISPATCH_SECONDS",
-  "MAX_HELD_AWAKE_SANDBOXES",
-  "SANDBOX_DEFAULT_TIMEZONE",
-  // SSH front door
-  "SSH_TERMINATOR_SECRET",
-  "SSH_CA_KMS_KEY_ARN",
-  "SSH_CA_PRIVATE_KEY",
-  "SSH_HOST",
-  "SSH_PORT",
-  "SSH_CERT_TTL_SECONDS",
-  "SSH_CERT_MINTS_PER_HOUR",
-  "SSH_MAX_SESSIONS_PER_AGENT",
-  "SSH_MAX_SESSION_SECONDS",
-  "SSH_IDLE_TIMEOUT_SECONDS",
-  "SSH_SESSION_LEASE_SECONDS",
-  // Sandbox ports / previews — presence lights the preview routes and the
-  // agent's Ports section.
-  "PREVIEW_DOMAIN",
-  "PREVIEW_RELAY_SECRET",
   // Published egress identity (plans/stable-egress-identity.md) — presence
   // flips GET /v1/instance/egress from 404 to a live feed at module load,
   // and a malformed ambient value throws at import.
   "EGRESS_IPV4_ADDRESSES",
   "EGRESS_REGION",
-  // Attachment object storage (plans/agent-owns-its-machine.md tier 3) —
-  // presence flips the edition's blob store from Postgres to S3 at module
-  // load; an ambient bucket name would send every attachment test at AWS.
-  "ATTACHMENTS_S3_BUCKET",
-  // Provider base URLs (test doubles point these at fakes per suite)
-  "SLACK_API_BASE_URL",
-  "SLACK_CDN_BASE_URL",
-  "ANTHROPIC_API_BASE_URL",
-  "OPENAI_API_BASE_URL",
-  // The shared Slack app (deployment config): ambient real credentials would
-  // make the shared arm exist inside tests — the routes and posture helpers
-  // branch on presence, so these must never leak in from a dev shell.
-  "SLACK_SHARED_CLIENT_ID",
-  "SLACK_SHARED_CLIENT_SECRET",
-  "SLACK_SHARED_SIGNING_SECRET",
-  "SLACK_SHARED_APP_ID",
-  "SLACK_SHARED_APP_MANAGER_APPROVED",
   // AWS default credential chain — read inside the SDK, not via a literal
   // process.env, so the source-scan guard can't see these; a dev's live AWS
   // credentials must not be reachable from a test process. AWS_REGION stays
@@ -266,6 +199,44 @@ export const AMBIENT_HAZARD_VARS: readonly string[] = [
   "ZOOM_CLIENT_ID",
   "ZOOM_CLIENT_SECRET",
 ];
+
+/**
+ * Hazards named by prefix: every ambient variable whose name starts with
+ * one is deleted, and a production read of such a name is classified. For a
+ * family of settings read together, where one left ambient changes what
+ * the others mean: the envelope backend's key, its key map and the id new
+ * values name (`KMS_`), the team chat hooks the private build posts
+ * notices to (`DISCORD_`), which an ambient value would aim at a live channel,
+ * and the payment provider and cloud marketplace listing (`STRIPE_`,
+ * `AWS_MARKETPLACE_`, private code only), whose keys and ids would aim tests
+ * at live accounts, and the demo sandbox's provider key and limits (`BOAT_`,
+ * `DEMO_SANDBOX_`, private code only): an ambient key would make real
+ * sandboxes on the live Boat account.
+ */
+export const AMBIENT_HAZARD_PREFIXES: readonly string[] = [
+  "KMS_",
+  "DISCORD_",
+  "STRIPE_",
+  "AWS_MARKETPLACE_",
+  "BOAT_",
+  "DEMO_SANDBOX_",
+];
+
+/** The prefixes above that only private code reads: a build without the
+ *  private folders has no read under them. */
+export const PRIVATE_ONLY_PREFIXES: readonly string[] = [
+  "KMS_",
+  "DISCORD_",
+  "STRIPE_",
+  "AWS_MARKETPLACE_",
+  "BOAT_",
+  "DEMO_SANDBOX_",
+];
+
+/** Whether a name is a hazard: listed, or under a listed prefix. */
+export const isAmbientHazard = (name: string): boolean =>
+  AMBIENT_HAZARD_VARS.includes(name) ||
+  AMBIENT_HAZARD_PREFIXES.some((prefix) => name.startsWith(prefix));
 
 /**
  * Nonexistent path pinned into `GATEWAY_CA_PEM_FILE` so the CA loader's
@@ -359,6 +330,11 @@ export const normalizeTestEnv = (env: NodeJS.ProcessEnv): void => {
 
   for (const name of AMBIENT_HAZARD_VARS) {
     delete env[name];
+  }
+  for (const name of Object.keys(env)) {
+    if (AMBIENT_HAZARD_PREFIXES.some((prefix) => name.startsWith(prefix))) {
+      delete env[name];
+    }
   }
 
   env.NODE_ENV = "test";

@@ -1,5 +1,8 @@
 import { request as httpRequest } from "node:http";
 import { connect as netConnect } from "node:net";
+import { inject } from "vitest";
+
+import { isLookupTimeout, noteLookupRetry } from "./lookup-retry.js";
 
 /**
  * Driving the gateway as an agent does.
@@ -33,7 +36,7 @@ export interface ProxyRequestOptions {
 export const proxyAuthHeader = (token: string): string =>
   `Basic ${Buffer.from(`x:${token}`).toString("base64")}`;
 
-export const throughProxy = (
+const sendOnce = (
   gatewayOrigin: string,
   options: ProxyRequestOptions,
 ): Promise<ProxyResponse> => {
@@ -91,6 +94,38 @@ export const throughProxy = (
     req.end();
   });
 };
+
+/**
+ * {@link throughProxy} with the retry reported to `onRetry`. Exported for the
+ * harness's own test, which counts retries itself so that it adds nothing to
+ * the run's count.
+ */
+export const throughProxyReporting = async (
+  gatewayOrigin: string,
+  options: ProxyRequestOptions,
+  onRetry: (host: string) => void,
+): Promise<ProxyResponse> => {
+  const first = await sendOnce(gatewayOrigin, options);
+  if (!isLookupTimeout(first.status, first.body)) return first;
+  onRetry(new URL(options.url).hostname);
+  return sendOnce(gatewayOrigin, options);
+};
+
+/**
+ * Send one request through the gateway, as an agent's HTTP client would.
+ *
+ * Sent once more, and only once, when the gateway answers that its name
+ * lookup for the target timed out (see `lookup-retry.ts`). The gateway sent
+ * nothing in that case. Any other answer, and any transport error, is
+ * returned or thrown as it came.
+ */
+export const throughProxy = (
+  gatewayOrigin: string,
+  options: ProxyRequestOptions,
+): Promise<ProxyResponse> =>
+  throughProxyReporting(gatewayOrigin, options, (host) =>
+    noteLookupRetry(inject("lookupRetryLog"), host),
+  );
 
 /** A response body as the client actually received it, chunk by chunk. */
 export interface StreamedResponse {
@@ -186,16 +221,25 @@ export interface ConnectResult {
 export const connectThroughProxy = (
   gatewayOrigin: string,
   authority: string,
-  options: { readonly token?: string; readonly timeoutMs?: number } = {},
+  options: {
+    readonly token?: string;
+    /** A whole `Proxy-Authorization` value, sent as it is. For shapes the
+     * token option cannot make, such as an empty token. */
+    readonly proxyAuthorization?: string;
+    readonly timeoutMs?: number;
+  } = {},
 ): Promise<ConnectResult> => {
   const gateway = new URL(gatewayOrigin);
 
   return new Promise<ConnectResult>((resolve, reject) => {
     const socket = netConnect(Number(gateway.port), gateway.hostname, () => {
+      const value =
+        options.proxyAuthorization ??
+        (options.token !== undefined
+          ? proxyAuthHeader(options.token)
+          : undefined);
       const auth =
-        options.token !== undefined
-          ? `Proxy-Authorization: ${proxyAuthHeader(options.token)}\r\n`
-          : "";
+        value !== undefined ? `Proxy-Authorization: ${value}\r\n` : "";
       socket.write(
         `CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n${auth}\r\n`,
       );

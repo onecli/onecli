@@ -10,6 +10,7 @@ import {
 } from "vitest";
 
 import { proofDatabaseUrl } from "../testing/pg-proof.js";
+import { ciphertextOwner } from "../lib/ciphertext-owners";
 
 /**
  * Org-shared vendor OAuth clients on REAL PostgreSQL through the REAL HTTP
@@ -60,10 +61,12 @@ describe.skipIf(!PROOF_URL)(
   () => {
     beforeAll(async () => {
       process.env.DATABASE_URL = PROOF_URL;
-      // onprem edition (local crypto, no KMS) with the REAL EE role resolver and
-      // workspace access checker wired in and CAPS.rbac forced on, so admin vs
-      // member is decided by the production gates.
-      process.env.NEXT_PUBLIC_EDITION = "onprem";
+      // Local crypto with an access check that reads
+      // the membership rows, so admin vs member is decided by the production
+      // gates.
+      (await import("../testing/build-capabilities")).installTestCapabilities(
+        false,
+      );
       process.env.SECRET_ENCRYPTION_KEY =
         "7eeHVTcHkPw4rfI6wb0LSZje0mKDphzuz8QLocq0Egw=";
       process.env.OAUTH_STATE_SECRET = "proof-oauth-state-secret";
@@ -74,25 +77,18 @@ describe.skipIf(!PROOF_URL)(
       ({ db } = await import("@onecli/db"));
       const { createApiApp } = await import("../app.js");
       const providers = await import("../providers/index.js");
-      const { getUserRole, eeWorkspaceAccessChecker } =
-        await import("../ee/services/authorization-service.js");
       const { orgAppConfig } = await import("../apps/org-app-config.js");
-      const { initWorkspaceAccessChecker } =
-        await import("../providers/access-checker.js");
-      providers.initRoleResolver({ getUserRole });
-      initWorkspaceAccessChecker(eeWorkspaceAccessChecker);
+      const { initAccessCheck } = await import("../providers/access-check.js");
+      const { membershipAccessCheck } =
+        await import("../testing/membership-access-check.js");
+      // A stand-in with the rule a build with teams applies: an active admin
+      // or owner, or a member with a sharing row, read from the real
+      // database. The real check is private code with its own tests.
+      initAccessCheck(membershipAccessCheck);
       providers.initOrgAppConfig(orgAppConfig);
       ({ resolveAppCredentials } =
         await import("../apps/resolve-credentials.js"));
       ({ getApp } = await import("../apps/registry.js"));
-
-      // Enforce roles for real (CAPS.rbac), so the member 403 is the gate, not
-      // a coincidence.
-      const env = await import("../lib/env.js");
-      Object.defineProperty(env.CAPS, "rbac", {
-        value: true,
-        configurable: true,
-      });
 
       app = createApiApp({
         getSession: async (request: Request) => {
@@ -262,15 +258,15 @@ describe.skipIf(!PROOF_URL)(
       expect(status.status).toBe(200);
     });
 
-    // Free self-host is a flat team (no role enforcement): there the same
-    // gate only fences active membership, so a plain member CAN save. The
-    // admin rule above must not lock a self-hoster out of their own setup.
-    it("with roles off (flat-team self-host) a member can save workspace credentials", async () => {
-      const env = await import("../lib/env.js");
-      Object.defineProperty(env.CAPS, "rbac", {
-        value: false,
-        configurable: true,
-      });
+    // A build with no access check of its own reads every active member as
+    // the owner, so there a plain member CAN save. The admin rule above must
+    // not lock a self-hoster out of their own setup.
+    it("with the default access check a member can save workspace credentials", async () => {
+      const { initAccessCheck, ownerOfOwnOrganization } =
+        await import("../providers/access-check.js");
+      const { membershipAccessCheck } =
+        await import("../testing/membership-access-check.js");
+      initAccessCheck(ownerOfOwnOrganization);
       try {
         const res = await save(
           "/v1/apps/google-drive/config",
@@ -281,10 +277,7 @@ describe.skipIf(!PROOF_URL)(
         expect(res.status).toBe(201);
         expect(await clientIdFor(WS_A, "gmail")).toBe("member-google");
       } finally {
-        Object.defineProperty(env.CAPS, "rbac", {
-          value: true,
-          configurable: true,
-        });
+        initAccessCheck(membershipAccessCheck);
       }
     });
 
@@ -316,8 +309,11 @@ describe.skipIf(!PROOF_URL)(
     // without retyping its secret moves that secret onto the group row.
     it("re-saving a legacy per-app row with the secret left empty keeps its secret", async () => {
       const { getCrypto } = await import("../providers/index.js");
+      // Sealed for this row in its organization, as the product would have.
+      const legacyId = `${P}legacy-gmail`;
       await db.appConfig.create({
         data: {
+          id: legacyId,
           scope: "workspace",
           workspaceId: WS_A,
           provider: "gmail",
@@ -325,6 +321,7 @@ describe.skipIf(!PROOF_URL)(
           settings: { clientId: "legacy-gmail" },
           credentials: await getCrypto().encrypt(
             JSON.stringify({ clientSecret: "legacy-secret" }),
+            ciphertextOwner("appConfig", ORG, legacyId),
           ),
         },
       });

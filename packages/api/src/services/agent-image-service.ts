@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { db } from "@onecli/db";
 import { getSelfUrl } from "../providers/self-url";
+import { RASTER_FORMATS, sniffRasterMime } from "../lib/raster-image";
 import { ServiceError } from "./errors";
 
 /**
@@ -22,40 +23,6 @@ import { ServiceError } from "./errors";
  */
 
 export const MAX_AGENT_IMAGE_BYTES = 1024 * 1024; // 1MB
-
-/**
- * Raster-only, verified by MAGIC BYTES — never the client's Content-Type.
- * SVG is deliberately refused: a stored SVG is a script container, and even
- * with nosniff the risk buys nothing an avatar needs.
- */
-const sniffImageMime = (bytes: Buffer): string | null => {
-  if (
-    bytes.length >= 8 &&
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4e &&
-    bytes[3] === 0x47
-  ) {
-    return "image/png";
-  }
-  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8) {
-    return "image/jpeg";
-  }
-  if (
-    bytes.length >= 12 &&
-    bytes.subarray(0, 4).toString("ascii") === "RIFF" &&
-    bytes.subarray(8, 12).toString("ascii") === "WEBP"
-  ) {
-    return "image/webp";
-  }
-  if (
-    bytes.length >= 6 &&
-    ["GIF87a", "GIF89a"].includes(bytes.subarray(0, 6).toString("ascii"))
-  ) {
-    return "image/gif";
-  }
-  return null;
-};
 
 const requireAgent = async (workspaceId: string, agentId: string) => {
   const agent = await db.agent.findFirst({
@@ -80,11 +47,12 @@ export const setAgentImage = async (
       `Images are capped at ${Math.floor(MAX_AGENT_IMAGE_BYTES / (1024 * 1024))}MB.`,
     );
   }
-  const mime = sniffImageMime(bytes);
+  // Raster only, by magic bytes (SVG refused): see `sniffRasterMime`.
+  const mime = sniffRasterMime(bytes);
   if (!mime) {
     throw new ServiceError(
       "UNPROCESSABLE",
-      "The image must be a PNG, JPEG, WebP, or GIF.",
+      `The image must be a ${RASTER_FORMATS}.`,
     );
   }
   const imageKey = randomBytes(16).toString("hex");

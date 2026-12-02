@@ -7,7 +7,8 @@
 # `name: onecli` matches the main file ON PURPOSE: same project, so this is the
 # SAME postgres — container onecli-postgres-1, volume onecli_pgdata — that a
 # `docker compose -f docker/docker-compose.yml up` addresses. The service block
-# below must stay a verbatim copy of the main file's postgres service.
+# below must stay a copy of the main file's postgres service, except `ports`:
+# dev publishes the database for `pnpm dev` and Prisma, on 127.0.0.1 only.
 #
 # Invoke with `--project-directory .` from the repo root so `${…}`
 # interpolation reads the root `.env` (the dev file), not `docker/.env` (the
@@ -25,7 +26,7 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql
     ports:
-      - "${ONECLI_BIND_HOST:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-onecli}"]
       interval: 5s
@@ -35,18 +36,19 @@ services:
     networks:
       - onecli
 
-  # Cloud-edition DEV cache. `pnpm dev` starts this only when your .env says
-  # EDITION=cloud — self-hosted Redis is enterprise-licensed (the gateway
-  # refuses REDIS_HOST unentitled), so nothing on the onprem/default path ever
-  # touches it. Profile-gated as belt-and-braces: `pnpm db:up` targets
-  # `postgres` by name and db:down/db:nuke never see this service; the
-  # launcher's explicit `up redis` activates the profile itself.
+  # The DEV shared store. `pnpm dev` starts this only when your .env needs one
+  # (SHARED_STORE_URL on localhost; the public gateway build refuses it), so
+  # the default path never touches it. Profile-gated as belt-and-braces:
+  # `pnpm db:up` targets `postgres` by name and db:down/db:nuke never see
+  # this service; the launcher's explicit `up redis` activates the profile itself.
+  # Published on 127.0.0.1 only: it has no password, and a LAN or bridge bind
+  # would open it to every container on the host.
   redis:
     image: redis:7-alpine
     restart: unless-stopped
     profiles: ["redis"]
     ports:
-      - "${ONECLI_BIND_HOST:-127.0.0.1}:${REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${SHARED_STORE_PORT:-6379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s

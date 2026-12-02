@@ -1,19 +1,15 @@
 "use client";
 
-import { Check, Info, TriangleAlert, X } from "lucide-react";
+import { Check, Info, X } from "lucide-react";
 import { Button } from "@onecli/ui/components/button";
 import { cn } from "@onecli/ui/lib/utils";
 import type {
-  ApprovalDecisionInput,
   ApprovalDetail,
   GroupedOutcome,
   PendingApproval,
 } from "@/lib/api/approvals";
 import { ApprovalLink } from "./approval-link";
 import { rowsBesideTitle, subjectRow } from "./approval-rows";
-import { withDecidedVia } from "./decided-via";
-import { approvalResultLine } from "@onecli/api/lib/approval-result";
-import type { ApprovalResult } from "@/lib/api/approval-outcomes";
 
 /** Fields a row shows: the record's identifying values, never all of it. */
 const ROW_FIELDS = 3;
@@ -104,20 +100,15 @@ const OUTCOME_BADGE: Record<
 
 /**
  * One request on a grouped card: its identifying fields (records linked),
- * a Details button, and its own labeled Approve / Deny, so deciding one
- * request is as explicit as deciding all of them. Once decided the row
- * stays, disabled, showing only the outcome.
+ * and a Details button. Read-only: the card's own buttons decide every
+ * row together. Once decided the row stays, dimmed, showing its outcome.
  */
 export const GroupedApprovalRow = ({
   approval,
   layout,
   ordinal,
   odd,
-  busy,
   outcome,
-  via,
-  result,
-  onDecide,
   onDetails,
 }: {
   approval: PendingApproval;
@@ -128,13 +119,7 @@ export const GroupedApprovalRow = ({
   ordinal?: number;
   /** Not the card's main action: flagged so it can't hide in the batch. */
   odd: boolean;
-  busy: boolean;
   outcome?: GroupedOutcome;
-  /** Where a person decided it (`slack`, `web`), when known. */
-  via?: string;
-  /** What an approved request actually did upstream, when known. */
-  result?: ApprovalResult;
-  onDecide: (decision: ApprovalDecisionInput) => void;
   onDetails: () => void;
 }) => {
   const fields = groupRowFields(approval, layout);
@@ -146,11 +131,6 @@ export const GroupedApprovalRow = ({
   const own = ordinal === undefined ? action : `Request ${ordinal}`;
   const name = fields[0]?.value ?? own;
   const badge = outcome ? OUTCOME_BADGE[outcome] : null;
-  // An approval that did not do what it said: the row says so (the short
-  // count on the badge, the reason on hover).
-  const resultLine =
-    outcome === "approved" ? approvalResultLine(result) : undefined;
-  const failure = resultLine?.failed ? resultLine : undefined;
   return (
     <li
       className={cn(
@@ -187,56 +167,15 @@ export const GroupedApprovalRow = ({
       {badge ? (
         <span
           role="status"
-          title={failure?.text}
           className={cn(
             "inline-flex h-6 shrink-0 items-center gap-1 rounded-md border px-1.5 text-xs font-medium",
-            failure
-              ? "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300"
-              : badge.className,
+            badge.className,
           )}
         >
-          {failure ? (
-            <TriangleAlert aria-hidden="true" className="size-3.5" />
-          ) : (
-            badge.icon && <badge.icon aria-hidden="true" className="size-3.5" />
-          )}
-          {outcome ? withDecidedVia(badge.label, outcome, via) : badge.label}
-          {failure && (
-            <>
-              {/* The badge fits the count; the whole line (with the
-                  upstream's reason) is the tooltip, and what a screen reader
-                  reads, so it never depends on a mouse hover. */}
-              <span aria-hidden="true"> · {failure.short}</span>
-              <span className="sr-only"> · {failure.text}</span>
-            </>
-          )}
+          {badge.icon && <badge.icon aria-hidden="true" className="size-3.5" />}
+          {badge.label}
         </span>
-      ) : (
-        <>
-          <Button
-            variant="outline"
-            size="xs"
-            disabled={busy}
-            onClick={() => onDecide("deny")}
-            className="text-destructive hover:text-destructive hover:border-destructive hover:bg-destructive/10 focus-visible:border-destructive shrink-0 gap-1 px-2"
-            aria-label={`Deny ${name}`}
-          >
-            <X aria-hidden="true" className="size-3.5" />
-            Deny
-          </Button>
-          <Button
-            variant="outline"
-            size="xs"
-            disabled={busy}
-            onClick={() => onDecide("approve")}
-            className="shrink-0 gap-1 px-2 text-emerald-700 hover:border-emerald-600 hover:bg-emerald-600/15 hover:text-emerald-700 focus-visible:border-emerald-600 dark:text-emerald-400"
-            aria-label={`Approve ${name}`}
-          >
-            <Check aria-hidden="true" className="size-3.5" />
-            Approve
-          </Button>
-        </>
-      )}
+      ) : null}
     </li>
   );
 };

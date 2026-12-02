@@ -13,12 +13,17 @@ vi.hoisted(() => {
 // a test says otherwise, whatever the ambient lane.
 const edition = vi.hoisted(() => ({ isCloud: false }));
 
-vi.mock("../lib/env", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../lib/env")>()),
-  get IS_CLOUD() {
-    return edition.isCloud;
-  },
-}));
+vi.mock("../lib/build-capabilities", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../lib/build-capabilities")>();
+  return {
+    ...actual,
+    buildCapability: (name: "platformAppNeedsUserAuth") =>
+      name === "platformAppNeedsUserAuth"
+        ? edition.isCloud
+        : actual.buildCapability(name),
+  };
+});
 
 import { githubApp } from "./github-app";
 import { pkceChallenge, pkceVerifier } from "./oauth/pkce";

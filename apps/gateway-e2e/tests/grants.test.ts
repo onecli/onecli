@@ -1,11 +1,12 @@
 import { describe, expect } from "vitest";
 
 import { GATEWAY_APP_URL } from "../src/gateway.js";
+import { throughMitm } from "../src/mitm.js";
 import { throughProxy } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
 
-const PROJ_SECRET = "sk-e2e-ungranted-proj";
-const ORG_SECRET = "sk-e2e-ungranted-org";
+const PROJ_VALUE = "sk-e2e-ungranted-proj";
+const ORG_VALUE = "sk-e2e-ungranted-org";
 
 /**
  * The step-7 law, end to end through the real binary: org/workspace injection is
@@ -26,13 +27,13 @@ describe("grant-driven injection (attach-model step 7)", () => {
           {
             hostPattern: "127.0.0.1",
             headerName: "x-proj-key",
-            value: PROJ_SECRET,
+            value: PROJ_VALUE,
           },
           {
             scope: "organization",
             hostPattern: "127.0.0.1",
             headerName: "x-org-key",
-            value: ORG_SECRET,
+            value: ORG_VALUE,
           },
         ],
       });
@@ -61,13 +62,13 @@ describe("grant-driven injection (attach-model step 7)", () => {
           {
             hostPattern: "127.0.0.1",
             headerName: "x-proj-key",
-            value: PROJ_SECRET,
+            value: PROJ_VALUE,
           },
           {
             scope: "organization",
             hostPattern: "127.0.0.1",
             headerName: "x-org-key",
-            value: ORG_SECRET,
+            value: ORG_VALUE,
           },
         ],
       });
@@ -79,8 +80,10 @@ describe("grant-driven injection (attach-model step 7)", () => {
       });
 
       const [seen] = await upstream.waitForRequests(1);
-      expect(seen?.header("x-proj-key")).toBe(PROJ_SECRET);
-      expect(seen?.header("x-org-key")).toBe(ORG_SECRET);
+      expect(seen?.header("x-proj-key")).toBe(PROJ_VALUE);
+      // A grant does not reach past the vault: an organization secret not
+      // shared with it stays out.
+      expect(seen?.header("x-org-key")).toBeUndefined();
     },
   );
 
@@ -114,6 +117,7 @@ describe("grant-driven injection (attach-model step 7)", () => {
       // actionable pointer.
       expect(res.status).toBe(401);
       expect(res.header("x-should-retry")).toBe("false");
+      expect(res.header("x-onecli-decision")).toBe("no_credential");
       const body = res.json() as {
         error: string;
         provider: string;
@@ -172,8 +176,10 @@ describe("grant-driven injection (attach-model step 7)", () => {
     async (cx) => {
       // The agent HAS the key; its stored value just cannot be decrypted (a
       // rotated encryption key, a corrupted row). "Attach the key to this
-      // agent" would send the person to a grant they already hold.
-      const upstream = await cx.upstream();
+      // agent" would send the person to a grant they already hold. Over TLS:
+      // over plain http:// an unreadable credential is refused outright
+      // (cleartext.test.ts) before any upstream answer.
+      const upstream = await cx.upstreamTls();
       upstream.respond({ status: 401, body: '{"error":"missing api key"}' });
       await cx.seed({
         grantAll: true,
@@ -187,9 +193,11 @@ describe("grant-driven injection (attach-model step 7)", () => {
       });
       const gw = await cx.startGateway();
 
-      const res = await throughProxy(gw.origin, {
-        url: upstream.url("/v1/messages"),
+      const res = await throughMitm(gw.origin, {
+        authority: upstream.authority,
+        path: "/v1/messages",
         token: cx.ids.agentToken,
+        caPath: gw.caPath,
       });
 
       expect(res.status).toBe(401);

@@ -44,6 +44,7 @@ use serde_json::Value;
 use tracing::{debug, warn};
 
 use crate::connect::{PolicyEngine, PolicyEngineExt as _};
+use crypto::owners;
 
 /// The pieces of an OAuth refresh the caller has already resolved.
 pub(crate) struct OAuthRefresh<'a> {
@@ -150,12 +151,14 @@ pub(crate) async fn refresh_oauth_token(
         }
     };
 
+    let owner =
+        owners::APP_CONNECTION_CREDENTIALS.owner(&stored.owner_org_id, refresh.connection_id);
     let current: Value = match engine
         .crypto
-        .decrypt(&stored.credentials)
+        .decrypt(&stored.credentials, &owner)
         .await
         .map_err(|e| e.to_string())
-        .and_then(|json| serde_json::from_str(&json).map_err(|e| e.to_string()))
+        .and_then(|json| serde_json::from_str(json.expose()).map_err(|e| e.to_string()))
     {
         Ok(v) => v,
         Err(e) => {
@@ -208,6 +211,7 @@ pub(crate) async fn refresh_oauth_token(
     let connection_id = refresh.connection_id.to_string();
     let provider = refresh.provider.to_string();
     let config = refresh.config;
+    let owner_org_id = stored.owner_org_id;
     let stored = stored.credentials;
     let drain_guard = shutdown::task_guard();
     let spend = tokio::spawn(async move {
@@ -241,7 +245,16 @@ pub(crate) async fn refresh_oauth_token(
         if let Some(rotated) = rotated {
             next["refresh_token"] = Value::String(rotated);
         }
-        persist(&crypto, &mut *tx, &connection_id, &provider, &stored, &next).await;
+        persist(
+            &crypto,
+            &mut *tx,
+            &owner_org_id,
+            &connection_id,
+            &provider,
+            &stored,
+            &next,
+        )
+        .await;
         if let Err(e) = tx.commit().await {
             warn!(provider = %provider, error = %e, "token refresh: commit failed; the new token is not stored");
         }
@@ -338,6 +351,7 @@ pub(crate) async fn flag_revoked_key(
 pub(crate) async fn persist<'c, E>(
     crypto: &crypto::CryptoService,
     executor: E,
+    owner_org_id: &str,
     connection_id: &str,
     provider: &str,
     expected: &str,
@@ -349,7 +363,8 @@ pub(crate) async fn persist<'c, E>(
         debug!(provider = %provider, "failed to serialize refreshed credentials");
         return;
     };
-    let encrypted = match crypto.encrypt(&json).await {
+    let owner = owners::APP_CONNECTION_CREDENTIALS.owner(owner_org_id, connection_id);
+    let encrypted = match crypto.encrypt(&json, &owner).await {
         Ok(encrypted) => encrypted,
         Err(e) => {
             debug!(provider = %provider, error = ?e, "failed to encrypt refreshed credentials");
@@ -444,8 +459,8 @@ mod tests {
         );
     }
 
-    /// The Salesforce incident: the stored token still had hours on its
-    /// `expires_at` when the provider refused it. Refused means dead.
+    /// A Salesforce token can still have hours left on its stored
+    /// `expires_at` when the provider refuses it. Refused means dead.
     #[test]
     fn a_refused_token_is_never_usable_whatever_its_expiry() {
         let now = now_secs();

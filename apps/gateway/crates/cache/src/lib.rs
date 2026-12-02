@@ -2,12 +2,18 @@
 //!
 //! Two backends behind one trait, selected at startup by the composition
 //! root (`wiring`):
-//! Redis (`ConnectionManager`, TLS + AUTH) when `REDIS_HOST`
-//! is set, else an in-memory `DashMap` for single-instance deployments.
+//! the build's shared store when one is configured (`SHARED_STORE_URL`),
+//! else an in-memory `DashMap` for single-instance deployments.
 //!
 //! All values are serialized to JSON — the `CacheStore` trait is
 //! type-agnostic. Consumers use namespaced keys to avoid collisions
-//! (e.g., `connect:{token}:{host}`, `cred:{user}:{host}`).
+//! (e.g., `connect:v2:{org}:{workspace}:{agent}:{host}`).
+//!
+//! A key is never logged whole. Keys are built from ids only, but a key is
+//! still the one place a caller's input reaches a log line from this layer,
+//! so both stores log [`loggable_key`]: the namespace and a short hash.
+
+pub mod flush;
 
 use std::time::{Duration, Instant};
 
@@ -16,6 +22,18 @@ use dashmap::DashMap;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tracing::warn;
+
+/// What a log line may say about a cache key: its namespace (the text before
+/// the first `:`) and the first 12 hex digits of a SHA-256 of the whole key.
+/// The hash tells two keys apart across log lines and says nothing about what
+/// is in them. Both stores log this, never the key.
+#[must_use]
+pub fn loggable_key(key: &str) -> String {
+    let namespace = key.split_once(':').map_or("", |(ns, _)| ns);
+    let digest = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
+    let short = hex::encode(&digest.as_ref()[..6]);
+    format!("{namespace}:#{short}")
+}
 
 /// Generic key-value cache with TTL.
 ///
@@ -57,7 +75,15 @@ impl dyn CacheStore + '_ {
         match serde_json::from_str(&raw) {
             Ok(val) => Some(val),
             Err(e) => {
-                warn!(key, error = %e, "cache deserialization failed, treating as miss");
+                // Never the error's text: serde quotes the input it choked
+                // on, and the input is the cached value.
+                warn!(
+                    key = %loggable_key(key),
+                    error = ?e.classify(),
+                    line = e.line(),
+                    column = e.column(),
+                    "cache deserialization failed, treating as miss"
+                );
                 None
             }
         }
@@ -67,21 +93,19 @@ impl dyn CacheStore + '_ {
     pub async fn set<T: Serialize>(&self, key: &str, value: &T, ttl_secs: u64) {
         match serde_json::to_string(value) {
             Ok(raw) => self.set_raw(key, &raw, ttl_secs).await,
-            Err(e) => warn!(key, error = %e, "cache serialization failed, value not cached"),
+            Err(e) => warn!(
+                key = %loggable_key(key),
+                error = ?e.classify(),
+                "cache serialization failed, value not cached"
+            ),
         }
     }
 }
 
-/// Whether a non-blank REDIS_HOST is configured (shared by both stores).
-pub fn redis_host_configured() -> bool {
-    std::env::var("REDIS_HOST").is_ok_and(|v| !v.trim().is_empty())
-}
-
 /// The in-memory cache store (single-instance deployments, unit tests).
 ///
-/// Backend selection lives in the composition root (`wiring`): Redis when
-/// `REDIS_HOST` is set (the licensed multi-instance backend in `ee::ha`),
-/// else this store. This module never reaches into the licensed code.
+/// Backend selection lives in the composition root (`wiring`): the build's
+/// shared stores hook when it has one, else this store.
 pub fn in_memory() -> std::sync::Arc<dyn CacheStore> {
     std::sync::Arc::new(InMemoryCacheStore::new())
 }
@@ -93,8 +117,8 @@ struct CachedEntry {
     expires_at: Instant,
 }
 
-/// In-memory cache backed by `DashMap`. Used when `REDIS_HOST` is not set
-/// (single-instance deployments).
+/// In-memory cache backed by `DashMap`. Used when no shared store is
+/// configured (single-instance deployments).
 ///
 /// Expired entries are evicted lazily on read — no background reaper.
 /// Acceptable for the gateway's bounded key space (one entry per
@@ -178,6 +202,23 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    /// A loggable key keeps the namespace, hides the rest, and tells keys
+    /// apart.
+    #[test]
+    fn loggable_key_hides_all_but_the_namespace() {
+        let a = loggable_key("connect:v2:org_1:ws_1:agent_1:api.example.com");
+        let b = loggable_key("connect:v2:org_1:ws_1:agent_2:api.example.com");
+        assert!(a.starts_with("connect:#"), "{a}");
+        assert_eq!(a.len(), "connect:#".len() + 12);
+        assert!(!a.contains("agent_1") && !a.contains("org_1"), "{a}");
+        assert_ne!(a, b);
+        assert_eq!(
+            a,
+            loggable_key("connect:v2:org_1:ws_1:agent_1:api.example.com")
+        );
+        assert!(loggable_key("aoc_no_namespace").starts_with(":#"));
+    }
+
     /// Helper: create a store as `Arc<dyn CacheStore>` to test the dyn path.
     fn new_store() -> Arc<dyn CacheStore> {
         Arc::new(InMemoryCacheStore::new())
@@ -219,24 +260,24 @@ mod tests {
     #[tokio::test]
     async fn del_by_prefix_removes_matching_entries() {
         let store = new_store();
-        store.set("connect:acc1:tok1:host1", &"v1", 60).await;
-        store.set("connect:acc1:tok2:host2", &"v2", 60).await;
-        store.set("connect:acc2:tok3:host3", &"v3", 60).await;
+        store.set("connect:acc1:agent1:host1", &"v1", 60).await;
+        store.set("connect:acc1:agent2:host2", &"v2", 60).await;
+        store.set("connect:acc2:agent3:host3", &"v3", 60).await;
         store.set("rate:rule1:tok1:123", &"1", 60).await;
 
         store.del_by_prefix("connect:acc1:").await;
 
         assert!(store
-            .get::<String>("connect:acc1:tok1:host1")
+            .get::<String>("connect:acc1:agent1:host1")
             .await
             .is_none());
         assert!(store
-            .get::<String>("connect:acc1:tok2:host2")
+            .get::<String>("connect:acc1:agent2:host2")
             .await
             .is_none());
         assert_eq!(
             store
-                .get::<String>("connect:acc2:tok3:host3")
+                .get::<String>("connect:acc2:agent3:host3")
                 .await
                 .as_deref(),
             Some("v3")

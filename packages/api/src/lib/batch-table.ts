@@ -57,7 +57,7 @@ export interface TabledApproval extends GroupableApproval {
 }
 
 export interface MergedBatchTable<A> {
-  /** Every request merged, in arrival order: what Approve all decides. */
+  /** Every request merged, in arrival order: what Allow once decides. */
   approvals: A[];
   /** The agent's label for the task, when it gave one. */
   label: string | null;

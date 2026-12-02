@@ -13,9 +13,12 @@ import {
   loadRulesForSimulation,
 } from "../policy-simulate/load-rules";
 import {
+  agentProfilesOf,
+  principalsForAgent,
   resolvePrincipalSet,
   type PrincipalSet,
 } from "../policy-simulate/principal-set";
+import { sharedWithVault } from "../policy-simulate/vault-pool";
 import { loadConnectionProviders } from "../policy-simulate/connection-providers";
 import { loadSecretHosts } from "../policy-simulate/secret-hosts";
 import { toSimRule, type SimRule } from "../policy-simulate/sim-rule";
@@ -166,6 +169,10 @@ interface EngineCtx {
   principals: PrincipalSet;
   probe: (host: string) => boolean;
   viewerSeesOrgRules: boolean;
+  /** The agent's secrets that inject on `host`: what a request there carries,
+   * so an item permission is decided by the strictest of THOSE items, as the
+   * gateway decides it. */
+  secretIdsOn: (host: string) => string[];
 }
 
 /** A connection's effective status = its provider's per-tool decision rollup
@@ -222,8 +229,14 @@ const secretAccessStatus = (
     agentId: engine.agentId,
     userIds: engine.principals.userIds,
     groupIds: engine.principals.groupIds,
+    ...(engine.principals.profileId !== undefined
+      ? { profileId: engine.principals.profileId }
+      : {}),
     hasInjections: true, // the secret is the attached credential
     isLlmHost: isLlmHost(host),
+    // Every key of the agent's on this host rides along with this one, so a
+    // sibling at never or ask decides with it, as at the gateway.
+    injectedSecretIds: engine.secretIdsOn(host),
   });
   return outcomeToDecision(outcome).action === "block" ? "blocked" : "usable";
 };
@@ -251,27 +264,6 @@ export const effectiveCredentials = async (
   });
   if (!agent) throw new ServiceError("NOT_FOUND", "Agent not found.");
 
-  const secretPoolWhere = (level: "organization" | "workspace") =>
-    level === "workspace"
-      ? { workspaceId: ctx.workspaceId }
-      : { organizationId: ctx.organizationId, scope: "organization" };
-  // Connected-only, matching the gateway's injection pools
-  // (`find_app_connections_by_*` all filter `status='connected'`).
-  const connectionPoolWhere = (level: "organization" | "workspace") =>
-    level === "workspace"
-      ? { workspaceId: ctx.workspaceId, status: "connected" }
-      : {
-          organizationId: ctx.organizationId,
-          scope: "organization",
-          status: "connected",
-        };
-  const anySecretPool = {
-    OR: [secretPoolWhere("workspace"), secretPoolWhere("organization")],
-  };
-  const anyConnectionPool = {
-    OR: [connectionPoolWhere("workspace"), connectionPoolWhere("organization")],
-  };
-
   const orgBase = {
     scope: "organization" as const,
     organizationId: ctx.organizationId,
@@ -281,7 +273,8 @@ export const effectiveCredentials = async (
     workspaceId: ctx.workspaceId,
   };
   const [
-    principals,
+    workspacePrincipals,
+    profiles,
     orgRows,
     workspaceRows,
     orgInjectRows,
@@ -290,6 +283,7 @@ export const effectiveCredentials = async (
     connectionProviders,
   ] = await Promise.all([
     resolvePrincipalSet(ctx.workspaceId, ctx.organizationId),
+    agentProfilesOf(ctx.workspaceId, ctx.organizationId, [agent.id]),
     // DECISION rules — equipment dropped, as the gateway's assembler drops them.
     loadRulesForSimulation(orgBase, "published"),
     loadRulesForSimulation(workspaceBase, "published"),
@@ -303,6 +297,43 @@ export const effectiveCredentials = async (
     loadSecretHosts(ctx.organizationId, ctx.workspaceId),
     loadConnectionProviders(ctx.organizationId, ctx.workspaceId),
   ]);
+  // Matched as the gateway matches it: with its vault profile.
+  const principals = principalsForAgent(
+    workspacePrincipals,
+    profiles,
+    agent.id,
+  );
+
+  // Never outside the vault: an agent draws from its vault's own rows and
+  // the organization's items shared with the vault, as the gateway does
+  // (`credentialPoolWhere`). Any other organization item, named or by its
+  // level, lists nothing.
+  const shared = await sharedWithVault(ctx.organizationId, ctx.workspaceId);
+  const linkedSecretIds = shared.secretIds;
+  const linkedConnectionIds = shared.connectionIds;
+  const levels: ("organization" | "workspace")[] = [
+    "workspace",
+    "organization",
+  ];
+  /** The organization level of a pool: only the items shared with this
+   * vault. */
+  const organizationArm = (linked: string[]) => ({
+    organizationId: ctx.organizationId,
+    scope: "organization",
+    id: { in: linked },
+  });
+  const secretPoolWhere = (level: "organization" | "workspace") =>
+    level === "workspace"
+      ? { workspaceId: ctx.workspaceId }
+      : organizationArm(linkedSecretIds);
+  // Connected-only, matching the gateway's injection pools
+  // (`find_app_connections_by_*` all filter `status='connected'`).
+  const connectionPoolWhere = (level: "organization" | "workspace") =>
+    level === "workspace"
+      ? { workspaceId: ctx.workspaceId, status: "connected" }
+      : { ...organizationArm(linkedConnectionIds), status: "connected" };
+  const anySecretPool = { OR: levels.map(secretPoolWhere) };
+  const anyConnectionPool = { OR: levels.map(connectionPoolWhere) };
   const allRows = [...orgRows, ...workspaceRows];
   const injectRows = [...orgInjectRows, ...workspaceInjectRows];
 
@@ -335,8 +366,7 @@ export const effectiveCredentials = async (
 
     for (const row of injectRows) {
       if (row.isDefault || row.action !== "allow") continue;
-      if (!injectionIdentityMatches(row.identities, agent.id, principals))
-        continue;
+      if (!injectionIdentityMatches(row.identities, principals)) continue;
       const ref: RuleRef = {
         scope: row.scope === "organization" ? "organization" : "workspace",
         logicalId: row.logicalId,
@@ -378,6 +408,7 @@ export const effectiveCredentials = async (
         ruleSecretIds.size > 0
           ? db.secret.findMany({
               where: {
+                deletedAt: null,
                 id: { in: [...ruleSecretIds.keys()] },
                 ...anySecretPool,
               },
@@ -387,6 +418,7 @@ export const effectiveCredentials = async (
         ruleConnectionIds.size > 0
           ? db.appConnection.findMany({
               where: {
+                deletedAt: null,
                 id: { in: [...ruleConnectionIds.keys()] },
                 ...anyConnectionPool,
               },
@@ -395,7 +427,10 @@ export const effectiveCredentials = async (
           : Promise.resolve([]),
         secretScopeLevels.length > 0
           ? db.secret.findMany({
-              where: { OR: secretScopeLevels.map(secretPoolWhere) },
+              where: {
+                deletedAt: null,
+                OR: secretScopeLevels.map(secretPoolWhere),
+              },
               select: {
                 id: true,
                 name: true,
@@ -408,6 +443,7 @@ export const effectiveCredentials = async (
         providerScopeGrants.length > 0
           ? db.appConnection.findMany({
               where: {
+                deletedAt: null,
                 provider: {
                   in: [...new Set(providerScopeGrants.map((g) => g.provider))],
                 },
@@ -487,6 +523,12 @@ export const effectiveCredentials = async (
     principals,
     probe,
     viewerSeesOrgRules: ctx.viewerSeesOrgRules,
+    // Every granted key on the host, with no path filter or same-slot
+    // disambiguation: a superset of what the gateway carries, so it errs stricter.
+    secretIdsOn: (host) =>
+      secretRows
+        .filter((s) => hostMatches(host, s.hostPattern))
+        .map((s) => s.id),
   };
 
   const secrets: EffectiveCredentialEntry[] = secretRows.map((s) => ({

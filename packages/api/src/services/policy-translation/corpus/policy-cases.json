@@ -29,6 +29,7 @@
       "path": "/admin",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
     },
@@ -66,6 +67,7 @@
       "path": "/public",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
     },
@@ -74,7 +76,7 @@
     }
   },
   {
-    "name": "deny-default org rule + injected non-LLM \u2192 blocked by default",
+    "name": "deny-default org rule + injected non-LLM → blocked by default",
     "rules": [
       {
         "scope": "organization",
@@ -96,6 +98,7 @@
       "path": "/anything",
       "method": "POST",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false
     },
@@ -105,7 +108,7 @@
     }
   },
   {
-    "name": "deny-default org rule + no injections \u2192 allow (enforce_deny false)",
+    "name": "deny-default org rule + no injections → allow (enforce_deny false)",
     "rules": [
       {
         "scope": "organization",
@@ -127,6 +130,7 @@
       "path": "/anything",
       "method": "POST",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
     },
@@ -135,7 +139,7 @@
     }
   },
   {
-    "name": "deny-default org rule + LLM host \u2192 allow (enforce_deny false)",
+    "name": "deny-default org rule + LLM host → allow (enforce_deny false)",
     "rules": [
       {
         "scope": "organization",
@@ -157,6 +161,7 @@
       "path": "/v1/messages",
       "method": "POST",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": true
     },
@@ -194,6 +199,7 @@
       "path": "/send",
       "method": "POST",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
     },
@@ -232,6 +238,7 @@
       "path": "/api/v1/send",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
     },
@@ -292,6 +299,7 @@
       "path": "/danger",
       "method": "POST",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
     },
@@ -329,6 +337,7 @@
       "path": "/owner/repo.git/info/refs?service=git-receive-pack",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
     },
@@ -387,6 +396,7 @@
       "path": "/admin",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
     },
@@ -395,7 +405,7 @@
     }
   },
   {
-    "name": "strictest-wins across scopes: org allow + workspace block \u2192 block",
+    "name": "strictest-wins across scopes: org allow + workspace block → block",
     "rules": [
       {
         "scope": "organization",
@@ -445,6 +455,7 @@
       "path": "/x",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
     },
@@ -453,7 +464,7 @@
     }
   },
   {
-    "name": "workspace agent-scoped allow loosens an all-agents block (higher priority)",
+    "name": "workspace profile-scoped allow loosens an all-agents block (higher priority)",
     "rules": [
       {
         "scope": "workspace",
@@ -463,8 +474,8 @@
         "name": "agent-1 allow send",
         "identities": [
           {
-            "type": "agent",
-            "id": "agent-1"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -508,6 +519,7 @@
       "path": "/send",
       "method": "POST",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
     },
@@ -516,7 +528,7 @@
     }
   },
   {
-    "name": "the same all-agents block still applies to a different agent",
+    "name": "the same all-agents block still applies to an agent on another profile",
     "rules": [
       {
         "scope": "workspace",
@@ -526,8 +538,8 @@
         "name": "agent-1 allow send",
         "identities": [
           {
-            "type": "agent",
-            "id": "agent-1"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -571,6 +583,7 @@
       "path": "/send",
       "method": "POST",
       "agentId": "agent-2",
+      "profileId": "profile-2",
       "hasInjections": false,
       "isLlmHost": false
     },
@@ -608,6 +621,7 @@
       "path": "/anything/here",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
     },
@@ -652,6 +666,7 @@
       "method": "POST",
       "body": "mutation { delete(id: 1) }",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
     },
@@ -660,7 +675,7 @@
     }
   },
   {
-    "name": "body-contains condition does not match \u2192 allow",
+    "name": "body-contains condition does not match → allow",
     "rules": [
       {
         "scope": "workspace",
@@ -696,6 +711,7 @@
       "method": "POST",
       "body": "query { list }",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
     },
@@ -775,6 +791,7 @@
       "path": "/gmail/v1/users/me/messages/send",
       "method": "POST",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
     },
@@ -784,7 +801,7 @@
     }
   },
   {
-    "name": "an agent-scoped tool allow shadows an all-agents block (higher priority)",
+    "name": "an profile-scoped tool allow shadows an all-agents block (higher priority)",
     "rules": [
       {
         "scope": "workspace",
@@ -794,8 +811,8 @@
         "name": "agent-1 gmail read tool",
         "identities": [
           {
-            "type": "agent",
-            "id": "agent-1"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -820,8 +837,8 @@
         "name": "agent-1 gmail send tool",
         "identities": [
           {
-            "type": "agent",
-            "id": "agent-1"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -886,6 +903,7 @@
       "path": "/gmail/v1/users/me/messages/send",
       "method": "POST",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
     },
@@ -937,6 +955,7 @@
       "path": "/x",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false
     },
@@ -946,7 +965,7 @@
     }
   },
   {
-    "name": "ORG FLOOR is carved: same rules, no injections \u2192 the workspace allow stands",
+    "name": "ORG FLOOR is carved: same rules, no injections → the workspace allow stands",
     "rules": [
       {
         "scope": "organization",
@@ -989,6 +1008,7 @@
       "path": "/x",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
     },
@@ -997,7 +1017,7 @@
     }
   },
   {
-    "name": "ORG FLOOR is carved on an LLM host \u2192 the workspace allow stands",
+    "name": "ORG FLOOR is carved on an LLM host → the workspace allow stands",
     "rules": [
       {
         "scope": "organization",
@@ -1040,6 +1060,7 @@
       "path": "/x",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": true
     },
@@ -1091,6 +1112,7 @@
       "path": "/x",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false
     },
@@ -1143,6 +1165,7 @@
       "path": "/x",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false
     },
@@ -1201,6 +1224,7 @@
       "path": "/x",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
     },
@@ -1261,6 +1285,7 @@
       "path": "/x",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
     },
@@ -1270,7 +1295,7 @@
     }
   },
   {
-    "name": "an org block is not overridable by a workspace AGENT-SCOPED allow",
+    "name": "an org block is not overridable by a workspace PROFILE-SCOPED allow",
     "rules": [
       {
         "scope": "organization",
@@ -1301,8 +1326,8 @@
         "name": "agent allow x",
         "identities": [
           {
-            "type": "agent",
-            "id": "agent-1"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -1325,6 +1350,7 @@
       "path": "/x",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
     },
@@ -1343,8 +1369,8 @@
         "name": "allow work gmail",
         "identities": [
           {
-            "type": "agent",
-            "id": "agent-1"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -1381,6 +1407,7 @@
       "path": "/gmail/v1/users/me/messages",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
       "winningConnectionId": "c-work"
@@ -1400,8 +1427,8 @@
         "name": "allow work gmail",
         "identities": [
           {
-            "type": "agent",
-            "id": "agent-1"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -1438,6 +1465,7 @@
       "path": "/gmail/v1/users/me/messages",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
       "winningConnectionId": "c-personal"
@@ -1458,8 +1486,8 @@
         "name": "allow work gmail",
         "identities": [
           {
-            "type": "agent",
-            "id": "agent-1"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -1496,6 +1524,7 @@
       "path": "/gmail/v1/users/me/messages",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false
     },
@@ -1515,8 +1544,8 @@
         "name": "allow work gmail",
         "identities": [
           {
-            "type": "agent",
-            "id": "agent-1"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -1553,6 +1582,7 @@
       "path": "/gmail/v1/users/me/drafts",
       "method": "POST",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
       "winningConnectionId": "c-work"
@@ -1572,8 +1602,8 @@
         "name": "allow work gmail",
         "identities": [
           {
-            "type": "agent",
-            "id": "agent-1"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -1610,6 +1640,7 @@
       "path": "/gmail/v1/users/me/messages",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
       "winningConnectionId": "c-work"
@@ -1630,8 +1661,8 @@
         "name": "allow work gmail",
         "identities": [
           {
-            "type": "agent",
-            "id": "agent-1"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -1668,6 +1699,7 @@
       "path": "/user",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
       "winningConnectionId": "c-work"
@@ -1723,8 +1755,8 @@
         "name": "allow work gmail",
         "identities": [
           {
-            "type": "agent",
-            "id": "agent-1"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -1761,6 +1793,7 @@
       "path": "/gmail/v1/users/me/messages",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
       "winningConnectionId": "c-work"
@@ -1842,6 +1875,7 @@
       "method": "POST",
       "body": "{\"query\": \"query { repository(owner: \\\"o\\\", name: \\\"r\\\") { pullRequests(first: 5) { nodes { title } } } }\"}",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false
     },
@@ -1922,6 +1956,7 @@
       "method": "POST",
       "body": "{\"query\": \"mutation { createPullRequest(input: {baseRefName: \\\"main\\\"}) { pullRequest { number } } }\"}",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false
     },
@@ -2002,6 +2037,7 @@
       "method": "POST",
       "body": "{\"query\": \"query Q { viewer { login } } mutation M { createPullRequest(input: {}) { clientMutationId } }\"}",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false
     },
@@ -2081,6 +2117,7 @@
       "path": "/graphql",
       "method": "POST",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false
     },
@@ -2160,6 +2197,7 @@
       "path": "/owner/repo.git/info/refs?service=git-upload-pack",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false
     },
@@ -2239,6 +2277,7 @@
       "path": "/owner/repo.git/info/refs?service=git-receive-pack",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false
     },
@@ -2319,6 +2358,7 @@
       "method": "POST",
       "body": "{\"query\": \"query { viewer { login } }\"}",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false
     },
@@ -2337,8 +2377,8 @@
         "name": "gh: allowed",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -2363,8 +2403,8 @@
         "name": "gh: blocked",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -2401,8 +2441,8 @@
         "name": "gh: everything else",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -2426,6 +2466,7 @@
       "method": "POST",
       "body": "{\"query\": \"mutation { createPullRequest(input: {}) { clientMutationId } }\"}",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
       "winningConnectionId": "c-gh"
@@ -2445,8 +2486,8 @@
         "name": "gh: allowed",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -2471,8 +2512,8 @@
         "name": "gh: blocked",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -2509,8 +2550,8 @@
         "name": "gh: everything else",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -2534,6 +2575,7 @@
       "method": "POST",
       "body": "{\"query\": \"query { viewer { login } }\"}",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
       "winningConnectionId": "c-gh"
@@ -2553,8 +2595,8 @@
         "name": "gh: allowed",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -2579,8 +2621,8 @@
         "name": "gh: blocked",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -2605,8 +2647,8 @@
         "name": "gh: all other writes",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -2632,8 +2674,8 @@
         "name": "gh: all other reads",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -2656,6 +2698,7 @@
       "path": "/installation/repositories",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
       "winningConnectionId": "c-gh"
@@ -2675,8 +2718,8 @@
         "name": "gh: allowed",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -2701,8 +2744,8 @@
         "name": "gh: blocked",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -2727,8 +2770,8 @@
         "name": "gh: all other writes",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -2754,8 +2797,8 @@
         "name": "gh: all other reads",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -2778,6 +2821,7 @@
       "path": "/installation/repositories",
       "method": "head",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
       "winningConnectionId": "c-gh"
@@ -2797,8 +2841,8 @@
         "name": "gh: allowed",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -2823,8 +2867,8 @@
         "name": "gh: blocked",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -2849,8 +2893,8 @@
         "name": "gh: all other writes",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -2876,8 +2920,8 @@
         "name": "gh: all other reads",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -2900,6 +2944,7 @@
       "path": "/repos/o/r/labels",
       "method": "POST",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
       "winningConnectionId": "c-gh"
@@ -2920,8 +2965,8 @@
         "name": "gh: allowed",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -2946,8 +2991,8 @@
         "name": "gh: blocked",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -2972,8 +3017,8 @@
         "name": "gh: all other writes",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -2999,8 +3044,8 @@
         "name": "gh: all other reads",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -3023,6 +3068,7 @@
       "path": "/search/code",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
       "winningConnectionId": "c-gh"
@@ -3042,8 +3088,8 @@
         "name": "gh: allowed",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -3068,8 +3114,8 @@
         "name": "gh: all other reads",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -3095,8 +3141,8 @@
         "name": "gh: all other writes",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -3119,6 +3165,7 @@
       "path": "/installation/repositories",
       "method": "GET",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
       "winningConnectionId": "c-gh"
@@ -3138,8 +3185,8 @@
         "name": "gh: allowed",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -3164,8 +3211,8 @@
         "name": "gh: all other reads",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -3191,8 +3238,8 @@
         "name": "gh: all other writes",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -3215,6 +3262,7 @@
       "path": "/repos/o/r/labels/x",
       "method": "DELETE",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
       "winningConnectionId": "c-gh"
@@ -3235,8 +3283,8 @@
         "name": "gh: tool",
         "identities": [
           {
-            "id": "agent-1",
-            "type": "agent"
+            "type": "profile",
+            "id": "profile-1"
           }
         ],
         "targets": [
@@ -3260,12 +3308,1186 @@
       "path": "/repos/o/r/issues",
       "method": "POST",
       "agentId": "agent-1",
+      "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
       "winningConnectionId": "c-gh"
     },
     "expected": {
       "action": "block"
+    }
+  },
+  {
+    "name": "profile never blocks an agent on that profile",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "permission",
+        "name": "never",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "network",
+            "hostPattern": "api.example.com",
+            "pathPattern": "*",
+            "method": null
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.example.com",
+      "path": "/x",
+      "method": "GET",
+      "agentId": "agent-1",
+      "hasInjections": false,
+      "isLlmHost": false,
+      "profileId": "profile-1"
+    },
+    "expected": {
+      "action": "block"
+    }
+  },
+  {
+    "name": "profile never does not match an agent on another profile",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "permission",
+        "name": "never",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "network",
+            "hostPattern": "api.example.com",
+            "pathPattern": "*",
+            "method": null
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.example.com",
+      "path": "/x",
+      "method": "GET",
+      "agentId": "agent-1",
+      "hasInjections": false,
+      "isLlmHost": false,
+      "profileId": "profile-2"
+    },
+    "expected": {
+      "action": "allow"
+    }
+  },
+  {
+    "name": "item permission: ask key held beside an allow key (order 1)",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "key a",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "secret",
+            "hostPatterns": ["httpbin.org"],
+            "secretId": "a"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "key b",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "secret",
+            "hostPatterns": ["httpbin.org"],
+            "secretId": "b"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "httpbin.org",
+      "path": "/get",
+      "method": "GET",
+      "agentId": "agent-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": ["a", "b"]
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "item permission: allow key alone is not held by its ask sibling (order 1)",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "key a",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "secret",
+            "hostPatterns": ["httpbin.org"],
+            "secretId": "a"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "key b",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "secret",
+            "hostPatterns": ["httpbin.org"],
+            "secretId": "b"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "httpbin.org",
+      "path": "/get",
+      "method": "GET",
+      "agentId": "agent-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": ["a"]
+    },
+    "expected": {
+      "action": "allow"
+    }
+  },
+  {
+    "name": "item permission: never key not carried does not refuse its allow sibling (order 1)",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "key a",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "secret",
+            "hostPatterns": ["httpbin.org"],
+            "secretId": "a"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "key n",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "secret",
+            "hostPatterns": ["httpbin.org"],
+            "secretId": "n"
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "httpbin.org",
+      "path": "/get",
+      "method": "GET",
+      "agentId": "agent-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": ["a"]
+    },
+    "expected": {
+      "action": "allow"
+    }
+  },
+  {
+    "name": "item permission: key and connection on one host take the stricter (order 1)",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "conn c1 ",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "key s",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "secret",
+            "hostPatterns": ["api.attio.com"],
+            "secretId": "s"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/objects/people/records/r1",
+      "method": "GET",
+      "agentId": "agent-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": ["s"],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "item permission: ask key held beside an allow key (order 2)",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "key a",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "secret",
+            "hostPatterns": ["httpbin.org"],
+            "secretId": "a"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "key b",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "secret",
+            "hostPatterns": ["httpbin.org"],
+            "secretId": "b"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "httpbin.org",
+      "path": "/get",
+      "method": "GET",
+      "agentId": "agent-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": ["a", "b"]
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "item permission: allow key alone is not held by its ask sibling (order 2)",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "key a",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "secret",
+            "hostPatterns": ["httpbin.org"],
+            "secretId": "a"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "key b",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "secret",
+            "hostPatterns": ["httpbin.org"],
+            "secretId": "b"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "httpbin.org",
+      "path": "/get",
+      "method": "GET",
+      "agentId": "agent-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": ["a"]
+    },
+    "expected": {
+      "action": "allow"
+    }
+  },
+  {
+    "name": "item permission: never key not carried does not refuse its allow sibling (order 2)",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "key a",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "secret",
+            "hostPatterns": ["httpbin.org"],
+            "secretId": "a"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "key n",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "secret",
+            "hostPatterns": ["httpbin.org"],
+            "secretId": "n"
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "httpbin.org",
+      "path": "/get",
+      "method": "GET",
+      "agentId": "agent-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": ["a"]
+    },
+    "expected": {
+      "action": "allow"
+    }
+  },
+  {
+    "name": "item permission: key and connection on one host take the stricter (order 2)",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "conn c1 ",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "key s",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "secret",
+            "hostPatterns": ["api.attio.com"],
+            "secretId": "s"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/objects/people/records/r1",
+      "method": "GET",
+      "agentId": "agent-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": ["s"],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "item permission: a read tool at allow beats an ask switch",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "conn c1 get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "conn c1 ",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/objects/people/records/r1",
+      "method": "GET",
+      "agentId": "agent-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow"
+    }
+  },
+  {
+    "name": "item permission: a read tool at ask beats an allow switch",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "conn c1 get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "conn c1 ",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/objects/people/records/r1",
+      "method": "GET",
+      "agentId": "agent-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "item permission: a custom allow before an ask key does not release it",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "custom",
+        "name": "open",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "network",
+            "hostPattern": "httpbin.org",
+            "pathPattern": "*",
+            "method": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "key k",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "secret",
+            "hostPatterns": ["httpbin.org"],
+            "secretId": "k"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "httpbin.org",
+      "path": "/get",
+      "method": "GET",
+      "agentId": "agent-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": ["k"]
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "item permission: a grant allow before an ask key does not release it",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "grant",
+        "name": "grant open",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "network",
+            "hostPattern": "httpbin.org",
+            "pathPattern": "*",
+            "method": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "key k",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "secret",
+            "hostPatterns": ["httpbin.org"],
+            "secretId": "k"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "httpbin.org",
+      "path": "/get",
+      "method": "GET",
+      "agentId": "agent-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": ["k"]
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "item permission: a custom block after an allow key refuses",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "permission",
+        "name": "key a",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "secret",
+            "hostPatterns": ["httpbin.org"],
+            "secretId": "a"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "custom",
+        "name": "shut",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "network",
+            "hostPattern": "httpbin.org",
+            "pathPattern": "*",
+            "method": null
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "httpbin.org",
+      "path": "/get",
+      "method": "GET",
+      "agentId": "agent-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": ["a"]
+    },
+    "expected": {
+      "action": "block"
+    }
+  },
+  {
+    "name": "item permission: an allowlist vault refuses a call that does not carry the key",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "key a",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "secret",
+            "hostPatterns": ["httpbin.org"],
+            "secretId": "a"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1000,
+        "isDefault": true,
+        "source": "default",
+        "name": "default",
+        "identities": [],
+        "targets": [],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "httpbin.org",
+      "path": "/get",
+      "method": "GET",
+      "agentId": "agent-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": []
+    },
+    "expected": {
+      "action": "block",
+      "byDefault": true
+    }
+  },
+  {
+    "name": "item permission: an allowlist vault lets the carried key through",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "key a",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "secret",
+            "hostPatterns": ["httpbin.org"],
+            "secretId": "a"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1000,
+        "isDefault": true,
+        "source": "default",
+        "name": "default",
+        "identities": [],
+        "targets": [],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "httpbin.org",
+      "path": "/get",
+      "method": "GET",
+      "agentId": "agent-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": ["a"]
+    },
+    "expected": {
+      "action": "allow"
+    }
+  },
+  {
+    "name": "item permission: no key carried, no key decides",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "key k",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "secret",
+            "hostPatterns": ["httpbin.org"],
+            "secretId": "k"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "key n",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "secret",
+            "hostPatterns": ["httpbin.org"],
+            "secretId": "n"
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "httpbin.org",
+      "path": "/get",
+      "method": "GET",
+      "agentId": "agent-1",
+      "hasInjections": false,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": []
+    },
+    "expected": {
+      "action": "allow"
     }
   }
 ]

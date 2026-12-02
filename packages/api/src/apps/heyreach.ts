@@ -50,7 +50,7 @@ export const heyreach: AppDefinition = {
         );
       }
       // Anything else connects: a working key, a rate limit (429), or an
-      // outage. The connection takes the user's label (or "API Key").
+      // outage. The connection takes the user's label (or the app's name).
       return null;
     },
   },

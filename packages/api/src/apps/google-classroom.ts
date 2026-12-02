@@ -12,7 +12,7 @@ export const googleClassroom: AppDefinition = {
   apiDocsUrl:
     "https://developers.google.com/workspace/classroom/reference/rest",
   icon: "/icons/google-classroom.svg",
-  description: "Manage classes, rosters, and invitations.",
+  description: "Manage classes, rosters, and coursework.",
   connectionMethod: {
     type: "oauth",
     defaultScopes: [

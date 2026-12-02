@@ -47,7 +47,7 @@ export const tavily: AppDefinition = {
       }
       // Anything else connects: a valid key, a rate limit (/usage allows 10
       // calls per 10 minutes), or an outage. The API returns no account
-      // identity, so the connection takes the user's label (or "API Key").
+      // identity, so the connection takes the user's label (or the app's name).
       return null;
     },
   },

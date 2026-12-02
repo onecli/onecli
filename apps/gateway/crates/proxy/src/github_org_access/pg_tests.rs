@@ -31,7 +31,7 @@ impl World {
         .await
         .expect("seed org");
         sqlx::query(
-            "INSERT INTO workspaces (id, organization_id, created_at, updated_at) VALUES ($1, $2, now(), now())",
+            "INSERT INTO vaults (id, organization_id, created_at, updated_at) VALUES ($1, $2, now(), now())",
         )
         .bind(&workspace_id)
         .bind(&org_id)
@@ -39,7 +39,7 @@ impl World {
         .await
         .expect("seed workspace");
         sqlx::query(
-            "INSERT INTO app_connections (id, workspace_id, provider, status, scope, metadata, updated_at)
+            "INSERT INTO app_connections (id, vault_id, provider, status, scope, metadata, updated_at)
              VALUES ($1, $2, 'github', 'connected', 'workspace', $3, now())",
         )
         .bind(&connection_id)
@@ -84,11 +84,11 @@ impl Drop for World {
         // Neither foreign key cascades, so the rows go child-first.
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async move {
-                let _ = sqlx::query("DELETE FROM app_connections WHERE workspace_id IN (SELECT id FROM workspaces WHERE organization_id = $1)")
+                let _ = sqlx::query("DELETE FROM app_connections WHERE vault_id IN (SELECT id FROM vaults WHERE organization_id = $1)")
                     .bind(&org_id)
                     .execute(&pool)
                     .await;
-                let _ = sqlx::query("DELETE FROM workspaces WHERE organization_id = $1")
+                let _ = sqlx::query("DELETE FROM vaults WHERE organization_id = $1")
                     .bind(&org_id)
                     .execute(&pool)
                     .await;

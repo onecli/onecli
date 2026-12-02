@@ -6,13 +6,10 @@ project, collectively referred to as the "Parties."
 
 ## Background
 
-OneCLI is an open-source project. Most of this repository is licensed under
-the Apache License, Version 2.0, as set out in the [LICENSE](LICENSE) file;
-a set of enterprise features is licensed under the OneCLI Enterprise License,
-as set out in the [LICENSE-ENTERPRISE](LICENSE-ENTERPRISE) file. The
-LICENSE-ENTERPRISE file carries the authoritative description of which parts
-of the repository each license covers. This CLA governs the rights in the
-contributions made by the Contributor to the OneCLI project.
+OneCLI is an open-source project. This repository is licensed under the
+Apache License, Version 2.0, as set out in the [LICENSE](LICENSE) file. This
+CLA governs the rights in the contributions made by the Contributor to the
+OneCLI project.
 
 ## Agreement
 
@@ -29,8 +26,7 @@ right and license to:
 - Incorporate the Contributions into other works or products.
 - License and re-license the Contributions, in whole or in part, under any
   license at ChartDB's sole discretion, including the Apache License,
-  Version 2.0 (as included in the LICENSE file), the OneCLI Enterprise
-  License (as included in the LICENSE-ENTERPRISE file), or any other license,
+  Version 2.0 (as included in the LICENSE file), or any other license,
   whether open source or proprietary, at any time in the future.
 
 **Representation of Ownership and Right to Contribute:**

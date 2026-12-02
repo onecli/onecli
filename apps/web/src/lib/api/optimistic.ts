@@ -41,7 +41,7 @@ export const combineRollbacks =
  * `undefined` removes the item; `original` (the value before the patch) lets
  * a list put a restored item back at its old position.
  */
-export interface ItemLens<TData, TItem> {
+interface ItemLens<TData, TItem> {
   get: (data: TData) => TItem | undefined;
   set: (data: TData, item: TItem | undefined, original?: TData) => TData;
 }
@@ -65,7 +65,7 @@ export const listItem = <T>(match: (item: T) => boolean): ItemLens<T[], T> => ({
   },
 });
 
-/** A lens through a field of an object value (`{ crons: [...] }`). A value
+/** A lens through a field of an object value (`{ secrets: [...] }`). A value
  * under the same key prefix that has no such field (a detail entry nested
  * under a list's key) is left alone. */
 export const throughField = <

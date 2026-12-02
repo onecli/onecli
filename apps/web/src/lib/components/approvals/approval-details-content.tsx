@@ -18,9 +18,10 @@ interface ApprovalDetailsContentProps {
   approval: PendingApproval;
   onResolved: () => void;
   /** Show the readable preview above the raw request. Off only where the
-   *  opener already shows it in full (the chat card); the bell and Activity
-   *  show a compact row, so their dialog must carry the fields. */
+   *  opener already shows it in full; the bell shows a compact row, so their dialog must carry the fields. */
   showSummary?: boolean;
+  /** False: no decision buttons (see `ApprovalDetailsDialog`). */
+  actions?: boolean;
 }
 
 /** Body of the approval details dialog. Rendered only when an approval is set
@@ -29,6 +30,7 @@ export const ApprovalDetailsContent = ({
   approval,
   onResolved,
   showSummary = true,
+  actions = true,
 }: ApprovalDetailsContentProps) => {
   const remaining = useCountdown(approval.expiresAt);
   const details = rowsBesideTitle(approval.summary);
@@ -56,14 +58,14 @@ export const ApprovalDetailsContent = ({
         />
       )}
       <ApprovalRawRequest approval={approval} />
-      <DialogFooter>
-        <ApprovalActions
-          approvalId={approval.id}
-          similar={approval.similar}
-          agentName={approval.agent.name}
-          onResolved={onResolved}
-        />
-      </DialogFooter>
+      {actions && (
+        <DialogFooter>
+          <ApprovalActions
+            approvals={[approval]}
+            onResolved={() => onResolved()}
+          />
+        </DialogFooter>
+      )}
     </>
   );
 };

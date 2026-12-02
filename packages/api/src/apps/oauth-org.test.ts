@@ -1,38 +1,20 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Context } from "hono";
 import type { Prisma } from "@onecli/db";
 import type { AuthContext } from "../providers";
 
-// The suite must be hermetic to the ambient edition (CI bakes
-// NEXT_PUBLIC_EDITION=cloud into the whole workflow, under which oauth-state
-// requires OAUTH_STATE_SECRET and origin resolution ignores request headers).
-// Pinned oss so the header-derived origin these cases assert is exercised.
-// lib/env captures the env at first load, so pin everything before any import
-// evaluates (vi.hoisted runs first).
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+// These cases use the public build's answers: redirects may use the request
+// headers and the signing key may use the local fallback. Install before
+// any subject imports, whatever the ambient test lane.
+await vi.hoisted(async () => {
+  (await import("../testing/build-capabilities")).installTestCapabilities(
+    false,
+  );
   process.env.SECRET_ENCRYPTION_KEY = "test-oauth-state-secret";
   process.env.OAUTH_STATE_SECRET = "test-oauth-state-secret";
   // The redirect-URI assertions pin the header-origin fallback — an ambient
   // API_URL would flip configuredApiUrl() and shadow it.
   delete process.env.API_URL;
-});
-
-// requireOrgDoor's admin threshold rides CAPS.rbac (captured at lib/env
-// load) — flip it per test through a mutable getter.
-const caps = vi.hoisted(() => ({ rbac: false }));
-
-vi.mock("../lib/env", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../lib/env")>();
-  return {
-    ...actual,
-    CAPS: {
-      ...actual.CAPS,
-      get rbac() {
-        return caps.rbac;
-      },
-    },
-  };
 });
 
 // In-memory store driving the hand-rolled @onecli/db mock (repo convention —
@@ -76,7 +58,7 @@ const store = vi.hoisted(() => ({
   audits: [] as Prisma.AuditLogCreateArgs["data"][],
 }));
 
-vi.mock("@onecli/db", () => ({
+vi.mock("@onecli/db", async () => ({
   Prisma: { TransactionIsolationLevel: { ReadCommitted: "ReadCommitted" } },
   db: {
     $transaction: async <T>(
@@ -86,17 +68,31 @@ vi.mock("@onecli/db", () => ({
       return run(db);
     },
     $queryRaw: async () => [],
+    // Every workspace in these cases is org-1's (the ciphertext owner lookup).
+    workspace: {
+      findUnique: async () => ({ organizationId: "org-1" }),
+    },
     user: {
       findUnique: async ({ where }: { where: { id: string } }) =>
         where.id === "user-1" ? { email: "admin@example.com" } : null,
     },
-    auditLog: {
-      create: async ({ data }: Prisma.AuditLogCreateArgs) => {
-        store.audits.push(data);
-        return data;
+    $executeRaw: (await import("../testing/audit-raw-mock")).auditRawAsCreate(
+      async ({ data }) => {
+        store.audits.push(data as Prisma.AuditLogCreateArgs["data"]);
       },
-    },
+    ),
     organizationMember: {
+      // The default access check asks for an active membership.
+      findFirst: async ({
+        where,
+      }: {
+        where: { organizationId: string; userId: string };
+      }) =>
+        store.members.find(
+          (m) =>
+            m.organizationId === where.organizationId &&
+            m.userId === where.userId,
+        ) ?? null,
       findUnique: async ({
         where,
       }: {
@@ -191,11 +187,12 @@ vi.mock("@onecli/db", () => ({
 }));
 
 vi.mock("../lib/gateway-invalidate", () => ({
-  invalidateGatewayCacheForOrg: (organizationId: string) => {
-    store.orgFlushes.push(organizationId);
+  // Only a flush of a whole organization is recorded.
+  flushGatewayCache: async (
+    scope: { organizationId: string } | { workspaceId: string },
+  ) => {
+    if ("organizationId" in scope) store.orgFlushes.push(scope.organizationId);
   },
-  invalidateGatewayCacheForAccount: () => {},
-  invalidateGatewayCache: () => {},
 }));
 
 vi.mock("../lib/logger", () => {
@@ -359,6 +356,8 @@ vi.mock("./registry", () => ({
 }));
 
 import { initCrypto } from "../providers";
+import { initAccessCheck } from "../providers/access-check";
+import { membershipAccessCheck } from "../testing/membership-access-check";
 import {
   generateNonce,
   signOAuthState,
@@ -371,8 +370,10 @@ import {
   tryHandleOrgAuthorize,
   tryHandleOrgCallback,
 } from "./oauth-org";
+import { CAN_SEAL } from "../testing/crypto-stand-in";
 
 initCrypto({
+  ...CAN_SEAL,
   encrypt: async (plaintext) => `enc:${plaintext}`,
   decrypt: async (encrypted) => encrypted.slice(4),
 });
@@ -396,7 +397,7 @@ beforeEach(() => {
   store.throwOnExchange = false;
   store.grantedScopes = null;
   store.continueAt = null;
-  caps.rbac = false;
+  initAccessCheck(null);
 });
 
 describe("orgConnect", () => {
@@ -406,13 +407,17 @@ describe("orgConnect", () => {
       "keyapp",
       "org-1",
       { access_token: "sk-1" },
-      { metadata: { name: "API Key" } },
+      { metadata: { name: "Key App" } },
     );
 
     expect(res.status).toBe(200);
+    // A new connection rides the answer: the connect window hands it to the
+    // dashboard, which takes the new shared item on to its vaults.
+    const created = store.connections[0];
     expect(await res.json()).toEqual({
       success: true,
-      connectionId: store.connections[0]?.id,
+      connectionId: created?.id,
+      connection: { id: created?.id, label: created?.label },
     });
     expect(store.connections).toHaveLength(1);
     expect(store.connections[0]).toMatchObject({
@@ -527,9 +532,11 @@ describe("tryHandleOrgConnect (compat interceptor)", () => {
       access_token: "sk",
     });
     expect(res?.status).toBe(200);
+    const created = store.connections[0];
     expect(await res?.json()).toEqual({
       success: true,
-      connectionId: store.connections[0]?.id,
+      connectionId: created?.id,
+      connection: { id: created?.id, label: created?.label },
     });
     expect(store.connections[0]).toMatchObject({
       organizationId: "org-1",
@@ -801,7 +808,7 @@ describe("tryHandleOrgCallback (shared-callback interceptor)", () => {
     );
     expect(res?.status).toBe(302);
     expect(res?.headers.get("location")).toBe(
-      "http://dashboard.example/app-connect/github-app?status=success",
+      `http://dashboard.example/app-connect/github-app?status=success&connected=${store.connections[0]?.id}`,
     );
     expect(store.connections[0]).toMatchObject({
       organizationId: "org-1",
@@ -878,9 +885,10 @@ describe("tryHandleOrgCallback (shared-callback interceptor)", () => {
 
     expect(res?.status).toBe(302);
     // The signed origin from /authorize decides the destination — never this
-    // unauthenticated request's headers.
+    // unauthenticated request's headers. The new connection rides it, so
+    // the window can hand it to the dashboard.
     expect(res?.headers.get("location")).toBe(
-      "http://dashboard.example/app-connect/oauthapp?status=success",
+      `http://dashboard.example/app-connect/oauthapp?status=success&connected=${store.connections[0]?.id}`,
     );
     // The exchange leg rebuilds the redirect URI from the API origin the
     // request arrived on (getApiCallbackOrigin) — never the defaulted
@@ -905,6 +913,19 @@ describe("tryHandleOrgCallback (shared-callback interceptor)", () => {
     expect(store.orgFlushes).toEqual(["org-1"]);
   });
 
+  it("a re-authentication names no new connection", async () => {
+    await tryHandleOrgCallback(callbackRequest(orgState()), "oauthapp");
+    const res = await tryHandleOrgCallback(
+      callbackRequest(orgState({ connectionId: store.connections[0]?.id })),
+      "oauthapp",
+    );
+
+    expect(res?.headers.get("location")).toBe(
+      "http://dashboard.example/app-connect/oauthapp?status=success",
+    );
+    expect(store.connections).toHaveLength(1);
+  });
+
   it("exchanges with the level signed into the state", async () => {
     const res = await tryHandleOrgCallback(
       callbackRequest(orgState({ accessLevel: "user" })),
@@ -925,6 +946,7 @@ describe("tryHandleOrgCallback (shared-callback interceptor)", () => {
     const location = new URL(res?.headers.get("location") ?? "");
     expect(Object.fromEntries(location.searchParams)).toEqual({
       status: "success",
+      connected: store.connections[0]?.id,
       missing: "write",
       // The retry re-authenticates the org connection just created, in the
       // org: never a workspace, and never a second connection.
@@ -1011,10 +1033,10 @@ describe("the org-door admin threshold (roles enforced)", () => {
   // The legacy interceptors ride PLAIN-auth workspace endpoints, so the
   // admin threshold must live in the shared cores — a member who is 403'd on
   // the canonical /org/apps route must not get in via the X-Organization-Id
-  // header. Flat teams (rbac off, the default in this file) pass every
-  // active member; these pin the enforced arm.
+  // header. The default access check (the rest of this file) reads every
+  // active member as the owner. These pin a build whose check reads roles.
   beforeEach(() => {
-    caps.rbac = true;
+    initAccessCheck(membershipAccessCheck);
     store.members = [
       { organizationId: "org-1", userId: "user-1", role: "member" },
     ];
@@ -1044,118 +1066,5 @@ describe("the org-door admin threshold (roles enforced)", () => {
     });
     expect(res.status).toBe(200);
     expect(store.connections).toHaveLength(1);
-  });
-});
-
-describe("Install GitHub for skills only", () => {
-  const skillsState = (payload?: Record<string, unknown>) =>
-    signOAuthState({
-      organizationId: "org-1",
-      provider: "github-app",
-      scope: "organization",
-      nonce: generateNonce(),
-      origin: "http://dashboard.example",
-      userId: "user-1",
-      purpose: "skills",
-      ...payload,
-    });
-  const ghCallback = (state: string) =>
-    new Request(
-      `http://api.example/v1/apps/github-app/callback?code=abc&state=${encodeURIComponent(state)}`,
-      { headers: { host: "api.example" } },
-    );
-
-  it("authorize signs purpose=skills (and who started it) for the GitHub App only", async () => {
-    const { ctx } = fakeContext({ purpose: "skills" });
-    await orgAuthorize(auth, ctx, "github-app", "org-1");
-    expect(verifyOAuthState(store.authUrlArgs!.state)).toMatchObject({
-      purpose: "skills",
-      userId: auth.userId,
-    });
-
-    const other = fakeContext({ purpose: "skills" });
-    await orgAuthorize(auth, other.ctx, "oauthapp", "org-1");
-    expect(verifyOAuthState(store.authUrlArgs!.state)?.purpose).toBeUndefined();
-  });
-
-  it("the callback stores NO connection and hands back a grant for this org and user", async () => {
-    const res = await tryHandleOrgCallback(
-      ghCallback(skillsState()),
-      "github-app",
-    );
-    expect(res?.status).toBe(302);
-    expect(store.connections).toHaveLength(0);
-    expect(store.orgFlushes).toHaveLength(0);
-
-    const location = new URL(res!.headers.get("location")!);
-    expect(location.pathname).toBe("/app-connect/github-app");
-    expect(location.searchParams.get("status")).toBe("library");
-    // The grant rides the fragment (never sent to a server).
-    expect(location.search).not.toContain("g=");
-    const grant = decodeURIComponent(location.hash.replace(/^#g=/, ""));
-    const { readLibraryGrant } =
-      await import("../services/skill-library-grant");
-    expect(
-      readLibraryGrant(grant, { organizationId: "org-1", userId: "user-1" }),
-    ).toEqual({
-      installationId: "4242",
-      account: "acme",
-      accountType: "Organization",
-    });
-    expect(() =>
-      readLibraryGrant(grant, { organizationId: "org-1", userId: "user-2" }),
-    ).toThrow();
-    // No credential in the grant.
-    expect(Buffer.from(grant, "base64url").toString()).not.toMatch(/PEM|ghs_/);
-  });
-
-  it("without purpose=skills the same callback still creates the org connection", async () => {
-    const res = await tryHandleOrgCallback(
-      ghCallback(skillsState({ purpose: undefined })),
-      "github-app",
-    );
-    expect(res?.status).toBe(302);
-    expect(store.connections).toHaveLength(1);
-  });
-
-  describe("the platform GitHub App (one key for every customer)", () => {
-    afterEach(() => vi.unstubAllEnvs());
-
-    it("without its ownership check, skills-only is refused at authorize and at the callback: no grant", async () => {
-      // The org's app IS the platform app, and no OAuth client proves the
-      // installation id a setup redirect names.
-      vi.stubEnv("GITHUB_APP_ID", "byoc-7");
-      vi.stubEnv("GITHUB_APP_CLIENT_ID", "");
-      vi.stubEnv("GITHUB_APP_CLIENT_SECRET", "");
-
-      const { ctx } = fakeContext({ purpose: "skills" });
-      const refused = await orgAuthorize(auth, ctx, "github-app", "org-1");
-      expect(refused.status).toBe(400);
-      expect(await refused.json()).toEqual({
-        error: expect.stringMatching(/isn't available here/),
-      });
-      expect(store.authUrlArgs).toBeNull();
-
-      // A state minted before the config changed is refused too.
-      const res = await tryHandleOrgCallback(
-        ghCallback(skillsState()),
-        "github-app",
-      );
-      const location = new URL(res!.headers.get("location")!);
-      expect(location.searchParams.get("status")).toBe("error");
-      expect(location.hash).toBe("");
-      expect(store.connections).toHaveLength(0);
-    });
-
-    it("with its ownership check, skills-only is offered", async () => {
-      vi.stubEnv("GITHUB_APP_ID", "byoc-7");
-      vi.stubEnv("GITHUB_APP_CLIENT_ID", "Iv1.client");
-      vi.stubEnv("GITHUB_APP_CLIENT_SECRET", "secret");
-      const { ctx } = fakeContext({ purpose: "skills" });
-      await orgAuthorize(auth, ctx, "github-app", "org-1");
-      expect(verifyOAuthState(store.authUrlArgs!.state)?.purpose).toBe(
-        "skills",
-      );
-    });
   });
 });

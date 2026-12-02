@@ -57,7 +57,14 @@ const selfHostApp = () => {
     cors({
       origin: (origin) => trustedBrowserOrigin(origin) ?? null,
       allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-      allowHeaders: ["Authorization", "Content-Type", "X-Workspace-Id"],
+      allowHeaders: [
+        "Authorization",
+        "Content-Type",
+        "X-Workspace-Id",
+        "Idempotency-Key",
+        "If-Match",
+      ],
+      exposeHeaders: ["X-Request-Id", "Idempotent-Replayed"],
       credentials: true,
     }),
   );
@@ -69,12 +76,13 @@ const selfHostApp = () => {
 const request = async (
   origin: string | undefined,
   method: "GET" | "OPTIONS" = "GET",
+  requestHeaders = "content-type",
 ) => {
   const headers: Record<string, string> = {};
   if (origin !== undefined) headers.origin = origin;
   if (method === "OPTIONS") {
     headers["access-control-request-method"] = "GET";
-    headers["access-control-request-headers"] = "content-type";
+    headers["access-control-request-headers"] = requestHeaders;
   }
   const res = await selfHostApp().request("http://api.test/v1/agents", {
     method,
@@ -84,6 +92,8 @@ const request = async (
     status: res.status,
     allowOrigin: res.headers.get("access-control-allow-origin"),
     allowCredentials: res.headers.get("access-control-allow-credentials"),
+    allowHeaders: res.headers.get("access-control-allow-headers"),
+    exposeHeaders: res.headers.get("access-control-expose-headers"),
     vary: res.headers.get("vary"),
   };
 };
@@ -226,6 +236,47 @@ describe("self-host credentialed CORS", () => {
   });
 });
 
+// The /v2 headers: a browser may send Idempotency-Key, and may read the
+// request id and the replay flag.
+describe("/v2 headers through CORS", () => {
+  afterEach(() => {
+    for (const key of ENV_KEYS) {
+      if (orig[key] === undefined) delete process.env[key];
+      else process.env[key] = orig[key];
+    }
+  });
+  it("allows Idempotency-Key on a preflight from a trusted origin", async () => {
+    clearAll();
+    process.env.ONECLI_EXTERNAL_URL = "https://onecli.acme.com";
+    const res = await request(
+      "https://onecli.acme.com",
+      "OPTIONS",
+      "content-type,idempotency-key",
+    );
+    expect(res.allowOrigin).toBe("https://onecli.acme.com");
+    expect(res.allowHeaders?.toLowerCase()).toContain("idempotency-key");
+  });
+
+  it("allows If-Match on a preflight from a trusted origin", async () => {
+    clearAll();
+    process.env.ONECLI_EXTERNAL_URL = "https://onecli.acme.com";
+    const res = await request(
+      "https://onecli.acme.com",
+      "OPTIONS",
+      "content-type,if-match",
+    );
+    expect(res.allowHeaders?.toLowerCase()).toContain("if-match");
+  });
+
+  it("exposes X-Request-Id and Idempotent-Replayed on a GET", async () => {
+    clearAll();
+    process.env.ONECLI_EXTERNAL_URL = "https://onecli.acme.com";
+    const res = await request("https://onecli.acme.com");
+    expect(res.exposeHeaders).toContain("X-Request-Id");
+    expect(res.exposeHeaders).toContain("Idempotent-Replayed");
+  });
+});
+
 // The behavioral suite above proves the RULE; these pin that the api-server is
 // still wired to it. Source assertions rather than an import, because loading
 // that module boots the whole api (the `layout-injection.test.ts` precedent).
@@ -244,15 +295,18 @@ describe("api-server CORS wiring", () => {
       /\(origin\)\s*=>\s*trustedBrowserOrigin\(origin\)\s*\?\?\s*null/,
     );
     expect(source).not.toMatch(
-      /origin:\s*IS_CLOUD\s*\?[^;]*\(origin\)\s*=>\s*origin\b/,
+      /origin:\s*buildCapability\("pinnedDashboardOrigin"\)\s*\?[^;]*\(origin\)\s*=>\s*origin\b/,
     );
   });
 
-  // Cloud is a fixed single-item list, unchanged by this work: browsers there
-  // authenticate with a Cognito bearer token, not an ambient cookie.
+  // The pinned arm is a fixed single-item list: browsers there authenticate
+  // with a bearer token, not an ambient cookie. It is the build's answer, and
+  // strict (pinned) when private code is loaded but nothing was installed.
   // Whitespace-insensitive so reformatting cannot fail this on style alone.
-  it("keeps cloud pinned to the configured dashboard origin", () => {
-    expect(source).toMatch(/IS_CLOUD\s*\?\s*\[appUrl\]/);
+  it("keeps the pinned arm on the configured dashboard origin", () => {
+    expect(source).toMatch(
+      /buildCapability\("pinnedDashboardOrigin"\)\s*\?\s*\[appUrl\]/,
+    );
   });
 
   // Credentials on + an allow-list is the whole security posture. If a future
@@ -260,5 +314,14 @@ describe("api-server CORS wiring", () => {
   // the allow-list, the hole returns. Pin both together.
   it("still sends credentials, which is what the allow-list guards", () => {
     expect(source).toContain("credentials: true");
+  });
+
+  // The mirror above lists the /v2 headers; pin that the real app does too.
+  it("allows Idempotency-Key and exposes the /v2 response headers", () => {
+    expect(source).toMatch(/allowHeaders:\s*\[[^\]]*"Idempotency-Key"/);
+    expect(source).toMatch(/allowHeaders:\s*\[[^\]]*"If-Match"/);
+    expect(source).toMatch(
+      /exposeHeaders:\s*\[\s*"X-Request-Id",\s*"Idempotent-Replayed"\s*\]/,
+    );
   });
 });

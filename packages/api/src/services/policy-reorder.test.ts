@@ -24,6 +24,8 @@ const state = vi.hoisted(() => ({
   deletedMidway: null as string | null,
   /** Published snapshot rows the in-tx publish wrote, in order. */
   published: [] as { logicalId: string; priority: number }[],
+  /** How many batched inserts of rules the publish made. */
+  publishBatches: 0,
 }));
 
 const FakeKnownRequestError = vi.hoisted(
@@ -66,6 +68,8 @@ vi.mock("@onecli/db", () => {
       return 0;
     },
     policyRuleV2: {
+      // No permission rules in this scope.
+      count: async () => 0,
       findMany: async ({
         where,
         include,
@@ -90,16 +94,19 @@ vi.mock("@onecli/db", () => {
       // ensureDefault finds an existing default; no generation yet.
       findFirst: async () => ({ ...dtoRow("d", 0), isDefault: true }),
       aggregate: async () => ({ _max: { generation: null } }),
-      create: async ({
+      createMany: async ({
         data,
       }: {
-        data: { logicalId: string; priority: number };
+        data: { logicalId: string; priority: number }[];
       }) => {
-        state.published.push({
-          logicalId: data.logicalId,
-          priority: data.priority,
-        });
-        return {};
+        state.publishBatches += 1;
+        for (const row of data) {
+          state.published.push({
+            logicalId: row.logicalId,
+            priority: row.priority,
+          });
+        }
+        return { count: data.length };
       },
       update: async ({
         where,
@@ -117,6 +124,8 @@ vi.mock("@onecli/db", () => {
         return {};
       },
     },
+    policyRuleIdentity: { createMany: async () => ({ count: 0 }) },
+    policyRuleTarget: { createMany: async () => ({ count: 0 }) },
   };
   return {
     Prisma: {
@@ -145,6 +154,7 @@ beforeEach(() => {
   state.writes = [];
   state.deletedMidway = null;
   state.published = [];
+  state.publishBatches = 0;
 });
 
 describe("reorderPolicyRules", () => {
@@ -159,6 +169,7 @@ describe("reorderPolicyRules", () => {
     ]);
     expect(rules.map((r) => r.id)).toEqual(["c", "a", "b"]);
     // The new order is live immediately: published in the same transaction.
+    expect(state.publishBatches).toBe(1);
     expect(state.published).toEqual([
       { logicalId: "l-c", priority: 1 },
       { logicalId: "l-a", priority: 2 },

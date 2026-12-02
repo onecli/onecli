@@ -220,10 +220,10 @@ mod tests {
         let s = card(
             "PUT",
             "/api/v2/tickets/7",
-            r#"{"ticket":{"comment":{"body":"Billing review","public":false},"status":"solved"}}"#,
+            r#"{"ticket":{"comment":{"body":"Account review","public":false},"status":"solved"}}"#,
         );
         assert_eq!(s.action, "Add internal note to and solve ticket #7");
-        contains(&s, "Billing review");
+        contains(&s, "Account review");
         contains(&s, "Internal, agents only");
         assert_eq!(
             card(

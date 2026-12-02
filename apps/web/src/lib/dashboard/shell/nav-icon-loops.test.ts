@@ -3,24 +3,27 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   Activity,
+  Blocks,
   BookOpen,
+  Bot,
   Boxes,
-  CalendarClock,
+  Building2,
+  ChartColumn,
+  CircleHelp,
   CreditCard,
   Ellipsis,
-  FlaskConical,
   FolderOpen,
-  Globe,
-  MessageSquare,
-  MessagesSquare,
+  KeyRound,
+  LayoutGrid,
+  ListChecks,
+  Lock,
+  LogIn,
   Plug,
   Settings,
-  Sparkles,
   Users,
-  Webhook,
+  UsersRound,
   type LucideIcon,
 } from "lucide-react";
-import { getNavItems, workspaceNavItems } from "@/lib/nav-config";
 import {
   dashFor,
   toKeyframe,
@@ -28,7 +31,6 @@ import {
   type LoopFrame,
 } from "./nav-icon-loop";
 import { navIconLoop } from "./nav-icon-loops";
-import { shellNavRows } from "./shell-nav";
 
 /**
  * The loops are data, so what makes them right is checkable without a
@@ -38,22 +40,26 @@ import { shellNavRows } from "./shell-nav";
 
 /** Every icon with a loop, by what its row says. */
 const ICONS: readonly (readonly [string, LucideIcon])[] = [
-  ["Chat", MessageSquare],
-  ["Knowledge", BookOpen],
   ["Apps", Plug],
-  ["Contacts", Users],
-  ["Schedules", CalendarClock],
+  ["Members", Users],
   ["More", Ellipsis],
   ["Activity", Activity],
-  ["Evals", FlaskConical],
-  ["Webhooks", Webhook],
-  ["Ports", Globe],
   ["Agent settings", Settings],
   ["Workspaces", FolderOpen],
-  ["Channels", MessagesSquare],
-  ["Skills", Sparkles],
   ["Groups", Boxes],
-  ["Billing", CreditCard],
+  ["Plan and usage", CreditCard],
+  ["Overview", LayoutGrid],
+  ["Vaults", Lock],
+  ["Agents", Bot],
+  ["Usage", ChartColumn],
+  ["Docs", BookOpen],
+  ["Help", CircleHelp],
+  ["Organization", Building2],
+  ["Groups (people)", UsersRound],
+  ["Sign-in", LogIn],
+  ["Keys", KeyRound],
+  ["Settings apps", Blocks],
+  ["Rules", ListChecks],
 ];
 
 /**
@@ -64,35 +70,41 @@ const ICONS: readonly (readonly [string, LucideIcon])[] = [
  * animating a stroke that moved.
  */
 const DRAWN: Readonly<Record<string, string>> = {
-  Chat: '<path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z"></path>',
-  Knowledge:
-    '<path d="M12 7v14"></path><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"></path>',
   Apps: '<path d="M12 22v-5"></path><path d="M15 8V2"></path><path d="M17 8a1 1 0 0 1 1 1v4a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V9a1 1 0 0 1 1-1z"></path><path d="M9 8V2"></path>',
-  Contacts:
+  Members:
     '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><path d="M16 3.128a4 4 0 0 1 0 7.744"></path><path d="M22 21v-2a4 4 0 0 0-3-3.87"></path><circle cx="9" cy="7" r="4"></circle>',
-  Schedules:
-    '<path d="M16 14v2.2l1.6 1"></path><path d="M16 2v4"></path><path d="M21 7.5V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h3.5"></path><path d="M3 10h5"></path><path d="M8 2v4"></path><circle cx="16" cy="16" r="6"></circle>',
   More: '<circle cx="12" cy="12" r="1"></circle><circle cx="19" cy="12" r="1"></circle><circle cx="5" cy="12" r="1"></circle>',
   Activity:
     '<path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"></path>',
-  Evals:
-    '<path d="M14 2v6a2 2 0 0 0 .245.96l5.51 10.08A2 2 0 0 1 18 22H6a2 2 0 0 1-1.755-2.96l5.51-10.08A2 2 0 0 0 10 8V2"></path><path d="M6.453 15h11.094"></path><path d="M8.5 2h7"></path>',
-  Webhooks:
-    '<path d="M18 16.98h-5.99c-1.1 0-1.95.94-2.48 1.9A4 4 0 0 1 2 17c.01-.7.2-1.4.57-2"></path><path d="m6 17 3.13-5.78c.53-.97.1-2.18-.5-3.1a4 4 0 1 1 6.89-4.06"></path><path d="m12 6 3.13 5.73C15.66 12.7 16.9 13 18 13a4 4 0 0 1 0 8"></path>',
-  Ports:
-    '<circle cx="12" cy="12" r="10"></circle><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"></path><path d="M2 12h20"></path>',
   "Agent settings":
     '<path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915"></path><circle cx="12" cy="12" r="3"></circle>',
   Workspaces:
     '<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"></path>',
-  Channels:
-    '<path d="M16 10a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 14.286V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path><path d="M20 9a2 2 0 0 1 2 2v10.286a.71.71 0 0 1-1.212.502l-2.202-2.202A2 2 0 0 0 17.172 19H10a2 2 0 0 1-2-2v-1"></path>',
-  Skills:
-    '<path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"></path><path d="M20 2v4"></path><path d="M22 4h-4"></path><circle cx="4" cy="20" r="2"></circle>',
   Groups:
     '<path d="M2.97 12.92A2 2 0 0 0 2 14.63v3.24a2 2 0 0 0 .97 1.71l3 1.8a2 2 0 0 0 2.06 0L12 19v-5.5l-5-3-4.03 2.42Z"></path><path d="m7 16.5-4.74-2.85"></path><path d="m7 16.5 5-3"></path><path d="M7 16.5v5.17"></path><path d="M12 13.5V19l3.97 2.38a2 2 0 0 0 2.06 0l3-1.8a2 2 0 0 0 .97-1.71v-3.24a2 2 0 0 0-.97-1.71L17 10.5l-5 3Z"></path><path d="m17 16.5-5-3"></path><path d="m17 16.5 4.74-2.85"></path><path d="M17 16.5v5.17"></path><path d="M7.97 4.42A2 2 0 0 0 7 6.13v4.37l5 3 5-3V6.13a2 2 0 0 0-.97-1.71l-3-1.8a2 2 0 0 0-2.06 0l-3 1.8Z"></path><path d="M12 8 7.26 5.15"></path><path d="m12 8 4.74-2.85"></path><path d="M12 13.5V8"></path>',
-  Billing:
+  "Plan and usage":
     '<rect width="20" height="14" x="2" y="5" rx="2"></rect><line x1="2" x2="22" y1="10" y2="10"></line>',
+  Overview:
+    '<rect width="7" height="7" x="3" y="3" rx="1"></rect><rect width="7" height="7" x="14" y="3" rx="1"></rect><rect width="7" height="7" x="14" y="14" rx="1"></rect><rect width="7" height="7" x="3" y="14" rx="1"></rect>',
+  Vaults:
+    '<rect width="18" height="11" x="3" y="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path>',
+  Agents:
+    '<path d="M12 8V4H8"></path><rect width="16" height="12" x="4" y="8" rx="2"></rect><path d="M2 14h2"></path><path d="M20 14h2"></path><path d="M15 13v2"></path><path d="M9 13v2"></path>',
+  Usage:
+    '<path d="M3 3v16a2 2 0 0 0 2 2h16"></path><path d="M18 17V9"></path><path d="M13 17V5"></path><path d="M8 17v-3"></path>',
+  Docs: '<path d="M12 7v14"></path><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"></path>',
+  Help: '<circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><path d="M12 17h.01"></path>',
+  Organization:
+    '<path d="M10 12h4"></path><path d="M10 8h4"></path><path d="M14 21v-3a2 2 0 0 0-4 0v3"></path><path d="M6 10H4a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-2"></path><path d="M6 21V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16"></path>',
+  "Groups (people)":
+    '<path d="M18 21a8 8 0 0 0-16 0"></path><circle cx="10" cy="8" r="5"></circle><path d="M22 20c0-3.37-2-6.5-4-8a5 5 0 0 0-.45-8.3"></path>',
+  "Sign-in":
+    '<path d="m10 17 5-5-5-5"></path><path d="M15 12H3"></path><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"></path>',
+  Keys: '<path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"></path><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"></circle>',
+  "Settings apps":
+    '<path d="M10 22V7a1 1 0 0 0-1-1H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5a1 1 0 0 0-1-1H2"></path><rect x="14" y="2" width="8" height="8" rx="1"></rect>',
+  Rules:
+    '<path d="M13 5h8"></path><path d="M13 12h8"></path><path d="M13 19h8"></path><path d="m3 17 2 2 4-4"></path><path d="m3 7 2 2 4-4"></path>',
 };
 
 /** What Lucide draws inside the icon's `<svg>`. */
@@ -122,28 +134,8 @@ const lookAt = (frame: LoopFrame) => ({
 });
 
 describe("every sidebar row's icon", () => {
-  it("has its own loop, in an agent and outside one", () => {
-    const hosted = shellNavRows({
-      workspaceId: "ws1",
-      agent: { id: "ag1", kind: "hosted" },
-    });
-    // The org's rows with every optional one shown (Groups, Channels,
-    // Skills; Billing on a cloud build), and a workspace's own.
-    const scope = [
-      ...getNavItems("org1", { entitled: true, hosted: true }).flat(),
-      ...workspaceNavItems("ws1"),
-    ];
-    const icons = new Set([
-      ...hosted.map((row) => row.icon),
-      ...scope.map((item) => item.icon),
-      Ellipsis,
-      // Cloud-only, so not in this lane's org rows.
-      CreditCard,
-    ]);
-    for (const icon of icons) expect(navIconLoop(icon)).toBeDefined();
-    // And no loop for an icon no row shows.
-    expect(new Set(ICONS.map(([, icon]) => icon))).toEqual(icons);
-    // Distinct loops: no two icons share one.
+  it("has its own loop, distinct from every other", () => {
+    for (const [, icon] of ICONS) expect(navIconLoop(icon)).toBeDefined();
     const loops = ICONS.map(([, icon]) => loopFor(icon));
     expect(new Set(loops).size).toBe(loops.length);
   });

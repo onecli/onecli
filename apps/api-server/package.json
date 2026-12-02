@@ -8,6 +8,8 @@
     "dev": "tsx watch src/index.ts",
     "build": "node build.mjs",
     "start": "node dist/index.mjs",
+    "vault-move": "tsx src/vault-move.ts",
+    "ciphertext-rewrap": "tsx src/ciphertext-rewrap.ts",
     "check-types": "tsc --noEmit",
     "lint": "eslint --max-warnings 0",
     "lint:fix": "eslint --fix --max-warnings 0"
@@ -17,7 +19,6 @@
     "@onecli/api": "workspace:*",
     "@onecli/db": "workspace:*",
     "hono": "^4.12.0",
-    "jose": "^6.0.11",
     "pino": "^10.3.1"
   },
   "devDependencies": {

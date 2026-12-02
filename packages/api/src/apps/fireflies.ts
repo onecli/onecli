@@ -44,7 +44,7 @@ export const fireflies: AppDefinition = {
           }
         }
       } catch {
-        // Non-fatal — connection still succeeds (labelled by user label or "API Key").
+        // Non-fatal — connection still succeeds (labelled by user label or the app's name).
       }
       return null;
     },

@@ -1,0 +1,304 @@
+import { db } from "@onecli/db";
+import type { AuthContext } from "../providers/types";
+import { LAST_SEEN_WINDOW_MS } from "../lib/agent-activity";
+import { alwaysAllowApprovals } from "./always-allow-service";
+import { ServiceError } from "./errors";
+import {
+  decideApprovalAtGateway,
+  listPendingApprovalsAtGateway,
+  requireGatewayDoor,
+  type GatewayPendingApproval,
+} from "./gateway-approvals";
+import { assertVaultAccess, usableVaultsWhere } from "./vault-service";
+
+/**
+ * Requests the gateway holds for a person's answer, read and answered by
+ * the vaults a caller can use.
+ *
+ * The gateway is the only store. It answers one vault per call and checks
+ * the caller again on its side. So every call here names one vault the
+ * caller was checked against first. The call goes through the gateway's
+ * door for the api and names the caller: no key is made, read or sent.
+ * Where the door is not set up, a call is refused as unavailable.
+ *
+ * What is answered about a held request is what it asks for: method, host,
+ * path and the gateway's own summary of it. Its headers and its body are
+ * never read here: the client that reads the gateway drops them.
+ */
+
+/** The most vaults one list call asks the gateway about. */
+export const APPROVAL_VAULTS_MAX = 50;
+/**
+ * The most vaults read to rank, the newest first. Vaults per organization
+ * have no plan limit, so the read needs its own. Past it, the oldest are
+ * not ranked and the answer says `truncated`.
+ */
+export const APPROVAL_VAULTS_SCANNED = 1000;
+/** How many of those calls run at once. */
+const GATEWAY_CALLS_AT_ONCE = 5;
+/** The most summary rows answered for one request, and their length. */
+const DETAILS_MAX = 50;
+const DETAIL_LABEL_MAX = 120;
+const DETAIL_TEXT_MAX = 3000;
+
+export type ApprovalDecision = "approve" | "deny" | "always_allow";
+
+/** The caller, as the approval calls need it. */
+export type ApprovalCaller = Pick<
+  AuthContext,
+  "userId" | "userEmail" | "organizationId" | "scope" | "workspaceId"
+>;
+
+export interface ApprovalView {
+  id: string;
+  vaultId: string;
+  agentId: string | null;
+  agentName: string | null;
+  /** The app the request is for, when the gateway knows it. */
+  app: string | null;
+  /** The item and tool an "always allow" would change. `null`: none. */
+  itemId: string | null;
+  tool: string | null;
+  request: {
+    method: string;
+    host: string;
+    path: string;
+    /** The gateway's one line for what the request does. */
+    action: string | null;
+    /** Rows of the gateway's summary. `text`, since no answer field of
+     * this surface may be named like a stored value. */
+    details: { label: string; text: string }[];
+  };
+  createdAt: string | null;
+  expiresAt: string | null;
+  status: "pending";
+}
+
+/** The gateway did not answer, or answered that it could not. */
+export class GatewayUnavailableError extends Error {
+  constructor(message = "The gateway did not answer. Try again.") {
+    super(message);
+    this.name = "GatewayUnavailableError";
+  }
+}
+
+const cut = (text: string, max: number): string =>
+  text.length > max ? text.slice(0, max) : text;
+
+const toView = (
+  vaultId: string,
+  row: GatewayPendingApproval,
+): ApprovalView => ({
+  id: row.id,
+  vaultId,
+  agentId: row.agent?.id ?? null,
+  agentName: row.agent?.name || null,
+  app: row.app ?? null,
+  itemId: row.grantTool?.connectionId ?? null,
+  tool: row.grantTool?.toolId ?? null,
+  request: {
+    method: row.method ?? "",
+    host: row.host ?? "",
+    path: row.path ?? "",
+    action: row.summary?.action ?? null,
+    details: (row.summary?.details ?? [])
+      .slice(0, DETAILS_MAX)
+      .map((detail) => ({
+        label: cut(detail.label, DETAIL_LABEL_MAX),
+        text: cut(detail.value, DETAIL_TEXT_MAX),
+      })),
+  },
+  createdAt: row.createdAt ?? null,
+  expiresAt: row.expiresAt ?? null,
+  status: "pending",
+});
+
+/**
+ * The vaults a list with no vault named asks about: the ones the caller
+ * can use that have an agent (a vault with none holds no request), the
+ * most recently used first, and no more than the cap.
+ */
+const vaultsToAsk = async (
+  caller: ApprovalCaller,
+): Promise<{ vaultIds: string[]; truncated: boolean }> => {
+  const vaults = await db.workspace.findMany({
+    where: { AND: [await usableVaultsWhere(caller), { agents: { some: {} } }] },
+    select: { id: true, createdAt: true },
+    orderBy: [{ createdAt: "desc" }, { id: "asc" }],
+    take: APPROVAL_VAULTS_SCANNED + 1,
+  });
+  if (vaults.length === 0) return { vaultIds: [], truncated: false };
+  const scanned = vaults.slice(0, APPROVAL_VAULTS_SCANNED);
+  const used = await db.requestLog.groupBy({
+    by: ["workspaceId"],
+    where: {
+      workspaceId: { in: scanned.map((vault) => vault.id) },
+      createdAt: { gte: new Date(Date.now() - LAST_SEEN_WINDOW_MS) },
+    },
+    _max: { createdAt: true },
+  });
+  const lastUsed = new Map(
+    used.map((row) => [row.workspaceId, row._max.createdAt?.getTime() ?? 0]),
+  );
+  const ordered = scanned
+    .map((vault) => ({
+      id: vault.id,
+      lastUsed: lastUsed.get(vault.id) ?? 0,
+      createdAt: vault.createdAt.getTime(),
+    }))
+    .sort(
+      (a, b) =>
+        b.lastUsed - a.lastUsed ||
+        b.createdAt - a.createdAt ||
+        a.id.localeCompare(b.id, "en"),
+    );
+  return {
+    vaultIds: ordered.slice(0, APPROVAL_VAULTS_MAX).map((vault) => vault.id),
+    truncated:
+      vaults.length > APPROVAL_VAULTS_SCANNED ||
+      ordered.length > APPROVAL_VAULTS_MAX,
+  };
+};
+
+/**
+ * The caller on a vault they were already checked against, as the gateway
+ * is asked.
+ */
+const actorOn = (caller: ApprovalCaller, vaultId: string) => ({
+  workspaceId: vaultId,
+  userId: caller.userId,
+});
+
+const pendingOn = async (
+  caller: ApprovalCaller,
+  vaultId: string,
+): Promise<ApprovalView[]> => {
+  let rows: GatewayPendingApproval[];
+  const actor = actorOn(caller, vaultId);
+  // Outside the catch below: no door is not "the gateway did not answer".
+  requireGatewayDoor();
+  try {
+    rows = await listPendingApprovalsAtGateway(actor);
+  } catch {
+    throw new GatewayUnavailableError();
+  }
+  return (
+    rows
+      // The gateway answers the named vault only. A row that names another
+      // vault is dropped, never shown under this one.
+      .filter((row) => !row.workspaceId || row.workspaceId === vaultId)
+      .map((row) => toView(vaultId, row))
+  );
+};
+
+/**
+ * The requests waiting on one vault, or on every vault the caller can use.
+ * A vault named is checked like reading that vault: `NOT_FOUND` outside
+ * the caller's organization, `FORBIDDEN` when they cannot use it.
+ * `truncated`: more vaults than the cap, so some were not asked about.
+ */
+export const listVaultApprovals = async (
+  caller: ApprovalCaller,
+  vaultId: string | undefined,
+): Promise<{ approvals: ApprovalView[]; truncated: boolean }> => {
+  let vaultIds: string[];
+  let truncated = false;
+  if (vaultId) {
+    await assertVaultAccess(caller, vaultId);
+    vaultIds = [vaultId];
+  } else {
+    ({ vaultIds, truncated } = await vaultsToAsk(caller));
+  }
+  const approvals: ApprovalView[] = [];
+  for (let i = 0; i < vaultIds.length; i += GATEWAY_CALLS_AT_ONCE) {
+    // Every call of a batch ends before this answers or throws: a refusal
+    // from one vault must not leave the others' calls running behind the
+    // answer.
+    const results = await Promise.allSettled(
+      vaultIds
+        .slice(i, i + GATEWAY_CALLS_AT_ONCE)
+        .map((id) => pendingOn(caller, id)),
+    );
+    const failed = results.filter((result) => result.status === "rejected");
+    const other = failed.find(
+      (result) => !(result.reason instanceof GatewayUnavailableError),
+    );
+    if (other) throw other.reason;
+    if (failed.length > 0) throw new GatewayUnavailableError();
+    for (const result of results) {
+      if (result.status === "fulfilled") approvals.push(...result.value);
+    }
+  }
+  approvals.sort(
+    (a, b) =>
+      (b.createdAt ?? "").localeCompare(a.createdAt ?? "", "en") ||
+      a.id.localeCompare(b.id, "en"),
+  );
+  return { approvals, truncated };
+};
+
+const NOT_WAITING = "No such request is waiting on this vault.";
+const SETTLED = "This request was already answered, or its time ran out.";
+
+/**
+ * Answers one held request on one vault. The vault is checked first, like
+ * reading it. A request the gateway does not hold for that vault is
+ * `NOT_FOUND`, whether it never existed or waits on another vault.
+ *
+ * `always_allow` also changes the permission that held the request, so the
+ * next one of its kind is not held: the same change, the same refusals and
+ * the same audit row as "always allow" has today.
+ */
+export const decideVaultApproval = async (
+  caller: ApprovalCaller,
+  approvalId: string,
+  input: { vaultId: string; decision: ApprovalDecision },
+): Promise<{ id: string; vaultId: string; status: "approved" | "denied" }> => {
+  await assertVaultAccess(caller, input.vaultId);
+  const actor = actorOn(caller, input.vaultId);
+  // Before anything is changed, and outside the catch below.
+  requireGatewayDoor();
+
+  if (input.decision === "always_allow") {
+    const result = await alwaysAllowApprovals({
+      workspaceId: input.vaultId,
+      organizationId: caller.organizationId,
+      userId: caller.userId,
+      userEmail: caller.userEmail,
+      approvalIds: [approvalId],
+    });
+    if (result.decided.includes(approvalId)) {
+      return { id: approvalId, vaultId: input.vaultId, status: "approved" };
+    }
+    if (result.failed.includes(approvalId)) {
+      throw new GatewayUnavailableError(
+        "The permission was changed, but the request is still waiting. Allow it once.",
+      );
+    }
+    throw new ServiceError("GONE", SETTLED);
+  }
+
+  let outcome: Awaited<ReturnType<typeof decideApprovalAtGateway>>["outcome"];
+  try {
+    ({ outcome } = await decideApprovalAtGateway({
+      ...actor,
+      approvalId,
+      decision: input.decision,
+    }));
+  } catch {
+    throw new GatewayUnavailableError();
+  }
+  if (outcome === "not_found") throw new ServiceError("NOT_FOUND", NOT_WAITING);
+  if (outcome === "already_settled") throw new ServiceError("GONE", SETTLED);
+  if (outcome === "unauthorized") {
+    throw new ServiceError(
+      "FORBIDDEN",
+      "You cannot answer requests on this vault.",
+    );
+  }
+  return {
+    id: approvalId,
+    vaultId: input.vaultId,
+    status: input.decision === "approve" ? "approved" : "denied",
+  };
+};

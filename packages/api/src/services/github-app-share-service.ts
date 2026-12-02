@@ -1,17 +1,18 @@
 import { db, Prisma } from "@onecli/db";
 import { getCrypto } from "../providers";
+import { scopedOwner } from "../lib/ciphertext-owners";
+import type { CiphertextOwner } from "../lib/crypto-types";
 import { ServiceError } from "./errors";
-import { scopeOwnership, type ResourceScope } from "./resource-scope";
+import { scopeOwnership, type TenantScope } from "./tenant-scope";
 import { promoteConnectionToOrganization } from "./connection-service";
 import { lockGitHubInstallation } from "./github-installation-connect-service";
-import { bumpHomeForScope } from "./home-sync-service";
 import {
   GitHubInstallationError,
   listGitHubInstallationRepos,
   mintGitHubInstallationToken,
 } from "../apps/github-app";
 import { logger } from "../lib/logger";
-import { userIsOrgAdmin } from "./workspace-access-check";
+import { roleAtLeast, roleOf } from "../providers/access-check";
 
 /**
  * GitHub App installations across a OneCLI organization.
@@ -34,7 +35,7 @@ import { userIsOrgAdmin } from "./workspace-access-check";
 export interface ShareCaller {
   organizationId: string;
   userId: string;
-  target: ResourceScope;
+  target: TenantScope;
 }
 
 export const GITHUB_APP_PROVIDER = "github-app";
@@ -67,7 +68,7 @@ export interface SharedInstallation {
 
 /** Every connected GitHub App connection of the caller's org, originals and
  * the shared connections built on them. */
-export const orgConnectionsWhere = (organizationId: string) => ({
+const orgConnectionsWhere = (organizationId: string) => ({
   provider: GITHUB_APP_PROVIDER,
   status: "connected",
   OR: [
@@ -79,7 +80,8 @@ export const orgConnectionsWhere = (organizationId: string) => ({
 /** Refuse anyone below org admin. The org-level routes already gate on the
  * admin role; the workspace routes rely on this. */
 const assertCanShare = async (caller: ShareCaller) => {
-  if (!(await userIsOrgAdmin(caller.userId, caller.organizationId))) {
+  const role = await roleOf(caller.userId, caller.organizationId);
+  if (!roleAtLeast(role, "admin")) {
     throw new ServiceError(
       "FORBIDDEN",
       "Only organization admins can share a GitHub installation",
@@ -94,13 +96,14 @@ export const metaString = (meta: Prisma.JsonValue | null, key: string) => {
   return typeof value === "string" ? value : null;
 };
 
-export const decryptGitHubAppCredentials = async (
+const decryptGitHubAppCredentials = async (
   encrypted: string | null,
+  owner: CiphertextOwner,
 ): Promise<GitHubAppCredentials | null> => {
   if (!encrypted) return null;
   let plain: string;
   try {
-    plain = await getCrypto().decrypt(encrypted);
+    plain = await getCrypto().decrypt(encrypted, owner);
   } catch (err) {
     // The key service or the local key refused. It may pass (a throttled or
     // briefly unavailable key service) or not (a disabled or rotated key, a
@@ -152,12 +155,12 @@ export const decryptGitHubAppCredentials = async (
  */
 const reachesScope = (
   row: { scope: string; workspaceId: string | null },
-  target: ResourceScope,
+  target: TenantScope,
 ) => isInScope(row, target) || row.scope === "organization";
 
 const isInScope = (
   row: { scope: string; workspaceId: string | null },
-  target: ResourceScope,
+  target: TenantScope,
 ) =>
   target.workspaceId
     ? row.scope === "workspace" && row.workspaceId === target.workspaceId
@@ -174,7 +177,7 @@ export const listSharedInstallations = async (
   await assertCanShare(caller);
   const { target } = caller;
   const rows = await db.appConnection.findMany({
-    where: orgConnectionsWhere(caller.organizationId),
+    where: { ...orgConnectionsWhere(caller.organizationId), deletedAt: null },
     select: {
       id: true,
       scope: true,
@@ -305,6 +308,7 @@ export const shareInstallationWithOrganization = async (args: {
     async (tx) => {
       const candidate = await tx.appConnection.findFirst({
         where: {
+          deletedAt: null,
           ...orgConnectionsWhere(caller.organizationId),
           id: args.sourceConnectionId,
           sourceConnectionId: null,
@@ -320,6 +324,7 @@ export const shareInstallationWithOrganization = async (args: {
       await lockGitHubInstallation(tx, caller.organizationId, installationId);
       const row = await tx.appConnection.findFirst({
         where: {
+          deletedAt: null,
           ...orgConnectionsWhere(caller.organizationId),
           id: args.sourceConnectionId,
           sourceConnectionId: null,
@@ -346,11 +351,6 @@ export const shareInstallationWithOrganization = async (args: {
       timeout: 30_000,
     },
   );
-  await bumpHomeForScope({ organizationId: caller.organizationId }).catch(
-    (err: unknown) => {
-      logger.warn({ err }, "connection change: agent home refresh failed");
-    },
-  );
   return shared;
 };
 
@@ -366,6 +366,7 @@ const loadOwnConnection = async (caller: ShareCaller, connectionId: string) => {
   await assertCanShare(caller);
   const row = await db.appConnection.findFirst({
     where: {
+      deletedAt: null,
       ...scopeOwnership(caller.target, connectionId),
       provider: GITHUB_APP_PROVIDER,
       status: "connected",
@@ -376,21 +377,37 @@ const loadOwnConnection = async (caller: ShareCaller, connectionId: string) => {
       metadata: true,
       sourceConnectionId: true,
       updatedAt: true,
+      organizationId: true,
+      workspaceId: true,
     },
   });
   if (!row) throw new ServiceError("NOT_FOUND", "Connection not found");
-  const raw = await decryptRawCredentials(row.credentials);
+  const raw = await decryptRawCredentials(
+    row.credentials,
+    await scopedOwner("appConnection", row, row.id),
+  );
   const keyHolder = row.sourceConnectionId
     ? await db.appConnection.findFirst({
         where: {
+          deletedAt: null,
           ...orgConnectionsWhere(caller.organizationId),
           id: row.sourceConnectionId,
           sourceConnectionId: null,
         },
-        select: { credentials: true },
+        select: {
+          id: true,
+          credentials: true,
+          organizationId: true,
+          workspaceId: true,
+        },
       })
     : row;
-  const key = await decryptGitHubAppCredentials(keyHolder?.credentials ?? null);
+  const key = keyHolder
+    ? await decryptGitHubAppCredentials(
+        keyHolder.credentials,
+        await scopedOwner("appConnection", keyHolder, keyHolder.id),
+      )
+    : null;
   if (
     !raw ||
     !key ||
@@ -409,10 +426,13 @@ const loadOwnConnection = async (caller: ShareCaller, connectionId: string) => {
  * edit rewrites only the pin and the token and keeps every other field. */
 const decryptRawCredentials = async (
   encrypted: string | null,
+  owner: CiphertextOwner,
 ): Promise<Record<string, unknown> | null> => {
   if (!encrypted) return null;
   try {
-    const parsed: unknown = JSON.parse(await getCrypto().decrypt(encrypted));
+    const parsed: unknown = JSON.parse(
+      await getCrypto().decrypt(encrypted, owner),
+    );
     return parsed &&
       typeof parsed === "object" &&
       !Array.isArray(parsed) &&
@@ -580,7 +600,10 @@ export const setConnectionRepositories = async (args: {
   const result = await db.appConnection.updateMany({
     where: repositoryWriteWhere(args.caller, loaded),
     data: {
-      credentials: await getCrypto().encrypt(JSON.stringify(credentials)),
+      credentials: await getCrypto().encrypt(
+        JSON.stringify(credentials),
+        await scopedOwner("appConnection", row, row.id),
+      ),
       metadata: reposMetadata(row.metadata, selected ?? null, live.repos),
     },
   });

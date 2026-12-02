@@ -1,6 +1,6 @@
 //! The connections an auth-failure guidance may point an agent at, against
-//! REAL PostgreSQL: `db::find_guidance_connections` sees only the agent's own
-//! workspace and its organization's shared accounts, of the asked providers,
+//! REAL PostgreSQL: `db::find_guidance_connections_in_vault` sees only the
+//! agent's own vault's accounts, never an organization account, of the asked providers,
 //! connected, with the reconnect flag the guidance filters on. Another
 //! workspace's or another organization's account is never seen.
 //!
@@ -8,7 +8,7 @@
 //!
 //!   GATEWAY_TEST_DATABASE_URL=postgres://… cargo test -p proxy guidance_connections_pg
 
-use db::{find_guidance_connections, GuidanceConnectionRow};
+use db::{find_guidance_connections_in_vault, GuidanceConnectionRow};
 use sqlx::PgPool;
 
 use crate::test_support::{org, test_pool, workspace};
@@ -19,7 +19,7 @@ async fn reset(pool: &PgPool) {
     let like = format!("{P}%");
     for sql in [
         "DELETE FROM app_connections WHERE id LIKE $1",
-        "DELETE FROM workspaces WHERE id LIKE $1",
+        "DELETE FROM vaults WHERE id LIKE $1",
         "DELETE FROM organizations WHERE id LIKE $1",
     ] {
         sqlx::query(sql).bind(&like).execute(pool).await.unwrap();
@@ -41,7 +41,7 @@ async fn account(pool: &PgPool, a: Account<'_>) {
     let id = format!("{P}{}", a.id);
     sqlx::query(
         "INSERT INTO app_connections
-           (id, scope, workspace_id, organization_id, provider, status, credentials,
+           (id, scope, vault_id, organization_id, provider, status, credentials,
             reauth_required_at, connected_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, 'ciphertext',
                  CASE WHEN $7 THEN now() END, now(), now())",
@@ -85,7 +85,7 @@ async fn guidance_connections_pg_sees_only_the_agents_own_tenancy() {
         status: "connected",
         reauth_required: false,
     };
-    // Visible to an agent of ws-a1: its workspace's own, and org A's shared.
+    // Visible to an agent of ws-a1: its vault's own. Org A's shared account is not.
     account(&pool, live("own", "resend", Some(&ws_a1), &org_a)).await;
     account(&pool, live("shared", "resend", None, &org_a)).await;
     account(
@@ -111,7 +111,7 @@ async fn guidance_connections_pg_sees_only_the_agents_own_tenancy() {
     .await;
     account(&pool, live("other-app", "github", Some(&ws_a1), &org_a)).await;
 
-    let rows = find_guidance_connections(&pool, &ws_a1, &org_a, &["resend"])
+    let rows = find_guidance_connections_in_vault(&pool, &ws_a1, &org_a, &["resend"])
         .await
         .unwrap();
     let row = |id: &str, scope: &str, reauth_required| GuidanceConnectionRow {
@@ -126,21 +126,17 @@ async fn guidance_connections_pg_sees_only_the_agents_own_tenancy() {
         seen,
         vec![
             row("own", "workspace", false),
-            row("shared", "organization", false),
             row("stale", "workspace", true),
         ]
     );
 
     // The other organization's agent sees only its own tenancy, never org A's.
-    let rows = find_guidance_connections(&pool, &ws_b, &org_b, &["resend"])
+    let rows = find_guidance_connections_in_vault(&pool, &ws_b, &org_b, &["resend"])
         .await
         .unwrap();
     let mut ids: Vec<String> = rows.into_iter().map(|r| r.id).collect();
     ids.sort();
-    assert_eq!(
-        ids,
-        vec![format!("{P}foreign-org"), format!("{P}foreign-ws")]
-    );
+    assert_eq!(ids, vec![format!("{P}foreign-ws")]);
 
     reset(&pool).await;
 }

@@ -1,8 +1,9 @@
 /**
- * A request path safe to log. Agent webhook URLs (`/v1/hooks/<token>`) carry
- * their credential in the path, so the token never reaches a log line. The
- * api-server's legacy `/api/*` alias rewrites onto `/v1/*`, but the request
- * logger sees the ORIGINAL path, so both spellings are redacted.
+ * A request path safe to log. Retired agent webhook URLs (`/v1/hooks/<token>`)
+ * carried their credential in the path; external senders may still post to
+ * them, so the token never reaches a log line even though the route is gone.
+ * The api-server's legacy `/api/*` alias rewrites onto `/v1/*`, but the
+ * request logger sees the ORIGINAL path, so both spellings are redacted.
  */
 const HOOK_PATH = /^(\/(?:v1|api)\/hooks\/).+/;
 

@@ -1,15 +1,14 @@
 // @vitest-environment jsdom
-import type { ReactElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render, cleanup } from "@testing-library/react";
 
 // ── The brand logo on the standalone screens ────────────────────────────────
 //
-// The invitation screens and the Slack-directory sign-in all open with the
+// The standalone screens all open with the
 // same logo block: the light and dark variants, each shown in one theme only,
-// at 140×40 and loaded with priority. Every prop `next/image` receives is
-// written out as an attribute, so a changed size, alt text, theme class or
-// priority flag on any screen fails here.
+// at 140×30 and preloaded. Every prop `next/image` receives is written out as
+// an attribute, so a changed size, alt text, theme class or preload flag on
+// any screen fails here.
 
 vi.mock("next/image", () => ({
   default: ({
@@ -17,14 +16,14 @@ vi.mock("next/image", () => ({
     alt,
     width,
     height,
-    priority,
+    preload,
     className,
   }: {
     src: string;
     alt: string;
     width: number;
     height: number;
-    priority?: boolean;
+    preload?: boolean;
     className?: string;
   }) => (
     // eslint-disable-next-line @next/next/no-img-element
@@ -33,36 +32,22 @@ vi.mock("next/image", () => ({
       alt={alt}
       width={width}
       height={height}
-      data-priority={String(Boolean(priority))}
+      data-preload={String(Boolean(preload))}
       className={className}
     />
   ),
 }));
 
-vi.mock("next/navigation", () => ({
-  useRouter: () => ({ push: vi.fn() }),
-}));
-
-vi.mock("@/providers/auth-provider", () => ({
-  useAuth: () => ({ signOut: vi.fn() }),
-}));
-
-vi.mock("@/hooks/use-invitations", () => ({
-  useAcceptInvitation: () => ({ isPending: false, mutate: vi.fn() }),
-}));
-
 import { BrandLogo } from "./brand-logo";
-import { JoinForm } from "@/lib/team/_components/join-form";
-import { JoinSignIn } from "@/lib/team/_components/join-sign-in";
-import { JoinUnavailable } from "@/lib/team/_components/join-unavailable";
-import { JoinWrongAccount } from "@/lib/team/_components/join-wrong-account";
-import { SlackInstalledSignIn } from "@/app/slack/installed/_components/slack-installed-sign-in";
+import { BrandWordmark } from "./brand-wordmark";
 
 // React writes `src` last on an <img>, whatever order the props come in.
 const LOGO =
   '<div class="mb-8">' +
-  '<img alt="OneCLI" width="140" height="40" data-priority="true" class="dark:hidden" src="/onecli-full-logo.png">' +
-  '<img alt="OneCLI" width="140" height="40" data-priority="true" class="hidden dark:block" src="/onecli-full-logo-dark.png">' +
+  '<span class="inline-flex shrink-0">' +
+  '<img alt="OneCLI" width="140" height="30" data-preload="true" class="dark:hidden" src="/onecli-full-logo.png">' +
+  '<img alt="OneCLI" width="140" height="30" data-preload="true" class="hidden dark:block" src="/onecli-full-logo-dark.png">' +
+  "</span>" +
   "</div>";
 
 afterEach(() => {
@@ -76,45 +61,17 @@ describe("BrandLogo", () => {
   });
 });
 
-const screens: Array<[string, ReactElement]> = [
-  ["JoinForm", <JoinForm key="form" token="tok-1" orgName="Acme" />],
-  ["JoinSignIn", <JoinSignIn key="sign-in" callbackUrl="/join?token=tok-1" />],
-  [
-    "JoinUnavailable",
-    <JoinUnavailable
-      key="unavailable"
-      reason="expired"
-      signedIn={false}
-      callbackUrl="/join?token=tok-1"
-    />,
-  ],
-  [
-    "JoinWrongAccount",
-    <JoinWrongAccount
-      key="wrong-account"
-      orgName="Acme"
-      invitedEmail="m***@acme.test"
-      currentEmail="other@acme.test"
-      callbackUrl="/join?token=tok-1"
-    />,
-  ],
-  [
-    "SlackInstalledSignIn",
-    <SlackInstalledSignIn
-      key="slack"
-      callbackUrl="/slack/installed?code=c-1"
-    />,
-  ],
-];
-
-describe.each(screens)("%s", (_name, screen) => {
-  it("opens with the brand logo, before the card", () => {
-    const { container } = render(screen);
-    const page = container.firstElementChild;
-    expect(page?.className).toBe(
-      "flex min-h-svh flex-col items-center justify-center px-4",
-    );
-    expect(page?.firstElementChild?.outerHTML).toBe(LOGO);
-    expect(container.querySelectorAll("img")).toHaveLength(2);
+describe("BrandWordmark", () => {
+  it("keeps the drawing's 6908 x 1496 shape at any width", () => {
+    const { container } = render(<BrandWordmark width={104} />);
+    const sizes = [...container.querySelectorAll("img")].map((img) => [
+      img.getAttribute("width"),
+      img.getAttribute("height"),
+      img.dataset.preload,
+    ]);
+    expect(sizes).toEqual([
+      ["104", "23", "false"],
+      ["104", "23", "false"],
+    ]);
   });
 });

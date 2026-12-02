@@ -7,9 +7,9 @@ import {
   createOrgWorkspace,
   updateOrgWorkspace,
   deleteOrgWorkspace,
-} from "../ee/services/workspace-service";
-import { getUserRole } from "../ee/services/authorization-service";
-import { requireWorkspaceManagement } from "../ee/services/workspace-management-guard";
+} from "../services/workspace-service";
+import { roleOf } from "../providers/access-check";
+import { requireWorkspaceManagement } from "../services/workspace-management-guard";
 import {
   createWorkspaceSchema,
   updateWorkspaceSchema,
@@ -20,8 +20,6 @@ import {
   AUDIT_SERVICES,
   AUDIT_SOURCE,
 } from "../services/audit-service";
-import { listWorkspacePendingChannelApprovals } from "../services/channels/workspace-approvals-service";
-import { listLostChannelConnections } from "../services/channels/channel-health-service";
 
 const read = auth({ requireWorkspace: false });
 const admin = auth({ requireWorkspace: false, role: "admin" });
@@ -32,7 +30,7 @@ export const workspaceRoutes = () => {
   // GET /workspaces
   app.get("/", read, async (c) => {
     const authCtx = c.get("auth");
-    const role = await getUserRole(authCtx.userId, authCtx.organizationId);
+    const role = await roleOf(authCtx.userId, authCtx.organizationId);
     const workspaces = await listOrgWorkspacesForUser(
       authCtx.userId,
       authCtx.organizationId,
@@ -41,52 +39,11 @@ export const workspaceRoutes = () => {
     return c.json(workspaces);
   });
 
-  // GET /workspaces/:workspaceId/channel-approvals — the approvals bell's
-  // channel arm: every pending action approval and reach ask in one
-  // workspace, age-sorted. Visibility-fenced exactly like the workspace
-  // read below (getWorkspaceById throws NOT_FOUND for the unseen), then
-  // query-fenced again in the service.
-  app.get("/:workspaceId/channel-approvals", read, async (c) => {
-    const authCtx = c.get("auth");
-    const targetId = c.req.param("workspaceId");
-    const role = await getUserRole(authCtx.userId, authCtx.organizationId);
-    await getWorkspaceById(
-      authCtx.userId,
-      authCtx.organizationId,
-      targetId,
-      role,
-    );
-    const items = await listWorkspacePendingChannelApprovals(
-      targetId,
-      authCtx.userId,
-    );
-    return c.json({ items });
-  });
-
-  // GET /workspaces/:workspaceId/channel-alerts: the bell's "Needs
-  // attention" arm: agents whose messaging connection broke on the
-  // provider's side (app uninstalled, token revoked). The same visibility
-  // fence as the approvals arm; everyone past it can re-attach, so everyone
-  // past it is told.
-  app.get("/:workspaceId/channel-alerts", read, async (c) => {
-    const authCtx = c.get("auth");
-    const targetId = c.req.param("workspaceId");
-    const role = await getUserRole(authCtx.userId, authCtx.organizationId);
-    await getWorkspaceById(
-      authCtx.userId,
-      authCtx.organizationId,
-      targetId,
-      role,
-    );
-    const items = await listLostChannelConnections(targetId);
-    return c.json({ items });
-  });
-
   // GET /workspaces/:workspaceId
   app.get("/:workspaceId", read, async (c) => {
     const authCtx = c.get("auth");
     const targetId = c.req.param("workspaceId");
-    const role = await getUserRole(authCtx.userId, authCtx.organizationId);
+    const role = await roleOf(authCtx.userId, authCtx.organizationId);
     const workspace = await getWorkspaceById(
       authCtx.userId,
       authCtx.organizationId,
@@ -151,7 +108,7 @@ export const workspaceRoutes = () => {
         action: AUDIT_ACTIONS.UPDATE,
         service: AUDIT_SERVICES.WORKSPACE,
         source: AUDIT_SOURCE.API,
-        metadata: { name: p.name, timezone: p.timezone },
+        metadata: { name: p.name },
       }),
     );
     return c.json(workspace);

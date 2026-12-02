@@ -124,30 +124,25 @@ pub async fn handle_websocket(
 
     let has_injections = rules.injects();
 
-    // An empty resource scope reaches nothing — refuse the upgrade outright
+    // An access limit that allows nothing reaches nothing: refuse the upgrade outright
     // (the HTTP path does the same in forward.rs).
     if let Some(resp) = hooks::refuse_empty_scope(rules, proxy_ctx, policy_host, "GET", &path) {
-        warn!(host = %policy_host, path = %log_path, "empty resource scope — WebSocket upgrade denied");
+        warn!(host = %policy_host, path = %log_path, "access limit allows nothing, WebSocket upgrade denied");
         return Ok(resp);
     }
 
-    // Step-7 app-availability pre-check (DB-free — resolved at connect; see
+    // Reachable-apps pre-check (DB-free, resolved at connect; see
     // forward.rs). Governs only identifiable app providers, so raw/LLM hosts are
     // never blocked. WebSocket upgrades are GET. Matches on `policy_host`
     // (pre-rewrite + port-stripped), NOT the port-bearing/rewritten `host`.
     if let Some(provider) =
-        ee::principals::app_availability_block(policy_host, &path, &rules.available_apps)
+        context::hooks::app_access().refused_provider(policy_host, &path, &rules.reachable_apps)
     {
         warn!(host = %policy_host, path = %log_path, provider = %provider, "WebSocket app unavailable to workspace — refusing request");
-        return Ok(ee::response::app_unavailable(
-            &provider,
-            "GET",
-            &path,
-            policy_host,
-        ));
+        return Ok(context::hooks::app_access().refusal(&provider, "GET", &path, policy_host));
     }
 
-    // The first-match engine over `policy_rules_v2` is authoritative. WebSocket
+    // The first-match engine over `policy_rules` is authoritative. WebSocket
     // blocks emit no telemetry today, so the matched rule is not attributed here
     // (allow-attribution for ws is out of scope) — only the decision is consumed.
     let (decision, _matched) = policy_engine::evaluate(
@@ -159,6 +154,7 @@ pub async fn handle_websocket(
         has_injections,
         policy::is_llm_host(host),
         rules.winning_connection_id.as_deref(),
+        &inject::secret_ids_on_path(&rules.injection_rules, &path),
         cache,
         &rules.policy_rules_v2,
     )
@@ -207,17 +203,16 @@ pub async fn handle_websocket(
         PolicyDecision::Allow => {}
     }
 
-    // Run the pre-forward guards (budget, granular access) on the upgrade.
-    // injection_count is 0 here, so quota is skipped. WebSocket upgrades are
-    // GET with no inspectable body (the resource guard is a no-op here;
-    // Dropbox/folder traffic never arrives over WebSocket).
+    // Run the request scope check on the upgrade. An upgrade is a GET with
+    // no body to inspect (folder-guarded traffic never arrives over
+    // WebSocket).
+    //
+    // The usage meter is neither asked about nor told of an upgrade: a
+    // WebSocket open is not metered.
     if let Some(resp) = hooks::pre_forward(
         rules,
         proxy_ctx,
         host,
-        cache,
-        &engine.pool,
-        0,
         req.method().as_str(),
         &path,
         req.headers(),
@@ -249,8 +244,8 @@ pub async fn handle_websocket(
         };
 
     let mut upstream_path = path.clone();
-    let injection_count =
-        inject::apply_injections(&mut headers, &mut upstream_path, &injection_rules);
+    let (injection_count, item_refs) =
+        inject::apply_injections_tracked(&mut headers, &mut upstream_path, &injection_rules);
 
     let hostname = common::util::strip_port(host);
     let port = host
@@ -262,12 +257,25 @@ pub async fn handle_websocket(
     let upstream_io = match connect_upstream_tls(hostname, port, connector).await {
         Ok(io) => io,
         Err(e) => {
-            let Some(refusal) = super::egress::find_refusal_anyhow(&e) else {
+            let Some(refusal) = super::egress::find_guard_refusal_anyhow(&e) else {
                 return Err(e.context("WebSocket: connecting to upstream"));
             };
-            warn!(host = %hostname, "egress guard: refused non-public WebSocket destination");
-            hooks::record_destination_refused(proxy_ctx, host, "GET", &path);
-            return Ok(response::destination_not_allowed(&refusal.host));
+            if let Some(explained) = crate::forward::mismatch_for_timed_out_lookup(
+                rules,
+                proxy_ctx,
+                policy_host,
+                "GET",
+                &path,
+                start,
+                &refusal,
+            ) {
+                return Ok(explained);
+            }
+            if let super::egress::GuardRefusal::NotAllowed(_) = refusal {
+                warn!(host = %hostname, "egress guard: refused non-public WebSocket destination");
+            }
+            hooks::record_destination_refused(proxy_ctx, host, "GET", &path, &refusal);
+            return Ok(response::guard_refusal(&refusal));
         }
     };
 
@@ -337,7 +345,15 @@ pub async fn handle_websocket(
         }
     }
 
-    emit_telemetry(proxy_ctx, host, &path, rules, injection_count, start);
+    emit_telemetry(
+        proxy_ctx,
+        host,
+        &path,
+        rules,
+        injection_count,
+        item_refs,
+        start,
+    );
 
     let host_owned = host.to_string();
     tokio::spawn(async move {
@@ -404,6 +420,7 @@ fn emit_telemetry(
     path: &str,
     rules: &ResolvedRules,
     injection_count: usize,
+    item_refs: Vec<common::item_ref::ItemRef>,
     start: std::time::Instant,
 ) {
     let log_path = super::log_redact::redact_for_log(path);
@@ -430,13 +447,165 @@ fn emit_telemetry(
     };
     meta.injection_count = injection_count as u16;
     meta.injected = injection_count > 0;
+    meta.item_refs = item_refs;
     hooks::attribute_to_connection(&mut meta, rules, injection_count);
-    telemetry::on_request(meta.into_event(None));
+    telemetry::on_request(meta.into_event());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::forward::tests::{
+        assert_names_the_bound_host, get_in_memory, host_mismatch_rules, permissive_rules,
+        within_the_limit,
+    };
+
+    /// Serve one upgrade through the real `handle_websocket`, addressed to
+    /// `host`. Returns the address a client should call.
+    async fn gateway_serving_one_upgrade_to(host: &'static str) -> std::net::SocketAddr {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind gateway");
+        let gateway_addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept client");
+            let io = TokioIo::new(stream);
+            let service = hyper::service::service_fn(move |req: Request<Incoming>| async move {
+                let cache = cache::in_memory();
+                let engine = crate::connect::PolicyEngine::test_stub();
+                // A whole identity: an upgrade with a missing part is blocked
+                // before any dial, and this test is about the dial.
+                let proxy_ctx = ProxyContext {
+                    workspace_id: Some("ws_1".into()),
+                    organization_id: Some("org_1".into()),
+                    agent_id: Some("agent_1".into()),
+                    agent_name: None,
+                    agent_identifier: None,
+                    agent_token: "test-token".to_string(),
+                    vault_id: None,
+                };
+                // Never reached: the lookup is refused before any handshake.
+                let connector = TlsConnector::from(std::sync::Arc::new(
+                    rustls::ClientConfig::builder()
+                        .with_root_certificates(rustls::RootCertStore::empty())
+                        .with_no_client_auth(),
+                ));
+                handle_websocket(
+                    req,
+                    host,
+                    host,
+                    &permissive_rules(),
+                    &*cache,
+                    &engine,
+                    &proxy_ctx,
+                    &connector,
+                )
+                .await
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, service)
+                .await;
+        });
+        gateway_addr
+    }
+
+    /// This lane's own dial: a resolver that never answers refuses the
+    /// upgrade with the lookup's 504 rather than waiting on the resolver
+    /// (this lane has no dial bound of its own).
+    ///
+    /// Real time, so it waits the limit out. No network: the name's lookup is
+    /// replaced before the resolver is asked.
+    #[tokio::test]
+    async fn a_lookup_that_never_answers_refuses_the_upgrade_with_a_504() {
+        let limit = crate::egress::LOOKUP_TIMEOUT;
+        let gateway = gateway_serving_one_upgrade_to(crate::egress::NEVER_ANSWERS).await;
+
+        let started = std::time::Instant::now();
+        let response = tokio::time::timeout(
+            limit * 3,
+            reqwest::Client::new()
+                .get(format!("http://{gateway}/socket?token=abc"))
+                .send(),
+        )
+        .await
+        .expect("the lookup has no time limit: the gateway never answered")
+        .expect("gateway responded");
+
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(
+            started.elapsed() >= limit,
+            "the limit must be waited out, answered after {:?}",
+            started.elapsed(),
+        );
+        let body: serde_json::Value = response.json().await.expect("JSON body");
+        assert_eq!(body["error"], "destination_lookup_timeout");
+        assert_eq!(body["host"], crate::egress::NEVER_ANSWERS);
+        let rendered = body.to_string();
+        for leak in ["/socket", "token", "abc"] {
+            assert!(
+                !rendered.contains(leak),
+                "the body names the host only, found {leak:?}: {rendered}",
+            );
+        }
+    }
+
+    /// The same dial for a host no connection is bound to: the agent is told
+    /// the bound host, as it is on the HTTP path, in place of the lookup's
+    /// 504.
+    ///
+    /// Over an in-memory pipe with the clock paused: the limit passes without
+    /// a real wait. No network: the name's lookup is replaced before the
+    /// resolver is asked.
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_timeout_on_a_mismatched_host_names_the_bound_host() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let host = crate::egress::NEVER_ANSWERS;
+        let path = "/services/data/v60.0/sobjects/Opportunity";
+        let (client_io, gateway_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |req: Request<Incoming>| async move {
+                let cache = cache::in_memory();
+                let engine = crate::connect::PolicyEngine::test_stub();
+                let proxy_ctx = ProxyContext {
+                    workspace_id: Some("ws_1".into()),
+                    organization_id: Some("org_1".into()),
+                    agent_id: Some("agent_1".into()),
+                    agent_name: None,
+                    agent_identifier: None,
+                    agent_token: "test-token".to_string(),
+                    vault_id: None,
+                };
+                // Never reached: the lookup is refused before any handshake.
+                let connector = TlsConnector::from(std::sync::Arc::new(
+                    rustls::ClientConfig::builder()
+                        .with_root_certificates(rustls::RootCertStore::empty())
+                        .with_no_client_auth(),
+                ));
+                handle_websocket(
+                    req,
+                    host,
+                    host,
+                    &host_mismatch_rules(),
+                    &*cache,
+                    &engine,
+                    &proxy_ctx,
+                    &connector,
+                )
+                .await
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(gateway_io), service)
+                .await;
+        });
+
+        let asked = tokio::time::Instant::now();
+        let answer = within_the_limit(get_in_memory(client_io, host, path)).await;
+
+        assert_eq!(asked.elapsed(), crate::egress::LOOKUP_TIMEOUT);
+        assert_names_the_bound_host(&answer, host, path);
+    }
 
     #[test]
     fn websocket_header_preserved() {

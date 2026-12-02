@@ -52,17 +52,26 @@ vi.mock("@onecli/db", () => {
     // The in-tx publish reads the whole draft and snapshots it.
     findMany: async () => [ruleRow()],
     aggregate: async () => ({ _max: { priority: 0, generation: 0 } }),
-    create: async ({ data }: { data: { status?: string } }) => {
-      if (data.status === "published") state.published.push(data);
-      return ruleRow();
+    create: async () => ruleRow(),
+    createMany: async ({ data }: { data: { status?: string }[] }) => {
+      state.published.push(...data.filter((d) => d.status === "published"));
+      return { count: data.length };
     },
     update: async () => ruleRow(),
+    // No permission rules in this scope.
+    count: async () => 0,
   };
   const tx = {
     // createPolicyRule takes the per-scope advisory lock inside its tx.
     $executeRaw: async () => 0,
-    policyRuleIdentity: { deleteMany: async () => ({}) },
-    policyRuleTarget: { deleteMany: async () => ({}) },
+    policyRuleIdentity: {
+      deleteMany: async () => ({}),
+      createMany: async () => ({ count: 0 }),
+    },
+    policyRuleTarget: {
+      deleteMany: async () => ({}),
+      createMany: async () => ({ count: 0 }),
+    },
     policyRuleV2,
   };
   return {

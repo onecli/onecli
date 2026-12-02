@@ -1,6 +1,7 @@
 import { describe, expect } from "vitest";
 
 import { compiledGrantStack } from "../src/fixtures.js";
+import { isLookupTimeout } from "../src/lookup-retry.js";
 import { throughProxy } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
 
@@ -97,16 +98,30 @@ describe("aws per-tool grants (wire-level refusals)", () => {
       });
       const gw = await cx.startGateway();
 
-      await expect(
-        throughProxy(gw.origin, {
-          url: "http://s3.us-east-1.amazonaws.com.evil.test/key",
-          token: cx.ids.agentToken,
-        }),
-      ).rejects.toThrow();
+      // The host does not exist, so the request never leaves the gateway, in
+      // one of exactly two ways. Either the lookup fails and the gateway
+      // answers 502 upstream_unreachable, or the resolver does not answer
+      // within the gateway's 5 s and it refuses with 504
+      // destination_lookup_timeout. Any other answer means the request went
+      // somewhere, and fails here.
+      const outcome = await throughProxy(gw.origin, {
+        url: "http://s3.us-east-1.amazonaws.com.evil.test/key",
+        token: cx.ids.agentToken,
+      }).then(
+        (res) => {
+          if (isLookupTimeout(res.status, res.body)) return "lookup timed out";
+          return res.status === 502 &&
+            res.body.includes('"upstream_unreachable"')
+            ? "unreachable"
+            : `answered ${String(res.status)}`;
+        },
+        () => "dropped",
+      );
+      expect(["unreachable", "lookup timed out"]).toContain(outcome);
 
       // The proof: the gateway logged the attempt with no injection. Wait for
-      // the line rather than reading `logs()` straight away — the request
-      // rejects on DNS, which can outrun the log flush.
+      // the line rather than reading `logs()` straight away, as the refusal
+      // can outrun the log flush.
       await gw.waitForLog("HTTP_PROXY");
       const logs = gw.logs();
       expect(logs).toContain("s3.us-east-1.amazonaws.com.evil.test");

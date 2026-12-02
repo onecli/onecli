@@ -25,6 +25,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { proofDatabaseUrl } from "../testing/pg-proof.js";
+import { withTodaysNames } from "../testing/shipped-migration.js";
 
 const PROOF_URL = proofDatabaseUrl();
 
@@ -53,7 +54,7 @@ const MIGRATION = join(
 /** One statement; `$executeRawUnsafe` rejects the leading comment block. */
 const applyMigration = () =>
   db.$executeRawUnsafe(
-    readFileSync(MIGRATION, "utf8")
+    withTodaysNames(readFileSync(MIGRATION, "utf8"))
       .split("\n")
       .filter((line) => !line.trim().startsWith("--"))
       .join("\n"),
@@ -161,9 +162,6 @@ beforeAll(async () => {
         identifier: id,
         name: id,
         workspaceId: WORKSPACE,
-        accessToken: `aoc_${id}`,
-        kind: "hosted",
-        harness: "fake",
       },
     });
   }

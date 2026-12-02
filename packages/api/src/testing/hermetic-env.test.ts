@@ -1,16 +1,19 @@
-import { readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
 import { getApps } from "../apps/registry";
 import {
+  AMBIENT_HAZARD_PREFIXES,
   AMBIENT_HAZARD_VARS,
+  PRIVATE_ONLY_PREFIXES,
   HERMETIC_BASELINE_KEY,
   HERMETIC_CA_PEM_SENTINEL,
   HERMETIC_MARKER_VAR,
   PRESERVED_AMBIENT_VARS,
   applyHermeticEnv,
+  isAmbientHazard,
   normalizeTestEnv,
   pinProofDatabaseUrl,
   workerBaselineHolder,
@@ -20,18 +23,18 @@ import {
 describe("normalizeTestEnv", () => {
   it("folds EDITION into NEXT_PUBLIC_EDITION and deletes it — EDITION wins, like production", () => {
     const env: NodeJS.ProcessEnv = {
-      EDITION: "cloud",
-      NEXT_PUBLIC_EDITION: "onprem",
+      EDITION: "lane-a",
+      NEXT_PUBLIC_EDITION: "lane-b",
     };
     normalizeTestEnv(env);
     expect(env.EDITION).toBeUndefined();
-    expect(env.NEXT_PUBLIC_EDITION).toBe("cloud");
+    expect(env.NEXT_PUBLIC_EDITION).toBe("lane-a");
   });
 
-  it("folds an empty-string EDITION too — production's ?? would keep it, parsing as onprem", () => {
+  it("folds an empty-string EDITION too — production's ?? would keep it, parsing as the default", () => {
     const env: NodeJS.ProcessEnv = {
       EDITION: "",
-      NEXT_PUBLIC_EDITION: "cloud",
+      NEXT_PUBLIC_EDITION: "lane-a",
     };
     normalizeTestEnv(env);
     expect(env.EDITION).toBeUndefined();
@@ -39,9 +42,9 @@ describe("normalizeTestEnv", () => {
   });
 
   it("leaves NEXT_PUBLIC_EDITION alone when EDITION is unset — it is CI's lane carrier", () => {
-    const env: NodeJS.ProcessEnv = { NEXT_PUBLIC_EDITION: "cloud" };
+    const env: NodeJS.ProcessEnv = { NEXT_PUBLIC_EDITION: "lane-a" };
     normalizeTestEnv(env);
-    expect(env.NEXT_PUBLIC_EDITION).toBe("cloud");
+    expect(env.NEXT_PUBLIC_EDITION).toBe("lane-a");
   });
 
   it("deletes the load-bearing ambient hazards", () => {
@@ -52,7 +55,6 @@ describe("normalizeTestEnv", () => {
       "KMS_KEY_ARN",
       "DATABASE_URL",
       "REDIS_HOST",
-      "ENTERPRISE_ENABLED",
       "STRIPE_TEAM_BASE_PRICE_ID",
       "SENTRY_CLIENT_ID",
       "MICROSOFT_CLIENT_ID",
@@ -69,6 +71,42 @@ describe("normalizeTestEnv", () => {
     for (const name of loadBearing) expect(env[name]).toBeUndefined();
     for (const name of AMBIENT_HAZARD_VARS)
       expect(env[name], name).toBeUndefined();
+  });
+
+  it("deletes every ambient variable under a hazard prefix, known or not", () => {
+    // The names are built from the list, so this covers each prefix: the
+    // three settings the envelope backend reads, and one nobody reads yet.
+    expect(AMBIENT_HAZARD_PREFIXES.length).toBeGreaterThan(0);
+    const suffixes = ["ARN", "IDS", "CURRENT", "INVENTED_FOR_THIS_TEST"];
+    const env: NodeJS.ProcessEnv = { PATH: "/usr/bin", UNRELATED_KEY_IDS: "x" };
+    const planted = AMBIENT_HAZARD_PREFIXES.flatMap((prefix) =>
+      suffixes.map((suffix) => `${prefix}${suffix}`),
+    );
+    for (const name of planted) env[name] = "leaked";
+
+    normalizeTestEnv(env);
+
+    for (const name of planted) {
+      expect(env[name], name).toBeUndefined();
+      expect(isAmbientHazard(name), name).toBe(true);
+    }
+    // A prefix is matched at the start of the name only.
+    expect(env.UNRELATED_KEY_IDS).toBe("x");
+    expect(isAmbientHazard("UNRELATED_KEY_IDS")).toBe(false);
+    expect(env.PATH).toBe("/usr/bin");
+  });
+
+  it("keeps a hazard prefix out of a later file too", () => {
+    // One worker, two files: a name under a prefix that a first file set is
+    // gone before the second file loads.
+    const holder: HermeticBaselineHolder = {};
+    const name = `${AMBIENT_HAZARD_PREFIXES[0]}INVENTED_FOR_THIS_TEST`;
+    const env: NodeJS.ProcessEnv = { [name]: "ambient", PATH: "/usr/bin" };
+    applyHermeticEnv(env, holder);
+    expect(env[name]).toBeUndefined();
+    env[name] = "set by the first file";
+    applyHermeticEnv(env, holder);
+    expect(env[name]).toBeUndefined();
   });
 
   it("pins NODE_ENV to test and the CA pem file to the nonexistent sentinel", () => {
@@ -100,8 +138,7 @@ describe("normalizeTestEnv", () => {
   });
 
   it("covers every app-registry credential env var — a new integration must join the list", () => {
-    // Same self-checking shape as licensing/enterprise-lock.test.ts: walk
-    // the registry so a future app's envDefaults cannot silently reopen
+    // Walk the registry so a future app's envDefaults cannot silently reopen
     // the ambient-credential leak.
     const registryNames = getApps().flatMap((app) =>
       Object.values(app.configurable?.envDefaults ?? {}),
@@ -143,19 +180,32 @@ describe("normalizeTestEnv", () => {
         if (name) discovered.add(name);
       }
     }
-    expect(discovered.size).toBeGreaterThan(50);
+    // A floor that shows the scan ran, not a count: the public copy, with no
+    // private folders, meets about 50 names.
+    expect(discovered.size).toBeGreaterThan(40);
 
-    const classified = new Set([
-      ...AMBIENT_HAZARD_VARS,
-      ...PRESERVED_AMBIENT_VARS,
-    ]);
-    for (const name of discovered) {
-      expect(classified, `unclassified env read: ${name}`).toContain(name);
+    // A read is classified when it is a hazard (listed, or under a listed
+    // prefix) or deliberately preserved.
+    const unclassified = [...discovered].filter(
+      (name) =>
+        !isAmbientHazard(name) && !PRESERVED_AMBIENT_VARS.includes(name),
+    );
+    expect(unclassified, "unclassified env reads").toEqual([]);
+    // The scan really met a read each prefix covers, so the prefix is doing
+    // work here and is not a rule nothing exercises. The prefixes whose
+    // readers are all private code are checked only where that code is.
+    const hasPrivate = existsSync(join(packageSrc, "private"));
+    for (const prefix of AMBIENT_HAZARD_PREFIXES) {
+      if (!hasPrivate && PRIVATE_ONLY_PREFIXES.includes(prefix)) continue;
+      expect(
+        [...discovered].filter((name) => name.startsWith(prefix)).length,
+        prefix,
+      ).toBeGreaterThan(0);
     }
     // The two classes must stay disjoint, or a name could be both deleted
     // and relied upon.
     for (const name of PRESERVED_AMBIENT_VARS) {
-      expect(AMBIENT_HAZARD_VARS, name).not.toContain(name);
+      expect(isAmbientHazard(name), name).toBe(false);
     }
   });
 });
@@ -164,16 +214,16 @@ describe("applyHermeticEnv: one worker, many files", () => {
   it("the first file normalizes and records the worker baseline", () => {
     const holder: HermeticBaselineHolder = {};
     const env: NodeJS.ProcessEnv = {
-      EDITION: "cloud",
+      EDITION: "lane-a",
       DATABASE_URL: "postgresql://ambient",
       PATH: "/usr/bin",
       VITEST_WORKER_ID: "1",
     };
     applyHermeticEnv(env, holder);
-    expect(env.NEXT_PUBLIC_EDITION).toBe("cloud");
+    expect(env.NEXT_PUBLIC_EDITION).toBe("lane-a");
     expect(env.DATABASE_URL).toBeUndefined();
     expect(holder[HERMETIC_BASELINE_KEY]).toMatchObject({
-      NEXT_PUBLIC_EDITION: "cloud",
+      NEXT_PUBLIC_EDITION: "lane-a",
       PATH: "/usr/bin",
       NODE_ENV: "test",
     });
@@ -184,16 +234,16 @@ describe("applyHermeticEnv: one worker, many files", () => {
   });
 
   it("a later file starts from the baseline, not from the previous file's pins", () => {
-    // The incident: the onprem lane (edition unset), one file pins cloud
-    // and never undoes it, and the NEXT file loaded as cloud.
+    // The incident: the default lane (setting unset), one file pins lane-a
+    // and never undoes it, and the NEXT file loaded as lane-a.
     const holder: HermeticBaselineHolder = {};
     const env: NodeJS.ProcessEnv = { PATH: "/usr/bin" };
     applyHermeticEnv(env, holder);
 
-    env.NEXT_PUBLIC_EDITION = "cloud";
-    env.EDITION = "cloud";
+    env.NEXT_PUBLIC_EDITION = "lane-a";
+    env.EDITION = "lane-a";
     env.DATABASE_URL = "postgresql://previous-file";
-    env.TURN_CEILING_SECONDS = "1800";
+    env.GATEWAY_BASE_URL = "http://previous-file";
     env.PATH = "/changed";
     delete env.NODE_ENV;
 
@@ -201,20 +251,20 @@ describe("applyHermeticEnv: one worker, many files", () => {
     expect(env.NEXT_PUBLIC_EDITION).toBeUndefined();
     expect(env.EDITION).toBeUndefined();
     expect(env.DATABASE_URL).toBeUndefined();
-    expect(env.TURN_CEILING_SECONDS).toBeUndefined();
+    expect(env.GATEWAY_BASE_URL).toBeUndefined();
     expect(env.PATH).toBe("/usr/bin");
     expect(env.NODE_ENV).toBe("test");
     expect(env).toEqual({ ...holder[HERMETIC_BASELINE_KEY] });
   });
 
-  it("the cloud lane's carrier survives every reset, even after an onprem pin", () => {
+  it("a lane's carrier survives every reset, even after another lane's pin", () => {
     const holder: HermeticBaselineHolder = {};
-    const env: NodeJS.ProcessEnv = { NEXT_PUBLIC_EDITION: "cloud" };
+    const env: NodeJS.ProcessEnv = { NEXT_PUBLIC_EDITION: "lane-a" };
     applyHermeticEnv(env, holder);
-    env.NEXT_PUBLIC_EDITION = "onprem";
-    env.EDITION = "onprem";
+    env.NEXT_PUBLIC_EDITION = "lane-b";
+    env.EDITION = "lane-b";
     applyHermeticEnv(env, holder);
-    expect(env.NEXT_PUBLIC_EDITION).toBe("cloud");
+    expect(env.NEXT_PUBLIC_EDITION).toBe("lane-a");
     expect(env.EDITION).toBeUndefined();
   });
 
@@ -252,6 +302,23 @@ describe("pinProofDatabaseUrl: the pg project's step after the reset", () => {
     expect(env.DATABASE_URL).toBeUndefined();
     pinProofDatabaseUrl(env);
     expect(env.DATABASE_URL).toBe(proof);
+  });
+
+  it("keeps the proof URL's pool size, so a local run sees CI's limit", () => {
+    // CI's pool is 3 (its log: "connection limit: 3"), passed in the URL. The
+    // pin copies the URL whole, query string and all, so a run with
+    // `?connection_limit=3` holds the shared client to CI's pool and a test
+    // that needs more fails here first, not only on CI.
+    const holder: HermeticBaselineHolder = {};
+    const proof =
+      "postgresql://ci:ci@localhost:5440/onecli?connection_limit=3&pool_timeout=10";
+    const env: NodeJS.ProcessEnv = { POLICY_PROOF_DATABASE_URL: proof };
+    applyHermeticEnv(env, holder);
+    pinProofDatabaseUrl(env);
+    expect(env.DATABASE_URL).toBe(proof);
+    expect(
+      new URL(env.DATABASE_URL ?? "").searchParams.get("connection_limit"),
+    ).toBe("3");
   });
 
   it("never revives an ambient DATABASE_URL when no proof database is opted in", () => {

@@ -11,46 +11,69 @@ import type { ApiEnv } from "../types";
  * agent is refused at /authorize, before any state is signed.
  */
 
-const WORKSPACE_KEY = "oc_test-workspace-key";
-
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+const keys = await vi.hoisted(async () => {
+  const { installTestCapabilities } =
+    await import("../testing/build-capabilities");
+  installTestCapabilities(false);
   process.env.SECRET_ENCRYPTION_KEY = "test-oauth-state-secret";
   process.env.OAUTH_STATE_SECRET = "test-oauth-state-secret";
+  // A key is found by its hash, and a hash needs the pepper. A test
+  // value, in parts so the file holds no key-shaped literal.
+  process.env.CREDENTIAL_PEPPER_SECRET = [
+    "unit-credential-pepper",
+    "0123456789abcdef",
+  ].join("-");
+  // Made here, so the database stand-in below can read it: it is built
+  // before the rest of this file runs.
+  const { oldKeyToken } = await import("../testing/old-key");
+  return { workspace: oldKeyToken("e3") };
 });
 
-vi.mock("@onecli/db", () => ({
-  Prisma: {},
-  db: {
-    apiKey: {
-      findUnique: async ({ where }: { where: { key: string } }) =>
-        where.key === WORKSPACE_KEY
-          ? { userId: "user-1", workspaceId: "ws-1" }
-          : null,
-    },
-    workspace: {
-      findUnique: async () => ({ id: "ws-1", organizationId: "org-1" }),
-      findFirst: async () => ({ id: "ws-1" }),
-    },
-    // The connecting-agent fence's lookup: only "agent-1" is ws-1's.
-    agent: {
-      findFirst: async ({
-        where,
-      }: {
-        where: { id: string; workspaceId: string };
-      }) =>
-        where.id === "agent-1" && where.workspaceId === "ws-1"
-          ? { id: "agent-1" }
-          : null,
-    },
-    user: {
-      findUnique: async () => ({ email: "admin@example.com" }),
-    },
-  },
-}));
+const WORKSPACE_KEY = keys.workspace;
 
-vi.mock("../services/workspace-access-check", () => ({
-  canAccessWorkspaceAsUser: async () => true,
+vi.mock("@onecli/db", async () => {
+  const { mockedOldKeys } = await import("../testing/old-key-mock");
+  return {
+    Prisma: {},
+    db: {
+      // The key's row holds its hash. The real sign-in code finds it.
+      managingKey: mockedOldKeys([
+        {
+          key: keys.workspace,
+          userId: "user-1",
+          organizationId: "org-1",
+          workspaceId: "ws-1",
+        },
+      ]),
+      // The key's person is an active member of its organization.
+      organizationMember: {
+        findFirst: async () => ({ userId: "user-1" }),
+      },
+      workspace: {
+        findUnique: async () => ({ id: "ws-1", organizationId: "org-1" }),
+        findFirst: async () => ({ id: "ws-1", organizationId: "org-1" }),
+      },
+      // The connecting-agent fence's lookup: only "agent-1" is ws-1's.
+      agent: {
+        findFirst: async ({
+          where,
+        }: {
+          where: { id: string; workspaceId: string };
+        }) =>
+          where.id === "agent-1" && where.workspaceId === "ws-1"
+            ? { id: "agent-1" }
+            : null,
+      },
+      user: {
+        findUnique: async () => ({ email: "admin@example.com" }),
+      },
+    },
+  };
+});
+
+vi.mock("../providers/access-check", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../providers/access-check")>()),
+  canUseVault: async () => true,
 }));
 
 vi.mock("../apps/registry", () => ({
@@ -138,8 +161,7 @@ vi.mock("../services/agent-connect-grant-service", async (importOriginal) => {
 });
 
 vi.mock("../lib/gateway-invalidate", () => ({
-  invalidateGatewayCache: () => undefined,
-  invalidateGatewayCacheForAccount: () => undefined,
+  flushGatewayCache: async () => undefined,
 }));
 
 import { createApiApp } from "../app";
@@ -186,7 +208,8 @@ describe("OAuth callback onto an existing connection", () => {
   ])(
     "direct $name returns only the authoritative ID and fresh marker",
     async ({ existing, reconnect }) => {
-      calls.existing = existing ? [{ id: "conn-old", label: "API Key" }] : [];
+      // An unnamed key is named after its app, the duplicate key it matches.
+      calls.existing = existing ? [{ id: "conn-old", label: "Key app" }] : [];
       const res = await app.request("/v1/apps/keyapp/connect", {
         method: "POST",
         headers: {
@@ -209,6 +232,24 @@ describe("OAuth callback onto an existing connection", () => {
       if (reconnect) expect(calls.granted).toEqual([]);
     },
   );
+
+  // Keys connected before were all named "API Key". A new unnamed key is
+  // named after its app, so it never overwrites such a row's credentials: it
+  // is added beside it.
+  it("a new unnamed key leaves an older 'API Key' row alone", async () => {
+    calls.existing = [{ id: "conn-old", label: "API Key" }];
+    const res = await app.request("/v1/apps/keyapp/connect", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${WORKSPACE_KEY}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ fields: { apiKey: "secret-never-returned" } }),
+    });
+    expect(res.status).toBe(200);
+    expect(calls.created).toBe(1);
+    expect(calls.reconnected).toEqual([]);
+  });
 
   it("a workspace connect creates the account and grants nobody", async () => {
     calls.existing = [{ id: "conn-other", label: "sam@example.com" }];

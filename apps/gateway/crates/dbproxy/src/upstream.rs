@@ -27,6 +27,9 @@ pub enum DialError {
     /// The destination guard refused the host (private, metadata, or one of
     /// the gateway's own data stores).
     Refused { host: String },
+    /// The name lookup for the host did not answer in time. Nothing was
+    /// dialed.
+    LookupTimedOut { host: String },
     /// Resolved and permitted, but nothing answered in time or the dial failed.
     Unreachable,
 }
@@ -39,6 +42,10 @@ impl std::fmt::Display for DialError {
                 "the OneCLI gateway refused to connect to {host}: it resolves to a private or reserved address \
                  (an operator can allow internal destinations with {})",
                 proxy::egress::ALLOW_ENV
+            ),
+            Self::LookupTimedOut { host } => write!(
+                f,
+                "the OneCLI gateway could not look up {host} in time, so it did not connect"
             ),
             Self::Unreachable => f.write_str("the database server did not answer"),
         }
@@ -61,10 +68,15 @@ pub async fn dial(target: &DbTarget) -> Result<TcpStream, DialError> {
             crate::limits::enable_keepalive(&stream);
             Ok(stream)
         }
-        Ok(Err(error)) => match proxy::egress::find_refusal_anyhow(&error) {
-            Some(refusal) => Err(DialError::Refused {
-                host: refusal.host.clone(),
-            }),
+        Ok(Err(error)) => match proxy::egress::find_guard_refusal_anyhow(&error) {
+            Some(proxy::egress::GuardRefusal::NotAllowed(refusal)) => {
+                Err(DialError::Refused { host: refusal.host })
+            }
+            Some(proxy::egress::GuardRefusal::LookupTimedOut(timed_out)) => {
+                Err(DialError::LookupTimedOut {
+                    host: timed_out.host,
+                })
+            }
             None => Err(DialError::Unreachable),
         },
         Err(_elapsed) => Err(DialError::Unreachable),

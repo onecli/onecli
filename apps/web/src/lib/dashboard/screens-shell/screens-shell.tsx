@@ -1,0 +1,49 @@
+"use client";
+
+import { usePathname } from "next/navigation";
+import { SidebarInset, SidebarProvider } from "@onecli/ui/components/sidebar";
+import { useMe } from "@/hooks/use-me";
+import { isAccountPath } from "@/lib/dashboard/redirect-only-routes";
+import { screensOrgId } from "@/lib/navigation";
+import { ScreensSidebar } from "./screens-sidebar";
+import { ScreensTopBar } from "./screens-top-bar";
+
+/**
+ * The shell of the 3.0 screens (`/o/<orgId>/...`) and the profile
+ * (`/account`): the sidebar, the top bar and the page. Every dashboard
+ * page draws it.
+ *
+ * `/account` names no organization, so its sidebar is the one `/v2/me`
+ * scopes to. A person with no organization gets no sidebar there.
+ */
+export const ScreensShell = ({ children }: { children: React.ReactNode }) => {
+  const pathname = usePathname();
+  const onAccount = isAccountPath(pathname);
+  const me = useMe();
+  const accountOrg =
+    onAccount && me.data
+      ? (me.data.organizations.find(
+          (org) => org.id === me.data.activeOrganizationId,
+        )?.id ??
+        me.data.organizations[0]?.id ??
+        null)
+      : null;
+  const orgId = screensOrgId(pathname) ?? accountOrg;
+  return (
+    <SidebarProvider>
+      <a
+        href="#main"
+        className="bg-background focus-visible:ring-ring sr-only z-50 rounded-md text-sm font-medium focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:px-3 focus:py-2 focus-visible:ring-2"
+      >
+        Skip to content
+      </a>
+      {orgId !== null && <ScreensSidebar orgId={orgId} />}
+      <SidebarInset id="main" tabIndex={-1} className="min-w-0 outline-none">
+        <ScreensTopBar />
+        <div className="mx-auto w-full max-w-6xl min-w-0 p-4 sm:p-6">
+          {children}
+        </div>
+      </SidebarInset>
+    </SidebarProvider>
+  );
+};

@@ -17,13 +17,20 @@ import { flattenHeaders } from "./http.js";
  * target fixed provider hostnames (`gitlab.com`), which no test can redirect
  * to a local stub. Every outbound HTTP client the gateway builds honors the
  * standard proxy variables, though, so routing it through here makes those
- * calls observable without any network egress:
+ * calls observable. No request reaches the provider:
  *
  * - an `https://` call (a token refresh) arrives as `CONNECT host:443`. Only
  *   the attempt is visible (the tunnel is refused, never opened), which is
  *   exactly enough to count how many times a refresh token was presented.
  * - an `http://` request arrives in absolute form, headers and all, so the
  *   credential the gateway injected is readable.
+ *
+ * One thing does leave the machine: the NAME LOOKUP. Behind an environment
+ * proxy the gateway resolves the target's name itself before it sends
+ * anything, to judge the address (the destination guard), so a test that
+ * names a real host here depends on the machine's resolver. A lookup that
+ * does not answer in time is refused with `504 destination_lookup_timeout`,
+ * and `throughProxy` sends such a request once more (`lookup-retry.ts`).
  *
  * Binds `127.0.0.1` (see the stub upstream for why never `localhost`).
  */

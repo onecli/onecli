@@ -1,4 +1,5 @@
 import { betterAuth } from "better-auth";
+import { buildCapability } from "./build-capabilities";
 import { prismaAdapter } from "better-auth/adapters/prisma";
 import { randomUUID } from "crypto";
 import { db } from "@onecli/db";
@@ -6,13 +7,14 @@ import {
   BETTER_AUTH_BASE_PATH,
   BETTER_AUTH_COOKIE_PREFIX,
   BETTER_AUTH_ID_PREFIX,
+  NO_PROVIDER_TOKENS,
+  PROVIDER_TOKEN_PATHS,
   readExternalAuthId,
 } from "./better-auth-contract";
 import {
   BETTER_AUTH_SECRET,
   GOOGLE_CLIENT_ID,
   GOOGLE_CLIENT_SECRET,
-  IS_CLOUD,
 } from "./env";
 import { logger } from "./logger";
 import { configuredApiUrl, configuredAppUrl } from "./app-origin";
@@ -20,10 +22,12 @@ import {
   apiOrigin,
   appOrigin,
   buildTrustedOrigins,
+  normalizeOrigin,
   resolveOriginsFromEnv,
 } from "./public-origins";
 import { resolveCookieDomain } from "./cookie-domain";
-import { assertUpgradeWindowClear } from "./registration";
+import { CALLER_ADDRESS_HEADERS } from "./auth-peer-address";
+import { assertOnePersonFree, assertUpgradeWindowClear } from "./registration";
 import { sendPasswordResetEmail } from "../services/password-reset-email";
 
 /**
@@ -44,7 +48,7 @@ import { sendPasswordResetEmail } from "../services/password-reset-email";
  * reimplements the cookie contract (`apps/gateway/crates/context/src/auth.rs`) against the
  * same secret and the same `sessions` table — see [`SESSION_COOKIE_NAMES`].
  *
- * Cloud runs on Cognito and never builds this instance.
+ * Cloud runs on the hosted sign-in and never builds this instance.
  */
 
 export {
@@ -115,6 +119,12 @@ export const createOnpremAuth = (options: OnpremAuthOptions) => {
     basePath: BETTER_AUTH_BASE_PATH,
     trustedOrigins: options.trustedOrigins,
 
+    // The provider's sign-in tokens are never handed back and never used
+    // after sign-in. These three routes are the library's only ones that do
+    // either, and they answer 404. A spread, because the option wants a
+    // plain array.
+    disabledPaths: [...PROVIDER_TOKEN_PATHS],
+
     // Opt-in upstream today; pinned off so a future default cannot start
     // reporting a self-hosted deployment's usage.
     telemetry: { enabled: false },
@@ -136,6 +146,19 @@ export const createOnpremAuth = (options: OnpremAuthOptions) => {
     },
 
     databaseHooks: {
+      // The provider's access, refresh and id tokens are not stored. Sign-in
+      // needs them once, in memory, to learn who the person is. The link
+      // between a person and a provider account is the row's provider and
+      // account ids, which stay.
+      //
+      // Every account write in the library goes through these two hooks
+      // (its internal adapter has no other write of this table), so the
+      // blanks are merged over a new link, a returning sign-in and a
+      // password change alike. The password column is not touched.
+      account: {
+        create: { before: async () => ({ data: { ...NO_PROVIDER_TOKENS } }) },
+        update: { before: async () => ({ data: { ...NO_PROVIDER_TOKENS } }) },
+      },
       user: {
         create: {
           before: async (user) => {
@@ -150,6 +173,9 @@ export const createOnpremAuth = (options: OnpremAuthOptions) => {
             // `signupBlockedByUpgradeError` for why that distinction is
             // load-bearing.
             await assertUpgradeWindowClear(options.prisma ?? db);
+            // A build with no team takes one person: a second sign-up is
+            // refused here, on every route that creates a user.
+            await assertOnePersonFree(options.prisma ?? db);
 
             // Merged into the insert (better-auth spreads the returned
             // `data`), which is the only point where a value can reach a
@@ -227,6 +253,11 @@ export const createOnpremAuth = (options: OnpremAuthOptions) => {
 
     advanced: {
       cookiePrefix: BETTER_AUTH_COOKIE_PREFIX,
+      // Where a caller's address comes from, so rate limits count each
+      // caller: a proxy's single forwarded-for address first,
+      // then the connection's own address, which the api-server sets and a
+      // client cannot. See auth-peer-address.ts.
+      ipAddress: { ipAddressHeaders: CALLER_ADDRESS_HEADERS },
       // Spans every auth cookie across `domain` and its subdomains. Upstream
       // adds exactly `{ domain }` to the attributes — sameSite and the cookie
       // NAME are untouched, and sign-out expiry reuses the same attributes,
@@ -280,6 +311,12 @@ export const createOnpremAuth = (options: OnpremAuthOptions) => {
         // rejected password mid-install, could lock the whole instance out of
         // its own signup form.
         "/sign-up/email": { window: 60, max: 10 },
+        // Reading the session guesses nothing, and every page load reads it.
+        // The built-in default (100 per ten seconds) is one sign-in page's
+        // worth when callers share a bucket, which is how a burst of reads
+        // once left a new account's form waiting a minute. A backstop: the
+        // client reads once per page, and callers are counted apart.
+        "/get-session": { window: 10, max: 300 },
       },
     },
 
@@ -339,9 +376,9 @@ let cached: OnpremAuth | undefined;
  * every import path regardless of edition.
  */
 export const getOnpremAuth = (): OnpremAuth => {
-  if (IS_CLOUD) {
+  if (!buildCapability("localSignIn")) {
     throw new Error(
-      "better-auth is the self-hosted identity layer; cloud authenticates with Cognito.",
+      "better-auth is the self-hosted identity layer; cloud authenticates with the hosted sign-in.",
     );
   }
   if (!cached) {
@@ -449,6 +486,20 @@ export const trustedOrigins = (): string[] => {
     );
   }
   return origins;
+};
+
+/**
+ * Whether a browser sent this call from a page that is not one of this
+ * deployment's own. The session cookie rides any same-site request, a
+ * sibling subdomain's included, so a cookie route that changes something
+ * refuses a foreign Origin itself. No Origin (not a browser) is not foreign.
+ */
+export const isForeignOrigin = (origin: string | undefined): boolean => {
+  if (!origin) return false;
+  const allowed = trustedOrigins();
+  if (allowed.includes("*")) return false;
+  const normalized = normalizeOrigin(origin);
+  return !normalized || !allowed.includes(normalized);
 };
 
 /*

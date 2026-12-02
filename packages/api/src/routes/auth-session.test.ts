@@ -6,10 +6,11 @@ import type { SessionUser } from "../providers/types";
 // decided by the resolveIdentityConflict hook — the default preserves the
 // historical always-link behavior; a rejecting hook turns the sign-in into 409.
 
-// Hermetic to the ambient edition (CI runs with NEXT_PUBLIC_EDITION=cloud):
-// pin before any import evaluates.
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+// Select default identity handling before any import evaluates.
+await vi.hoisted(async () => {
+  const { installTestCapabilities } =
+    await import("../testing/build-capabilities");
+  installTestCapabilities(false);
 });
 
 const state = vi.hoisted(() => ({
@@ -22,6 +23,8 @@ const state = vi.hoisted(() => ({
   upserts: [] as Record<string, unknown>[],
   defaultWorkspace: null as { id: string; organizationId: string } | null,
   bootstraps: 0,
+  /** What the bootstrap answers: made a new organization, or found one. */
+  bootstrapCreated: true,
   /** Every step that touches identity, in the order it ran. */
   order: [] as string[],
 }));
@@ -59,10 +62,17 @@ vi.mock("../services/organization-service", () => ({
     return {
       workspace: { id: "boot-proj", organizationId: "boot-org" },
       organization: { id: "boot-org" },
-      created: true,
+      created: state.bootstrapCreated,
     };
   },
-  ensureWorkspaceSeeds: async () => {},
+}));
+
+// The person can use the vault they created. These cases are about the
+// session's seams, not about access: the default vault helper has its own
+// suites for a person who cannot.
+vi.mock("../providers/access-check", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../providers/access-check")>()),
+  canUseVault: async () => true,
 }));
 
 import {
@@ -85,6 +95,7 @@ beforeEach(() => {
   state.upserts = [];
   state.defaultWorkspace = { id: "proj-1", organizationId: "org-1" };
   state.bootstraps = 0;
+  state.bootstrapCreated = true;
   state.order = [];
 });
 
@@ -228,12 +239,12 @@ describe("GET /auth/session ensureSessionMembership seam", () => {
         calls.push({ sessionId: session.id, userId: user.id });
       },
     });
-    state.session = { id: "sso-sub", email: "guy@acme.com", name: "Guy" };
+    state.session = { id: "idp-sub", email: "guy@acme.com", name: "Guy" };
     state.dbUser = null;
 
     const res = await app.request("/");
     expect(res.status).toBe(200);
-    expect(calls).toEqual([{ sessionId: "sso-sub", userId: "user-1" }]);
+    expect(calls).toEqual([{ sessionId: "idp-sub", userId: "user-1" }]);
   });
 
   it("default hook is a no-op (existing sessions unaffected)", async () => {
@@ -255,7 +266,6 @@ describe("GET /auth/session onUserCreated seam", () => {
   type CreatedCall = {
     email: string;
     bootstrappedOrg: boolean;
-    hasRequest: boolean;
   };
 
   const recordCreated = (
@@ -268,7 +278,6 @@ describe("GET /auth/session onUserCreated seam", () => {
         calls.push({
           email: user.email,
           bootstrappedOrg: context.bootstrappedOrg,
-          hasRequest: context.request instanceof Request,
         });
       },
     });
@@ -285,9 +294,7 @@ describe("GET /auth/session onUserCreated seam", () => {
     expect(res.status).toBe(200);
     // The upsert mock always returns guy@acme.com — the assertion pins that
     // the hook sees the upserted user, not the session.
-    expect(calls).toEqual([
-      { email: "guy@acme.com", bootstrappedOrg: true, hasRequest: true },
-    ]);
+    expect(calls).toEqual([{ email: "guy@acme.com", bootstrappedOrg: true }]);
     expect(state.bootstraps).toBe(1);
   });
 
@@ -298,33 +305,29 @@ describe("GET /auth/session onUserCreated seam", () => {
     state.dbUser = null;
     state.defaultWorkspace = null;
 
-    const res = await app.request("/?fromInvitation=1");
+    const res = await app.request("/");
     expect(res.status).toBe(200);
-    expect(calls).toEqual([
-      { email: "guy@acme.com", bootstrappedOrg: false, hasRequest: true },
-    ]);
+    expect(calls).toEqual([{ email: "guy@acme.com", bootstrappedOrg: false }]);
     expect(state.bootstraps).toBe(0);
   });
 
   it("fires with bootstrappedOrg=false when a workspace already exists (JIT-membership shape)", async () => {
     const calls: CreatedCall[] = [];
     recordCreated(calls);
-    state.session = { id: "sso-sub", email: "new@acme.com" };
+    state.session = { id: "idp-sub", email: "new@acme.com" };
     state.dbUser = null;
     // defaultWorkspace stays proj-1: created-without-bootstrap still notifies.
 
     const res = await app.request("/");
     expect(res.status).toBe(200);
-    expect(calls).toEqual([
-      { email: "guy@acme.com", bootstrappedOrg: false, hasRequest: true },
-    ]);
+    expect(calls).toEqual([{ email: "guy@acme.com", bootstrappedOrg: false }]);
     expect(state.bootstraps).toBe(0);
   });
 
   it("does not bootstrap for an existing user by default (pins cloud)", async () => {
-    // Cognito creates no rows of its own, so a user this request did not
-    // create already has an organization — bootstrapping again would hand
-    // them a second one.
+    // The identity provider creates no rows of its own, so a user this request
+    // did not create already has an organization — bootstrapping again would
+    // hand them a second one.
     state.session = { id: "same-sub", email: "guy@acme.com" };
     state.dbUser = {
       id: "user-1",
@@ -389,6 +392,86 @@ describe("GET /auth/session onUserCreated seam", () => {
     const res = await app.request("/");
     expect(res.status).toBe(200);
     expect(calls).toEqual([]);
+  });
+});
+
+describe("GET /auth/session says when it made the person's own organization", () => {
+  const RETURNING_KEYS = [
+    "email",
+    "id",
+    "name",
+    "organizationId",
+    "projectId",
+    "workspaceId",
+  ];
+  const answer = async (path = "/") => {
+    const res = await app.request(path);
+    expect(res.status).toBe(200);
+    return (await res.json()) as Record<string, unknown>;
+  };
+  const newPerson = () => {
+    state.session = { id: "new-sub", email: "new@acme.com" };
+    state.dbUser = null;
+    state.defaultWorkspace = null;
+  };
+  const knownPerson = () => {
+    state.session = { id: "same-sub", email: "guy@acme.com" };
+    state.dbUser = {
+      id: "user-1",
+      email: "guy@acme.com",
+      externalAuthId: "same-sub",
+    };
+  };
+
+  it("true on the request whose bootstrap made the organization", async () => {
+    newPerson();
+    const body = await answer();
+    expect(body.madeOwnOrganization).toBe(true);
+    expect(body.workspaceId).toBe("boot-proj");
+    expect(state.bootstraps).toBe(1);
+  });
+
+  it("absent for a returning person, whose answer keeps exactly its old fields", async () => {
+    knownPerson();
+    const body = await answer();
+    expect("madeOwnOrganization" in body).toBe(false);
+    expect(Object.keys(body).sort()).toEqual(RETURNING_KEYS);
+  });
+
+  it("absent when the bootstrap found an organization instead of making one", async () => {
+    // Two calls at once for one new person: the one that lost the lock is
+    // handed the winner's rows, with created false.
+    initSessionHooks({ shouldBootstrapOrg: () => true });
+    knownPerson();
+    state.defaultWorkspace = null;
+    state.bootstrapCreated = false;
+    const body = await answer();
+    expect(state.bootstraps).toBe(1);
+    expect("madeOwnOrganization" in body).toBe(false);
+  });
+
+  it("absent for a new person who joins someone else's organization", async () => {
+    // The row is new, and a workspace is already theirs (a membership made
+    // on the way in): no bootstrap ran, so this is not their own.
+    state.session = { id: "new-sub", email: "new@acme.com" };
+    state.dbUser = null;
+    const body = await answer();
+    expect(state.bootstraps).toBe(0);
+    expect("madeOwnOrganization" in body).toBe(false);
+  });
+
+  it("absent for a new person whose bootstrap the edition declined", async () => {
+    initSessionHooks({ shouldBootstrapOrg: () => false });
+    newPerson();
+    const body = await answer();
+    expect(state.bootstraps).toBe(0);
+    expect("madeOwnOrganization" in body).toBe(false);
+    expect("workspaceId" in body).toBe(false);
+  });
+
+  it("is never false: a client reads its presence only", async () => {
+    knownPerson();
+    expect((await answer()).madeOwnOrganization).toBeUndefined();
   });
 });
 
@@ -468,39 +551,5 @@ describe("GET /auth/session sessionThrottle seam", () => {
     const res = await app.request("/");
     expect(res.status).toBe(200);
     expect(state.upserts).toHaveLength(1);
-  });
-});
-
-// The platform trial credit trusts a Google-federated owner whatever the
-// address (ee/platform_llm.rs), so the session sync must record it.
-describe("GET /auth/session records the sign-in provider", () => {
-  const upserted = () =>
-    state.upserts[0] as {
-      create: Record<string, unknown>;
-      update: Record<string, unknown>;
-    };
-
-  it("records Google on create and update for a Google-federated session", async () => {
-    state.session = {
-      id: "sub-g",
-      email: "guy@acme.com",
-      name: "Guy",
-      federatedProvider: "Google",
-      identityProviders: ["Google"],
-    };
-
-    const res = await app.request("/");
-    expect(res.status).toBe(200);
-    expect(upserted().create.signInProvider).toBe("Google");
-    expect(upserted().update.signInProvider).toBe("Google");
-  });
-
-  it("leaves it untouched for a native email session (never clears an earlier Google login)", async () => {
-    state.session = { id: "sub-e", email: "guy@acme.com", name: "Guy" };
-
-    const res = await app.request("/");
-    expect(res.status).toBe(200);
-    expect(upserted().create).not.toHaveProperty("signInProvider");
-    expect(upserted().update).not.toHaveProperty("signInProvider");
   });
 });

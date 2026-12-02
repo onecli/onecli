@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   extractGitHubOrgAccess,
-  findGitHubOrgAccess,
   githubOrgAccessStatus,
   githubOrgAccessSummary,
   githubOrgAdminMessage,
@@ -44,28 +43,6 @@ describe("extractGitHubOrgAccess", () => {
         },
       }),
     ).toEqual([{ org: "ok", reason: "sso_required" }]);
-  });
-});
-
-describe("findGitHubOrgAccess", () => {
-  const record = (id: string, org: string) => ({
-    id,
-    metadata: { githubOrgAccess: { [org]: { reason: "sso_required" } } },
-  });
-
-  it("finds the connection recording the org, case-insensitively", () => {
-    const second = record("second", "acme");
-    expect(
-      findGitHubOrgAccess([{ id: "first", metadata: null }, second], "ACME"),
-    ).toEqual({
-      connection: second,
-      issue: { org: "acme", reason: "sso_required" },
-    });
-  });
-
-  it("is undefined once no connection records the org", () => {
-    expect(findGitHubOrgAccess([record("c", "beta")], "acme")).toBeUndefined();
-    expect(findGitHubOrgAccess([], "acme")).toBeUndefined();
   });
 });
 

@@ -21,9 +21,9 @@ use super::types::{strictness_rank, Action, Identity, NewRule, PolicyRequest, Sc
 fn identity_matches(rule: &NewRule, request: &PolicyRequest) -> bool {
     rule.identities.is_empty()
         || rule.identities.iter().any(|i| match i {
-            Identity::Agent(id) => *id == request.agent_id,
             Identity::User(id) => request.user_ids.contains(id),
             Identity::Group(id) => request.group_ids.contains(id),
+            Identity::Profile(id) => request.profile_id.as_deref() == Some(id.as_str()),
             Identity::Unresolved => false,
         })
 }
@@ -124,11 +124,85 @@ fn target_matches(
         // injection filter so permit ⟺ inject). `request.host` is already
         // port-stripped (the policy host), so `host_matches` needs no extra strip.
         // Empty patterns (unresolved/deleted secret) → never matches (fail-closed).
-        Target::Secret { host_patterns } => host_patterns
-            .iter()
-            .any(|h| common::util::host_matches(&request.host, h)),
+        //
+        // An item permission rule governs its ITEM, not the host: its secret
+        // target matches only when this request carries that secret. A sibling
+        // key's rule on the same host then never decides for it, and a request
+        // that carries no key is not decided by any key's permission. A
+        // permission row with a level-scope target (none is written) matches
+        // by host, as a custom rule does: fail closed.
+        Target::Secret { id, host_patterns } => {
+            let carried = match (rule.source.as_str(), id) {
+                (PERMISSION_SOURCE, Some(id)) => {
+                    request.injected_secret_ids.iter().any(|s| s == id)
+                }
+                _ => true,
+            };
+            carried
+                && host_patterns
+                    .iter()
+                    .any(|h| common::util::host_matches(&request.host, h))
+        }
         Target::Unresolved => false,
     }
+}
+
+/// The catalog tool a connection GRANT row names for this request: set when
+/// `rule` is a workspace `source = "grant"` rule, or a vault permission
+/// (`source = "permission"`, same checks), that holds for approval and
+/// one of its connection targets lists a tool the request hits (the dialog's
+/// "Needs approval" row for exactly this action), and that tool is the only
+/// one of the app's catalog describing the request (`catalog::is_sole_tool`:
+/// a GraphQL endpoint every mutation shares names none). Everything else is
+/// `None`: a grant's whole-app catch-all ("all other writes", no tools), a
+/// custom or default rule, an org rule, a secret, a plain allow. The pending
+/// row carries it so every card surface knows whether "Always allow" has a
+/// permission to flip.
+pub(super) fn grant_tool_of(
+    rule: &NewRule,
+    request: &PolicyRequest,
+    body: ConditionBody<'_>,
+) -> Option<common::grant_tool::GrantTool> {
+    if !matches!(rule.source.as_str(), "grant" | "permission")
+        || rule.scope != Scope::Workspace
+        || !rule.require_approval
+        || rule.action != Action::Allow
+    {
+        return None;
+    }
+    rule.targets.iter().find_map(|target| match target {
+        Target::Connection {
+            id,
+            provider,
+            tools,
+            ..
+        } if request.winning_connection_id.as_deref() == Some(id.as_str()) && !tools.is_empty() => {
+            super::catalog::matched_tool(
+                provider,
+                tools,
+                &request.host,
+                &request.method,
+                &request.path,
+                body,
+                &rule.conditions,
+                polarity_of(rule),
+            )
+            .filter(|tool_id| {
+                super::catalog::is_sole_tool(
+                    provider,
+                    tool_id,
+                    &request.host,
+                    &request.method,
+                    &request.path,
+                )
+            })
+            .map(|tool_id| common::grant_tool::GrantTool {
+                connection_id: id.clone(),
+                tool_id: tool_id.clone(),
+            })
+        }
+        _ => None,
+    })
 }
 
 fn rule_matches(rule: &NewRule, request: &PolicyRequest, body: ConditionBody<'_>) -> bool {
@@ -148,32 +222,95 @@ fn rule_matches(rule: &NewRule, request: &PolicyRequest, body: ConditionBody<'_>
             .any(|t| target_matches(t, rule, request, body))
 }
 
+/// The `source` of an item permission rule (the vault's per-item levels).
+const PERMISSION_SOURCE: &str = "permission";
+
 struct LevelMatch<'a> {
     rank: u8,
     rule: &'a NewRule,
 }
 
-/// First matching rule in priority order within one scope.
-fn first_match<'a>(
+/// The item an item permission rule governs: the secret or connection its
+/// target names. A permission rule with no item target (none is written
+/// today) is its own group, keyed by its row id.
+fn item_key(rule: &NewRule) -> &str {
+    rule.targets
+        .iter()
+        .find_map(|t| match t {
+            Target::Secret { id: Some(id), .. } => Some(id.as_str()),
+            Target::Connection { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .unwrap_or(rule.id.as_str())
+}
+
+/// One level's verdict, from two layers over the rules in priority order:
+///
+/// - the custom layer: the first matching rule that is not an item
+///   permission (custom, grant, app permission, ...), first-match as
+///   documented;
+/// - the item layer: item permission rules grouped by the item they
+///   govern. Inside one item the first match decides (its tool rows come
+///   before its switch row, so a tool's own level beats the switch). Across
+///   items the strictest decides, the earliest on a tie.
+///
+/// The level verdict is the stricter of the two, the custom rule on a tie: a
+/// custom rule can tighten an item but never loosen a carried item's level,
+/// and an item never loosens a custom rule. An item rule matches only when
+/// the request carries that item, so the strictest of THOSE items decides.
+fn level_match<'a>(
     rules: &[&'a NewRule],
     request: &PolicyRequest,
     body: ConditionBody<'_>,
 ) -> Option<LevelMatch<'a>> {
-    let mut ordered: Vec<&'a NewRule> = rules.to_vec();
-    // Priority, then id: a total, deterministic order even if two rules share a
-    // priority (mirrors the TS evaluator + `ORDER BY r.priority, r.id`). `id` is a
-    // lowercase-hex UUID, so Rust byte order == Postgres `ORDER BY id` collation —
-    // the two ports agree on ties; a mixed-case PK format would break that.
-    ordered.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
-    for rule in ordered {
-        if rule_matches(rule, request, body) {
-            return Some(LevelMatch {
-                rank: strictness_rank(rule),
-                rule,
-            });
+    let ordered = in_order(rules);
+    let custom = ordered
+        .iter()
+        .filter(|r| r.source != PERMISSION_SOURCE)
+        .find(|r| rule_matches(r, request, body))
+        .map(|rule| LevelMatch {
+            rank: strictness_rank(rule),
+            rule,
+        });
+    // Items already decided by their first match. A request carries a
+    // handful of items, so a linear scan beats a set.
+    let mut decided: Vec<&str> = Vec::new();
+    let mut item: Option<LevelMatch<'a>> = None;
+    for rule in ordered.iter().filter(|r| r.source == PERMISSION_SOURCE) {
+        let key = item_key(rule);
+        if decided.contains(&key) || !rule_matches(rule, request, body) {
+            continue;
+        }
+        decided.push(key);
+        let rank = strictness_rank(rule);
+        if item.as_ref().is_none_or(|m| rank < m.rank) {
+            item = Some(LevelMatch { rank, rule });
         }
     }
-    None
+    match (custom, item) {
+        (Some(c), Some(i)) => Some(if i.rank < c.rank { i } else { c }),
+        (c, i) => c.or(i),
+    }
+}
+
+fn in_order<'a>(rules: &[&'a NewRule]) -> Vec<&'a NewRule> {
+    let mut ordered: Vec<&'a NewRule> = rules.to_vec();
+    // Priority, then the stable id, then the row id: a total order that does
+    // not move when two rules share a priority. A publish gives every rule a
+    // new row `id`, so `id` alone cannot hold a tie still; `logical_id` is
+    // copied from the draft onto each published row, so it can. `id` is last
+    // only to keep the order total (nothing makes `logical_id` unique).
+    // Mirrors `ORDER BY r.priority, r.logical_id, r.id` and the API's
+    // `POLICY_RULE_ORDER`. Both ids are lowercase-hex UUIDs, so Rust byte
+    // order == Postgres text order: the ports agree on ties, and a mixed-case
+    // id format would break that.
+    ordered.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| a.logical_id.cmp(&b.logical_id))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    ordered
 }
 
 #[cfg(test)]
@@ -202,7 +339,7 @@ pub(super) enum Outcome<'a> {
     Allow,
 }
 
-/// The uniform per-level default law (step 9): each level's verdict is its
+/// The uniform per-level default law: each level's verdict is its
 /// first matching rule, else its Default Rule; the stricter verdict wins
 /// (deny-wins). A level with no rules and no Default Rule contributes no
 /// verdict. Default-Block verdicts are gated by the `enforce_deny` carve
@@ -222,8 +359,8 @@ pub(super) fn evaluate_outcome<'a>(
         .filter(|r| !r.is_default && r.scope == Scope::Workspace)
         .collect();
 
-    let org_match = first_match(&org_explicit, request, body);
-    let workspace_match = first_match(&workspace_explicit, request, body);
+    let org_match = level_match(&org_explicit, request, body);
+    let workspace_match = level_match(&workspace_explicit, request, body);
 
     // A Default Rule Block is a HARD FLOOR at its level: the org default's Block
     // may not be opened by a workspace ALLOW (only an org allow rule or an org
@@ -296,11 +433,12 @@ mod tests {
 
     /// A minimal non-default workspace rule that matches `request()` — empty
     /// identities ("any") + a `Network` target on the request host.
-    fn matching_rule(id: &str, priority: usize, action: Action) -> NewRule {
+    fn matching_rule(id: &str, priority: i32, action: Action) -> NewRule {
         NewRule {
             id: id.to_string(),
             logical_id: id.to_string(),
             name: String::new(),
+            source: "custom".to_string(),
             scope: Scope::Workspace,
             priority,
             is_default: false,
@@ -323,33 +461,74 @@ mod tests {
             host: "api.example.com".to_string(),
             path: "/x".to_string(),
             method: "GET".to_string(),
-            agent_id: "agent-1".to_string(),
             user_ids: Vec::new(),
             group_ids: Vec::new(),
             has_injections: false,
             is_llm_host: false,
             winning_connection_id: None,
+            profile_id: None,
+            injected_secret_ids: Vec::new(),
         }
     }
 
-    /// Two rules sharing a priority resolve by `id` (lower first), NOT by
-    /// insertion/DB-row order — so first-match is deterministic and agrees with
-    /// `ORDER BY r.priority, r.id` and the TS evaluator. The reversed-order case
-    /// is the one that would fail under the old stable `sort_by_key(priority)`.
+    /// Two rules sharing a priority resolve by their STABLE id (lower first),
+    /// not by the row id and not by insertion or DB-row order. The row ids here
+    /// are in the opposite order to the stable ids, as they can be after a
+    /// publish, so a sort by row id picks the other rule. The API's evaluator
+    /// test uses the same two rules (`evaluator-tie-order.test.ts`).
     #[test]
-    fn equal_priority_first_match_is_deterministic_by_id() {
-        let a = matching_rule("a", 5, Action::Allow);
-        let b = matching_rule("b", 5, Action::Block);
+    fn equal_priority_first_match_is_deterministic_by_stable_id() {
+        let mut allow = matching_rule("row-2", 5, Action::Allow);
+        allow.logical_id = "stable-a".to_string();
+        let mut block = matching_rule("row-1", 5, Action::Block);
+        block.logical_id = "stable-b".to_string();
         let req = request();
 
-        let ab = first_match(&[&a, &b], &req, ConditionBody::None).expect("a matches");
-        assert_eq!(ab.rule.id, "a", "lower id wins");
+        let ab = level_match(&[&allow, &block], &req, ConditionBody::None).expect("a match");
+        assert_eq!(ab.rule.logical_id, "stable-a", "lower stable id wins");
 
-        let ba = first_match(&[&b, &a], &req, ConditionBody::None).expect("a matches");
+        let ba = level_match(&[&block, &allow], &req, ConditionBody::None).expect("a match");
         assert_eq!(
-            ba.rule.id, "a",
-            "reversed insertion order still picks the lower id"
+            ba.rule.logical_id, "stable-a",
+            "reversed insertion order still picks the lower stable id"
         );
+    }
+
+    /// A negative priority sorts before 0, as the loaders' `ORDER BY
+    /// r.priority, r.logical_id, r.id` and the API's evaluator order it. The
+    /// block's id sorts first on purpose: were the two read as equal, the id
+    /// would hand the block the win.
+    #[test]
+    fn a_negative_priority_comes_before_zero() {
+        let allow = matching_rule("b", -1, Action::Allow);
+        let block = matching_rule("a", 0, Action::Block);
+        let req = request();
+
+        for rules in [[&allow, &block], [&block, &allow]] {
+            let first = level_match(&rules, &req, ConditionBody::None).expect("both match");
+            assert_eq!(first.rule.id, "b", "the rule at -1 is first");
+        }
+        assert_eq!(
+            evaluate_new(&[allow, block], &req, ConditionBody::None),
+            Decision::allow(),
+            "the allow at -1 decides"
+        );
+    }
+
+    /// Two rows that share a priority AND a stable id (nothing forbids it)
+    /// still have one order: the row id decides, in either insertion order.
+    #[test]
+    fn equal_priority_and_stable_id_falls_back_to_the_row_id() {
+        let mut first = matching_rule("row-1", 5, Action::Allow);
+        first.logical_id = "stable-a".to_string();
+        let mut second = matching_rule("row-2", 5, Action::Block);
+        second.logical_id = "stable-a".to_string();
+        let req = request();
+
+        let ab = level_match(&[&first, &second], &req, ConditionBody::None).expect("a match");
+        assert_eq!(ab.rule.id, "row-1");
+        let ba = level_match(&[&second, &first], &req, ConditionBody::None).expect("a match");
+        assert_eq!(ba.rule.id, "row-1");
     }
 
     /// A conditioned rule the request would need the body's TAIL to decide.
@@ -429,5 +608,580 @@ mod tests {
             Decision::allow(),
             "the same allow still works on a full body that carries the value"
         );
+    }
+
+    /// The grant tool on a held request: a `grant` row that asks, whose
+    /// connection target lists the tool the request hits, names that tool;
+    /// the grant's tool-less catch-all, a custom rule, and a plain allow
+    /// name none.
+    #[test]
+    fn grant_tool_is_named_only_for_a_listed_tool_on_an_asking_grant_row() {
+        use super::super::types::MethodFilter;
+        let req = PolicyRequest {
+            host: "api.attio.com".to_string(),
+            path: "/v2/objects/people/records/4f9c2d1e".to_string(),
+            method: "PATCH".to_string(),
+            user_ids: Vec::new(),
+            group_ids: Vec::new(),
+            has_injections: true,
+            is_llm_host: false,
+            winning_connection_id: Some("conn-1".to_string()),
+            profile_id: None,
+            injected_secret_ids: Vec::new(),
+        };
+        let grant_row = |tools: Vec<&str>| {
+            let mut rule = matching_rule("g", 2, Action::Allow);
+            rule.source = "grant".to_string();
+            rule.require_approval = true;
+            rule.targets = vec![Target::Connection {
+                id: "conn-1".to_string(),
+                provider: "attio".to_string(),
+                tools: tools.into_iter().map(str::to_string).collect(),
+                methods: MethodFilter::Any,
+            }];
+            rule
+        };
+
+        let asks = grant_row(vec!["create_record", "update_record", "delete_record"]);
+        let tool = grant_tool_of(&asks, &req, ConditionBody::None).expect("named");
+        assert_eq!(tool.connection_id, "conn-1");
+        assert_eq!(
+            tool.tool_id, "update_record",
+            "the tool the PATCH hits, not its neighbours"
+        );
+
+        let catch_all = grant_row(vec![]);
+        assert!(
+            grant_tool_of(&catch_all, &req, ConditionBody::None).is_none(),
+            "the tool-less 'all other writes' row names no tool"
+        );
+
+        let other_tools = grant_row(vec!["create_record"]);
+        assert!(
+            grant_tool_of(&other_tools, &req, ConditionBody::None).is_none(),
+            "a row whose tools the request misses names none"
+        );
+
+        let mut custom = grant_row(vec!["update_record"]);
+        custom.source = "custom".to_string();
+        assert!(
+            grant_tool_of(&custom, &req, ConditionBody::None).is_none(),
+            "only a grant row flips a permission"
+        );
+
+        let mut plain_allow = grant_row(vec!["update_record"]);
+        plain_allow.require_approval = false;
+        assert!(
+            grant_tool_of(&plain_allow, &req, ConditionBody::None).is_none(),
+            "an allow that does not hold has nothing to flip"
+        );
+
+        let mut other_conn = req.clone();
+        other_conn.winning_connection_id = Some("conn-2".to_string());
+        assert!(
+            grant_tool_of(&asks, &other_conn, ConditionBody::None).is_none(),
+            "a different winning connection is not this grant"
+        );
+
+        let mut org_row = grant_row(vec!["update_record"]);
+        org_row.scope = Scope::Organization;
+        assert!(
+            grant_tool_of(&org_row, &req, ConditionBody::None).is_none(),
+            "an org rule is never named on a row every member reads"
+        );
+    }
+
+    #[test]
+    fn a_profile_rule_matches_only_the_agents_on_that_profile() {
+        let mut never = matching_rule("p", 1, Action::Block);
+        never.identities = vec![Identity::Profile("prof-1".to_string())];
+        let mut on_profile = request();
+        on_profile.profile_id = Some("prof-1".to_string());
+        assert_eq!(
+            evaluate_new(&[never.clone()], &on_profile, ConditionBody::None).action,
+            Action::Block
+        );
+        let mut other_profile = request();
+        other_profile.profile_id = Some("prof-2".to_string());
+        assert_eq!(
+            evaluate_new(&[never.clone()], &other_profile, ConditionBody::None).action,
+            Action::Allow,
+            "another vault's profile is not this one"
+        );
+        assert_eq!(
+            evaluate_new(&[never], &request(), ConditionBody::None).action,
+            Action::Allow,
+            "an agent with no profile row is on no profile"
+        );
+    }
+
+    /// A leftover rule naming an agent decodes to `Unresolved` and matches
+    /// nobody, so it cannot allow past the profile's never.
+    #[test]
+    fn a_rule_naming_an_agent_matches_nobody() {
+        let mut leftover = matching_rule("a", 1, Action::Allow);
+        leftover.identities = vec![Identity::Unresolved];
+        let mut never = matching_rule("p", 2, Action::Block);
+        never.identities = vec![Identity::Profile("prof-1".to_string())];
+        let mut on_profile = request();
+        on_profile.profile_id = Some("prof-1".to_string());
+        assert_eq!(
+            evaluate_new(&[leftover.clone(), never], &on_profile, ConditionBody::None).action,
+            Action::Block
+        );
+        let mut block = leftover;
+        block.action = Action::Block;
+        assert_eq!(
+            evaluate_new(&[block], &on_profile, ConditionBody::None).action,
+            Action::Allow
+        );
+    }
+
+    #[test]
+    fn a_held_permission_rule_names_its_tool_like_a_grant_row() {
+        use super::super::types::MethodFilter;
+        let req = PolicyRequest {
+            host: "api.attio.com".to_string(),
+            path: "/v2/objects/people/records/4f9c2d1e".to_string(),
+            method: "PATCH".to_string(),
+            user_ids: Vec::new(),
+            group_ids: Vec::new(),
+            has_injections: true,
+            is_llm_host: false,
+            winning_connection_id: Some("conn-1".to_string()),
+            profile_id: Some("prof-1".to_string()),
+            injected_secret_ids: Vec::new(),
+        };
+        let mut rule = matching_rule("perm", 2, Action::Allow);
+        rule.source = "permission".to_string();
+        rule.require_approval = true;
+        rule.identities = vec![Identity::Profile("prof-1".to_string())];
+        rule.targets = vec![Target::Connection {
+            id: "conn-1".to_string(),
+            provider: "attio".to_string(),
+            tools: vec!["update_record".to_string()],
+            methods: MethodFilter::Any,
+        }];
+        let tool = grant_tool_of(&rule, &req, ConditionBody::None).expect("named");
+        assert_eq!(tool.tool_id, "update_record");
+        // The same checks as for grants: a plain allow names none.
+        rule.require_approval = false;
+        assert!(grant_tool_of(&rule, &req, ConditionBody::None).is_none());
+    }
+
+    /// Every Linear mutation is `POST /graphql`: the operation is in the
+    /// body, not the request line, so no single tool is the request's and a
+    /// click on "Create issue" must never flip "Delete issue" (the first
+    /// listed match). MUTATION-PROOF: without `is_sole_tool` this names one.
+    #[test]
+    fn a_graphql_mutation_names_no_grant_tool() {
+        use super::super::types::MethodFilter;
+        let req = PolicyRequest {
+            host: "api.linear.app".to_string(),
+            path: "/graphql".to_string(),
+            method: "POST".to_string(),
+            user_ids: Vec::new(),
+            group_ids: Vec::new(),
+            has_injections: true,
+            is_llm_host: false,
+            winning_connection_id: Some("conn-1".to_string()),
+            profile_id: None,
+            injected_secret_ids: Vec::new(),
+        };
+        let mut rule = matching_rule("g", 2, Action::Allow);
+        rule.source = "grant".to_string();
+        rule.require_approval = true;
+        rule.targets = vec![Target::Connection {
+            id: "conn-1".to_string(),
+            provider: "linear".to_string(),
+            tools: ["create_comment", "create_issue", "delete_issue"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            methods: MethodFilter::Any,
+        }];
+        let body = br#"{"query":"mutation { issueCreate(input: {}) { success } }"}"#;
+        assert!(grant_tool_of(&rule, &req, ConditionBody::Full(body)).is_none());
+    }
+}
+
+/// Item permission rules (`source = "permission"`): each governs its item,
+/// a request is decided by the strictest of the items it carries, and a
+/// custom rule can tighten an item but never loosen it.
+#[cfg(test)]
+mod item_permission_tests {
+    use super::super::types::{Decision, MethodFilter};
+    use super::*;
+
+    const HOST: &str = "httpbin.org";
+    const PROFILE: &str = "prof-1";
+
+    #[derive(Clone, Copy)]
+    enum Level {
+        Allow,
+        Ask,
+        Never,
+    }
+
+    fn levelled(mut rule: NewRule, level: Level) -> NewRule {
+        match level {
+            Level::Allow => {}
+            Level::Ask => rule.require_approval = true,
+            Level::Never => rule.action = Action::Block,
+        }
+        rule
+    }
+
+    fn base(id: &str, priority: i32, source: &str, targets: Vec<Target>) -> NewRule {
+        NewRule {
+            id: id.to_string(),
+            logical_id: id.to_string(),
+            name: id.to_string(),
+            source: source.to_string(),
+            scope: Scope::Workspace,
+            priority,
+            is_default: false,
+            identities: vec![Identity::Profile(PROFILE.to_string())],
+            targets,
+            action: Action::Allow,
+            require_approval: false,
+            rate_limit: None,
+            rate_limit_window: None,
+            conditions: None,
+        }
+    }
+
+    /// A key's permission row, as `writeItemPermissionsInTx` writes it.
+    fn key(id: &str, priority: i32, host: &str, level: Level) -> NewRule {
+        levelled(
+            base(
+                &format!("perm-{id}"),
+                priority,
+                "permission",
+                vec![Target::Secret {
+                    id: Some(id.to_string()),
+                    host_patterns: vec![host.to_string()],
+                }],
+            ),
+            level,
+        )
+    }
+
+    /// A connection permission row: one tool, or the switch (no tools).
+    fn conn(id: &str, priority: i32, tools: &[&str], level: Level) -> NewRule {
+        levelled(
+            base(
+                &format!("perm-{id}-{}", tools.join("-")),
+                priority,
+                "permission",
+                vec![Target::Connection {
+                    id: id.to_string(),
+                    provider: "attio".to_string(),
+                    tools: tools.iter().map(|t| (*t).to_string()).collect(),
+                    methods: MethodFilter::Any,
+                }],
+            ),
+            level,
+        )
+    }
+
+    fn custom(id: &str, priority: i32, host: &str, level: Level) -> NewRule {
+        levelled(
+            base(
+                id,
+                priority,
+                "custom",
+                vec![Target::Network {
+                    host_pattern: host.to_string(),
+                    path_pattern: None,
+                    method: None,
+                }],
+            ),
+            level,
+        )
+    }
+
+    fn carrying(ids: &[&str]) -> PolicyRequest {
+        PolicyRequest {
+            host: HOST.to_string(),
+            path: "/get".to_string(),
+            method: "GET".to_string(),
+            user_ids: Vec::new(),
+            group_ids: Vec::new(),
+            has_injections: !ids.is_empty(),
+            is_llm_host: false,
+            winning_connection_id: None,
+            profile_id: Some(PROFILE.to_string()),
+            injected_secret_ids: ids.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    fn decide(rules: &[NewRule], req: &PolicyRequest) -> Decision {
+        evaluate_new(rules, req, ConditionBody::None)
+    }
+
+    fn winner<'a>(rules: &'a [NewRule], req: &PolicyRequest) -> Option<&'a str> {
+        match evaluate_outcome(rules, req, ConditionBody::None) {
+            Outcome::Rule(r) => Some(r.id.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Two write orders of a pair of rules.
+    fn both_orders(a: NewRule, b: NewRule) -> [Vec<NewRule>; 2] {
+        let mut a2 = a.clone();
+        let mut b2 = b.clone();
+        a2.priority = b.priority;
+        b2.priority = a.priority;
+        [vec![a, b], vec![a2, b2]]
+    }
+
+    #[test]
+    fn an_ask_key_is_held_whatever_its_allow_sibling_and_write_order() {
+        for rules in both_orders(
+            key("a", 10, HOST, Level::Allow),
+            key("b", 11, HOST, Level::Ask),
+        ) {
+            let req = carrying(&["a", "b"]);
+            assert_eq!(decide(&rules, &req), Decision::allow_approval());
+            // The held card names the ask key's own rule.
+            assert_eq!(winner(&rules, &req), Some("perm-b"));
+            // Carrying only the allow key: no hold.
+            assert_eq!(decide(&rules, &carrying(&["a"])), Decision::allow());
+        }
+    }
+
+    #[test]
+    fn a_never_key_is_not_carried_and_does_not_refuse_its_allow_sibling() {
+        for rules in both_orders(
+            key("a", 10, HOST, Level::Allow),
+            key("n", 11, HOST, Level::Never),
+        ) {
+            // inject_select skips a block row, so only the allow key rides.
+            assert_eq!(decide(&rules, &carrying(&["a"])), Decision::allow());
+            // Were the never key carried, it would refuse.
+            assert_eq!(decide(&rules, &carrying(&["a", "n"])), Decision::block());
+        }
+    }
+
+    #[test]
+    fn three_keys_are_decided_by_the_strictest_carried() {
+        let keys = [
+            key("a", 10, HOST, Level::Allow),
+            key("k", 11, HOST, Level::Ask),
+            key("n", 12, HOST, Level::Never),
+        ];
+        for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0], [2, 0, 1]] {
+            let rules: Vec<NewRule> = order
+                .iter()
+                .enumerate()
+                .map(|(p, &i)| {
+                    let mut r = keys[i].clone();
+                    r.priority = 10 + i32::try_from(p).unwrap();
+                    r
+                })
+                .collect();
+            assert_eq!(
+                decide(&rules, &carrying(&["a", "k"])),
+                Decision::allow_approval()
+            );
+            assert_eq!(decide(&rules, &carrying(&["a"])), Decision::allow());
+            assert_eq!(
+                decide(&rules, &carrying(&["k"])),
+                Decision::allow_approval()
+            );
+        }
+    }
+
+    #[test]
+    fn a_wildcard_ask_key_decides_only_when_carried() {
+        for rules in both_orders(
+            key("a", 10, "api.example.com", Level::Allow),
+            key("w", 11, "*.example.com", Level::Ask),
+        ) {
+            let mut req = carrying(&["a"]);
+            req.host = "api.example.com".to_string();
+            assert_eq!(decide(&rules, &req), Decision::allow());
+            req.injected_secret_ids.push("w".to_string());
+            assert_eq!(decide(&rules, &req), Decision::allow_approval());
+        }
+    }
+
+    #[test]
+    fn a_request_that_carries_no_key_is_not_decided_by_any_key() {
+        let rules = vec![
+            key("k", 10, HOST, Level::Ask),
+            key("n", 11, HOST, Level::Never),
+        ];
+        assert_eq!(decide(&rules, &carrying(&[])), Decision::allow());
+        assert_eq!(winner(&rules, &carrying(&[])), None);
+    }
+
+    /// The narrowing: a key's allow no longer permits a call that does not
+    /// carry it, so an allowlist vault refuses an uncredentialed call off the
+    /// key's path. Fail closed.
+    #[test]
+    fn an_allowlist_vault_refuses_a_call_that_does_not_carry_the_key() {
+        let mut default = custom("default", 1000, "*", Level::Never);
+        default.is_default = true;
+        default.targets = Vec::new();
+        let rules = vec![key("a", 10, HOST, Level::Allow), default];
+        let mut off_path = carrying(&[]);
+        off_path.has_injections = true; // a path-scoped key that does not apply here
+        assert_eq!(decide(&rules, &off_path), Decision::block_by_default());
+        assert_eq!(decide(&rules, &carrying(&["a"])), Decision::allow());
+    }
+
+    #[test]
+    fn a_tools_row_beats_its_own_switch_both_ways() {
+        let read = "/v2/objects/people/records/r1";
+        let mut req = carrying(&[]);
+        req.host = "api.attio.com".to_string();
+        req.path = read.to_string();
+        req.winning_connection_id = Some("c1".to_string());
+        req.has_injections = true;
+        // Switch ask, the read tool allow: a read goes through unheld.
+        let rules = vec![
+            conn("c1", 10, &["get_record"], Level::Allow),
+            conn("c1", 11, &[], Level::Ask),
+        ];
+        assert_eq!(decide(&rules, &req), Decision::allow());
+        req.method = "DELETE".to_string();
+        assert_eq!(decide(&rules, &req), Decision::allow_approval());
+        // Switch allow, the read tool ask: the read is held, the rest is not.
+        let rules = vec![
+            conn("c1", 10, &["get_record"], Level::Ask),
+            conn("c1", 11, &[], Level::Allow),
+        ];
+        assert_eq!(decide(&rules, &req), Decision::allow());
+        req.method = "GET".to_string();
+        assert_eq!(decide(&rules, &req), Decision::allow_approval());
+        // An ask switch with no tools holds every call.
+        let rules = vec![conn("c1", 10, &[], Level::Ask)];
+        assert_eq!(decide(&rules, &req), Decision::allow_approval());
+    }
+
+    #[test]
+    fn a_key_and_a_connection_on_one_host_take_the_stricter() {
+        let mut req = carrying(&["s"]);
+        req.host = "api.attio.com".to_string();
+        req.path = "/v2/objects/people/records/r1".to_string();
+        req.winning_connection_id = Some("c1".to_string());
+        for (ck, sk) in [(Level::Allow, Level::Ask), (Level::Ask, Level::Allow)] {
+            for rules in both_orders(conn("c1", 10, &[], ck), key("s", 11, "api.attio.com", sk)) {
+                assert_eq!(decide(&rules, &req), Decision::allow_approval());
+            }
+        }
+    }
+
+    #[test]
+    fn a_custom_allow_before_an_ask_key_never_releases_it() {
+        let rules = vec![
+            custom("open", 1, HOST, Level::Allow),
+            key("k", 10, HOST, Level::Ask),
+        ];
+        assert_eq!(
+            decide(&rules, &carrying(&["k"])),
+            Decision::allow_approval()
+        );
+        assert_eq!(winner(&rules, &carrying(&["k"])), Some("perm-k"));
+        // A grant connection allow is a custom-layer rule too.
+        let mut grant = rules[0].clone();
+        grant.source = "grant".to_string();
+        let rules = vec![grant, key("k", 10, HOST, Level::Ask)];
+        assert_eq!(
+            decide(&rules, &carrying(&["k"])),
+            Decision::allow_approval()
+        );
+    }
+
+    /// Tightening only: a custom block written after an allow key used to
+    /// lose to it by first match and now refuses.
+    #[test]
+    fn a_custom_block_after_an_allow_key_refuses() {
+        let rules = vec![
+            key("a", 1, HOST, Level::Allow),
+            custom("shut", 10, HOST, Level::Never),
+        ];
+        assert_eq!(decide(&rules, &carrying(&["a"])), Decision::block());
+    }
+
+    /// At the approval rank the custom rule is named: flipping the item
+    /// would not release the request.
+    #[test]
+    fn an_approval_tie_is_named_by_the_custom_rule() {
+        let rules = vec![
+            key("k", 1, HOST, Level::Ask),
+            custom("hold", 10, HOST, Level::Ask),
+        ];
+        assert_eq!(winner(&rules, &carrying(&["k"])), Some("hold"));
+    }
+
+    #[test]
+    fn a_custom_rate_limit_and_an_ask_key_hold() {
+        let mut rate = custom("rate", 1, HOST, Level::Allow);
+        rate.rate_limit = Some(5);
+        rate.rate_limit_window = Some(super::super::types::RateWindow::Minute);
+        let rules = vec![rate, key("k", 10, HOST, Level::Ask)];
+        assert_eq!(
+            decide(&rules, &carrying(&["k"])),
+            Decision::allow_approval()
+        );
+        assert_eq!(
+            decide(&rules, &carrying(&[])),
+            Decision::allow_rate(5, super::super::types::RateWindow::Minute)
+        );
+    }
+
+    /// The org and workspace levels still combine by strictest.
+    #[test]
+    fn an_org_rule_and_a_vault_key_combine_by_strictest() {
+        let mut org = custom("org", 1, HOST, Level::Allow);
+        org.scope = Scope::Organization;
+        org.identities = Vec::new();
+        let rules = vec![org.clone(), key("k", 10, HOST, Level::Ask)];
+        assert_eq!(
+            decide(&rules, &carrying(&["k"])),
+            Decision::allow_approval()
+        );
+        let mut block = org;
+        block.action = Action::Block;
+        let rules = vec![block, key("a", 10, HOST, Level::Allow)];
+        assert_eq!(decide(&rules, &carrying(&["a"])), Decision::block());
+    }
+
+    /// Two custom keys fill one slot and disambiguation keeps one: only the
+    /// one carried decides.
+    #[test]
+    fn only_the_disambiguated_key_decides() {
+        let rules = vec![
+            key("x", 10, HOST, Level::Ask),
+            key("y", 11, HOST, Level::Allow),
+        ];
+        assert_eq!(decide(&rules, &carrying(&["y"])), Decision::allow());
+        assert_eq!(
+            decide(&rules, &carrying(&["x"])),
+            Decision::allow_approval()
+        );
+    }
+
+    /// A permission row with a level-scope secret target (none is written)
+    /// matches by host, so a never there still refuses: fail closed.
+    #[test]
+    fn a_level_scope_permission_target_fails_closed() {
+        let mut rule = key("k", 10, HOST, Level::Never);
+        rule.targets = vec![Target::Secret {
+            id: None,
+            host_patterns: vec![HOST.to_string()],
+        }];
+        assert_eq!(decide(&[rule], &carrying(&[])), Decision::block());
+    }
+
+    /// A custom rule's secret target keeps gating its host, carried or not.
+    #[test]
+    fn a_custom_secret_target_still_gates_by_host() {
+        let mut rule = key("k", 10, HOST, Level::Never);
+        rule.source = "custom".to_string();
+        assert_eq!(decide(&[rule], &carrying(&[])), Decision::block());
     }
 }

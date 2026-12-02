@@ -13,7 +13,7 @@ import { proofDatabaseUrl } from "../testing/pg-proof.js";
 
 /**
  * Shared GitHub App installations on REAL PostgreSQL through the REAL HTTP
- * surface, with the production role gates (RBAC enforced). The service suite
+ * surface, with the production role gates enforced. The service suite
  * proves the fence; this one proves the routes wire it the way the dashboard
  * calls them:
  *
@@ -155,6 +155,9 @@ const cleanup = async () => {
   await db.auditLog.deleteMany({ where: { userId: { in: [ADMIN, MEMBER] } } });
   await db.workspaceAccess.deleteMany({ where: { workspaceId: { in: wss } } });
   await db.workspace.deleteMany({ where: { id: { in: wss } } });
+  await db.accessProfile.deleteMany({
+    where: { organizationId: { in: [ORG, OTHER_ORG] } },
+  });
   await db.organizationMember.deleteMany({
     where: { organizationId: { in: [ORG, OTHER_ORG] } },
   });
@@ -169,7 +172,9 @@ describe.skipIf(!PROOF_URL)(
   () => {
     beforeAll(async () => {
       process.env.DATABASE_URL = PROOF_URL;
-      process.env.NEXT_PUBLIC_EDITION = "onprem";
+      (await import("../testing/build-capabilities")).installTestCapabilities(
+        false,
+      );
       process.env.SECRET_ENCRYPTION_KEY =
         "7eeHVTcHkPw4rfI6wb0LSZje0mKDphzuz8QLocq0Egw=";
       process.env.OAUTH_STATE_SECRET = "proof-oauth-state-secret";
@@ -180,19 +185,14 @@ describe.skipIf(!PROOF_URL)(
 
       ({ db } = await import("@onecli/db"));
       const { createApiApp } = await import("../app.js");
-      const providers = await import("../providers/index.js");
-      const { getUserRole, eeWorkspaceAccessChecker } =
-        await import("../ee/services/authorization-service.js");
-      const { initWorkspaceAccessChecker } =
-        await import("../providers/access-checker.js");
-      providers.initRoleResolver({ getUserRole });
-      initWorkspaceAccessChecker(eeWorkspaceAccessChecker);
-      // Roles enforced for real, so a member's 403 is the gate.
-      const env = await import("../lib/env.js");
-      Object.defineProperty(env.CAPS, "rbac", {
-        value: true,
-        configurable: true,
-      });
+      const { initAccessCheck } = await import("../providers/access-check.js");
+      const { membershipAccessCheck } =
+        await import("../testing/membership-access-check.js");
+      // A stand-in with the rule a build with teams applies: an active admin
+      // or owner, or a member with a sharing row, read from the real
+      // database. The real check is private code with its own tests.
+      // Roles are read for real, so a member's 403 is the gate.
+      initAccessCheck(membershipAccessCheck);
 
       app = createApiApp({
         getSession: async (request: Request) => {
@@ -232,13 +232,22 @@ describe.skipIf(!PROOF_URL)(
           },
         });
       }
-      await db.workspace.createMany({
-        data: [
-          { id: WS_A, name: WS_A, organizationId: ORG },
-          { id: WS_B, name: WS_B, organizationId: ORG },
-          { id: WS_OTHER, name: WS_OTHER, organizationId: OTHER_ORG },
-        ],
-      });
+      const { vaultAccessProfileCreate } =
+        await import("../services/access-profile-service");
+      for (const [id, organizationId] of [
+        [WS_A, ORG],
+        [WS_B, ORG],
+        [WS_OTHER, OTHER_ORG],
+      ] as const) {
+        await db.workspace.create({
+          data: {
+            id,
+            name: id,
+            organizationId,
+            accessProfile: vaultAccessProfileCreate(organizationId),
+          },
+        });
+      }
       // The member owns WS_B: full workspace rights, still not an org admin.
       await db.workspaceAccess.create({
         data: { workspaceId: WS_B, userId: MEMBER, role: "owner" },
@@ -248,8 +257,18 @@ describe.skipIf(!PROOF_URL)(
           id,
           name: id,
           identifier: id,
-          accessToken: `aoc_${id}`,
           workspaceId: WS_B,
+        })),
+      });
+      // Both on WS_B's profile: an agent with no row has no access.
+      const link = await db.accessProfileVault.findFirstOrThrow({
+        where: { vaultId: WS_B, organizationId: ORG },
+      });
+      await db.agentProfile.createMany({
+        data: [AGENT_1, AGENT_2].map((agentId) => ({
+          agentId,
+          profileId: link.profileId,
+          organizationId: ORG,
         })),
       });
       mockGitHub();
@@ -451,7 +470,7 @@ describe.skipIf(!PROOF_URL)(
       expect(crossed.status).toBe(404);
     });
 
-    it("shared from an agent's page: on for that agent alone", async () => {
+    it("shared from an agent's page: the share lands, and grants nothing outside the vault", async () => {
       const source = await seedOriginal({ workspaceId: WS_A }, "111");
 
       const created = await app.request("/v1/apps/github-app/connections", {
@@ -471,9 +490,9 @@ describe.skipIf(!PROOF_URL)(
       const grantBody = (await grants.json()) as {
         agents: { agentId: string; resources: unknown }[];
       };
-      expect(grantBody.agents.map((a) => a.agentId)).toEqual([AGENT_1]);
-      // The grants view carries `resources` (null = unrestricted).
-      expect(grantBody.agents[0]).toHaveProperty("resources", null);
+      // An org-shared connection is in no vault, so the connect grants
+      // nothing. The share itself succeeds (the grant is best-effort).
+      expect(grantBody.agents).toEqual([]);
     });
 
     it("GET is read-only, PATCH requires repositories and POST refresh persists with a safe audit", async () => {
@@ -572,7 +591,6 @@ describe.skipIf(!PROOF_URL)(
           id: `${P}agent-ws-a`,
           name: "Other workspace agent",
           identifier: `${P}agent-ws-a`,
-          accessToken: `aoc_${P}agent-ws-a`,
           workspaceId: WS_A,
         },
       });

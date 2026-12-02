@@ -1,9 +1,11 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
-// Non-cloud so the signing key may come from SECRET_ENCRYPTION_KEY, and pin the
-// key so signatures are stable across the file.
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+// The signing key may come from SECRET_ENCRYPTION_KEY. Install that answer,
+// and pin the key so signatures are stable across the file.
+await vi.hoisted(async () => {
+  (await import("../testing/build-capabilities")).installTestCapabilities(
+    false,
+  );
   process.env.SECRET_ENCRYPTION_KEY = "test-oauth-state-secret";
   delete process.env.OAUTH_STATE_SECRET;
 });
@@ -111,5 +113,44 @@ describe("oauth state", () => {
   it("mints distinct nonces", () => {
     expect(generateNonce()).not.toBe(generateNonce());
     expect(generateNonce()).toMatch(/^[0-9a-f]{32}$/);
+  });
+});
+
+// The strict state secret, per build answer. Fresh module each case.
+describe("oauth state signing key, by build answer", () => {
+  const signWith = async (
+    setup: (caps: typeof import("./build-capabilities")) => void,
+  ): Promise<string> => {
+    vi.resetModules();
+    const caps = await import("./build-capabilities");
+    const saved = caps.forgetBuildCapabilities();
+    try {
+      setup(caps);
+      const { signOAuthState: sign } = await import("./oauth-state");
+      return sign({ provider: "gmail", nonce: "n" });
+    } finally {
+      caps.restoreBuildCapabilities(saved);
+    }
+  };
+
+  it("public build: falls back to SECRET_ENCRYPTION_KEY", async () => {
+    await expect(signWith(() => {})).resolves.toEqual(expect.any(String));
+  });
+
+  it("strict answer installed: OAUTH_STATE_SECRET only", async () => {
+    await expect(
+      signWith((caps) =>
+        caps.installBuildCapabilities({
+          ...caps.PUBLIC_CAPABILITIES,
+          strictOAuthStateSecret: true,
+        }),
+      ),
+    ).rejects.toThrow(/OAUTH_STATE_SECRET is required/);
+  });
+
+  it("fails closed: private code loaded, nothing installed", async () => {
+    await expect(signWith((caps) => caps.notePrivateBuild())).rejects.toThrow(
+      /OAUTH_STATE_SECRET is required/,
+    );
   });
 });

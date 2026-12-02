@@ -82,9 +82,6 @@ const reset = async () => {
     where: { userId: { in: userIds } },
   });
   if (orgIds.length > 0) {
-    await db.apiKey.deleteMany({
-      where: { workspace: { organizationId: { in: orgIds } } },
-    });
     await db.workspaceAccess.deleteMany({
       where: { workspace: { organizationId: { in: orgIds } } },
     });
@@ -135,12 +132,20 @@ describe.skipIf(!PROOF_URL)(
       });
       expect(workspace.organizationId).toBe(result.organization.id);
       expect(workspace.createdByUserId).toBe(user.id);
-      // The workspace is born seeded: personal API key + owner access binding.
+      // The owner's personal vault: theirs alone.
+      expect(workspace.name).toBe("Personal");
+      expect(workspace.personalUserId).toBe(user.id);
+      expect(workspace.slug).toBe(`personal-${user.id.slice(0, 8)}`);
       expect(
-        await db.apiKey.count({
-          where: { userId: user.id, workspaceId: workspace.id, kind: "user" },
+        await db.workspace.count({
+          where: { organizationId: result.organization.id },
         }),
       ).toBe(1);
+      // The workspace is born with its owner access binding and no key: a
+      // key is made only when a person asks for one.
+      expect(await db.managingKey.count({ where: { userId: user.id } })).toBe(
+        0,
+      );
       expect(
         await db.workspaceAccess.count({
           where: { userId: user.id, workspaceId: workspace.id },
@@ -264,11 +269,13 @@ describe.skipIf(!PROOF_URL)(
       // Repair lands in an org with history — the slug carries the userId
       // suffix so it can never collide.
       expect(workspace.slug).toContain(user.id.slice(0, 8));
-      expect(
-        await db.apiKey.count({
-          where: { userId: user.id, workspaceId: workspace.id, kind: "user" },
-        }),
-      ).toBe(1);
+      // It is the owner's personal vault, as a fresh bootstrap's is.
+      expect(workspace.name).toBe("Personal");
+      expect(workspace.personalUserId).toBe(user.id);
+      // The repaired workspace is born with no key too.
+      expect(await db.managingKey.count({ where: { userId: user.id } })).toBe(
+        0,
+      );
       // No second organization was minted.
       expect(
         await db.organizationMember.count({ where: { userId: user.id } }),

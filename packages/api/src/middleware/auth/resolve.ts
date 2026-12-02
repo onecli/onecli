@@ -1,12 +1,11 @@
 import { db } from "@onecli/db";
-import { IS_CLOUD } from "../../lib/env";
+import { buildCapability } from "../../lib/build-capabilities";
+import { findUsableDefaultWorkspace } from "../../services/default-workspace";
 import {
   activeMembershipWhere,
   findUserDefaultWorkspace,
 } from "../../services/organization-service";
-import { canAccessWorkspaceAsUser } from "../../services/workspace-access-check";
-
-export { canAccessWorkspaceAsUser };
+import { canUseVault } from "../../providers/access-check";
 
 export const resolveUserEmail = async (userId: string): Promise<string> => {
   const user = await db.user.findUnique({
@@ -58,24 +57,57 @@ export const resolveOrganizationId = async (
   return membership?.organizationId ?? null;
 };
 
+/**
+ * Whether a request may be given a default at all: it names neither a
+ * workspace nor an organization, and this is a self-host.
+ *
+ * Cloud never falls back to a default workspace — the web always names the
+ * workspace explicitly (from the URL); onprem keeps the header-less fallback
+ * for local flows. Mirrors the gateway's session workspace resolution.
+ *
+ * An EXPLICIT org scope beats the implicit fallback: an org-scoped call
+ * (`x-organization-id`, no workspace) from a multi-org self-host user
+ * must resolve the org IT NAMES — the fallback would silently re-scope
+ * the request to the first-joined org's workspace, making every other
+ * org's pages (and the Slack finish-install bind) read the wrong tenant.
+ * The named org is membership-fenced in `resolveOrganizationId`.
+ */
+export const mayFallBackToDefault = (request: Request): boolean =>
+  buildCapability("defaultWorkspaceFallback") &&
+  !request.headers.get("x-workspace-id") &&
+  !request.headers.get("x-organization-id");
+
+/**
+ * The organization of a request that names neither a workspace nor an
+ * organization, when the person has no default workspace they can use.
+ *
+ * Such a request has always been scoped to the organization of the
+ * workspace the person created, which is the first organization they are
+ * an active member of. That stays: they are still a member there, and a
+ * call that needs only the organization keeps working. The workspace is
+ * used here only to find that organization. It is never handed to the
+ * request, so nothing in it can be read or changed this way.
+ */
+export const resolveDefaultOrganizationId = async (
+  request: Request,
+  userId: string,
+): Promise<string | null> => {
+  if (!mayFallBackToDefault(request)) return null;
+  const created = await findUserDefaultWorkspace(userId);
+  return created?.organizationId ?? null;
+};
+
 export const resolveWorkspaceId = async (
   request: Request,
   userId: string,
 ): Promise<string | null> => {
   const headerWorkspaceId = request.headers.get("x-workspace-id");
   if (!headerWorkspaceId) {
-    // Cloud never falls back to a default workspace — the web always names the
-    // workspace explicitly (from the URL); onprem keeps the header-less fallback
-    // for local flows. Mirrors the gateway's session workspace resolution.
-    if (IS_CLOUD) return null;
-    // An EXPLICIT org scope beats the implicit fallback: an org-scoped call
-    // (`x-organization-id`, no workspace) from a multi-org self-host user
-    // must resolve the org IT NAMES — the fallback would silently re-scope
-    // the request to the first-joined org's workspace, making every other
-    // org's pages (and the Slack finish-install bind) read the wrong tenant.
-    // The named org is membership-fenced in `resolveOrganizationId`.
-    if (request.headers.get("x-organization-id")) return null;
-    const fallback = await findUserDefaultWorkspace(userId);
+    if (!mayFallBackToDefault(request)) return null;
+    // The fallback is checked like a named workspace is below: a person who
+    // was taken off the workspace they created does not reach it by leaving
+    // the header out.
+    const fallback = await findUsableDefaultWorkspace(userId);
     return fallback?.id ?? null;
   }
 
@@ -101,11 +133,10 @@ export const resolveWorkspaceId = async (
 
   if (!workspace) return null;
 
-  // Multi-org (cloud): a member may only target workspaces they hold a binding on;
-  // admins and owners may target any workspace in their org. Non-multi-org editions
-  // register no role resolver, so this gate is skipped and any in-org workspace is
-  // accepted, as before. Mirrors `canAccessWorkspace` in the EE authz service.
-  if (!(await canAccessWorkspaceAsUser(userId, workspace))) return null;
+  // The access check decides whether this person may use the workspace they
+  // named. It also re-reads the membership, so a suspension between the
+  // read above and this line still refuses.
+  if (!(await canUseVault(userId, workspace))) return null;
 
   return workspace.id;
 };

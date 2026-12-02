@@ -4,29 +4,20 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-// The OSS sync is deny-list shaped: every file syncs unless CLOUD-DEVELOPMENT.md's
-// exclusion table names it, and that table is prose with no other gate. This
-// guard makes the boundary mechanical twice over: (1) for whole cloud-only
-// PACKAGES — each one listed below must have an exclusion row, so deleting
-// the row (or adding a cloud-only package without one) fails `pnpm check` on
+import { exclusionGlobs, isSyncedUnder } from "./lib/exclusion-table.mjs";
+
+// The OSS sync is deny-list shaped: every file syncs unless the exclusion list
+// names it (the private paths list, which the boundary doc's table mirrors
+// for people). This guard makes the boundary mechanical twice over: (1) for
+// whole cloud-only PACKAGES: each one listed below must have a glob on the
+// list, so deleting it (or adding a cloud-only package without one) fails `pnpm check` on
 // the cloud side before a sync window can ever carry the package upstream;
 // and (2) for the PROSE of every synced file — no comment may name the
 // cloud's implementation (CLOUD-DEVELOPMENT.md, "Comments in synced files
 // never describe the cloud's implementation").
 
 /** Workspace packages that must never reach the OSS mirror. */
-const CLOUD_ONLY_PACKAGES = [
-  "packages/infra",
-  "apps/sandbox-manager",
-  "apps/sandbox-home-device",
-  "apps/sandbox-home-daemon",
-  "apps/sandbox-log-shipper",
-  "apps/preview-relay",
-  "packages/sandbox-home-device-proto",
-  "packages/sandbox-shared",
-  "packages/api-cloud",
-  "packages/runner-cloud",
-];
+const CLOUD_ONLY_PACKAGES = ["packages/infra"];
 
 const path = (rel) => fileURLToPath(new URL(`../${rel}`, import.meta.url));
 
@@ -42,41 +33,43 @@ const rootPackageName = JSON.parse(
 ).name;
 const inCloudRepo = rootPackageName === "onecli-cloud";
 
-/** The exclusion table's pattern cells: table lines whose first cell is a
- * backticked pattern. */
-const exclusionPatterns = () => {
-  const doc = readFileSync(boundaryDoc, "utf8");
-  return [...doc.matchAll(/^\|\s*`([^`]+)`/gm)].map((m) => m[1]);
+// The exclusion list as data: the one file every tool reads. It is on the
+// list itself, so the public copy has no such file and the guard is skipped
+// there with the rest of this test.
+const LIST_URL = new URL("../cloud-scripts/private-paths.mjs", import.meta.url);
+const listGlobs = async () => {
+  const { PRIVATE_GLOBS } = await import(LIST_URL.href);
+  return PRIVATE_GLOBS;
 };
 
 test(
   "cloud-only packages each have an exclusion row",
   { skip: !inCloudRepo },
-  () => {
+  async () => {
     assert.ok(
-      existsSync(boundaryDoc),
-      "CLOUD-DEVELOPMENT.md is missing from the cloud repo — the exclusion list (and this guard's subject) is gone",
+      existsSync(fileURLToPath(LIST_URL)),
+      "the private paths list is missing from the cloud repo, so the exclusion list (and this guard's subject) is gone",
     );
-    const patternCells = exclusionPatterns();
+    const patternCells = await listGlobs();
 
-    // Positive controls: a reformatted table must fail here, not pass vacuously.
+    // Positive controls: a broken list must fail here, not pass vacuously.
     assert.ok(
       patternCells.length >= 8,
-      `expected the exclusion table's pattern cells, found ${patternCells.length}`,
+      `expected the private paths list's globs, found ${patternCells.length}`,
     );
     assert.ok(
       !patternCells.some((cell) => cell.startsWith("apps/web/**")),
-      "apps/web is shared — a row excluding it means the parse grabbed the wrong table",
+      "apps/web is shared, so a glob excluding all of it is wrong",
     );
 
     for (const pkg of CLOUD_ONLY_PACKAGES) {
       assert.ok(
-        existsSync(path(pkg)),
-        `${pkg} is in CLOUD_ONLY_PACKAGES but does not exist — remove it here`,
+        existsSync(path(`${pkg}/package.json`)),
+        `${pkg} is in CLOUD_ONLY_PACKAGES but is not a package — remove it here`,
       );
       assert.ok(
         patternCells.some((cell) => cell === `${pkg}/**`),
-        `${pkg} exists but CLOUD-DEVELOPMENT.md's exclusion table has no \`${pkg}/**\` row — ` +
+        `${pkg} exists but the private paths list has no \`${pkg}/**\` glob: ` +
           "without it, /sync-oss would copy the whole package to the public mirror.",
       );
     }
@@ -111,8 +104,8 @@ const cloudImportMatcher = (names, dirs) => {
   const quoted = (xs) => xs.map((x) => x.replace(/[/.]/g, "\\$&")).join("|");
   const byName = `(${quoted(names)})(/|["'])`;
   // A relative path reaches the package either through its repo path
-  // (`../../packages/api-cloud/…`) or, from a sibling package, through its
-  // bare directory name (`../../api-cloud/…`): both are matched.
+  // (`../../packages/infra/…`) or, from a sibling package, through its
+  // bare directory name (`../../infra/…`): both are matched.
   const basenames = dirs.map((d) => d.slice(d.lastIndexOf("/") + 1));
   const byDir = `(\\.\\.?/)+(${quoted(dirs)}|${quoted(basenames)})(/|["'])`;
   return new RegExp(
@@ -125,7 +118,7 @@ test(
   { skip: !inCloudRepo },
   () => {
     const names = cloudOnlyPackageNames();
-    assert.ok(names.includes("@onecli/api-cloud"));
+    assert.ok(names.includes("@onecli/infra"));
     const specifier = cloudImportMatcher(names, CLOUD_ONLY_PACKAGES);
     const findings = [];
     for (const file of syncedFiles()) {
@@ -158,33 +151,33 @@ test(
   { skip: !inCloudRepo },
   () => {
     const matcher = cloudImportMatcher(
-      ["@onecli/api-cloud", "@onecli/runner-cloud"],
-      ["packages/api-cloud", "packages/runner-cloud"],
+      ["@onecli/cloud-api", "@onecli/cloud-runner"],
+      ["packages/cloud-api", "packages/cloud-runner"],
     );
     const caught = [
-      'import { x } from "@onecli/api-cloud";',
-      "import type { X } from '@onecli/api-cloud';",
-      'import x from "@onecli/api-cloud";',
-      'export { x } from "@onecli/api-cloud";',
-      'export * from "@onecli/api-cloud/services/x";',
-      'export type { X } from "@onecli/runner-cloud";',
-      'const m = await import("@onecli/api-cloud");',
-      'const m = require("@onecli/runner-cloud");',
-      'vi.mock("@onecli/api-cloud", () => ({}));',
-      'vi.doMock("@onecli/api-cloud");',
-      'import { y } from "../../packages/api-cloud/src/index.ts";',
-      'import("../packages/runner-cloud/src/index.ts");',
-      'import { y } from "../../api-cloud/src/index.ts";',
-      'export * from "../../../runner-cloud/src/index";',
+      'import { x } from "@onecli/cloud-api";',
+      "import type { X } from '@onecli/cloud-api';",
+      'import x from "@onecli/cloud-api";',
+      'export { x } from "@onecli/cloud-api";',
+      'export * from "@onecli/cloud-api/services/x";',
+      'export type { X } from "@onecli/cloud-runner";',
+      'const m = await import("@onecli/cloud-api");',
+      'const m = require("@onecli/cloud-runner");',
+      'vi.mock("@onecli/cloud-api", () => ({}));',
+      'vi.doMock("@onecli/cloud-api");',
+      'import { y } from "../../packages/cloud-api/src/index.ts";',
+      'import("../packages/cloud-runner/src/index.ts");',
+      'import { y } from "../../cloud-api/src/index.ts";',
+      'export * from "../../../cloud-runner/src/index";',
     ];
     const allowed = [
-      'import { y } from "@onecli/api-cloudy";',
+      'import { y } from "@onecli/cloud-apiary";',
       'import { y } from "@onecli/api";',
       'import { y } from "@onecli/api/services/due-work";',
-      'import { y } from "./packages-api-cloud-ish";',
-      'import { y } from "./api-cloud-adjacent";',
-      '// a comment that mentions "@onecli/api-cloud" is not an import',
-      'const name = "@onecli/api-cloud";',
+      'import { y } from "./packages-cloud-api-ish";',
+      'import { y } from "./cloud-api-adjacent";',
+      '// a comment that mentions "@onecli/cloud-api" is not an import',
+      'const name = "@onecli/cloud-api";',
     ];
     for (const line of caught) assert.ok(matcher.test(line), `missed: ${line}`);
     for (const line of allowed)
@@ -278,9 +271,9 @@ const CLOUD_IMPLEMENTATION_TERMS = [
   /\bkata guests?\b/i,
   ...SUBSTRATE_LITERALS,
   /#1300\b/,
-  /(^|[^\w#&])#(783|803|834|869|1335|1375|1401|1412|1470|1495)\b/,
-  // The hosted agent desktop is licensed hosted-platform code: its plan and
-  // the screen server it runs are named only inside ee/ and cloud-only dirs.
+  /(^|[^\w#&])#(783|803|834|869|1335|1375|1401|1412|1470|1495|1850|1854)\b/,
+  // The hosted agent desktop is hosted-platform code: its plan and
+  // the screen server it runs are named only inside private and cloud-only dirs.
   /\bplans\/desktop-takeover\b/,
   /\b(x0)?tigervnc\b/i,
 ];
@@ -301,59 +294,22 @@ const COMMENT_SCAN_EXEMPT = [
 const isAppliedMigration = (file) =>
   /^packages\/db\/prisma\/migrations\/[^/]+\/migration\.sql$/.test(file);
 
-/** A glob from the exclusion table, as a matcher over repo-relative paths. */
-const globToRegExp = (glob) => {
-  let re = "";
-  for (let i = 0; i < glob.length; i += 1) {
-    const ch = glob[i];
-    if (ch === "*" && glob[i + 1] === "*") {
-      re += ".*";
-      i += 1;
-    } else if (ch === "*") re += "[^/]*";
-    else if (ch === "{") {
-      const end = glob.indexOf("}", i);
-      re += `(${glob
-        .slice(i + 1, end)
-        .split(",")
-        .map((s) => s.replace(/[.+?^$()[\]\\|]/g, "\\$&"))
-        .join("|")})`;
-      i = end;
-    } else re += ch.replace(/[.+?^$()[\]\\|]/g, "\\$&");
-  }
-  return new RegExp(`^${re}$`);
-};
-
 /** Every tracked file the OSS mirror receives: tracked minus every glob the
- * exclusion table names (a row's first cell may list several, e.g.
- * `CLAUDE.md`, `.claude/**`; the workflow carve-out pair stays synced). */
+ * exclusion table names, read by scripts/lib/exclusion-table.mjs (a row's
+ * first cell may list several; the workflow carve-out pair stays synced). */
 const syncedFiles = () => {
-  const doc = readFileSync(boundaryDoc, "utf8");
-  const firstCells = [...doc.matchAll(/^\|([^|]*`[^|]*)\|/gm)]
-    .map((m) => m[1])
-    // The root `package.json` row is field-level: the file itself syncs.
-    .filter((cell) => !cell.trim().startsWith("root "));
-  const globs = firstCells.flatMap((cell) =>
-    [...cell.matchAll(/`([^`\s]+)`/g)]
-      .map((m) => m[1])
-      // Only path globs: skip prose tokens like `name` or `generate:catalog`.
-      .filter((g) => /[/*.]/.test(g) && !g.includes(":")),
+  const synced = isSyncedUnder(
+    exclusionGlobs(readFileSync(boundaryDoc, "utf8")),
   );
-  // `apps/{web,…}/Dockerfile.cloud` and `apps/*/cloud-*.{sh,mjs}` are the
-  // brace-expanded deploy-artifact rows.
-  const excluded = globs.map(globToRegExp);
-  const carveOut = new Set([
-    ".github/workflows/publish.yml",
-    ".github/workflows/release.yml",
-  ]);
   return execFileSync("git", ["ls-files"], { cwd: path("."), encoding: "utf8" })
     .split("\n")
     .filter(Boolean)
-    .filter((f) => carveOut.has(f) || !excluded.some((re) => re.test(f)));
+    .filter(synced);
 };
 
 const TS_LIKE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 const HASH_LIKE =
-  /(^|\/)(Dockerfile[^/]*|[^/]*\.Dockerfile|[^/]*\.(sh|ya?ml|toml)|\.env\.example|onecli-nix-install)$/;
+  /(^|\/)(Dockerfile[^/]*|[^/]*\.Dockerfile|[^/]*\.(sh|ya?ml|toml)|\.env\.example)$/;
 
 /** The prose of a file, as `{ line, text }` rows: comments for code (TS/JS
  * via the real TypeScript parser, so strings and templates are never

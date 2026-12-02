@@ -92,6 +92,8 @@ export interface PublicOriginsEnvBag {
   apiPort?: string;
   gatewayPort?: string;
   agentProxyAddress?: string;
+  agentProxyScheme?: string;
+  agentProxyTlsAddress?: string;
   gatewayBaseUrl?: string;
 }
 
@@ -119,8 +121,22 @@ export interface ResolvedPublicOrigins {
   api: string;
   /** Gateway HTTP origin; in proxy mode `external + "/gw"` (prefix-strip). */
   gateway: string;
-  /** Scheme-less `host:port` handed to agent containers as CONNECT target. */
+  /**
+   * Scheme-less `host:port`, the gateway's PLAIN proxy address. Agents use
+   * it with http, unless ONECLI_AGENT_PROXY_SCHEME is https (see
+   * {@link agentGateway}).
+   */
   agentProxyAddress: string;
+  /**
+   * Where an agent with an `oc_agent_` credential is told to send its
+   * calls. `http` and {@link agentProxyAddress} unless
+   * ONECLI_AGENT_PROXY_SCHEME=https: a gateway that ends TLS for agents
+   * (hosted, or a self-host with the gateway's TLS pair) refuses an agent
+   * credential sent in plain. With https the address is
+   * ONECLI_AGENT_PROXY_TLS_ADDRESS, else {@link agentProxyAddress} (a
+   * self-hosted gateway with its TLS pair serves both on one port).
+   */
+  agentGateway: { scheme: AgentProxyScheme; address: string };
   /**
    * Whether ANY head answered (canonical, alias, or legacy bind seed) — the
    * configured-vs-defaulted seam `configuredAppUrl()` exposes. When false,
@@ -132,6 +148,8 @@ export interface ResolvedPublicOrigins {
     api: ResolvedOriginSource;
     gateway: ResolvedOriginSource;
     agentProxyAddress: ResolvedOriginSource;
+    agentProxyScheme: ResolvedOriginSource;
+    agentProxyTlsAddress: ResolvedOriginSource;
   };
   /** Deprecations and conflicts, for the caller's logger. */
   warnings: string[];
@@ -261,19 +279,35 @@ const validateExternalUrl = (raw: string): string => {
   return normalized;
 };
 
-const validateAgentProxyAddress = (raw: string): string => {
+export type AgentProxyScheme = "http" | "https";
+
+const validateAgentProxyScheme = (raw: string): AgentProxyScheme => {
+  const value = raw.trim().toLowerCase();
+  if (value === "http" || value === "https") return value;
+  throw new OriginConfigError(
+    `ONECLI_AGENT_PROXY_SCHEME="${raw}" is not http or https.`,
+    [
+      "Use https when the gateway ends TLS for agents (its TLS pair is set,",
+      "or a TLS load balancer sits in front of it); otherwise http.",
+    ],
+  );
+};
+
+const validateAgentProxyAddress = (
+  raw: string,
+  name = "ONECLI_AGENT_PROXY_ADDRESS",
+): string => {
   const trimmed = raw.trim();
   if (trimmed.includes("://")) {
-    throw new OriginConfigError(
-      `ONECLI_AGENT_PROXY_ADDRESS="${raw}" carries a scheme.`,
-      ["A scheme-less host:port is expected, e.g. gateway:10255."],
-    );
+    throw new OriginConfigError(`${name}="${raw}" carries a scheme.`, [
+      "A scheme-less host:port is expected, e.g. gateway:10255.",
+      "The scheme is its own setting: ONECLI_AGENT_PROXY_SCHEME=http|https.",
+    ]);
   }
   if (!HOST_PATTERN.test(trimmed)) {
-    throw new OriginConfigError(
-      `ONECLI_AGENT_PROXY_ADDRESS="${raw}" is not a valid host:port.`,
-      ["Use a plain host or host:port, e.g. 172.17.0.1:10255."],
-    );
+    throw new OriginConfigError(`${name}="${raw}" is not a valid host:port.`, [
+      "Use a plain host or host:port, e.g. 172.17.0.1:10255.",
+    ]);
   }
   return trimmed;
 };
@@ -412,6 +446,41 @@ export const resolvePublicOrigins = (
     agentProxySource = { source: "default" };
   }
 
+  // ── agent proxy scheme ────────────────────────────────────────────────
+  // Never inferred from the address or from the gateway's TLS pair: the api
+  // does not see the gateway's settings, and a guess that is wrong hands
+  // every agent a URL that fails. Unset means http.
+  const schemeSet = firstConfigured(env.agentProxyScheme);
+  const agentProxyScheme: AgentProxyScheme = schemeSet
+    ? validateAgentProxyScheme(schemeSet)
+    : "http";
+  const agentProxySchemeSource: ResolvedOriginSource = schemeSet
+    ? { source: "set", envVar: "ONECLI_AGENT_PROXY_SCHEME" }
+    : { source: "default" };
+  const tlsSet = firstConfigured(env.agentProxyTlsAddress);
+  const tlsAddress = tlsSet
+    ? validateAgentProxyAddress(tlsSet, "ONECLI_AGENT_PROXY_TLS_ADDRESS")
+    : undefined;
+  // An ignored setting is a trap: a TLS address only means something when
+  // agents are sent over https.
+  if (tlsAddress && agentProxyScheme === "http") {
+    throw new OriginConfigError(
+      `ONECLI_AGENT_PROXY_TLS_ADDRESS="${tlsSet}" is set, and ONECLI_AGENT_PROXY_SCHEME is http.`,
+      [
+        "Set ONECLI_AGENT_PROXY_SCHEME=https to send agents there,",
+        "or remove ONECLI_AGENT_PROXY_TLS_ADDRESS.",
+      ],
+    );
+  }
+  const agentGateway = {
+    scheme: agentProxyScheme,
+    address:
+      agentProxyScheme === "https" ? (tlsAddress ?? agentProxy) : agentProxy,
+  };
+  const agentProxyTlsSource: ResolvedOriginSource = tlsAddress
+    ? { source: "set", envVar: "ONECLI_AGENT_PROXY_TLS_ADDRESS" }
+    : { source: "default" };
+
   return {
     external,
     mode,
@@ -419,12 +488,15 @@ export const resolvePublicOrigins = (
     api,
     gateway,
     agentProxyAddress: agentProxy,
+    agentGateway,
     externalConfigured,
     sources: {
       external: externalSource,
       api: apiSource,
       gateway: gatewaySource,
       agentProxyAddress: agentProxySource,
+      agentProxyScheme: agentProxySchemeSource,
+      agentProxyTlsAddress: agentProxyTlsSource,
     },
     warnings,
   };
@@ -550,6 +622,7 @@ export const formatOriginsBanner = (
   `  api          ${resolved.api} ${sourceTag(resolved.sources.api)}`,
   `  gateway      ${resolved.gateway} ${sourceTag(resolved.sources.gateway)}`,
   `  agent proxy  ${resolved.agentProxyAddress} ${sourceTag(resolved.sources.agentProxyAddress)}`,
+  `  agents told  ${resolved.agentGateway.scheme}://${resolved.agentGateway.address} scheme ${sourceTag(resolved.sources.agentProxyScheme)} tls address ${sourceTag(resolved.sources.agentProxyTlsAddress)}`,
 ];
 
 /**
@@ -571,6 +644,8 @@ const readEnvBag = (): PublicOriginsEnvBag => ({
   apiPort: process.env.ONECLI_API_PORT,
   gatewayPort: process.env.ONECLI_GATEWAY_PORT,
   agentProxyAddress: process.env.ONECLI_AGENT_PROXY_ADDRESS,
+  agentProxyScheme: process.env.ONECLI_AGENT_PROXY_SCHEME,
+  agentProxyTlsAddress: process.env.ONECLI_AGENT_PROXY_TLS_ADDRESS,
   gatewayBaseUrl: process.env.GATEWAY_BASE_URL,
 });
 
@@ -589,6 +664,15 @@ export const gatewayHttpOrigin = (): string => resolveOriginsFromEnv().gateway;
 /** Scheme-less host:port agent containers use as their CONNECT proxy target. */
 export const agentProxyAddress = (): string =>
   resolveOriginsFromEnv().agentProxyAddress;
+
+/**
+ * Where an `oc_agent_` agent sends its calls: {scheme, address}. Read
+ * through lib/agent-gateway.ts.
+ */
+export const agentGatewayFromEnv = (): {
+  scheme: AgentProxyScheme;
+  address: string;
+} => resolveOriginsFromEnv().agentGateway;
 
 /**
  * The public app URL the operator explicitly configured, or `undefined` when

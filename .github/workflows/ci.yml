@@ -1,18 +1,10 @@
 name: CI
 
-# Hand-owned by this repo (not synced): the tree is shared with the upstream
-# dev repo, but each repo owns its own CI. Job shapes deliberately mirror the
-# upstream ci.yml that runs on the SAME tree, so a change that is green
-# upstream stays green here.
+# Written by the sync from onecli-cloud (cloud-scripts/public-ci.yml).
+# Change it there: the next sync replaces this file.
 #
-# The test topology is deliberate: many fast UNIT checks (pure logic plus
-# integration-grade suites against throwaway Postgres containers) and exactly
-# ONE end-to-end check, which runs the ENTERPRISE edition — an entitled
-# self-host (EDITION=onprem + ENTERPRISE_ENABLED=true) with the licensed
-# Redis-backed HA stores and real Postgres. Cloud-only wire behavior keeps a
-# thin per-test cloud arm inside that same check (see
-# apps/gateway-e2e/README.md); the TS↔Rust KMS envelope contract is pinned at
-# unit level on both sides (kms-crypto.contract.test.ts / kms_crypto.rs).
+# Unit checks, then one end-to-end check that runs the gateway binary as a
+# self-host would, all with the edition unset.
 
 on:
   pull_request:
@@ -27,13 +19,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # One codebase, two runtime editions (`cloud` / `onprem`, onprem default).
-  # The build/test jobs run with the cloud-edition ambient env — the exact
-  # configuration continuously proven on this tree — and the dedicated
-  # "onprem default lane" step below re-proves the self-host default with the
-  # edition unset. CI artifacts are never shipped; published images build the
-  # onprem edition in publish.yml.
-  NEXT_PUBLIC_EDITION: cloud
   TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
   TURBO_TEAM: ${{ secrets.TURBO_TEAM }}
 
@@ -41,9 +26,10 @@ jobs:
   lint:
     name: Lint & Format
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Setup Node.js
         uses: ./.github/actions/setup-node
@@ -57,9 +43,10 @@ jobs:
   build:
     name: Build & Type Check
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Setup Node.js
         uses: ./.github/actions/setup-node
@@ -70,30 +57,31 @@ jobs:
       - name: Build
         run: pnpm build --filter='!@onecli/gateway'
 
-      # The tool→endpoint permission mapping is server-internal; the providers
-      # barrel is client-reachable, so one wrong import would ship it to every
-      # browser. The build above runs as the cloud edition — assert a
-      # permission-id marker never lands in a client chunk.
+      # The tool-to-endpoint permission mapping is server-only, and the
+      # providers barrel is client-reachable: one wrong import would ship it
+      # to every browser. A permission id must never land in a client chunk.
       - name: Client-bundle guard (permission mapping stays server-side)
         run: |
           if grep -rq "dashboards_list" apps/web/.next/static/chunks/; then
-            echo "::error::permission-mapping marker found in client chunks — a client-reachable module imports the app-permission catalog (apps/app-permissions)"
+            echo "::error::a permission id was found in client chunks: a client-reachable module imports the permission catalog"
             exit 1
           fi
-          # Positive control: the marker must exist in the server graph, or the
-          # guard is testing nothing.
           grep -rq "dashboards_list" apps/web/.next/server/ || {
-            echo "::error::client-bundle guard positive control failed — marker not found in the server graph (marker renamed?)"
+            echo "::error::client-bundle guard positive control failed: the marker is not in the server graph (was it renamed?)"
             exit 1
           }
+
+      - name: Client-bundle guard (database client stays server-side)
+        run: node scripts/client-bundle.mjs apps/web
 
       - name: Check for Prisma changes
         id: prisma-changes
         run: |
-          CHANGED=$(gh pr diff ${{ github.event.pull_request.number }} --name-only | grep -c '^packages/db/prisma/' || true)
+          CHANGED=$(gh pr diff "$PR_NUMBER" --name-only | grep -c '^packages/db/prisma/' || true)
           echo "changed=$CHANGED" >> "$GITHUB_OUTPUT"
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
 
       - name: Check migration drift
         if: steps.prisma-changes.outputs.changed != '0'
@@ -111,19 +99,16 @@ jobs:
   unit-ts:
     name: Unit (TS)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Setup Node.js
         uses: ./.github/actions/setup-node
 
-      # The `.pg.test.ts` suites drive REAL writes and read them back the way the
-      # gateway does — the only level at which a "which rows land in which
-      # generation" bug is visible. They skip when the URL is unset, so wiring it
-      # here is what makes them a permanent guard rather than a local-only one.
-      # Integration-grade, but a UNIT concern: one process, one throwaway
-      # database, no spawned binaries — not the E2E lane.
+      # The `.pg.test.ts` suites write real rows and read them back. They
+      # skip when the URL is unset, so wiring it here keeps them running.
       - name: Start Postgres for the pg proof suites
         run: |
           docker run -d --name policy-proof-db \
@@ -137,72 +122,39 @@ jobs:
         env:
           DATABASE_URL: postgresql://ci:ci@localhost:5440/onecli
 
-      # Includes the licensing/enterprise-lock suites: @onecli/api's `test`
-      # script runs the whole package (src/licensing included), so the
-      # `pnpm --filter @onecli/api test:licensing` subset needs no step of its
-      # own — it runs here and again in the onprem lane below.
-      #
-      # `--filter` makes this a PNPM recursive run (not turbo). Its default
-      # workspace-concurrency (4) runs 4 vitest processes × up to 4 worker
-      # forks each on ubuntu-latest's 4 vCPUs — an oversubscription that has
-      # starved timing-sensitive tests (channel-adapter's SIGTERM-drain
-      # liveness test). Two suites at a time keeps every process responsive
-      # at negligible wall-clock cost.
+      # Two suites at a time: four vitest processes on a 4 vCPU runner have
+      # starved timing-sensitive tests.
       - name: Test
         run: pnpm test --filter='!@onecli/gateway' --workspace-concurrency=2
         env:
           POLICY_PROOF_DATABASE_URL: postgresql://ci:ci@localhost:5440/onecli
 
-      # The dev-launcher/setup-wizard env engine (scripts/lib) — plain
-      # node:test, no turbo package, so it needs its own step.
       - name: Test (scripts)
         run: pnpm run test:scripts
-
-      # The suites stub the edition per file, but module-LOAD reads resolve from
-      # the ambient env (NEXT_PUBLIC_EDITION=cloud job-wide) — re-run the API
-      # package with the edition unset so the onprem default path (the edition
-      # self-hosters actually run, EE lock suite included) stays proven.
-      - name: Test (onprem default lane)
-        run: env -u EDITION -u NEXT_PUBLIC_EDITION pnpm --filter @onecli/api test
-        env:
-          POLICY_PROOF_DATABASE_URL: postgresql://ci:ci@localhost:5440/onecli
 
   unit-rust:
     name: Unit (Rust)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Check for changes
         id: changes
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         with:
           filters: |
             rust:
               - 'apps/gateway/**'
-              # The gateway's DB integration tests read these tables via raw SQL
-              # (not compile-checked), so a schema change must re-run them to
-              # catch drift.
+              # The gateway's DB tests read these tables through raw SQL.
               - 'packages/db/prisma/**'
-              # The gateway enforce tests read fixtures written by this seeder;
-              # a change to it must re-run them.
-              - 'packages/api/src/ee/testing/**'
-              # The Rust half of the TS↔Rust KMS envelope contract include_str!s
-              # this fixture; a change to it must re-run the contract tests.
-              - 'packages/api/src/ee/kms-envelope.fixture.json'
-              # The golden corpus + TS evaluator are byte-shared with two Rust
-              # consumers (corpus_test.rs, oss_parity_test.rs); a corpus-only
-              # change must re-run them or the count pins detonate on the next
-              # unrelated rust-touching PR.
+              # The enforce tests read fixtures this seeder writes.
+              - 'packages/api/src/testing/gateway-enforce-seed.ts'
+              # The corpus and TS evaluator are shared with two Rust tests.
               - 'packages/api/src/services/policy-translation/**'
               - '.github/workflows/ci.yml'
 
-      # The restored gateway target, the workspace test build on top of it,
-      # node_modules and the Postgres image can leave the stock runner
-      # almost no free disk, and a full disk kills the linker mid-build. The
-      # preinstalled toolchains nothing in this lane uses (~20 GB) go first,
-      # as in the e2e lane.
       - name: Free runner disk
         if: steps.changes.outputs.rust == 'true'
         run: |
@@ -216,20 +168,19 @@ jobs:
 
       - name: Setup Rust
         if: steps.changes.outputs.rust == 'true'
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
 
-      # pg_query (the database front door's SQL parser) runs bindgen over
-      # PostgreSQL's parser headers at build time, which loads libclang.
+      # pg_query runs bindgen over PostgreSQL's parser headers, which loads
+      # libclang.
       - name: Install libclang
         if: steps.changes.outputs.rust == 'true'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libclang-dev clang
 
-      # `shared-key` joins the cache family the ci-cache-seed workflow writes
-      # on every main merge — without it Swatinem keys per-job and a fresh
-      # PR starts cold (PR-written caches are invisible to other PRs).
       - name: Cache Rust
         if: steps.changes.outputs.rust == 'true'
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: apps/gateway -> target
           shared-key: gateway-debug
@@ -242,19 +193,12 @@ jobs:
         if: steps.changes.outputs.rust == 'true'
         run: pnpm --filter @onecli/gateway lint
 
-      # The workspace-key usage recheck (db.rs `user_can_manage_workspace`) and
-      # its licensed peers are exercised by DB integration tests that need a
-      # real Postgres. Integration-grade, but a UNIT concern: in-crate cargo
-      # tests against a throwaway database — not the E2E lane.
       - name: Start Postgres for gateway DB tests
         if: steps.changes.outputs.rust == 'true'
         run: |
           docker run -d --name gw-test-db \
             -e POSTGRES_USER=ci -e POSTGRES_PASSWORD=ci -e POSTGRES_DB=onecli \
             -p 5434:5432 postgres:18-alpine
-          # Probe over TCP (-h localhost), not the container's Unix socket: the
-          # image reports socket-ready during its init phase, before the TCP
-          # listener and the onecli DB exist — which would flake migrate deploy.
           for _ in $(seq 30); do
             docker exec gw-test-db pg_isready -h localhost -U ci -d onecli && break
             sleep 1
@@ -263,12 +207,9 @@ jobs:
         env:
           DATABASE_URL: postgresql://ci:ci@localhost:5434/onecli
 
-      # Seed the fixtures the EE enforce tests read
-      # (apps/gateway/crates/policy-engine/src/enforce_pg_test.rs). Type-safe via the
-      # generated @onecli/db client; runs against the same gw-test-db as the tests.
       - name: Seed gateway enforce fixtures
         if: steps.changes.outputs.rust == 'true'
-        run: pnpm --filter @onecli/api-server exec tsx ../../packages/api/src/ee/testing/gateway-enforce-seed.ts
+        run: pnpm --filter @onecli/api-server exec tsx ../../packages/api/src/testing/gateway-enforce-seed.ts
         env:
           DATABASE_URL: postgresql://ci:ci@localhost:5434/onecli
 
@@ -284,20 +225,17 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Check for changes
         id: changes
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         with:
           filters: |
             chart:
               - 'charts/**'
               # scripts/helm-chart.test.mjs pins the chart to these.
               - 'apps/web/src/proxy.ts'
-              - 'apps/runner/src/config.ts'
-              - 'apps/runner/src/backend/kubernetes/**'
-              - 'apps/channel-adapter/src/config.ts'
               - 'apps/api-server/src/app.ts'
               - 'docker/docker-compose.yml'
               - 'scripts/lib/secrets.mjs'
@@ -307,15 +245,17 @@ jobs:
 
       - name: Set up Helm
         if: steps.changes.outputs.chart == 'true'
-        uses: azure/setup-helm@v5
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v3.21.4
 
       - name: Set up kubeconform
         if: steps.changes.outputs.chart == 'true'
+        # Checked against the release's CHECKSUMS file before it is unpacked.
         run: |
-          curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz \
-            | tar xz -C /usr/local/bin kubeconform
+          curl -fsSL -o "$RUNNER_TEMP/kubeconform.tar.gz" https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz
+          echo "9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883  $RUNNER_TEMP/kubeconform.tar.gz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/kubeconform.tar.gz" -C /usr/local/bin kubeconform
 
       - name: Lint
         if: steps.changes.outputs.chart == 'true'
@@ -324,8 +264,6 @@ jobs:
             helm lint --strict charts/onecli -f "$values"
           done
 
-      # Every fixture renders and conforms to the Kubernetes 1.30 schemas
-      # (the chart's floor) and to the Gateway API HTTPRoute CRD.
       - name: Render + kubeconform
         if: steps.changes.outputs.chart == 'true'
         run: |
@@ -337,9 +275,6 @@ jobs:
                   -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
           done
 
-      # The cross-repo pins (page list, runner env, labels, RBAC, images) in
-      # scripts/helm-chart.test.mjs, with helm on PATH so its render-level
-      # cases run too. Also part of `pnpm check` through test:scripts.
       - name: Setup Node.js
         if: steps.changes.outputs.chart == 'true'
         uses: ./.github/actions/setup-node
@@ -348,60 +283,28 @@ jobs:
         if: steps.changes.outputs.chart == 'true'
         run: node --test scripts/helm-chart.test.mjs
 
-  # ── The ONE end-to-end check: the enterprise edition, real Postgres ────────
-  #
-  # Both black-box suites in one job against one Postgres and one Redis:
-  # gateway-e2e (the proxy wire surface — spawns the real binary per test) and
-  # hosted-e2e (the hosted-agents spine — real api-server child, real runner,
-  # real sandbox containers from the agent image). The default spawn env for
-  # every child is the enterprise edition; the unlicensed and cloud arms live
-  # INSIDE the suites as per-test env overrides, so this single check covers
-  # entitled, unlicensed, and cloud wire behavior without a second lane.
-  #
-  # Path-filtered — it is the most expensive check in this file — and
-  # explicitly timed out (a hung container wait must never ride the 6-hour
-  # default).
+  # The gateway binary, spawned per test against a cloned database. The job
+  # name stays the same so a branch rule that requires it still matches.
   e2e:
     name: E2E (enterprise)
     runs-on: ubuntu-latest
-    # Covers the cold path (no seeded cache — the gateway compile dominates);
-    # warm runs land well under half of this. A timeout kill must stay
-    # distinguishable from a hung container.
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Check for changes
         id: changes
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         with:
           filters: |
             e2e:
               - 'apps/gateway-e2e/**'
-              - 'apps/hosted-e2e/**'
               - 'apps/gateway/**'
-              - 'apps/runner/**'
-              - 'apps/sandbox-supervisor/**'
-              # Both suites lean on the API package: gateway-e2e seeds through
-              # its services, and the control plane IS half of hosted-e2e's
-              # subject (dispatch, doors, fences, the spawn-env contract, which
-              # apps/api-server serves as the spawned child).
-              - 'apps/api-server/**'
               - 'packages/api/**'
-              - 'packages/agent-protocol/**'
               - 'packages/db/prisma/**'
-              - 'docker/agent.Dockerfile'
-              - 'docker/agent-base.Dockerfile'
-              - 'docker/agent-entrypoint.sh'
               - '.github/workflows/ci.yml'
 
-      # The agent image pair holds the base three times on this runner (the
-      # builder's cache, the OCI layout, its re-import as a build context)
-      # beside the gateway's Rust target and node_modules, which can exhaust
-      # ubuntu-latest's ~14 GB free mid-build. The preinstalled toolchains
-      # nothing in this lane uses are ~10 GB; drop them first. `df` before
-      # and after keeps the margin visible.
       - name: Free runner disk
         if: steps.changes.outputs.e2e == 'true'
         run: |
@@ -415,107 +318,42 @@ jobs:
 
       - name: Setup Rust
         if: steps.changes.outputs.e2e == 'true'
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
 
-      # pg_query (the database front door's SQL parser) runs bindgen at build
-      # time, which loads libclang.
       - name: Install libclang
         if: steps.changes.outputs.e2e == 'true'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libclang-dev clang
 
-      # Same shared-key as the unit-rust job and the ci-cache-seed workflow,
-      # so this lane restores the seeded build instead of recompiling cold
-      # (~14 min, the job's dominant cost). Consume-only: the unit-rust job
-      # and the seeder own the writes.
       - name: Cache Rust
         if: steps.changes.outputs.e2e == 'true'
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: apps/gateway -> target
           shared-key: gateway-debug
           save-if: "false"
 
-      # Built as its own step so a compile failure reports as a compile
-      # failure, not an E2E failure. One edition-less binary — the runtime
-      # env in each suite's spawn selects behavior.
       - name: Build the gateway
         if: steps.changes.outputs.e2e == 'true'
         run: cargo build --manifest-path apps/gateway/Cargo.toml --bin onecli-gateway
 
-      - name: Set up Docker Buildx
-        if: steps.changes.outputs.e2e == 'true'
-        uses: docker/setup-buildx-action@v4
-
-      # The one image with a network download in its build (the vendored
-      # jcode runtime) — the gha cache is what keeps warm runs inside the
-      # timeout. Scope deliberately distinct from publish.yml's. Two images:
-      # the OS base first, then the app on top. The base is exported as an
-      # OCI layout and handed to the thin build as a named build context
-      # under the tag its Dockerfile defaults to: the docker-container
-      # builder resolves `FROM onecli-agent-base:local` against the registry,
-      # never the host daemon, so a `load`ed base is invisible to it (fails
-      # with "pull access denied").
-      - name: Build the agent base image
-        if: steps.changes.outputs.e2e == 'true'
-        id: agent-base
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: docker/agent-base.Dockerfile
-          outputs: type=oci,dest=${{ runner.temp }}/agent-base,tar=false
-          cache-from: type=gha,scope=ci-agent-base
-          cache-to: type=gha,mode=max,scope=ci-agent-base
-
-      - name: Build the agent image
-        if: steps.changes.outputs.e2e == 'true'
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: docker/agent.Dockerfile
-          build-contexts: |
-            onecli-agent-base:local=oci-layout://${{ runner.temp }}/agent-base@${{ steps.agent-base.outputs.digest }}
-          tags: onecli-agent:ci
-          load: true
-          cache-from: type=gha,scope=ci-agent
-          cache-to: type=gha,mode=max,scope=ci-agent
-
-      # One Postgres, two template databases (one per suite — their sweeps and
-      # clone prefixes are independent), one Redis for the licensed HA stores.
-      # max_connections is raised because every gateway-e2e test holds its own
-      # gateway pool (up to 5) plus a Prisma client, across parallel forks.
-      - name: Start Postgres and Redis
+      - name: Start Postgres
         if: steps.changes.outputs.e2e == 'true'
         run: |
           docker run -d --name e2e-postgres \
             -e POSTGRES_USER=ci -e POSTGRES_PASSWORD=ci -e POSTGRES_DB=postgres \
             -p 5434:5432 postgres:18-alpine -c max_connections=200
-          docker run -d --name e2e-redis -p 6379:6379 redis:7-alpine
-          # Probe over TCP (-h localhost), not the container's Unix socket: the
-          # image reports socket-ready during its init phase, before the TCP
-          # listener exists — which would flake the CREATE DATABASE below.
           for _ in $(seq 30); do
             docker exec e2e-postgres pg_isready -h localhost -U ci -d postgres && break
             sleep 1
           done
           docker exec e2e-postgres psql -U ci -d postgres -v ON_ERROR_STOP=1 \
-            -c 'CREATE DATABASE onecli_e2e_template' \
-            -c 'CREATE DATABASE onecli_he2e_template'
+            -c 'CREATE DATABASE onecli_e2e_template'
           DATABASE_URL=postgresql://ci:ci@127.0.0.1:5434/onecli_e2e_template \
             pnpm --filter @onecli/db exec prisma migrate deploy
-          DATABASE_URL=postgresql://ci:ci@127.0.0.1:5434/onecli_he2e_template \
-            pnpm --filter @onecli/db exec prisma migrate deploy
-          # Assert rather than hope: a Redis probe that only times out would
-          # resurface later as an unrelated-looking gateway boot failure.
-          for _ in $(seq 30); do
-            docker exec e2e-redis redis-cli ping 2>/dev/null | grep -q PONG && break
-            sleep 1
-          done
-          docker exec e2e-redis redis-cli ping | grep -q PONG
 
-      # Spawns the REAL binary per test (enterprise edition in the spawn env)
-      # against a freshly cloned database and a real Redis. 127.0.0.1, never
-      # localhost: Node 17+ resolves localhost with verbatim DNS ordering and
-      # can answer ::1 first.
+      # 127.0.0.1, never localhost: Node can resolve localhost to ::1 first.
       - name: Gateway E2E
         if: steps.changes.outputs.e2e == 'true'
         run: pnpm --filter @onecli/gateway-e2e test:e2e:no-build
@@ -523,28 +361,3 @@ jobs:
           GATEWAY_E2E_BIN: ${{ github.workspace }}/apps/gateway/target/debug/onecli-gateway
           E2E_ADMIN_DATABASE_URL: postgresql://ci:ci@127.0.0.1:5434/postgres
           E2E_TEMPLATE_DB: onecli_e2e_template
-          E2E_REDIS_HOST: 127.0.0.1
-          E2E_REDIS_PORT: "6379"
-
-      # The hosted-agents spine on the same infrastructure: real api-server
-      # child, real runner, real sandbox containers. Runs after gateway-e2e so
-      # a proxy-surface failure is never misattributed to the hosted path.
-      #
-      # The in-sandbox scenarios reach the stub upstream by NAME: inside a
-      # container 127.0.0.1 is the container's own loopback, exempt from the
-      # proxy, so only a hostname travels to the gateway, which resolves it on
-      # the runner. One hosts line is that resolution (the suite verifies it).
-      - name: Map the hosted E2E stub upstream
-        if: steps.changes.outputs.e2e == 'true'
-        run: echo "127.0.0.1 upstream.e2e.test" | sudo tee -a /etc/hosts
-
-      - name: Hosted E2E
-        if: steps.changes.outputs.e2e == 'true'
-        run: pnpm --filter @onecli/hosted-e2e test:e2e:no-build
-        env:
-          E2E_ADMIN_DATABASE_URL: postgresql://ci:ci@127.0.0.1:5434/postgres
-          E2E_TEMPLATE_DB: onecli_he2e_template
-          E2E_GATEWAY_BIN: ${{ github.workspace }}/apps/gateway/target/debug/onecli-gateway
-          E2E_AGENT_IMAGE: onecli-agent:ci
-          E2E_REDIS_HOST: 127.0.0.1
-          E2E_REDIS_PORT: "6379"

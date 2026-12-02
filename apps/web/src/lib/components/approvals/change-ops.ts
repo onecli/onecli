@@ -1,7 +1,7 @@
 import type { ShownOp } from "@onecli/api/lib/record-change";
 
-/** The web's color per kind of change (the words and order are shared with
- *  Slack, in `@onecli/api/lib/record-change`). Color is never the only cue
+/** The web's color per kind of change (the words and order are shared, in
+ *  `@onecli/api/lib/record-change`). Color is never the only cue
  *  (WCAG 1.4.1): every cell also says it in words. */
 export const CHANGE_COLORS: Record<ShownOp, { dot: string; cell: string }> = {
   clear: {

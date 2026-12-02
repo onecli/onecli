@@ -46,7 +46,7 @@ export default function GlobalError({
             style={{
               padding: "8px 16px",
               fontSize: "14px",
-              borderRadius: "6px",
+              borderRadius: 0,
               border: "1px solid #ddd",
               background: "#fff",
               cursor: "pointer",

@@ -14,32 +14,79 @@ vi.mock("../middleware/auth", () => ({
       c: { set: (k: string, v: unknown) => void },
       next: () => Promise<void>,
     ) => {
-      c.set("auth", { userId: "u1", workspaceId: "w1", organizationId: "o1" });
+      c.set("auth", {
+        userId: "u1",
+        userEmail: "u1@example.test",
+        organizationId: "o1",
+        scope: "session",
+      });
       return next();
     },
-  requireWorkspaceId: () => "w1",
 }));
 
-const apiKeyFindFirst = vi.hoisted(() =>
-  vi.fn(async () => ({ key: `oc_${"a".repeat(64)}` })),
+const fresh = vi.hoisted(() => ({ ok: true }));
+vi.mock("../lib/recent-sign-in", () => ({
+  requireRecentSignIn: async () =>
+    fresh.ok
+      ? { ok: true }
+      : { ok: false, reason: "reauthentication_required" },
+}));
+
+vi.mock("@onecli/db", () => ({ db: {} }));
+
+// The server's pepper, on unless a test turns it off (the confirm route
+// reads only this check, so the real hashing is never reached here).
+const pepper = vi.hoisted(() => ({ on: true }));
+vi.mock("../lib/credentials", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../lib/credentials")>();
+  return { ...real, canHashCredentials: () => pepper.on };
+});
+
+vi.mock("../services/audit-service", () => ({
+  AUDIT_ACTIONS: { CREATE: "create" },
+  AUDIT_SERVICES: { API_KEY: "api-key" },
+  AUDIT_SOURCE: { API: "api" },
+  recordAuditEvent: vi.fn(async () => {}),
+  withAuditTx: async (
+    op: (tx: unknown) => Promise<unknown>,
+    params: (r: unknown) => unknown,
+  ) => {
+    const result = await op(undefined);
+    params(result);
+    return result;
+  },
+}));
+
+const confirmCliAuthSession = vi.hoisted(() =>
+  vi.fn(async () => ({ id: "k1", name: "onecli login on a terminal" })),
 );
-vi.mock("@onecli/db", () => ({
-  db: { apiKey: { findFirst: apiKeyFindFirst } },
-}));
-
+const createCliAuthSession = vi.hoisted(() =>
+  vi.fn<
+    (
+      url: string,
+      kind?: string | null,
+    ) => Promise<{ code: string; auth_url: string }>
+  >(async () => ({
+    code: "c",
+    auth_url: "u",
+  })),
+);
+const isCliAuthSessionConfirmedBy = vi.hoisted(() => vi.fn(async () => false));
 vi.mock("../services/cli-auth-service", () => ({
-  createCliAuthSession: vi.fn(async () => ({ code: "c", auth_url: "u" })),
+  createCliAuthSession,
   pollCliAuthSession: vi.fn(async () => ({ status: "pending" })),
-  confirmCliAuthSession: vi.fn(async () => ({ ok: true })),
+  confirmCliAuthSession,
+  isCliAuthSessionConfirmedBy,
 }));
 vi.mock("../services/onboarding-service", () => ({
   markOnboardingCompleteForUser: vi.fn(async () => {}),
 }));
-vi.mock("../ee/services/workspace-service", () => ({
+vi.mock("../services/workspace-service", () => ({
   getUserOrgsWithWorkspaces: vi.fn(async () => []),
 }));
 
 const { cliAuthRoutes } = await import("./cli-auth");
+const { ServiceError } = await import("../services/errors");
 
 const RESOLVER_ENV = [
   "ONECLI_EXTERNAL_URL",
@@ -73,8 +120,26 @@ const confirm = (origin?: string) =>
   });
 
 describe("POST /confirm — origin gate", () => {
-  beforeEach(() => apiKeyFindFirst.mockClear());
+  beforeEach(() => {
+    confirmCliAuthSession.mockClear();
+    fresh.ok = true;
+    pepper.on = true;
+  });
   afterEach(() => vi.unstubAllEnvs());
+
+  it("answers 503 naming the setting when the server cannot hash keys, and makes no key", async () => {
+    pin();
+    pepper.on = false;
+    const res = await confirm();
+    expect(res.status).toBe(503);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toContain("CREDENTIAL_PEPPER_SECRET");
+    expect(confirmCliAuthSession).not.toHaveBeenCalled();
+    // Negative control: the same call with the pepper set confirms.
+    pepper.on = true;
+    expect((await confirm()).status).toBe(200);
+    expect(confirmCliAuthSession).toHaveBeenCalledTimes(1);
+  });
 
   it("passes with no Origin header (the CLI itself)", async () => {
     pin();
@@ -128,5 +193,101 @@ describe("POST /confirm — origin gate", () => {
   it("keeps the trust-all branch off in production", async () => {
     pin({ DEV_TRUST_ANY_AUTH_ORIGIN: "1", NODE_ENV: "production" });
     expect((await confirm("https://anything.example")).status).toBe(403);
+  });
+});
+
+describe("POST /confirm makes a key", () => {
+  beforeEach(() => {
+    confirmCliAuthSession.mockClear();
+    fresh.ok = true;
+    pin();
+  });
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("makes the key in the session's organization, with no workspace", async () => {
+    expect((await confirm()).status).toBe(200);
+    expect(confirmCliAuthSession).toHaveBeenCalledWith(
+      { code: "code-1", organizationId: "o1", userId: "u1" },
+      // The transaction client `withAuditTx` passes (none in this mock).
+      undefined,
+    );
+  });
+
+  it("needs a recent sign-in", async () => {
+    fresh.ok = false;
+    const res = await confirm();
+    expect(res.status).toBe(403);
+    expect(await res.json()).toMatchObject({
+      error: { code: "reauthentication_required" },
+    });
+    expect(confirmCliAuthSession).not.toHaveBeenCalled();
+  });
+
+  it("refuses a body with no code", async () => {
+    const res = await cliAuthRoutes().request("/confirm", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(res.status).toBe(400);
+    expect(confirmCliAuthSession).not.toHaveBeenCalled();
+  });
+
+  it("answers a second Confirm by the same person as the same success", async () => {
+    confirmCliAuthSession.mockRejectedValueOnce(
+      new ServiceError("CONFLICT", "Session already confirmed"),
+    );
+    isCliAuthSessionConfirmedBy.mockResolvedValueOnce(true);
+    const res = await confirm();
+    expect(res.status).toBe(200);
+    expect(isCliAuthSessionConfirmedBy).toHaveBeenCalledWith({
+      code: "code-1",
+      organizationId: "o1",
+      userId: "u1",
+    });
+  });
+
+  it("keeps any other conflict a refusal, as too many login keys", async () => {
+    confirmCliAuthSession.mockRejectedValueOnce(
+      new ServiceError(
+        "CONFLICT",
+        "Too many onecli login keys. Revoke some, then try again.",
+      ),
+    );
+    const res = await confirm();
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({
+      error: "Too many onecli login keys. Revoke some, then try again.",
+    });
+  });
+});
+
+describe("POST /session: which agent signs in", () => {
+  beforeEach(() => createCliAuthSession.mockClear());
+  const start = (body?: string) =>
+    cliAuthRoutes().request("/session", {
+      method: "POST",
+      headers: body ? { "content-type": "application/json" } : {},
+      body,
+    });
+
+  it("keeps the kind the CLI sends", async () => {
+    expect((await start('{"kind":"claude"}')).status).toBe(200);
+    expect(createCliAuthSession.mock.calls[0]?.[1]).toBe("claude");
+  });
+
+  it("works with no body, as an older CLI sends", async () => {
+    expect((await start()).status).toBe(200);
+    expect(createCliAuthSession.mock.calls[0]?.[1]).toBeNull();
+  });
+
+  it("drops an odd kind instead of refusing the sign-in", async () => {
+    expect((await start('{"kind":"Claude Code; rm -rf"}')).status).toBe(200);
+    expect(createCliAuthSession.mock.calls[0]?.[1]).toBeNull();
+  });
+
+  it("takes the kinds the CLI's own check passes, dots and underscores too", async () => {
+    expect((await start('{"kind":"my_agent.v2"}')).status).toBe(200);
+    expect(createCliAuthSession.mock.calls[0]?.[1]).toBe("my_agent.v2");
   });
 });

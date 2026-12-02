@@ -12,12 +12,8 @@ const HELP = `pnpm run setup: install and start OneCLI on this machine
 
 Interactive by default. Flags for scripted runs:
   --yes               accept every default, ask nothing (required off-TTY)
-  --upgrade           pull the newest images (agent sandbox image included) and
-                      restart running agents onto them; keep them with
-                      ONECLI_KEEP_SANDBOXES=1
+  --upgrade           pull the newest images and restart the stack onto them
   --mode=<m>          compose (published images) | source (build from this checkout)
-  --no-runner         leave hosted agents off (no COMPOSE_PROFILES=runner)
-  --channel-adapter   also enable the Slack channel adapter profile
   --external-url=<u>  the URL people open OneCLI at; every other address
                       derives from it (http means ports; https means a proxy)
   --bind=<host>       bind address for published ports (default: detected, never 0.0.0.0 by default)
@@ -38,8 +34,6 @@ try {
       yes: { type: "boolean", default: false },
       upgrade: { type: "boolean", default: false },
       mode: { type: "string" },
-      "no-runner": { type: "boolean", default: false },
-      "channel-adapter": { type: "boolean", default: false },
       "external-url": { type: "string" },
       bind: { type: "string" },
       help: { type: "boolean", short: "h", default: false },
@@ -58,7 +52,7 @@ if (values.mode && !["compose", "source"].includes(values.mode))
   fail(`--mode must be compose or source (got "${values.mode}")\n\n${HELP}`);
 if ((!process.stdout.isTTY || !process.stdin.isTTY) && !values.yes)
   fail(
-    "No terminal to ask questions in. Pass --yes (plus --mode/--no-runner as needed) for a scripted run.",
+    "No terminal to ask questions in. Pass --yes (plus --mode as needed) for a scripted run.",
   );
 
 process.on("SIGINT", () => process.exit(130));
@@ -86,8 +80,6 @@ try {
     yes: values.yes,
     upgrade: values.upgrade,
     mode: values.mode,
-    noRunner: values["no-runner"],
-    channelAdapter: values["channel-adapter"],
     externalUrl: values["external-url"],
     bind: values.bind,
   });

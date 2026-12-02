@@ -1,20 +1,24 @@
 import {
   Activity,
+  Blocks,
   BookOpen,
+  Bot,
   Boxes,
-  CalendarClock,
+  Building2,
+  ChartColumn,
+  CircleHelp,
   CreditCard,
   Ellipsis,
-  FlaskConical,
   FolderOpen,
-  Globe,
-  MessageSquare,
-  MessagesSquare,
+  KeyRound,
+  LayoutGrid,
+  ListChecks,
+  Lock,
+  LogIn,
   Plug,
   Settings,
-  Sparkles,
   Users,
-  Webhook,
+  UsersRound,
   type LucideIcon,
 } from "lucide-react";
 import type { IconLoop, LoopFrame, LoopTrack } from "./nav-icon-loop";
@@ -76,85 +80,6 @@ const squash = (
     { at: 1, scale: 1 },
   ],
 });
-
-/** A part pressed in and let back out, from `origin`: the twinkle of a
- *  star, a bubble taking its turn to speak. `pop` is how far past rest it
- *  springs on the way back (1 for none). */
-const pulse = (
-  part: number,
-  origin: readonly [number, number],
-  at: (frame: number) => number,
-  [start, low, high, end]: readonly [number, number, number, number],
-  depth: number,
-  pop = 1,
-): LoopTrack => ({
-  part,
-  origin,
-  frames: [
-    { at: 0, scale: 1 },
-    { at: at(start), scale: 1, ease: EASE.squashIn },
-    { at: at(low), scale: depth, ease: EASE.out },
-    { at: at(high), scale: pop, ease: EASE.inOut },
-    { at: at(end), scale: 1 },
-    { at: 1, scale: 1 },
-  ],
-});
-
-/** Chat: a small squash from the tail, then typing dots pop in one by one,
- *  breathe, and pop out. */
-const chat = (() => {
-  const { duration, at } = timeline(42);
-  const dot = (i: number): LoopTrack => {
-    const s = 4 + i * 3;
-    return {
-      part: 1 + i,
-      origin: [8 + i * 4, 11],
-      frames: [
-        { at: 0, scale: 0, opacity: 0 },
-        { at: at(s), scale: 0, opacity: 0, ease: EASE.pop },
-        { at: at(s + 6), scale: 1, opacity: 1, ease: EASE.inOut },
-        { at: at(s + 12), scale: 1, opacity: 0.35, ease: EASE.inOut },
-        { at: at(s + 18), scale: 1, opacity: 1, ease: EASE.in },
-        { at: at(s + 24), scale: 0, opacity: 0 },
-        { at: 1, scale: 0, opacity: 0 },
-      ],
-    };
-  };
-  return {
-    duration,
-    extras: [
-      ["path", { d: "M8 11h.01", opacity: "0" }],
-      ["path", { d: "M12 11h.01", opacity: "0" }],
-      ["path", { d: "M16 11h.01", opacity: "0" }],
-    ],
-    tracks: [squash(at, [6, 22], 0.92, [2, 22]), dot(0), dot(1), dot(2)],
-  } satisfies IconLoop;
-})();
-
-/**
- * Knowledge: the book dips, and its spine wipes away and draws back down
- * from the top, like a bookmark slipping in.
- */
-const knowledge = (() => {
-  const { duration, at } = timeline(45);
-  return {
-    duration,
-    tracks: [
-      squash(at, [6, 24], 0.94, [12, 21]),
-      {
-        part: 0,
-        frames: [
-          { at: 0, draw: [0, 1] },
-          { at: at(3), draw: [0, 1], ease: EASE.in },
-          { at: at(11), draw: [1, 1] },
-          { at: at(11), draw: [0, 0], ease: EASE.out },
-          { at: at(26), draw: [0, 1] },
-          { at: 1, draw: [0, 1] },
-        ],
-      },
-    ],
-  } satisfies IconLoop;
-})();
 
 /** Apps: the plug draws back, pushes in, and eases out again; its cord pays
  *  out and reels in with it, a drawn stretch of a longer twin so its weight
@@ -224,7 +149,7 @@ const apps = (() => {
   } satisfies IconLoop;
 })();
 
-/** Contacts: a squash; the person behind slips out and back in from the
+/** Contacts / Members: a squash; the person behind slips out and back in from the
  *  other side while the one in front nods. */
 const contacts = (() => {
   const { duration, at } = timeline(48);
@@ -255,40 +180,6 @@ const contacts = (() => {
           { at: 1, translate: [0, 0] },
         ],
       },
-    ],
-  } satisfies IconLoop;
-})();
-
-/** Schedules: the clock's hands sweep one full turn while the calendar's
- *  rings hop, like an alarm. */
-const schedules = (() => {
-  const { duration, at } = timeline(48);
-  const ring = (part: number, start: number): LoopTrack => ({
-    part,
-    frames: [
-      { at: 0, translate: [0, 0] },
-      { at: at(start), translate: [0, 0], ease: EASE.out },
-      { at: at(start + 5), translate: [0, -1], ease: EASE.inOut },
-      { at: at(start + 12), translate: [0, 0] },
-      { at: 1, translate: [0, 0] },
-    ],
-  });
-  return {
-    duration,
-    tracks: [
-      squash(at, [6, 22], 0.94, [12, 22]),
-      {
-        part: 0,
-        origin: [16, 16],
-        frames: [
-          { at: 0, rotate: 0 },
-          { at: at(2), rotate: 0, ease: EASE.turn },
-          { at: at(38), rotate: 360 },
-          { at: 1, rotate: 360 },
-        ],
-      },
-      ring(4, 3),
-      ring(1, 6),
     ],
   } satisfies IconLoop;
 })();
@@ -338,185 +229,6 @@ const activity = (() => {
           { at: at(17), draw: [0.94, 1], opacity: 1, ease: EASE.out },
           { at: at(37), draw: [0, 1], opacity: 1 },
           { at: 1, draw: [0, 1], opacity: 1 },
-        ],
-      },
-    ],
-  } satisfies IconLoop;
-})();
-
-/** Evals: the flask rocks and settles, its liquid sloshes against it, and
- *  two bubbles rise. */
-const evals = (() => {
-  const { duration, at } = timeline(50);
-  const bubble = (
-    part: number,
-    start: number,
-    from: readonly [number, number],
-    rise: number,
-  ): LoopTrack => ({
-    part,
-    origin: from,
-    frames: [
-      { at: 0, translate: [0, 0], scale: 0, opacity: 0 },
-      {
-        at: at(start),
-        translate: [0, 0],
-        scale: 0,
-        opacity: 0,
-        ease: EASE.pop,
-      },
-      {
-        at: at(start + 5),
-        translate: [0, -2],
-        scale: 1,
-        opacity: 1,
-        ease: "linear",
-      },
-      {
-        at: at(start + 16),
-        translate: [0, -rise],
-        scale: 1,
-        opacity: 1,
-        ease: EASE.in,
-      },
-      {
-        at: at(start + 22),
-        translate: [0, -rise - 2.5],
-        scale: 0.4,
-        opacity: 0,
-      },
-      // Gone, it drops back home unseen, so a replay starts where it ends.
-      { at: at(start + 23), translate: [0, 0], scale: 0, opacity: 0 },
-      { at: 1, translate: [0, 0], scale: 0, opacity: 0 },
-    ],
-  });
-  const rock = (
-    part: LoopTrack["part"],
-    origin: readonly [number, number],
-    keys: readonly (readonly [number, number])[],
-  ): LoopTrack => ({
-    part,
-    origin,
-    frames: [
-      { at: 0, rotate: 0, ease: EASE.inOut },
-      ...keys.map(
-        ([frame, deg]): LoopFrame => ({
-          at: at(frame),
-          rotate: deg,
-          ease: EASE.inOut,
-        }),
-      ),
-      { at: 1, rotate: 0 },
-    ],
-  });
-  return {
-    duration,
-    extras: [
-      ["path", { d: "M10.6 18.6h.01", opacity: "0" }],
-      ["path", { d: "M13.4 19.2h.01", opacity: "0" }],
-    ],
-    tracks: [
-      rock(
-        "svg",
-        [12, 22],
-        [
-          [9, -8],
-          [19, 5],
-          [28, -2],
-          [38, 0],
-        ],
-      ),
-      rock(
-        1,
-        [12, 15],
-        [
-          [11, 7],
-          [21, -5],
-          [31, 2],
-          [41, 0],
-        ],
-      ),
-      bubble(3, 8, [10.6, 18.6], 6),
-      bubble(4, 14, [13.4, 19.2], 7),
-    ],
-  } satisfies IconLoop;
-})();
-
-/** Webhooks: the hook squeezes and turns a little while a signal runs round
- *  it: each arm unwinds into its loop and winds back out, one after
- *  another, so at most one arm is ever away. */
-const webhooks = (() => {
-  const { duration, at } = timeline(48);
-  const arm = (part: number, start: number): LoopTrack => ({
-    part,
-    frames: [
-      { at: 0, draw: [0, 1] },
-      { at: at(start), draw: [0, 1], ease: EASE.in },
-      { at: at(start + 8), draw: [1, 1] },
-      { at: at(start + 8), draw: [0, 0], ease: EASE.out },
-      { at: at(start + 20), draw: [0, 1] },
-      { at: 1, draw: [0, 1] },
-    ],
-  });
-  return {
-    duration,
-    tracks: [
-      {
-        part: "svg",
-        frames: [
-          { at: 0, scale: 1, rotate: 0, ease: EASE.squashIn },
-          { at: at(10), scale: 0.92, rotate: -10, ease: EASE.settle },
-          { at: at(36), scale: 1, rotate: 0 },
-          { at: 1, scale: 1, rotate: 0 },
-        ],
-      },
-      arm(1, 2),
-      arm(2, 9),
-      arm(0, 16),
-    ],
-  } satisfies IconLoop;
-})();
-
-/**
- * Ports: the globe dips and rocks on its axis while its meridians wind out
- * and back in, and the equator sweeps across after them, a signal going
- * round the world.
- */
-const ports = (() => {
-  const { duration, at } = timeline(54);
-  return {
-    duration,
-    tracks: [
-      {
-        part: "svg",
-        frames: [
-          { at: 0, scale: 1, rotate: 0, ease: EASE.squashIn },
-          { at: at(8), scale: 0.92, rotate: -14, ease: EASE.settle },
-          { at: at(30), scale: 1, rotate: 4, ease: EASE.inOut },
-          { at: at(42), scale: 1, rotate: 0 },
-          { at: 1, scale: 1, rotate: 0 },
-        ],
-      },
-      {
-        part: 1,
-        frames: [
-          { at: 0, draw: [0, 1] },
-          { at: at(3), draw: [0, 1], ease: EASE.in },
-          { at: at(13), draw: [1, 1] },
-          { at: at(13), draw: [0, 0], ease: EASE.out },
-          { at: at(33), draw: [0, 1] },
-          { at: 1, draw: [0, 1] },
-        ],
-      },
-      {
-        part: 2,
-        frames: [
-          { at: 0, draw: [0, 1] },
-          { at: at(9), draw: [0, 1], ease: EASE.in },
-          { at: at(17), draw: [1, 1] },
-          { at: at(17), draw: [0, 0], ease: EASE.out },
-          { at: at(34), draw: [0, 1] },
-          { at: 1, draw: [0, 1] },
         ],
       },
     ],
@@ -586,57 +298,6 @@ const workspaces = (() => {
   } satisfies IconLoop;
 })();
 
-/** Channels: the two bubbles take turns, one speaks and the other
- *  answers, each pressed in from its own tail. */
-const channels = (() => {
-  const { duration, at } = timeline(42);
-  return {
-    duration,
-    tracks: [
-      pulse(0, [3, 14], at, [2, 8, 16, 22], 0.84, 1.04),
-      pulse(1, [21, 20], at, [13, 19, 27, 33], 0.84, 1.04),
-    ],
-  } satisfies IconLoop;
-})();
-
-/** Skills: the big sparkle twists and twinkles, then the small cross and
- *  the dot twinkle after it, one by one. */
-const skills = (() => {
-  const { duration, at } = timeline(45);
-  const twinkle = (
-    part: number,
-    origin: readonly [number, number],
-    start: number,
-  ): LoopTrack => ({
-    part,
-    origin,
-    frames: [
-      { at: 0, scale: 1 },
-      { at: at(start), scale: 1, ease: EASE.in },
-      { at: at(start + 5), scale: 0.2, ease: EASE.pop },
-      { at: at(start + 13), scale: 1 },
-      { at: 1, scale: 1 },
-    ],
-  });
-  return {
-    duration,
-    tracks: [
-      {
-        part: 0,
-        frames: [
-          { at: 0, scale: 1, rotate: 0, ease: EASE.squashIn },
-          { at: at(7), scale: 0.78, rotate: -24, ease: EASE.settle },
-          { at: at(26), scale: 1, rotate: 0 },
-          { at: 1, scale: 1, rotate: 0 },
-        ],
-      },
-      twinkle(1, [20, 4], 8),
-      twinkle(2, [20, 4], 8),
-      twinkle(3, [4, 20], 15),
-    ],
-  } satisfies IconLoop;
-})();
-
 /** Groups: the top box lifts off the stack and is set back down, and the
  *  boxes under it take the weight. */
 const groups = (() => {
@@ -667,9 +328,9 @@ const groups = (() => {
   } satisfies IconLoop;
 })();
 
-/** Billing: the card is swiped, a pull back and a push through with a
+/** Card: the card is swiped, a pull back and a push through with a
  *  tilt, and its stripe reads across from the left as it goes. */
-const billing = (() => {
+const card = (() => {
   const { duration, at } = timeline(45);
   const swipe = (part: number): LoopTrack => ({
     part,
@@ -712,26 +373,334 @@ const billing = (() => {
   } satisfies IconLoop;
 })();
 
+/** Overview: the four tiles dip and pop back one after another, round the
+ *  grid from the top left. */
+const overview = (() => {
+  const { duration, at } = timeline(42);
+  const tile = (
+    part: number,
+    origin: readonly [number, number],
+    start: number,
+  ): LoopTrack => ({
+    part,
+    origin,
+    frames: [
+      { at: 0, scale: 1 },
+      { at: at(start), scale: 1, ease: EASE.in },
+      { at: at(start + 5), scale: 0.6, ease: EASE.pop },
+      { at: at(start + 14), scale: 1 },
+      { at: 1, scale: 1 },
+    ],
+  });
+  // Lucide draws the tiles top left, top right, bottom right, bottom left.
+  return {
+    duration,
+    tracks: [
+      tile(0, [6.5, 6.5], 1),
+      tile(1, [17.5, 6.5], 5),
+      tile(2, [17.5, 17.5], 9),
+      tile(3, [6.5, 17.5], 13),
+    ],
+  } satisfies IconLoop;
+})();
+
+/** Vaults: the shackle lifts open and snaps shut, and the body takes the
+ *  click with a squash. */
+const vaults = (() => {
+  const { duration, at } = timeline(42);
+  return {
+    duration,
+    tracks: [
+      {
+        part: 1,
+        frames: [
+          { at: 0, translate: [0, 0] },
+          { at: at(2), translate: [0, 0], ease: EASE.out },
+          { at: at(10), translate: [0, -2.5], ease: EASE.inOut },
+          { at: at(15), translate: [0, -2.5], ease: EASE.in },
+          { at: at(19), translate: [0, 0] },
+          { at: 1, translate: [0, 0] },
+        ],
+      },
+      squash(at, [22, 38], 0.9, [12, 22], 18),
+    ],
+  } satisfies IconLoop;
+})();
+
+/** Agents: the antenna waves, the robot nods with a squash, and it blinks
+ *  both eyes as it settles. */
+const agents = (() => {
+  const { duration, at } = timeline(42);
+  // An eye is a short upright stroke: a blink draws it in to its middle,
+  // where its round caps leave a dot, then out again.
+  const blink = (part: number): LoopTrack => ({
+    part,
+    frames: [
+      { at: 0, draw: [0, 1] },
+      { at: at(24), draw: [0, 1], ease: EASE.in },
+      { at: at(27), draw: [0.45, 0.55], ease: EASE.out },
+      { at: at(31), draw: [0, 1] },
+      { at: 1, draw: [0, 1] },
+    ],
+  });
+  // Lucide draws the antenna, the head, the two ears, then the right eye
+  // and the left.
+  return {
+    duration,
+    tracks: [
+      {
+        part: 0,
+        origin: [12, 8],
+        frames: [
+          { at: 0, rotate: 0 },
+          { at: at(2), rotate: 0, ease: EASE.inOut },
+          { at: at(8), rotate: -16, ease: EASE.inOut },
+          { at: at(14), rotate: 12, ease: EASE.inOut },
+          { at: at(19), rotate: -6, ease: EASE.inOut },
+          { at: at(24), rotate: 0 },
+          { at: 1, rotate: 0 },
+        ],
+      },
+      squash(at, [6, 20], 0.9, [12, 20]),
+      blink(4),
+      blink(5),
+    ],
+  } satisfies IconLoop;
+})();
+
+/** Usage: the bars drop away and grow back from the axis, short to tall. */
+const usage = (() => {
+  const { duration, at } = timeline(45);
+  // Each bar is drawn from its foot up, so its stretch from 0 is its height.
+  const bar = (part: number, start: number): LoopTrack => ({
+    part,
+    frames: [
+      { at: 0, draw: [0, 1] },
+      { at: at(start), draw: [0, 1], ease: EASE.in },
+      { at: at(start + 6), draw: [0, 0] },
+      { at: at(start + 9), draw: [0, 0], ease: EASE.pop },
+      { at: at(start + 22), draw: [0, 1] },
+      { at: 1, draw: [0, 1] },
+    ],
+  });
+  // Lucide draws the axis, then the bars right, middle (the tallest) and
+  // left (the shortest).
+  return {
+    duration,
+    tracks: [bar(3, 1), bar(1, 4), bar(2, 7)],
+  } satisfies IconLoop;
+})();
+
+/** Docs: the book settles open with a squash, and its spine is drawn down
+ *  from the top. */
+const docs = (() => {
+  const { duration, at } = timeline(42);
+  return {
+    duration,
+    tracks: [
+      squash(at, [8, 26], 0.9, [12, 21]),
+      {
+        part: 0,
+        frames: [
+          { at: 0, draw: [0, 1] },
+          { at: at(4), draw: [0, 1], ease: EASE.in },
+          { at: at(9), draw: [0, 0] },
+          { at: at(11), draw: [0, 0], ease: EASE.out },
+          { at: at(28), draw: [0, 1] },
+          { at: 1, draw: [0, 1] },
+        ],
+      },
+    ],
+  } satisfies IconLoop;
+})();
+
+/** Help: the circle tilts its head, left then right, and the dot under the
+ *  question hops. */
+const help = (() => {
+  const { duration, at } = timeline(42);
+  return {
+    duration,
+    tracks: [
+      {
+        part: "svg",
+        frames: [
+          { at: 0, rotate: 0, ease: EASE.inOut },
+          { at: at(8), rotate: -14, ease: EASE.inOut },
+          { at: at(18), rotate: 10, ease: EASE.settle },
+          { at: at(32), rotate: 0 },
+          { at: 1, rotate: 0 },
+        ],
+      },
+      {
+        part: 2,
+        frames: [
+          { at: 0, translate: [0, 0] },
+          { at: at(14), translate: [0, 0], ease: EASE.out },
+          { at: at(20), translate: [0, -2], ease: EASE.in },
+          { at: at(26), translate: [0, 0] },
+          { at: 1, translate: [0, 0] },
+        ],
+      },
+    ],
+  } satisfies IconLoop;
+})();
+
+/** Org general: the windows light up floor by floor, and the door takes a
+ *  small squash. */
+const org = (() => {
+  const { duration, at } = timeline(42);
+  const light = (part: number, start: number): LoopTrack => ({
+    part,
+    frames: [
+      { at: 0, draw: [0, 1] },
+      { at: at(start), draw: [0, 1], ease: EASE.in },
+      { at: at(start + 5), draw: [0.5, 0.5] },
+      { at: at(start + 7), draw: [0.5, 0.5], ease: EASE.out },
+      { at: at(start + 16), draw: [0, 1] },
+      { at: 1, draw: [0, 1] },
+    ],
+  });
+  return {
+    duration,
+    tracks: [light(1, 2), light(0, 6), squash(at, [10, 26], 0.92, [12, 21], 2)],
+  } satisfies IconLoop;
+})();
+
+/** Groups (people): the one behind steps out and back while the front
+ *  one nods. */
+const people = (() => {
+  const { duration, at } = timeline(42);
+  return {
+    duration,
+    tracks: [
+      {
+        part: 2,
+        frames: [
+          { at: 0, translate: [0, 0], opacity: 1 },
+          { at: at(2), translate: [0, 0], opacity: 1, ease: EASE.in },
+          { at: at(10), translate: [2.5, 0], opacity: 0 },
+          { at: at(12), translate: [2.5, 0], opacity: 0, ease: EASE.out },
+          { at: at(26), translate: [0, 0], opacity: 1 },
+          { at: 1, translate: [0, 0], opacity: 1 },
+        ],
+      },
+      {
+        part: 1,
+        frames: [
+          { at: 0, translate: [0, 0] },
+          { at: at(8), translate: [0, 0], ease: EASE.out },
+          { at: at(15), translate: [0, -1.4], ease: EASE.inOut },
+          { at: at(26), translate: [0, 0] },
+          { at: 1, translate: [0, 0] },
+        ],
+      },
+    ],
+  } satisfies IconLoop;
+})();
+
+/** Sign-in: the arrow pushes through the door and comes back out. */
+const signIn = (() => {
+  const { duration, at } = timeline(39);
+  const push = (part: number): LoopTrack => ({
+    part,
+    frames: [
+      { at: 0, translate: [0, 0] },
+      { at: at(2), translate: [0, 0], ease: EASE.inOut },
+      { at: at(7), translate: [-1.5, 0], ease: EASE.thrust },
+      { at: at(14), translate: [3, 0], ease: EASE.settle },
+      { at: at(32), translate: [0, 0] },
+      { at: 1, translate: [0, 0] },
+    ],
+  });
+  return { duration, tracks: [push(0), push(1)] } satisfies IconLoop;
+})();
+
+/** Keys: the key turns a quarter in the lock and back. */
+const keys = (() => {
+  const { duration, at } = timeline(42);
+  return {
+    duration,
+    tracks: [
+      {
+        part: "svg",
+        origin: [15.5, 8.5],
+        frames: [
+          { at: 0, rotate: 0, ease: EASE.inOut },
+          { at: at(4), rotate: 8, ease: EASE.turn },
+          { at: at(16), rotate: -30, ease: EASE.pop },
+          { at: at(24), rotate: -30, ease: EASE.inOut },
+          { at: at(36), rotate: 0 },
+          { at: 1, rotate: 0 },
+        ],
+      },
+    ],
+  } satisfies IconLoop;
+})();
+
+/** Apps (blocks): the loose block lifts off, turns, and drops into place. */
+const blocks = (() => {
+  const { duration, at } = timeline(45);
+  return {
+    duration,
+    tracks: [
+      {
+        part: 1,
+        origin: [18, 6],
+        frames: [
+          { at: 0, translate: [0, 0], rotate: 0 },
+          { at: at(2), translate: [0, 0], rotate: 0, ease: EASE.out },
+          { at: at(12), translate: [1, -2], rotate: 15, ease: EASE.inOut },
+          { at: at(17), translate: [1, -2], rotate: 15, ease: EASE.in },
+          { at: at(23), translate: [0, 0], rotate: 0 },
+          { at: 1, translate: [0, 0], rotate: 0 },
+        ],
+      },
+      squash(at, [26, 40], 0.93, [10, 22], 22),
+    ],
+  } satisfies IconLoop;
+})();
+
+/** Rules: the two ticks are drawn again, one after the other. */
+const rules = (() => {
+  const { duration, at } = timeline(42);
+  const tick = (part: number, start: number): LoopTrack => ({
+    part,
+    frames: [
+      { at: 0, draw: [0, 1] },
+      { at: at(start), draw: [0, 1], ease: EASE.in },
+      { at: at(start + 4), draw: [1, 1] },
+      { at: at(start + 5), draw: [0, 0], ease: EASE.out },
+      { at: at(start + 15), draw: [0, 1] },
+      { at: 1, draw: [0, 1] },
+    ],
+  });
+  return { duration, tracks: [tick(4, 2), tick(3, 10)] } satisfies IconLoop;
+})();
+
 /** Every icon with a loop. Keyed by the Lucide component itself, so a row
  *  that changes its icon loses the loop rather than playing a wrong one.
- *  The agent's rows first, then the org's and workspace's own. */
+ *  The agent's rows first, then the org's and workspace's own, then 3.0's. */
 const LOOPS: ReadonlyMap<LucideIcon, IconLoop> = new Map<LucideIcon, IconLoop>([
-  [MessageSquare, chat],
-  [BookOpen, knowledge],
   [Plug, apps],
   [Users, contacts],
-  [CalendarClock, schedules],
   [Ellipsis, more],
   [Activity, activity],
-  [FlaskConical, evals],
-  [Webhook, webhooks],
-  [Globe, ports],
   [Settings, settings],
   [FolderOpen, workspaces],
-  [MessagesSquare, channels],
-  [Sparkles, skills],
   [Boxes, groups],
-  [CreditCard, billing],
+  [CreditCard, card],
+  [LayoutGrid, overview],
+  [Lock, vaults],
+  [Bot, agents],
+  [ChartColumn, usage],
+  [BookOpen, docs],
+  [CircleHelp, help],
+  [Building2, org],
+  [UsersRound, people],
+  [LogIn, signIn],
+  [KeyRound, keys],
+  [Blocks, blocks],
+  [ListChecks, rules],
 ]);
 
 /** The hover loop for a sidebar icon, if it has one. */

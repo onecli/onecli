@@ -187,7 +187,7 @@ impl ApprovalSummary {
         }
     }
 
-    /// Show each resolved record by name, as its row says ([`Named`]).
+    /// Show each resolved record by name, as its row says (`Named`).
     pub fn name_refs<'n>(&mut self, name_of: impl Fn(&str) -> Option<&'n str>) {
         for r in &mut self.refs {
             let Some(name) = name_of(&r.id).map(str::trim).filter(|n| !n.is_empty()) else {

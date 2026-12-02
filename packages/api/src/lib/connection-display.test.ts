@@ -29,6 +29,29 @@ describe("reconnectLabel", () => {
     );
   });
 
+  // A key connected before was named "API Key" when its provider named no
+  // account. Reconnected, it takes its app's name, as a new key would.
+  it("renames an older 'API Key' key after its app on reconnect", () => {
+    const placeholder = { name: "API Key" };
+    expect(
+      reconnectLabel(
+        { label: "API Key", metadata: placeholder },
+        {
+          name: "Cloudflare",
+        },
+      ),
+    ).toBe("Cloudflare");
+    // Renamed by someone, it keeps that name.
+    expect(
+      reconnectLabel(
+        { label: "Prod zone", metadata: placeholder },
+        {
+          name: "Cloudflare",
+        },
+      ),
+    ).toBe("Prod zone");
+  });
+
   it("keeps the label when the reconnect carries no identity", () => {
     expect(
       reconnectLabel(

@@ -31,7 +31,7 @@ const PASSWORD = "correct horse battery staple";
 const ONPREM_SESSION = {
   expectedEdition: "Onprem",
   env: {
-    REDIS_HOST: "",
+    SHARED_STORE_URL: "",
     // The same secret the cookie is signed with: one shared value is the
     // whole basis for the gateway trusting a cookie it did not issue.
     BETTER_AUTH_SECRET: SECRET,
@@ -100,11 +100,11 @@ describe("self-hosted session cookies at the gateway", () => {
   });
 
   scenario(
-    "a stray Cognito pool id in a self-host env does not flip the auth arm",
+    "a stray hosted identity pool id in a self-host env does not flip the auth arm",
     async (cx) => {
       await cx.seed({ withApiKey: true });
 
-      // EDITION=onprem with a STRAY COGNITO_USER_POOL_ID set: a shared
+      // The default edition with a STRAY COGNITO_USER_POOL_ID set: a shared
       // self-host .env can carry a pool id it never uses, and the session
       // cookie must still validate. The selector is the edition, not config
       // presence; before the edition gate this request 401'd.
@@ -112,7 +112,7 @@ describe("self-hosted session cookies at the gateway", () => {
         expectedEdition: "Onprem",
         env: {
           COGNITO_USER_POOL_ID: "us-east-1_e2e",
-          REDIS_HOST: "",
+          SHARED_STORE_URL: "",
           BETTER_AUTH_SECRET: SECRET,
         },
       });
@@ -197,7 +197,7 @@ describe("self-hosted session cookies at the gateway", () => {
     const gw = await cx.startGateway({
       expectedEdition: "Onprem",
       env: {
-        REDIS_HOST: "",
+        SHARED_STORE_URL: "",
         BETTER_AUTH_SECRET: "",
       },
     });

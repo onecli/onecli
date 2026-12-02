@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { getSelfUrl } from "../providers";
 import { markOnboardingCompleteByApiKey } from "../services/onboarding-service";
 import { IDENTIFIER_REGEX } from "../validations/agent";
+import { installConnectRoutes } from "./install-connect";
 import { deviceAuthBlock } from "./shell-fragments";
 
 const API_KEY_PATTERN = /^oc_[a-f0-9]{64}$/;
@@ -96,6 +97,9 @@ export const installRoutes = () => {
       },
     });
   });
+
+  // GET /connect: the script that connects a place, as one agent, to a vault.
+  app.route("/connect", installConnectRoutes());
 
   return app;
 };

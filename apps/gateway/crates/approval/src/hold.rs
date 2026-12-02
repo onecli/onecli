@@ -21,7 +21,7 @@ use std::time::Duration;
 use tracing::warn;
 
 use crate::{
-    ApprovalDecision, ApprovalGuard, ApprovalStore, DecisionWaitError, DenyReason, PendingApproval,
+    ApprovalDecision, ApprovalGuard, ApprovalStore, DecisionWaitError, PendingApproval,
     APPROVAL_TIMEOUT_SECS,
 };
 
@@ -53,9 +53,6 @@ pub enum Rejection {
     Declined,
     /// Nobody decided within [`APPROVAL_TIMEOUT_SECS`].
     Expired,
-    /// The person sent a message that changes this request while it was
-    /// held: the agent reads it and sends a revised request.
-    Superseded,
 }
 
 impl Rejection {
@@ -65,7 +62,6 @@ impl Rejection {
         match self {
             Self::Declined => "denied",
             Self::Expired => "timed out",
-            Self::Superseded => "superseded",
         }
     }
 }
@@ -133,10 +129,7 @@ pub async fn hold(
                 approved_by: o.approved_by,
             },
             Some(o) => HoldOutcome::Rejected {
-                rejection: match o.reason {
-                    Some(DenyReason::Superseded) => Rejection::Superseded,
-                    None => Rejection::Declined,
-                },
+                rejection: Rejection::Declined,
                 decided_by: o.approved_by,
             },
             None => HoldOutcome::Rejected {
@@ -170,7 +163,8 @@ mod tests {
             raw_body: None,
             app: None,
             batch: None,
-            similar: None,
+            rule_id: None,
+            grant_tool: None,
             created_at: 0,
             expires_at: u64::MAX,
         }
@@ -197,7 +191,6 @@ mod tests {
             DecisionOutcome {
                 decision: ApprovalDecision::Approve,
                 approved_by: Some("u1".into()),
-                reason: None,
             },
         );
         let mut stored = false;
@@ -213,7 +206,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_deny_and_a_supersede_are_told_apart() {
+    async fn a_deny_is_a_decline() {
         let store = crate::in_memory();
         decide_when_stored(
             &store,
@@ -221,7 +214,6 @@ mod tests {
             DecisionOutcome {
                 decision: ApprovalDecision::Deny,
                 approved_by: Some("u2".into()),
-                reason: None,
             },
         );
         assert_eq!(
@@ -231,29 +223,11 @@ mod tests {
                 decided_by: Some("u2".into())
             }
         );
-
-        decide_when_stored(
-            &store,
-            "s1",
-            DecisionOutcome {
-                decision: ApprovalDecision::Deny,
-                approved_by: None,
-                reason: Some(DenyReason::Superseded),
-            },
-        );
-        assert_eq!(
-            hold(&store, &pending("s1"), None, || {}).await,
-            HoldOutcome::Rejected {
-                rejection: Rejection::Superseded,
-                decided_by: None
-            }
-        );
     }
 
     #[test]
     fn rejections_keep_their_recorded_reasons() {
         assert_eq!(Rejection::Declined.telemetry_reason(), "denied");
         assert_eq!(Rejection::Expired.telemetry_reason(), "timed out");
-        assert_eq!(Rejection::Superseded.telemetry_reason(), "superseded");
     }
 }

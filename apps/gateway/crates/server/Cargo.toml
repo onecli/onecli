@@ -15,14 +15,14 @@ ca = { path = "../ca" }
 cache = { path = "../cache" }
 common = { path = "../common" }
 context = { path = "../context" }
+crypto = { path = "../crypto" }
 db = { path = "../db" }
 dbproxy = { path = "../dbproxy" }
 dbproxy-postgres = { path = "../dbproxy-postgres" }
-ee = { path = "../ee/ee" }
+external-source = { path = "../external-source" }
 inject = { path = "../inject" }
 proxy = { path = "../proxy" }
 shutdown = { path = "../shutdown" }
-vault = { path = "../vault" }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 reqwest = { workspace = true }
@@ -35,3 +35,6 @@ tower = { workspace = true }
 tower-http = { workspace = true }
 tracing = { workspace = true }
 webpki-roots = { workspace = true }
+
+[dev-dependencies]
+base64 = { workspace = true }

@@ -129,8 +129,8 @@ struct ParsedCondition {
 
 fn parse_conditions(raw: &serde_json::Value) -> Option<Vec<ParsedCondition>> {
     // A rule's `conditions` is EITHER behavioral (an array of body matchers,
-    // evaluated here) OR a connection's resource scope (an object such as
-    // `{"driveFolders": [...]}`, enforced by `ee::granular_access`). An object
+    // evaluated here) OR a connection's access limit (an object such as
+    // `{"driveFolders": [...]}`, enforced by the request scope hook). An object
     // is therefore not a malformed condition list — it simply carries no body
     // conditions — so skip it quietly instead of warning on every request.
     // Anything else falls through to the parse below, which warns.
@@ -367,9 +367,9 @@ mod tests {
     }
 
     #[test]
-    fn resource_scope_object_carries_no_body_conditions() {
-        // A connection's resource scope rides in `conditions` as an object;
-        // it is enforced elsewhere (granular_access) and adds no body
+    fn access_limit_object_carries_no_body_conditions() {
+        // A connection's access limit rides in `conditions` as an object;
+        // it is enforced elsewhere (the request scope hook) and adds no body
         // condition here — for either polarity.
         let scope = serde_json::json!({ "driveFolders": ["A/B"] });
         assert!(parse_conditions(&scope).is_none());

@@ -1,42 +1,52 @@
 name: CI cache seed
 
-# ci.yml runs only on pull_request, and GitHub scopes PR-written caches to
-# the writing PR's merge ref — so nothing ever seeds a cache a NEW PR can
-# restore, and every fresh PR's unit-rust + e2e lanes recompile the
-# gateway from zero (~14 min each, measured). Base- and default-branch
-# caches are readable by every PR, so this workflow does one warm build per
-# merge and the PR lanes restore from it: the rust caches via the
-# `gateway-debug` shared-key (must match ci.yml's two Swatinem steps), the
-# agent image pair via the `ci-agent-base` and `ci-agent` buildx scopes.
+# Written by the sync from onecli-cloud (cloud-scripts/public-ci-cache-seed.yml).
+# Change it there: the next sync replaces this file.
 #
-# Side benefit: a merge that breaks the gateway build or the agent image
-# surfaces HERE immediately, instead of on the next unrelated PR.
+# ci.yml runs only on pull_request, and GitHub scopes the caches those runs
+# write to the writing PR's merge ref. So nothing ever seeds a cache a NEW
+# PR can restore, and every fresh PR's Rust and E2E lanes would compile the
+# gateway from zero. Default-branch caches are readable by every PR, so this
+# workflow does one warm build on main and the PR lanes restore from it
+# through the `gateway-debug` shared-key. Each warm step runs the cargo
+# commands of the lane that restores it: a restore holds only what the seed
+# compiled.
+#
+# It runs when a cache key can move (the gateway's Cargo files, this file),
+# once a week for a new rustc and for eviction, and by hand.
 
 on:
   push:
     branches: [main]
+    paths:
+      - "apps/gateway/Cargo.lock"
+      - "apps/gateway/**/Cargo.toml"
+      - ".github/workflows/ci-cache-seed.yml"
+  # Friday 03:00 UTC: the morning after a Thursday rustc release.
+  schedule:
+    - cron: "0 3 * * 5"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-# A newer merge supersedes an in-flight seed of the same branch.
+# A newer run waits instead of cancelling the running seed: the cache step
+# saves only from a job that succeeds, so a cancelled seed writes nothing.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   seed:
     name: Seed PR caches
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 50
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-      # Same reason as ci.yml's e2e lane: the agent image pair holds the base
-      # three times on the runner (builder cache, OCI layout, its re-import)
-      # beside the Rust target. The unused preinstalled toolchains (~10 GB)
-      # go first.
+      # The three warm builds below fill the stock runner's disk. The unused
+      # preinstalled toolchains (~10 GB) go first.
       - name: Free runner disk
         run: |
           df -h /
@@ -44,48 +54,36 @@ jobs:
           df -h /
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
 
-      # pg_query (the database front door's SQL parser) runs bindgen at build
-      # time, which loads libclang.
+      # The gateway's pg_query (its SQL parser) runs bindgen at build time,
+      # which loads libclang.
       - name: Install libclang
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libclang-dev clang
 
+      # The same workspace and shared-key as both Rust steps in ci.yml.
       - name: Cache Rust
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: apps/gateway -> target
           shared-key: gateway-debug
 
-      # The same debug binary both ci.yml lanes spawn.
+      # The debug binary the E2E lane in ci.yml spawns.
       - name: Build the gateway
         run: cargo build --manifest-path apps/gateway/Cargo.toml --bin onecli-gateway
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+      # What the Rust lane in ci.yml compiles (apps/gateway/package.json
+      # `check-types` and `test`). Clippy emits check metadata and the test
+      # build unifies dev-dependency features, so neither shares much with
+      # the build above. `-- --list` builds every test target and lists the
+      # tests without running any. No `-D warnings`: a lint slip on main must
+      # not stop the save.
+      - name: Warm gateway clippy artifacts
+        run: cargo clippy --manifest-path apps/gateway/Cargo.toml --workspace --all-targets
 
-      # Populates the buildx layer caches only — the images themselves are
-      # discarded (no load, no push). Same two-image shape and the same
-      # base hand-off as ci.yml's e2e lane: the base is exported as an OCI
-      # layout and named into the thin build, because the docker-container
-      # builder cannot see a `load`ed daemon image.
-      - name: Build the agent base image
-        id: agent-base
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: docker/agent-base.Dockerfile
-          outputs: type=oci,dest=${{ runner.temp }}/agent-base,tar=false
-          cache-from: type=gha,scope=ci-agent-base
-          cache-to: type=gha,mode=max,scope=ci-agent-base
-
-      - name: Build the agent image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: docker/agent.Dockerfile
-          build-contexts: |
-            onecli-agent-base:local=oci-layout://${{ runner.temp }}/agent-base@${{ steps.agent-base.outputs.digest }}
-          tags: onecli-agent:seed
-          cache-from: type=gha,scope=ci-agent
-          cache-to: type=gha,mode=max,scope=ci-agent
+      - name: Warm gateway test artifacts
+        run: |
+          cargo test --manifest-path apps/gateway/Cargo.toml --workspace -- --list
+          df -h /

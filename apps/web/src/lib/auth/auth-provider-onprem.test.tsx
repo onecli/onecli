@@ -14,7 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const social = vi.fn();
 
 vi.mock("@/lib/auth/auth-client", () => ({
-  createOnpremAuthClient: () => ({
+  getOnpremAuthClient: () => ({
     useSession: () => ({ data: null, isPending: false }),
     signIn: { social, email: vi.fn() },
     signUp: { email: vi.fn() },

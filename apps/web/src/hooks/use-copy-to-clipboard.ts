@@ -19,7 +19,7 @@ const fallbackCopy = (text: string): boolean => {
   }
 };
 
-export function useCopyToClipboard(timeout = 2000) {
+export function useCopyToClipboard(timeout = 1500) {
   const [copied, setCopied] = useState(false);
 
   const copy = useCallback(

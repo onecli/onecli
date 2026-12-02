@@ -39,6 +39,13 @@ const stubFetch = (body: unknown = NAVAN_OK, status = 200) => {
   return fetchMock;
 };
 
+// A Navan-shaped Secret Key (32 hex) and Client ID (a UUID). Both are
+// plainly made up: they only have to match the two shapes.
+const NAVAN_KEY = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const NAVAN_ID = "00000000-0000-4000-8000-000000000000";
+// A second made-up Client ID, with letters: the upper-case row needs them.
+const NAVAN_ID_WITH_LETTERS = "abcdefab-0000-4000-8000-000000000000";
+
 describe("parseNavanRegion", () => {
   it("defaults to us and normalizes case and whitespace", () => {
     expect(parseNavanRegion(undefined)).toBe("us");
@@ -59,8 +66,8 @@ describe("cleanNavanValue", () => {
   const UUID =
     /(?<![0-9a-f-])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f-])/gi;
   const HEX32 = /(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])/gi;
-  const KEY = "873c5e26ab6b4414a9f96db4d2c7bf12";
-  const ID = "168c1f94-a55d-40a9-ad99-80113e62002c";
+  const KEY = NAVAN_KEY;
+  const ID = NAVAN_ID;
 
   it.each([
     [KEY, KEY],
@@ -76,7 +83,10 @@ describe("cleanNavanValue", () => {
   it.each([
     [ID, ID],
     [`Client ID: ${ID}`, ID],
-    [`Client ID:\n${ID.toUpperCase()}`, ID.toUpperCase()],
+    [
+      `Client ID:\n${NAVAN_ID_WITH_LETTERS.toUpperCase()}`,
+      NAVAN_ID_WITH_LETTERS.toUpperCase(),
+    ],
   ])("client id %j -> id", (raw, expected) => {
     expect(cleanNavanValue(raw, UUID)).toBe(expected);
   });
@@ -190,14 +200,12 @@ describe("navan exchangeCredentials", () => {
   it("strips the labels Navan's admin page copies along with the values", async () => {
     const fetchMock = stubFetch();
     await exchangeCredentials({
-      clientId: "Client ID:\n168c1f94-a55d-40a9-ad99-80113e62002c",
-      clientSecret: "Secret Key: 873c5e26ab6b4414a9f96db4d2c7bf12  Copy key",
+      clientId: `Client ID:\n${NAVAN_ID}`,
+      clientSecret: `Secret Key: ${NAVAN_KEY}  Copy key`,
     });
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect((init.headers as Record<string, string>).Authorization).toBe(
-      `Basic ${Buffer.from(
-        "168c1f94-a55d-40a9-ad99-80113e62002c:873c5e26ab6b4414a9f96db4d2c7bf12",
-      ).toString("base64")}`,
+      `Basic ${Buffer.from(`${NAVAN_ID}:${NAVAN_KEY}`).toString("base64")}`,
     );
   });
 

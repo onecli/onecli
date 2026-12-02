@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "cloud";
+await vi.hoisted(async () => {
+  const { installTestCapabilities } =
+    await import("../testing/build-capabilities");
+  installTestCapabilities(true);
 });
 
 interface WriteData {
@@ -21,6 +23,11 @@ const store = vi.hoisted(() => ({
 vi.mock("@onecli/db", () => ({
   Prisma: {},
   db: {
+    // Every workspace here is org-1's (the ciphertext owner lookup).
+    workspace: { findUnique: async () => ({ organizationId: "org-1" }) },
+    // A vault with no access record: the row alone is written, which is
+    // what these tests read. The default permission has its own pg tests.
+    accessProfileVault: { findUnique: async () => null },
     appConnection: {
       create: async ({ data }: { data: WriteData }) => {
         store.createData = data;
@@ -28,6 +35,8 @@ vi.mock("@onecli/db", () => ({
       },
       findFirst: async () => ({
         id: "conn-1",
+        workspaceId: "p-1",
+        organizationId: null,
         label: store.existingLabel,
         provider: store.existingProvider,
         metadata: store.existingMetadata,
@@ -49,13 +58,6 @@ vi.mock("../providers", () => ({
     encrypt: async (s: string) => `enc:${s}`,
     decrypt: async (s: string) => s.slice(4),
   }),
-}));
-
-const bumps = vi.hoisted(() => ({ workspace: [] as string[] }));
-vi.mock("./home-sync-service", () => ({
-  bumpHomeForScope: async (scope: { workspaceId?: string }) => {
-    if (scope.workspaceId) bumps.workspace.push(scope.workspaceId);
-  },
 }));
 
 import {
@@ -216,31 +218,6 @@ describe("createConnection persists provenance", () => {
   it("writes null when no appConfigId is given (env / no-config mint)", async () => {
     await createConnection({ workspaceId: "p-1" }, "prov", { token: "t" });
     expect(store.createData?.appConfigId).toBeNull();
-  });
-
-  it("re-renders the workspace's agent homes (their connected-apps list changed)", async () => {
-    bumps.workspace.length = 0;
-    await createConnection({ workspaceId: "p-1" }, "prov", { token: "t" });
-    expect(bumps.workspace).toEqual(["p-1"]);
-  });
-});
-
-describe("home refresh follows what the agent reads", () => {
-  it("a bare token refresh (no metadata) does NOT re-render homes", async () => {
-    bumps.workspace.length = 0;
-    await reconnectConnection({ workspaceId: "p-1" }, "conn-1", { t: 1 });
-    expect(bumps.workspace).toEqual([]);
-  });
-
-  it("a re-auth carrying metadata (possibly a new bound host) does", async () => {
-    bumps.workspace.length = 0;
-    await reconnectConnection(
-      { workspaceId: "p-1" },
-      "conn-1",
-      { t: 1 },
-      { metadata: { username: "u" } },
-    );
-    expect(bumps.workspace).toEqual(["p-1"]);
   });
 });
 

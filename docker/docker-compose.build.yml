@@ -6,8 +6,7 @@
 # `pnpm run setup` uses this in its "build from source" mode (and offers it
 # when the published images cannot be pulled). Each service keeps its `image:`
 # name from the main file, so the build result is tagged exactly where a later
-# `up` looks for it. The agent sandbox image is NOT a compose service — build
-# it separately with `pnpm agent:build` (setup's source mode does).
+# `up` looks for it.
 #
 # Paths are relative to THIS file: context `..` is the repo root, dockerfile
 # paths resolve from that context.
@@ -29,15 +28,3 @@ services:
     build:
       context: ..
       dockerfile: docker/gateway.Dockerfile
-  runner:
-    build:
-      context: ..
-      dockerfile: docker/runner.Dockerfile
-  ssh-terminator:
-    build:
-      context: ..
-      dockerfile: docker/ssh-terminator.Dockerfile
-  channel-adapter:
-    build:
-      context: ..
-      dockerfile: docker/channel-adapter.Dockerfile

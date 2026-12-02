@@ -1,9 +1,7 @@
 apiVersion: v2
 name: onecli
 description: >-
-  OneCLI on Kubernetes: the dashboard, API, credential-injecting gateway and
-  the hosted-agents runner, with each agent sandbox as its own Job + PVC in a
-  fenced namespace.
+  OneCLI on Kubernetes: the dashboard, API and credential-injecting gateway.
 type: application
 # Both versions are stamped at publish time from the release tag
 # (`helm package --version <tag> --app-version <tag>` in publish.yml), so the

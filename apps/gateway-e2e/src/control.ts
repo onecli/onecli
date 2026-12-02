@@ -4,7 +4,7 @@ import type { GatewayHandle } from "./gateway.js";
  * The gateway's control-plane surface, as the dashboard uses it.
  *
  * Authentication is an `oc_` API key, deliberately: it is the one path that
- * needs neither Cognito nor a browser session, so these tests exercise the real
+ * needs neither the hosted identity provider nor a browser session, so these tests exercise the real
  * extractor without standing up an identity provider.
  */
 
@@ -51,12 +51,10 @@ export interface PendingApproval {
   };
   /** The agent's batch tag (`X-OneCLI-Batch*`), when it sent one. */
   readonly batch?: { id: string; label?: string; total?: number };
-  /** The gateway's "Approve similar" offer, when this request has one. */
-  readonly similar?: {
-    label: string;
-    windowMinutes: number;
-    maxRequests: number;
-  } | null;
+  /** The tool "Always allow" would flip; null or absent when none. */
+  readonly grantTool?: { connectionId: string; toolId: string } | null;
+  /** The logical id of the rule that held it. */
+  readonly ruleId?: string | null;
 }
 
 const authHeaders = (apiKey: string): Record<string, string> => ({
@@ -86,6 +84,22 @@ export const pendingApprovals = async (
   apiKey: string,
 ): Promise<ReadonlyArray<PendingApproval>> =>
   fetchPending(gw, apiKey, "/v1/approvals/pending");
+
+/** Flush the key's workspace from the gateway's cache, as the dashboard
+ * does after a change. Throws unless the gateway answered 200, so a flush
+ * that silently failed can never pass for one that worked. */
+export const flushWorkspaceCache = async (
+  origin: string,
+  apiKey: string,
+): Promise<void> => {
+  const res = await fetch(`${origin}/v1/cache/invalidate`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${apiKey}` },
+  });
+  if (res.status !== 200) {
+    throw new Error(`cache flush answered ${String(res.status)}`);
+  }
+};
 
 export interface DecisionResult {
   readonly status: number;

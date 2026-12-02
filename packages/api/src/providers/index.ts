@@ -1,58 +1,40 @@
-// SERVER-ONLY barrel. The cloud implementations (KMS crypto, SSO
-// enforcement, RBAC, org OAuth) are NOT imported here — they are injected at
-// boot by `ensureEditionDefaults()` — but the barrel is still server-only:
+// SERVER-ONLY barrel. The installed implementations (KMS crypto, the session
+// enforcer, the access check, org OAuth) are NOT imported here. They are
+// injected at boot by `ensureEditionDefaults()`, but the barrel is still server-only:
 // the local crypto default reaches node:crypto, and several onprem statics
 // ride service graphs. Client code must NEVER import this index.
 export {
   type OrgRole,
-  ROLE_HIERARCHY,
   type AuthContext,
+  KEY_PERMISSIONS,
+  type KeyPermission,
   type SessionUser,
   type SessionProvider,
-  type RoleResolver,
-  type WorkspaceAccessChecker,
   type WorkspaceRef,
   type SessionDenial,
   type SessionEnforcer,
   type SessionThrottle,
+  type SignupThrottle,
   type OAuthOrgHandlers,
   type OrgAppConfigProvider,
-  type AppAvailabilityProvider,
+  type AppFilter,
   type CryptoService,
   type AppDefinition,
-  type SshCaSigner,
 } from "./types";
 
 export { initSession, getSessionProvider } from "./session";
-export {
-  type SandboxLifecycleHooks,
-  type StartResourcesDecision,
-  initSandboxLifecycleHooks,
-  getSandboxLifecycleHooks,
-} from "./hooks/sandbox-lifecycle-hooks";
 export { initCrypto, getCrypto } from "./crypto";
-export { initSshCa, getSshCa } from "./ssh-ca";
-export { type EventBus } from "../services/event-bus";
-export { initEventBus, getEventBus } from "./event-bus";
-export {
-  type AttachmentBlobMeta,
-  type AttachmentBlobRef,
-  type AttachmentBlobStore,
-  initAttachmentStore,
-  getAttachmentStore,
-} from "./attachment-store";
 export { initOAuthOrg, getOAuthOrg } from "./oauth-org";
 export { initOrgAppConfig, getOrgAppConfig } from "./org-app-config";
-export { getAppAvailability } from "./app-availability";
+export { getReachableApps, vaultAppFilter } from "./reachable-apps";
 export { initStrictApiKeyAuth, getStrictApiKeyAuth } from "./strict-api-keys";
 export { initSelfUrl, getSelfUrl } from "./self-url";
-export { initRoleResolver, getRoleResolver } from "./role-resolver";
-export {
-  initWorkspaceAccessChecker,
-  getWorkspaceAccessChecker,
-} from "./access-checker";
+// The access check reads the database, so only its type is here. Its calls
+// are imported from `./access-check` directly.
+export type { AccessCheck } from "./access-check";
 export { initSessionEnforcer, getSessionEnforcer } from "./session-enforcer";
 export { initSessionThrottle, getSessionThrottle } from "./session-throttle";
+export { initSignupThrottle, getSignupThrottle } from "./signup-throttle";
 export {
   type ResourceHooks,
   getResourceHooks,
