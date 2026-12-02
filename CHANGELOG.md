@@ -1,5 +1,16 @@
 # Changelog
 
+## [3.0.0](https://github.com/onecli/onecli/compare/v2.20.0...v3.0.0) (2026-12-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* GET and POST /v1/agents and GET /v1/container-config answer 410 with the way forward: an agent connects with POST /v2/agents, GET /v2/agents lists the agents and an agent reads its gateway settings from GET /v2/agents/me. CLI and SDK releases that still call them fail with that message: update them.
+
+### Features
+
+* OneCLI 3.0, the agent vault ([#661](https://github.com/onecli/onecli/issues/661)) ([ba695ba](https://github.com/onecli/onecli/commit/ba695baefc249cc5c80e354293faa99726bf7ce3))
+
 ## [2.20.0](https://github.com/onecli/onecli/compare/v2.19.0...v2.20.0) (2026-11-09)
 
 
