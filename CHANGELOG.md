@@ -1,5 +1,23 @@
 # Changelog
 
+## [3.0.0](https://github.com/onecli/onecli/compare/v2.20.0...v3.0.0) (2026-12-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* The hosted agent routes are gone from /v1: /agents runs, crons, channels, webhooks, memory, usage, evals, approval outcomes, library skills and sandbox ports, and /runs, /turns, /conversations, /usage, /skills, /runner, /runners, /channels, /channel-adapter, /hooks, /ssh-terminator, /preview-auth, /preview-relay, /org/channels, /org/skills and /org/skill-library.
+* Invitations are no longer part of this edition: /v1/invitations and /v1/org/invitations are not served.
+* An agent's credential (oc_agent_) on a route that is for a person now gets 403 with code person_required ("This call is for a person, not an agent."), where it used to get 401. Scripts that read 401 as "sign in again" should treat person_required as "use a person's key".
+* The self-hosted agent runner is gone: the runner, ssh-terminator and channel-adapter services leave docker-compose.yml, and the chart drops runner, sandboxes, channelAdapter and slackSharedApp with their RUNNER_*, TERMINATOR_*, CHANNEL_ADAPTER_* and SLACK_SHARED_* settings.
+* ENTERPRISE_ENABLED is no longer read: it leaves docker-compose.yml and the chart's enterpriseEnabled value, and everything in this repo is Apache-2.0.
+* API keys made before 3.0 (oc_ and oc_org_) stop working when the 3.0 migrations run: the table that held them is dropped. Make a new key at Settings > API keys and move the CLI, the SDK and your scripts to it (with a new key, the /v1 calls that act in a workspace need the X-Workspace-Id header).
+* Agent tokens made before 3.0 (aoc_) stop working: the gateway no longer takes them and the 3.0 migrations drop the column that held them. Connect each agent to its vault again (Connect agent in the dashboard, POST /v2/agents or a connect token) so it gets its own credential (oc_agent_), then remove the agents from before 3.0, which stay listed.
+* GET and POST /v1/agents and GET /v1/container-config answer 410 with the way forward: an agent connects with POST /v2/agents, GET /v2/agents lists the agents and an agent reads its gateway settings from GET /v2/agents/me. CLI and SDK releases that still call them fail with that message: update them.
+
+### Features
+
+* OneCLI 3.0, the agent vault ([#661](https://github.com/onecli/onecli/issues/661)) ([ba695ba](https://github.com/onecli/onecli/commit/ba695baefc249cc5c80e354293faa99726bf7ce3))
+
 ## [2.20.0](https://github.com/onecli/onecli/compare/v2.19.0...v2.20.0) (2026-11-09)
 
 
