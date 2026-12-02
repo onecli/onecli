@@ -1,15 +1,10 @@
 # Workspace root for the gateway: a virtual manifest over a flat crates/
 # directory. The binary is crates/onecli-gateway (the composition root); every
 # other member is a library crate, layered so Cargo itself rejects a cycle.
-# See the "Gateway (Rust)" section of CLOUD-DEVELOPMENT.md for the layer map.
 [workspace]
 resolver = "2"
-# Members are listed explicitly, in two groups, because the split IS the
-# licence boundary and a glob would hide it: `crates/*` cannot express "except
-# the licensed ones", and `exclude` silently wins over an explicit glob (tried;
-# it dropped ee from the workspace).
-#
-# APACHE-2.0 — everything the free product needs.
+# Members are listed explicitly. The private workspace, which the open-source
+# build does not have, is never named here.
 members = [
   "crates/approval",
   "crates/apps",
@@ -21,22 +16,17 @@ members = [
   "crates/db",
   "crates/dbproxy",
   "crates/dbproxy-postgres",
+  "crates/external-source",
   "crates/inject",
   "crates/policy",
   "crates/policy-engine",
   "crates/proxy",
+  "crates/secret",
   "crates/server",
   "crates/shutdown",
   "crates/summary",
   "crates/telemetry",
-  "crates/vault",
   "crates/onecli-gateway",
-
-  # ENTERPRISE-LICENSED — see /LICENSE-ENTERPRISE and crates/ee/LICENSE.
-  # The licence is scoped by PATH SEGMENT here, the same shape as
-  # apps/web/src/ee/ and packages/api/src/ee/: anything under `crates/ee/`
-  # is licensed, everything above is not.
-  "crates/ee/ee",
 ]
 
 # Deliberately NO `default-members`: with it, a bare `cargo test` in this
@@ -48,7 +38,8 @@ members = [
 [workspace.dependencies]
 # Single version pin per external dependency; members write
 # `name = { workspace = true }`. Internal crates stay path-declared in
-# the members that use them, so the graph is readable per crate.
+# the members that use them, so the graph is readable per crate. The private
+# gateway workspace repeats the pins it shares with this list.
 anyhow = "1"
 ap-client = "0.9.0"
 ap-noise = "0.9.0"
@@ -57,7 +48,6 @@ ap-proxy-protocol = "0.9.0"
 async-trait = "0.1"
 aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-credential-types = "1"
-aws-sdk-kms = "1"
 aws-sdk-sts = "1"
 aws-sigv4 = "1"
 axum = "0.8"
@@ -77,6 +67,9 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 jsonwebtoken = "9"
+# One `setrlimit` call at start (no core dumps of a process that holds
+# decrypted values). Already in the tree through tokio and others.
+libc = "0.2.183"
 percent-encoding = "2"
 # The real PostgreSQL parser (libpg_query, vendored C built by `cc` + bindgen,
 # so the build images carry clang). The database front door classifies every
@@ -86,7 +79,6 @@ pg_query = "6.2"
 # Postgres wire framing and SCRAM-SHA-256 for the database front door.
 postgres-protocol = "0.6"
 rcgen = "0.13"
-redis = { version = "1", features = ["tokio-comp", "connection-manager", "tokio-rustls-comp"] }
 regex = "1"
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream"], default-features = false }
 ring = "0.17"
@@ -99,7 +91,7 @@ serde_json = "1"
 socket2 = "0.6"
 sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "postgres"] }
 tempfile = "3"
-time = { version = "0.3", features = ["parsing"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = "0.26"
 tower = { version = "0.5", features = ["util"] }
@@ -108,6 +100,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4"] }
 webpki-roots = "0.26"
+# Wipes a decrypted value's buffer on drop (crates/secret). Already in the
+# tree through rustls and ring's users, so the version is the one locked.
+zeroize = "1.8.2"
 
 # Profiles are only honored at the workspace root.
 [profile.release]

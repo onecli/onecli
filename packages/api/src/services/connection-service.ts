@@ -1,19 +1,26 @@
 import { db, Prisma } from "@onecli/db";
-import { createPrivateKey } from "node:crypto";
-import { invalidateGatewayCacheForOrg } from "../lib/gateway-invalidate";
+import { createPrivateKey, randomUUID } from "node:crypto";
+import { flushGatewayCache } from "../lib/gateway-invalidate";
 import { getCrypto } from "../providers";
+import { ciphertextOwner, scopedOwner } from "../lib/ciphertext-owners";
 import { ServiceError } from "./errors";
-import type { ResourceScope } from "./resource-scope";
-import { scopeWhere, scopeCreate, scopeOwnership } from "./resource-scope";
+import type { TenantScope } from "./tenant-scope";
+import type { CiphertextOwner } from "../lib/crypto-types";
+import { scopeWhere, scopeCreate, scopeOwnership } from "./tenant-scope";
 import {
   BOUND_HOST_METADATA_KEY,
   deriveBoundHost,
   extractLabel,
   reconnectLabel,
 } from "../lib/connection-display";
-import { bumpHomeForScope } from "./home-sync-service";
 import { missingPermissions } from "../apps/missing-permissions";
-import { logger } from "../lib/logger";
+import {
+  appDefaultFor,
+  withVaultPolicyTx,
+  writeAppDefaultInTx,
+  writeItemPermissionsInTx,
+  type VaultAppDefault,
+} from "./permission-service";
 
 /**
  * The metadata to persist: the caller's, with `bound_host` set ONLY from the
@@ -72,9 +79,9 @@ const withMissingPermissions = <
   ),
 });
 
-export const listConnections = async (scope: ResourceScope) => {
+export const listConnections = async (scope: TenantScope) => {
   const rows = await db.appConnection.findMany({
-    where: scopeWhere(scope),
+    where: { ...scopeWhere(scope), deletedAt: null },
     select: CONNECTION_SELECT,
     orderBy: { connectedAt: "desc" },
   });
@@ -82,28 +89,16 @@ export const listConnections = async (scope: ResourceScope) => {
 };
 
 export const listConnectionsByProvider = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   provider: string,
 ) => {
   const rows = await db.appConnection.findMany({
-    where: { ...scopeWhere(scope), provider },
+    where: { deletedAt: null, ...scopeWhere(scope), provider },
     select: CONNECTION_SELECT,
     orderBy: { connectedAt: "desc" },
   });
   return rows.map(withMissingPermissions);
 };
-
-/**
- * Re-render the instructions of every agent that could see this scope's
- * connections: their "connected apps" list (with each host-bound app's host)
- * just changed. Best-effort: the connection write already succeeded, and a
- * missed bump self-heals at the agent's next boot (dispatch composes current
- * truth).
- */
-const refreshAgentHomes = (scope: ResourceScope): Promise<void> =>
-  bumpHomeForScope(scope).catch((err: unknown) => {
-    logger.warn({ err }, "connection change: agent home refresh failed");
-  });
 
 /**
  * Where a GitHub App installation is already connected in an organization
@@ -118,6 +113,7 @@ export const findInstallationConnection = async (
   if (typeof installationId !== "string" || !installationId) return null;
   return executor.appConnection.findFirst({
     where: {
+      deletedAt: null,
       provider: "github-app",
       status: "connected",
       metadata: { path: ["installationId"], equals: installationId },
@@ -131,8 +127,16 @@ export const findInstallationConnection = async (
   });
 };
 
+/**
+ * Stores a new connection. In a vault that has an access record it also
+ * writes the app's default permission (everything allowed:
+ * `appDefaultFor`) in the same transaction as the row, and
+ * publishes the vault. An organization connection, and a vault with no
+ * access record, get the row alone, as before. Add-only: a reconnect never
+ * comes here, so permissions someone set are never rewritten.
+ */
 export const createConnection = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   provider: string,
   credentials: Record<string, unknown>,
   options?: {
@@ -141,15 +145,27 @@ export const createConnection = async (
     label?: string;
     /** AppConfig row that minted these credentials; null for env/no-config. */
     appConfigId?: string;
+    /** Who connected it, recorded on the default's rules. */
+    userId?: string | null;
+    /**
+     * The default, already settled by `appDefaultFor`. Required when
+     * `executor` is the caller's own transaction, which `appDefaultFor`
+     * does not read through; otherwise it is settled here.
+     */
+    appDefault?: VaultAppDefault | null;
   },
   executor: Prisma.TransactionClient = db,
 ) => {
+  // The id is made here so the value is sealed for its own row (one insert).
+  const id = randomUUID();
   const encryptedCredentials = await getCrypto().encrypt(
     JSON.stringify(credentials),
+    await scopedOwner("appConnection", scope, id, executor),
   );
 
-  const created = await executor.appConnection.create({
+  const row = {
     data: {
+      id,
       ...scopeCreate(scope),
       provider,
       status: "connected",
@@ -162,13 +178,52 @@ export const createConnection = async (
       appConfigId: options?.appConfigId ?? null,
     },
     select: { id: true, provider: true, status: true, label: true },
+  };
+  const vaultId = scope.workspaceId;
+  if (!vaultId) return executor.appConnection.create(row);
+  const userId = options?.userId ?? null;
+
+  if (executor !== db) {
+    // The caller's transaction: the default was settled before it began.
+    if (options?.appDefault === undefined) {
+      throw new Error(
+        "createConnection in a caller's transaction needs options.appDefault, settled by appDefaultFor before the transaction",
+      );
+    }
+    const created = await executor.appConnection.create(row);
+    if (options.appDefault) {
+      await writeAppDefaultInTx(
+        executor,
+        vaultId,
+        created,
+        options.appDefault,
+        userId,
+      );
+    }
+    return created;
+  }
+
+  const appDefault =
+    options?.appDefault !== undefined
+      ? options.appDefault
+      : await appDefaultFor(vaultId, provider);
+  if (!appDefault) return db.appConnection.create(row);
+  return withVaultPolicyTx(vaultId, userId, async (tx) => {
+    const created = await tx.appConnection.create(row);
+    await writeItemPermissionsInTx(
+      tx,
+      appDefault.organizationId,
+      vaultId,
+      { table: "connection", id: created.id, provider: created.provider },
+      appDefault.write,
+      userId,
+    );
+    return created;
   });
-  if (executor === db) await refreshAgentHomes(scope);
-  return created;
 };
 
 export const reconnectConnection = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   connectionId: string,
   credentials: Record<string, unknown>,
   options?: {
@@ -181,7 +236,7 @@ export const reconnectConnection = async (
   executor: Prisma.TransactionClient = db,
 ) => {
   const existing = await executor.appConnection.findFirst({
-    where: scopeOwnership(scope, connectionId),
+    where: { ...scopeOwnership(scope, connectionId), deletedAt: null },
     select: {
       id: true,
       label: true,
@@ -189,17 +244,25 @@ export const reconnectConnection = async (
       metadata: true,
       credentials: true,
       updatedAt: true,
+      organizationId: true,
+      workspaceId: true,
     },
   });
 
   if (!existing) {
     throw new ServiceError("NOT_FOUND", "Connection not found");
   }
+  const owner = await scopedOwner(
+    "appConnection",
+    existing,
+    existing.id,
+    executor,
+  );
 
   let reconnectMetadata = options?.metadata;
   let reconnectScopes = options?.scopes;
   if (existing.provider === "github-app") {
-    const previous = await readGitHubCredentials(existing.credentials);
+    const previous = await readGitHubCredentials(existing.credentials, owner);
     if (
       options?.metadata &&
       (previous.app_id !== credentials.app_id ||
@@ -270,6 +333,7 @@ export const reconnectConnection = async (
   }
   const encryptedCredentials = await getCrypto().encrypt(
     JSON.stringify(credentials),
+    owner,
   );
 
   // Provenance is rewritten only when the caller expresses one: a re-mint
@@ -299,6 +363,8 @@ export const reconnectConnection = async (
         // New credentials supersede the ones the provider refused. Also right for
         // a bare token persist: it only happens after a successful refresh.
         reauthRequiredAt: null,
+        // New credentials: the item was rotated now.
+        rotatedAt: new Date(),
         // An explicit label wins; otherwise `reconnectLabel` keeps a user's
         // rename and lets a provider-derived name follow the account.
         label: options?.label || reconnectLabel(existing, options?.metadata),
@@ -325,7 +391,6 @@ export const reconnectConnection = async (
     });
   // A re-auth can move the bound host (a different org); a bare token
   // persist carries no metadata and changes nothing the agent reads.
-  if (options?.metadata && executor === db) await refreshAgentHomes(scope);
   return updated;
 };
 
@@ -335,7 +400,7 @@ export const reconnectConnection = async (
  * connection is created. Scope-guarded so it can only touch the caller's own row.
  */
 export const linkConnectionToAppConfig = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   connectionId: string,
   appConfigId: string,
 ) => {
@@ -346,12 +411,12 @@ export const linkConnectionToAppConfig = async (
 };
 
 export const updateConnectionLabel = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   connectionId: string,
-  label: string,
+  input: { label?: string; allowPlainHttp?: boolean },
 ) => {
   const existing = await db.appConnection.findFirst({
-    where: scopeOwnership(scope, connectionId),
+    where: { ...scopeOwnership(scope, connectionId), deletedAt: null },
     select: { id: true },
   });
 
@@ -361,11 +426,22 @@ export const updateConnectionLabel = async (
 
   const updated = await db.appConnection.update({
     where: { id: existing.id },
-    data: { label },
-    select: { id: true, provider: true, status: true, label: true },
+    data: {
+      ...(input.label !== undefined && { label: input.label }),
+      // Whether this credential may go over plain http://.
+      ...(input.allowPlainHttp !== undefined && {
+        allowPlainHttp: input.allowPlainHttp,
+      }),
+    },
+    select: {
+      id: true,
+      provider: true,
+      status: true,
+      label: true,
+      allowPlainHttp: true,
+    },
   });
   // The label is what the agent's connected-apps list names the account by.
-  await refreshAgentHomes(scope);
   return updated;
 };
 
@@ -385,6 +461,7 @@ export const promoteConnectionToOrganization = async (
 ) => {
   const existing = await executor.appConnection.findFirst({
     where: {
+      deletedAt: null,
       id: connectionId,
       workspaceId,
       scope: "workspace",
@@ -441,44 +518,64 @@ export const promoteConnectionToOrganization = async (
     data: { scope: "organization", organizationId, workspaceId: null },
     select: { id: true, provider: true, status: true, label: true },
   });
-  if (executor === db) await refreshAgentHomes({ organizationId });
   return updated;
 };
 
+/**
+ * Deletes a connection. With `outer`, it runs inside that transaction, at
+ * that transaction's isolation level, and sends no flush: the caller sends
+ * it after its own commit, for the organization this returns (set when
+ * copies were detached).
+ */
 export const deleteConnection = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   connectionId: string,
+  outer?: Prisma.TransactionClient,
 ) => {
-  const affectedOrg = await db.$transaction(
-    async (tx) => {
-      // Block new FK borrowers until the source is deleted, not dedupe locks.
-      if (scope.organizationId) {
-        await tx.$queryRaw`SELECT id FROM app_connections WHERE id = ${connectionId} AND scope = 'organization' AND organization_id = ${scope.organizationId} FOR UPDATE`;
-      } else if (scope.workspaceId) {
-        await tx.$queryRaw`SELECT id FROM app_connections WHERE id = ${connectionId} AND scope = 'workspace' AND workspace_id = ${scope.workspaceId} FOR UPDATE`;
-      }
-      const connection = await tx.appConnection.findFirst({
-        where: scopeOwnership(scope, connectionId),
-        include: { workspace: { select: { organizationId: true } } },
-      });
-      if (!connection)
-        throw new ServiceError("NOT_FOUND", "Connection not found");
-      const organizationId = await detachCopies(tx, connection);
+  const run = async (tx: Prisma.TransactionClient) => {
+    // Block new FK borrowers until the source is deleted, not dedupe locks.
+    if (scope.organizationId) {
+      await tx.$queryRaw`SELECT id FROM app_connections WHERE id = ${connectionId} AND scope = 'organization' AND organization_id = ${scope.organizationId} FOR UPDATE`;
+    } else if (scope.workspaceId) {
+      await tx.$queryRaw`SELECT id FROM app_connections WHERE id = ${connectionId} AND scope = 'workspace' AND vault_id = ${scope.workspaceId} FOR UPDATE`;
+    }
+    const connection = await tx.appConnection.findFirst({
+      where: { ...scopeOwnership(scope, connectionId), deletedAt: null },
+      include: { workspace: { select: { organizationId: true } } },
+    });
+    if (!connection)
+      throw new ServiceError("NOT_FOUND", "Connection not found");
+    const organizationId = await detachCopies(tx, connection);
+    if (connection.scope === "organization") {
+      // An organization connection (deprecated) has no restore, so it goes
+      // at once.
       await tx.appConnection.delete({ where: { id: connection.id } });
-      return organizationId;
-    },
-    { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
-  );
-  if (affectedOrg) invalidateGatewayCacheForOrg(affectedOrg);
-  await refreshAgentHomes(scope);
+    } else {
+      // Soft: the row leaves every read and stays restorable until the
+      // daily job destroys it. Its copies were handed their own key
+      // above, so none borrows from a deleted row.
+      await tx.appConnection.update({
+        where: { id: connection.id },
+        data: { deletedAt: new Date() },
+      });
+    }
+    return organizationId;
+  };
+  if (outer) return run(outer);
+  const affectedOrg = await db.$transaction(run, {
+    isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+  });
+  if (affectedOrg) flushGatewayCache({ organizationId: affectedOrg });
+  return affectedOrg;
 };
 
 const readGitHubCredentials = async (
   encrypted: string | null,
+  owner: CiphertextOwner,
 ): Promise<Record<string, unknown>> => {
   try {
     const parsed: unknown = encrypted
-      ? JSON.parse(await getCrypto().decrypt(encrypted))
+      ? JSON.parse(await getCrypto().decrypt(encrypted, owner))
       : null;
     if (
       parsed &&
@@ -519,7 +616,7 @@ const detachCopies = async (
   }>,
 ) => {
   const copies = await tx.appConnection.findMany({
-    where: { sourceConnectionId: source.id },
+    where: { deletedAt: null, sourceConnectionId: source.id },
     include: { workspace: { select: { organizationId: true } } },
     orderBy: { id: "asc" },
   });
@@ -539,7 +636,10 @@ const detachCopies = async (
     !organizationId
   )
     throw refuse();
-  const original = await readGitHubCredentials(source.credentials);
+  const original = await readGitHubCredentials(
+    source.credentials,
+    ciphertextOwner("appConnection", organizationId, source.id),
+  );
   if (
     typeof original.private_key !== "string" ||
     !original.private_key.trim() ||
@@ -557,7 +657,8 @@ const detachCopies = async (
         : copy.workspace?.organizationId;
     if (copy.provider !== source.provider || copyOrg !== organizationId)
       throw refuse();
-    const own = await readGitHubCredentials(copy.credentials);
+    const copyOwner = ciphertextOwner("appConnection", organizationId, copy.id);
+    const own = await readGitHubCredentials(copy.credentials, copyOwner);
     if (
       own.repositories !== undefined &&
       own.repositories !== null &&
@@ -594,6 +695,7 @@ const detachCopies = async (
             ...own,
             private_key: original.private_key,
           }),
+          copyOwner,
         ),
       },
     });

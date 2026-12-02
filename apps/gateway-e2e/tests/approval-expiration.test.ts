@@ -26,7 +26,7 @@ describe.skipIf(process.env.E2E_APPROVAL_EXPIRATION !== "1")(
             ],
           });
           const gw = await cx.startGateway(
-            backend === "in-memory" ? { env: { REDIS_HOST: "" } } : {},
+            backend === "in-memory" ? { env: { SHARED_STORE_URL: "" } } : {},
           );
           const request = {
             method: "POST",

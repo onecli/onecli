@@ -5,8 +5,13 @@ import {
   loadInjectionRules,
   loadRulesForSimulation,
 } from "../policy-simulate/load-rules";
-import { resolvePrincipalSet } from "../policy-simulate/principal-set";
+import {
+  agentProfilesOf,
+  principalsForAgent,
+  resolvePrincipalSet,
+} from "../policy-simulate/principal-set";
 import { loadConnectionProviders } from "../policy-simulate/connection-providers";
+import { loadVaultPool } from "../policy-simulate/vault-pool";
 import { loadSecretHosts } from "../policy-simulate/secret-hosts";
 import { toSimRule, type SimRule } from "../policy-simulate/sim-rule";
 import {
@@ -14,7 +19,11 @@ import {
   rollupToolStatus,
   type ToolRollupStatus,
 } from "./effective-tools";
-import { buildInjectionProbe, injectionIdentityMatches } from "./injection";
+import {
+  buildInjectionProbe,
+  grantedSecretIdsOn,
+  injectionIdentityMatches,
+} from "./injection";
 import {
   toProvenance,
   type CredentialProvenance,
@@ -107,6 +116,7 @@ export const effectiveAgents = async (
   });
   const connection = await db.appConnection.findFirst({
     where: {
+      deletedAt: null,
       id: connectionId,
       OR: [
         { workspaceId: ctx.workspaceId },
@@ -120,7 +130,7 @@ export const effectiveAgents = async (
           : []),
       ],
     },
-    select: { id: true, provider: true, scope: true },
+    select: { id: true, provider: true, scope: true, workspaceId: true },
   });
   if (!connection) throw new ServiceError("NOT_FOUND", "Connection not found");
 
@@ -141,7 +151,9 @@ export const effectiveAgents = async (
     workspaceInjectRows,
     secretHosts,
     connectionProviders,
-    principals,
+    workspacePrincipals,
+    profiles,
+    vaultPool,
   ] = await Promise.all([
     loadRulesForSimulation(
       { scope: "organization", organizationId: ctx.organizationId },
@@ -165,6 +177,12 @@ export const effectiveAgents = async (
     loadSecretHosts(ctx.organizationId, ctx.workspaceId),
     loadConnectionProviders(ctx.organizationId, ctx.workspaceId),
     resolvePrincipalSet(ctx.workspaceId, ctx.organizationId),
+    agentProfilesOf(
+      ctx.workspaceId,
+      ctx.organizationId,
+      agents.map((a) => a.id),
+    ),
+    loadVaultPool(ctx.organizationId, ctx.workspaceId),
   ]);
 
   const allRows = [...orgRows, ...workspaceRows];
@@ -196,14 +214,21 @@ export const effectiveAgents = async (
     .map(({ row }) => row);
 
   const entries: EffectiveAgentEntry[] = agents.map((agent) => {
+    // Matched as the gateway matches it: with its vault profile.
+    const principals = principalsForAgent(
+      workspacePrincipals,
+      profiles,
+      agent.id,
+    );
     // Every attachment is a rule (step 7: there is no all-mode "full pool"
     // status left) — the old per-agent grants became `equipment` rules, which
     // the injection load carries. There is no separate "assigned" source left
-    // to distinguish.
-    const refs: RuleRef[] = grantingRules
-      .filter((row) =>
-        injectionIdentityMatches(row.identities, agent.id, principals),
-      )
+    // to distinguish. Never outside the vault: an agent reaches the vault's
+    // own connections and the organization's shared with it, whatever a
+    // rule names, as the gateway loads them.
+    const reachable = vaultPool.connectionIds.has(connection.id);
+    const refs: RuleRef[] = (reachable ? grantingRules : [])
+      .filter((row) => injectionIdentityMatches(row.identities, principals))
       .map((row) => ({
         scope: row.scope === "organization" ? "organization" : "workspace",
         logicalId: row.logicalId,
@@ -232,6 +257,7 @@ export const effectiveAgents = async (
         principals,
         secretHosts,
         connectionProviders,
+        vault: vaultPool,
       });
       const { groups } = computeEffectiveGroups({
         def,
@@ -241,6 +267,7 @@ export const effectiveAgents = async (
         principals,
         probe,
         viewerSeesOrgRules: ctx.viewerSeesOrgRules,
+        secretIdsOn: grantedSecretIdsOn(injectRows, principals, secretHosts),
         // This endpoint is scoped to ONE connection — reflect it as the
         // winner, so per-account rules bind exactly as the gateway would and
         // the N-of-M decisions are per-connection-accurate.

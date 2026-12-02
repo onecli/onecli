@@ -37,8 +37,7 @@ RUN pnpm install --frozen-lockfile
 # Stage 4: Runner
 # ──────────────────────────────────────────────
 FROM node:22.23.4-alpine3.24 AS runner
-# Only packages/db ships here — Apache-2.0, no enterprise-licensed ee/ paths
-# (unlike the serving images).
+# Only packages/db ships here, under Apache-2.0.
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 WORKDIR /app
 

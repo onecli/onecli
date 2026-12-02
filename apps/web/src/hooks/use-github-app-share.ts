@@ -3,7 +3,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { githubAppShare } from "@/lib/api";
 import type { PageScope } from "@/lib/api";
-import { queryKeys } from "@/lib/api/keys";
+import { useQueryKeys } from "@/hooks/use-query-keys";
 import { useInvalidateGrants } from "@/hooks/use-grants";
 import { useOrgMembership } from "@/hooks/use-org";
 
@@ -22,6 +22,7 @@ export const useSharedGitHubInstallations = (
   scope: PageScope = "workspace",
   enabled = true,
 ) => {
+  const queryKeys = useQueryKeys();
   const { data: membership } = useOrgMembership(enabled);
   return useQuery({
     queryKey: queryKeys.connections.githubInstallations(scope),
@@ -36,6 +37,7 @@ export const useSharedGitHubInstallations = (
  * id), so every connection and grant view re-reads. Shared from an agent's
  * page, the API also turns it on for that agent. */
 export const useShareGitHubInstallation = (scope: PageScope = "workspace") => {
+  const queryKeys = useQueryKeys();
   const invalidateGrants = useInvalidateGrants();
   const qc = useQueryClient();
   return useMutation({
@@ -57,6 +59,7 @@ export const useGitHubConnectionRepos = (
   scope: PageScope = "workspace",
   enabled = true,
 ) => {
+  const queryKeys = useQueryKeys();
   const qc = useQueryClient();
   return useQuery({
     queryKey: queryKeys.connections.githubConnectionRepos(connectionId, scope),
@@ -83,6 +86,7 @@ export const useGitHubConnectionRepos = (
 /** Change which repos a connection reaches (null = all). The server flushes
  * the gateway; every connection view re-reads. */
 export const useSetGitHubConnectionRepos = (scope: PageScope = "workspace") => {
+  const queryKeys = useQueryKeys();
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (input: {

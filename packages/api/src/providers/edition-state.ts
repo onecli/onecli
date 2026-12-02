@@ -1,11 +1,11 @@
-import { IS_CLOUD } from "../lib/env";
+import { buildCapability } from "../lib/build-capabilities";
 
 /**
  * The shared machinery behind every provider seam ("edition slot"), plus the
  * flag tracking whether `ensureEditionDefaults()` (package root) has run.
  * Providers whose CLOUD implementation is injected by it fail loudly when read
  * on cloud before it runs — a silent fall-through to the onprem default would
- * mean quotas, RBAC, or KMS quietly off on the hosted platform.
+ * mean quotas, access checks, or KMS quietly off on the hosted platform.
  *
  * Lives in its own module (not `edition-defaults.ts`) so provider files can
  * import it without creating a cycle with the defaults module that imports
@@ -16,7 +16,7 @@ import { IS_CLOUD } from "../lib/env";
  * evaluates route graphs in isolated module registries, so a module-scoped
  * slot exists once PER GRAPH — an injection performed by one render (or by
  * instrumentation) was invisible to a render whose graph re-instantiated
- * this module, and on an entitled self-host the empty role-resolver slot
+ * this module, and on a self-host with role checks the empty access check slot
  * silently denied a workspace's own owner. `globalThis` is per PROCESS, which
  * is the scope injection actually means. Tests keep module-scoped state
  * (vitest isolates module registries per file but shares the worker's
@@ -76,6 +76,12 @@ export interface EditionSlot<T> {
   /** Package-internal: the `ensureEditionDefaults()` injector. */
   setCloudDefault: (v: T) => void;
   get: () => T;
+  /**
+   * `get`, but `undefined` in place of the loud failure: for a read that
+   * decorates an answer (members on a vault card) and must not sink the
+   * route in a host that wired only the providers the route needs.
+   */
+  tryGet: () => T | undefined;
 }
 
 /**
@@ -93,10 +99,10 @@ export interface EditionSlot<T> {
  * always use the thunk form (today none needs to — the only function-typed
  * slot, sessionEnforcer, defaults to null).
  *
- * The seams NOT built on this factory are `newOrgPolicySeeder` and
- * `attachmentStore`, whose onprem arms are also injected (every edition impl
- * rides the DB client, which must not reach a browser bundle) — they fail
- * loudly in BOTH editions instead of resolving a static onprem default.
+ * The seam NOT built on this factory is `newOrgPolicySeeder`, whose onprem
+ * arm is also injected (every edition impl rides the DB client, which must
+ * not reach a browser bundle) — it fails loudly in BOTH editions instead of
+ * resolving a static onprem default.
  */
 export const createEditionSlot = <T>(
   name: string,
@@ -123,10 +129,19 @@ export const createEditionSlot = <T>(
     },
     get: () => {
       if (slotState.overridden) return slotState.override as T;
-      if (IS_CLOUD) {
+      if (buildCapability("slotsTakeBuildDefaults")) {
         return slotState.cloudDefault
           ? (slotState.cloudDefault.value as T)
           : failMissingCloudDefault(name);
+      }
+      return typeof onpremDefault === "function"
+        ? (onpremDefault as () => T)()
+        : onpremDefault;
+    },
+    tryGet: () => {
+      if (slotState.overridden) return slotState.override as T;
+      if (buildCapability("slotsTakeBuildDefaults")) {
+        return slotState.cloudDefault?.value as T | undefined;
       }
       return typeof onpremDefault === "function"
         ? (onpremDefault as () => T)()

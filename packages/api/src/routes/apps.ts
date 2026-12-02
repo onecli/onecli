@@ -11,11 +11,11 @@ import {
   appCallbackPath,
   authorizeScopesFor,
   configKeysFor,
-  groupMembers,
   groupOf,
   isOAuthClientGroupId,
   redirectPathFor,
   signedRedirectPath,
+  vendorApps,
   vendorCallbackPath,
 } from "../apps/oauth/groups";
 import type { AppDefinition } from "../apps/types";
@@ -30,7 +30,7 @@ import {
   type ConnectRequestBody,
   type ConnectResponse,
 } from "../apps/connect-credentials";
-import { getOAuthOrg, getOrgAppConfig, getAppAvailability } from "../providers";
+import { getOAuthOrg, getOrgAppConfig, getReachableApps } from "../providers";
 import {
   signOAuthState,
   verifyOAuthState,
@@ -46,10 +46,7 @@ import {
   getRequestOrigin,
 } from "../lib/request-origin";
 import { buildFragmentBridgeHtml } from "../lib/fragment-bridge";
-import {
-  invalidateGatewayCache,
-  invalidateGatewayCacheForAccount,
-} from "../lib/gateway-invalidate";
+import { flushGatewayCache } from "../lib/gateway-invalidate";
 import {
   extractLabel,
   findDuplicateConnection,
@@ -62,10 +59,7 @@ import {
   listConnectionsByProvider,
 } from "../services/connection-service";
 import { connectGitHubInstallation } from "../services/github-installation-connect-service";
-import {
-  disconnectOwnedConnection,
-  renameOwnedConnection,
-} from "./connections";
+import { disconnectOwnedConnection, patchOwnedConnection } from "./connections";
 import { getConnectionHooks } from "../providers";
 import {
   getAppConfig,
@@ -239,26 +233,9 @@ export const appRoutes = () => {
     return c.body(null, 204);
   });
 
-  // ── PATCH /apps/connections/:connectionId ── rename ─────────────────────
-  // Legacy alias of PATCH /v1/connections/:connectionId — same core.
-  app.patch("/connections/:connectionId", authMiddleware, async (c) => {
-    const auth = c.get("auth");
-    const connectionId = c.req.param("connectionId");
-
-    const body = (await c.req.json().catch(() => null)) as {
-      label?: string;
-    } | null;
-    const label = body?.label?.trim();
-    if (!label) {
-      return c.json({ error: "Label is required" }, 400);
-    }
-
-    const updated = await renameOwnedConnection(auth, connectionId, label);
-    if (!updated) {
-      return c.json({ error: "Connection not found" }, 404);
-    }
-    return c.json(updated);
-  });
+  // ── PATCH /apps/connections/:connectionId ── rename / plain http ───────
+  // Legacy alias of PATCH /v1/connections/:connectionId.
+  app.patch("/connections/:connectionId", authMiddleware, patchOwnedConnection);
 
   // ── GET /apps/configured ── providers with an enabled app config ───────
   // Registered before GET /:provider so the static path isn't swallowed by
@@ -275,20 +252,20 @@ export const appRoutes = () => {
     return c.json([...new Set([...providers, ...Object.keys(orgConfigs)])]);
   });
 
-  // ── GET /apps/available ── app-availability allowlist for this workspace ──
+  // ── GET /apps/available ── the apps this workspace may reach ──
   // Backs the connect-picker filter (policy-engine step 7). `restricted:false`
-  // (no availability provider — self-host — or an "open" org) means every app is available and the
-  // picker is unfiltered; `restricted:true` carries the exact provider set a
+  // (no filter in this build, or an "open" org) means every app is reachable
+  // and the picker is unfiltered; `restricted:true` carries the exact provider set a
   // workspace may connect, mirroring the gateway's runtime availability read.
   // Registered before /:provider so "available" is not captured as a provider.
   app.get("/available", authMiddleware, async (c) => {
     const auth = c.get("auth");
     const workspaceId = requireWorkspaceId(auth);
-    const providers = await getAppAvailability()?.getAvailableProviders(
+    const providers = await getReachableApps()?.getAvailableProviders(
       workspaceId,
       auth.organizationId,
     );
-    // `undefined` (no availability provider — self-host) and `null` (org in "open" mode) both mean
+    // `undefined` (no filter in this build) and `null` (org in "open" mode) both mean
     // unrestricted — never leak an empty allowlist as "nothing available".
     return c.json(
       providers == null
@@ -346,7 +323,7 @@ export const appRoutes = () => {
     const [config, providerConnections] = await Promise.all([
       getAppConfig({ workspaceId }, provider),
       db.appConnection.findMany({
-        where: { workspaceId, provider },
+        where: { deletedAt: null, workspaceId, provider },
         select: {
           id: true,
           label: true,
@@ -748,7 +725,12 @@ export const appRoutes = () => {
           scope: { workspaceId: state.workspaceId },
           organizationId: stateOrgId,
           credentials,
-          options: { scopes, metadata, appConfigId: resolved.appConfigId },
+          options: {
+            scopes,
+            metadata,
+            appConfigId: resolved.appConfigId,
+            userId: actorId,
+          },
           reconnectId,
           beforeCreate: () => getConnectionHooks().beforeCreate(stateOrgId),
         });
@@ -801,6 +783,7 @@ export const appRoutes = () => {
             scopes,
             metadata,
             appConfigId: resolved.appConfigId,
+            userId: actorId,
           },
         );
         createdId = fresh.id;
@@ -824,7 +807,7 @@ export const appRoutes = () => {
         );
       }
 
-      invalidateGatewayCacheForAccount(state.workspaceId);
+      flushGatewayCache({ workspaceId: state.workspaceId });
 
       const successParams = new URLSearchParams({ status: "success" });
       if (state.agentName) {
@@ -895,7 +878,7 @@ export const appRoutes = () => {
       // state's app when it is one, else the vendor's first app.
       return invalidStateRedirect(
         c,
-        provider && getApp(provider) ? provider : groupMembers(group)[0]!,
+        provider && getApp(provider) ? provider : vendorApps(group)[0]!,
       );
     }
     return handleOAuthCallback(c, provider, stateParam, state);
@@ -1070,7 +1053,7 @@ export const appRoutes = () => {
             { workspaceId },
             provider,
             credentials,
-            workspaceConnectionOpts,
+            { ...workspaceConnectionOpts, userId: auth.userId },
           );
           connection = fresh;
           created = { id: fresh.id, label: fresh.label };
@@ -1113,7 +1096,7 @@ export const appRoutes = () => {
         );
       }
 
-      invalidateGatewayCache(c.req.raw);
+      await flushGatewayCache({ workspaceId });
 
       // `connection` is present only for a brand-new connection: the popup's
       // attach step keys on it (an existing one keeps its grants, plus the
@@ -1308,7 +1291,7 @@ export const appRoutes = () => {
       appDef.blocklist ?? [],
     );
 
-    invalidateGatewayCache(c.req.raw);
+    await flushGatewayCache({ workspaceId });
     return c.json(result, 201);
   });
 
@@ -1323,7 +1306,7 @@ export const appRoutes = () => {
       return c.json({ error: "enabled is required" }, 400);
 
     await toggleBlocklistRule({ workspaceId }, ruleId, body.enabled);
-    invalidateGatewayCache(c.req.raw);
+    await flushGatewayCache({ workspaceId });
     return c.json({ success: true });
   });
 
@@ -1334,7 +1317,7 @@ export const appRoutes = () => {
     const ruleId = c.req.param("ruleId")!;
 
     await removeBlocklistRule({ workspaceId }, ruleId);
-    invalidateGatewayCache(c.req.raw);
+    await flushGatewayCache({ workspaceId });
     return c.body(null, 204);
   });
 

@@ -1,9 +1,9 @@
 // provisionEnv's networking half: the external-URL persist/freeze/hint logic
 // and the bind/URL cross-check. Each case runs against a temp EnvFile
-// pre-seeded with valid secrets, DOCKER_GID and COMPOSE_PROFILES so the
-// docker-dependent branches (gid detection, legacy-volume probe) never run.
+// pre-seeded with valid secrets so the docker-dependent branch (the
+// legacy-volume probe) never runs.
 
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -15,16 +15,17 @@ import {
   provisionEnv,
   resolveDisplayUrls,
 } from "./steps.mjs";
+import { pgVolumeName } from "./detect.mjs";
 
 const VALID_KEY = Buffer.alloc(32, 7).toString("base64");
-const SEED = [
+const SEED_SECRETS = [
   `SECRET_ENCRYPTION_KEY=${VALID_KEY}`,
   "BETTER_AUTH_SECRET=seeded-better-auth-secret",
   "GATEWAY_INTERNAL_SECRET=seeded-gateway-secret",
-  `RUNNER_TOKEN=rnr_${"a".repeat(64)}`,
-  `CHANNEL_ADAPTER_TOKEN=cha_${"a".repeat(64)}`,
-  "DOCKER_GID=0",
-  "COMPOSE_PROFILES=runner",
+];
+const SEED = [
+  ...SEED_SECRETS,
+  "POSTGRES_PASSWORD=seeded-postgres-password",
 ].join("\n");
 
 const makeEnv = (extraLines = []) => {
@@ -75,7 +76,9 @@ test("a loopback bind gets the hint stub, which a later run self-upgrades", asyn
 });
 
 test("keep-existing: a configured URL survives a re-run with a different flag", async () => {
-  const { dir, env } = makeEnv(["ONECLI_EXTERNAL_URL=http://kept.example:10254"]);
+  const { dir, env } = makeEnv([
+    "ONECLI_EXTERNAL_URL=http://kept.example:10254",
+  ]);
   await provisionEnv(env, {
     bind: "127.0.0.1",
     externalUrl: "http://other.example:10254",
@@ -114,7 +117,9 @@ test("resolveDisplayUrls derives ports mode from the canonical URL", async () =>
 });
 
 test("resolveDisplayUrls: https means proxy mode; a bare alias never derives", async () => {
-  const { dir, env } = makeEnv(["ONECLI_EXTERNAL_URL=https://onecli.example.com"]);
+  const { dir, env } = makeEnv([
+    "ONECLI_EXTERNAL_URL=https://onecli.example.com",
+  ]);
   assert.deepEqual(resolveDisplayUrls(env), {
     external: "https://onecli.example.com",
     api: "https://onecli.example.com",
@@ -129,4 +134,173 @@ test("resolveDisplayUrls: https means proxy mode; a bare alias never derives", a
     gateway: "http://localhost:10255",
   });
   rmSync(alias.dir, { recursive: true, force: true });
+});
+
+const bareEnv = () => {
+  const dir = mkdtempSync(join(tmpdir(), "onecli-steps-test-"));
+  const path = join(dir, ".env");
+  writeFileSync(path, SEED_SECRETS.join("\n") + "\n");
+  return { dir, env: new EnvFile(path, { label: "steps.test" }) };
+};
+
+test("a new install gets a generated database password, never the default", async () => {
+  const { dir, env } = bareEnv();
+  await provisionEnv(env, { bind: "127.0.0.1", databaseExists: () => false });
+  const pw = env.get("POSTGRES_PASSWORD");
+  assert.match(pw, /^[0-9a-f]{48}$/);
+  assert.notEqual(pw, "onecli");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("a database made before keeps the password it was made with", async () => {
+  const { dir, env } = bareEnv();
+  await provisionEnv(env, { bind: "127.0.0.1", databaseExists: () => true });
+  assert.equal(env.get("POSTGRES_PASSWORD"), "onecli");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("the database probe names the compose project's volume", async () => {
+  const { dir, env } = bareEnv();
+  env.upsert("COMPOSE_PROJECT_NAME", "acme");
+  let probed = "";
+  await provisionEnv(env, {
+    bind: "127.0.0.1",
+    databaseExists: (volume) => {
+      probed = volume;
+      return true;
+    },
+  });
+  assert.equal(probed, "acme_pgdata");
+  assert.equal(pgVolumeName({}, undefined), "onecli_pgdata");
+  assert.equal(
+    pgVolumeName({ COMPOSE_PROJECT_NAME: "shell" }, "file"),
+    "shell_pgdata",
+  );
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("a set database password is never replaced", async () => {
+  const { dir, env } = makeEnv();
+  await provisionEnv(env, {
+    bind: "127.0.0.1",
+    databaseExists: () => assert.fail("must not probe"),
+  });
+  assert.equal(env.get("POSTGRES_PASSWORD"), "seeded-postgres-password");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("agents get the bind address on Linux, never the compose-network name", async (t) => {
+  for (const [bind, want] of [
+    ["172.17.0.1", "172.17.0.1:10255"],
+    ["192.168.1.20", "192.168.1.20:10255"],
+    ["127.0.0.1", undefined],
+    ["0.0.0.0", undefined],
+  ]) {
+    await t.test(bind, async () => {
+      const { dir, env } = makeEnv();
+      await provisionEnv(env, { bind });
+      assert.equal(env.get("ONECLI_AGENT_PROXY_ADDRESS"), want);
+      rmSync(dir, { recursive: true, force: true });
+    });
+  }
+});
+
+test("the agent address follows a custom gateway port and keeps a set one", async () => {
+  const custom = makeEnv(["ONECLI_GATEWAY_PORT=24814"]);
+  await provisionEnv(custom.env, { bind: "172.17.0.1" });
+  assert.equal(
+    custom.env.get("ONECLI_AGENT_PROXY_ADDRESS"),
+    "172.17.0.1:24814",
+  );
+  rmSync(custom.dir, { recursive: true, force: true });
+
+  const kept = makeEnv(["ONECLI_AGENT_PROXY_ADDRESS=agents.example:10255"]);
+  await provisionEnv(kept.env, { bind: "172.17.0.1" });
+  assert.equal(
+    kept.env.get("ONECLI_AGENT_PROXY_ADDRESS"),
+    "agents.example:10255",
+  );
+  rmSync(kept.dir, { recursive: true, force: true });
+});
+
+// An IPv6 bind: every URL setup writes brackets it, and agents get a name,
+// since agent.env and the connect script take host:port with a name or an
+// IPv4 address only.
+test("an IPv6 bind writes bracketed URLs and gives agents the URL's name", async () => {
+  const named = makeEnv();
+  await provisionEnv(named.env, {
+    bind: "2001:db8::20",
+    externalUrl: "http://onecli.example:10254",
+  });
+  assert.equal(named.env.get("ONECLI_BIND_HOST"), "2001:db8::20");
+  assert.equal(
+    named.env.get("ONECLI_AGENT_PROXY_ADDRESS"),
+    "onecli.example:10255",
+  );
+  rmSync(named.dir, { recursive: true, force: true });
+
+  const frozen = makeEnv();
+  await assert.rejects(
+    () => provisionEnv(frozen.env, { bind: "2001:db8::20" }),
+    /IPv6 address/,
+  );
+  // The URL it froze before refusing parses, so a re-run with a name works.
+  const url = new URL(frozen.env.get("ONECLI_EXTERNAL_URL"));
+  assert.equal(url.hostname, "[2001:db8::20]");
+  assert.equal(url.port, "10254");
+  rmSync(frozen.dir, { recursive: true, force: true });
+
+  const set = makeEnv(["ONECLI_AGENT_PROXY_ADDRESS=agents.example:10255"]);
+  await provisionEnv(set.env, { bind: "2001:db8::20" });
+  assert.equal(
+    set.env.get("ONECLI_AGENT_PROXY_ADDRESS"),
+    "agents.example:10255",
+  );
+  rmSync(set.dir, { recursive: true, force: true });
+});
+
+test("an IPv6 loopback or wildcard bind keeps the compose default for agents", async (t) => {
+  for (const bind of ["::1", "[::1]", "::", "[::]"]) {
+    await t.test(bind, async () => {
+      const { dir, env } = makeEnv();
+      await provisionEnv(env, { bind });
+      assert.equal(env.get("ONECLI_AGENT_PROXY_ADDRESS"), undefined);
+      rmSync(dir, { recursive: true, force: true });
+    });
+  }
+});
+
+test("resolveDisplayUrls brackets an IPv6 bind", async () => {
+  const { dir, env } = makeEnv(["ONECLI_BIND_HOST=2001:db8::20"]);
+  const urls = resolveDisplayUrls(env);
+  assert.equal(urls.external, "http://[2001:db8::20]:10254");
+  assert.equal(urls.api, "http://[2001:db8::20]:10256");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// An upgrade of a 2.x install on an IPv6 bind: its file has the bind and
+// no agent address. Setup must never write the unbracketed address the api
+// refuses to start with; it gives agents the URL's name, or stops before
+// anything is saved, so the running install stays up.
+test("upgrading an IPv6 install never writes an address the api refuses", async () => {
+  const named = makeEnv([
+    "ONECLI_BIND_HOST=2001:db8::20",
+    "ONECLI_EXTERNAL_URL=http://onecli.example:10254",
+  ]);
+  await provisionEnv(named.env, {});
+  assert.equal(
+    named.env.get("ONECLI_AGENT_PROXY_ADDRESS"),
+    "onecli.example:10255",
+  );
+  rmSync(named.dir, { recursive: true, force: true });
+
+  const bare = makeEnv([
+    "ONECLI_BIND_HOST=2001:db8::20",
+    "ONECLI_EXTERNAL_URL=http://[2001:db8::20]:10254",
+  ]);
+  const before = readFileSync(join(bare.dir, ".env"), "utf8");
+  await assert.rejects(() => provisionEnv(bare.env, {}), /IPv6 address/);
+  assert.equal(bare.env.get("ONECLI_AGENT_PROXY_ADDRESS"), undefined);
+  assert.equal(readFileSync(join(bare.dir, ".env"), "utf8"), before);
+  rmSync(bare.dir, { recursive: true, force: true });
 });

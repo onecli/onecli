@@ -8,11 +8,6 @@
 // request goes through. This module reads that record and builds the GitHub
 // links and admin message the dashboard shows for it.
 
-/** The app whose OAuth connection the gateway records refusals for. A GitHub
- * App installation is authorized by the installation itself, so it never
- * has these refusals. */
-export const GITHUB_OAUTH_PROVIDER = "github";
-
 /** `approval_required`: the organization restricts OAuth apps and has not
  * approved OneCLI. `sso_required`: the organization enforces SAML SSO and the
  * connection was authorized without an active SSO session. */
@@ -50,23 +45,6 @@ export const extractGitHubOrgAccess = (
     issues.push({ org, reason: entry.reason });
   }
   return issues.sort((a, b) => a.org.localeCompare(b.org));
-};
-
-/** The first of `connections` that records a refusal for `org`
- * (case-insensitive, as GitHub logins are), with that refusal; undefined
- * once none records it. */
-export const findGitHubOrgAccess = <C extends { metadata?: unknown }>(
-  connections: readonly C[],
-  org: string,
-): { connection: C; issue: GitHubOrgAccessIssue } | undefined => {
-  const wanted = org.toLowerCase();
-  for (const connection of connections) {
-    const issue = extractGitHubOrgAccess(connection.metadata).find(
-      (i) => i.org.toLowerCase() === wanted,
-    );
-    if (issue) return { connection, issue };
-  }
-  return undefined;
 };
 
 /** The status-line summary for an account some GitHub organizations refused. */

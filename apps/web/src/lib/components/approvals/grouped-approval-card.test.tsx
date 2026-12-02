@@ -1,5 +1,11 @@
 // @vitest-environment jsdom
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   BATCH_SETTLE_MS,
@@ -7,12 +13,20 @@ import {
 } from "@onecli/api/lib/approval-groups";
 import type { PendingApproval } from "@/lib/api/approvals";
 
-const state = vi.hoisted(() => ({ mutate: vi.fn(), isPending: false }));
+const state = vi.hoisted(() => ({
+  mutate: vi.fn(),
+  always: vi.fn(),
+  isPending: false,
+}));
 vi.mock("@/hooks/use-approvals", () => ({
   useDecideApprovals: () => ({
     mutate: state.mutate,
     isPending: state.isPending,
   }),
+  useAlwaysAllow: () => ({ mutate: state.always, isPending: false }),
+}));
+vi.mock("@/hooks/use-org", () => ({
+  useOrgMembership: () => ({ data: { isAdmin: true } }),
 }));
 vi.mock("./approval-details-dialog", () => ({
   ApprovalDetailsDialog: () => null,
@@ -40,6 +54,9 @@ const contact = (
     path: "/services/data/v60.0/sobjects/Contact",
     headers: {},
     app: "salesforce",
+    // Held by the agent's Salesforce grant asking for `create_record`: the
+    // permission an Always allow click flips.
+    grantTool: { connectionId: "sf-conn", toolId: "create_record" },
     agent: { id: "ofer", name: "Ofer" },
     batch: { id: "t1", label: "Add contacts" },
     summary: {
@@ -51,7 +68,7 @@ const contact = (
       ],
     },
     // Arrived a minute ago: a batch that has settled, so its tagged total
-    // never holds Approve all unless a test says so.
+    // never holds Allow once unless a test says so.
     createdAt: new Date(Date.now() - 60_000 + n).toISOString(),
     expiresAt: new Date(Date.now() + 180_000).toISOString(),
     ...over,
@@ -64,6 +81,7 @@ const del = (name: string, id: string): PendingApproval => {
   const url = `https://acme.my.salesforce.com/${id}`;
   return contact(name, {
     batch: undefined,
+    grantTool: { connectionId: "sf-conn", toolId: "delete_record" },
     summary: {
       action: `Delete Contact ${name}`,
       subject: {
@@ -85,6 +103,7 @@ const card = (approvals: PendingApproval[], props = {}) => {
 
 beforeEach(() => {
   state.mutate.mockReset();
+  state.always.mockReset();
   state.isPending = false;
 });
 
@@ -104,55 +123,74 @@ describe("GroupedApprovalCard", () => {
     expect(screen.getByText("Ada Test")).toBeInTheDocument();
   });
 
-  it("Approve all decides exactly the requests on the card", () => {
-    const rows = [contact("Ada"), contact("Ben")];
-    card(rows);
-    fireEvent.click(screen.getByText("Approve all 2"));
-    expect(state.mutate).toHaveBeenCalledWith({
-      ids: rows.map((r) => r.id),
-      decision: "approve",
-    });
+  it("shows exactly Allow once, Always allow, Deny; rows have no buttons of their own", () => {
+    card([contact("Ada"), contact("Ben")]);
+    const labels = screen
+      .getAllByRole("button")
+      .filter((b) => !b.getAttribute("aria-label")?.startsWith("Details"))
+      .map((b) => b.textContent?.trim());
+    expect(labels).toEqual(["Deny", "Allow once", "Always allow"]);
+    expect(screen.queryByRole("button", { name: /^Approve/ })).toBeNull();
+    // Each row keeps its details.
+    expect(
+      screen.getByRole("button", { name: "Details: Ada Test" }),
+    ).toBeInTheDocument();
   });
 
-  it("a row decides only itself, and its buttons name it", () => {
+  it("Always allow covers every request on the card", () => {
     const rows = [contact("Ada"), contact("Ben")];
     card(rows);
-    fireEvent.click(screen.getByRole("button", { name: "Deny Ben Test" }));
-    expect(state.mutate).toHaveBeenCalledWith(
-      { ids: [rows[1]!.id], decision: "deny" },
+    fireEvent.click(screen.getByRole("button", { name: "Always allow" }));
+    expect(state.always).toHaveBeenCalledWith(
+      { ids: rows.map((r) => r.id) },
       expect.anything(),
     );
   });
 
-  it("a decided row stays on the card, disabled, showing only the choice made", () => {
-    const rows = [contact("Ada"), contact("Ben"), contact("Cy")];
-    card(rows);
-    fireEvent.click(screen.getByRole("button", { name: "Approve Ada Test" }));
-
-    expect(screen.getByText("Ada Test")).toBeInTheDocument();
-    expect(screen.getByRole("status")).toHaveTextContent("Approved");
+  it("offers Always allow on a card of deletes; hides it when a request reaches someone", () => {
+    card([
+      del("Olivia Martinez", "003fn00000Fc1s0AAB"),
+      { ...del("Sarah Davis", "003fn00000Fc1s1AAB"), method: "DELETE" },
+    ]);
     expect(
-      screen.queryByRole("button", { name: "Approve Ada Test" }),
-    ).toBeNull();
-    // Approve all now covers only the two still undecided.
-    fireEvent.click(screen.getByText("Approve all 2"));
-    expect(state.mutate).toHaveBeenLastCalledWith({
-      ids: [rows[1]!.id, rows[2]!.id],
-      decision: "approve",
-    });
+      screen.getByRole("button", { name: "Always allow" }),
+    ).toBeInTheDocument();
+    cleanup();
+    card([
+      contact("Ada"),
+      {
+        ...contact("Ben"),
+        method: "POST",
+        path: "/gmail/v1/users/me/messages/send",
+      },
+    ]);
+    expect(screen.queryByRole("button", { name: "Always allow" })).toBeNull();
   });
 
-  it("a row whose decision didn't go through is live again", () => {
+  it("hides Always allow when a request names no permission to flip", () => {
+    // A request outside every catalog tool (Salesforce's composite
+    // endpoint, held by the grant's "all other writes" catch-all): the
+    // click would change nothing Manage permissions shows, so only Allow
+    // once is offered. One such request hides it for the whole card.
+    card([
+      contact("Ada"),
+      contact("Ben", {
+        path: "/services/data/v62.0/composite/sobjects",
+        grantTool: null,
+      }),
+    ]);
+    expect(screen.queryByRole("button", { name: "Always allow" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Allow once" })).toBeEnabled();
+  });
+
+  it("Allow once decides exactly the requests on the card", () => {
     const rows = [contact("Ada"), contact("Ben")];
-    state.mutate.mockImplementation((_vars, opts) =>
-      opts?.onSuccess?.({ failed: [rows[0]!.id], stale: 0 }),
-    );
     card(rows);
-    fireEvent.click(screen.getByRole("button", { name: "Approve Ada Test" }));
-    expect(screen.queryByRole("status")).toBeNull();
-    expect(
-      screen.getByRole("button", { name: "Approve Ada Test" }),
-    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Allow once" }));
+    expect(state.mutate).toHaveBeenCalledWith({
+      ids: rows.map((r) => r.id),
+      decision: "approve",
+    });
   });
 
   it("keeps rows the thread already settled, each with its outcome", () => {
@@ -166,40 +204,12 @@ describe("GroupedApprovalCard", () => {
     );
     expect(screen.getByText("Ada Test")).toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveTextContent("Denied");
-    expect(screen.getByText("Approve all 1")).toBeInTheDocument();
-  });
-
-  it("a settled row whose approved request did nothing says so on its badge, the reason readable without a hover", () => {
-    const [ada, ben] = [contact("Ada"), contact("Ben")];
-    const [group] = groupApprovals([ben!]);
-    render(
-      <GroupedApprovalCard
-        group={group!}
-        settled={[
-          {
-            approval: ada!,
-            outcome: "approved",
-            via: "slack",
-            result: {
-              ok: false,
-              error: "Email: invalid email address",
-              action: "Create Contact",
-            },
-          },
-        ]}
-      />,
-    );
-    const badge = screen.getByRole("status");
-    // The count fits the badge; the whole line is its tooltip AND what a
-    // screen reader hears, so keyboard and touch users get the reason too.
-    expect(badge).toHaveTextContent("Approved in Slack · It failed");
-    expect(badge).toHaveAttribute(
-      "title",
-      "It failed · Email: invalid email address",
-    );
-    expect(badge.querySelector(".sr-only")?.textContent?.trim()).toBe(
-      "· It failed · Email: invalid email address",
-    );
+    // The buttons cover only the one still undecided.
+    fireEvent.click(screen.getByRole("button", { name: "Allow once" }));
+    expect(state.mutate).toHaveBeenCalledWith({
+      ids: [ben!.id],
+      decision: "approve",
+    });
   });
 
   it("pins and flags an odd action so it can't hide in the batch", () => {
@@ -234,7 +244,9 @@ describe("GroupedApprovalCard", () => {
     });
     // A focused button keeps its own Enter.
     state.mutate.mockReset();
-    fireEvent.keyDown(screen.getByText("Deny all"), { key: "Enter" });
+    fireEvent.keyDown(screen.getByRole("button", { name: "Deny" }), {
+      key: "Enter",
+    });
     expect(state.mutate).not.toHaveBeenCalled();
   });
 
@@ -257,8 +269,8 @@ describe("GroupedApprovalCard", () => {
     expect(state.mutate).not.toHaveBeenCalled();
   });
 
-  it("holds Approve all while a tagged batch is still arriving", () => {
-    // MUTATION-TESTED: without the hold, "Approve all 12" approves part of
+  it("holds the allow buttons while a tagged batch is still arriving", () => {
+    // MUTATION-TESTED: without the hold, an allow over 12 approves part of
     // a 20-record task the reviewer believes is the whole of it.
     const now = new Date().toISOString();
     const batch = { id: "t3", label: "Set Title", total: 20 };
@@ -269,25 +281,26 @@ describe("GroupedApprovalCard", () => {
     expect(
       screen.getByText("12 of 20 here, waiting for the rest…"),
     ).toHaveAttribute("role", "status");
-    const approve = screen.getByRole("button", { name: /Waiting for 8 more/ });
-    expect(approve).toBeDisabled();
+    expect(screen.getByText("Waiting for 8 more")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Allow once" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Always allow" })).toBeDisabled();
     // Enter from the card can't get around it either.
     fireEvent.keyDown(screen.getByRole("group"), { key: "Enter" });
     expect(state.mutate).not.toHaveBeenCalled();
     // Denying is the safe direction: still one click.
-    fireEvent.click(screen.getByRole("button", { name: /Deny all/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Deny" }));
     expect(state.mutate).toHaveBeenCalledWith({
       ids: rows.map((r) => r.id),
       decision: "deny",
     });
   });
 
-  it("offers Approve all once the whole batch arrived", () => {
+  it("offers the allow buttons once the whole batch arrived", () => {
     const now = new Date().toISOString();
     const batch = { id: "t4", label: "Set Title", total: 3 };
     card(["A", "B", "C"].map((f) => contact(f, { batch, createdAt: now })));
     expect(screen.queryByText(/waiting for the rest|never arrived/)).toBeNull();
-    expect(screen.getByRole("button", { name: "Approve all 3" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Allow once" })).toBeEnabled();
   });
 
   it("lifts the hold by itself once the batch goes quiet", () => {
@@ -300,15 +313,11 @@ describe("GroupedApprovalCard", () => {
           contact(`L${i}`, { batch, createdAt: now }),
         ),
       );
-      expect(
-        screen.getByRole("button", { name: /Waiting for 1 more/ }),
-      ).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Allow once" })).toBeDisabled();
       act(() => {
         vi.advanceTimersByTime(BATCH_SETTLE_MS + 1_000);
       });
-      expect(
-        screen.getByRole("button", { name: "Approve all 19" }),
-      ).toBeEnabled();
+      expect(screen.getByRole("button", { name: "Allow once" })).toBeEnabled();
     } finally {
       vi.useRealTimers();
     }
@@ -322,24 +331,24 @@ describe("GroupedApprovalCard", () => {
     card(rows);
     expect(
       screen.getByText(
-        "19 of 20 here. The other one may only be sent after you decide these. Approve all covers the 19 shown.",
+        "19 of 20 here. The other one may only be sent after you decide these. An allow covers the 19 shown.",
       ),
     ).toHaveAttribute("role", "status");
-    fireEvent.click(screen.getByRole("button", { name: "Approve all 19" }));
+    fireEvent.click(screen.getByRole("button", { name: "Allow once" }));
     expect(state.mutate).toHaveBeenCalledWith({
       ids: rows.map((r) => r.id),
       decision: "approve",
     });
   });
 
-  it("shows a batch of up to 25 whole, so Approve all is one click", () => {
+  it("shows a batch of up to 25 whole, so allowing it is one click", () => {
     // MUTATION-TESTED: collapse to 5 again and the first click only
     // reveals the rows (Review all), the old two-click card.
     const rows = Array.from({ length: 20 }, (_, i) => contact(`R${i}`));
     card(rows);
     expect(screen.getAllByRole("listitem")).toHaveLength(20);
     expect(screen.queryByText(/Show all/)).toBeNull();
-    fireEvent.click(screen.getByText("Approve all 20"));
+    fireEvent.click(screen.getByRole("button", { name: "Allow once" }));
     expect(state.mutate).toHaveBeenCalledWith({
       ids: rows.map((r) => r.id),
       decision: "approve",
@@ -358,10 +367,10 @@ describe("GroupedApprovalCard", () => {
     // requests nobody looked at get approved.
     const rows = Array.from({ length: 27 }, (_, i) => contact(`Q${i}`));
     card(rows);
-    fireEvent.click(screen.getByText("Review all 27"));
+    fireEvent.click(screen.getByRole("button", { name: "Allow once" }));
     expect(state.mutate).not.toHaveBeenCalled();
     expect(screen.getAllByRole("listitem")).toHaveLength(27);
-    fireEvent.click(screen.getByText("Approve all 27"));
+    fireEvent.click(screen.getByRole("button", { name: "Allow once" }));
     expect(state.mutate).toHaveBeenCalledWith({
       ids: rows.map((r) => r.id),
       decision: "approve",
@@ -377,11 +386,13 @@ describe("GroupedApprovalCard", () => {
     expect(screen.getByText(/Ada Test · Ben Test/)).toBeInTheDocument();
     expect(screen.getByText(/\+1 more/)).toBeInTheDocument();
     expect(screen.getByText(/Ofer ·/)).toBeInTheDocument();
-    // A glance: no keyboard hints, one "Review" button, the countdown in
-    // the meta line.
+    // A glance: no keyboard hints, the countdown in the meta line.
     expect(screen.queryByText(/esc deny/)).toBeNull();
     expect(screen.queryByText(/Undecided means denied/)).toBeNull();
-    expect(screen.getAllByRole("button", { name: /Review/ })).toHaveLength(1);
+    // Allow once first reveals the rows nobody has seen.
+    fireEvent.click(screen.getByRole("button", { name: "Allow once" }));
+    expect(state.mutate).not.toHaveBeenCalled();
+    expect(screen.getAllByRole("listitem")).toHaveLength(3);
     expect(screen.getByText(/3 waiting/).textContent).toMatch(/expires in/);
   });
 
@@ -398,11 +409,9 @@ describe("GroupedApprovalCard", () => {
     card(rows);
     expect(screen.getAllByText("List lead lists")).toHaveLength(1);
     expect(screen.getByText("Request 2")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Approve Request 3" }));
-    expect(state.mutate).toHaveBeenCalledWith(
-      { ids: [rows[2]!.id], decision: "approve" },
-      expect.anything(),
-    );
+    expect(
+      screen.getByRole("button", { name: "Details: Request 3" }),
+    ).toBeInTheDocument();
   });
 
   it("the bell's preview of rows with nothing of their own names them apart", () => {
@@ -418,9 +427,8 @@ describe("GroupedApprovalCard", () => {
   it("disables every decision while one is in flight", () => {
     state.isPending = true;
     card([contact("Ada"), contact("Ben")]);
-    expect(
-      screen.getByRole("button", { name: /Approve all 2/ }),
-    ).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Allow once" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Deny" })).toBeDisabled();
   });
 });
 
@@ -495,29 +503,23 @@ describe("GroupedApprovalCard: a record per row", () => {
         }),
       ).toBeInTheDocument();
     }
-    // No per-request rows, and no Approve/Deny per record until asked for.
-    expect(screen.queryByRole("button", { name: /^Approve Batch/ })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Approve all 20" }));
+    // No per-request rows.
+    expect(screen.queryByText("Show each request (20)")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Allow once" }));
     expect(state.mutate).toHaveBeenCalledWith({
       ids: rows.map((r) => r.id),
       decision: "approve",
     });
   });
 
-  it("shows each request on demand, decidable one by one", () => {
-    const rows = [
+  it("shows each request on demand, read-only", () => {
+    card([
       update("Batch Test01", "003QO00000Sum90AA"),
       update("Batch Test02", "003QO00000Sum91AA"),
-    ];
-    card(rows);
+    ]);
     fireEvent.click(screen.getByText("Show each request (2)"));
-    fireEvent.click(
-      screen.getByRole("button", { name: "Approve Batch Test01" }),
-    );
-    expect(state.mutate).toHaveBeenCalledWith(
-      { ids: [rows[0]!.id], decision: "approve" },
-      expect.anything(),
-    );
+    expect(screen.getAllByRole("listitem")).toHaveLength(2);
+    expect(screen.queryByRole("button", { name: /^Approve/ })).toBeNull();
   });
 
   it("goes back to the summary from each request", () => {
@@ -534,22 +536,7 @@ describe("GroupedApprovalCard: a record per row", () => {
     expect(screen.getByText("Show each request (2)")).toBeInTheDocument();
   });
 
-  it("drops the summary once a row is decided, so it never claims a change for every record", () => {
-    // MUTATION-TESTED: drop the decided-row check and "Show summary" brings
-    // back "Title → After · 2 contacts" over a row already approved.
-    card([
-      update("Batch Test01", "003QO00000Sum70AA"),
-      update("Batch Test02", "003QO00000Sum71AA"),
-    ]);
-    fireEvent.click(screen.getByText("Show each request (2)"));
-    fireEvent.click(
-      screen.getByRole("button", { name: "Approve Batch Test01" }),
-    );
-    expect(screen.queryByRole("button", { name: "Show summary" })).toBeNull();
-    expect(screen.queryByText("Title → After")).toBeNull();
-  });
-
-  it("names past 25 make Approve all reveal each request first", () => {
+  it("names past 25 make Allow once reveal each request first", () => {
     // MUTATION-TESTED: ignore NAMES_SHOWN and one click approves 27 records
     // the reviewer never saw named.
     card(
@@ -561,8 +548,7 @@ describe("GroupedApprovalCard: a record per row", () => {
       ),
     );
     expect(screen.getByText("27 contacts")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Approve all 27" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Review all 27" }));
+    fireEvent.click(screen.getByRole("button", { name: "Allow once" }));
     expect(state.mutate).not.toHaveBeenCalled();
     expect(screen.queryByText("Title → After")).toBeNull();
     expect(screen.getAllByRole("listitem")).toHaveLength(27);
@@ -692,7 +678,7 @@ describe("GroupedApprovalCard: a shared record", () => {
 describe("GroupedApprovalCard: a batch of record lists", () => {
   // One task split by field set (6 x industry, 1 x employees, 2 x both):
   // three bulk calls whose titles differ, one change. It reads as ONE table,
-  // by the same rule Slack's card uses (`mergeBatchTables`, tested in
+  // by the shared rule (`mergeBatchTables`, tested in
   // @onecli/api); here, how the web shows it.
   const IND = { api: "Industry", label: "Industry" };
   const EMP = { api: "NumberOfEmployees", label: "Number of employees" };
@@ -736,7 +722,7 @@ describe("GroupedApprovalCard: a batch of record lists", () => {
     ),
   ];
 
-  it("shows one table of every record, no odd-one-out warning, Approve all over the 3 requests", () => {
+  it("shows one table of every record, no odd-one-out warning, Allow once over the 3 requests", () => {
     const approvals = fieldSplit();
     card(approvals);
     expect(screen.getByText("Update 9 Accounts")).toBeInTheDocument();
@@ -746,27 +732,23 @@ describe("GroupedApprovalCard: a batch of record lists", () => {
       expect(region.textContent).toContain(`Account ${i}`);
     }
     expect(region.textContent).toContain("Number of employees");
-    fireEvent.click(screen.getByRole("button", { name: /Approve all 9/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Allow once" }));
     expect(state.mutate).toHaveBeenCalledWith({
       ids: approvals.map((a) => a.id),
       decision: "approve",
     });
   });
 
-  it("can still decide each request, and back", () => {
+  it("can still show each request, and back", () => {
     card(fieldSplit());
-    fireEvent.click(
-      screen.getByRole("button", { name: /Decide each request/ }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: /Show each request/ }));
     expect(screen.queryByRole("region", { name: /changes/ })).toBeNull();
-    expect(
-      screen.getAllByRole("button", { name: /^Approve (?!all)/ }),
-    ).toHaveLength(3);
+    expect(screen.getAllByRole("listitem")).toHaveLength(3);
     fireEvent.click(screen.getByRole("button", { name: "Show as one table" }));
     expect(screen.getByRole("region", { name: /changes/ })).toBeInTheDocument();
   });
 
-  it("goes back to rows once a request is decided, here or elsewhere", () => {
+  it("goes back to rows once a request is decided elsewhere", () => {
     const [ind, emp, both] = fieldSplit();
     const [group] = groupApprovals([ind!, both!]);
     const { unmount } = render(
@@ -777,18 +759,6 @@ describe("GroupedApprovalCard: a batch of record lists", () => {
     );
     expect(screen.queryByText("Update 9 Accounts")).toBeNull();
     unmount();
-
-    card(fieldSplit());
-    fireEvent.click(
-      screen.getByRole("button", { name: /Decide each request/ }),
-    );
-    fireEvent.click(
-      screen.getAllByRole("button", { name: /^Approve (?!all)/ })[0]!,
-    );
-    expect(screen.queryByText("Update 9 Accounts")).toBeNull();
-    expect(
-      screen.queryByRole("button", { name: "Show as one table" }),
-    ).toBeNull();
   });
 
   it("keeps a batch of one-record writes as its rows", () => {

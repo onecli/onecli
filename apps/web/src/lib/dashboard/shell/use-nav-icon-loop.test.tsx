@@ -4,7 +4,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import {
   Activity,
   Ellipsis,
-  MessageSquare,
+  Plug,
   Settings,
   type LucideIcon,
 } from "lucide-react";
@@ -173,13 +173,11 @@ describe("a row's icon loop", () => {
   });
 
   it("draws a loop's extra strokes hidden at rest", () => {
-    render(<Row icon={MessageSquare} />);
+    render(<Row icon={Plug} />);
     const nodes = [...row().querySelectorAll("svg > *")];
-    // The bubble, then three typing dots nobody sees until the loop.
-    expect(nodes).toHaveLength(4);
-    for (const dot of nodes.slice(1)) {
-      expect(dot.getAttribute("opacity")).toBe("0");
-    }
+    // The plug's four strokes, then its cord nobody sees until the loop.
+    expect(nodes).toHaveLength(5);
+    expect(nodes[4]?.getAttribute("opacity")).toBe("0");
   });
 });
 

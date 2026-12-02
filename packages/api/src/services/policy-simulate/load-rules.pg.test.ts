@@ -205,7 +205,7 @@ describe.skipIf(!PROOF_URL)(
       ).resolves.toEqual([`${P}org-mine`]);
     });
 
-    it("first-match order is priority then id — the gateway's own ordering", async () => {
+    it("first-match order is priority first: the gateway's own ordering", async () => {
       await rule(`${P}c`, { priority: 30 });
       await rule(`${P}a`, { priority: 10 });
       await rule(`${P}b`, { priority: 20 });
@@ -214,6 +214,21 @@ describe.skipIf(!PROOF_URL)(
         "published",
       );
       expect(rows.map((r) => r.logicalId)).toEqual([`${P}a`, `${P}b`, `${P}c`]);
+    });
+
+    it("a tie in priority is ordered by the stable id, then the row id", async () => {
+      // Planted in the opposite order to their stable ids. Row ids are random
+      // here, so only the stable id can give this order every time.
+      for (const s of ["f", "e", "d", "c", "b", "a"]) {
+        await rule(`${P}tie-${s}`, { priority: 10 });
+      }
+      const rows = await loaders.loadRulesForSimulation(
+        WORKSPACE_BASE,
+        "published",
+      );
+      expect(rows.map((r) => r.logicalId)).toEqual(
+        ["a", "b", "c", "d", "e", "f"].map((s) => `${P}tie-${s}`),
+      );
     });
   },
 );

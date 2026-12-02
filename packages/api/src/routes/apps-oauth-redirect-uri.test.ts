@@ -15,42 +15,63 @@ import type { ApiEnv } from "../types";
  * which no other test observes (every other registry mock ignores
  * `redirectUri`).
  *
- * Onprem-pinned in its own file: the edition is read at module load, and the
- * siblings pin their own (`apps.test.ts` onprem for Location origins,
- * `apps-callback-origin.test.ts` cloud for the split-host browser redirect).
+ * This file selects request-derived origins before loading the routes.
+ * The sibling callback-origin suite selects pinned browser origins instead.
  */
 
-const WORKSPACE_KEY = "oc_test-workspace-key";
-
-// Hermetic to the ambient edition (CI runs with NEXT_PUBLIC_EDITION=cloud):
-// pin everything before any import evaluates (vi.hoisted runs first).
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+// Select behaviour before any import evaluates (vi.hoisted runs first).
+const keys = await vi.hoisted(async () => {
+  const { installTestCapabilities } =
+    await import("../testing/build-capabilities");
+  installTestCapabilities(false);
   process.env.SECRET_ENCRYPTION_KEY = "test-oauth-state-secret";
   process.env.OAUTH_STATE_SECRET = "test-oauth-state-secret";
+  // A key is found by its hash, and a hash needs the pepper. A test
+  // value, in parts so the file holds no key-shaped literal.
+  process.env.CREDENTIAL_PEPPER_SECRET = [
+    "unit-credential-pepper",
+    "0123456789abcdef",
+  ].join("-");
+  // Made here, so the database stand-in below can read it: it is built
+  // before the rest of this file runs.
+  const { oldKeyToken } = await import("../testing/old-key");
+  return { workspace: oldKeyToken("e2") };
 });
 
-vi.mock("@onecli/db", () => ({
-  Prisma: {},
-  db: {
-    apiKey: {
-      findUnique: async ({ where }: { where: { key: string } }) =>
-        where.key === WORKSPACE_KEY
-          ? { userId: "user-1", workspaceId: "proj-1" }
-          : null,
-    },
-    workspace: {
-      findUnique: async () => ({ id: "proj-1", organizationId: "org-1" }),
-      findFirst: async () => ({ id: "proj-1" }),
-    },
-    user: {
-      findUnique: async () => ({ email: "admin@example.com" }),
-    },
-  },
-}));
+const WORKSPACE_KEY = keys.workspace;
 
-vi.mock("../services/workspace-access-check", () => ({
-  canAccessWorkspaceAsUser: async () => true,
+vi.mock("@onecli/db", async () => {
+  const { mockedOldKeys } = await import("../testing/old-key-mock");
+  return {
+    Prisma: {},
+    db: {
+      // The key's row holds its hash. The real sign-in code finds it.
+      managingKey: mockedOldKeys([
+        {
+          key: keys.workspace,
+          userId: "user-1",
+          organizationId: "org-1",
+          workspaceId: "proj-1",
+        },
+      ]),
+      // The key's person is an active member of its organization.
+      organizationMember: {
+        findFirst: async () => ({ userId: "user-1" }),
+      },
+      workspace: {
+        findUnique: async () => ({ id: "proj-1", organizationId: "org-1" }),
+        findFirst: async () => ({ id: "proj-1", organizationId: "org-1" }),
+      },
+      user: {
+        findUnique: async () => ({ email: "admin@example.com" }),
+      },
+    },
+  };
+});
+
+vi.mock("../providers/access-check", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../providers/access-check")>()),
+  canUseVault: async () => true,
 }));
 
 // The observation point: capture the `redirectUri` each leg passes the
@@ -114,8 +135,7 @@ vi.mock("../services/connection-service", () => ({
 }));
 
 vi.mock("../lib/gateway-invalidate", () => ({
-  invalidateGatewayCache: () => undefined,
-  invalidateGatewayCacheForAccount: () => undefined,
+  flushGatewayCache: async () => undefined,
 }));
 
 import { createApiApp } from "../app";

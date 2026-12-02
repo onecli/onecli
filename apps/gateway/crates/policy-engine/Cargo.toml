@@ -12,13 +12,13 @@ cache = { path = "../cache" }
 common = { path = "../common" }
 context = { path = "../context" }
 db = { path = "../db" }
-ee = { path = "../ee/ee" }
 inject = { path = "../inject" }
 percent-encoding = { workspace = true }
 policy = { path = "../policy" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

@@ -132,7 +132,7 @@ describe("Zendesk permission catalog", () => {
       isDefault: false,
       source: "grant",
       name: rule.name,
-      identities: [{ type: "agent", id: "agent-1" }],
+      identities: [{ type: "profile", id: "profile-1" }],
       targets: [
         {
           kind: "connection",
@@ -154,6 +154,7 @@ describe("Zendesk permission catalog", () => {
         path,
         method: "PUT",
         agentId: "agent-1",
+        profileId: "profile-1",
         hasInjections: true,
         isLlmHost: false,
         winningConnectionId: "conn-1",

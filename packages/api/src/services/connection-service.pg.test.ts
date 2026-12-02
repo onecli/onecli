@@ -9,11 +9,11 @@ import {
   vi,
 } from "vitest";
 import { proofDatabaseUrl } from "../testing/pg-proof";
+import { ciphertextOwner } from "../lib/ciphertext-owners";
 
-vi.mock("./home-sync-service", () => ({ bumpHomeForScope: async () => {} }));
 const cache = vi.hoisted(() => ({ invalidate: vi.fn() }));
 vi.mock("../lib/gateway-invalidate", () => ({
-  invalidateGatewayCacheForOrg: cache.invalidate,
+  flushGatewayCache: cache.invalidate,
 }));
 const url = proofDatabaseUrl();
 let db: typeof import("@onecli/db").db;
@@ -35,6 +35,13 @@ const grant = {
   expires_at: 1234,
   repositories: ["acme/api"],
 };
+/**
+ * The owner of a seeded row's credentials: the row itself, in the
+ * organization of its workspace. A value sealed for any other owner does
+ * not open, so every seed and every read names the true one.
+ */
+const ownerOf = (rowId: string, workspaceId = ws) =>
+  ciphertextOwner("appConnection", workspaceId === ws ? org : foreign, rowId);
 const seed = async (
   id: string,
   credentials: unknown = { ...grant, private_key: key },
@@ -48,7 +55,10 @@ const seed = async (
       workspaceId,
       provider,
       sourceConnectionId,
-      credentials: await crypto.encrypt(JSON.stringify(credentials)),
+      credentials: await crypto.encrypt(
+        JSON.stringify(credentials),
+        ownerOf(`connection-persistence-${id}`, workspaceId),
+      ),
       metadata: {
         installationId: "456",
         repositorySelection: "selected",
@@ -59,13 +69,14 @@ const seed = async (
 const read = async (id: string) =>
   db.appConnection.findUniqueOrThrow({ where: { id } });
 const raw = async (id: string): Promise<unknown> =>
-  JSON.parse(await crypto.decrypt((await read(id)).credentials!));
+  JSON.parse(await crypto.decrypt((await read(id)).credentials!, ownerOf(id)));
 
 beforeAll(async () => {
   if (!url) return;
   process.env.DATABASE_URL = url;
-  process.env.EDITION = "onprem";
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+  (await import("../testing/build-capabilities")).installTestCapabilities(
+    false,
+  );
   process.env.SECRET_ENCRYPTION_KEY ||= randomBytes(32).toString("base64");
   ({ db } = await import("@onecli/db"));
   (await import("../edition-defaults")).ensureEditionDefaults();
@@ -196,14 +207,15 @@ describe.skipIf(!url)("connection persistence on PostgreSQL", () => {
     const copy = await seed("copy", grant, source.id);
     const concurrent = await crypto.encrypt(
       JSON.stringify({ ...grant, access_token: "concurrent-token" }),
+      ownerOf(copy.id),
     );
     const encrypt = crypto.encrypt.bind(crypto);
-    vi.spyOn(crypto, "encrypt").mockImplementationOnce(async (text) => {
+    vi.spyOn(crypto, "encrypt").mockImplementationOnce(async (text, owner) => {
       await db.appConnection.update({
         where: { id: copy.id },
         data: { credentials: concurrent },
       });
-      return encrypt(text);
+      return encrypt(text, owner);
     });
     await expect(
       service.deleteConnection(scope, source.id),
@@ -217,13 +229,18 @@ describe.skipIf(!url)("connection persistence on PostgreSQL", () => {
     const source = await seed("source");
     const copy = await seed("copy", grant, source.id);
     await service.deleteConnection(scope, source.id);
+    // A vault connection is deleted softly: the row stays, marked, and its
+    // copies are detached first, so none borrows from a deleted row.
     expect(
-      await db.appConnection.findUnique({ where: { id: source.id } }),
-    ).toBeNull();
+      (await db.appConnection.findUniqueOrThrow({ where: { id: source.id } }))
+        .deletedAt,
+    ).not.toBeNull();
     expect((await read(copy.id)).sourceConnectionId).toBeNull();
     expect(await raw(copy.id)).toEqual({ ...grant, private_key: key });
     expect((await read(copy.id)).metadata).toEqual(copy.metadata);
-    expect(cache.invalidate).toHaveBeenCalledExactlyOnceWith(org);
+    expect(cache.invalidate).toHaveBeenCalledExactlyOnceWith({
+      organizationId: org,
+    });
   });
 
   it.each([

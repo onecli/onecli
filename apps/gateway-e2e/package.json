@@ -5,7 +5,7 @@
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
-    "test:e2e": "cargo build --manifest-path ../gateway/Cargo.toml --bin onecli-gateway && vitest run",
+    "test:e2e": "cargo build --manifest-path ../gateway/Cargo.toml --bin onecli-gateway && vitest run --project public",
     "test:e2e:no-build": "vitest run",
     "check-types": "tsc --noEmit",
     "lint": "eslint --max-warnings 0",

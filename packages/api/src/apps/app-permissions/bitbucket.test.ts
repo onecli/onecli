@@ -131,7 +131,7 @@ describe("a new connection's default grant", () => {
     isDefault: false,
     source: "grant",
     name: rule.name,
-    identities: [{ type: "agent", id: "agent-1" }],
+    identities: [{ type: "profile", id: "profile-1" }],
     targets: [
       {
         kind: "connection",
@@ -153,6 +153,7 @@ describe("a new connection's default grant", () => {
       path,
       method,
       agentId: "agent-1",
+      profileId: "profile-1",
       hasInjections: true,
       isLlmHost: false,
       winningConnectionId: "conn-1",

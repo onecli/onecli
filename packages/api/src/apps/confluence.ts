@@ -50,7 +50,7 @@ export const confluence: AppDefinition = {
       },
       {
         // CQL search (/wiki/rest/api/search) accepts only this scope (or the
-        // granular read:content-details:confluence). Without it Atlassian
+        // fine-grained read:content-details:confluence). Without it Atlassian
         // answers 401 "scope does not match", while page reads still work.
         scope: "search:confluence",
         name: "Search content",
@@ -69,7 +69,7 @@ export const confluence: AppDefinition = {
         description: "Create and update pages via the v2 REST API",
         access: "write",
       },
-      // The v2 API takes granular scopes only, and its write scopes are split
+      // The v2 API takes fine-grained scopes only, and its write scopes are split
       // per action: write:page:confluence doesn't cover deleting a page, and
       // no page scope covers posting a comment.
       {

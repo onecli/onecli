@@ -1,18 +1,18 @@
 import { db, Prisma } from "@onecli/db";
 import { getCrypto } from "../providers";
-import { logger } from "../lib/logger";
+import { scopedOwner, type OwnerScope } from "../lib/ciphertext-owners";
 import {
   createConnection,
   findInstallationConnection,
   promoteConnectionToOrganization,
   reconnectConnection,
 } from "./connection-service";
-import { bumpHomeForScope } from "./home-sync-service";
 import { ServiceError } from "./errors";
-import { scopeOwnership, type ResourceScope } from "./resource-scope";
+import { appDefaultFor } from "./permission-service";
+import { scopeOwnership, type TenantScope } from "./tenant-scope";
 
 interface ConnectGitHubInstallationInput {
-  scope: ResourceScope;
+  scope: TenantScope;
   organizationId: string;
   credentials: Record<string, unknown>;
   options?: Parameters<typeof createConnection>[3];
@@ -32,13 +32,19 @@ type InstallationConnectResult =
     };
 
 const assertIdentity = async (
-  encrypted: string | null,
+  target: OwnerScope & { id: string; credentials: string | null },
   credentials: Record<string, unknown>,
+  tx: Prisma.TransactionClient,
 ) => {
   let stored: unknown;
   try {
-    stored = encrypted
-      ? JSON.parse(await getCrypto().decrypt(encrypted))
+    stored = target.credentials
+      ? JSON.parse(
+          await getCrypto().decrypt(
+            target.credentials,
+            await scopedOwner("appConnection", target, target.id, tx),
+          ),
+        )
       : null;
   } catch {
     // Never expose a decrypted credential or crypto provider error.
@@ -99,7 +105,14 @@ export const connectGitHubInstallation = async (
     throw new ServiceError("BAD_REQUEST", "Invalid GitHub installation");
   }
 
-  const result = await db.$transaction(
+  // A new app's default permission, for a vault only, read before the
+  // transaction like the other reads of a connect. Unused on a reconnect,
+  // which writes no permission.
+  const appDefault = scope.workspaceId
+    ? await appDefaultFor(scope.workspaceId, "github-app")
+    : null;
+
+  return db.$transaction(
     async (tx): Promise<InstallationConnectResult> => {
       await lockGitHubInstallation(tx, organizationId, installationId);
       if (scope.workspaceId) {
@@ -115,14 +128,20 @@ export const connectGitHubInstallation = async (
       if (reconnectId) {
         const target = await tx.appConnection.findFirst({
           where: {
+            deletedAt: null,
             ...scopeOwnership(scope, reconnectId),
             provider: "github-app",
           },
-          select: { credentials: true },
+          select: {
+            id: true,
+            credentials: true,
+            organizationId: true,
+            workspaceId: true,
+          },
         });
         if (!target)
           throw new ServiceError("NOT_FOUND", "Connection not found");
-        await assertIdentity(target.credentials, credentials);
+        await assertIdentity(target, credentials, tx);
       }
       const existing = await findInstallationConnection(
         organizationId,
@@ -149,6 +168,7 @@ export const connectGitHubInstallation = async (
         // Fence the identity read to this org even when promoting from a workspace.
         const target = await tx.appConnection.findFirst({
           where: {
+            deletedAt: null,
             id: connectionId,
             provider: "github-app",
             OR: [
@@ -156,11 +176,16 @@ export const connectGitHubInstallation = async (
               { scope: "workspace", workspace: { organizationId } },
             ],
           },
-          select: { credentials: true },
+          select: {
+            id: true,
+            credentials: true,
+            organizationId: true,
+            workspaceId: true,
+          },
         });
         if (!target)
           throw new ServiceError("NOT_FOUND", "Connection not found");
-        await assertIdentity(target.credentials, credentials);
+        await assertIdentity(target, credentials, tx);
         let promoted = false;
         if (existing && !sameScope) {
           if (!input.allowPromotion || !existing.workspaceId) {
@@ -195,7 +220,7 @@ export const connectGitHubInstallation = async (
         scope,
         "github-app",
         credentials,
-        options,
+        { ...options, appDefault },
         tx,
       );
       return { status: "created", connection };
@@ -205,15 +230,4 @@ export const connectGitHubInstallation = async (
       timeout: 30_000,
     },
   );
-  // Transactional persistence helpers intentionally skip external side effects.
-  // Refresh only after commit, including the wider scope after promotion.
-  if (result.status !== "updated") {
-    await bumpHomeForScope(scope).catch((err: unknown) => {
-      logger.warn(
-        { err },
-        "github installation connect: agent home refresh failed",
-      );
-    });
-  }
-  return result;
 };

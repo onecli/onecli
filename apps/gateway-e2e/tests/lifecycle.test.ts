@@ -69,6 +69,18 @@ describe("lifecycle", () => {
   });
 
   scenario(
+    "refuses to start without SECRET_ENCRYPTION_KEY, naming it",
+    async (cx) => {
+      // This binary has no other way to encrypt stored secrets, so a missing
+      // key must stop the process at startup, not surface on the first
+      // request that reads a secret.
+      await expect(
+        cx.startGateway({ unsetEnv: ["SECRET_ENCRYPTION_KEY"] }),
+      ).rejects.toThrow(/SECRET_ENCRYPTION_KEY is not set/);
+    },
+  );
+
+  scenario(
     "answers a managed OpenAI refresh without reaching the network",
     async (cx) => {
       await cx.seed();

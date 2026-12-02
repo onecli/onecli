@@ -1,5 +1,6 @@
 import { db, Prisma } from "@onecli/db";
 import type { PolicyScopeBase } from "../../services/policy-service";
+import { POLICY_RULE_ORDER } from "../../lib/policy-rule-order";
 
 // The rule read behind the reflections — mirrors the
 // GATEWAY's load, not the editor's (`listPolicyRules` excludes Default Rules,
@@ -50,7 +51,7 @@ const loadRules = async (
   return db.policyRuleV2.findMany({
     where,
     include: SIM_INCLUDE,
-    orderBy: [{ priority: "asc" }, { id: "asc" }],
+    orderBy: POLICY_RULE_ORDER,
   });
 };
 

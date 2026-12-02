@@ -188,7 +188,7 @@ export const vertexAi: AppDefinition = {
       {
         name: "projectId",
         label: "GCP Project ID",
-        description: "Google Cloud project ID for quota and billing",
+        description: "Google Cloud project ID that the calls are charged to",
         placeholder: "my-gcp-project",
         group: "service_account",
       },
@@ -225,7 +225,7 @@ export const vertexAi: AppDefinition = {
       {
         name: "quotaProjectId",
         label: "GCP Project ID",
-        description: "Google Cloud project ID for quota and billing",
+        description: "Google Cloud project ID that the calls are charged to",
         placeholder: "my-gcp-project",
         group: "authorized_user",
       },

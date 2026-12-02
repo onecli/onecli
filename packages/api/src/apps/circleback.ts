@@ -54,7 +54,7 @@ export const circleback: AppDefinition = {
         if (me?.email) return { username: me.email, email: me.email };
       }
       // Unreachable API, rate limited, or any other status: the connection
-      // still succeeds and is labelled by the user's label (or "API Key").
+      // still succeeds and is labelled by the user's label (or the app's name).
       return null;
     },
   },

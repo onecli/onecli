@@ -98,7 +98,7 @@ export const removedAgentEquipmentRoutes = () => {
   const app = new Hono<ApiEnv>();
   app.all("/granular-access", () =>
     gone(
-      "GET /v1/agents/granular-access was removed: resource scoping rides the " +
+      "GET /v1/agents/granular-access was removed: access limits ride the " +
         "granting rule's conditions.",
     ),
   );
@@ -187,7 +187,7 @@ export const removedConnectionAgentRoutes = () => {
 
 const AGENT_GROUPS_GONE =
   "Agent groups were removed: organize people with user groups " +
-  "(/v1/org/groups); organization policy rules target users or user groups.";
+  "(/v2/groups); organization policy rules target users or user groups.";
 
 const goneAgentGroups = (what: string): never => {
   throw new ServiceError("GONE", `${what} ${AGENT_GROUPS_GONE}`);
@@ -213,5 +213,26 @@ export const removedAgentGroupsLookupRoutes = () => {
   app.all("/:agentId/groups", () =>
     goneAgentGroups("/v1/agents/:agentId/groups was removed."),
   );
+  return app;
+};
+
+/**
+ * `GET /v1/container-config`, removed in OneCLI 3.0. It handed out an old
+ * `aoc_` agent token, which the gateway no longer takes. An agent connects
+ * to a vault and gets its own `oc_agent_` credential, and
+ * `GET /v2/agents/me` gives it the gateway settings.
+ */
+export const removedContainerConfigRoutes = () => {
+  const app = new Hono<ApiEnv>();
+  app.all("/*", () => {
+    throw new ServiceError(
+      "GONE",
+      "GET /v1/container-config was removed in OneCLI 3.0: agent tokens " +
+        "from before 3.0 no longer work. Connect the agent to a vault " +
+        "(POST /v2/agents, or a connect token from " +
+        "POST /v2/vaults/{id}/connect-tokens), and it reads its gateway " +
+        "settings from GET /v2/agents/me.",
+    );
+  });
   return app;
 };

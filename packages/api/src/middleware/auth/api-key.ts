@@ -1,8 +1,14 @@
 import { db } from "@onecli/db";
 import type { AuthContext } from "../../providers";
-import { getRoleResolver, ROLE_HIERARCHY } from "../../providers";
-import { CAPS } from "../../lib/env";
-import { resolveUserEmail, canAccessWorkspaceAsUser } from "./resolve";
+import { canUseVault, roleAtLeast, roleOf } from "../../providers/access-check";
+import { parseCredential } from "../../lib/credentials";
+import {
+  authenticateManagingKey,
+  defaultWorkspaceIn,
+} from "../../services/managing-key-service";
+import type { ManagingKeyPrincipal } from "../../services/managing-key-service";
+import { authenticateAgentCredential } from "../../services/agent-auth";
+import { hasActiveMembership, resolveUserEmail } from "./resolve";
 
 /**
  * API-key authentication result:
@@ -15,16 +21,20 @@ import { resolveUserEmail, canAccessWorkspaceAsUser } from "./resolve";
  *   fires only after a successful key lookup.
  * - `"invalid-key"` — an `oc_` bearer was presented but failed authentication
  *   (unknown/revoked key, demoted holder, workspace outside the key's org, …).
+ * - `"agent-credential"`: a live agent credential (`oc_agent_`), which is
+ *   never a person's key. Strict mode answers 403, so its holder is not told
+ *   to sign in again.
  * - `null` — the request carried no `oc_` bearer at all (no header, another
  *   scheme, or a non-OneCLI token) — nothing here to authenticate.
  *
- * Non-strict callers treat both string sentinels exactly like `null` (fall
- * through to session auth); strict mode turns them into precise 401s.
+ * Non-strict callers treat every string result like `null` (fall through to
+ * session auth); strict mode answers each with its own 401 or 403.
  */
 export type ApiKeyAuthResult =
   | AuthContext
   | "missing-workspace"
   | "invalid-key"
+  | "agent-credential"
   | null;
 
 /**
@@ -40,6 +50,75 @@ export const apiKeyBearer = (request: Request): string | null => {
   return token && token.startsWith("oc_") ? token : null;
 };
 
+/**
+ * Whether an org key's person still holds admin or owner, asked of the
+ * access check on every request, so a demotion or a suspension stops the
+ * key at once.
+ */
+const stillAdmin = async (
+  userId: string,
+  organizationId: string,
+): Promise<boolean> =>
+  roleAtLeast(await roleOf(userId, organizationId), "admin");
+
+/**
+ * The auth context of a managing key. The key acts as its person: it stops
+ * the moment they leave the organization, and reaches exactly the
+ * workspaces they can open. A moved old `oc_` key stays on the one
+ * workspace it reached. A moved old `oc_org_` key keeps its admin re-check.
+ */
+const managingKeyContext = async (
+  key: ManagingKeyPrincipal,
+  request: Request,
+  requireWorkspace: boolean,
+): Promise<ApiKeyAuthResult> => {
+  if (!(await hasActiveMembership(key.userId, key.organizationId))) {
+    return "invalid-key";
+  }
+  if (
+    key.legacyScope === "organization" &&
+    !(await stillAdmin(key.userId, key.organizationId))
+  ) {
+    return "invalid-key";
+  }
+  const userEmail = await resolveUserEmail(key.userId);
+  const base = {
+    userId: key.userId,
+    userEmail,
+    organizationId: key.organizationId,
+    keyId: key.id,
+    permissions: key.permissions,
+  };
+
+  const pinned = key.legacyScope === "workspace" ? key.legacyWorkspaceId : null;
+  if (key.legacyScope === "workspace" && !pinned) return "invalid-key";
+  let workspaceId = pinned ?? request.headers.get("x-workspace-id");
+  // A key `onecli login` made lands on the person's default workspace when
+  // a workspace route names none: today's CLI and install scripts send no
+  // header for "the key's own workspace". Every other key must name one.
+  if (!workspaceId && requireWorkspace && key.createdVia === "cli_login") {
+    workspaceId =
+      (await defaultWorkspaceIn(key.userId, key.organizationId))?.id ?? null;
+  }
+  if (!workspaceId) {
+    if (requireWorkspace) return "missing-workspace";
+    return { ...base, workspaceId: undefined, scope: "organization" };
+  }
+  const workspace = await db.workspace.findFirst({
+    where: { id: workspaceId, organizationId: key.organizationId },
+    select: { id: true, organizationId: true },
+  });
+  if (!workspace) return "invalid-key";
+  if (!(await canUseVault(key.userId, workspace))) {
+    return "invalid-key";
+  }
+  return {
+    ...base,
+    workspaceId: workspace.id,
+    scope: pinned ? "workspace" : "organization",
+  };
+};
+
 export const authenticateApiKey = async (
   request: Request,
   requireWorkspace: boolean,
@@ -47,95 +126,26 @@ export const authenticateApiKey = async (
   const token = apiKeyBearer(request);
   if (!token) return null;
 
-  // Org key (oc_org_*)
-  if (token.startsWith("oc_org_")) {
-    const apiKey = await db.apiKey.findUnique({
-      where: { key: token },
-      select: { userId: true, organizationId: true, scope: true },
-    });
-    if (!apiKey || apiKey.scope !== "organization" || !apiKey.organizationId)
-      return "invalid-key";
-
-    // Org keys are an admin capability — re-check the key's user still holds
-    // admin/owner in the org (only when RBAC is active; non-RBAC editions enforce
-    // no roles). Closes the gap where a key keeps working after a demotion.
-    if (CAPS.rbac) {
-      const resolver = getRoleResolver();
-      const role = resolver
-        ? await resolver.getUserRole(apiKey.userId, apiKey.organizationId)
-        : null;
-      if (!role || ROLE_HIERARCHY[role] < ROLE_HIERARCHY.admin)
-        return "invalid-key";
-    }
-
-    const userEmail = await resolveUserEmail(apiKey.userId);
-    const headerWorkspaceId = request.headers.get("x-workspace-id");
-
-    if (requireWorkspace && !headerWorkspaceId) return "missing-workspace";
-
-    if (headerWorkspaceId) {
-      const workspace = await db.workspace.findFirst({
-        where: {
-          id: headerWorkspaceId,
-          organizationId: apiKey.organizationId,
-        },
-        select: { id: true },
-      });
-      if (!workspace) return "invalid-key";
-
-      return {
-        userId: apiKey.userId,
-        userEmail,
-        workspaceId: workspace.id,
-        organizationId: apiKey.organizationId,
-        scope: "organization",
-      };
-    }
-
-    return {
-      userId: apiKey.userId,
-      userEmail,
-      workspaceId: undefined,
-      organizationId: apiKey.organizationId,
-      scope: "organization",
-    };
+  // A managing key (`oc_key_`), or an old `oc_` or `oc_org_` key, which is
+  // stored as a managing key row that holds only its hash. Either is found
+  // by that row or not at all: no key is stored as it is.
+  const parsed = parseCredential(token);
+  if (parsed?.kind === "key" || parsed?.kind === "legacy") {
+    const principal = await authenticateManagingKey(token);
+    return principal
+      ? managingKeyContext(principal, request, requireWorkspace)
+      : "invalid-key";
   }
-
-  // Workspace key (oc_*)
-  const apiKey = await db.apiKey.findUnique({
-    where: { key: token },
-    select: { userId: true, workspaceId: true, kind: true },
-  });
-  if (!apiKey || !apiKey.workspaceId) return "invalid-key";
-
-  // Service keys (platform-minted, e.g. a channel presence's approvals key) are
-  // scoped to their one machine purpose — the gateway's approvals API — and must
-  // NOT authenticate the general /v1 surface. Without this, a leaked service key
-  // could call POST /v1/agents/:id/regenerate-token and obtain the agent's proxy
-  // credential — the very thing the gateway injects with. The narrow purpose is
-  // the boundary; enforce it here where every /v1 route funnels through.
-  if (apiKey.kind === "service") return "invalid-key";
-
-  const workspace = await db.workspace.findUnique({
-    where: { id: apiKey.workspaceId },
-    select: { id: true, organizationId: true },
-  });
-  if (!workspace) return "invalid-key";
-
-  // Re-check access at request time: the key authenticates only while its user
-  // still has access to the workspace (org admin/owner, or a WorkspaceAccess binding
-  // — the creator arm was dropped in step 13b). OSS is a no-op (single-user, no
-  // role resolver). Mirrors resolveWorkspaceId.
-  if (!(await canAccessWorkspaceAsUser(apiKey.userId, workspace)))
-    return "invalid-key";
-
-  const userEmail = await resolveUserEmail(apiKey.userId);
-
-  return {
-    userId: apiKey.userId,
-    userEmail,
-    workspaceId: apiKey.workspaceId,
-    organizationId: workspace.organizationId,
-    scope: "workspace",
-  };
+  if (parsed?.kind === "agent") {
+    // An agent's own credential is never a person's key. One that checks
+    // out is told so (a 403 upstream): signing in again would not help its
+    // holder, and the answer says only what the holder already holds. One
+    // that does not check out is a bad key like any other.
+    return (await authenticateAgentCredential(token))
+      ? "agent-credential"
+      : "invalid-key";
+  }
+  // A connect token, or an `oc_` token of no known shape: never a person's
+  // key.
+  return "invalid-key";
 };

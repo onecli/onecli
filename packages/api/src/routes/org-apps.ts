@@ -26,7 +26,7 @@ import {
 } from "../services/app-blocklist-service";
 import { parseConfigBody } from "../validations/app-config";
 import { ensureOrgAwsExternalId } from "../services/aws-external-id-service";
-import { invalidateGatewayCache } from "../lib/gateway-invalidate";
+import { flushGatewayCache } from "../lib/gateway-invalidate";
 import {
   withAudit,
   AUDIT_ACTIONS,
@@ -273,7 +273,7 @@ export const orgAppRoutes = () => {
       appDef.blocklist ?? [],
     );
 
-    invalidateGatewayCache(c.req.raw);
+    await flushGatewayCache({ organizationId });
     return c.json(result, 201);
   });
 
@@ -286,7 +286,7 @@ export const orgAppRoutes = () => {
       return c.json({ error: "enabled is required" }, 400);
 
     await toggleBlocklistRule({ organizationId }, ruleId, body.enabled);
-    invalidateGatewayCache(c.req.raw);
+    await flushGatewayCache({ organizationId });
     return c.json({ success: true });
   });
 
@@ -295,7 +295,7 @@ export const orgAppRoutes = () => {
     const ruleId = c.req.param("ruleId")!;
 
     await removeBlocklistRule({ organizationId }, ruleId);
-    invalidateGatewayCache(c.req.raw);
+    await flushGatewayCache({ organizationId });
     return c.body(null, 204);
   });
 

@@ -1,6 +1,7 @@
 import { db } from "@onecli/db";
 import { ServiceError } from "../../services/errors";
 import {
+  allGroupTools,
   getAppPermissionDefinition,
   hostPatternsOf,
   type AppPermissionDefinition,
@@ -16,20 +17,20 @@ import {
   loadRulesForSimulation,
   type SimRuleRow,
 } from "../policy-simulate/load-rules";
-import type { SessionPolicyInput } from "../../validations/policy";
-import { intersectPolicies } from "../../lib/resource-axis";
+import type { AccessLimitInput } from "../../validations/policy";
+import { getAccessLimits } from "../../providers/hooks/access-limits";
 import {
-  orgResourceBoundary,
-  workspaceResourceSelection,
-} from "./org-resource-boundary";
-import {
+  agentProfilesOf,
+  principalsForAgent,
   resolvePrincipalSet,
+  vaultOnly,
   type PrincipalSet,
 } from "../policy-simulate/principal-set";
 import { loadConnectionProviders } from "../policy-simulate/connection-providers";
+import { EMPTY_VAULT_POOL, loadVaultPool } from "../policy-simulate/vault-pool";
 import { loadSecretHosts } from "../policy-simulate/secret-hosts";
 import { toSimRule, type SimRule } from "../policy-simulate/sim-rule";
-import { buildInjectionProbe } from "./injection";
+import { buildInjectionProbe, grantedSecretIdsOn } from "./injection";
 
 // The per-tool "effective permissions" reflection behind the App
 // Permissions panel (step 9.7b): what the ENFORCED (published) v2 rules decide
@@ -117,6 +118,23 @@ export interface EffectiveToolGroupResult {
   tools: EffectiveToolResult[];
 }
 
+/** What one request that no tool describes gets. No rule reference: it is an
+ * outcome, never an attribution. */
+export interface EffectiveUnlistedVerdict {
+  verdict: EffectiveToolVerdict;
+  rateLimit: number | null;
+  rateLimitWindow: string | null;
+}
+
+/** The two unlisted requests of one catalog host: a read (GET) and a write
+ * (POST) on a path built from the substitution token alone. The host is not
+ * named (the response constraint): entries are in the order of the sorted
+ * hosts, which holds while the catalog does. */
+export interface EffectiveUnlistedResult {
+  read: EffectiveUnlistedVerdict;
+  write: EffectiveUnlistedVerdict;
+}
+
 export interface EffectiveAppPermissionsResult {
   provider: string;
   basis: {
@@ -136,12 +154,14 @@ export interface EffectiveAppPermissionsResult {
    * selection narrows within but can never exceed. Only computed for an
    * explicit `agentId` + `connectionId`; null = the org does not restrict (or
    * no explicit basis). Discloses values only — see the redaction contract. */
-  orgResources: SessionPolicyInput | null;
+  orgResources: AccessLimitInput | null;
   /** What the credential actually reaches: the org boundary composed with the
    * workspace's selection. An empty list means the two do not overlap and the
    * credential reaches nothing (the gateway refuses every request). */
-  effectiveResources: SessionPolicyInput | null;
+  effectiveResources: AccessLimitInput | null;
   groups: EffectiveToolGroupResult[];
+  /** Present only when the caller asked for it (`unlisted: true`). */
+  unlisted?: EffectiveUnlistedResult[];
 }
 
 export interface EffectiveAppPermissionsInput {
@@ -152,6 +172,12 @@ export interface EffectiveAppPermissionsInput {
    * gateway would. Absent = the provider-level view (per-account differences
    * fold to `mixed`). Workspace scope only, like `agentId`. */
   connectionId?: string;
+  /** Also answer for requests no tool describes: per catalog host, one read
+   * and one write on a path of the token alone, through the same evaluation
+   * as a tool's. Off by default, and no route passes it: the data move's
+   * before and after check does. Without it the result has no `unlisted`
+   * key at all. */
+  unlisted?: boolean;
 }
 
 export interface EffectiveAppPermissionsCtx {
@@ -188,6 +214,16 @@ export const synthesizePath = (pattern: string): string => {
  * `hostMatches` allows a single leading/trailing `*` with ≥1 substituted char. */
 export const synthesizeHost = (pattern: string): string =>
   pattern.replaceAll("*", TOKEN);
+
+/** The path of an unlisted request: two segments of the token. Only a
+ * pattern that takes any path (`/*`, `*`) matches it. Where a tool has such
+ * a pattern for the method, the request reads that tool's level, as a real
+ * request there would (pinned by test, with the list of those apps). */
+export const UNLISTED_PATH = `/${TOKEN}/${TOKEN}`;
+
+/** The methods of the two unlisted requests. A grant's "other reads" row is
+ * narrowed to GET and HEAD, its "other writes" row to everything else. */
+const UNLISTED_METHODS = { read: "GET", write: "POST" } as const;
 
 /** Synthesize the representative request body for a tool: GraphQL-tagged
  * tools get a minimal document of their own kind (so the fail-closed
@@ -228,9 +264,12 @@ const loadInjectionPool = async (
         }
       : { organizationId: ctx.organizationId, scope: "organization" };
   const [secrets, connections] = await Promise.all([
-    db.secret.findMany({ where: poolWhere, select: { hostPattern: true } }),
+    db.secret.findMany({
+      where: { ...poolWhere, deletedAt: null },
+      select: { hostPattern: true },
+    }),
     db.appConnection.findMany({
-      where: { ...poolWhere, status: "connected" },
+      where: { ...poolWhere, status: "connected", deletedAt: null },
       select: { provider: true },
     }),
   ]);
@@ -506,14 +545,27 @@ export const computeEffectiveGroups = (input: {
   principals: PrincipalSet;
   probe: (host: string) => boolean;
   viewerSeesOrgRules: boolean;
+  /** The agent's secrets that inject on a host, carried by the synthesized
+   * requests so item permissions on them decide as at the gateway. Absent =
+   * none. */
+  secretIdsOn?: (host: string) => string[];
   /** The winning injected connection the synthesized requests carry — absent =
    * no winner, so resolved connection targets never match (the gateway law). */
   winningConnectionId?: string;
-}): { groups: EffectiveToolGroupResult[]; credentialAttached: boolean } => {
+  /** Also evaluate the unlisted requests. Absent = no `unlisted` key. */
+  unlisted?: boolean;
+}): {
+  groups: EffectiveToolGroupResult[];
+  credentialAttached: boolean;
+  unlisted?: EffectiveUnlistedResult[];
+} => {
   const baseRequest = {
     agentId: input.agentId,
     userIds: input.principals.userIds,
     groupIds: input.principals.groupIds,
+    ...(input.principals.profileId !== undefined
+      ? { profileId: input.principals.profileId }
+      : {}),
   };
   let credentialAttached = false;
   const groups: EffectiveToolGroupResult[] = input.def.groups.map((group) => {
@@ -538,6 +590,7 @@ export const computeEffectiveGroups = (input: {
             hasInjections: input.probe(host),
             isLlmHost: isLlmHost(host),
             winningConnectionId: input.winningConnectionId,
+            injectedSecretIds: input.secretIdsOn?.(host) ?? [],
           },
           input.viewerSeesOrgRules,
         ),
@@ -550,7 +603,73 @@ export const computeEffectiveGroups = (input: {
       : "mixed";
     return { category: group.category, verdict, tools };
   });
-  return { groups, credentialAttached };
+  if (!input.unlisted) return { groups, credentialAttached };
+  // Every host the catalog answers on, aliases and the group umbrellas
+  // included, each once.
+  const hosts = [
+    ...new Set(
+      input.def.groups.flatMap((group) =>
+        allGroupTools(group).flatMap((tool) =>
+          hostPatternsOf(tool).map(synthesizeHost),
+        ),
+      ),
+    ),
+  ].sort();
+  const unlistedOn = (host: string, method: string): EffectiveUnlistedVerdict =>
+    unlistedVerdictOf(
+      evaluateVariant(
+        input.simRules,
+        input.engineRules,
+        {
+          ...baseRequest,
+          host,
+          path: UNLISTED_PATH,
+          method,
+          hasInjections: input.probe(host),
+          isLlmHost: isLlmHost(host),
+          winningConnectionId: input.winningConnectionId,
+          injectedSecretIds: input.secretIdsOn?.(host) ?? [],
+        },
+        input.viewerSeesOrgRules,
+      ),
+    );
+  const unlisted = hosts.map((host) => ({
+    read: unlistedOn(host, UNLISTED_METHODS.read),
+    write: unlistedOn(host, UNLISTED_METHODS.write),
+  }));
+  return { groups, credentialAttached, unlisted };
+};
+
+const unlistedVerdictOf = (e: VariantEval): EffectiveUnlistedVerdict => ({
+  verdict: e.verdict,
+  rateLimit: e.rateLimit,
+  rateLimitWindow: e.rateLimitWindow,
+});
+
+/** The per-account runs of the unlisted requests folded into one, as the
+ * tools are: agreement keeps the answer, any disagreement is `mixed`. */
+const foldUnlistedRuns = (
+  runs: EffectiveUnlistedResult[][],
+): EffectiveUnlistedResult[] => {
+  const first = runs[0] ?? [];
+  const key = (v: EffectiveUnlistedVerdict) =>
+    `${v.verdict}|${v.rateLimit ?? ""}|${v.rateLimitWindow ?? ""}`;
+  const fold = (
+    across: EffectiveUnlistedVerdict[],
+  ): EffectiveUnlistedVerdict =>
+    across.every((v) => key(v) === key(across[0] ?? v))
+      ? (across[0] ?? MIXED_UNLISTED)
+      : MIXED_UNLISTED;
+  return first.map((entry, i) => ({
+    read: fold(runs.map((r) => r[i]?.read ?? entry.read)),
+    write: fold(runs.map((r) => r[i]?.write ?? entry.write)),
+  }));
+};
+
+const MIXED_UNLISTED: EffectiveUnlistedVerdict = {
+  verdict: "mixed",
+  rateLimit: null,
+  rateLimitWindow: null,
 };
 
 export const effectiveAppPermissions = async (
@@ -601,6 +720,7 @@ export const effectiveAppPermissions = async (
     }
     connection = await db.appConnection.findFirst({
       where: {
+        deletedAt: null,
         id: input.connectionId,
         provider: input.provider,
         OR: [
@@ -633,6 +753,7 @@ export const effectiveAppPermissions = async (
     secretHosts,
     connectionProviders,
     pool,
+    vaultPool,
   ] = await Promise.all([
     loadRulesForSimulation(orgBase, "published"),
     workspaceBase
@@ -647,12 +768,22 @@ export const effectiveAppPermissions = async (
     // depends on the agent: the agent-less BASELINE view must not inherit the
     // workspace's users/groups, or identity-scoped verdicts would leak into it
     // while `variesByIdentity` reports 0.
+    // The agent's vault profile rides with it, as the gateway
+    // matches it; the baseline has none.
     agent && ctx.workspaceId
-      ? resolvePrincipalSet(ctx.workspaceId, ctx.organizationId)
+      ? Promise.all([
+          resolvePrincipalSet(ctx.workspaceId, ctx.organizationId),
+          agentProfilesOf(ctx.workspaceId, ctx.organizationId, [agent.id]),
+        ]).then(([set, profiles]) =>
+          principalsForAgent(set, profiles, agent.id),
+        )
       : Promise.resolve({ userIds: [], groupIds: [] }),
     loadSecretHosts(ctx.organizationId, ctx.workspaceId ?? ""),
     loadConnectionProviders(ctx.organizationId, ctx.workspaceId ?? ""),
     loadInjectionPool(agent, ctx),
+    ctx.workspaceId
+      ? loadVaultPool(ctx.organizationId, ctx.workspaceId)
+      : Promise.resolve(EMPTY_VAULT_POOL),
   ]);
 
   const allRows = [...orgRows, ...workspaceRows];
@@ -674,6 +805,8 @@ export const effectiveAppPermissions = async (
     principals,
     secretHosts,
     connectionProviders,
+    // Never outside the vault, as the gateway.
+    vault: vaultOnly(principals) ? vaultPool : undefined,
   });
 
   const runCompute = (winningConnectionId?: string) =>
@@ -688,7 +821,17 @@ export const effectiveAppPermissions = async (
       principals,
       probe,
       viewerSeesOrgRules: ctx.viewerSeesOrgRules,
+      ...(agent
+        ? {
+            secretIdsOn: grantedSecretIdsOn(
+              injectRows,
+              principals,
+              secretHosts,
+            ),
+          }
+        : {}),
       winningConnectionId,
+      unlisted: input.unlisted === true,
     });
 
   // Per-connection accuracy. An explicit connection reflects with it as the
@@ -707,6 +850,7 @@ export const effectiveAppPermissions = async (
   let folded: {
     groups: EffectiveToolGroupResult[];
     credentialAttached: boolean;
+    unlisted?: EffectiveUnlistedResult[];
   };
   if (connection) {
     folded = runCompute(connection.id);
@@ -715,11 +859,14 @@ export const effectiveAppPermissions = async (
     folded = {
       groups: foldGroupRuns(runs.map((r) => r.groups)),
       credentialAttached: runs.some((r) => r.credentialAttached),
+      ...(input.unlisted === true
+        ? { unlisted: foldUnlistedRuns(runs.map((r) => r.unlisted ?? [])) }
+        : {}),
     };
   } else {
     folded = runCompute();
   }
-  const { groups, credentialAttached } = folded;
+  const { groups, credentialAttached, unlisted } = folded;
 
   // Identity-scoped rules relevant to this provider — what the BASELINE view
   // cannot show. Relevance is decidable cheaply: app targets by provider
@@ -763,50 +910,41 @@ export const effectiveAppPermissions = async (
       scope: ctx.scope,
     },
     variesByIdentity,
-    ...resourceScopes(
+    ...accessLimits(
       agent && connection
         ? {
             orgInjectRows,
             workspaceInjectRows,
-            agentId: agent.id,
             principals,
             connectionId: connection.id,
           }
         : null,
     ),
     groups,
+    // No key at all unless asked for: the default result is as it was.
+    ...(unlisted !== undefined ? { unlisted } : {}),
   };
 };
 
 /** The org boundary and the effective (composed) scope for the basis, or nulls
  * when the reflection has no explicit (agent, connection) to reason about. */
-const resourceScopes = (
+const accessLimits = (
   basis: {
     orgInjectRows: SimRuleRow[];
     workspaceInjectRows: SimRuleRow[];
-    agentId: string;
     principals: PrincipalSet;
     connectionId: string;
   } | null,
 ): {
-  orgResources: SessionPolicyInput | null;
-  effectiveResources: SessionPolicyInput | null;
+  orgResources: AccessLimitInput | null;
+  effectiveResources: AccessLimitInput | null;
 } => {
   if (!basis) return { orgResources: null, effectiveResources: null };
-  const orgResources = orgResourceBoundary(
-    basis.orgInjectRows,
-    basis.agentId,
-    basis.principals,
-    basis.connectionId,
-  );
-  const workspaceResources = workspaceResourceSelection(
-    basis.workspaceInjectRows,
-    basis.agentId,
-    basis.principals,
-    basis.connectionId,
-  );
-  return {
-    orgResources,
-    effectiveResources: intersectPolicies(orgResources, workspaceResources),
-  };
+  const { org, effective } = getAccessLimits().reflect({
+    orgRows: basis.orgInjectRows,
+    workspaceRows: basis.workspaceInjectRows,
+    principals: basis.principals,
+    connectionId: basis.connectionId,
+  });
+  return { orgResources: org, effectiveResources: effective };
 };

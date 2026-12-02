@@ -1,11 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-// Pin the edition before any import — lib/env captures env at first load and
-// Pin the onprem edition: the no-seam describe exercises the onprem default
-// (getOrgAppConfig → null); the cloud describes inject the seam explicitly,
-// which wins regardless of edition.
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+// The no-seam describe exercises the public default (getOrgAppConfig ->
+// null). The other describes inject the seam explicitly, which always wins.
+await vi.hoisted(async () => {
+  (await import("../testing/build-capabilities")).installTestCapabilities(
+    false,
+  );
 });
 
 const WORKSPACE = "proj-1";

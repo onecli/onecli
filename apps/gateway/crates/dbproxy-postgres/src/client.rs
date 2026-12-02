@@ -15,6 +15,8 @@
 //! the gateway asks for a password and takes the agent's OneCLI token from
 //! it. Only a short allowlist of startup parameters reaches the server.
 
+use std::sync::Arc;
+
 use anyhow::{bail, Result};
 use bytes::Bytes;
 use ca::{AppProtocol, CertificateAuthority};
@@ -100,14 +102,48 @@ pub enum StartError {
     Malformed(String),
 }
 
+/// The gateway's public pair, for a database client that names the
+/// gateway's public host after an `SSLRequest`.
+#[derive(Clone)]
+pub struct PublicPostgres {
+    pub cert: Arc<ca::public::PublicCert>,
+    /// The pair, ALPN `postgresql`.
+    pub config: Arc<rustls::ServerConfig>,
+}
+
+impl PublicPostgres {
+    pub fn new(cert: Arc<ca::public::PublicCert>) -> Self {
+        Self {
+            config: cert.server_config(AppProtocol::Postgres),
+            cert,
+        }
+    }
+}
+
+/// A direct TLS opening whose handshake the caller already finished (the
+/// shared port sorts a ClientHello by its ALPN before it picks a
+/// certificate): read the startup packet inside it.
+pub async fn accept_tls(tls: ClientStream) -> Result<Opening, StartError> {
+    startup_inside_tls(tls)
+        .await
+        .map(|started| Opening::Session(Box::new(started)))
+}
+
+/// The certificate the database door serves when a client names no host,
+/// or a host other than the gateway's public one.
+pub fn own_server_config(ca: &CertificateAuthority) -> anyhow::Result<Arc<rustls::ServerConfig>> {
+    ca.server_config_for(CERTIFICATE_NAME, AppProtocol::Postgres)
+}
+
 /// Read the client's opening: TLS (either way in), then its startup packet.
 pub async fn accept(
     mut tcp: TcpStream,
     ca: &CertificateAuthority,
+    public: Option<&PublicPostgres>,
     cancels: &CancelKeys,
 ) -> Result<Opening, StartError> {
     let acceptor = || {
-        ca.server_config_for(CERTIFICATE_NAME, AppProtocol::Postgres)
+        own_server_config(ca)
             .map(TlsAcceptor::from)
             .map_err(|e| StartError::Malformed(e.to_string()))
     };
@@ -133,7 +169,29 @@ pub async fn accept(
             match packet.code {
                 SSL_REQUEST_CODE => {
                     write(&mut tcp, b"S").await?;
-                    break acceptor()?.accept(tcp).await.map_err(|e| {
+                    let Some(public) = public else {
+                        break acceptor()?.accept(tcp).await.map_err(|e| {
+                            StartError::Malformed(format!("TLS handshake failed: {e}"))
+                        })?;
+                    };
+                    // With a public pair set, a client that names the
+                    // gateway's public host gets it, as on direct TLS.
+                    let start = tokio_rustls::LazyConfigAcceptor::new(
+                        rustls::server::Acceptor::default(),
+                        tcp,
+                    )
+                    .await
+                    .map_err(|e| StartError::Malformed(format!("TLS handshake failed: {e}")))?;
+                    let named = start
+                        .client_hello()
+                        .server_name()
+                        .is_some_and(|name| public.cert.covers(name));
+                    let config = if named {
+                        Arc::clone(&public.config)
+                    } else {
+                        own_server_config(ca).map_err(|e| StartError::Malformed(e.to_string()))?
+                    };
+                    break start.into_stream(config).await.map_err(|e| {
                         StartError::Malformed(format!("TLS handshake failed: {e}"))
                     })?;
                 }

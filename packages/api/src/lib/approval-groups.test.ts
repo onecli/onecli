@@ -210,7 +210,7 @@ describe("batchArrivalNote", () => {
     // Tagged total 2, one call at a time: request 2 only leaves after
     // request 1 is decided.
     expect(batchArrivalNote(batchArrival(2, [at(0)], quiet))).toBe(
-      "1 of 2 here. The other one may only be sent after you decide this one. Approve all covers the 1 shown.",
+      "1 of 2 here. The other one may only be sent after you decide this one. An allow covers the 1 shown.",
     );
   });
 
@@ -218,7 +218,7 @@ describe("batchArrivalNote", () => {
     expect(
       batchArrivalNote(batchArrival(5, [at(0), at(1), at(2)], quiet)),
     ).toBe(
-      "3 of 5 here. The other 2 may only be sent after you decide these. Approve all covers the 3 shown.",
+      "3 of 5 here. The other 2 may only be sent after you decide these. An allow covers the 3 shown.",
     );
   });
 

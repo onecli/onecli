@@ -26,7 +26,6 @@ import { FieldInput } from "./field-input";
 import { ConnectionStringPaste } from "./connection-string-paste";
 import { ConnectionTestError } from "@/lib/api/connection-test-error";
 import { ConnectionTestResult } from "@/lib/connections/connection-test-result";
-import type { ReconnectPrefill } from "@/lib/actions/reconnect-prefill";
 
 const focusFeedback = (node: HTMLDivElement | null) => node?.focus();
 
@@ -86,9 +85,6 @@ export interface CredentialsFlowProps {
   fields: ConnectFormField[];
   fileImport?: ConnectFileImport;
   connectionId?: string;
-  /** A reconnect's previous non-secret values: the form starts from them,
-   *  and from Advanced open when one of them lives there. */
-  prefill?: ReconnectPrefill;
   preContent?: ReactNode;
   onSuccess: (connection?: { id: string; label: string | null }) => void;
   onError: (message: string) => void;
@@ -110,7 +106,6 @@ export const CredentialsFlow = ({
   fields,
   fileImport,
   connectionId,
-  prefill,
   preContent,
   onSuccess,
   onError,
@@ -124,11 +119,10 @@ export const CredentialsFlow = ({
   inlineErrors = false,
   beforeSave,
 }: CredentialsFlowProps) => {
-  const [values, setValues] = useState<Record<string, string>>(() => ({
-    ...initialValues(fields),
-    ...knownValues(fields, prefill?.fields),
-  }));
-  const [connectionLabel, setConnectionLabel] = useState(prefill?.label ?? "");
+  const [values, setValues] = useState<Record<string, string>>(() =>
+    initialValues(fields),
+  );
+  const [connectionLabel, setConnectionLabel] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // A refused connection check, rendered with its code's own help.
@@ -155,13 +149,7 @@ export const CredentialsFlow = ({
   // A database is named like a saved favorite in a SQL client: the first
   // field, not tucked under Advanced.
   const nameFirst = !!app.database;
-  const prefilled =
-    Object.keys(knownValues(fields, prefill?.fields)).length > 0;
-  // Reconnecting with a non-default Advanced value (a port, a TLS mode, a
-  // CA): show it, so a user can see what they are about to save again.
-  const [advancedOpen, setAdvancedOpen] = useState(() =>
-    leavesDefault(advancedFields, prefill?.fields),
-  );
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const labelField = (
     <div className="grid gap-1.5">
       <Label htmlFor="connect-label">
@@ -177,7 +165,7 @@ export const CredentialsFlow = ({
         placeholder={labelPlaceholder(app.labelHint)}
         className="min-h-11 text-sm"
         aria-describedby="connect-label-help"
-        autoFocus={nameFirst && !prefilled}
+        autoFocus={nameFirst}
       />
       <p
         id="connect-label-help"
@@ -347,9 +335,7 @@ export const CredentialsFlow = ({
                 setValues((prev) => ({ ...prev, [field.name]: val }))
               }
               connectionType={app.connectionType}
-              autoFocus={
-                prefilled ? field.secret === true : !nameFirst && i === 0
-              }
+              autoFocus={!nameFirst && i === 0}
             />
           ))}
           <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>

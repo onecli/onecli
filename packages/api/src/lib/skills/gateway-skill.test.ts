@@ -17,6 +17,8 @@ describe("gateway approval guidance", () => {
         "revise the draft without sending",
         "When the user explicitly asks to send or try again, submit a new request",
         "content is unchanged",
+        "resend ALL the remaining ones together, in parallel, under a new `X-OneCLI-Batch` id",
+        "a resend after requests were declined or expired",
         "requires fresh approval",
         "exact method, URL, and body",
         "Never reuse a previous approval",
@@ -98,6 +100,14 @@ describe("gateway approval guidance", () => {
         "Never re-send a denied request unless the user asks",
         "`FirstPublishLocationId`",
         "one request, one approval",
+        // Attio has no bulk write: a list sent one by one, each after the
+        // last was approved, is a card per record (a customer's 25 clicks).
+        "**Attio and HubSpot: send the WHOLE list at once, never one by one.**",
+        "`PUT /v2/objects/people/records?matching_attribute=email_addresses`",
+        "Never send the next record after the previous one is approved",
+        "25 separate cards and 25 clicks",
+        "`.../batch/upsert`",
+        "on a 429, wait for its `Retry-After`",
       ]) {
         expect(text).toContain(guidance);
       }
@@ -252,6 +262,26 @@ describe("custom connection proposals", () => {
       ]) {
         expect(text).toContain(guidance);
       }
+    },
+  );
+});
+
+describe("gateway connect-link guidance", () => {
+  it.each([undefined, "claude", "hermes"])(
+    "opens the link quoted, only from the gateway, and always shows it (%s)",
+    (agent) => {
+      const text = getGatewaySkill(agent).replace(/\s+/g, " ");
+      for (const guidance of [
+        // The link holds `&`: unquoted, bash backgrounds the rest and zsh
+        // refuses the `?`, so the browser never opens the full link.
+        '`open "<url>"` on macOS, `xdg-open "<url>"` on Linux, `start "" "<url>"` on Windows',
+        "Open only a link from the gateway's own answer",
+        "you MUST also show it to the user as a bare URL",
+        "**Step 1 — Open and show the connect link.**",
+      ])
+        expect(text).toContain(guidance);
+      expect(text).not.toContain("`open <url>`");
+      expect(text).not.toContain("Show the user a connect link");
     },
   );
 });

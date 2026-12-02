@@ -14,22 +14,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
  * live in `instance.test.ts`.
  */
 
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+await vi.hoisted(async () => {
+  const { installTestCapabilities } =
+    await import("../testing/build-capabilities");
+  installTestCapabilities(false);
 });
 
-// The shared error envelope's module reaches the DB client through the
-// channel-provider registry; the feed itself never touches the database.
-// Same stub the sibling `instance.test.ts` uses (runner availability is
-// what `/v1/instance` itself reads).
-vi.mock("@onecli/db", () => ({
-  db: {
-    runner: {
-      count: async () => 0,
-      findFirst: async () => null,
-    },
-  },
-}));
+// The feed never touches the database; stub the client so nothing on the
+// import path can reach a real one.
+vi.mock("@onecli/db", () => ({ db: {} }));
 
 const { parseEgressIpv4Addresses } = await import("../lib/env");
 const { instanceEgressRoutes, buildEgressFeed, egressSyncToken } =

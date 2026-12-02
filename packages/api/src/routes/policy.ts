@@ -2,10 +2,8 @@ import { Hono } from "hono";
 import { z } from "zod";
 import type { ApiEnv } from "../types";
 import type { AuthContext } from "../providers";
-import type { ResourceScope } from "../services/resource-scope";
+import type { TenantScope } from "../services/tenant-scope";
 import { ServiceError } from "../services/errors";
-import { bumpHomeForScope } from "../services/home-sync-service";
-import { logger } from "../lib/logger";
 import {
   listPolicyRules,
   getPolicyRule,
@@ -26,7 +24,7 @@ import {
   policyStatusSchema,
 } from "../validations/policy";
 import {
-  withAudit,
+  withAuditTx,
   AUDIT_ACTIONS,
   AUDIT_SERVICES,
   AUDIT_SOURCE,
@@ -40,7 +38,7 @@ import {
 
 interface PolicyRouteScope {
   /** Resolve the write/read scope from the request's auth context. */
-  resolveScope: (auth: AuthContext) => ResourceScope;
+  resolveScope: (auth: AuthContext) => TenantScope;
   /** The scope keys the audit log + gateway-cache flush key off. */
   auditScope: (auth: AuthContext) => {
     workspaceId?: string;
@@ -85,28 +83,17 @@ export const registerPolicyRoutes = (
     return c.json(await listPolicyRules(cfg.resolveScope(auth), status));
   });
 
-  // A write can attach or detach connections (provider-level grants):
-  // re-render the affected agents' connected-apps list. Best-effort, a missed
-  // bump self-heals at the next boot. Lives here rather than in the service:
-  // home-sync-service already reaches policy-service through the rule loader,
-  // so the service cannot import the bump without a cycle.
-  const refreshHomes = (auth: AuthContext) =>
-    bumpHomeForScope(cfg.resolveScope(auth)).catch((err: unknown) => {
-      logger.warn({ err }, "policy write: agent home refresh failed");
-    });
-
   app.post("/rules", async (c) => {
     const auth = c.get("auth");
     const input = parse(createPolicyRuleSchema, await jsonBody(c));
-    const rule = await withAudit(
-      () => createPolicyRule(cfg.resolveScope(auth), input, auth.userId),
+    const rule = await withAuditTx(
+      (tx) => createPolicyRule(cfg.resolveScope(auth), input, auth.userId, tx),
       (r) => ({
         ...auditBase(auth),
         action: AUDIT_ACTIONS.CREATE,
         metadata: { ruleId: r.id, name: r.name },
       }),
     );
-    await refreshHomes(auth);
     return c.json(rule, 201);
   });
 
@@ -114,15 +101,15 @@ export const registerPolicyRoutes = (
   app.put("/rules/order", async (c) => {
     const auth = c.get("auth");
     const { orderedIds } = parse(reorderPolicyRulesSchema, await jsonBody(c));
-    const rules = await withAudit(
-      () => reorderPolicyRules(cfg.resolveScope(auth), orderedIds, auth.userId),
+    const rules = await withAuditTx(
+      (tx) =>
+        reorderPolicyRules(cfg.resolveScope(auth), orderedIds, auth.userId, tx),
       () => ({
         ...auditBase(auth),
         action: AUDIT_ACTIONS.UPDATE,
         metadata: { reorder: true, count: orderedIds.length },
       }),
     );
-    await refreshHomes(auth);
     return c.json(rules);
   });
 
@@ -137,30 +124,29 @@ export const registerPolicyRoutes = (
     const auth = c.get("auth");
     const id = c.req.param("id");
     const input = parse(updatePolicyRuleSchema, await jsonBody(c));
-    const rule = await withAudit(
-      () => updatePolicyRule(cfg.resolveScope(auth), id, input, auth.userId),
+    const rule = await withAuditTx(
+      (tx) =>
+        updatePolicyRule(cfg.resolveScope(auth), id, input, auth.userId, tx),
       () => ({
         ...auditBase(auth),
         action: AUDIT_ACTIONS.UPDATE,
         metadata: { ruleId: id },
       }),
     );
-    await refreshHomes(auth);
     return c.json(rule);
   });
 
   app.delete("/rules/:id", async (c) => {
     const auth = c.get("auth");
     const id = c.req.param("id");
-    await withAudit(
-      () => deletePolicyRule(cfg.resolveScope(auth), id, auth.userId),
+    await withAuditTx(
+      (tx) => deletePolicyRule(cfg.resolveScope(auth), id, auth.userId, tx),
       () => ({
         ...auditBase(auth),
         action: AUDIT_ACTIONS.DELETE,
         metadata: { ruleId: id },
       }),
     );
-    await refreshHomes(auth);
     return c.body(null, 204);
   });
 
@@ -174,15 +160,15 @@ export const registerPolicyRoutes = (
   app.patch("/default", async (c) => {
     const auth = c.get("auth");
     const { action } = parse(setDefaultRuleSchema, await jsonBody(c));
-    const rule = await withAudit(
-      () => setPolicyDefaultAction(cfg.resolveScope(auth), action, auth.userId),
+    const rule = await withAuditTx(
+      (tx) =>
+        setPolicyDefaultAction(cfg.resolveScope(auth), action, auth.userId, tx),
       () => ({
         ...auditBase(auth),
         action: AUDIT_ACTIONS.UPDATE,
         metadata: { default: true, defaultAction: action },
       }),
     );
-    await refreshHomes(auth);
     return c.json(rule);
   });
 
@@ -190,15 +176,14 @@ export const registerPolicyRoutes = (
   // publish, so this only re-snapshots an identical draft.
   app.post("/publish", async (c) => {
     const auth = c.get("auth");
-    const result = await withAudit(
-      () => publishPolicy(cfg.resolveScope(auth), auth.userId),
+    const result = await withAuditTx(
+      (tx) => publishPolicy(cfg.resolveScope(auth), auth.userId, tx),
       (r) => ({
         ...auditBase(auth),
         action: AUDIT_ACTIONS.PUBLISH,
         metadata: { generation: r.generation, ruleCount: r.ruleCount },
       }),
     );
-    await refreshHomes(auth);
     return c.json(result);
   });
 

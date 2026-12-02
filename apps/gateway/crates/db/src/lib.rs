@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result};
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{types::Json, FromRow, PgPool};
+use sqlx::{types::Json, FromRow, PgPool, Row};
 
 /// Create a PostgreSQL connection pool from `DATABASE_URL`.
 pub async fn create_pool(database_url: &str) -> Result<PgPool> {
@@ -20,25 +20,170 @@ pub async fn create_pool(database_url: &str) -> Result<PgPool> {
 // ── Row types ───────────────────────────────────────────────────────────
 
 /// An agent row from the `agents` table.
-#[derive(Debug, FromRow)]
+#[derive(Debug, Default, FromRow)]
 pub struct AgentRow {
     pub id: String,
     pub name: String,
     pub identifier: Option<String>,
+    /// The agent's vault. The column is `vault_id`.
+    #[sqlx(rename = "vault_id")]
     pub workspace_id: String,
     pub organization_id: String,
-    pub subscription_status: String,
+    /// Whether the agent has an `access_profile_agents` row at all. An
+    /// agent that has one is resolved through its vault's profile only.
+    pub has_profile_row: bool,
+    /// The profile the row names, when that profile is in the agent's own
+    /// organization. `None` with `has_profile_row` set is a broken link.
+    pub profile_id: Option<String>,
+    /// The vault the profile is linked to, fenced the same way.
+    pub profile_vault_id: Option<String>,
+    /// The id inside the `oc_agent_` credential this row was found by.
+    /// `None` on the old token path. Safe to log and to cache.
+    #[sqlx(default)]
+    pub credential_token_id: Option<String>,
+    /// When that credential stops, in milliseconds since the epoch. `None`
+    /// for one that stops only when the agent is disconnected.
+    #[sqlx(default)]
+    pub credential_expires_at_ms: Option<i64>,
+}
+
+/// An agent found by its `oc_agent_` credential's id, with what is needed
+/// to check the secret. The caller compares the hash: this row alone proves
+/// nothing about who is asking.
+#[derive(FromRow)]
+pub struct AgentCredentialRow {
+    #[sqlx(flatten)]
+    pub agent: AgentRow,
+    pub credential_id: String,
+    /// Hex HMAC-SHA256 of the whole token under the pepper.
+    pub secret_hash: String,
+    /// Whether `last_used_at` is empty or more than a minute old.
+    pub touch_due: bool,
+}
+
+// Written by hand: the derived form would print the stored hash.
+impl std::fmt::Debug for AgentCredentialRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentCredentialRow")
+            .field("agent", &self.agent)
+            .field("credential_id", &self.credential_id)
+            .field("secret_hash", &"<redacted>")
+            .field("touch_due", &self.touch_due)
+            .finish()
+    }
+}
+
+/// An old key (`oc_` or `oc_org_`) from the `managing_keys` table, which
+/// holds only its hash.
+#[derive(FromRow)]
+pub struct ManagingKeyRow {
+    pub id: String,
+    pub organization_id: String,
+    pub user_id: String,
+    /// Hex HMAC-SHA256 of the whole token under the pepper.
+    pub secret_hash: String,
+    /// The one workspace a moved `oc_` key reached. `None` for `oc_org_`.
+    pub legacy_workspace_id: Option<String>,
+    pub revoked: bool,
+    /// In milliseconds since the epoch. `None`: it does not expire.
+    pub expires_at_ms: Option<i64>,
+}
+
+// Written by hand: the derived form would print the stored hash.
+impl std::fmt::Debug for ManagingKeyRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManagingKeyRow")
+            .field("id", &self.id)
+            .field("organization_id", &self.organization_id)
+            .field("user_id", &self.user_id)
+            .field("secret_hash", &"<redacted>")
+            .field("legacy_workspace_id", &self.legacy_workspace_id)
+            .field("revoked", &self.revoked)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
+}
+
+/// How an agent's access resolves: through its vault's profile, or not at
+/// all. An agent with no profile row, or a broken link, has no access.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentAccess {
+    /// The agent's vault's profile: rules naming it apply to the agent.
+    Profile(String),
+    /// No profile row, or a profile row whose profile or vault link is
+    /// gone, in another organization, or on another vault. Fail closed.
+    Broken(BrokenLink),
+}
+
+/// Why a profile link is broken, for the operator's log line only. Never
+/// sent to the agent: it is refused like an unknown token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokenLink {
+    /// The agent has no `access_profile_agents` row. A missing row means
+    /// no access.
+    NoProfileRow,
+    /// The profile is gone, or it is in another organization.
+    ProfileGone,
+    /// The profile has no vault link in the agent's organization.
+    VaultLinkGone,
+    /// The profile is linked to a vault other than the agent's.
+    VaultMismatch,
+}
+
+impl BrokenLink {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoProfileRow => "no_profile_row",
+            Self::ProfileGone => "profile_gone",
+            Self::VaultLinkGone => "vault_link_gone",
+            Self::VaultMismatch => "vault_mismatch",
+        }
+    }
+}
+
+impl AgentRow {
+    /// The path this agent resolves on. A profile agent resolves only when
+    /// its profile is linked to the agent's own vault.
+    #[must_use]
+    pub fn access(&self) -> AgentAccess {
+        resolve_access(
+            self.has_profile_row,
+            self.profile_id.as_deref(),
+            self.profile_vault_id.as_deref(),
+            &self.workspace_id,
+        )
+    }
+}
+
+/// The decision behind [`AgentRow::access`], on the link columns alone.
+fn resolve_access(
+    has_profile_row: bool,
+    profile_id: Option<&str>,
+    profile_vault_id: Option<&str>,
+    workspace_id: &str,
+) -> AgentAccess {
+    if !has_profile_row {
+        return AgentAccess::Broken(BrokenLink::NoProfileRow);
+    }
+    match (profile_id, profile_vault_id) {
+        (None, _) => AgentAccess::Broken(BrokenLink::ProfileGone),
+        (Some(_), None) => AgentAccess::Broken(BrokenLink::VaultLinkGone),
+        (Some(_), Some(vault)) if vault != workspace_id => {
+            AgentAccess::Broken(BrokenLink::VaultMismatch)
+        }
+        (Some(profile), Some(_)) => AgentAccess::Profile(profile.to_string()),
+    }
 }
 
 /// A secret row from the `secrets` table.
-#[derive(Debug, FromRow)]
+#[derive(Debug, Default, FromRow)]
 pub struct SecretRow {
     pub id: String,
     /// User-chosen label. Shown to the agent (sanitized) when two custom
     /// secrets collide on one injection slot.
     pub name: String,
-    /// "workspace" | "organization". Read by the budget module (`BudgetSecret`
-    /// impl) to identify a budget-eligible credential by its actual scope.
+    /// "workspace" | "organization": the level the secret was stored at.
     pub scope: String,
     #[sqlx(rename = "type")]
     pub type_: String,
@@ -48,11 +193,67 @@ pub struct SecretRow {
     /// Present for inline secrets; `None` for 1Password-sourced ones.
     pub encrypted_value: Option<String>,
     /// `op://vault/item/field` reference, set for 1Password-sourced secrets.
+    /// The column is `onepassword_ref`.
+    #[sqlx(rename = "onepassword_ref")]
     pub op_ref: Option<String>,
     pub host_pattern: String,
     pub path_pattern: Option<String>,
     pub injection_config: Option<serde_json::Value>,
     pub metadata: Option<serde_json::Value>,
+    /// The vault the secret is in. `None` for an organization-level secret.
+    /// Read by [`within_vault`], the second guard of a vault-only connect.
+    /// The column is `vault_id`.
+    #[sqlx(rename = "vault_id")]
+    pub workspace_id: Option<String>,
+    /// The person allowed this secret over plain `http://`.
+    pub allow_plain_http: bool,
+}
+
+/// A credential row that knows its vault: what [`within_vault`] checks.
+pub trait InVault {
+    /// The row's id.
+    fn id(&self) -> &str;
+    /// The vault the row is in, or `None` for an organization-level row.
+    fn vault_id(&self) -> Option<&str>;
+}
+
+impl InVault for SecretRow {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn vault_id(&self) -> Option<&str> {
+        self.workspace_id.as_deref()
+    }
+}
+
+impl InVault for AppConnectionRow {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn vault_id(&self) -> Option<&str> {
+        self.workspace_id.as_deref()
+    }
+}
+
+/// The organization items shared with one vault, by id, per table. Read
+/// once when the vault's credentials load, never per request. Empty unless
+/// the build installs a reader (`context::hooks::SharedItems`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SharedItems {
+    pub secret_ids: Vec<String>,
+    pub app_connection_ids: Vec<String>,
+}
+
+/// Never outside the vault: keep the rows in `vault_id`,
+/// and the organization-level rows whose id is in `shared` (the items shared
+/// with this vault). Another vault's row, and an organization row not
+/// shared with the vault, both go, whatever rule named them. The second
+/// guard of a vault-only connect, after the fetch.
+pub fn within_vault<T: InVault>(rows: &mut Vec<T>, vault_id: &str, shared: &[String]) {
+    rows.retain(|row| match row.vault_id() {
+        Some(vault) => vault == vault_id,
+        None => shared.iter().any(|id| id == row.id()),
+    });
 }
 
 /// A user row from the `users` table.
@@ -61,28 +262,30 @@ pub struct UserRow {
     pub id: String,
 }
 
-/// An API key row from the `api_keys` table (workspace-scoped).
-#[derive(Debug, FromRow)]
+/// Whose an old `oc_` key is and the one workspace it reaches, as the key
+/// check carries them once the key's hashed row is found.
+#[derive(Debug)]
 pub struct ApiKeyRow {
     pub user_id: String,
     pub workspace_id: String,
 }
 
-/// An org-scoped API key row from the `api_keys` table.
+/// Whose an old `oc_org_` key is and its organization, as the key check
+/// carries them once the key's hashed row is found.
 ///
-/// Queried by the merged auth path in every edition (`auth.rs`); the
+/// Built by the merged auth path in every edition (`auth.rs`); the
 /// admin/owner ROLE recheck on top is cloud-gated, while active-membership
 /// liveness is checked everywhere.
-#[derive(Debug, FromRow)]
+#[derive(Debug)]
 pub struct OrgApiKeyRow {
     pub user_id: String,
     pub organization_id: String,
 }
 
-/// A vault connection row from the `vault_connections` table.
+/// A vault connection row from the `external_sources` table.
 #[derive(Debug, FromRow)]
 #[allow(dead_code)]
-pub struct VaultConnectionRow {
+pub struct ExternalSourceRow {
     pub id: String,
     pub provider: String,
     pub name: Option<String>,
@@ -91,8 +294,10 @@ pub struct VaultConnectionRow {
     /// The row's version: Postgres's `xmin`, the id of the transaction that
     /// last wrote it. Every UPDATE (and every upsert's conflict branch) stamps
     /// a new one, so a cached copy of the connection is current exactly when
-    /// its generation still matches the row's. See [`VaultGeneration`].
-    pub generation: VaultGeneration,
+    /// its generation still matches the row's. See [`ExternalSourceGeneration`].
+    pub generation: ExternalSourceGeneration,
+    /// The organization of the row's workspace: the owner of its sealed values.
+    pub organization_id: String,
 }
 
 /// A vault connection row's version, as read from `xmin`.
@@ -109,7 +314,7 @@ pub struct VaultConnectionRow {
 /// text form is the decimal id) by every vault-connection query below.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
 #[sqlx(transparent)]
-pub struct VaultGeneration(pub i64);
+pub struct ExternalSourceGeneration(pub i64);
 
 // ── Queries ─────────────────────────────────────────────────────────────
 
@@ -147,14 +352,17 @@ pub async fn find_user_by_session_token(pool: &PgPool, token: &str) -> Result<Op
     .context("querying user by session token")
 }
 
-/// Find the default workspace ID for a user (onprem session fallback).
+/// Find the default workspace ID for a user (onprem session fallback, flat
+/// teams only).
 ///
-/// Resolves user → first organization → first workspace in that organization.
-/// Mirrors the web's `resolveUser()` (apps/web/src/lib/actions/resolve-user.ts).
+/// Resolves user → first organization → first workspace in that organization,
+/// by any creator, never another person's personal vault. That is right only
+/// where every member may use every workspace: `context::auth` calls this
+/// when the build installs no role check, and asks the role check for the
+/// pick when it does.
 ///
-/// Only called on the onprem session fallback: the cloud edition is
-/// multi-workspace and never falls back to a default workspace — it requires an
-/// explicit `X-Workspace-Id` and validates it with [`user_can_access_workspace`].
+/// Never called on the cloud edition, which is multi-workspace and requires an
+/// explicit `X-Workspace-Id`, validated with [`user_can_access_workspace`].
 pub async fn find_default_workspace_id_by_user(
     pool: &PgPool,
     user_id: &str,
@@ -162,8 +370,9 @@ pub async fn find_default_workspace_id_by_user(
     let row: Option<(String,)> = sqlx::query_as(
         r#"SELECT p.id
            FROM organization_members om
-           INNER JOIN workspaces p ON p.organization_id = om.organization_id
+           INNER JOIN vaults p ON p.organization_id = om.organization_id
            WHERE om.user_id = $1 AND om.status <> 'suspended'
+             AND (p.personal_user_id IS NULL OR p.personal_user_id = $1)
            ORDER BY om.created_at ASC, p.created_at ASC
            LIMIT 1"#,
     )
@@ -175,51 +384,32 @@ pub async fn find_default_workspace_id_by_user(
     Ok(row.map(|(id,)| id))
 }
 
-/// Look up an API key (`oc_...`) and return its user_id and workspace_id.
-pub async fn find_api_key(pool: &PgPool, key: &str) -> Result<Option<ApiKeyRow>> {
-    sqlx::query_as::<_, ApiKeyRow>(
-        r#"SELECT user_id, workspace_id FROM api_keys WHERE key = $1 LIMIT 1"#,
-    )
-    .bind(key)
-    .fetch_optional(pool)
-    .await
-    .context("querying api_keys by key")
-}
-
-/// Look up an org-scoped API key (`oc_org_...`) and return its user_id and organization_id.
-pub async fn find_org_api_key(pool: &PgPool, key: &str) -> Result<Option<OrgApiKeyRow>> {
-    sqlx::query_as::<_, OrgApiKeyRow>(
-        r#"SELECT user_id, organization_id
-           FROM api_keys
-           WHERE key = $1 AND scope = 'organization' AND organization_id IS NOT NULL
-           LIMIT 1"#,
-    )
-    .bind(key)
-    .fetch_optional(pool)
-    .await
-    .context("querying org api_keys by key")
-}
-
 /// Verify that a workspace belongs to the given organization.
 pub async fn verify_workspace_in_org(
     pool: &PgPool,
     workspace_id: &str,
     organization_id: &str,
 ) -> Result<bool> {
-    let row: Option<(String,)> = sqlx::query_as(
-        r#"SELECT id FROM workspaces WHERE id = $1 AND organization_id = $2 LIMIT 1"#,
-    )
-    .bind(workspace_id)
-    .bind(organization_id)
-    .fetch_optional(pool)
-    .await
-    .context("verifying workspace belongs to organization")?;
+    let row: Option<(String,)> =
+        sqlx::query_as(r#"SELECT id FROM vaults WHERE id = $1 AND organization_id = $2 LIMIT 1"#)
+            .bind(workspace_id)
+            .bind(organization_id)
+            .fetch_optional(pool)
+            .await
+            .context("verifying workspace belongs to organization")?;
     Ok(row.is_some())
 }
 
 /// Verify that a user may access a workspace — i.e. the workspace belongs to an
-/// organization the user is a member of. Scopes cloud browser (Cognito)
-/// requests to the `X-Workspace-Id` they specify instead of a default workspace.
+/// organization the user is a member of, and it is not another person's
+/// personal vault. Scopes browser requests signed in through the hosted
+/// identity provider to the `X-Workspace-Id` they specify instead of a
+/// default workspace.
+///
+/// A personal vault (`personal_user_id` set) is its person's alone: no
+/// standing reaches another person's, an admin's and an owner's included.
+/// This is the liveness gate every edition runs, so the rule holds whatever
+/// role check a build installs on top.
 pub async fn user_can_access_workspace(
     pool: &PgPool,
     user_id: &str,
@@ -228,9 +418,10 @@ pub async fn user_can_access_workspace(
     let row: Option<(String,)> = sqlx::query_as(
         r#"SELECT p.id
            FROM organization_members om
-           INNER JOIN workspaces p ON p.organization_id = om.organization_id
+           INNER JOIN vaults p ON p.organization_id = om.organization_id
            WHERE om.user_id = $1 AND p.id = $2
              AND om.status <> 'suspended'
+             AND (p.personal_user_id IS NULL OR p.personal_user_id = $1)
            LIMIT 1"#,
     )
     .bind(user_id)
@@ -244,8 +435,8 @@ pub async fn user_can_access_workspace(
 /// Whether a user is an ACTIVE (non-suspended) member of an organization. The
 /// unconditional LIVENESS gate on org-key auth — checked in every edition, so
 /// an org key dies the moment its user is suspended or removed. The
-/// admin/owner ROLE recheck on top (`ee`'s `rbac::user_is_org_admin`)
-/// runs only on cloud or a licensed self-host.
+/// admin/owner ROLE recheck on top runs only when the build installs the
+/// role check hook.
 pub async fn user_is_active_org_member(
     pool: &PgPool,
     user_id: &str,
@@ -266,20 +457,192 @@ pub async fn user_is_active_org_member(
     Ok(row.is_some())
 }
 
-/// Look up an agent by its access token.
-pub async fn find_agent_by_token(pool: &PgPool, access_token: &str) -> Result<Option<AgentRow>> {
-    sqlx::query_as::<_, AgentRow>(
-        r#"SELECT a.id, a.name, a.identifier, a.workspace_id, p.organization_id, o.subscription_status
-           FROM agents a
-           JOIN workspaces p ON a.workspace_id = p.id
-           JOIN organizations o ON p.organization_id = o.id
-           WHERE a.access_token = $1
-           LIMIT 1"#,
-    )
-    .bind(access_token)
+/// The agent lookup, shared by both ways an agent proves itself, so the
+/// profile fences can never differ between them. `$columns` and `$join` add
+/// what one lookup needs on top, `$filter` is its `WHERE`.
+macro_rules! agent_lookup_sql {
+    ($columns:literal, $join:literal, $filter:literal) => {
+        concat!(
+            "SELECT a.id, a.name, a.identifier, a.vault_id, p.organization_id,
+                  (ap.agent_id IS NOT NULL) AS has_profile_row,
+                  prof.id AS profile_id,
+                  apv.vault_id AS profile_vault_id",
+            $columns,
+            " FROM agents a
+           JOIN vaults p ON a.vault_id = p.id
+           JOIN organizations o ON p.organization_id = o.id ",
+            $join,
+            " LEFT JOIN access_profile_agents ap ON ap.agent_id = a.id
+           LEFT JOIN access_profiles prof
+                  ON prof.id = ap.access_profile_id
+                 AND ap.organization_id = p.organization_id
+                 AND prof.organization_id = p.organization_id
+           LEFT JOIN access_profile_vaults apv
+                  ON apv.access_profile_id = prof.id
+                 AND apv.organization_id = p.organization_id
+           WHERE ",
+            $filter,
+            " LIMIT 1"
+        )
+    };
+}
+
+/// Look up an agent by its id, inside one organization. An id of another
+/// organization's agent finds nothing: the organization is in the query,
+/// not checked after it. For a caller that already knows both and holds no
+/// credential of the agent's.
+pub async fn find_agent_by_id_in_organization(
+    pool: &PgPool,
+    organization_id: &str,
+    agent_id: &str,
+) -> Result<Option<AgentRow>> {
+    sqlx::query_as::<_, AgentRow>(agent_lookup_sql!(
+        "",
+        "",
+        "a.id = $1 AND p.organization_id = $2"
+    ))
+    .bind(agent_id)
+    .bind(organization_id)
     .fetch_optional(pool)
     .await
-    .context("querying agent by access_token")
+    .context("querying agent by id in organization")
+}
+
+/// Look up an agent by the id inside its `oc_agent_` credential. A
+/// stopped credential finds nothing. The credential must be in the agent's
+/// own organization. The secret is NOT checked here: the caller compares
+/// `secret_hash`, then checks the expiry.
+pub async fn find_agent_by_credential_id(
+    pool: &PgPool,
+    token_id: &str,
+) -> Result<Option<AgentCredentialRow>> {
+    sqlx::query_as::<_, AgentCredentialRow>(agent_lookup_sql!(
+        ", c.token_id AS credential_token_id,
+           (floor(extract(epoch FROM c.expires_at) * 1000))::bigint AS credential_expires_at_ms,
+           c.id AS credential_id,
+           c.secret_hash,
+           (c.last_used_at IS NULL
+            OR c.last_used_at < (now() AT TIME ZONE 'utc') - interval '1 minute') AS touch_due",
+        "JOIN agent_credentials c
+                  ON c.agent_id = a.id
+                 AND c.organization_id = p.organization_id",
+        "c.token_id = $1 AND c.revoked_at IS NULL"
+    ))
+    .bind(token_id)
+    .fetch_optional(pool)
+    .await
+    .context("querying agent by credential id")
+}
+
+/// Record that an agent credential was just used. Writes at most once a
+/// minute per credential: the condition is in the statement, so two
+/// gateways racing write once. Returns whether this call wrote.
+pub async fn touch_agent_credential(pool: &PgPool, credential_id: &str) -> Result<bool> {
+    let done = sqlx::query(
+        r#"UPDATE agent_credentials
+           SET last_used_at = (now() AT TIME ZONE 'utc')
+           WHERE id = $1
+             AND (last_used_at IS NULL
+                  OR last_used_at < (now() AT TIME ZONE 'utc') - interval '1 minute')"#,
+    )
+    .bind(credential_id)
+    .execute(pool)
+    .await
+    .context("recording agent credential use")?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Store an agent credential's hash under the current pepper, after it
+/// checked out under an earlier one. Pinned to the old hash, so a row
+/// changed meanwhile is left alone.
+pub async fn rehash_agent_credential(
+    pool: &PgPool,
+    credential_id: &str,
+    old_hash: &str,
+    new_hash: &str,
+) -> Result<bool> {
+    let done = sqlx::query(
+        r#"UPDATE agent_credentials SET secret_hash = $3 WHERE id = $1 AND secret_hash = $2"#,
+    )
+    .bind(credential_id)
+    .bind(old_hash)
+    .bind(new_hash)
+    .execute(pool)
+    .await
+    .context("rehashing agent credential")?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Look up an old key by the hash of its whole token, one candidate per
+/// pepper. Only rows of old keys (`created_via = 'migrated'`): a new
+/// managing key (`oc_key_`) is never found here, whatever its hash.
+/// A revoked or expired row IS returned, marked, so the caller can say why
+/// it refuses it.
+pub async fn find_managing_key_by_hash(
+    pool: &PgPool,
+    hash_candidates: &[String],
+) -> Result<Option<ManagingKeyRow>> {
+    sqlx::query_as::<_, ManagingKeyRow>(
+        r#"SELECT id, organization_id, user_id, secret_hash, legacy_workspace_id,
+                  (revoked_at IS NOT NULL) AS revoked,
+                  (floor(extract(epoch FROM expires_at) * 1000))::bigint AS expires_at_ms
+           FROM managing_keys
+           WHERE secret_hash = ANY($1) AND created_via = 'migrated'
+           LIMIT 1"#,
+    )
+    .bind(hash_candidates)
+    .fetch_optional(pool)
+    .await
+    .context("querying managing_keys by hash")
+}
+
+/// Store a moved old key's hash under the current pepper, after it checked
+/// out under an earlier one. Pinned to the old hash, as the API does.
+pub async fn rehash_managing_key(
+    pool: &PgPool,
+    key_id: &str,
+    old_hash: &str,
+    new_hash: &str,
+) -> Result<bool> {
+    let done = sqlx::query(
+        r#"UPDATE managing_keys SET secret_hash = $3 WHERE id = $1 AND secret_hash = $2"#,
+    )
+    .bind(key_id)
+    .bind(old_hash)
+    .bind(new_hash)
+    .execute(pool)
+    .await
+    .context("rehashing managing key")?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// The `(organization, workspace)` of each id that names a workspace, in one
+/// query. An id that names none is left out.
+pub async fn find_workspace_orgs_by_ids(
+    pool: &PgPool,
+    workspace_ids: &[String],
+) -> Result<Vec<(String, String)>> {
+    if workspace_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(r#"SELECT organization_id, id FROM vaults WHERE id = ANY($1) ORDER BY id"#)
+        .bind(workspace_ids)
+        .fetch_all(pool)
+        .await
+        .context("querying organizations by workspace ids")
+}
+
+/// Every workspace of an organization, by id. For a flush the API asks for
+/// by organization: each of its workspaces holds cached entries of its own.
+pub async fn find_workspace_ids_by_organization(
+    pool: &PgPool,
+    organization_id: &str,
+) -> Result<Vec<String>> {
+    sqlx::query_scalar(r#"SELECT id FROM vaults WHERE organization_id = $1 ORDER BY id"#)
+        .bind(organization_id)
+        .fetch_all(pool)
+        .await
+        .context("querying vaults by organization_id")
 }
 
 /// Look up the organization ID for a workspace.
@@ -288,11 +651,11 @@ pub async fn find_organization_id_by_workspace(
     workspace_id: &str,
 ) -> Result<Option<String>> {
     let row: Option<(String,)> =
-        sqlx::query_as(r#"SELECT organization_id FROM workspaces WHERE id = $1 LIMIT 1"#)
+        sqlx::query_as(r#"SELECT organization_id FROM vaults WHERE id = $1 LIMIT 1"#)
             .bind(workspace_id)
             .fetch_optional(pool)
             .await
-            .context("querying organization_id by workspace_id")?;
+            .context("querying organization_id by vault id")?;
     Ok(row.map(|(oid,)| oid))
 }
 
@@ -302,50 +665,107 @@ pub async fn find_secrets_by_workspace(
     workspace_id: &str,
 ) -> Result<Vec<SecretRow>> {
     sqlx::query_as::<_, SecretRow>(
-        r#"SELECT id, name, scope, type, value_source, encrypted_value, op_ref, host_pattern, path_pattern, injection_config, metadata FROM secrets WHERE workspace_id = $1"#,
+        r#"SELECT id, name, scope, type, value_source, encrypted_value, onepassword_ref, host_pattern, path_pattern, injection_config, metadata, vault_id, allow_plain_http FROM secrets WHERE vault_id = $1 AND enabled AND deleted_at IS NULL"#,
     )
     .bind(workspace_id)
     .fetch_all(pool)
     .await
-    .context("querying secrets by workspace_id")
+    .context("querying secrets by vault_id")
 }
 
-/// Find all organization-level secrets.
-pub async fn find_secrets_by_org(pool: &PgPool, organization_id: &str) -> Result<Vec<SecretRow>> {
+/// The organization-level secrets of `organization_id` among `ids`: the
+/// items shared with a vault. An id of another organization, or of a
+/// vault's own row, finds nothing.
+pub async fn find_org_secrets_by_ids(
+    pool: &PgPool,
+    organization_id: &str,
+    ids: &[String],
+) -> Result<Vec<SecretRow>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
     sqlx::query_as::<_, SecretRow>(
-        r#"SELECT id, name, scope, type, value_source, encrypted_value, op_ref, host_pattern, path_pattern, injection_config, metadata
+        r#"SELECT id, name, scope, type, value_source, encrypted_value, onepassword_ref, host_pattern, path_pattern, injection_config, metadata, vault_id, allow_plain_http
            FROM secrets
-           WHERE organization_id = $1 AND scope = 'organization'"#,
+           WHERE organization_id = $1 AND scope = 'organization' AND vault_id IS NULL
+             AND enabled AND deleted_at IS NULL AND id = ANY($2)"#,
     )
     .bind(organization_id)
+    .bind(ids)
     .fetch_all(pool)
     .await
-    .context("querying secrets by organization_id")
+    .context("querying shared secrets by id")
 }
 
-/// Update a secret's encrypted value (used for token refresh).
+/// Update a secret's encrypted value (used for token refresh). The value
+/// now set is a rotation: `rotated_at` moves, and one audit row is written
+/// in the same statement, by the service `gateway` (see
+/// [`replace_app_connection_credentials`]).
 pub async fn update_secret_value(
     pool: &PgPool,
     secret_id: &str,
     encrypted_value: &str,
 ) -> Result<()> {
-    sqlx::query(r#"UPDATE secrets SET encrypted_value = $1, updated_at = NOW() WHERE id = $2"#)
-        .bind(encrypted_value)
-        .bind(secret_id)
-        .execute(pool)
-        .await
-        .context("updating secret encrypted value")?;
+    let row = sqlx::query(
+        r#"WITH updated AS (
+             UPDATE secrets s SET encrypted_value = $1, rotated_at = now(), updated_at = now()
+             WHERE s.id = $2
+             RETURNING s.id, s.scope, s.vault_id,
+                       COALESCE(s.organization_id,
+                                (SELECT w.organization_id FROM vaults w WHERE w.id = s.vault_id)) AS org_id
+           ), audited AS (
+             INSERT INTO audit_logs
+             (id, vault_id, organization_id, user_id, user_email, action, service, status,
+              source, metadata, actor_kind, service_actor, created_at)
+           SELECT gen_random_uuid()::text,
+                  CASE WHEN u.scope = 'workspace' THEN u.vault_id ELSE NULL END,
+                  u.org_id, o.user_id, o.user_email, 'rotate', 'secret', 'success',
+                  'app', jsonb_build_object('itemId', u.id), 'service', 'gateway', now()
+           FROM updated u
+           CROSS JOIN LATERAL (
+             SELECT m.user_id, m.user_email FROM organization_members m
+             WHERE m.organization_id = u.org_id AND m.role = 'owner' AND m.status <> 'suspended'
+             ORDER BY m.created_at, m.user_id LIMIT 1
+           ) o
+             RETURNING 1
+           )
+           SELECT (SELECT count(*) FROM updated) AS written,
+                  (SELECT count(*) FROM audited) AS audited,
+                  (SELECT org_id FROM updated LIMIT 1) AS org_id"#,
+    )
+    .bind(encrypted_value)
+    .bind(secret_id)
+    .fetch_one(pool)
+    .await
+    .context("updating secret encrypted value")?;
+    warn_if_unaudited(&row, secret_id);
     Ok(())
 }
 
-// ── New-model policy queries (policy_rules_v2) ─────────────────────────────
+/// A landed write-back whose organization has no active owner writes no
+/// audit row (the write is never refused for it). Say so, by ids only.
+fn warn_if_unaudited(row: &sqlx::postgres::PgRow, item_id: &str) {
+    let written: i64 = row.get("written");
+    let audited: i64 = row.get("audited");
+    if written > 0 && audited == 0 {
+        let org_id: Option<String> = row.get("org_id");
+        tracing::warn!(
+            item_id,
+            org_id = org_id.as_deref().unwrap_or(""),
+            "rotation written with no audit row: the organization has no active owner"
+        );
+    }
+}
+
+// ── New-model policy queries (policy_rules) ────────────────────────────────
 //
-// Shared since step 9.5: every edition's engine loads the ACTIVE published
+// Shared by every edition: the engine loads the ACTIVE published
 // generation of a scope's rules with their identities + targets aggregated as
 // JSON (parsed by the engine's assembler), ordered by `priority` (first-match
 // order). The differentiating loaders (org scope, principal set, availability)
-// live in the licensed `ee` crate and in `policy-engine`'s
-// loaders; unlicensed deployments resolve them to empty without querying.
+// live behind the gateway's hooks and in `policy-engine`'s
+// loaders; a build without those hooks resolves them to empty without
+// querying.
 
 /// One aggregated identity (from `json_agg`, camelCase keys). Exactly one of the
 /// three principal columns is set per row (the DB `one_principal` CHECK); the
@@ -357,10 +777,14 @@ pub struct PolicyIdentityRow {
     pub agent_id: Option<String>,
     pub user_id: Option<String>,
     pub group_id: Option<String>,
+    /// A vault's access profile: matches the agents on it. Absent
+    /// in payloads cached before the field existed.
+    #[serde(default)]
+    pub profile_id: Option<String>,
 }
 
 /// One aggregated target (camelCase keys). `app_connection_id`/`secret_id`
-/// (step 8) name a specific credential to INJECT at connect — and the block/allow
+/// name a specific credential to INJECT at connect, and the block/allow
 /// engine ALSO gates their hosts: a secret target by its resolved host pattern,
 /// a connection target by its provider's catalog hosts (permit on allow, block on
 /// block — the app/secret symmetry).
@@ -371,13 +795,13 @@ pub struct PolicyTargetRow {
     pub app_provider: Option<String>,
     #[serde(default)]
     pub app_tools: Vec<String>,
-    /// kind=app (step 8): "organization" | "workspace" → inject ALL the agent's
+    /// kind=app: "organization" | "workspace" → inject ALL the agent's
     /// connections of `app_provider` at that level; NULL = the app-permission
     /// block/allow rule (no injection).
     pub app_connection_scope: Option<String>,
     pub app_connection_id: Option<String>,
     pub secret_id: Option<String>,
-    /// kind=secret (step 8): "organization" | "workspace" → inject ALL the agent's
+    /// kind=secret: "organization" | "workspace" → inject ALL the agent's
     /// secrets at that level; NULL = a specific `secret_id` target.
     pub secret_scope: Option<String>,
     pub host_pattern: Option<String>,
@@ -385,7 +809,7 @@ pub struct PolicyTargetRow {
     pub method: Option<String>,
 }
 
-/// A published `policy_rules_v2` rule with its identity + target rows aggregated
+/// A published `policy_rules` rule with its identity + target rows aggregated
 /// into JSON arrays, DECODED into typed vectors at load (`Json<Vec<…>>`). Serde so
 /// it rides in `ConnectResponse` — loaded once at connection resolution (cached
 /// 60s), so the per-request decision path never touches the DB and, because the
@@ -397,7 +821,7 @@ pub struct PolicyRuleV2Row {
     pub logical_id: String,
     pub name: String,
     /// Rule origin (custom | app_permission | blocklist | default | equipment).
-    /// `equipment` (step 8) rules are INJECTION-ONLY — the block/allow assembler
+    /// `equipment` rules are INJECTION-ONLY: the block/allow assembler
     /// drops them; the connect-time inject-selection reads them.
     pub source: String,
     pub priority: i32,
@@ -417,10 +841,10 @@ pub struct PolicyRuleV2Row {
 /// builds serialize the same struct.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PrincipalSet {
-    /// Human users the agent's workspace grants via WorkspaceAccess — directly, or as
+    /// Human users the agent's workspace grants, directly or as
     /// members of a granted group.
     pub user_ids: Vec<String>,
-    /// Directory groups to match: those granted to the workspace directly, plus
+    /// Groups to match: those granted to the workspace directly, plus
     /// every group the inherited users belong to (org-fenced).
     pub group_ids: Vec<String>,
 }
@@ -434,12 +858,16 @@ pub struct PrincipalSet {
 pub struct PolicyV2Rules {
     pub org: Vec<PolicyRuleV2Row>,
     pub workspace: Vec<PolicyRuleV2Row>,
-    /// The connection's resolved principal set (step 6). Empty unless some
+    /// The connection's resolved principal set. Empty unless some
     /// loaded rule targets a user/group identity (lazy). Only cloud ever
     /// populates it.
     #[serde(default)]
     pub principals: PrincipalSet,
-    /// The org+workspace custom secrets' host patterns (step 8), so a `secret` target
+    /// The connecting agent's vault profile, when it resolves
+    /// through one. A rule naming this profile applies to the agent.
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    /// The org+workspace custom secrets' host patterns, so a `secret` target
     /// can permit/deny its host DB-free per request. Empty unless a loaded rule has
     /// a secret target (lazy). Populated by both the OSS core and the EE engine
     /// (`find_secret_hosts` is shared).
@@ -447,7 +875,7 @@ pub struct PolicyV2Rules {
     pub secret_hosts: SecretHosts,
     /// The org+workspace app connections' providers, so a `connection` target can
     /// resolve to its provider's catalog hosts and permit/deny them DB-free per
-    /// request (the step-8 secret symmetry). Empty unless a loaded rule has a
+    /// request (the same symmetry as a secret target). Empty unless a loaded rule has a
     /// connection target (lazy). Only cloud ever populates it.
     #[serde(default)]
     pub connection_providers: ConnectionProviders,
@@ -455,7 +883,7 @@ pub struct PolicyV2Rules {
 
 /// The host patterns of the acting org+workspace custom secrets, resolved ONCE at
 /// connection resolution (cached with `PolicyV2Rules`) so the block/allow engine
-/// can let a `secret` target PERMIT/deny its host DB-free per request (step 8).
+/// can let a `secret` target PERMIT/deny its host DB-free per request.
 /// `by_id` serves a specific `secret_id` target; `workspace_hosts`/`org_hosts` serve
 /// a `secret_scope` ("all secrets at a level") target. Each secret contributes ALL
 /// the hosts its credential injects on (`secret_inject::secret_host_patterns`) — a
@@ -477,7 +905,7 @@ pub struct SecretHosts {
 /// The providers of the acting org+workspace app connections, resolved ONCE at
 /// connection resolution (cached with `PolicyV2Rules`) so the block/allow engine
 /// can decode a `connection` target to its provider — whose catalog hosts it then
-/// permits/denies, symmetric with a `secret` target (step 8). Fenced at load
+/// permits/denies, symmetric with a `secret` target. Fenced at load
 /// (`find_connection_providers`), so a forged/foreign connection id resolves to
 /// nothing (the target never matches — fail-closed, like a deleted secret). Empty
 /// in OSS and whenever no loaded rule has a connection target (the lazy skip).
@@ -489,8 +917,8 @@ pub struct ConnectionProviders {
 
 /// The specific credentials the connect's published v2 rules ALLOW the
 /// requesting agent to have injected — derived ONCE at connect-resolution from
-/// the already-loaded `PolicyV2Rules` (pure, DB-free). Since attach-model step 7
-/// this selection is the WHOLE story for the org/workspace tiers — every agent is
+/// the already-loaded `PolicyV2Rules` (pure, DB-free). This selection is
+/// the WHOLE story for the org/workspace tiers: every agent is
 /// rule-selected (the legacy `agents.secret_mode` column is dropped).
 /// NOT cached on its own — it feeds the resolvers whose output
 /// (`injection_rules` / `app_connections`) is what rides `ConnectResponse`.
@@ -499,13 +927,13 @@ pub struct InjectSelection {
     /// Specific `Secret` ids named by the agent's matching `kind=secret` allow
     /// targets.
     pub secret_ids: std::collections::HashSet<String>,
-    /// Specific `AppConnection` id → its `sessionPolicy` (the matching rule's
-    /// conditions — the granular guard) for `kind=connection` allow targets.
+    /// Specific `AppConnection` id → its access limit (the matching rule's
+    /// conditions) for `kind=connection` allow targets.
     pub connections: std::collections::HashMap<String, Option<serde_json::Value>>,
     /// (provider, level) pairs from `kind=app` allow targets carrying a
     /// `connection_scope`: inject ALL the agent's connections of `provider` at
     /// that org/workspace `level`. The grant itself carries no per-connection
-    /// sessionPolicy — but the connections it resolves to are still bounded by
+    /// access limit, but the connections it resolves to are still bounded by
     /// `boundaries` below, applied where those ids are read from the database.
     pub app_scopes: Vec<(String, String)>,
     /// Connection id → the ORG's resource boundary for it, when the
@@ -535,14 +963,12 @@ impl InjectSelection {
     }
 }
 
-/// The apps a connection's workspace may reach (a licensed posture, resolved
-/// by `ee`'s `principals` at connection resolution). `restricted = false`
-/// — the default, and always on unlicensed deployments — means EVERY app is
-/// available and the per-request pre-check is a no-op. INVARIANT: only the
-/// licensed loader may ever produce `restricted: true` — that one bool is
-/// what keeps the shared per-request path inert without a license.
+/// The apps a connection's workspace may reach, resolved by the app access
+/// hook (`context::hooks::AppAccess`) at connection resolution. `restricted =
+/// false`, the default and what the default hook returns, means EVERY app is
+/// available and the per-request pre-check is a no-op.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct AvailableApps {
+pub struct ReachableApps {
     pub restricted: bool,
     pub providers: Vec<String>,
 }
@@ -553,7 +979,8 @@ pub const POLICY_V2_SELECT: &str = r#"
            COALESCE((
              SELECT json_agg(json_build_object(
                'agentId', i.agent_id,
-               'userId', i.user_id, 'groupId', i.group_id))
+               'userId', i.user_id, 'groupId', i.group_id,
+               'profileId', i.access_profile_id))
              FROM policy_rule_identities i WHERE i.rule_id = r.id
            ), '[]'::json) AS identities,
            COALESCE((
@@ -566,7 +993,7 @@ pub const POLICY_V2_SELECT: &str = r#"
                'method', t.method))
              FROM policy_rule_targets t WHERE t.rule_id = r.id
            ), '[]'::json) AS targets
-    FROM policy_rules_v2 r
+    FROM policy_rules r
 "#;
 
 /// Active published workspace-scope rules (max published generation), first-match
@@ -577,17 +1004,17 @@ pub async fn find_published_policy_rules_v2_by_workspace(
 ) -> Result<Vec<PolicyRuleV2Row>> {
     sqlx::query_as::<_, PolicyRuleV2Row>(&format!(
         r#"{POLICY_V2_SELECT}
-           WHERE r.workspace_id = $1 AND r.scope = 'workspace'
+           WHERE r.vault_id = $1 AND r.scope = 'workspace'
              AND r.status = 'published' AND r.enabled = true
              AND r.generation = (
-               SELECT max(generation) FROM policy_rules_v2
-               WHERE workspace_id = $1 AND scope = 'workspace' AND status = 'published')
-           ORDER BY r.priority, r.id"#
+               SELECT max(generation) FROM policy_rules
+               WHERE vault_id = $1 AND scope = 'workspace' AND status = 'published')
+           ORDER BY r.priority, r.logical_id, r.id"#
     ))
     .bind(workspace_id)
     .fetch_all(pool)
     .await
-    .context("querying policy_rules_v2 by workspace_id")
+    .context("querying policy_rules by vault_id")
 }
 
 /// Resolve the providers of the acting org+workspace app connections so the
@@ -608,8 +1035,9 @@ pub async fn find_connection_providers(
     let rows: Vec<(String, String)> = sqlx::query_as(
         r#"
         SELECT id, provider FROM app_connections
-        WHERE workspace_id = $2
-           OR (organization_id = $1 AND scope = 'organization')
+        WHERE (vault_id = $2
+           OR (organization_id = $1 AND scope = 'organization'))
+          AND deleted_at IS NULL
         "#,
     )
     .bind(organization_id)
@@ -628,6 +1056,10 @@ pub async fn find_connection_providers(
 /// An app config row from the `app_configs` table.
 #[derive(Debug, FromRow)]
 pub struct AppConfigRow {
+    /// The row id and its organization (its own, or its workspace's): the
+    /// owner its `credentials` are sealed for.
+    pub id: String,
+    pub owner_org_id: String,
     pub settings: Option<serde_json::Value>,
     pub credentials: Option<String>,
 }
@@ -641,8 +1073,8 @@ pub async fn find_app_config(
     keys: &[&str],
 ) -> Result<Option<AppConfigRow>> {
     sqlx::query_as::<_, AppConfigRow>(
-        r#"SELECT settings, credentials FROM app_configs
-           WHERE workspace_id = $1 AND provider = ANY($2) AND enabled = true
+        r#"SELECT ac.id, COALESCE(ac.organization_id, (SELECT w.organization_id FROM vaults w WHERE w.id = ac.vault_id)) AS owner_org_id, ac.settings, ac.credentials FROM app_configs ac
+           WHERE vault_id = $1 AND provider = ANY($2) AND enabled = true
            ORDER BY array_position($2, provider)
            LIMIT 1"#,
     )
@@ -650,7 +1082,7 @@ pub async fn find_app_config(
     .bind(keys)
     .fetch_optional(pool)
     .await
-    .context("querying app_config by workspace_id + provider")
+    .context("querying app_config by vault_id + provider")
 }
 
 /// Find an enabled org-level BYOC app config for an organization, trying
@@ -665,7 +1097,7 @@ pub async fn find_app_config_by_org(
     keys: &[&str],
 ) -> Result<Option<AppConfigRow>> {
     sqlx::query_as::<_, AppConfigRow>(
-        r#"SELECT settings, credentials FROM app_configs
+        r#"SELECT ac.id, COALESCE(ac.organization_id, (SELECT w.organization_id FROM vaults w WHERE w.id = ac.vault_id)) AS owner_org_id, ac.settings, ac.credentials FROM app_configs ac
            WHERE organization_id = $1 AND provider = ANY($2)
              AND scope = 'organization' AND enabled = true
            ORDER BY array_position($2, provider)
@@ -698,9 +1130,9 @@ pub async fn find_app_config_by_connection(
     keys: &[&str],
 ) -> Result<Option<AppConfigRow>> {
     sqlx::query_as::<_, AppConfigRow>(
-        r#"SELECT ac.settings, ac.credentials FROM app_configs ac
+        r#"SELECT ac.id, COALESCE(ac.organization_id, (SELECT w.organization_id FROM vaults w WHERE w.id = ac.vault_id)) AS owner_org_id, ac.settings, ac.credentials FROM app_configs ac
            JOIN app_connections c ON c.app_config_id = ac.id
-           WHERE c.id = $1 AND ac.provider = ANY($2) AND ac.enabled = true
+           WHERE c.id = $1 AND c.deleted_at IS NULL AND ac.provider = ANY($2) AND ac.enabled = true
            LIMIT 1"#,
     )
     .bind(connection_id)
@@ -712,34 +1144,36 @@ pub async fn find_app_config_by_connection(
 
 // ── App connection queries ─────────────────────────────────────────────
 
-/// The encrypted credentials of the connection a derived connection is built
-/// on (`app_connections.source_connection_id`), while that source is still
-/// connected and belongs to the derived connection's own organization. A
-/// shared GitHub App connection stores no signing key of its own: it borrows
-/// the source's at mint time, so removing or disconnecting the source cuts
-/// every connection built on it. `None` = no usable source.
-///
-/// Each side's organization is its own `organization_id` (an org-scoped row)
-/// or its workspace's: a link that crosses organizations, however it arose,
-/// never lends a key.
-pub async fn find_source_connection_credentials(
+/// The encrypted credentials of the connection a derived connection is
+/// built on, while that source is still connected. The source must be in the SAME vault as the derived connection
+/// (both vault rows, same vault, same organization). For an agent on its
+/// vault's profile a key borrowed from another vault, or from an
+/// organization-level source, is a credential from outside the vault, so it
+/// is not lent and the connection reads as unavailable. The data move gives
+/// a borrowing connection its own copy when the two land in different
+/// vaults, so a feature that later shares one vault's installation with
+/// another must copy it too, or change this fence on purpose. Returns the
+/// source's id, organization and credentials (the owner they are sealed for,
+/// and the value).
+pub async fn find_source_connection_credentials_in_vault(
     pool: &PgPool,
     connection_id: &str,
-) -> Result<Option<String>> {
-    sqlx::query_scalar::<_, String>(
-        r#"SELECT s.credentials FROM app_connections c
+) -> Result<Option<(String, String, String)>> {
+    sqlx::query_as::<_, (String, String, String)>(
+        r#"SELECT s.id, COALESCE(s.organization_id, w.organization_id), s.credentials
+           FROM app_connections c
            JOIN app_connections s ON s.id = c.source_connection_id
-           LEFT JOIN workspaces cw ON cw.id = c.workspace_id
-           LEFT JOIN workspaces sw ON sw.id = s.workspace_id
-           WHERE c.id = $1 AND s.status = 'connected' AND s.credentials IS NOT NULL
+           JOIN vaults w ON w.id = c.vault_id
+           WHERE c.id = $1 AND c.deleted_at IS NULL AND s.deleted_at IS NULL
+             AND s.status = 'connected' AND s.credentials IS NOT NULL AND s.enabled
              AND s.provider = c.provider AND s.source_connection_id IS NULL
-             AND COALESCE(c.organization_id, cw.organization_id)
-               = COALESCE(s.organization_id, sw.organization_id)"#,
+             AND c.vault_id IS NOT NULL AND s.vault_id = c.vault_id
+             AND COALESCE(s.organization_id, w.organization_id) = w.organization_id"#,
     )
     .bind(connection_id)
     .fetch_optional(pool)
     .await
-    .context("querying source connection credentials")
+    .context("querying vault source connection credentials")
 }
 
 /// A credential snapshot, never serialized or logged.
@@ -761,14 +1195,15 @@ pub async fn find_testable_connection(
 ) -> Result<Option<TestableConnection>> {
     sqlx::query_as::<_, TestableConnection>(
         r#"SELECT c.id, c.scope, COALESCE(w.organization_id, c.organization_id) AS organization_id, c.credentials
-           FROM app_connections c LEFT JOIN workspaces w ON w.id = $2
+           FROM app_connections c LEFT JOIN vaults w ON w.id = $2
            JOIN organization_members m ON m.organization_id = COALESCE(w.organization_id, c.organization_id)
            WHERE c.id = $3 AND m.user_id = $1 AND m.status <> 'suspended'
              AND c.provider = 'postgres' AND c.status = 'connected' AND c.credentials IS NOT NULL
-             AND (($2 IS NOT NULL AND c.scope = 'workspace' AND c.workspace_id = w.id
+             AND c.deleted_at IS NULL
+             AND (($2 IS NOT NULL AND c.scope = 'workspace' AND c.vault_id = w.id
                    AND (c.organization_id IS NULL OR c.organization_id = w.organization_id))
                OR ($2 IS NULL AND c.scope = 'organization' AND c.organization_id = $4
-                   AND c.workspace_id IS NULL))"#,
+                   AND c.vault_id IS NULL))"#,
     )
     .bind(user_id)
     .bind(workspace_id)
@@ -798,14 +1233,14 @@ pub async fn record_connection_test(
           WHERE c.id = $3 AND c.credentials = $4 AND c.scope = $5
             AND m.organization_id = $6 AND m.user_id = $1 AND m.status <> 'suspended'
             AND c.provider = 'postgres' AND c.status = 'connected'
-            AND (($2::text IS NOT NULL AND c.scope = 'workspace' AND c.workspace_id = $2
+            AND (($2::text IS NOT NULL AND c.scope = 'workspace' AND c.vault_id = $2
                   AND (c.organization_id IS NULL OR c.organization_id = $6)
-                  AND EXISTS (SELECT 1 FROM workspaces w WHERE w.id = $2 AND w.organization_id = $6))
-              OR ($2::text IS NULL AND c.scope = 'organization' AND c.organization_id = $6 AND c.workspace_id IS NULL))
+                  AND EXISTS (SELECT 1 FROM vaults w WHERE w.id = $2 AND w.organization_id = $6))
+              OR ($2::text IS NULL AND c.scope = 'organization' AND c.organization_id = $6 AND c.vault_id IS NULL))
             AND (c.metadata->'superuser') IS DISTINCT FROM to_jsonb($7::boolean)
           RETURNING c.id, c.scope
         ) INSERT INTO audit_logs
-          (id, workspace_id, organization_id, user_id, user_email, action, service, status, source, metadata, created_at)
+          (id, vault_id, organization_id, user_id, user_email, action, service, status, source, metadata, created_at)
           SELECT gen_random_uuid()::text, CASE WHEN updated.scope = 'workspace' THEN $2 ELSE NULL END,
                  $6, $1, u.email, 'update', 'app-connection', 'success', 'api',
                  jsonb_build_object('connectionId', updated.id, 'superuser', $7::boolean), now()
@@ -817,17 +1252,39 @@ pub async fn record_connection_test(
 }
 
 /// An app connection row from the `app_connections` table.
-#[derive(Debug, Clone, PartialEq, FromRow, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, FromRow, serde::Serialize, serde::Deserialize)]
 pub struct AppConnectionRow {
     pub id: String,
     pub provider: String,
-    /// "organization" | "workspace" — the connection's level, so a step-8 app
+    /// "organization" | "workspace": the connection's level, so an app
     /// target scoped to "all connections at level L" can match by it.
     pub scope: String,
+    /// The connection's organization (its own, or its workspace's): the
+    /// owner its `credentials` are sealed for.
+    pub owner_org_id: String,
     pub credentials: Option<String>,
     pub label: Option<String>,
     pub metadata: Option<serde_json::Value>,
-    pub session_policy: Option<serde_json::Value>,
+    pub access_limit: Option<serde_json::Value>,
+    /// The vault the connection is in. `None` for an organization-level
+    /// connection. Read by [`within_vault`]. Defaulted so a cached entry
+    /// written before the field reads as no vault, which fails the guard.
+    /// The column is `vault_id`. The cached form keeps the field's own name.
+    #[sqlx(rename = "vault_id")]
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    /// Set when the row was selected for a vault-only connect (an agent on
+    /// its vault's profile). The borrowed GitHub App key and
+    /// the injection cache key follow it, so a mint made for an agent with
+    /// no profile row is never served to a vault-only one. Not a column.
+    #[sqlx(skip)]
+    #[serde(default)]
+    pub vault_only: bool,
+    /// The person allowed this connection's credential over plain `http://`
+    /// Off by default; an entry cached before the field existed
+    /// reads as off, which refuses (fails closed).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_plain_http: bool,
 }
 
 /// Find all connected app connections for a given workspace.
@@ -836,29 +1293,52 @@ pub async fn find_app_connections_by_workspace(
     workspace_id: &str,
 ) -> Result<Vec<AppConnectionRow>> {
     sqlx::query_as::<_, AppConnectionRow>(
-        r#"SELECT id, provider, scope, credentials, label, metadata, NULL::jsonb AS session_policy FROM app_connections WHERE workspace_id = $1 AND status = 'connected'"#,
+        r#"SELECT c.id, c.provider, c.scope, COALESCE(c.organization_id, (SELECT w.organization_id FROM vaults w WHERE w.id = c.vault_id)) AS owner_org_id, c.credentials, c.label, c.metadata, NULL::jsonb AS access_limit, c.vault_id, c.allow_plain_http
+           FROM app_connections c WHERE c.vault_id = $1 AND c.status = 'connected' AND c.enabled AND c.deleted_at IS NULL"#,
     )
     .bind(workspace_id)
     .fetch_all(pool)
     .await
-    .context("querying app_connections by workspace_id")
+    .context("querying app_connections by vault_id")
 }
 
-/// Find all organization-level app connections.
-pub async fn find_app_connections_by_org(
+/// The connected organization-level app connections of `organization_id`
+/// among `ids`: the items shared with a vault. An id of another
+/// organization, or of a vault's own row, finds nothing.
+pub async fn find_org_app_connections_by_ids(
     pool: &PgPool,
     organization_id: &str,
+    ids: &[String],
 ) -> Result<Vec<AppConnectionRow>> {
-    sqlx::query_as::<_, AppConnectionRow>(
-        r#"SELECT id, provider, scope, credentials, label, metadata, NULL::jsonb AS session_policy
-           FROM app_connections
-           WHERE organization_id = $1 AND scope = 'organization' AND status = 'connected'"#,
-    )
-    .bind(organization_id)
-    .fetch_all(pool)
-    .await
-    .context("querying app_connections by organization_id")
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as::<_, AppConnectionRow>(ORG_CONNECTIONS_BY_IDS_SQL)
+        .bind(organization_id)
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+        .context("querying shared app_connections by id")
 }
+
+/// The organization connections' read. `$filter` is what follows the
+/// organization fence in the `WHERE`.
+macro_rules! org_connection_sql {
+    ($filter:literal) => {
+        concat!(
+            "SELECT id, provider, scope, organization_id AS owner_org_id, credentials, label, metadata,
+                  NULL::jsonb AS access_limit, vault_id, allow_plain_http
+           FROM app_connections
+           WHERE organization_id = $1 AND scope = 'organization'",
+            $filter
+        )
+    };
+}
+
+const ORG_CONNECTIONS_BY_IDS_SQL: &str = org_connection_sql!(
+    " AND vault_id IS NULL
+             AND status = 'connected' AND enabled AND deleted_at IS NULL AND id = ANY($2)"
+);
 
 /// A connected app connection as the agent-facing guidance sees it: never its
 /// credential or label, only what decides whether an agent could be switched
@@ -874,30 +1354,30 @@ pub struct GuidanceConnectionRow {
     pub reauth_required: bool,
 }
 
-/// Every connected app connection of `providers` an agent of `workspace_id`
-/// could be granted: its workspace's own, plus the organization-level ones of
-/// `organization_id`. Fenced in the query, the same pool the grants surface
-/// offers (`poolWhere`), so another workspace's or organization's account is
-/// never seen.
-pub async fn find_guidance_connections(
+/// The connected accounts of `providers` in `workspace_id` itself, fenced by the
+/// vault and its organization in the query. What an agent on its vault's
+/// profile is told about, so it is never pointed at an account outside its
+/// vault.
+pub async fn find_guidance_connections_in_vault(
     pool: &PgPool,
     workspace_id: &str,
     organization_id: &str,
     providers: &[&str],
 ) -> Result<Vec<GuidanceConnectionRow>> {
     sqlx::query_as::<_, GuidanceConnectionRow>(
-        r#"SELECT id, provider, scope, (reauth_required_at IS NOT NULL) AS reauth_required
-           FROM app_connections
-           WHERE status = 'connected' AND provider = ANY($3)
-             AND (workspace_id = $1 OR (organization_id = $2 AND scope = 'organization'))
-           ORDER BY connected_at"#,
+        r#"SELECT c.id, c.provider, c.scope, (c.reauth_required_at IS NOT NULL) AS reauth_required
+           FROM app_connections c
+           JOIN vaults w ON w.id = c.vault_id AND w.organization_id = $2
+           WHERE c.status = 'connected' AND c.provider = ANY($3)
+             AND c.vault_id = $1 AND c.deleted_at IS NULL
+           ORDER BY c.connected_at"#,
     )
     .bind(workspace_id)
     .bind(organization_id)
     .bind(providers)
     .fetch_all(pool)
     .await
-    .context("querying guidance app_connections")
+    .context("querying vault guidance app_connections")
 }
 
 /// A connected connection's stored credential, as the refresh re-reads it
@@ -908,6 +1388,8 @@ pub struct StoredConnectionCredentials {
     /// version for [`replace_app_connection_credentials`] and
     /// [`mark_app_connection_reauth_required`].
     pub credentials: String,
+    /// The connection's organization: the owner `credentials` are sealed for.
+    pub owner_org_id: String,
     /// The provider already refused this credential's refresh token
     /// (`reauth_required_at` is set), so only the user reconnecting revives it.
     pub reauth_required: bool,
@@ -927,9 +1409,10 @@ where
     E: sqlx::PgExecutor<'e>,
 {
     sqlx::query_as::<_, StoredConnectionCredentials>(
-        r#"SELECT credentials, (reauth_required_at IS NOT NULL) AS reauth_required
-           FROM app_connections
-           WHERE id = $1 AND status = 'connected' AND credentials IS NOT NULL"#,
+        r#"SELECT c.credentials, (c.reauth_required_at IS NOT NULL) AS reauth_required,
+                  COALESCE(c.organization_id, (SELECT w.organization_id FROM vaults w WHERE w.id = c.vault_id)) AS owner_org_id
+           FROM app_connections c
+           WHERE id = $1 AND status = 'connected' AND credentials IS NOT NULL AND deleted_at IS NULL"#,
     )
     .bind(connection_id)
     .fetch_optional(executor)
@@ -950,6 +1433,13 @@ where
 /// the refresh (a reconnect wrote a fresh pair, a disconnect cleared it, or a
 /// delete removed it), and the newer state wins: a plain overwrite here is how
 /// a slow refresh used to resurrect a credential the user had just replaced.
+///
+/// A landed write is a rotation: `rotated_at` moves, and one audit row
+/// (`rotate`) is written in the same statement, with actor kind `service`
+/// and service actor `gateway`. The user columns name the organization's
+/// earliest active owner only because they are required: never the agent's
+/// person, and no reader presents them as the actor. An organization with
+/// no active owner gets the write and no row.
 pub async fn replace_app_connection_credentials<'e, E>(
     executor: E,
     connection_id: &str,
@@ -960,17 +1450,42 @@ where
     E: sqlx::PgExecutor<'e>,
 {
     let result = sqlx::query(
-        r#"UPDATE app_connections
-           SET credentials = $1, reauth_required_at = NULL, updated_at = now()
-           WHERE id = $2 AND credentials = $3"#,
+        r#"WITH updated AS (
+             UPDATE app_connections c
+             SET credentials = $1, reauth_required_at = NULL, rotated_at = now(), updated_at = now()
+             WHERE c.id = $2 AND c.credentials = $3
+             RETURNING c.id, c.scope, c.vault_id,
+                       COALESCE(c.organization_id,
+                                (SELECT w.organization_id FROM vaults w WHERE w.id = c.vault_id)) AS org_id
+           ), audited AS (
+             INSERT INTO audit_logs
+               (id, vault_id, organization_id, user_id, user_email, action, service, status,
+                source, metadata, actor_kind, service_actor, created_at)
+             SELECT gen_random_uuid()::text,
+                    CASE WHEN u.scope = 'workspace' THEN u.vault_id ELSE NULL END,
+                    u.org_id, o.user_id, o.user_email, 'rotate', 'app-connection', 'success',
+                    'app', jsonb_build_object('itemId', u.id), 'service', 'gateway', now()
+             FROM updated u
+             CROSS JOIN LATERAL (
+               SELECT m.user_id, m.user_email FROM organization_members m
+               WHERE m.organization_id = u.org_id AND m.role = 'owner' AND m.status <> 'suspended'
+               ORDER BY m.created_at, m.user_id LIMIT 1
+             ) o
+             RETURNING 1
+           )
+           SELECT (SELECT count(*) FROM updated) AS written,
+                  (SELECT count(*) FROM audited) AS audited,
+                  (SELECT org_id FROM updated LIMIT 1) AS org_id"#,
     )
     .bind(encrypted_credentials)
     .bind(connection_id)
     .bind(expected)
-    .execute(executor)
+    .fetch_one(executor)
     .await
     .context("replacing app_connection credentials")?;
-    Ok(result.rows_affected() == 1)
+    warn_if_unaudited(&result, connection_id);
+    let written: i64 = result.get("written");
+    Ok(written == 1)
 }
 
 /// Take the transaction-scoped lock that serializes every refresh of one
@@ -1029,10 +1544,10 @@ where
               SET metadata = jsonb_set(COALESCE(c.metadata, '{}'::jsonb), '{superuser}', to_jsonb($2::boolean))
             WHERE c.id = $1 AND c.credentials = $3 AND c.provider = $4 AND c.scope = $5
               AND c.status = 'connected'
-              AND EXISTS (SELECT 1 FROM workspaces w WHERE w.id = $6 AND w.organization_id = $7)
-              AND ((c.scope = 'workspace' AND c.workspace_id = $6
+              AND EXISTS (SELECT 1 FROM vaults w WHERE w.id = $6 AND w.organization_id = $7)
+              AND ((c.scope = 'workspace' AND c.vault_id = $6
                     AND (c.organization_id IS NULL OR c.organization_id = $7))
-                OR (c.scope = 'organization' AND c.organization_id = $7 AND c.workspace_id IS NULL))
+                OR (c.scope = 'organization' AND c.organization_id = $7 AND c.vault_id IS NULL))
               AND COALESCE((c.metadata->>'superuser')::boolean, false) IS DISTINCT FROM $2"#,
     )
     .bind(&expected.id)
@@ -1180,20 +1695,22 @@ where
 // ── Vault connection queries ────────────────────────────────────────────
 
 /// Find a vault connection for a workspace + provider pair.
-pub async fn find_vault_connection(
+pub async fn find_external_source(
     pool: &PgPool,
     workspace_id: &str,
     provider: &str,
-) -> Result<Option<VaultConnectionRow>> {
-    sqlx::query_as::<_, VaultConnectionRow>(
-        r#"SELECT id, provider, name, status, connection_data, xmin::text::bigint AS generation
-           FROM vault_connections WHERE workspace_id = $1 AND provider = $2 LIMIT 1"#,
+) -> Result<Option<ExternalSourceRow>> {
+    sqlx::query_as::<_, ExternalSourceRow>(
+        r#"SELECT v.id, v.provider, v.name, v.status, v.connection_data,
+                  v.xmin::text::bigint AS generation, w.organization_id
+           FROM external_sources v JOIN vaults w ON w.id = v.vault_id
+           WHERE v.vault_id = $1 AND v.provider = $2 LIMIT 1"#,
     )
     .bind(workspace_id)
     .bind(provider)
     .fetch_optional(pool)
     .await
-    .context("querying vault_connection by workspace_id + provider")
+    .context("querying external_sources by vault_id + provider")
 }
 
 /// The current generation of a workspace's vault connection, or `None` when
@@ -1201,59 +1718,88 @@ pub async fn find_vault_connection(
 ///
 /// The cheap freshness probe behind every cached vault session: one indexed
 /// point read on the `(workspace_id, provider)` unique key, no payload.
-pub async fn find_vault_connection_generation(
+pub async fn find_external_source_generation(
     pool: &PgPool,
     workspace_id: &str,
     provider: &str,
-) -> Result<Option<VaultGeneration>> {
-    sqlx::query_scalar::<_, VaultGeneration>(
-        r#"SELECT xmin::text::bigint FROM vault_connections
-           WHERE workspace_id = $1 AND provider = $2 LIMIT 1"#,
+) -> Result<Option<ExternalSourceGeneration>> {
+    sqlx::query_scalar::<_, ExternalSourceGeneration>(
+        r#"SELECT xmin::text::bigint FROM external_sources
+           WHERE vault_id = $1 AND provider = $2 LIMIT 1"#,
     )
     .bind(workspace_id)
     .bind(provider)
     .fetch_optional(pool)
     .await
-    .context("querying vault_connection generation")
+    .context("querying external_sources generation")
+}
+
+/// The owner of a workspace's vault connection values: the workspace's
+/// organization and the row's id, or a fresh id when no row exists yet (the
+/// pairing inserts with it, see [`upsert_external_source`]). `None` when
+/// the workspace does not exist.
+pub async fn find_external_source_owner(
+    pool: &PgPool,
+    workspace_id: &str,
+    provider: &str,
+) -> Result<Option<(String, String)>> {
+    sqlx::query_as::<_, (String, String)>(
+        r#"SELECT w.organization_id, COALESCE(v.id, gen_random_uuid()::text)
+           FROM vaults w
+           LEFT JOIN external_sources v ON v.vault_id = w.id AND v.provider = $2
+           WHERE w.id = $1 LIMIT 1"#,
+    )
+    .bind(workspace_id)
+    .bind(provider)
+    .fetch_optional(pool)
+    .await
+    .context("querying vault connection owner")
 }
 
 /// Upsert a vault connection (insert or update on workspace_id + provider
-/// conflict). Returns the written row's new generation.
-pub async fn upsert_vault_connection(
+/// conflict). A new row takes `id`, the id its values were sealed for
+/// ([`find_external_source_owner`]). Refuses, writing nothing, when the row that
+/// exists has another id (a concurrent pairing inserted first), since the
+/// values were sealed for `id`. Returns the written row's new generation.
+pub async fn upsert_external_source(
     pool: &PgPool,
+    id: &str,
     workspace_id: &str,
     provider: &str,
     status: &str,
     connection_data: Option<&serde_json::Value>,
-) -> Result<VaultGeneration> {
-    sqlx::query_scalar::<_, VaultGeneration>(
-        r#"INSERT INTO vault_connections (id, workspace_id, provider, status, connection_data, created_at, updated_at)
-           VALUES (gen_random_uuid()::text, $1, $2, $3, $4, NOW(), NOW())
-           ON CONFLICT (workspace_id, provider)
-           DO UPDATE SET status = $3, connection_data = $4, updated_at = NOW()
+) -> Result<ExternalSourceGeneration> {
+    sqlx::query_scalar::<_, ExternalSourceGeneration>(
+        r#"INSERT INTO external_sources (id, vault_id, provider, status, connection_data, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
+           ON CONFLICT (vault_id, provider)
+           DO UPDATE SET status = $4, connection_data = $5, updated_at = NOW()
+           WHERE external_sources.id = $1
            RETURNING xmin::text::bigint"#,
     )
+    .bind(id)
     .bind(workspace_id)
     .bind(provider)
     .bind(status)
     .bind(connection_data)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await
-    .context("upserting vault_connection")
+    .context("upserting external_sources")?
+    .context("vault connection changed during pairing; try again")
 }
 
 /// Update only the connection_data JSON for an existing vault connection.
 /// Returns the row's new generation, or `None` when no row exists (the
 /// connection was disconnected).
-pub async fn update_vault_connection_data(
+pub async fn update_external_source_data(
     pool: &PgPool,
     workspace_id: &str,
     provider: &str,
     connection_data: &serde_json::Value,
-) -> Result<Option<VaultGeneration>> {
-    sqlx::query_scalar::<_, VaultGeneration>(
-        r#"UPDATE vault_connections SET connection_data = $3, updated_at = NOW()
-           WHERE workspace_id = $1 AND provider = $2
+) -> Result<Option<ExternalSourceGeneration>> {
+    sqlx::query_scalar::<_, ExternalSourceGeneration>(
+        r#"UPDATE external_sources SET connection_data = $3, updated_at = NOW()
+           WHERE vault_id = $1 AND provider = $2
            RETURNING xmin::text::bigint"#,
     )
     .bind(workspace_id)
@@ -1261,20 +1807,178 @@ pub async fn update_vault_connection_data(
     .bind(connection_data)
     .fetch_optional(pool)
     .await
-    .context("updating vault_connection connection_data")
+    .context("updating external_sources connection_data")
 }
 
 /// Delete a vault connection for a workspace + provider pair.
-pub async fn delete_vault_connection(
+pub async fn delete_external_source(
     pool: &PgPool,
     workspace_id: &str,
     provider: &str,
 ) -> Result<()> {
-    sqlx::query(r#"DELETE FROM vault_connections WHERE workspace_id = $1 AND provider = $2"#)
+    sqlx::query(r#"DELETE FROM external_sources WHERE vault_id = $1 AND provider = $2"#)
         .bind(workspace_id)
         .bind(provider)
         .execute(pool)
         .await
-        .context("deleting vault_connection")?;
+        .context("deleting external_sources")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod agent_access_tests {
+    use super::{resolve_access, AgentAccess, BrokenLink};
+
+    /// An agent on vault `v1`.
+    fn agent(row: bool, profile: Option<&str>, vault: Option<&str>) -> AgentAccess {
+        resolve_access(row, profile, vault, "v1")
+    }
+
+    #[test]
+    fn no_profile_row_has_no_access() {
+        assert_eq!(
+            agent(false, None, None),
+            AgentAccess::Broken(BrokenLink::NoProfileRow)
+        );
+    }
+
+    #[test]
+    fn a_profile_on_the_agents_vault_resolves() {
+        assert_eq!(
+            agent(true, Some("p1"), Some("v1")),
+            AgentAccess::Profile("p1".into())
+        );
+    }
+
+    /// Every broken link fails closed.
+    /// A link into another organization reaches here as a missing profile
+    /// or link: the query's joins are fenced by the agent's organization.
+    #[test]
+    fn every_broken_link_fails_closed() {
+        for (row, want) in [
+            (agent(true, None, None), BrokenLink::ProfileGone),
+            (agent(true, None, Some("v1")), BrokenLink::ProfileGone),
+            (agent(true, Some("p1"), None), BrokenLink::VaultLinkGone),
+            (
+                agent(true, Some("p1"), Some("v2")),
+                BrokenLink::VaultMismatch,
+            ),
+        ] {
+            assert_eq!(row, AgentAccess::Broken(want));
+        }
+    }
+}
+
+/// The organization connection read is built by a macro. Its expansion
+/// is pinned to the exact text the read had as a literal before
+/// (its byte length and a 64-bit FNV-1a digest, taken from that literal),
+/// so sharing the columns changed no byte the database is sent. Re-pinned
+/// twice since: when the always-NULL column alias was renamed to
+/// `access_limit` (2 bytes shorter, same columns), and when the column
+/// `workspace_id` became `vault_id` (4 bytes shorter each time it is named:
+/// once in the first read, twice in the second).
+#[cfg(test)]
+mod org_connection_sql_tests {
+    use super::ORG_CONNECTIONS_BY_IDS_SQL;
+
+    fn fnv1a64(text: &str) -> u64 {
+        text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+
+    #[test]
+    fn the_shared_items_read_is_byte_equal_to_its_old_literal() {
+        assert_eq!(ORG_CONNECTIONS_BY_IDS_SQL.len(), 372);
+        assert_eq!(fnv1a64(ORG_CONNECTIONS_BY_IDS_SQL), 0xf26f_a8cd_d400_44ef);
+    }
+}
+
+#[cfg(test)]
+mod within_vault_tests {
+    use super::{within_vault, AppConnectionRow, SecretRow};
+
+    fn secret(id: &str, vault: Option<&str>) -> SecretRow {
+        SecretRow {
+            id: id.into(),
+            workspace_id: vault.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    fn connection(id: &str, vault: Option<&str>) -> AppConnectionRow {
+        AppConnectionRow {
+            id: id.into(),
+            workspace_id: vault.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn keeps_the_vaults_own_secrets_only() {
+        let mut rows = vec![
+            secret("own", Some("v1")),
+            secret("other-vault", Some("v2")),
+            secret("org-level", None),
+        ];
+        within_vault(&mut rows, "v1", &[]);
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["own"]);
+    }
+
+    #[test]
+    fn keeps_the_vaults_own_connections_only() {
+        let mut rows = vec![
+            connection("org-level", None),
+            connection("own", Some("v1")),
+            connection("other-vault", Some("v2")),
+        ];
+        within_vault(&mut rows, "v1", &[]);
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["own"]);
+    }
+
+    /// An organization-level row has no vault, so it never passes, even
+    /// for an empty vault id.
+    #[test]
+    fn an_organization_row_never_passes() {
+        let mut rows = vec![secret("org-level", None)];
+        within_vault(&mut rows, "", &[]);
+        assert!(rows.is_empty());
+    }
+
+    fn shared(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// An organization row shared with the vault stays, one that is not
+    /// shared goes.
+    #[test]
+    fn keeps_an_organization_row_shared_with_the_vault() {
+        let mut rows = vec![
+            secret("own", Some("v1")),
+            secret("shared", None),
+            secret("not-shared", None),
+        ];
+        within_vault(&mut rows, "v1", &shared(&["shared"]));
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["own", "shared"]);
+    }
+
+    #[test]
+    fn keeps_an_organization_connection_shared_with_the_vault() {
+        let mut rows = vec![connection("shared", None), connection("not-shared", None)];
+        within_vault(&mut rows, "v1", &shared(&["shared"]));
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["shared"]);
+    }
+
+    /// A shared id that is another vault's own row never brings that row
+    /// in: only a row with no vault can pass as shared.
+    #[test]
+    fn a_shared_id_never_brings_in_another_vaults_row() {
+        let mut rows = vec![secret("theirs", Some("v2"))];
+        within_vault(&mut rows, "v1", &shared(&["theirs"]));
+        assert!(rows.is_empty());
+    }
 }

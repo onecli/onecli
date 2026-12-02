@@ -13,16 +13,15 @@
  * per-runtime and dead-code-eliminate runtime-specific branches.
  */
 
-import { capabilitiesFor, parseEdition } from "@onecli/api/lib/edition";
+import { parseEdition } from "@onecli/api/lib/edition";
 
 // ── App URLs ────────────────────────────────────────────────────────────
 //
-// The URL exports moved to the shared resolver —
-// `@onecli/api/lib/public-origins` (`appOrigin()` / `apiOrigin()` /
-// `gatewayHttpOrigin()`). It is client-safe (a leaf module whose
-// `NEXT_PUBLIC_*` reads stay literal, so the build-time bakes keep working
-// as the browser fallback) and, unlike the constants that used to live here,
-// it can tell a configured URL from a defaulted one.
+// App, API and gateway URLs come from `@onecli/api/lib/public-origins`
+// (`appOrigin()` / `apiOrigin()` / `gatewayHttpOrigin()`). It is
+// client-safe, keeps its `NEXT_PUBLIC_*` reads literal so build-time bakes
+// still work as the browser fallback, and can tell a configured URL from a
+// defaulted one.
 
 // ── Version ─────────────────────────────────────────────────────────────
 
@@ -37,12 +36,6 @@ export const APP_VERSION = process.env.NEXT_PUBLIC_APP_VERSION ?? "dev";
 
 /** Parsed build edition (single source of truth). */
 export const EDITION_INFO = parseEdition(process.env.NEXT_PUBLIC_EDITION);
-
-/** Capability set derived from the current edition. */
-export const CAPS = capabilitiesFor(EDITION_INFO);
-
-/** Convenience flag for cloud-specific logic. */
-export const IS_CLOUD = EDITION_INFO.edition === "cloud";
 
 // ── Auth & Encryption ───────────────────────────────────────────────────
 
@@ -60,29 +53,8 @@ export const SECRET_ENCRYPTION_KEY = process.env.SECRET_ENCRYPTION_KEY ?? "";
  */
 export const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID ?? "";
 
-// ── Cloud: Cognito ──────────────────────────────────────────────────────
-
-export const COGNITO_CLIENT_ID =
-  process.env.COGNITO_CLIENT_ID ??
-  process.env.NEXT_PUBLIC_COGNITO_CLIENT_ID ??
-  "";
-
-export const COGNITO_DOMAIN =
-  process.env.COGNITO_DOMAIN ?? process.env.NEXT_PUBLIC_COGNITO_DOMAIN ?? "";
-
-export const COGNITO_USER_POOL_ID =
-  process.env.COGNITO_USER_POOL_ID ??
-  process.env.NEXT_PUBLIC_COGNITO_USER_POOL_ID ??
-  "";
-
-/**
- * The PUBLIC sitekey of the human-verification widget (Cloudflare
- * Turnstile) on the Cognito signup form, baked at build time. Empty renders
- * no widget and sends no token: the server's own setting decides whether a
- * signup without one is accepted.
- */
-export const TURNSTILE_SITE_KEY =
-  process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY?.trim() ?? "";
+// The hosted sign-in pool and sign-up check settings are read by the private
+// build only (`private/env.ts`).
 
 // The server-only cloud vars (Stripe, Resend, Discord, KMS, Redis, gateway
 // TLS) are deliberately NOT re-exported here: nothing in the dashboard reads

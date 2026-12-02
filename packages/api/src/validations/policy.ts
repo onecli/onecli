@@ -3,19 +3,19 @@ import { z } from "zod";
 import { ruleConditionSchema } from "./policy-rule";
 
 // Rename compat (temporary — the deletion recipe lives in
-// lib/legacy-project-compat.ts): the two resource-scope enums below also
+// lib/legacy-project-compat.ts): the two storage-level enums below also
 // accept the pre-rename "project" literal, stored as "workspace" so the DB
 // CHECKs and the gateway loaders only ever see canonical values. Defined
 // LOCALLY and zod-only because this schema reaches a client bundle
-// (policy-rule-form imports isSessionPolicy) — importing the compat file
+// (policy-rule-form imports isAccessLimit) — importing the compat file
 // would drag hono + pino into that chunk. At sunset: delete this const and
 // restore the plain z.enum(["organization", "workspace"]) on both fields.
-const legacyResourceScope = z.preprocess(
+const legacyStorageLevel = z.preprocess(
   (value) => (value === "project" ? "workspace" : value),
   z.enum(["organization", "workspace"]),
 );
 
-// ── Unified policy engine (policy_rules_v2) request shapes ──────────────────
+// ── Unified policy engine (policy_rules) request shapes ─────────────────────
 // Discriminated unions mirror the DB CHECK constraints (one-principal per
 // identity row, kind-shaped targets), so malformed input is rejected with 422
 // before it reaches the database.
@@ -40,7 +40,7 @@ export const policyTargetSchema = z.discriminatedUnion("kind", [
     // `provider` at the given level ("all connections"); absent = the
     // app-permission block/allow rule (no injection). `assertTargetsValid` fences
     // the level (a workspace rule can't scope to `organization`).
-    connectionScope: legacyResourceScope.optional(),
+    connectionScope: legacyStorageLevel.optional(),
   }),
   z.object({
     kind: z.literal("connection"),
@@ -57,7 +57,7 @@ export const policyTargetSchema = z.discriminatedUnion("kind", [
     // ("all secrets at that level"). Both are optional here; `assertTargetsValid`
     // enforces exactly-one (a clean 422) and the level fence, mirroring `app`.
     secretId: z.string().min(1).optional(),
-    secretScope: legacyResourceScope.optional(),
+    secretScope: legacyStorageLevel.optional(),
   }),
   z.object({
     kind: z.literal("network"),
@@ -84,15 +84,15 @@ export type PolicyTargetInput = z.infer<typeof policyTargetSchema>;
 export const policyActionSchema = z.enum(["allow", "block"]);
 const rateLimitWindowSchema = z.enum(["minute", "hour", "day"]);
 
-// Granular per-resource scoping (the "session policy") a CONNECTION target can
+// An access limit a CONNECTION target can
 // carry: an object keyed by the provider's resource axis — GitHub → repos,
 // Dropbox → folders, Google Drive → driveFolders. It rides in `conditions`
 // (the exact shape the equipment materialization persists and the gateway's
-// `granular_access` guard reads, source-agnostically), distinct from the
+// request scope hook reads, source-agnostically), distinct from the
 // behavioral RuleCondition[] (body contains X) the block/allow engine
 // evaluates. Structural bounds only; the per-provider deep checks (repos exist
 // on the installation, absolute Dropbox paths, Drive folder-ID chains) + the
-// entitlement gate run in the EE policy validator. Absent = all.
+// entitlement gate run in the build's policy validator. Absent = all.
 //
 // An EMPTY list is refused: it reads as "reach nothing", which is a scope no
 // UI can author (clearing a restriction sends `null`) and which the credential
@@ -102,25 +102,25 @@ const rateLimitWindowSchema = z.enum(["minute", "hour", "day"]);
 const resourceList = (max: number, itemMax: number) =>
   z.array(z.string().min(1).max(itemMax)).min(1).max(max);
 
-export const sessionPolicySchema = z.union([
+export const accessLimitSchema = z.union([
   z.object({ repositories: resourceList(1000, 400) }).strict(),
   z.object({ folders: resourceList(100, 1024) }).strict(),
-  // Google Drive: each entry is a chain of folder IDs (`<id>/<id>/…`), see
-  // lib/resource-axis.ts. Sized for Drive's deepest legal chain (100 levels
-  // of ~33-char IDs); the EE validator checks each ID and the depth.
+  // Google Drive: each entry is a chain of folder IDs (`<id>/<id>/…`).
+  // Sized for Drive's deepest legal chain (100 levels
+  // of ~33-char IDs); the build's shape check reads each ID and the depth.
   z.object({ driveFolders: resourceList(100, 8192) }).strict(),
 ]);
-export type SessionPolicyInput = z.infer<typeof sessionPolicySchema>;
+export type AccessLimitInput = z.infer<typeof accessLimitSchema>;
 
 /** A rule's `conditions`: EITHER behavioral (body-contains) rules OR a connection
- * target's granular session policy (repos/folders). An array is behavioral, an
- * object is a session policy; they never mix on one rule. */
+ * target's access limit (repos/folders). An array is behavioral, an
+ * object is an access limit; they never mix on one rule. */
 const ruleConditionsSchema = z.union([
   z.array(ruleConditionSchema).max(10),
-  sessionPolicySchema,
+  accessLimitSchema,
 ]);
 
-export const isSessionPolicy = (c: unknown): c is SessionPolicyInput =>
+export const isAccessLimit = (c: unknown): c is AccessLimitInput =>
   c != null && typeof c === "object" && !Array.isArray(c);
 
 const ruleShape = {
@@ -155,14 +155,14 @@ const rateLimitPaired = {
     (d.rateLimit == null) === (d.rateLimitWindow == null),
   message: "rateLimit and rateLimitWindow must be provided together",
 };
-const sessionPolicyNeedsConnection = {
-  // A session policy (object `conditions`) scopes a connection's injected
+const accessLimitNeedsConnection = {
+  // An access limit (object `conditions`) scopes a connection's injected
   // credential — it's meaningless without a connection target.
   check: (d: { conditions?: unknown; targets?: { kind: string }[] }) =>
-    !isSessionPolicy(d.conditions) ||
+    !isAccessLimit(d.conditions) ||
     (d.targets ?? []).some((t) => t.kind === "connection"),
   message:
-    "resource scoping (repositories/folders) requires a connection target",
+    "an access limit (repositories/folders) requires a connection target",
 };
 
 export const createPolicyRuleSchema = z
@@ -171,8 +171,8 @@ export const createPolicyRuleSchema = z
     message: modifiersRequireAllow.message,
   })
   .refine(rateLimitPaired.check, { message: rateLimitPaired.message })
-  .refine(sessionPolicyNeedsConnection.check, {
-    message: sessionPolicyNeedsConnection.message,
+  .refine(accessLimitNeedsConnection.check, {
+    message: accessLimitNeedsConnection.message,
   });
 export type CreatePolicyRuleInput = z.infer<typeof createPolicyRuleSchema>;
 

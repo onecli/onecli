@@ -8,16 +8,20 @@ interface ApprovalDetailsDialogProps {
   approval: PendingApproval | null;
   onClose: () => void;
   /** See `ApprovalDetailsContent`: false only when the opener already shows
-   *  the full readable preview (the chat card). */
+   *  the full readable preview. */
   showSummary?: boolean;
+  /** False: details only, no buttons (a row of a grouped card, whose own
+   *  buttons decide every row together). */
+  actions?: boolean;
 }
 
 /** Dialog showing a held request (readable preview + the raw request) with
- *  Approve/Deny in the footer. Reused by the bell, Activity, and chat card. */
+ *  Allow once / Always allow / Deny in the footer. Reused by the bell, Activity, and chat card. */
 export const ApprovalDetailsDialog = ({
   approval,
   onClose,
   showSummary,
+  actions,
 }: ApprovalDetailsDialogProps) => (
   <Dialog
     open={!!approval}
@@ -31,6 +35,7 @@ export const ApprovalDetailsDialog = ({
           approval={approval}
           onResolved={onClose}
           showSummary={showSummary}
+          actions={actions}
         />
       )}
     </DialogContent>

@@ -2,6 +2,7 @@ import { cryptoService } from "@onecli/api/lib/crypto";
 import { describe, expect } from "vitest";
 
 import { startForwardProxy } from "../src/forward-proxy.js";
+import { connectionOwner } from "../src/owners.js";
 import { throughProxy } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
 
@@ -58,14 +59,14 @@ const ROTATED = {
 
 /**
  * The serialization lives in Postgres, so it must hold with or without the
- * shared Redis cache: the licensed lane (the suite default, Redis-backed
- * stores) and a plain self-host with per-process in-memory caches.
+ * shared Redis cache: the Redis-backed stores (the private suite default)
+ * and a plain self-host with per-process in-memory caches.
  */
 const LANES = [
   { name: "with the shared Redis cache", env: {} },
   {
     name: "with in-memory caches and no Redis",
-    env: { ENTERPRISE_ENABLED: "", REDIS_HOST: "" },
+    env: { SHARED_STORE_URL: "" },
   },
 ] as const;
 
@@ -87,6 +88,7 @@ describe("oauth refresh across instances", () => {
               data: {
                 credentials: await cryptoService.encrypt(
                   JSON.stringify(ROTATED),
+                  connectionOwner(cx.ids.org, connectionId),
                 ),
               },
             });

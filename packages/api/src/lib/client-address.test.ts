@@ -1,0 +1,140 @@
+import { Hono } from "hono";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+/**
+ * The address the sign-up limit counts a caller under when the build gives
+ * no reader of its own: the connection's, and a listed proxy's
+ * forwarded-for.
+ *
+ * The peer header stands for what the api-server sets from the connection
+ * (`apps/api-server/src/app.ts`, after dropping every client copy).
+ */
+
+import { clientAddress } from "./client-address";
+import { PEER_ADDRESS_HEADER } from "./auth-peer-address";
+
+const addressFor = async (headers: Record<string, string>) => {
+  const app = new Hono();
+  app.get("/", (c) => c.text(clientAddress(c)));
+  return (await app.request("/", { headers })).text();
+};
+
+afterEach(() => {
+  delete process.env.ONECLI_TRUSTED_PROXIES;
+});
+
+describe("clientAddress, self-hosted", () => {
+  it("is the connection's address when nothing else is sent", async () => {
+    expect(await addressFor({ [PEER_ADDRESS_HEADER]: "198.51.100.7" })).toBe(
+      "198.51.100.7",
+    );
+  });
+
+  it("ignores a forged forwarded-for and viewer address with no trusted proxy", async () => {
+    const { logger } = await import("./logger");
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    expect(
+      await addressFor({
+        [PEER_ADDRESS_HEADER]: "198.51.100.7",
+        "x-forwarded-for": "203.0.113.9",
+        "cloudfront-viewer-address": "192.0.2.1:443",
+      }),
+    ).toBe("198.51.100.7");
+    await addressFor({
+      [PEER_ADDRESS_HEADER]: "198.51.100.8",
+      "x-forwarded-for": "203.0.113.9",
+    });
+    // Once per process, a structured line with the peer as a field, naming
+    // the setting that fixes it.
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]?.[0]).toEqual({
+      peer: "198.51.100.7",
+      setting: "ONECLI_TRUSTED_PROXIES",
+    });
+    expect(String(warn.mock.calls[0]?.[1])).toContain("ONECLI_TRUSTED_PROXIES");
+    warn.mockRestore();
+  });
+
+  it("unset, believes a proxy on this host: loopback", async () => {
+    for (const peer of ["127.0.0.1", "::1", "::ffff:127.0.0.1"]) {
+      expect(
+        await addressFor({
+          [PEER_ADDRESS_HEADER]: peer,
+          "x-forwarded-for": "203.0.113.9",
+        }),
+      ).toBe("203.0.113.9");
+    }
+  });
+
+  it("set to none, believes no proxy, loopback included", async () => {
+    process.env.ONECLI_TRUSTED_PROXIES = "none";
+    expect(
+      await addressFor({
+        [PEER_ADDRESS_HEADER]: "127.0.0.1",
+        "x-forwarded-for": "203.0.113.9",
+      }),
+    ).toBe("127.0.0.1");
+  });
+
+  it("set to a list, the list replaces the default", async () => {
+    process.env.ONECLI_TRUSTED_PROXIES = "10.0.0.0/8";
+    expect(
+      await addressFor({
+        [PEER_ADDRESS_HEADER]: "127.0.0.1",
+        "x-forwarded-for": "203.0.113.9",
+      }),
+    ).toBe("127.0.0.1");
+  });
+
+  it("ignores forwarded-for from a connection that is not a listed proxy", async () => {
+    process.env.ONECLI_TRUSTED_PROXIES = "10.0.0.0/8";
+    expect(
+      await addressFor({
+        [PEER_ADDRESS_HEADER]: "198.51.100.7",
+        "x-forwarded-for": "203.0.113.9",
+      }),
+    ).toBe("198.51.100.7");
+  });
+
+  it("takes the address a listed proxy saw: the rightmost hop, not the caller's own", async () => {
+    process.env.ONECLI_TRUSTED_PROXIES = "10.0.0.0/8, 192.0.2.5";
+    expect(
+      await addressFor({
+        [PEER_ADDRESS_HEADER]: "10.1.2.3",
+        "x-forwarded-for": "203.0.113.9, 198.51.100.44",
+      }),
+    ).toBe("198.51.100.44");
+    expect(
+      await addressFor({
+        [PEER_ADDRESS_HEADER]: "::ffff:192.0.2.5",
+        "x-forwarded-for": "198.51.100.45",
+      }),
+    ).toBe("198.51.100.45");
+  });
+
+  it("a listed proxy that sends no usable hop counts as itself", async () => {
+    process.env.ONECLI_TRUSTED_PROXIES = "10.0.0.0/8";
+    expect(
+      await addressFor({
+        [PEER_ADDRESS_HEADER]: "10.1.2.3",
+        "x-forwarded-for": "not an address",
+      }),
+    ).toBe("10.1.2.3");
+  });
+
+  it("a list entry that is not an address trusts nothing", async () => {
+    process.env.ONECLI_TRUSTED_PROXIES = "*, 0.0.0.0/99, everyone";
+    expect(
+      await addressFor({
+        [PEER_ADDRESS_HEADER]: "198.51.100.7",
+        "x-forwarded-for": "203.0.113.9",
+      }),
+    ).toBe("198.51.100.7");
+  });
+
+  it("with no connection address it is unknown, whatever the caller says", async () => {
+    expect(await addressFor({ "x-forwarded-for": "203.0.113.9" })).toBe(
+      "unknown",
+    );
+  });
+});

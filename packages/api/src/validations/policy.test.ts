@@ -2,9 +2,9 @@ import { describe, expect, it } from "vitest";
 
 import {
   createPolicyRuleSchema,
-  isSessionPolicy,
+  isAccessLimit,
   policyTargetSchema,
-  sessionPolicySchema,
+  accessLimitSchema,
   updatePolicyRuleSchema,
 } from "./policy";
 
@@ -59,28 +59,28 @@ describe("policyTargetSchema — connection targets", () => {
   });
 });
 
-describe("sessionPolicySchema — granular per-resource scoping", () => {
+describe("accessLimitSchema — per-resource limits", () => {
   it("accepts a GitHub repositories policy", () => {
     expect(
-      sessionPolicySchema.parse({ repositories: ["owner/repo", "owner/two"] }),
+      accessLimitSchema.parse({ repositories: ["owner/repo", "owner/two"] }),
     ).toEqual({ repositories: ["owner/repo", "owner/two"] });
   });
 
   it("accepts a Dropbox folders policy", () => {
-    expect(sessionPolicySchema.parse({ folders: ["/Team/Design"] })).toEqual({
+    expect(accessLimitSchema.parse({ folders: ["/Team/Design"] })).toEqual({
       folders: ["/Team/Design"],
     });
   });
 
   it("accepts a Google Drive folder-chain policy", () => {
     expect(
-      sessionPolicySchema.parse({ driveFolders: ["0AbcSD/1xyz", "1solo"] }),
+      accessLimitSchema.parse({ driveFolders: ["0AbcSD/1xyz", "1solo"] }),
     ).toEqual({ driveFolders: ["0AbcSD/1xyz", "1solo"] });
-    expect(sessionPolicySchema.safeParse({ driveFolders: [] }).success).toBe(
+    expect(accessLimitSchema.safeParse({ driveFolders: [] }).success).toBe(
       false,
     );
     expect(
-      sessionPolicySchema.safeParse({ driveFolders: ["a"], folders: ["/x"] })
+      accessLimitSchema.safeParse({ driveFolders: ["a"], folders: ["/x"] })
         .success,
     ).toBe(false);
   });
@@ -91,42 +91,40 @@ describe("sessionPolicySchema — granular per-resource scoping", () => {
     // requested" — which for GitHub mints a token for EVERY repository. The
     // gateway now denies all access for a stored empty list; refusing it here
     // stops new ones from ever being written.
-    expect(sessionPolicySchema.safeParse({ repositories: [] }).success).toBe(
+    expect(accessLimitSchema.safeParse({ repositories: [] }).success).toBe(
       false,
     );
-    expect(sessionPolicySchema.safeParse({ folders: [] }).success).toBe(false);
+    expect(accessLimitSchema.safeParse({ folders: [] }).success).toBe(false);
   });
 
   it("rejects a mixed shape (repos AND folders on one object)", () => {
     // `.strict()` on each arm keeps the two provider axes mutually exclusive.
     expect(
-      sessionPolicySchema.safeParse({ repositories: ["a/b"], folders: ["/x"] })
+      accessLimitSchema.safeParse({ repositories: ["a/b"], folders: ["/x"] })
         .success,
     ).toBe(false);
   });
 
   it("rejects unknown keys and non-string items", () => {
-    expect(sessionPolicySchema.safeParse({ buckets: ["a"] }).success).toBe(
+    expect(accessLimitSchema.safeParse({ buckets: ["a"] }).success).toBe(false);
+    expect(accessLimitSchema.safeParse({ repositories: [1] }).success).toBe(
       false,
     );
-    expect(sessionPolicySchema.safeParse({ repositories: [1] }).success).toBe(
-      false,
-    );
-    expect(sessionPolicySchema.safeParse({ repositories: [""] }).success).toBe(
+    expect(accessLimitSchema.safeParse({ repositories: [""] }).success).toBe(
       false,
     );
   });
 });
 
-describe("isSessionPolicy — object vs behavioral conditions", () => {
+describe("isAccessLimit — object vs behavioral conditions", () => {
   it("treats an object as a session policy and an array as behavioral", () => {
-    expect(isSessionPolicy({ repositories: ["a/b"] })).toBe(true);
-    expect(isSessionPolicy({ folders: [] })).toBe(true);
+    expect(isAccessLimit({ repositories: ["a/b"] })).toBe(true);
+    expect(isAccessLimit({ folders: [] })).toBe(true);
     expect(
-      isSessionPolicy([{ target: "body", operator: "contains", value: "x" }]),
+      isAccessLimit([{ target: "body", operator: "contains", value: "x" }]),
     ).toBe(false);
-    expect(isSessionPolicy(null)).toBe(false);
-    expect(isSessionPolicy(undefined)).toBe(false);
+    expect(isAccessLimit(null)).toBe(false);
+    expect(isAccessLimit(undefined)).toBe(false);
   });
 });
 
@@ -144,7 +142,7 @@ describe("createPolicyRuleSchema — conditions dual-use (behavioral | session p
 
   it("rejects a session policy without any connection target", () => {
     // A session policy scopes a connection's injected credential — meaningless
-    // (and rejected) without a connection target (the `sessionPolicyNeedsConnection`
+    // (and rejected) without a connection target (the `accessLimitNeedsConnection`
     // refine).
     const res = createPolicyRuleSchema.safeParse({
       ...base,

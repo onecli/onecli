@@ -24,14 +24,14 @@ export interface AuthContextValue {
   isLoading: boolean;
   user: AuthUser | null;
   // `callbackURL` is where the browser should land after a federated
-  // round-trip — used by invited signups, whose invitation token lives in the
-  // page URL and would otherwise be lost across the redirect. Self-hosted
-  // only; the Cognito arm ignores it (its callback is fixed by the pool
+  // round-trip: a purposed sign-up whose purpose lives in the page URL
+  // would otherwise lose it across the redirect. Self-hosted
+  // only; the hosted sign-in arm ignores it (its callback is fixed by the pool
   // configuration).
   signIn: (options?: { callbackURL?: string }) => Promise<void>;
   signOut: () => Promise<void>;
   // Email + password (self-hosted only, undefined on cloud, which signs in
-  // through Cognito). Both reject with a message the form renders as-is.
+  // through the hosted sign-in). Both reject with a message the form renders as-is.
   signInWithPassword?: (email: string, password: string) => Promise<void>;
   signUpWithPassword?: (input: {
     name: string;
@@ -47,8 +47,6 @@ export interface AuthContextValue {
   signInWithEmail?: (email: string) => Promise<EmailOtpStep>;
   confirmEmailSignUp?: (email: string, code: string) => Promise<boolean>;
   confirmEmailSignIn?: (code: string) => Promise<boolean>;
-  // Enterprise SSO redirect (cloud-only, undefined in OSS mode)
-  signInWithSso?: (provider: string) => Promise<void>;
   // Last federated sign-in failure (e.g. an org IdP misconfiguration),
   // surfaced by the auth provider for the login page to render.
   authError?: string | null;

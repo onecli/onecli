@@ -18,6 +18,13 @@ const badgeVariants = cva(
           "border-border text-foreground [a&]:hover:bg-accent [a&]:hover:text-accent-foreground",
         ghost: "[a&]:hover:bg-accent [a&]:hover:text-accent-foreground",
         link: "text-primary underline-offset-4 [a&]:hover:underline",
+        // Permission and item marks (v3). Always paired with a word, so
+        // colour is never the only sign.
+        allow: "border-allow/25 bg-allow-wash text-allow",
+        ask: "border-ask-border bg-ask-wash text-ask-foreground",
+        never:
+          "border-destructive/25 bg-destructive-wash text-destructive-foreground",
+        key: "border-key/25 bg-key-wash text-key",
       },
     },
     defaultVariants: {

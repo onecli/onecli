@@ -1,9 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { db, Prisma } from "@onecli/db";
 import { logger } from "../lib/logger";
-import {
-  invalidateGatewayCacheForAccount,
-  invalidateGatewayCacheForOrg,
-} from "../lib/gateway-invalidate";
+import { ServiceError } from "./errors";
+import { flushGatewayCache } from "../lib/gateway-invalidate";
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -13,135 +12,53 @@ export const AUDIT_ACTIONS = {
   DELETE: "delete",
   REGENERATE: "regenerate",
   DISCONNECT: "disconnect",
-  // Channels (step 6): a gateway approval decided from a provider surface —
-  // the audit row that names the human clicker, since the gateway's own
-  // `approved_by` can only carry the service key's owner.
-  APPROVE: "approve",
-  DENY: "deny",
   // Policy engine: snapshot the draft policy set into the published set.
   PUBLISH: "publish",
-  // Memory (step 8): scrub one revision's snapshot in place — the one
-  // deliberate history rewrite, first-class so compliance can grep for it.
-  REDACT: "redact",
-  // EE-only (identity): a claimed resource passed its ownership proof
-  // (e.g. an org domain's DNS TXT check).
+  // A claimed resource passed its ownership proof (e.g. an org domain's
+  // DNS TXT check).
   VERIFY: "verify",
-  // Team invitations (free on every edition): offering someone a place in the
-  // organization, and their redeeming it. Distinct from CREATE/UPDATE because
-  // an invitation is an offer — the membership it produces is audited too, and
-  // reading "invite" then "accept" is how the join is reconstructed.
+  // Offering someone a place in the organization, and their taking it.
+  // Distinct from CREATE/UPDATE because the offer and the membership it
+  // leads to are audited separately, and reading the two in order is how
+  // a join is reconstructed.
   INVITE: "invite",
   ACCEPT: "accept",
-  // SSH front door: a short-lived user certificate
-  // signed for a (user, agent) pair — an access GRANT, so first-class rather
-  // than CREATE. Metadata carries ids + the cert serial, never key material.
-  MINT: "mint",
-  // A live shell/scp/sftp session opening and closing. A human-driven shell
-  // is new policy surface — these two rows are the entire session record
-  // (content recording is deliberately out of scope, privacy posture).
-  SESSION_OPEN: "session_open",
-  SESSION_CLOSE: "session_close",
-  // Desktop takeover: a person took the mouse and keyboard of an agent's
-  // screen, and gave them back (or an admin took them off a teammate, or
-  // the lease timed out). A human driving the agent's computer is policy
-  // surface, like a shell session.
-  CONTROL_TAKEN: "control_taken",
-  CONTROL_RELEASED: "control_released",
-  // "Restart agent": a person reset every conversation of a hosted agent and
-  // stopped its sandbox. First-class because it ends work in flight.
-  RESTART: "restart",
-  // Runs audit: an org admin READ of a colleague's private conversation with
-  // an agent. Reads are normally never audited; this one is the privacy
-  // exception, and the read is refused when the record cannot be written.
-  // Metadata carries IDs, never the question.
-  VIEW: "view",
-  // Evals: one "Run tests" press (it spends the workspace's model tokens).
-  RUN: "run",
+  // A denied or failed request (status `failure`) that only tried to read.
+  READ: "read",
+  // An item's value was replaced: a person set a new one, or the gateway
+  // refreshed a token (actor kind `service`, service actor `gateway`).
+  ROTATE: "rotate",
+  // An item went from one vault to another (metadata: fromVaultId, vaultId).
+  MOVE: "move",
+  // An earlier version of a key was put back as its value (metadata:
+  // itemId, fromVersion, version).
+  RESTORE: "restore",
+  // An item removed for good with its versions, by a person or by the
+  // daily retention job (service actor `retention`). Metadata keeps the
+  // item's id and name, so the history still names what went.
+  DESTROY: "destroy",
 } as const;
 
 export const AUDIT_SERVICES = {
   AGENT: "agent",
-  // A conversation attachment the AGENT sent back (send_file). Inbound
-  // uploads are a person's own act and are not audited; an agent handing
-  // bytes out of its sandbox is the exfiltration-shaped event compliance
-  // wants a row for — metadata (name, size, hash, ids), never content.
-  ATTACHMENT: "attachment",
   SECRET: "secret",
-  // Unified policy engine (policy_rules_v2): the priority-ordered rule model.
-  // (The legacy `rule` service retired with the old model at step 10; historical
-  // audit rows carrying it still render — the log table maps the raw string.)
+  // The priority-ordered rule model (policy_rules). Old rows with the
+  // retired `rule` service still render: the log table maps the raw string.
   POLICY: "policy",
-  // The attach-model grants surface (plans/project-attach-model.md, step 2):
-  // agent⇄credential grants compiled into source:"grant" policy rules.
+  // Agent to credential grants, compiled into source:"grant" policy rules.
   GRANT: "grant",
   API_KEY: "api-key",
+  // A vault's connect token: made, replaced or turned off. Ids only.
+  CONNECT_TOKEN: "connect-token",
   APP_CONNECTION: "app-connection",
   APP_CONFIG: "app-config",
-  // Channels (hosted-agents v2 step 6): org provider integrations and
-  // per-agent presences (Slack first). Free — audited from the API routes.
-  CHANNEL: "channel",
-  // Scheduled tasks (hosted-agents v2 step 7): per-agent crons. Free —
-  // audited from the API routes; agent-authored tool calls are not audited
-  // here (the fired turns are their own record).
-  CRON: "cron",
-  // Agent webhooks: inbound catch URLs that trigger a hosted agent (CRUD
-  // audited from the routes; fired events are their own turn record).
-  WEBHOOK: "webhook",
-  // Agent memory (hosted-agents v2 step 8): per-agent durable memory with
-  // revision history. Free — audited from the API routes; agent tool WRITES
-  // are audited under the resolved creating user (viaAgent), reads never.
-  MEMORY: "memory",
-  // Skills (hosted-agents v2 step 9): user-authored capabilities materialized
-  // into sandboxes. Free — audited from the API routes on both doors
-  // (/v1/skills for agent skills, /v1/org/skills for org skills);
-  // agent-authored skill_* tool writes are audited under the resolved
-  // creating user (viaAgent), agent-tier rows only.
-  SKILL: "skill",
-  // The org's connected Git repo of skills: connect,
-  // disconnect, add/remove a library skill on an agent, its on/off switch.
-  SKILL_LIBRARY: "skill-library",
-  // EE-only (policy-engine step 7): the org app-availability allowlist
-  // (toggle + per-principal grants).
-  APP_AVAILABILITY: "app-availability",
   WORKSPACE: "workspace",
   ORGANIZATION: "organization",
-  // EE-only (budget module, dormant): per-(secret, org) spend caps
-  BUDGET: "budget",
-  // EE-only (identity linking): auth-identity relink decisions
+  // Auth-identity relink decisions.
   AUTH: "auth",
-  // EE-only (identity): org email domains (claim / verify / remove)
-  DOMAIN: "domain",
-  // EE-only (identity): org SSO/IdP connections
-  SSO_CONNECTION: "sso-connection",
-  // EE-only (identity): org membership rows (e.g. SSO JIT joins)
-  MEMBER: "member",
-  // EE-only (directory): human groups (manual + SCIM-provisioned)
-  GROUP: "group",
-  // EE-only (directory): group→org-role mappings (the mapping config itself;
-  // the member role changes it drives are audited under MEMBER).
-  ROLE_MAPPING: "role-mapping",
-  // EE-only (directory): bearer tokens for the org's SCIM endpoint
-  SCIM_TOKEN: "scim-token",
-  // Team invitations. Free — collaboration is not an enterprise feature; the
-  // membership rows an accepted invitation creates stay under MEMBER.
-  INVITATION: "invitation",
-  // EE-only (member provisioning): pre-minted placeholder accounts handed out
-  // via claim links. CREATE = minted, ACCEPT = claimed.
-  PROVISION: "provision",
-  // SSH front door: certificate mints (MINT) and
-  // terminator-reported session open/close. Free shared code, dark without
-  // an SSH CA configured; sourceIp in metadata is terminator-reported.
-  SSH: "ssh",
-  // Runs audit: an org admin viewing a colleague's private run. Free.
-  CONVERSATION: "conversation",
-  // Agent evals: test-question edits and runs. Free.
-  EVAL: "eval",
-  // Sandbox ports: a port shared as a private preview link (CREATE, by a
-  // person or via an approved agent ask) or unshared (DELETE).
-  PREVIEW: "preview",
-  // The agent's desktop: watched (SESSION_OPEN, like a preview), taken
-  // over, handed back.
-  DESKTOP: "desktop",
+  // A `/v1` or `/v2` request that ended in 401, 403 or 404 on a resource id
+  // the caller named (`middleware/error-handler.ts`, `failureAudit`).
+  API_REQUEST: "api-request",
 } as const;
 
 export const AUDIT_STATUS = {
@@ -152,39 +69,76 @@ export const AUDIT_STATUS = {
 export const AUDIT_SOURCE = {
   APP: "app",
   API: "api",
-  // EE-only (identity): state created by an SSO login itself (JIT joins,
-  // connection activation) rather than by an interactive admin action.
-  SSO_JIT: "sso-jit",
-  // EE-only (identity): a group→role mapping re-applied at SSO login (step 15) —
-  // distinct from SSO_JIT (a first-time join) since it re-resolves an existing
-  // member's role.
-  SSO_LOGIN: "sso-login",
-  // EE-only (directory): writes pushed by the customer's IdP through the
-  // SCIM endpoint (attributed to the org owner — SCIM has no acting user).
-  SCIM: "scim",
 } as const;
+
+// ─── Names a build adds ────────────────────────────────────────────
+
+/**
+ * The service and source names a build writes on top of the shared ones. A
+ * build declares them by augmenting these two interfaces (key to stored
+ * string) and passes the same names at boot (`ApiHooks.auditNames`). Empty
+ * here: shared code writes none of them.
+ *
+ * Stored rows are read back as plain strings on every build, so a row
+ * written under a name this build lacks still lists as it was stored.
+ */
+// eslint-disable-next-line @typescript-eslint/no-empty-object-type -- filled by module augmentation
+export interface BuildAuditServices {}
+// eslint-disable-next-line @typescript-eslint/no-empty-object-type -- filled by module augmentation
+export interface BuildAuditSources {}
+
+export interface AuditNames {
+  services: Readonly<Record<string, string>>;
+  sources: Readonly<Record<string, string>>;
+}
+
+const sharedAuditNames = (): AuditNames =>
+  Object.freeze({
+    services: Object.freeze({ ...AUDIT_SERVICES }),
+    sources: Object.freeze({ ...AUDIT_SOURCE }),
+  });
+
+let auditNames: AuditNames = sharedAuditNames();
+
+/**
+ * Installed by `ensureEditionDefaults`, and by tests. The build's names are
+ * added to the shared ones, never in place of them: a key or a stored
+ * string the shared list already has is refused, so a build cannot change
+ * what a shared name means. `null` resets to the shared names.
+ */
+export const initAuditNames = (names: AuditNames | null): void => {
+  const shared = sharedAuditNames();
+  if (names === null) {
+    auditNames = shared;
+    return;
+  }
+  for (const kind of ["services", "sources"] as const) {
+    const taken = new Set(Object.values(shared[kind]));
+    for (const [key, stored] of Object.entries(names[kind])) {
+      if (key in shared[kind] || taken.has(stored)) {
+        throw new Error(`audit ${kind}: ${key} is a shared name`);
+      }
+    }
+  }
+  auditNames = Object.freeze({
+    services: Object.freeze({ ...shared.services, ...names.services }),
+    sources: Object.freeze({ ...shared.sources, ...names.sources }),
+  });
+};
+
+/** Every service and source name this process writes. */
+export const getAuditNames = (): AuditNames => auditNames;
 
 // ─── Types (derived from constants) ───────────────────────────────────────────
 
 export type AuditAction = (typeof AUDIT_ACTIONS)[keyof typeof AUDIT_ACTIONS];
-export type AuditService = (typeof AUDIT_SERVICES)[keyof typeof AUDIT_SERVICES];
+export type AuditService =
+  | (typeof AUDIT_SERVICES)[keyof typeof AUDIT_SERVICES]
+  | BuildAuditServices[keyof BuildAuditServices];
 export type AuditStatus = (typeof AUDIT_STATUS)[keyof typeof AUDIT_STATUS];
-export type AuditSource = (typeof AUDIT_SOURCE)[keyof typeof AUDIT_SOURCE];
-
-/**
- * Truthful actor representation. A platform service that acts on its own
- * authority is a `service` actor, named by its stable identifier
- * (`AuditServiceActor`, a kebab-case name the service's own code owns); it
- * is never a fabricated human and never whoever ran SQL.
- */
-export const AUDIT_ACTOR_KIND = {
-  USER: "user",
-  SERVICE: "service",
-} as const;
-export type AuditActorKind =
-  (typeof AUDIT_ACTOR_KIND)[keyof typeof AUDIT_ACTOR_KIND];
-/** A service's stable kebab-case name, e.g. `scim-provisioner`. */
-export type AuditServiceActor = `${Lowercase<string>}`;
+export type AuditSource =
+  | (typeof AUDIT_SOURCE)[keyof typeof AUDIT_SOURCE]
+  | BuildAuditSources[keyof BuildAuditSources];
 
 // ─── Service ──────────────────────────────────────────────────────────────────
 
@@ -199,32 +153,129 @@ export interface AuditEventParams {
   source?: AuditSource;
   metadata?: Prisma.InputJsonValue;
 }
-// `actorKind` / `serviceActor` are deliberately NOT on this type: a human
-// row is always `user`, and the only writer of `service` rows is
-// `recordServiceAuditEvent`, so no `withAudit` / `recordAuditEvent` caller
-// can label a human action as a service's or the reverse.
+// `actorKind` / `serviceActor` are deliberately NOT on this type: a row
+// written through it is a person's (`actorKind` keeps its `user` default).
+// A platform service's row goes through `writeServiceAuditRowOrThrow`.
 
 const log = logger.child({ component: "audit" });
+
+/** The stable message of a row the ownership check refused. */
+export const AUDIT_REFUSED_MESSAGE =
+  "audit row refused: ids not owned by the actor";
+
+/** The ids of a row, and nothing else: safe to log. */
+const idsOf = (params: AuditEventParams) => ({
+  userId: params.userId,
+  organizationId: params.organizationId ?? null,
+  workspaceId: params.workspaceId ?? null,
+  action: params.action,
+  service: params.service,
+});
+
+/**
+ * Writes one row only when its ids belong to the actor, in one statement
+ * (the gateway's `record_connection_test` pattern):
+ *
+ *   - `organizationId` set: the actor holds a non-suspended membership in it;
+ *   - `workspaceId` set: the workspace exists, sits in `organizationId` when
+ *     that is set, and the actor holds a non-suspended membership in its
+ *     organization;
+ *   - neither set (account-level rows): written as before.
+ *
+ * Returns false when the check refused the row (0 rows inserted). Database
+ * errors are thrown to the caller. Every value is a bound parameter.
+ */
+const insertOwnedAuditRow = async (
+  client: Prisma.TransactionClient,
+  params: AuditEventParams,
+  serviceActor: string | null = null,
+): Promise<boolean> => {
+  const actorKind = serviceActor === null ? "user" : "service";
+  const organizationId = params.organizationId ?? null;
+  const workspaceId = params.workspaceId ?? null;
+  const source = params.source ?? AUDIT_SOURCE.APP;
+  // `null` keeps today's stored value for a row with no metadata (a JSON
+  // null, which is what `Prisma.JsonNull` wrote).
+  const metadata = JSON.stringify(params.metadata ?? null);
+  const inserted = await client.$executeRaw`
+    INSERT INTO audit_logs
+      (id, vault_id, organization_id, user_id, user_email, action,
+       service, status, source, metadata, actor_kind, service_actor,
+       created_at)
+    SELECT ${randomUUID()}, ${workspaceId}, ${organizationId}, ${params.userId},
+           ${params.userEmail}, ${params.action}, ${params.service},
+           ${params.status}, ${source}, ${metadata}::jsonb, ${actorKind},
+           ${serviceActor}, now()
+    WHERE (${organizationId}::text IS NULL OR EXISTS (
+            SELECT 1 FROM organization_members m
+            WHERE m.organization_id = ${organizationId}
+              AND m.user_id = ${params.userId} AND m.status <> 'suspended'))
+      AND (${workspaceId}::text IS NULL OR EXISTS (
+            SELECT 1 FROM vaults w
+            JOIN organization_members m
+              ON m.organization_id = w.organization_id
+             AND m.user_id = ${params.userId} AND m.status <> 'suspended'
+            WHERE w.id = ${workspaceId}
+              AND (${organizationId}::text IS NULL
+                   OR w.organization_id = ${organizationId})))`;
+  return inserted > 0;
+};
+
+/**
+ * The fail-closed write: inside the caller's transaction when given one.
+ * A refused row throws FORBIDDEN (the ids name a tenant the actor is not
+ * in, which is what a 403 means here), and a database error is rethrown,
+ * so the transaction around it rolls back.
+ */
+export const writeAuditRowOrThrow = (
+  client: Prisma.TransactionClient,
+  params: AuditEventParams,
+): Promise<void> => writeRowOrThrow(client, params, null);
+
+const writeRowOrThrow = async (
+  client: Prisma.TransactionClient,
+  params: AuditEventParams,
+  serviceActor: string | null,
+): Promise<void> => {
+  let written: boolean;
+  try {
+    written = await insertOwnedAuditRow(client, params, serviceActor);
+  } catch (err) {
+    log.error({ err, ...idsOf(params) }, "failed to write audit log");
+    throw err;
+  }
+  if (!written) {
+    log.warn(idsOf(params), AUDIT_REFUSED_MESSAGE);
+    throw new ServiceError("FORBIDDEN", "Not allowed.");
+  }
+};
+
+/**
+ * The same fail-closed write for a row a platform service wrote on its own
+ * authority (`actorKind: 'service'`, `serviceActor` names it), such as the
+ * vault move. The user columns still name a member the check accepts,
+ * because the columns are required; no reader presents them as the actor.
+ */
+export const writeServiceAuditRowOrThrow = (
+  client: Prisma.TransactionClient,
+  params: AuditEventParams,
+  serviceActor: string,
+): Promise<void> => writeRowOrThrow(client, params, serviceActor);
 
 const logAuditEvent = async (
   params: AuditEventParams,
   failClosed = false,
 ): Promise<void> => {
-  const { source = AUDIT_SOURCE.APP, metadata, ...rest } = params;
-
+  if (failClosed) {
+    await writeAuditRowOrThrow(db, params);
+    return;
+  }
+  // Best effort: a lost or refused row never fails the call.
   try {
-    await db.auditLog.create({
-      data: {
-        ...rest,
-        source,
-        metadata: metadata ?? Prisma.JsonNull,
-      },
-    });
+    const written = await insertOwnedAuditRow(db, params);
+    if (!written) log.warn(idsOf(params), AUDIT_REFUSED_MESSAGE);
   } catch (err) {
-    // Mutations remain best-effort. Sensitive read overrides may require a
-    // durable audit record before releasing their response.
-    log.error({ err, ...params }, "failed to write audit log");
-    if (failClosed) throw err;
+    log.error({ err, ...idsOf(params) }, "failed to write audit log");
   }
 };
 
@@ -232,6 +283,20 @@ const logAuditEvent = async (
 
 export type AuditParams = Omit<AuditEventParams, "status"> & {
   status?: AuditStatus;
+};
+
+/**
+ * The gateway cache flush for a row's scope. Bounded, never throws. By
+ * scope, through the gateway's door for the api: nothing of the caller and
+ * no key is sent.
+ */
+const flushAfterCommit = async (params: AuditParams): Promise<void> => {
+  await Promise.all([
+    params.workspaceId &&
+      flushGatewayCache({ workspaceId: params.workspaceId }),
+    params.organizationId &&
+      flushGatewayCache({ organizationId: params.organizationId }),
+  ]);
 };
 
 /**
@@ -263,9 +328,80 @@ export const withAudit = async <T>(
     status: AUDIT_STATUS.SUCCESS,
     ...params,
   });
-  if (params.workspaceId) invalidateGatewayCacheForAccount(params.workspaceId);
-  if (params.organizationId)
-    invalidateGatewayCacheForOrg(params.organizationId);
+  // Awaited (bounded, never throws): a caller's next step may depend on the
+  // gateway no longer serving the old state. always-allow flips a grant and
+  // then releases the held request, whose follow-up must see the new grant.
+  await flushAfterCommit(params);
+  return result;
+};
+
+/**
+ * Fail closed, for sensitive changes: credentials, policy and grants,
+ * membership. The action runs in a
+ * transaction, and its audit row is written in that same transaction with
+ * the ownership check. If the row cannot be written, or the check refuses
+ * it, the transaction rolls back and the caller gets the error (a 500, or
+ * the refusal's 403): the change never happens without its record.
+ *
+ * The gateway cache flush runs only AFTER the commit, never inside.
+ * `withAudit` stays as it is for every other change.
+ *
+ * `options` are the transaction's limits. Left out, they are Prisma's own
+ * (five seconds). A caller whose action publishes a vault's whole draft
+ * passes `VAULT_POLICY_TX_OPTIONS`, as that work grows with the vault.
+ */
+export const withAuditTx = async <T>(
+  action: (tx: Prisma.TransactionClient) => Promise<T>,
+  getAuditParams: (result: T) => AuditParams,
+  options?: { timeout?: number; maxWait?: number },
+): Promise<T> => {
+  const { result, params } = await db.$transaction(async (tx) => {
+    const result = await action(tx);
+    const params = getAuditParams(result);
+    await writeAuditRowOrThrow(tx, {
+      status: AUDIT_STATUS.SUCCESS,
+      ...params,
+    });
+    return { result, params };
+  }, options);
+  await flushAfterCommit(params);
+  return result;
+};
+
+/**
+ * Runs `work` in the caller's transaction when one is given, else in a new
+ * one. For services that open their own transaction and must also run
+ * inside `withAuditTx`'s (Prisma has no nested transactions).
+ */
+export const inTx = <T>(
+  tx: Prisma.TransactionClient | undefined,
+  work: (tx: Prisma.TransactionClient) => Promise<T>,
+): Promise<T> => (tx ? work(tx) : db.$transaction(work));
+
+/**
+ * Like `withAudit`, but the row is written BEFORE the action. For the few
+ * actions that end the actor's own membership (leaving an organization,
+ * removing yourself): written after, the ownership check would refuse it,
+ * because the actor is no longer a member. If the action then fails, the
+ * row stays and still says success (there is no "attempt" status); its
+ * metadata says what was tried, and the caller's log is the source of
+ * truth for the outcome.
+ *
+ * `failClosed`: a refused or failed row throws, so the action never runs
+ * without its record. Used for member removal, which spans several
+ * transactions and a sign-out call, so it cannot sit inside `withAuditTx`.
+ */
+export const withAuditFirst = async <T>(
+  params: AuditParams,
+  action: () => Promise<T>,
+  options: { failClosed?: boolean } = {},
+): Promise<T> => {
+  await logAuditEvent(
+    { status: AUDIT_STATUS.SUCCESS, ...params },
+    options.failClosed,
+  );
+  const result = await action();
+  await flushAfterCommit(params);
   return result;
 };
 
@@ -274,8 +410,8 @@ export const withAudit = async <T>(
  *
  * Use when the audited state change is conditional or has already happened, so
  * the `withAudit` HOF — which always logs and flushes the gateway cache around a
- * wrapped call — doesn't fit. Example: auditing an API key only when it was
- * actually minted during a read (`ensureApiKey`). Best-effort by default.
+ * wrapped call — doesn't fit. Example: auditing a role mapping only when it
+ * changed a role. Best-effort by default.
  * Sensitive read overrides opt into `failClosed` so a failed audit write
  * prevents their response from releasing private content.
  */
@@ -290,55 +426,4 @@ export const recordAuditEvent = async (
     },
     options.failClosed,
   );
-};
-
-/**
- * Record an audit event performed by a platform SERVICE, not a person.
- * The row's required user columns are filled
- * with the organization owner, the org's fixed-point identity (the SCIM
- * precedent), and `actorKind = service` + `serviceActor` make the actual
- * actor unambiguous to every reader. Without an owner there is no identity
- * the FK may name and the event is dropped, logged, never forged.
- */
-export const recordServiceAuditEvent = async (
-  tx: Prisma.TransactionClient,
-  params: Omit<
-    AuditEventParams,
-    "userId" | "userEmail" | "actorKind" | "serviceActor" | "status"
-  > & {
-    organizationId: string;
-    serviceActor: AuditServiceActor;
-    status?: AuditStatus;
-  },
-): Promise<void> => {
-  const owner = await tx.organizationMember.findFirst({
-    where: { organizationId: params.organizationId, role: "owner" },
-    select: { userId: true, userEmail: true },
-  });
-  if (!owner) {
-    log.error(
-      {
-        organizationId: params.organizationId,
-        serviceActor: params.serviceActor,
-      },
-      "service audit event dropped: organization has no owner to anchor the row",
-    );
-    return;
-  }
-  const { metadata, source = AUDIT_SOURCE.APP, status } = params;
-  await tx.auditLog.create({
-    data: {
-      workspaceId: params.workspaceId,
-      organizationId: params.organizationId,
-      action: params.action,
-      service: params.service,
-      serviceActor: params.serviceActor,
-      userId: owner.userId,
-      userEmail: owner.userEmail,
-      actorKind: AUDIT_ACTOR_KIND.SERVICE,
-      status: status ?? AUDIT_STATUS.SUCCESS,
-      source,
-      metadata: metadata ?? Prisma.JsonNull,
-    },
-  });
 };

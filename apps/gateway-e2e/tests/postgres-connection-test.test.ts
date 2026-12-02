@@ -1,11 +1,12 @@
 import { createServer, type Socket } from "node:net";
 
-import { createOnpremAuth } from "@onecli/api/lib/better-auth";
 import { cryptoService } from "@onecli/api/lib/crypto";
-import { hashPassword } from "better-auth/crypto";
 import { afterAll, beforeAll, describe, expect } from "vitest";
 
 import { e2eConfig } from "../src/env.js";
+import { oldKey } from "../src/credentials.js";
+import { seedOldKey } from "../src/old-key.js";
+import { connectionOwner } from "../src/owners.js";
 import {
   psql,
   startPostgresTarget,
@@ -161,7 +162,7 @@ describe("stored PostgreSQL connection checks", () => {
   );
 
   scenario(
-    "works on unlicensed onprem while preserving the membership fence",
+    "works on onprem without Redis while preserving the membership fence",
     async (cx) => {
       await cx.seed({ withApiKey: true, appConnections: [connection()] });
       await cx.db.prisma.organizationMember.updateMany({
@@ -169,7 +170,7 @@ describe("stored PostgreSQL connection checks", () => {
         data: { role: "member" },
       });
       const gw = await cx.startGateway({
-        env: { ...gateway.env, ENTERPRISE_ENABLED: "false", REDIS_HOST: "" },
+        env: { ...gateway.env, SHARED_STORE_URL: "" },
       });
       const id = `${cx.ids.workspace}-conn-0`;
       const success = await post(gw.origin, id, cx.ids.apiKey);
@@ -280,67 +281,6 @@ describe("stored PostgreSQL connection checks", () => {
     },
   );
 
-  scenario(
-    "checks browser org membership and role without a default workspace",
-    async (cx) => {
-      await cx.seed({
-        withApiKey: true,
-        appConnections: [{ ...connection(), scope: "organization" }],
-      });
-      const secret =
-        "e2e-connection-cookie-secret-e2e-connection-cookie-secret";
-      const auth = createOnpremAuth({
-        prisma: cx.db.prisma,
-        secret,
-        baseURL: "http://127.0.0.1:10256",
-      });
-      const user = await cx.db.prisma.user.findUniqueOrThrow({
-        where: { id: cx.ids.user },
-      });
-      const password = "e2e-signin-password";
-      await cx.db.prisma.account.create({
-        data: {
-          userId: user.id,
-          accountId: user.id,
-          providerId: "credential",
-          password: await hashPassword(password),
-        },
-      });
-      const signedIn = await auth.api.signInEmail({
-        body: { email: user.email, password },
-        asResponse: true,
-      });
-      expect(signedIn.status).toBe(200);
-      const cookie = signedIn.headers
-        .getSetCookie()
-        .map((value) => value.split(";")[0])
-        .join("; ");
-      const gw = await cx.startGateway({
-        env: { ...gateway.env, BETTER_AUTH_SECRET: secret },
-      });
-      const id = `${cx.ids.workspace}-conn-0`;
-      const browserPost = (org: string) =>
-        fetch(`${gw.origin}/v1/connections/${id}/test`, {
-          method: "POST",
-          headers: { cookie, "x-organization-id": org },
-        });
-      const success = await browserPost(cx.ids.org);
-      expect(success.status).toBe(200);
-      expect(await success.json()).toEqual({ ok: true, superuser: false });
-      expect((await browserPost(`${cx.ids.org}-foreign`)).status).toBe(404);
-      await cx.db.prisma.organizationMember.updateMany({
-        where: { userId: user.id },
-        data: { role: "member" },
-      });
-      expect((await browserPost(cx.ids.org)).status).toBe(403);
-      await cx.db.prisma.organizationMember.updateMany({
-        where: { userId: user.id },
-        data: { status: "suspended" },
-      });
-      expect((await browserPost(cx.ids.org)).status).toBe(404);
-    },
-  );
-
   scenario("requires unambiguous explicit organization scope", async (cx) => {
     await cx.seed({
       withApiKey: true,
@@ -378,6 +318,54 @@ describe("stored PostgreSQL connection checks", () => {
         )
       ).status,
     ).toBe(404);
+  });
+
+  scenario("a workspace key is no organization key", async (cx) => {
+    await cx.seed({
+      withApiKey: true,
+      appConnections: [{ ...connection(), scope: "organization" }],
+    });
+    // Two more keys of the same person, stored as every old key is: a
+    // row with the hash. One is a workspace key, one an organization key.
+    const moved = {
+      workspace: oldKey("oc_"),
+      organization: oldKey("oc_org_"),
+    };
+    for (const [kind, key] of Object.entries(moved)) {
+      await seedOldKey(cx.db.prisma, {
+        id: `${cx.ids.workspace}-moved-${kind}`,
+        key,
+        userId: cx.ids.user,
+        organizationId: cx.ids.org,
+        workspaceId: kind === "workspace" ? cx.ids.workspace : null,
+        name: kind,
+      });
+    }
+    const gw = await cx.startGateway(gateway);
+    const id = `${cx.ids.workspace}-conn-0`;
+    const asOrganization = (key: string) =>
+      post(gw.origin, id, key, undefined, cx.ids.org);
+
+    // Both workspace keys belong to a member of this very organization,
+    // and the connection is the organization's: only the kind of key
+    // stands in the way.
+    for (const key of [cx.ids.apiKey, moved.workspace]) {
+      const refused = await asOrganization(key);
+      expect(refused.status).toBe(404);
+      expect(await refused.json()).toMatchObject({
+        error: { code: "NOT_FOUND" },
+      });
+    }
+    // Positive control: the moved organization key gets through.
+    const allowed = await asOrganization(moved.organization);
+    expect(allowed.status).toBe(200);
+    expect(await allowed.json()).toEqual({ ok: true, superuser: false });
+    // Exactly one check ran and was audited: the allowed one.
+    expect(
+      await cx.db.prisma.auditLog.count({
+        where: { service: "app-connection" },
+      }),
+    ).toBe(1);
   });
 
   scenario(
@@ -430,7 +418,7 @@ describe("stored PostgreSQL connection checks", () => {
         for (let n = 0; n < 8; n += 1) {
           const userId = `${cx.ids.user}-${String(n)}`;
           const email = `${userId}@e2e.invalid`;
-          const key = `${cx.ids.apiKey}-${String(n)}`;
+          const key = oldKey("oc_");
           await cx.db.prisma.user.create({
             data: { id: userId, email, externalAuthId: userId },
           });
@@ -442,14 +430,12 @@ describe("stored PostgreSQL connection checks", () => {
               role: "owner",
             },
           });
-          await cx.db.prisma.apiKey.create({
-            data: {
-              key,
-              scope: "workspace",
-              workspaceId: cx.ids.workspace,
-              userId,
-              userEmail: email,
-            },
+          await seedOldKey(cx.db.prisma, {
+            id: `${cx.ids.workspace}-key-${String(n)}`,
+            key,
+            userId,
+            organizationId: cx.ids.org,
+            workspaceId: cx.ids.workspace,
           });
           pending.push(post(gw.origin, id, key));
         }
@@ -467,7 +453,9 @@ describe("stored PostgreSQL connection checks", () => {
     },
   );
 
-  for (const scope of ["workspace", "organization"] as const) {
+  // Only a vault row: an organization row reaches an agent only when it is
+  // shared with the agent's vault.
+  for (const scope of ["workspace"] as const) {
     scenario(
       `cached ${scope} front-door login cannot stamp rotated credentials`,
       async (cx) => {
@@ -501,6 +489,7 @@ describe("stored PostgreSQL connection checks", () => {
                 ...connection(true).credentials,
                 password: "rotated-login",
               }),
+              connectionOwner(cx.ids.org, id),
             ),
             metadata: {},
           },
@@ -608,6 +597,7 @@ describe("stored PostgreSQL connection checks", () => {
                 ...connection().credentials,
                 password: "rotated",
               }),
+              connectionOwner(cx.ids.org, id),
             ),
           },
         });

@@ -9,7 +9,7 @@
 //! 3. The gateway logs in to the real server ([`server::connect`]) with the
 //!    stored credentials, then completes the agent's login with the server's
 //!    parameters and a cancel key of its own.
-//! 4. [`session::Session`] judges and relays every unit until either side
+//! 4. [`Session`] judges and relays every unit until either side
 //!    closes.
 //!
 //! Every failure before the session is answered with an `ErrorResponse` the
@@ -52,33 +52,57 @@ pub struct FrontDoor {
     pub parse_pool: ParsePool,
     pub slots: SessionSlots,
     pub cancels: CancelKeys,
+    /// The gateway's public pair, when one is set.
+    pub public: Option<client::PublicPostgres>,
 }
 
 impl FrontDoor {
     /// Serve one connection whose first byte said it speaks PostgreSQL.
-    pub async fn serve(&self, tcp: TcpStream) {
+    /// `client` is the client's address, for the log lines.
+    pub async fn serve(&self, tcp: TcpStream, client: std::net::SocketAddr) {
         let _ = tcp.set_nodelay(true);
         dbproxy::limits::enable_keepalive(&tcp);
-        let opened =
-            tokio::time::timeout(LOGIN_TIMEOUT, client::accept(tcp, &self.ca, &self.cancels)).await;
+        let opened = tokio::time::timeout(
+            LOGIN_TIMEOUT,
+            client::accept(tcp, &self.ca, self.public.as_ref(), &self.cancels),
+        )
+        .await;
+        self.serve_opened(opened, client).await;
+    }
+
+    /// Serve a direct TLS connection whose handshake is done: the shared
+    /// port read its ClientHello, saw the `postgresql` ALPN, and picked the
+    /// certificate.
+    pub async fn serve_tls(&self, tls: client::ClientStream, client: std::net::SocketAddr) {
+        let _ = tls.get_ref().0.set_nodelay(true);
+        dbproxy::limits::enable_keepalive(tls.get_ref().0);
+        let opened = tokio::time::timeout(LOGIN_TIMEOUT, client::accept_tls(tls)).await;
+        self.serve_opened(opened, client).await;
+    }
+
+    async fn serve_opened(
+        &self,
+        opened: Result<Result<Opening, StartError>, tokio::time::error::Elapsed>,
+        client: std::net::SocketAddr,
+    ) {
         let started = match opened {
             Ok(Ok(Opening::Session(started))) => started,
             Ok(Ok(Opening::Cancelled)) => return,
             Ok(Err(StartError::Plaintext)) => {
-                debug!("database client refused: no TLS");
+                debug!(peer = %client, "database client refused: no TLS");
                 return;
             }
             Ok(Err(StartError::Malformed(detail))) => {
-                debug!(%detail, "database client refused at startup");
+                debug!(peer = %client, %detail, "database client refused at startup");
                 return;
             }
             Err(_) => {
-                debug!("database client took too long to start");
+                debug!(peer = %client, "database client took too long to start");
                 return;
             }
         };
         if let Err(error) = self.session(*started).await {
-            debug!(%error, "database session ended with an error");
+            debug!(peer = %client, %error, "database session ended with an error");
         }
     }
 

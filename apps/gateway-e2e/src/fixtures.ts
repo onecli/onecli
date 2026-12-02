@@ -3,7 +3,10 @@ import { compileConnectionStack } from "@onecli/api/services/grants-compile";
 import type { ConnectionGrantInput } from "@onecli/api/validations/grants";
 import type { Prisma, PrismaClient } from "@prisma/client";
 
+import { E2E_PEPPER, storedHash } from "./credentials.js";
 import type { TestIds } from "./ids.js";
+import { seedOldKey } from "./old-key.js";
+import { connectionOwner, secretOwner } from "./owners.js";
 
 /**
  * Prisma-typed fixtures for one test, written into that test's own database.
@@ -11,7 +14,7 @@ import type { TestIds } from "./ids.js";
  * Typed on purpose — every row goes through the generated client, so a renamed
  * or retyped schema column breaks `check-types` rather than surfacing as a
  * mystifying gateway failure at runtime. This mirrors
- * `packages/api/src/ee/testing/gateway-enforce-seed.ts`.
+ * `packages/api/src/testing/gateway-enforce-seed.ts`.
  *
  * Note what is deliberately absent: nothing here accepts an org, workspace, agent
  * or token id. Those come from the per-test nonce and are the suite's Redis
@@ -58,13 +61,21 @@ export interface SecretSpec extends InjectionSpec {
    */
   readonly type?: "generic" | "anthropic" | "openai";
   /**
-   * `organization` stores the row against the org with a null workspace — the
-   * only shape `find_secrets_by_org` returns. Defaults to `workspace`.
+   * `organization` stores the row against the org with a null workspace, the
+   * shape `find_org_secrets_by_ids` reads. An agent gets one only when it is
+   * shared with its vault. Defaults to `workspace`.
    */
   readonly scope?: "workspace" | "organization";
   /** Display name. Defaults to the row id. Shown to the agent when two
    * custom secrets collide on one injection slot. */
   readonly name?: string;
+  /**
+   * May this secret go over plain http://? Defaults to TRUE here, not
+   * the product's false: the suite's stubs are plain http on 127.0.0.1, and
+   * every other test is about injection, not transport. cleartext.test.ts
+   * sets it to false to prove the refusal.
+   */
+  readonly allowPlainHttp?: boolean;
 }
 
 /**
@@ -144,10 +155,10 @@ export interface RuleSpec {
   /** Only evaluated by the EE engine; the OSS stub carries but ignores them. */
   readonly conditions?: ReadonlyArray<ConditionSpec>;
   /**
-   * A resource scope ("Resources") on a CONNECTION target: which repositories
+   * An access limit ("Resources") on a CONNECTION target: which repositories
    * or folders the injected credential may reach. Stored in the same
    * `conditions` column as the behavioral list above and mutually exclusive
-   * with it — an object is a resource scope, an array is behavioral.
+   * with it: an object is an access limit, an array is behavioral.
    *
    * An ORG rule's scope is a BOUNDARY (it binds even with no identities); a
    * workspace rule's is a SELECTION within it. An empty list reaches nothing.
@@ -170,10 +181,9 @@ export interface AppConnectionSpec {
   readonly provider: string;
   readonly label?: string;
   /**
-   * `organization` stores the row against the org with a null workspace — the
-   * only shape `find_app_connections_by_org` returns (an org row with a
-   * workspace id set would be returned by BOTH fenced queries and duplicated
-   * in the pool). Defaults to `workspace`.
+   * `organization` stores the row against the org with a null workspace, the
+   * organization's own shape. An agent gets one only when it is shared with
+   * its vault. Defaults to `workspace`.
    */
   readonly scope?: "workspace" | "organization";
   /**
@@ -193,6 +203,8 @@ export interface AppConnectionSpec {
    * a reconnect (`reauth_required_at` set), as the gateway marks it.
    */
   readonly reauthRequired?: boolean;
+  /** As [`SecretSpec.allowPlainHttp`]: defaults to true in the suite. */
+  readonly allowPlainHttp?: boolean;
 }
 
 export interface WorldSpec {
@@ -207,15 +219,16 @@ export interface WorldSpec {
    */
   readonly withOrgApiKey?: boolean;
   /**
-   * `restricted` gates every identifiable app provider on an explicit
-   * availability grant; with no grants seeded, that blocks all of them.
+   * Which apps the organization's agents may reach. `granted` gates every
+   * identifiable app provider on an explicit grant; with no grants seeded,
+   * that blocks all of them. Default `all`.
    */
-  readonly appAvailabilityMode?: "open" | "restricted";
+  readonly reachableApps?: "all" | "granted";
   /**
    * Attach every seeded org/workspace secret and app connection to the main
    * agent: one `source:"grant"` PUBLISHED allow rule per credential (identity:
-   * the agent; target: that credential), mirroring the production attach write
-   * — workspace scope, one agent identity, tail-band priority (1000+, AFTER
+   * the agent's vault profile; target: that credential), mirroring the
+   * production attach write — workspace scope, one profile identity, tail-band priority (1000+, AFTER
    * every spec rule, so spec rules keep first-match precedence; a spec rule
    * claiming priority ≥ 1000 throws).
    *
@@ -307,17 +320,19 @@ const identityRow = (
   ids: TestIds,
 ): Prisma.PolicyRuleIdentityCreateWithoutRuleInput => {
   switch (principal) {
+    // A rule for the agent names its vault's profile: an identity naming
+    // one agent matches nobody.
     case "agent":
-      return { id, agent: { connect: { id: ids.agent } } };
+      return { id, profile: { connect: { id: ids.profile } } };
     // The RULE names the same user either way — only the GRANT path differs
-    // (a direct WorkspaceAccess row vs inheritance through a granted group).
+    // (a direct workspace grant row vs inheritance through a granted group).
     case "user":
     case "user-via-group":
       return { id, user: { connect: { id: ids.user } } };
     case "group":
       return { id, group: { connect: { id: ids.group } } };
     case "other-agent":
-      return { id, agent: { connect: { id: ids.otherAgent } } };
+      return { id, profile: { connect: { id: ids.otherProfile } } };
   }
 };
 
@@ -491,17 +506,22 @@ export const addSecret = async (
       organizationId: ids.org,
       valueSource: "inline",
       // The production encryptor, against the same AES key the gateway
-      // decrypts with. This is what makes the TS→Rust 3-part format contract
-      // a real assertion rather than Rust agreeing with itself.
-      encryptedValue: await cryptoService.encrypt(secret.value),
+      // decrypts with, for the row's own owner. This is what makes the
+      // TS→Rust format and owner contract a real assertion rather than Rust
+      // agreeing with itself.
+      encryptedValue: await cryptoService.encrypt(
+        secret.value,
+        secretOwner(ids.org, id),
+      ),
       hostPattern: secret.hostPattern,
       pathPattern: secret.pathPattern ?? null,
       injectionConfig: config,
+      allowPlainHttp: secret.allowPlainHttp ?? true,
     },
   });
 };
 
-/** A resource scope as Prisma JSON: copied into a plain, mutable object for
+/** An access limit as Prisma JSON: copied into a plain, mutable object for
  * the same reason the behavioral conditions are spread. */
 const resourceConditions = (
   resources: NonNullable<RuleSpec["resources"]>,
@@ -516,9 +536,54 @@ const resourceConditions = (
 const assertOneConditionShape = (rule: RuleSpec): void => {
   if (rule.resources !== undefined && rule.conditions !== undefined) {
     throw new Error(
-      `${rule.name}: a rule carries EITHER behavioral conditions OR a resource scope, never both`,
+      `${rule.name}: a rule carries EITHER behavioral conditions OR an access limit, never both`,
     );
   }
+};
+
+/**
+ * A vault, its profile and an agent on it, as the API makes them: the
+ * vault with its profile link, then the agent with its profile row. An
+ * agent with no profile row has no access.
+ */
+const seedVaultAgent = async (
+  prisma: PrismaClient,
+  ids: TestIds,
+  made: { vault: string; profile: string; agent: string },
+): Promise<void> => {
+  await prisma.workspace.create({
+    data: {
+      id: made.vault,
+      name: made.vault,
+      organizationId: ids.org,
+      accessProfile: {
+        create: {
+          organization: { connect: { id: ids.org } },
+          profile: {
+            create: {
+              id: made.profile,
+              organization: { connect: { id: ids.org } },
+            },
+          },
+        },
+      },
+    },
+  });
+  await prisma.agent.create({
+    data: {
+      id: made.agent,
+      workspaceId: made.vault,
+      name: made.agent,
+      identifier: made.agent,
+    },
+  });
+  await prisma.agentProfile.create({
+    data: {
+      agentId: made.agent,
+      profileId: made.profile,
+      organizationId: ids.org,
+    },
+  });
 };
 
 export const seedWorld = async (
@@ -531,20 +596,26 @@ export const seedWorld = async (
       id: ids.org,
       name: ids.org,
       slug: ids.org,
-      appAvailabilityMode: spec.appAvailabilityMode ?? "open",
+      // The column says `open` (all) or `restricted` (granted).
+      appAvailabilityMode:
+        spec.reachableApps === "granted" ? "restricted" : "open",
     },
   });
-  await prisma.workspace.create({
-    data: { id: ids.workspace, name: ids.workspace, organizationId: ids.org },
+  await seedVaultAgent(prisma, ids, {
+    vault: ids.workspace,
+    profile: ids.profile,
+    agent: ids.agent,
   });
-
-  await prisma.agent.create({
+  // The agent's `oc_agent_` credential, as the API stores it.
+  await prisma.agentCredential.create({
     data: {
-      id: ids.agent,
-      workspaceId: ids.workspace,
-      name: ids.agent,
-      identifier: ids.agent,
-      accessToken: ids.agentToken,
+      id: `${ids.agent}-cred`,
+      organizationId: ids.org,
+      agentId: ids.agent,
+      tokenId: ids.agentTokenId,
+      secretHash: storedHash(ids.agentToken, E2E_PEPPER),
+      createdVia: "connect",
+      createdBy: "e2e",
     },
   });
 
@@ -560,9 +631,11 @@ export const seedWorld = async (
   );
   for (const [i, connection] of (spec.appConnections ?? []).entries()) {
     const orgScoped = connection.scope === "organization";
+    const connectionId =
+      connectionIds[i] ?? `${ids.workspace}-conn-${String(i)}`;
     await prisma.appConnection.create({
       data: {
-        id: connectionIds[i] ?? `${ids.workspace}-conn-${String(i)}`,
+        id: connectionId,
         scope: orgScoped ? "organization" : "workspace",
         // Org rows carry a NULL workspace id (see AppConnectionSpec.scope).
         workspaceId: orgScoped ? null : ids.workspace,
@@ -570,6 +643,7 @@ export const seedWorld = async (
         provider: connection.provider,
         label: connection.label ?? `${connection.provider}-${String(i)}`,
         status: "connected",
+        allowPlainHttp: connection.allowPlainHttp ?? true,
         ...(connection.metadata ? { metadata: connection.metadata } : {}),
         ...(connection.reauthRequired === true
           ? { reauthRequiredAt: new Date() }
@@ -580,6 +654,7 @@ export const seedWorld = async (
               access_token: `e2e-oauth-${String(i)}`,
             },
           ),
+          connectionOwner(ids.org, connectionId),
         ),
       },
     });
@@ -587,13 +662,13 @@ export const seedWorld = async (
 
   // A rule bound to a `user` reaches the agent only through the connect-time
   // principal-set resolution (`find_principal_set`): the user must be an
-  // ACTIVE org member AND bound to the agent's workspace via WorkspaceAccess.
+  // ACTIVE org member AND bound to the agent's workspace by a direct grant row.
   const needsUser = (spec.rules ?? []).some((r) =>
     r.identities?.includes("user"),
   );
   // The inheritance twin: the SAME user, granted the workspace only through a
-  // granted group's membership (no direct WorkspaceAccess row) — the licensed
-  // CTE inherits them, the free direct-user twin does not.
+  // granted group's membership (no direct grant row). The private
+  // group CTE inherits them, the public direct-user twin does not.
   const needsUserViaGroup = (spec.rules ?? []).some((r) =>
     r.identities?.includes("user-via-group"),
   );
@@ -606,7 +681,7 @@ export const seedWorld = async (
   }
   // A rule bound to a `group` reaches the agent through the CTE's
   // `direct_groups` arm: the group is org-scoped and granted to the agent's
-  // workspace via WorkspaceAccess.
+  // workspace by a grant row.
   const needsGroup = (spec.rules ?? []).some((r) =>
     r.identities?.includes("group"),
   );
@@ -656,7 +731,7 @@ export const seedWorld = async (
       },
     });
     // The grant path: a group granted to the workspace, with the user as a
-    // member — deliberately NO direct WorkspaceAccess user row.
+    // member, and deliberately NO direct user grant row.
     await prisma.group.create({
       data: { id: ids.group, organizationId: ids.org, name: ids.group },
     });
@@ -689,14 +764,11 @@ export const seedWorld = async (
     r.identities?.includes("other-agent"),
   );
   if (needsOtherAgent) {
-    await prisma.agent.create({
-      data: {
-        id: ids.otherAgent,
-        workspaceId: ids.workspace,
-        name: ids.otherAgent,
-        identifier: ids.otherAgent,
-        accessToken: `${ids.agentToken}-other`,
-      },
+    // Different access means a different vault.
+    await seedVaultAgent(prisma, ids, {
+      vault: ids.otherWorkspace,
+      profile: ids.otherProfile,
+      agent: ids.otherAgent,
     });
   }
 
@@ -713,7 +785,7 @@ export const seedWorld = async (
       data: {
         id: ruleId,
         scope,
-        // `policy_rules_v2_scope_shape` requires exactly one of these — an org
+        // `policy_rules_scope_shape` requires exactly one of these — an org
         // rule carries no workspace id and a workspace rule carries no org id.
         organizationId: scope === "organization" ? ids.org : null,
         workspaceId: scope === "organization" ? null : ids.workspace,
@@ -804,27 +876,21 @@ export const seedWorld = async (
       },
     });
     if (spec.withApiKey === true) {
-      await prisma.apiKey.create({
-        data: {
-          id: `${ids.workspace}-key`,
-          key: ids.apiKey,
-          scope: "workspace",
-          workspaceId: ids.workspace,
-          userId: ids.user,
-          userEmail: email,
-        },
+      await seedOldKey(prisma, {
+        id: `${ids.workspace}-key`,
+        key: ids.apiKey,
+        userId: ids.user,
+        organizationId: ids.org,
+        workspaceId: ids.workspace,
       });
     }
     if (spec.withOrgApiKey === true) {
-      await prisma.apiKey.create({
-        data: {
-          id: `${ids.workspace}-org-key`,
-          key: ids.orgApiKey,
-          scope: "organization",
-          organizationId: ids.org,
-          userId: ids.user,
-          userEmail: email,
-        },
+      await seedOldKey(prisma, {
+        id: `${ids.workspace}-org-key`,
+        key: ids.orgApiKey,
+        userId: ids.user,
+        organizationId: ids.org,
+        workspaceId: null,
       });
     }
   }

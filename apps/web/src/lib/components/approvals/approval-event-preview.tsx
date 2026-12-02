@@ -35,7 +35,7 @@ export const ApprovalEventPreview = ({
   return (
     <div className="bg-background overflow-hidden rounded-lg border text-sm">
       <div className="flex gap-3 px-3 py-2.5">
-        <span className="bg-primary/70 w-1 shrink-0 rounded-full" />
+        <span className="bg-primary/70 w-1 shrink-0 rounded-none" />
         <div className="min-w-0 space-y-1.5">
           <p className="font-semibold break-words">
             {get("Title")?.value ?? "Untitled event"}

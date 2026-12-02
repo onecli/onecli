@@ -1,0 +1,141 @@
+import { describe, expect, it } from "vitest";
+import { V2ApiError } from "@/lib/api/v2-client";
+import { vaultNameBodySchema } from "@onecli/api/lib/openapi/vaults";
+import { deleteVaultWarning } from "./delete-vault-dialog";
+import {
+  VAULT_NAME_HINT,
+  vaultNameProblem,
+  vaultWriteProblem,
+} from "./vault-writes";
+
+const refusal = (status: number, message = "from the api") =>
+  new V2ApiError({
+    status,
+    code: null,
+    message,
+    details: [],
+    requestId: "req-1",
+  });
+
+describe("the vault name rule", () => {
+  const NAMES = [
+    "",
+    " ",
+    "a",
+    " a ",
+    "ab",
+    "  ab  ",
+    "--",
+    "-a",
+    "!!",
+    "é1",
+    "éé",
+    "x".repeat(50),
+    "x".repeat(51),
+    ` ${"x".repeat(50)} `,
+    "Staging 2",
+  ];
+
+  // The field's check and the API's are one rule: a name the field passes
+  // is never refused for its shape, and one it stops would have been.
+  it.each(NAMES)("agrees with the API's own schema for %j", (name) => {
+    const api = vaultNameBodySchema.safeParse({ name }).success;
+    expect(vaultNameProblem(name) === null).toBe(api);
+  });
+
+  it("says what is wrong, as a sentence", () => {
+    expect(vaultNameProblem("a")).toBe(
+      "Use at least 2 characters for the name.",
+    );
+    expect(vaultNameProblem("x".repeat(51))).toBe(
+      "Use 50 characters or fewer for the name.",
+    );
+    expect(vaultNameProblem("--")).toBe("Use at least one letter or number.");
+  });
+});
+
+describe("what a refused vault write says", () => {
+  it("explains the refusals the routes name, without a request id", () => {
+    expect(vaultWriteProblem(refusal(400), "delete")).toEqual({
+      message:
+        "This is the organization's last vault, so it cannot be deleted.",
+      requestId: null,
+    });
+    for (const write of ["create", "rename", "delete"] as const) {
+      expect(vaultWriteProblem(refusal(403), write).message).toBe(
+        "You do not have permission to change this vault.",
+      );
+      expect(vaultWriteProblem(refusal(404), write).message).toBe(
+        "This vault no longer exists.",
+      );
+    }
+    // Two vaults may share a name, so a 409 on a rename is not about the
+    // name: no free handle could be given just then, and trying again helps.
+    expect(vaultWriteProblem(refusal(409), "rename")).toEqual({
+      message:
+        "Could not rename the vault just now. Nothing changed. Try again.",
+      requestId: null,
+    });
+    expect(vaultWriteProblem(refusal(409), "rename").message).not.toMatch(
+      /has this name|slug|workspace/i,
+    );
+    expect(vaultWriteProblem(refusal(422), "create").message).toBe(
+      `That name cannot be used. Use ${VAULT_NAME_HINT}`,
+    );
+  });
+
+  // The API still words some refusals for the old screens ("workspace",
+  // "slug"): none of that text may reach the person.
+  it("never shows the API's own message", () => {
+    for (const status of [400, 401, 403, 404, 409, 422, 429, 500, 503]) {
+      for (const write of ["create", "rename", "delete"] as const) {
+        expect(
+          vaultWriteProblem(
+            refusal(status, 'A workspace with slug "x" already exists'),
+            write,
+          ).message,
+        ).not.toMatch(/workspace|slug/i);
+      }
+    }
+  });
+
+  it("gives the request id only for a failure it cannot explain", () => {
+    expect(vaultWriteProblem(refusal(500), "create")).toEqual({
+      message: "Could not create the vault. Nothing changed. Try again.",
+      requestId: "req-1",
+    });
+    // A 400 on a rename and a 409 on a create are not refusals those
+    // routes name.
+    expect(vaultWriteProblem(refusal(400), "rename").requestId).toBe("req-1");
+    expect(vaultWriteProblem(refusal(409), "create").message).toBe(
+      "Could not create the vault. Nothing changed. Try again.",
+    );
+    expect(vaultWriteProblem(new TypeError("offline"), "delete")).toEqual({
+      message: "Could not delete the vault. Nothing changed. Try again.",
+      requestId: null,
+    });
+  });
+});
+
+describe("what deleting a vault warns of", () => {
+  it("counts items and agents in the singular and the plural", () => {
+    expect(deleteVaultWarning({ itemCount: 3, agentCount: 2 })).toBe(
+      "Its 3 items are deleted with it, and its 2 agents are disconnected. This cannot be undone.",
+    );
+    expect(deleteVaultWarning({ itemCount: 1, agentCount: 1 })).toBe(
+      "Its 1 item is deleted with it, and its 1 agent is disconnected. This cannot be undone.",
+    );
+  });
+
+  it("leaves out what the vault does not have", () => {
+    expect(deleteVaultWarning({ itemCount: 2, agentCount: 0 })).toBe(
+      "Its 2 items are deleted with it. This cannot be undone.",
+    );
+    expect(deleteVaultWarning({ itemCount: 0, agentCount: 1 })).toBe(
+      "Its 1 agent is disconnected. This cannot be undone.",
+    );
+    expect(deleteVaultWarning({ itemCount: 0, agentCount: 0 })).toBe(
+      "It has no items and no agents. This cannot be undone.",
+    );
+  });
+});

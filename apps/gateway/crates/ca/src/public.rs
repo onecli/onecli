@@ -1,0 +1,367 @@
+//! The gateway's own public certificate: the pair an agent's TLS hop to the
+//! proxy is served with, and the pair a database client gets when it names
+//! the gateway's public host.
+//!
+//! Loaded from two files (`GATEWAY_TLS_CERT_FILE`, `GATEWAY_TLS_KEY_FILE`).
+//! Set but unreadable at boot: the gateway does not start, it never falls
+//! back to plain because a file was missing. The files are read again every
+//! few seconds, and a changed pair replaces the old one with no restart, so
+//! renewal drops no connection. A changed pair that does not load is logged
+//! and the last good one is kept.
+//!
+//! Unlike the OneCLI CA's leaves, this pair is issued by a public CA, so
+//! clients trust it by default.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use rustls::ServerConfig;
+use tracing::{error, info};
+
+use crate::AppProtocol;
+
+/// The certificate chain file (PEM, leaf first).
+pub const CERT_SETTING: &str = "GATEWAY_TLS_CERT_FILE";
+/// The private key file (PEM: PKCS#8, PKCS#1 or SEC1).
+pub const KEY_SETTING: &str = "GATEWAY_TLS_KEY_FILE";
+
+/// How often the files are read again for a changed pair.
+pub const RELOAD_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Where the pair comes from, read from the two settings. `None` when
+/// neither is set (no TLS hop: the port works as it always has).
+pub fn paths_from(cert: Option<&str>, key: Option<&str>) -> Result<Option<(PathBuf, PathBuf)>> {
+    let cert = cert.map(str::trim).filter(|v| !v.is_empty());
+    let key = key.map(str::trim).filter(|v| !v.is_empty());
+    match (cert, key) {
+        (None, None) => Ok(None),
+        (Some(cert), Some(key)) => Ok(Some((PathBuf::from(cert), PathBuf::from(key)))),
+        (Some(_), None) => {
+            bail!("{CERT_SETTING} is set but {KEY_SETTING} is not: set both or neither")
+        }
+        (None, Some(_)) => {
+            bail!("{KEY_SETTING} is set but {CERT_SETTING} is not: set both or neither")
+        }
+    }
+}
+
+/// One loaded pair, and the raw bytes it came from (to tell a change).
+struct Loaded {
+    key: Arc<CertifiedKey>,
+    source: (Vec<u8>, Vec<u8>),
+}
+
+/// Parse a chain and a key from PEM bytes, and check they belong together.
+fn parse_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<CertifiedKey>> {
+    let chain: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut &cert_pem[..])
+        .collect::<Result<_, _>>()
+        .context("reading the certificate file")?;
+    if chain.is_empty() {
+        bail!("the certificate file holds no certificate");
+    }
+    let key_der = rustls_pemfile::private_key(&mut &key_pem[..])
+        .context("reading the key file")?
+        .context("the key file holds no private key")?;
+    let signing = rustls::crypto::ring::sign::any_supported_type(&key_der)
+        .context("the key file's key is of a kind the gateway does not take")?;
+    let certified = CertifiedKey::new(chain, signing);
+    certified
+        .keys_match()
+        .context("the key does not belong to the certificate")?;
+    Ok(Arc::new(certified))
+}
+
+/// The gateway's public pair, swapped in place when its files change.
+pub struct PublicCert {
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    current: RwLock<Loaded>,
+    /// The error of the bad state the files are in, if they are. A poll
+    /// logs only when it changes: a file left broken for an hour is one
+    /// line, not one every five seconds, so it does not hide other errors.
+    bad_state: Mutex<Option<String>>,
+    /// Error lines written by reloads, for the tests.
+    errors_logged: AtomicU64,
+}
+
+impl std::fmt::Debug for PublicCert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublicCert")
+            .field("cert_path", &self.cert_path)
+            .field("key_path", &self.key_path)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a reload did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reload {
+    /// The files are as they were.
+    Unchanged,
+    /// A new pair is served from now on.
+    Replaced,
+    /// The files changed but did not load: the last good pair stays.
+    KeptLastGood,
+}
+
+impl PublicCert {
+    /// Load the pair. An error here stops the boot.
+    pub fn load(cert_path: &Path, key_path: &Path) -> Result<Self> {
+        let source = read_both(cert_path, key_path)?;
+        let key = parse_pair(&source.0, &source.1).with_context(|| {
+            format!("loading {} and {}", cert_path.display(), key_path.display())
+        })?;
+        Ok(Self {
+            cert_path: cert_path.to_path_buf(),
+            key_path: key_path.to_path_buf(),
+            current: RwLock::new(Loaded { key, source }),
+            bad_state: Mutex::new(None),
+            errors_logged: AtomicU64::new(0),
+        })
+    }
+
+    /// Read the files again. A changed pair that loads replaces the one
+    /// served. A changed pair that does not is logged, and the last good
+    /// one stays.
+    pub fn reload(&self) -> Reload {
+        let source = match read_both(&self.cert_path, &self.key_path) {
+            Ok(source) => source,
+            Err(e) => {
+                self.bad(
+                    format!("{e:#}"),
+                    "TLS certificate files unreadable; keeping the last good pair",
+                );
+                return Reload::KeptLastGood;
+            }
+        };
+        if self.read_current(|loaded| loaded.source == source) {
+            self.good();
+            return Reload::Unchanged;
+        }
+        match parse_pair(&source.0, &source.1) {
+            Ok(key) => {
+                *self.current.write().unwrap_or_else(|p| p.into_inner()) = Loaded { key, source };
+                self.good();
+                info!("TLS certificate reloaded");
+                Reload::Replaced
+            }
+            Err(e) => {
+                self.bad(
+                    format!("{e:#}"),
+                    "TLS certificate files changed but do not load; keeping the last good pair",
+                );
+                Reload::KeptLastGood
+            }
+        }
+    }
+
+    /// Log a bad state once: again only when its error changes.
+    fn bad(&self, error: String, message: &str) {
+        let mut state = self.bad_state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.as_deref() == Some(error.as_str()) {
+            return;
+        }
+        error!(error = %error, "{message}");
+        self.errors_logged.fetch_add(1, Ordering::Relaxed);
+        *state = Some(error);
+    }
+
+    /// Leave a bad state, saying so once.
+    fn good(&self) {
+        let mut state = self.bad_state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.take().is_some() {
+            info!("TLS certificate files readable again");
+        }
+    }
+
+    fn read_current<T>(&self, f: impl FnOnce(&Loaded) -> T) -> T {
+        f(&self.current.read().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// The pair served right now.
+    pub fn current(&self) -> Arc<CertifiedKey> {
+        self.read_current(|loaded| Arc::clone(&loaded.key))
+    }
+
+    /// Whether the certificate served right now is valid for `name`: the
+    /// test for "the client named the gateway's own public host".
+    pub fn covers(&self, name: &str) -> bool {
+        let key = self.current();
+        let Some(leaf) = key.cert.first() else {
+            return false;
+        };
+        let Ok(server_name) = ServerName::try_from(name) else {
+            return false;
+        };
+        let Ok(parsed) = rustls::server::ParsedCertificate::try_from(leaf) else {
+            return false;
+        };
+        rustls::client::verify_server_name(&parsed, &server_name).is_ok()
+    }
+
+    /// A server config that always serves the current pair, offering
+    /// `protocol` by ALPN. Built once: a reload changes what it serves.
+    pub fn server_config(self: &Arc<Self>, protocol: AppProtocol) -> Arc<ServerConfig> {
+        let mut config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(Resolver(Arc::clone(self))));
+        config.alpn_protocols = vec![protocol.alpn_id().to_vec()];
+        Arc::new(config)
+    }
+
+    /// Read the files again every [`RELOAD_INTERVAL`], for as long as the
+    /// process runs.
+    pub fn watch(self: &Arc<Self>) {
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(RELOAD_INTERVAL);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let this = Arc::clone(&this);
+                // File reads off the async threads.
+                let _ = tokio::task::spawn_blocking(move || this.reload()).await;
+            }
+        });
+    }
+}
+
+fn read_both(cert_path: &Path, key_path: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
+    let cert =
+        std::fs::read(cert_path).with_context(|| format!("reading {}", cert_path.display()))?;
+    let key = std::fs::read(key_path).with_context(|| format!("reading {}", key_path.display()))?;
+    Ok((cert, key))
+}
+
+#[derive(Debug)]
+struct Resolver(Arc<PublicCert>);
+
+impl ResolvesServerCert for Resolver {
+    fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.0.current())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgen::{CertificateParams, KeyPair};
+
+    fn pem_pair(names: &[&str]) -> (String, String) {
+        let key = KeyPair::generate().unwrap();
+        let params =
+            CertificateParams::new(names.iter().map(|n| (*n).to_string()).collect::<Vec<_>>())
+                .unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        (cert.pem(), key.serialize_pem())
+    }
+
+    fn write(dir: &Path, (cert, key): &(String, String)) -> (PathBuf, PathBuf) {
+        let c = dir.join("cert.pem");
+        let k = dir.join("key.pem");
+        std::fs::write(&c, cert).unwrap();
+        std::fs::write(&k, key).unwrap();
+        (c, k)
+    }
+
+    fn serial(cert: &PublicCert) -> Vec<u8> {
+        cert.current().cert[0].as_ref().to_vec()
+    }
+
+    #[test]
+    fn neither_setting_is_no_pair_and_one_alone_is_an_error() {
+        assert!(paths_from(None, None).unwrap().is_none());
+        assert!(paths_from(Some(" "), Some("")).unwrap().is_none());
+        assert!(paths_from(Some("/c"), Some("/k")).unwrap().is_some());
+        assert!(paths_from(Some("/c"), None).is_err());
+        assert!(paths_from(None, Some("/k")).is_err());
+    }
+
+    #[test]
+    fn loads_a_pair_and_knows_its_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, k) = write(dir.path(), &pem_pair(&["gateway.example.test"]));
+        let cert = PublicCert::load(&c, &k).unwrap();
+        assert!(cert.covers("gateway.example.test"));
+        assert!(cert.covers("GATEWAY.example.test"));
+        assert!(!cert.covers("postgres.gateway.onecli"));
+        assert!(!cert.covers("other.example.test"));
+        assert!(!cert.covers(""));
+    }
+
+    #[test]
+    fn refuses_to_load_a_missing_file_a_mismatch_or_no_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, k) = write(dir.path(), &pem_pair(&["a.example.test"]));
+        assert!(PublicCert::load(&dir.path().join("nope.pem"), &k).is_err());
+        assert!(PublicCert::load(&c, &dir.path().join("nope.pem")).is_err());
+
+        let other = pem_pair(&["a.example.test"]);
+        let k2 = dir.path().join("other-key.pem");
+        std::fs::write(&k2, &other.1).unwrap();
+        let err = PublicCert::load(&c, &k2).unwrap_err();
+        assert!(format!("{err:#}").contains("does not belong"), "{err:#}");
+
+        let empty = dir.path().join("empty.pem");
+        std::fs::write(&empty, "").unwrap();
+        assert!(PublicCert::load(&empty, &k).is_err());
+    }
+
+    #[test]
+    fn a_changed_pair_replaces_the_old_and_a_broken_one_keeps_the_last_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, k) = write(dir.path(), &pem_pair(&["a.example.test"]));
+        let cert = PublicCert::load(&c, &k).unwrap();
+        let first = serial(&cert);
+        assert_eq!(cert.reload(), Reload::Unchanged);
+
+        write(dir.path(), &pem_pair(&["b.example.test"]));
+        assert_eq!(cert.reload(), Reload::Replaced);
+        let second = serial(&cert);
+        assert_ne!(first, second);
+        assert!(cert.covers("b.example.test"));
+
+        // Half a renewal: a new certificate with the old key.
+        std::fs::write(&c, pem_pair(&["c.example.test"]).0).unwrap();
+        assert_eq!(cert.reload(), Reload::KeptLastGood);
+        assert_eq!(serial(&cert), second);
+
+        // Gone altogether.
+        std::fs::remove_file(&k).unwrap();
+        assert_eq!(cert.reload(), Reload::KeptLastGood);
+        assert_eq!(serial(&cert), second);
+        assert!(cert.covers("b.example.test"));
+    }
+
+    #[test]
+    fn a_bad_state_is_logged_once_and_again_only_when_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, k) = write(dir.path(), &pem_pair(&["a.example.test"]));
+        let cert = PublicCert::load(&c, &k).unwrap();
+        let logged = |cert: &PublicCert| cert.errors_logged.load(Ordering::Relaxed);
+
+        std::fs::remove_file(&k).unwrap();
+        assert_eq!(cert.reload(), Reload::KeptLastGood);
+        assert_eq!(cert.reload(), Reload::KeptLastGood);
+        assert_eq!(logged(&cert), 1, "two bad polls, one error");
+
+        // A different bad state is a new line.
+        std::fs::write(&k, "not a key").unwrap();
+        assert_eq!(cert.reload(), Reload::KeptLastGood);
+        assert_eq!(cert.reload(), Reload::KeptLastGood);
+        assert_eq!(logged(&cert), 2);
+
+        // Back to good, then the same bad state again: logged again.
+        write(dir.path(), &pem_pair(&["b.example.test"]));
+        assert_eq!(cert.reload(), Reload::Replaced);
+        std::fs::write(&k, "not a key").unwrap();
+        assert_eq!(cert.reload(), Reload::KeptLastGood);
+        assert_eq!(logged(&cert), 3);
+    }
+}

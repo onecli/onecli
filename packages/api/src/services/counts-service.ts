@@ -29,9 +29,11 @@ export const getResourceCounts = async (
 
   const [agents, apps, llms, secrets] = await Promise.all([
     db.agent.count({ where: { workspaceId } }),
-    db.appConnection.count({ where: appWhere }),
-    db.secret.count({ where: secretWhere("non-generic") }),
-    db.secret.count({ where: secretWhere("generic") }),
+    db.appConnection.count({ where: { ...appWhere, deletedAt: null } }),
+    db.secret.count({
+      where: { ...secretWhere("non-generic"), deletedAt: null },
+    }),
+    db.secret.count({ where: { ...secretWhere("generic"), deletedAt: null } }),
   ]);
 
   return { agents, apps, llms, secrets };

@@ -1,10 +1,23 @@
 // Pure, dependency-free display helpers for app connections. Client
 // components import these, so this module must never import the DB, the
-// crypto provider, or any service graph; keep it leaf-only. That includes
-// the @onecli/agent-protocol barrel (it reaches `node:crypto`): the shared
-// hostname predicate comes from its leaf `./text` subpath.
+// crypto provider, or any service graph; keep it leaf-only.
 
-import { isBareHostname } from "@onecli/agent-protocol/text";
+/** RFC 1123 host: dot-separated LDH labels, lowercase, at least two of them. */
+const BARE_HOSTNAME =
+  /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
+
+/** Longest hostname the DNS allows. */
+const MAX_HOSTNAME_CHARS = 253;
+
+/**
+ * Whether `host` is a bare lowercase hostname and nothing else: no scheme,
+ * port, path, userinfo, query or fragment, and at least one dot. The gate
+ * for any host about to be rendered as `https://<host>` for a person to
+ * follow (a stored bound host, for instance), so a value with a `/`, `@`,
+ * `?` or `#` in it is never handed out as a destination.
+ */
+export const isBareHostname = (host: string): boolean =>
+  host.length <= MAX_HOSTNAME_CHARS && BARE_HOSTNAME.test(host);
 
 /** A JSON column as a plain object, or null for any other JSON shape. */
 export const asRecord = (value: unknown): Record<string, unknown> | null =>

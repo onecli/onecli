@@ -8,7 +8,7 @@ import { PendingDashboard } from "@/lib/dashboard/shell/pending-dashboard";
 
 /**
  * The front door: works out where a visitor lands (sign-in, a parked
- * invitation or claim, or their default org's first agent) and goes there.
+ * hand-off, or their default org's first agent) and goes there.
  * The dashboard's skeleton holds the screen meanwhile, so the wait reads
  * as the dashboard arriving, not a separate loading page.
  */

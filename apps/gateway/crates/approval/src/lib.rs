@@ -6,8 +6,8 @@
 //!
 //! Two backends behind one trait, selected at startup by the composition
 //! root's `wiring`:
-//! Redis when `REDIS_HOST` is set (multi-instance deployments), else an
-//! in-memory `DashMap` with `tokio::sync` channels.
+//! the build's shared store when one is configured (multi-instance
+//! deployments), else an in-memory `DashMap` with `tokio::sync` channels.
 //!
 //! **Redis decision delivery uses `BLPOP`** (not pub/sub) to avoid the
 //! subscribe-before-publish race condition that would lose decisions
@@ -28,7 +28,6 @@ use tokio::sync::{broadcast, watch};
 use tracing::{debug, warn};
 
 pub mod hold;
-pub mod similar;
 
 // ── Constants ──────────────────────────────────────────────────────────
 
@@ -84,12 +83,20 @@ pub struct PendingApproval {
     /// its own. From the `X-OneCLI-Batch*` headers, which are never forwarded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch: Option<ApprovalBatch>,
-    /// What "Approve similar" would also allow, when the gateway offers it
-    /// for this request (a documented update of one record, see [`similar`]).
-    /// Built by the gateway from the request itself; the decision reads it
-    /// from here, never from the client. Its key is never sent to clients.
+    /// The generation-stable `logical_id` of the WORKSPACE rule that held
+    /// this request (stable across policy republishes, unlike the snapshot
+    /// row id), which "Always allow" re-checks against the grant. `None`
+    /// when no workspace rule held it: an organization rule (never named to
+    /// every member), or none (a secret read held by default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub similar: Option<similar::SimilarScope>,
+    pub rule_id: Option<String>,
+    /// The connection GRANT's catalog tool this request hit, when a grant row
+    /// listing that tool as "needs approval" is what held it: what an "Always
+    /// allow" click flips to allowed. `None` for every other holder (a
+    /// grant's "all other writes" catch-all, a custom rule, the Default Rule,
+    /// a secret), and then no card offers Always allow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_tool: Option<common::grant_tool::GrantTool>,
     pub created_at: u64,
     pub expires_at: u64,
 }
@@ -239,20 +246,6 @@ pub struct DecisionOutcome {
     pub decision: ApprovalDecision,
     #[serde(default)]
     pub approved_by: Option<String>,
-    /// Why a deny happened, when it was not a reviewer's plain no. Omitted
-    /// from the wire when absent, so instances on either side of a rolling
-    /// deploy read each other's decisions (serde ignores the unknown field).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<DenyReason>,
-}
-
-/// The cause of a deny that the agent must read differently from a plain no.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DenyReason {
-    /// The person sent a message that changes this request while it was
-    /// held: the agent must read that message and send a revised request.
-    Superseded,
 }
 
 // ── DecisionReceiver ───────────────────────────────────────────────────
@@ -283,8 +276,7 @@ impl std::error::Error for DecisionWaitError {}
 /// Must be created **before** calling `store()` to avoid a race where the
 /// SDK submits a decision before the gateway starts listening. A trait object
 /// rather than an enum so this shared module does not have to name every
-/// backend — each store constructs its own waiter, and the Redis waiter lives
-/// with its store in `ee::ha`.
+/// backend: each store constructs its own waiter.
 #[async_trait]
 pub trait DecisionWait: Send {
     /// `Ok(None)` means expiry, never a transport or decoding failure.
@@ -465,7 +457,7 @@ pub trait ApprovalStore: Send + Sync {
     async fn list_pending(&self, org_id: &str, workspace_id: &str) -> Vec<PendingApproval>;
 
     /// List all non-expired pending approvals across every workspace in an org.
-    /// Backs the org poll (`GET /v1/org/approvals/pending`, `ee/org_routes`).
+    /// Backs the org poll (`GET /v1/org/approvals/pending`, the private crate's `org_routes`).
     async fn list_pending_for_org(&self, org_id: &str) -> Vec<PendingApproval>;
 
     /// Remove a pending approval (after decision or expiry).
@@ -478,10 +470,10 @@ pub trait ApprovalStore: Send + Sync {
 
     /// Subscribe to approvals stored in any of the org's workspaces from now
     /// on. Org-scoped counterpart of [`ApprovalStore::subscribe_new`]; backs
-    /// the org long-poll (`ee`'s `org_routes`).
+    /// the org long-poll (mounted through the extra routes hook).
     async fn subscribe_new_for_org(&self, org_id: &str) -> NewApprovalReceiver;
 
-    /// Deliver a decision (with its attribution and any deny reason) to a
+    /// Deliver a decision (with its attribution) to a
     /// pending approval. Wakes the held request.
     /// Returns `true` if the approval was found and decision delivered.
     async fn submit_outcome(
@@ -684,10 +676,8 @@ fn start_cleanup_task(store: Arc<InMemoryApprovalStore>) {
 /// The in-memory approval store with its cleanup task (single-instance
 /// deployments, unit tests).
 ///
-/// Backend selection lives in the composition root (`wiring`): Redis (+BLPOP
-/// delivery) when `REDIS_HOST` is set (the licensed multi-instance backend in
-/// `ee::ha`), else this store. This module never reaches into the licensed
-/// code.
+/// Backend selection lives in the composition root (`wiring`): the build's
+/// shared stores hook when it has one, else this store.
 pub fn in_memory() -> Arc<dyn ApprovalStore> {
     let store = Arc::new(InMemoryApprovalStore::new());
     start_cleanup_task(Arc::clone(&store));
@@ -752,13 +742,10 @@ pub fn pending_approval_row(a: &PendingApproval) -> serde_json::Value {
         "rawBody": a.raw_body,
         "app": a.app,
         "batch": a.batch,
-        // What the window covers and its bounds; its key stays inside the
-        // gateway.
-        "similar": a.similar.as_ref().map(|s| serde_json::json!({
-            "label": s.label,
-            "windowMinutes": similar::SIMILAR_WINDOW_SECS / 60,
-            "maxRequests": similar::SIMILAR_WINDOW_MAX_REQUESTS,
-        })),
+        // Logical (generation-stable) id of the holding rule, or null.
+        "ruleId": a.rule_id,
+        // The grant tool an Always allow click flips, or null (see the field).
+        "grantTool": a.grant_tool,
         "agent": { "id": a.agent_id, "name": a.agent_name, "externalId": a.agent_identifier },
         "createdAt": format_unix_ts(a.created_at),
         "expiresAt": format_unix_ts(a.expires_at),
@@ -841,6 +828,43 @@ mod tests {
         assert_eq!(pending_approval_row(&a)["batch"]["id"], "t1");
     }
 
+    #[test]
+    fn rule_id_is_on_the_poll_row_and_survives_storage() {
+        let mut a = make_approval("ap-1", "ws-1");
+        assert!(pending_approval_row(&a)["ruleId"].is_null());
+        a.rule_id = Some("lr-1".into());
+        assert_eq!(pending_approval_row(&a)["ruleId"], "lr-1");
+        let back: PendingApproval =
+            serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
+        assert_eq!(back.rule_id.as_deref(), Some("lr-1"));
+        assert!(pending_approval_row(&a).get("similar").is_none());
+    }
+
+    /// The grant tool rides the poll row in camelCase (what the API's zod
+    /// schema and every card surface read), survives the store round trip,
+    /// and a row stored before the field existed still loads (None).
+    #[test]
+    fn grant_tool_is_on_the_poll_row_and_survives_storage() {
+        let mut a = make_approval("ap-1", "ws-1");
+        assert!(pending_approval_row(&a)["grantTool"].is_null());
+        a.grant_tool = Some(common::grant_tool::GrantTool {
+            connection_id: "conn-1".into(),
+            tool_id: "update_record".into(),
+        });
+        assert_eq!(
+            pending_approval_row(&a)["grantTool"],
+            serde_json::json!({ "connectionId": "conn-1", "toolId": "update_record" })
+        );
+        let back: PendingApproval =
+            serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
+        assert_eq!(back.grant_tool, a.grant_tool);
+
+        let mut stored = serde_json::to_value(&a).unwrap();
+        stored.as_object_mut().unwrap().remove("grant_tool");
+        let legacy: PendingApproval = serde_json::from_value(stored).unwrap();
+        assert!(legacy.grant_tool.is_none());
+    }
+
     /// Masking itself is `summary::mask_secrets`'s (tested there); this pins
     /// that the raw body applies it, and flags it.
     #[test]
@@ -920,7 +944,7 @@ mod tests {
         Arc::new(InMemoryApprovalStore::new())
     }
 
-    /// A plain decision (no deny reason), as every reviewer click sends it.
+    /// A decision, as every reviewer click sends it.
     async fn submit_decision(
         store: &dyn ApprovalStore,
         id: &str,
@@ -935,7 +959,6 @@ mod tests {
                 DecisionOutcome {
                     decision,
                     approved_by,
-                    reason: None,
                 },
             )
             .await
@@ -962,7 +985,8 @@ mod tests {
             raw_body: None,
             app: None,
             batch: None,
-            similar: None,
+            rule_id: None,
+            grant_tool: None,
             created_at: now,
             expires_at: now + APPROVAL_TIMEOUT_SECS,
         }
@@ -986,7 +1010,8 @@ mod tests {
             raw_body: None,
             app: None,
             batch: None,
-            similar: None,
+            rule_id: None,
+            grant_tool: None,
             created_at: 0,
             expires_at: 1, // expired long ago
         }
@@ -1090,53 +1115,26 @@ mod tests {
             Some(DecisionOutcome {
                 decision: ApprovalDecision::Approve,
                 approved_by: Some("user-7".to_string()),
-                reason: None,
             })
         );
     }
 
-    #[tokio::test]
-    async fn submit_outcome_delivers_deny_reason() {
-        let store = new_store().await;
-        let approval = make_approval("a1", "acc-1");
-
-        let rx = store.prepare_wait(TEST_ORG, "acc-1", "a1").await;
-        store.store(&approval).await.unwrap();
-        let superseded = DecisionOutcome {
-            decision: ApprovalDecision::Deny,
-            approved_by: Some("user-7".to_string()),
-            reason: Some(DenyReason::Superseded),
-        };
-        assert!(
-            store
-                .submit_outcome(TEST_ORG, "acc-1", "a1", superseded.clone())
-                .await
-        );
-
-        assert_eq!(
-            rx.wait(Duration::from_secs(5)).await.unwrap(),
-            Some(superseded)
-        );
-        assert!(store.get_pending(TEST_ORG, "acc-1", "a1").await.is_none());
-    }
-
     #[test]
     fn decision_outcome_wire_is_backward_compatible() {
-        // A plain decision serializes exactly as before (no `reason` key), so
-        // an older instance on a rolling deploy reads it unchanged...
+        // A decision serializes as `{decision, approved_by}`, so an older
+        // instance on a rolling deploy reads it unchanged...
         let plain = DecisionOutcome {
             decision: ApprovalDecision::Deny,
             approved_by: None,
-            reason: None,
         };
         assert_eq!(
             serde_json::to_string(&plain).unwrap(),
             r#"{"decision":"deny","approved_by":null}"#
         );
-        // ...and a superseded one carries it as a snake_case string.
-        let superseded: DecisionOutcome =
+        // ...and a legacy `reason` key an older instance wrote is ignored.
+        let legacy: DecisionOutcome =
             serde_json::from_str(r#"{"decision":"deny","reason":"superseded"}"#).unwrap();
-        assert_eq!(superseded.reason, Some(DenyReason::Superseded));
+        assert_eq!(legacy, plain);
     }
 
     #[tokio::test]
@@ -1200,7 +1198,6 @@ mod tests {
             Ok(Some(DecisionOutcome {
                 decision: ApprovalDecision::Deny,
                 approved_by: None,
-                reason: None,
             }))
         );
     }

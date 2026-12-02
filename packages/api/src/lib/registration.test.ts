@@ -1,6 +1,20 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// Whether the build has a team (an access check installed). Off is the
+// open-source build. Each case sets it, so both test lanes run every case.
+const features = vi.hoisted(() => ({ on: false }));
+vi.mock("./build-features", () => ({
+  buildFeaturesOn: () => features.on,
+  markBuildFeaturesOn: () => undefined,
+}));
+const setBuildFeatures = (on: boolean) => {
+  features.on = on;
+};
+
 import {
+  assertOnePersonFree,
   assertUpgradeWindowClear,
+  SIGNUP_ONE_PERSON,
   registrationState,
   SIGNUP_BLOCKED_BY_UPGRADE,
 } from "./registration";
@@ -9,11 +23,11 @@ import {
   LEGACY_LOCAL_EMAIL,
 } from "./legacy-local-identity";
 
-// Registration is open by design — anyone may create an account, and each
-// account gets its own organization. What remains to prove is smaller and
-// sharper: the screens learn the right moment to stop funnelling everyone to
-// the signup form, and the ONE refusal left (the pre-2.0 upgrade window)
-// fires exactly when adoption would otherwise be stranded, and never else.
+// Who may register: on a build with a team anyone, and each account gets its
+// own organization; on the open-source build only the first person. What this file
+// proves: the screens learn the right moment to stop funnelling everyone to
+// the signup form, and the pre-2.0 upgrade refusal fires exactly when
+// adoption would otherwise be stranded, and never else.
 
 type Row = { id: string; email: string; externalAuthId: string };
 
@@ -190,5 +204,38 @@ describe("assertUpgradeWindowClear", () => {
       realUser(1),
     ];
     await expect(assertUpgradeWindowClear(prisma)).resolves.toBeUndefined();
+  });
+});
+
+describe("assertOnePersonFree", () => {
+  afterEach(() => {
+    setBuildFeatures(false);
+  });
+
+  it("admits the first person on a build with no team", async () => {
+    await expect(assertOnePersonFree(prisma)).resolves.toBeUndefined();
+  });
+
+  it("admits the 2.x operator claiming the placeholder", async () => {
+    state.users = [legacyGhost];
+    await expect(assertOnePersonFree(prisma)).resolves.toBeUndefined();
+  });
+
+  it("refuses a second person with the token, whatever the count", async () => {
+    state.users = [realUser(1)];
+    await expect(assertOnePersonFree(prisma)).rejects.toMatchObject({
+      body: { code: SIGNUP_ONE_PERSON, message: SIGNUP_ONE_PERSON },
+      statusCode: 403,
+    });
+    state.users = [realUser(1), realUser(2)];
+    await expect(assertOnePersonFree(prisma)).rejects.toMatchObject({
+      body: { code: SIGNUP_ONE_PERSON },
+    });
+  });
+
+  it("stands down on a build with a team", async () => {
+    setBuildFeatures(true);
+    state.users = [realUser(1), realUser(2)];
+    await expect(assertOnePersonFree(prisma)).resolves.toBeUndefined();
   });
 });

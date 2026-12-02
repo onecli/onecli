@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { queryKeys } from "./keys";
+import { queryKeysFor } from "./keys";
+
+const queryKeys = queryKeysFor({ organizationId: "org-1" });
 
 /**
  * The agents key hierarchy's one structural law: `agents.root()` is the ONE
@@ -21,7 +23,6 @@ describe("queryKeys.agents.root()", () => {
       queryKeys.agents.all(),
       queryKeys.agents.list(),
       queryKeys.agents.detail("ag-1"),
-      queryKeys.agents.models("ag-1"),
       queryKeys.agents.forWorkspace("ws-1"),
     ]) {
       expect(startsWith(key, root)).toBe(true);
@@ -41,11 +42,13 @@ describe("queryKeys.agents.root()", () => {
   });
 });
 
-describe("queryKeys.sshKeys", () => {
-  it("is deliberately UNSCOPED — one cache across /account and /w pages", () => {
-    // A scoped key would silently split the account manager and the agent
-    // page's picker into two caches (see the rationale comment in keys.ts).
-    expect(queryKeys.sshKeys.all()).toEqual(["ssh-keys"]);
-    expect(queryKeys.sshKeys.list()).toEqual(["ssh-keys", "list"]);
+describe("queryKeys.me()", () => {
+  it("names no organization: one answer for every organization's pages", () => {
+    // `GET /v2/me` is sent with no organization (`lib/api/me.ts`), so a
+    // copy per organization would only go stale apart (a renamed or deleted
+    // organization still listed in another's copy).
+    expect(queryKeysFor({ organizationId: "org-1" }).me()).toEqual(["me"]);
+    expect(queryKeysFor({ organizationId: "org-2" }).me()).toEqual(["me"]);
+    expect(queryKeysFor({}).me()).toEqual(["me"]);
   });
 });

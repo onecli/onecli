@@ -4,7 +4,8 @@ import type { ResolvedAppCredentials } from "../apps/resolve-credentials";
 
 export type OrgRole = "owner" | "admin" | "member";
 
-export const ROLE_HIERARCHY: Record<OrgRole, number> = {
+/** The order of standings in an organization, highest first. Shared by every build. */
+export const ROLE_ORDER: Record<OrgRole, number> = {
   owner: 3,
   admin: 2,
   member: 1,
@@ -17,6 +18,13 @@ export const ROLE_HIERARCHY: Record<OrgRole, number> = {
  */
 export type AuthScope = "workspace" | "organization" | "session";
 
+/**
+ * What a managing key may do. `manage`: every call a signed-in person can
+ * make, except answering an approval. `approve`: answering an approval only.
+ */
+export const KEY_PERMISSIONS = ["manage", "approve"] as const;
+export type KeyPermission = (typeof KEY_PERMISSIONS)[number];
+
 export interface AuthContext {
   userId: string;
   userEmail: string;
@@ -24,6 +32,13 @@ export interface AuthContext {
   organizationId: string;
   role?: OrgRole;
   scope?: AuthScope;
+  /** The managing key's id, when the caller used one. Safe to log. */
+  keyId?: string;
+  /**
+   * What the key may do, when the caller used a key. Unset for a signed-in
+   * session, which may do everything its person can.
+   */
+  permissions?: readonly KeyPermission[];
 }
 
 export interface SessionUser {
@@ -53,42 +68,10 @@ export interface SessionProvider {
   getSession(request: Request): Promise<SessionUser | null>;
 }
 
-export interface RoleResolver {
-  getUserRole(userId: string, organizationId: string): Promise<OrgRole | null>;
-}
-
-/** The (workspace, org) pair every workspace-access question is asked about. */
+/** A vault and its organization: what every "may this person use it" question names. */
 export interface WorkspaceRef {
   readonly id: string;
   readonly organizationId: string;
-}
-
-/**
- * The SSH certificate authority behind the front door (step 5): mints user
- * certificates and session grants. Both operations are async because the
- * cloud implementation signs inside KMS (the private key is non-extractable);
- * the onprem twin wraps a local PEM. `getPublicKey` returns the raw 32-byte
- * ed25519 key; `sign` returns the raw 64-byte signature over exactly the
- * given bytes.
- */
-export interface SshCaSigner {
-  getPublicKey(): Promise<Buffer>;
-  sign(data: Buffer): Promise<Buffer>;
-}
-
-/**
- * The licensed workspace-access + org-admin resolution behind the shared
- * predicates in `services/workspace-access-check.ts`. RBAC deployments (cloud,
- * licensed self-host) answer through the injected implementation — the
- * admin-or-binding rule with the suspension invariant; non-RBAC deployments
- * never consult this (the shared predicates short-circuit to allowed).
- */
-export interface WorkspaceAccessChecker {
-  canAccessWorkspaceAsUser(
-    userId: string,
-    workspace: WorkspaceRef,
-  ): Promise<boolean>;
-  userIsOrgAdmin(userId: string, organizationId: string): Promise<boolean>;
 }
 
 /** An explicit session rejection: the message shown to the user + a stable code. */
@@ -99,9 +82,9 @@ export interface SessionDenial {
 
 /**
  * Edition policy applied to every AUTHENTICATED session at resolution time
- * (e.g. enterprise "require SSO"). Runs after the user upsert/JIT membership;
- * returning a denial rejects the session with 401 + the denial body. Never
- * registered in OSS — sessions are always allowed there.
+ * (installed by the build, if any). Runs after the user upsert/JIT membership;
+ * returning a denial rejects the session with 401 + the denial body. The
+ * public build registers none: sessions are always allowed there.
  */
 export type SessionEnforcer = (
   session: SessionUser,
@@ -115,6 +98,14 @@ export type SessionEnforcer = (
  * never throttled here.
  */
 export type SessionThrottle = import("hono").MiddlewareHandler;
+
+/**
+ * Edition throttle in front of the `/v2/agent-signups` calls that need no
+ * sign-in (start a sign-up, collect its credential). A refusal (429) comes
+ * before the handler opens a transaction. The hosted build injects the
+ * per-address Redis limiter. With no hook there is none.
+ */
+export type SignupThrottle = import("hono").MiddlewareHandler;
 
 export interface OAuthOrgHandlers {
   tryHandleOrgAuthorize: (
@@ -165,14 +156,13 @@ export interface OrgAppConfigProvider {
 }
 
 /**
- * App-availability reads backing the connect-picker filter (policy-engine
- * step 7). EE-only: the org allowlist (toggle + per-principal grants) lives in
- * the EE org surface, so OSS never registers a provider and every app is
- * available (the picker is unfiltered, unchanged). The TS mirror of the
+ * App-availability reads backing the connect-picker filter. Only a build
+ * with an org app allowlist (toggle + per-principal grants) installs one;
+ * without it every app is available (the picker is unfiltered). The TS mirror of the
  * gateway's availability read — the same enforcement the gateway
  * applies at runtime, surfaced to the UI.
  */
-export interface AppAvailabilityProvider {
+export interface AppFilter {
   /**
    * The app-provider ids available to a workspace, or `null` when availability is
    * unrestricted (the org is in "open" mode) — the caller then treats every app

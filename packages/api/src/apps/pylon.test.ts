@@ -208,7 +208,7 @@ describe("pylon resolveMetadata", () => {
       vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response(status)));
       await expect(
         resolveMetadata({ apiKey: "tok", region: "eu" }),
-      ).resolves.toEqual({ name: "API Key", tags: ["EU"] });
+      ).resolves.toEqual({ tags: ["EU"] });
     },
   );
 
@@ -225,19 +225,19 @@ describe("pylon resolveMetadata", () => {
     );
     await expect(
       resolveMetadata({ apiKey: "tok", region: "us" }),
-    ).resolves.toEqual({ name: "API Key", tags: ["US"] });
+    ).resolves.toEqual({ tags: ["US"] });
 
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response(200, {})));
     await expect(
       resolveMetadata({ apiKey: "tok", region: "us" }),
-    ).resolves.toEqual({ name: "API Key", tags: ["US"] });
+    ).resolves.toEqual({ tags: ["US"] });
   });
 
   it("never hard-fails when Pylon is unreachable", async () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
     await expect(
       resolveMetadata({ apiKey: "tok", region: "us" }),
-    ).resolves.toEqual({ name: "API Key", tags: ["US"] });
+    ).resolves.toEqual({ tags: ["US"] });
   });
 });
 

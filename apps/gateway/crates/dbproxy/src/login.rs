@@ -115,15 +115,16 @@ pub async fn authorize(
         .find(|row| row.id == connection_id && row.provider == engine.provider)
         .ok_or_else(not_granted)?;
     let encrypted = row.credentials.as_deref().ok_or_else(not_granted)?;
+    let owner = crypto::owners::APP_CONNECTION_CREDENTIALS.owner(&row.owner_org_id, &row.id);
     let decrypted = policy_engine
         .crypto
-        .decrypt(encrypted)
+        .decrypt(encrypted, &owner)
         .await
         .map_err(|error| {
             warn!(connection_id, error = %error, "database login: credential decryption failed");
             LoginError::Unavailable
         })?;
-    let target = DbTarget::from_credentials(&decrypted).map_err(LoginError::BadTarget)?;
+    let target = DbTarget::from_credentials(decrypted.expose()).map_err(LoginError::BadTarget)?;
 
     let proxy_ctx = ProxyContext {
         workspace_id: resolved.workspace_id.clone(),
@@ -132,6 +133,7 @@ pub async fn authorize(
         agent_name: resolved.agent_name.clone(),
         agent_identifier: resolved.agent_identifier.clone(),
         agent_token: agent_token.to_string(),
+        vault_id: resolved.vault_id(),
     };
     Ok(Login {
         proxy_ctx,
@@ -153,16 +155,20 @@ pub async fn refresh(
     policy_engine: &PolicyEngine,
     cache: &dyn CacheStore,
 ) -> Result<ConnectResponse, LoginError> {
-    let (Some(org), Some(workspace)) = (
+    let (Some(org), Some(workspace), Some(agent_id)) = (
         login.proxy_ctx.organization_id.as_deref(),
         login.proxy_ctx.workspace_id.as_deref(),
+        login.proxy_ctx.agent_id.as_deref(),
     ) else {
         return Err(LoginError::InvalidToken);
     };
     let resolved = connect::resolve_from_cache(
-        org,
-        workspace,
-        &login.proxy_ctx.agent_token,
+        connect::CachedAgent {
+            organization_id: org,
+            workspace_id: workspace,
+            agent_id,
+            token: &login.proxy_ctx.agent_token,
+        },
         &login.policy_host,
         policy_engine,
         cache,

@@ -42,7 +42,7 @@ export const timeless: AppDefinition = {
         );
       }
       // Valid token, unreachable API, or any other status: the connection
-      // still succeeds and is labelled by the user's label (or "API Key").
+      // still succeeds and is labelled by the user's label (or the app's name).
       return null;
     },
   },

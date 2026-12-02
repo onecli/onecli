@@ -1,9 +1,13 @@
+import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { registrationState } from "@onecli/api/lib/registration";
 import { isEmailConfigured } from "@onecli/api/services/email-service";
 import { logger } from "@onecli/api/lib/logger";
-import { GOOGLE_CLIENT_ID, IS_CLOUD } from "@/lib/env";
+import { buildCapability } from "@onecli/api/lib/build-capabilities";
+import { GOOGLE_CLIENT_ID } from "@/lib/env";
 import { LoginContent } from "./_components/login-content";
+
+export const metadata: Metadata = { title: "Log in" };
 
 /**
  * Whether this deployment is still waiting for its first account decides which
@@ -21,9 +25,9 @@ import { LoginContent } from "./_components/login-content";
  * to be.
  */
 const awaitingFirstAccount = async (): Promise<boolean> => {
-  // Cloud runs Cognito, which owns its own sign-up flow inside the login
-  // screen; the self-hosted first-account question does not apply there.
-  if (IS_CLOUD) return false;
+  // A build with its own sign-in owns sign-up inside its login screen; the
+  // local first-account question does not apply there.
+  if (!buildCapability("localSignIn")) return false;
   try {
     return (await registrationState()).firstAccount;
   } catch (err) {
@@ -36,16 +40,18 @@ const awaitingFirstAccount = async (): Promise<boolean> => {
 };
 
 export default async function LoginPage() {
+  const local = buildCapability("localSignIn");
   if (await awaitingFirstAccount()) {
     redirect("/auth/signup");
   }
 
   return (
     <LoginContent
-      googleConfigured={!IS_CLOUD && Boolean(GOOGLE_CLIENT_ID)}
+      localSignIn={local}
+      googleConfigured={local && Boolean(GOOGLE_CLIENT_ID)}
       // No mail provider means a reset link can never arrive, so the offer is
       // hidden rather than made and silently broken.
-      emailConfigured={!IS_CLOUD && isEmailConfigured()}
+      emailConfigured={local && isEmailConfigured()}
     />
   );
 }

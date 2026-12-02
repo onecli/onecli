@@ -1,7 +1,6 @@
 /**
- * The dashboard URLs that are only redirects now (plans/flatten-ui.md, the
- * route map): every old address of a page that became a Settings modal page,
- * a block on a merged agent page, or the agent itself. Their page renders
+ * The dashboard URLs that are only redirects now: every old address of a
+ * page that moved to a 3.0 screen. Their page renders
  * nothing; the server answers with the new address.
  *
  * Next streams that answer to the browser inside the page, so it is applied
@@ -16,77 +15,51 @@
  * that stops redirecting, or a new redirect page, fails it.
  */
 export const REDIRECT_ONLY_ROUTES = [
-  "/org",
-  "/org/*",
-  "/org/*/app-availability",
-  "/org/*/billing",
-  "/org/*/channels",
-  "/org/*/groups",
-  "/org/*/settings",
-  "/org/*/settings/app-availability",
-  "/org/*/settings/channels",
-  "/org/*/settings/general",
-  "/org/*/settings/global-connections",
-  "/org/*/settings/global-connections/apps",
-  "/org/*/settings/global-connections/apps/*",
-  "/org/*/settings/global-connections/connected",
-  "/org/*/settings/global-connections/custom",
-  "/org/*/settings/global-connections/llms",
-  "/org/*/settings/org-api-keys",
-  "/org/*/settings/policy",
-  "/org/*/settings/sso",
-  "/org/*/team",
-  "/org/*/usage",
-  "/w/*",
-  "/w/*/activity",
-  "/w/*/agents/*/apps",
-  "/w/*/agents/*/channels",
-  "/w/*/agents/*/instructions",
-  "/w/*/agents/*/memory",
-  "/w/*/agents/*/models",
-  "/w/*/agents/*/secrets",
-  "/w/*/agents/*/skills",
-  "/w/*/agents/*/ssh",
-  "/w/*/connections",
-  "/w/*/connections/apps",
-  "/w/*/connections/apps/*",
-  "/w/*/connections/connected",
-  "/w/*/connections/custom",
-  "/w/*/connections/llms",
-  "/w/*/connections/secrets",
-  "/w/*/connections/vaults",
-  "/w/*/connections/vaults/bitwarden",
-  "/w/*/connections/vaults/onepassword",
-  "/w/*/files",
-  "/w/*/overview",
-  "/w/*/settings",
-  "/w/*/settings/api-key",
-  "/w/*/settings/general",
-  "/w/*/skills",
+  // Settings is its first tab, General.
+  "/o/*/settings",
+  // The account's audit log is gone: an old link opens the account.
+  "/account/audit-logs",
 ] as const;
 
 const SEGMENT = "[^/]+";
 
-const PATTERN = new RegExp(
-  `^(?:${REDIRECT_ONLY_ROUTES.map((route) =>
-    route
-      .split("/")
-      .map((part) => (part === "*" ? SEGMENT : part))
-      .join("/"),
-  ).join("|")})/?$`,
+/**
+ * Every old workspace address, at any depth. One page answers them all
+ * (`w/[workspaceId]/[...rest]`): it draws only a skeleton while it asks
+ * `/v2` where the vault lives, then sends the browser to the 3.0 screen.
+ * A client page, so the route-tree check above cannot see it forward.
+ */
+const OLD_WORKSPACE = /^\/w\/[^/]+(?:\/.*)?$/;
+
+/**
+ * The org index (`/org`): a client page too, drawing a spinner while it
+ * asks `/v2/me` for the person's default org, then forwarding there.
+ */
+const ORG_INDEX = /^\/org\/?$/;
+
+const ROUTE_SOURCES: string[] = REDIRECT_ONLY_ROUTES.map((route: string) =>
+  route
+    .split("/")
+    .map((part) => (part === "*" ? SEGMENT : part))
+    .join("/"),
 );
+
+/** Null with no route listed: an empty alternation would match "/". */
+const PATTERN =
+  ROUTE_SOURCES.length > 0
+    ? new RegExp(`^(?:${ROUTE_SOURCES.join("|")})/?$`)
+    : null;
 
 /** Whether `pathname` is one of the dashboard's old addresses, a page that
  *  only forwards to its new one. */
 export const isRedirectOnlyPath = (pathname: string): boolean =>
-  PATTERN.test(pathname);
+  (PATTERN?.test(pathname) ?? false) ||
+  OLD_WORKSPACE.test(pathname) ||
+  ORG_INDEX.test(pathname);
 
 /**
  * The account's addresses (`lib/account/account-page`, every page under
- * `/account`). They forward into Settings > Profile like the old addresses
- * above, except for a viewer with no org, who has no landing to forward to
- * and gets the profile there as a page. So they render, and only the
- * session can tell which of the two a visit is.
+ * `/account`): the person's profile, a page in the 3.0 shell.
  */
 export const isAccountPath = (pathname: string): boolean =>
   /^\/account(?:\/|$)/.test(pathname);

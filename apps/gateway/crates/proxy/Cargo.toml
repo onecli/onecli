@@ -26,7 +26,6 @@ common = { path = "../common" }
 context = { path = "../context" }
 crypto = { path = "../crypto" }
 db = { path = "../db" }
-ee = { path = "../ee/ee" }
 inject = { path = "../inject" }
 policy = { path = "../policy" }
 policy-engine = { path = "../policy-engine" }
@@ -39,6 +38,7 @@ hyper-util = { workspace = true }
 percent-encoding = { workspace = true }
 reqwest = { workspace = true }
 ring = { workspace = true }
+zeroize = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -89,7 +89,7 @@ describe("query credentials in logs", () => {
 
       expect(res.status).toBe(502);
       expect(res.json()).toMatchObject({ error: "upstream_unreachable" });
-      await gw.waitForLog("request forwarding failed");
+      await gw.waitForLog("upstream send failed");
       const logs = gw.logs();
       expect(logs).toContain("/v1/models?limit=5");
       expect(logs).not.toContain(INJECTED_SECRET);
@@ -102,17 +102,16 @@ describe("query credentials in logs", () => {
       await cx.seed(QUERY_SECRET_WORLD);
       const gw = await cx.startGateway();
 
-      // Absolute-form proxying is the other lane: its forwarding error is
-      // logged by the server's connection handler instead of mitm.rs, which
-      // drops the client connection.
-      await expect(
-        throughProxy(gw.origin, {
-          url: `http://127.0.0.1:${String(await closedPort())}/v1/models?limit=5`,
-          token: cx.ids.agentToken,
-        }),
-      ).rejects.toThrow();
+      // Absolute-form proxying is the other lane, and it gets the same typed
+      // answer and the same redacted log line.
+      const res = await throughProxy(gw.origin, {
+        url: `http://127.0.0.1:${String(await closedPort())}/v1/models?limit=5`,
+        token: cx.ids.agentToken,
+      });
+      expect(res.status).toBe(502);
+      expect(res.body).toContain('"upstream_unreachable"');
 
-      await gw.waitForLog("connection error");
+      await gw.waitForLog("upstream send failed");
       const logs = gw.logs();
       expect(logs).toContain("/v1/models?limit=5");
       expect(logs).not.toContain(INJECTED_SECRET);

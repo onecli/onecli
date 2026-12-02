@@ -1,21 +1,27 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
-// This is the SELF-HOSTED upgrade path, which cloud never runs. CI runs the
-// suite with NEXT_PUBLIC_EDITION=cloud job-wide and edition reads resolve at
-// module load, so pin it before any import evaluates or the adoption would
-// refuse on its own first condition and every assertion here would be vacuous.
+// This upgrade path needs local sign-in. Install the public answers before
+// any import or adoption would refuse on its first condition, making every
+// assertion here vacuous.
 // The database URL is pinned here too, and for a subtler reason: this suite
 // imports the code under test statically, and that module reaches the Prisma
 // client at load — so setting DATABASE_URL in `beforeAll` would already be too
 // late. `vi.hoisted` runs before any import evaluates.
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+await vi.hoisted(async () => {
+  (await import("../testing/build-capabilities")).installTestCapabilities(
+    false,
+  );
   const proofUrl = process.env.POLICY_PROOF_DATABASE_URL;
   if (proofUrl) process.env.DATABASE_URL = proofUrl;
+  // The seeded old key is stored as its hash, which needs a pepper. Read at
+  // module load, so it is set here, before any import.
+  process.env.CREDENTIAL_PEPPER_SECRET =
+    "pg-proof-credential-pepper-0123456789ab";
 });
 
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { db } from "@onecli/db";
+import { seedOldKey } from "../testing/old-key.js";
 import { proofDatabaseUrl } from "../testing/pg-proof.js";
 import { adoptWithinTransaction, type TxClient } from "./legacy-adoption";
 import { createOnpremAuth } from "./better-auth";
@@ -30,14 +36,14 @@ import {
  *
  * The unit suite proves what adoption REFUSES to do; a mocked client can do
  * that honestly. What it cannot speak to is the half that decided the design:
- * `User` is referenced by more than thirty relations, several of them
+ * `User` is referenced by many relations, several of them
  * cascading, and the whole reason the legacy row survives rather than the
- * freshly created one is that deleting it would take an operator's agent
- * conversations with it. Only a real database can demonstrate that — and only
+ * freshly created one is that deleting it would take the operator's workspace
+ * access with it. Only a real database can demonstrate that — and only
  * a real database can tell us the locking SELECT is valid SQL.
  *
  * So this suite builds a deployment the way a pre-2.0 install actually looks —
- * organization, workspace, agent, API key, a conversation the operator owns —
+ * organization, workspace, agent, API key, the operator's workspace binding —
  * runs the adoption over it, and checks every one of those is still there
  * afterwards, under the operator's new identity, with the same user id.
  *
@@ -57,7 +63,7 @@ interface Seeded {
   workspaceId: string;
   agentId: string;
   apiKeyId: string;
-  conversationId: string;
+  workspaceAccessId: string;
   sessionToken: string;
   accountId: string;
 }
@@ -109,24 +115,22 @@ const seed = async (): Promise<Seeded> => {
       workspaceId: workspace.id,
       name: "Default Agent",
       identifier: "default",
-      accessToken: `aoc_${randomUUID()}`,
     },
   });
 
-  const apiKey = await db.apiKey.create({
-    data: {
-      workspaceId: workspace.id,
-      userId: legacy.id,
-      userEmail: LEGACY_LOCAL_EMAIL,
-      name: "CLI",
-      key: `oc_${randomUUID()}`,
-    },
+  // The operator's CLI key, as an old key is stored: a managing key row
+  // that holds its hash. Random, so no two runs share a hash.
+  const apiKeyId = await seedOldKey({
+    key: `oc_${randomBytes(32).toString("hex")}`,
+    userId: legacy.id,
+    organizationId: organization.id,
+    workspaceId: workspace.id,
   });
 
-  // The row that made "delete the legacy user" unacceptable: Conversation
-  // cascades on its owner, so the operator's threads would simply vanish.
-  const conversation = await db.conversation.create({
-    data: { agentId: agent.id, userId: legacy.id, direct: true },
+  // The row that made "delete the legacy user" unacceptable: the workspace
+  // binding cascades on its user, so the operator would lose their access.
+  const workspaceAccess = await db.workspaceAccess.create({
+    data: { workspaceId: workspace.id, userId: legacy.id, role: "owner" },
   });
 
   // ...and the account the identity layer creates when the operator registers.
@@ -161,8 +165,8 @@ const seed = async (): Promise<Seeded> => {
     organizationId: organization.id,
     workspaceId: workspace.id,
     agentId: agent.id,
-    apiKeyId: apiKey.id,
-    conversationId: conversation.id,
+    apiKeyId,
+    workspaceAccessId: workspaceAccess.id,
     sessionToken,
     accountId: account.id,
   };
@@ -197,19 +201,13 @@ const purge = async () => {
   });
   const orgIds = memberships.map((m) => m.organizationId);
 
-  await db.conversation.deleteMany({ where: { userId: { in: userIds } } });
+  await db.workspaceAccess.deleteMany({ where: { userId: { in: userIds } } });
   if (orgIds.length > 0) {
     const workspaces = await db.workspace.findMany({
       where: { organizationId: { in: orgIds } },
       select: { id: true },
     });
     const workspaceIds = workspaces.map((p) => p.id);
-    await db.conversation.deleteMany({
-      where: { agent: { workspaceId: { in: workspaceIds } } },
-    });
-    await db.apiKey.deleteMany({
-      where: { workspaceId: { in: workspaceIds } },
-    });
     await db.agent.deleteMany({ where: { workspaceId: { in: workspaceIds } } });
     await db.workspace.deleteMany({ where: { id: { in: workspaceIds } } });
     await db.organizationMember.deleteMany({
@@ -217,7 +215,6 @@ const purge = async () => {
     });
     await db.organization.deleteMany({ where: { id: { in: orgIds } } });
   }
-  await db.apiKey.deleteMany({ where: { userId: { in: userIds } } });
   await db.session.deleteMany({ where: { userId: { in: userIds } } });
   await db.account.deleteMany({ where: { userId: { in: userIds } } });
   await db.user.deleteMany({ where: { id: { in: userIds } } });
@@ -281,13 +278,21 @@ describe.skipIf(!PROOF_URL)(
       expect(
         await db.agent.findUnique({ where: { id: s.agentId } }),
       ).not.toBeNull();
+      // The old key is still the same person's, for the same workspace.
       expect(
-        await db.apiKey.findUnique({ where: { id: s.apiKeyId } }),
-      ).not.toBeNull();
+        await db.managingKey.findUnique({ where: { id: s.apiKeyId } }),
+      ).toMatchObject({
+        userId: s.legacyUserId,
+        organizationId: s.organizationId,
+        legacyWorkspaceId: s.workspaceId,
+        revokedAt: null,
+      });
       // The cascade that decided which row survives: had the legacy user been
       // deleted, this would be gone and nothing would have reported it.
       expect(
-        await db.conversation.findUnique({ where: { id: s.conversationId } }),
+        await db.workspaceAccess.findUnique({
+          where: { id: s.workspaceAccessId },
+        }),
       ).toMatchObject({ userId: s.legacyUserId });
     });
 
@@ -305,9 +310,6 @@ describe.skipIf(!PROOF_URL)(
         await db.organizationMember.findFirstOrThrow({
           where: { userId: s.legacyUserId },
         }),
-      ).toMatchObject({ userEmail: OPERATOR_EMAIL });
-      expect(
-        await db.apiKey.findUniqueOrThrow({ where: { id: s.apiKeyId } }),
       ).toMatchObject({ userEmail: OPERATOR_EMAIL });
       expect(
         await db.workspace.findUniqueOrThrow({ where: { id: s.workspaceId } }),

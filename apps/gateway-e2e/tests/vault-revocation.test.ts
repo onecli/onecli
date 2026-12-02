@@ -148,102 +148,12 @@ describe("vault revocation across gateway instances", () => {
     return { a, b };
   };
 
-  scenario("a re-pair through one gateway reaches the other", async (cx) => {
-    const stub = await startStubOnePassword();
-    try {
-      const upstream = await cx.upstreamTls();
-      await cx.seed({ withApiKey: true });
-      await seedOnePasswordSecret(cx);
-      const { a, b } = await twoGateways(cx, stub);
-      const throughB = () =>
-        throughMitm(b.origin, {
-          authority: upstream.authority,
-          path: "/v1/models",
-          token: cx.ids.agentToken,
-          caPath: b.caPath,
-        });
-
-      // 1. Pair through A; B loads the connection and injects with it.
-      expect(
-        (
-          await vaultCall(a.origin, cx.ids.apiKey, "POST", {
-            service_account_token: "token-one",
-          })
-        ).status,
-      ).toBe(200);
-      expect((await throughB()).status).toBe(200);
-      const [first] = await upstream.waitForRequests(1);
-      expect(first?.header(HEADER)).toBe(valueFor("token-one"));
-
-      // 2. Re-pair through A with a different token. B must stop using the
-      //    token it already loaded and inject with the new one.
-      expect(
-        (
-          await vaultCall(a.origin, cx.ids.apiKey, "POST", {
-            service_account_token: "token-two",
-          })
-        ).status,
-      ).toBe(200);
-      expect((await throughB()).status).toBe(200);
-      const seen = await upstream.waitForRequests(2);
-      expect(seen[1]?.header(HEADER)).toBe(valueFor("token-two"));
-    } finally {
-      await stub.close();
-    }
-  });
-
+  // The revocation rides the shared database alone, no Redis. A self-host
+  // without Redis runs in-memory stores, so each gateway's connect cache is
+  // its own: only the row-generation check can carry a disconnect across
+  // instances there.
   scenario(
-    "a disconnect through one gateway stops injection on the other",
-    async (cx) => {
-      const stub = await startStubOnePassword();
-      try {
-        const upstream = await cx.upstreamTls();
-        await cx.seed({ withApiKey: true });
-        await seedOnePasswordSecret(cx);
-        const { a, b } = await twoGateways(cx, stub);
-        const throughB = () =>
-          throughMitm(b.origin, {
-            authority: upstream.authority,
-            path: "/v1/models",
-            token: cx.ids.agentToken,
-            caPath: b.caPath,
-          });
-
-        expect(
-          (
-            await vaultCall(a.origin, cx.ids.apiKey, "POST", {
-              service_account_token: "token-one",
-            })
-          ).status,
-        ).toBe(200);
-        expect((await throughB()).status).toBe(200);
-        const [before] = await upstream.waitForRequests(1);
-        expect(before?.header(HEADER)).toBe(valueFor("token-one"));
-
-        // Disconnect through A. B still holds the session it loaded above;
-        // the revoked token must not reach the upstream through it.
-        expect(
-          (await vaultCall(a.origin, cx.ids.apiKey, "DELETE")).status,
-        ).toBe(200);
-        const resolvesAtDisconnect = stub.resolvedWith.length;
-
-        expect((await throughB()).status).toBe(200);
-        const seen = await upstream.waitForRequests(2);
-        expect(seen[1]?.header(HEADER)).toBe(undefined);
-        // And B never presented the revoked token to 1Password again.
-        expect(stub.resolvedWith.slice(resolvesAtDisconnect)).toEqual([]);
-      } finally {
-        await stub.close();
-      }
-    },
-  );
-
-  // The revocation rides the shared database alone — no Redis. An unlicensed
-  // self-host runs in-memory stores (HA is licensed), so each gateway's
-  // connect cache is its own; only the row-generation check can carry a
-  // disconnect across instances there.
-  scenario(
-    "a disconnect reaches the other gateway without Redis (unlicensed self-host)",
+    "a disconnect reaches the other gateway without Redis (in-memory self-host)",
     async (cx) => {
       const stub = await startStubOnePassword();
       try {
@@ -251,8 +161,7 @@ describe("vault revocation across gateway instances", () => {
         await cx.seed({ withApiKey: true });
         await seedOnePasswordSecret(cx);
         const { a, b } = await twoGateways(cx, stub, {
-          ENTERPRISE_ENABLED: "",
-          REDIS_HOST: "",
+          SHARED_STORE_URL: "",
         });
         const throughB = () =>
           throughMitm(b.origin, {

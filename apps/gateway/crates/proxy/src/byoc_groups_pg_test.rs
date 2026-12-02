@@ -18,17 +18,38 @@ fn client_id(row: Option<db::AppConfigRow>) -> Option<String> {
     row?.settings?.get("clientId")?.as_str().map(str::to_string)
 }
 
-async fn seed(pool: &PgPool) {
-    let org = format!("{P}org");
-    let (ws_a, ws_b) = (format!("{P}ws-a"), format!("{P}ws-b"));
+/// Removes every `gwgrp-` row, children first. Run before the seed, so a
+/// run that stopped half way does not block the next one, and again when the
+/// test ends, so the test leaves no row behind: the seeded `app_configs`
+/// rows hold a placeholder, not a sealed value, in `credentials`.
+async fn reset(pool: &PgPool) {
     for sql in [
         "DELETE FROM app_connections WHERE id LIKE 'gwgrp-%'",
         "DELETE FROM app_configs WHERE id LIKE 'gwgrp-%'",
-        "DELETE FROM workspaces WHERE id LIKE 'gwgrp-%'",
+        "DELETE FROM vaults WHERE id LIKE 'gwgrp-%'",
         "DELETE FROM organizations WHERE id LIKE 'gwgrp-%'",
     ] {
         sqlx::query(sql).execute(pool).await.unwrap();
     }
+}
+
+/// How many `gwgrp-` rows the four seeded tables hold together.
+async fn seeded_rows(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM app_connections WHERE id LIKE 'gwgrp-%')
+              + (SELECT count(*) FROM app_configs WHERE id LIKE 'gwgrp-%')
+              + (SELECT count(*) FROM vaults WHERE id LIKE 'gwgrp-%')
+              + (SELECT count(*) FROM organizations WHERE id LIKE 'gwgrp-%')",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn seed(pool: &PgPool) {
+    let org = format!("{P}org");
+    let (ws_a, ws_b) = (format!("{P}ws-a"), format!("{P}ws-b"));
+    reset(pool).await;
     sqlx::query(
         "INSERT INTO organizations (id, name, slug, updated_at) VALUES ($1, $1, $1, now())",
     )
@@ -38,7 +59,7 @@ async fn seed(pool: &PgPool) {
     .unwrap();
     for ws in [&ws_a, &ws_b] {
         sqlx::query(
-            "INSERT INTO workspaces (id, name, organization_id, updated_at) VALUES ($1, $1, $2, now())",
+            "INSERT INTO vaults (id, name, organization_id, updated_at) VALUES ($1, $1, $2, now())",
         )
         .bind(ws)
         .bind(&org)
@@ -92,7 +113,7 @@ async fn seed(pool: &PgPool) {
         ),
     ] {
         sqlx::query(
-            "INSERT INTO app_configs (id, scope, workspace_id, organization_id, provider, enabled, settings, credentials, updated_at)
+            "INSERT INTO app_configs (id, scope, vault_id, organization_id, provider, enabled, settings, credentials, updated_at)
              VALUES ($1, $2, $3, $4, $5, true, $6, 'enc', now())",
         )
         .bind(id)
@@ -110,7 +131,7 @@ async fn seed(pool: &PgPool) {
         ("gwgrp-conn-gmail-bad", "gmail", "gwgrp-org-atl"),
     ] {
         sqlx::query(
-            "INSERT INTO app_connections (id, provider, scope, workspace_id, app_config_id, status, updated_at)
+            "INSERT INTO app_connections (id, provider, scope, vault_id, app_config_id, status, updated_at)
              VALUES ($1, $2, 'workspace', $3, $4, 'connected', now())",
         )
         .bind(id)
@@ -131,6 +152,8 @@ async fn byoc_groups_pg() {
         return;
     };
     seed(&pool).await;
+    // 1 organization, 2 workspaces, 4 configs, 2 connections.
+    assert_eq!(seeded_rows(&pool).await, 9);
     let org = format!("{P}org");
 
     // Org Google client serves any Google app.
@@ -202,4 +225,8 @@ async fn byoc_groups_pg() {
         ),
         None
     );
+
+    // Leave nothing behind.
+    reset(&pool).await;
+    assert_eq!(seeded_rows(&pool).await, 0);
 }

@@ -12,7 +12,7 @@
 //!
 //! - **the token**: no token, no tunnel, the same 407 as every CONNECT;
 //! - **host-level policy**: a block rule, an approval requirement, a rate
-//!   limit or an app-availability denial on the host refuses the CONNECT
+//!   limit or an app the agent cannot reach on the host refuses the CONNECT
 //!   (there is no later request to hold or answer, so approval is a refusal);
 //! - **the destination guard**: the host is resolved and judged *before* the
 //!   200, so a private address is a 403 and never a dial;
@@ -27,7 +27,7 @@
 //! The deny-by-default posture gates only credentialed traffic
 //! (`enforce_deny`), and a tunnel injects nothing, so it is never
 //! deny-defaulted, exactly as an un-injected MITM request is not. And the
-//! per-request guards (granular resource scope, budgets, the free-plan quota)
+//! per-request guards (the request scope, the call limit)
 //! govern credentialed requests; with none here they have nothing to govern.
 
 use std::time::Duration;
@@ -65,13 +65,16 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// returned; [`refusal_response`] renders it.
 pub enum Refusal {
     /// Policy answered: a block, a rate limit, an approval requirement, or
-    /// an app-availability denial. Carries the response those lanes give.
+    /// an app the agent cannot reach. Carries the response those lanes give.
     /// Boxed, as `materialize_injections` boxes its response: the `Err` arm
     /// must not dwarf the `Ok(TcpStream)` the hot path returns
     /// (`clippy::result_large_err`).
     Policy(Box<Response<ForwardResponseBody>>),
     /// The destination guard refused the host.
     Destination { host: String },
+    /// The name lookup for the host did not answer in time. Refused, never
+    /// dialed: told apart from [`Self::Unreachable`] so the client learns it.
+    LookupTimedOut { host: String },
     /// The host resolved to a permitted address that could not be dialed.
     Unreachable,
 }
@@ -86,15 +89,17 @@ pub async fn open(
     proxy_ctx: &ProxyContext,
     host: &str,
     policy_rules_v2: &db::PolicyV2Rules,
-    available_apps: &db::AvailableApps,
+    reachable_apps: &db::ReachableApps,
     cache: &dyn CacheStore,
 ) -> Result<TcpStream, Refusal> {
     let (hostname, port) = egress::split_authority(host, 443);
     let start = std::time::Instant::now();
 
-    // The app-availability gate (step 7): a restricted workspace reaches
+    // The reachable-apps gate: a restricted workspace reaches
     // only the providers it was granted, on any lane.
-    if let Some(provider) = ee::principals::app_availability_block(hostname, PATH, available_apps) {
+    if let Some(provider) =
+        context::hooks::app_access().refused_provider(hostname, PATH, reachable_apps)
+    {
         warn!(host = %hostname, provider = %provider, "tunnel refused: app unavailable to workspace");
         record_refusal(
             proxy_ctx,
@@ -106,9 +111,9 @@ pub async fn open(
             None,
             start,
         );
-        return Err(Refusal::Policy(Box::new(ee::response::app_unavailable(
-            &provider, METHOD, PATH, hostname,
-        ))));
+        return Err(Refusal::Policy(Box::new(
+            context::hooks::app_access().refusal(&provider, METHOD, PATH, hostname),
+        )));
     }
 
     // The same first-match engine as every request, asked about the host.
@@ -124,6 +129,7 @@ pub async fn open(
         false,
         policy::is_llm_host(host),
         None,
+        &[],
         cache,
         policy_rules_v2,
     )
@@ -193,12 +199,21 @@ pub async fn open(
     match tokio::time::timeout(DIAL_TIMEOUT, egress::connect_tcp(hostname, port)).await {
         Ok(Ok(stream)) => Ok(stream),
         Ok(Err(e)) => {
-            if let Some(refusal) = egress::find_refusal_anyhow(&e) {
-                warn!(host = %hostname, "egress guard: refused non-public tunnel destination");
-                hooks::record_destination_refused(proxy_ctx, host, METHOD, PATH);
-                return Err(Refusal::Destination {
-                    host: refusal.host.clone(),
-                });
+            match egress::find_guard_refusal_anyhow(&e) {
+                Some(refusal @ egress::GuardRefusal::NotAllowed(_)) => {
+                    warn!(host = %hostname, "egress guard: refused non-public tunnel destination");
+                    hooks::record_destination_refused(proxy_ctx, host, METHOD, PATH, &refusal);
+                    return Err(Refusal::Destination {
+                        host: refusal.host().to_string(),
+                    });
+                }
+                Some(refusal @ egress::GuardRefusal::LookupTimedOut(_)) => {
+                    hooks::record_destination_refused(proxy_ctx, host, METHOD, PATH, &refusal);
+                    return Err(Refusal::LookupTimedOut {
+                        host: refusal.host().to_string(),
+                    });
+                }
+                None => {}
             }
             warn!(host = %hostname, port, error = %e, "tunnel: upstream dial failed");
             Err(Refusal::Unreachable)
@@ -218,6 +233,10 @@ pub fn refusal_response(refusal: Refusal) -> Response<axum::body::Body> {
         Refusal::Policy(resp) => resp.map(axum::body::Body::new),
         Refusal::Destination { host } => {
             let resp: Response<ForwardResponseBody> = response::destination_not_allowed(&host);
+            resp.map(axum::body::Body::new)
+        }
+        Refusal::LookupTimedOut { host } => {
+            let resp: Response<ForwardResponseBody> = response::destination_lookup_timeout(&host);
             resp.map(axum::body::Body::new)
         }
         Refusal::Unreachable => response::bad_gateway(),
@@ -290,7 +309,7 @@ pub async fn serve(
         bytes_up: meter.to_server(),
         bytes_down: meter.to_client(),
     });
-    telemetry::on_request(meta.into_event(None));
+    telemetry::on_request(meta.into_event());
 }
 
 /// The row for a tunnel refused before anything was dialed.
@@ -314,11 +333,78 @@ fn record_refusal(
     };
     meta.decision = Some(decision);
     meta.matched_rule = matched_rule;
-    telemetry::on_request(meta.into_event(None));
+    telemetry::on_request(meta.into_event());
 }
 
 /// Saturating: a tunnel can outlive u32 milliseconds (49 days), and a
 /// wrapped latency would be a lie in the row.
 fn elapsed_ms(start: std::time::Instant) -> u32 {
     u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use http_body_util::BodyExt;
+
+    /// The plain dial path (no environment proxy), end to end through this
+    /// lane: a resolver that never answers refuses the tunnel with a 504 and
+    /// its own code, at the lookup's limit and not at the longer dial bound,
+    /// so the client is not told the host is unreachable.
+    ///
+    /// The clock is paused: the limit passes without a real wait. No network:
+    /// the name's lookup is replaced before the resolver is asked.
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_that_never_answers_refuses_the_tunnel_with_a_504() {
+        // A whole identity: a request with a missing part is blocked before
+        // any dial, and this test is about the dial.
+        let ctx = ProxyContext {
+            workspace_id: Some("ws_1".into()),
+            organization_id: Some("org_1".into()),
+            agent_id: Some("agent_1".into()),
+            agent_name: None,
+            agent_identifier: None,
+            agent_token: "test-token".to_string(),
+            vault_id: None,
+        };
+        let cache = cache::in_memory();
+        let host = format!("{}:443", egress::NEVER_ANSWERS);
+
+        let asked = tokio::time::Instant::now();
+        let opened = tokio::time::timeout(
+            DIAL_TIMEOUT * 4,
+            open(
+                &ctx,
+                &host,
+                &db::PolicyV2Rules::default(),
+                &db::ReachableApps::default(),
+                &*cache,
+            ),
+        )
+        .await
+        .expect("the dial has no time limit");
+        assert_eq!(asked.elapsed(), egress::LOOKUP_TIMEOUT);
+
+        let refusal = match opened {
+            Ok(_) => panic!("a host whose lookup never answered was dialed"),
+            Err(refusal) => refusal,
+        };
+        assert!(
+            matches!(&refusal, Refusal::LookupTimedOut { host } if host == egress::NEVER_ANSWERS),
+            "expected the lookup's own refusal",
+        );
+
+        let response = refusal_response(refusal);
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("collect body")
+            .to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON body");
+        assert_eq!(body["error"], "destination_lookup_timeout");
+        assert_eq!(body["host"], egress::NEVER_ANSWERS);
+    }
 }

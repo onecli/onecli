@@ -1,9 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-// Force the self-hosted branch (IS_CLOUD false) regardless of the ambient edition.
-vi.mock("./env", () => ({
-  IS_CLOUD: false,
-}));
+// Force the unpinned branch (the public build's answer) regardless of the
+// ambient edition.
+vi.mock("./build-capabilities", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./build-capabilities")>();
+  return {
+    ...actual,
+    buildCapability: (name: "pinnedSelfOrigin") =>
+      name === "pinnedSelfOrigin" ? false : actual.buildCapability(name),
+  };
+});
 
 // Pin the boot-time self URL so the last-resort fallback is distinguishable
 // from every env-derived answer.

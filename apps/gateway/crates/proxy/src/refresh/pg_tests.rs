@@ -154,6 +154,7 @@ async fn instance(lock_wait: Duration) -> PolicyEngine {
 struct World {
     pool: PgPool,
     tag: String,
+    org_id: String,
     connection_id: String,
     workspace_id: String,
 }
@@ -176,7 +177,7 @@ impl World {
         .await
         .expect("seed org");
         sqlx::query(
-            "INSERT INTO workspaces (id, organization_id, created_at, updated_at) VALUES ($1, $2, now(), now())",
+            "INSERT INTO vaults (id, organization_id, created_at, updated_at) VALUES ($1, $2, now(), now())",
         )
         .bind(&workspace_id)
         .bind(&org_id)
@@ -186,11 +187,14 @@ impl World {
 
         let client_secret = engine
             .crypto
-            .encrypt(&json!({ "clientSecret": "test-secret" }).to_string())
+            .encrypt(
+                &json!({ "clientSecret": "test-secret" }).to_string(),
+                &crypto::owners::APP_CONFIG_CREDENTIALS.owner(&org_id, &config_id),
+            )
             .await
             .expect("encrypt client secret");
         sqlx::query(
-            "INSERT INTO app_configs (id, workspace_id, provider, enabled, credentials, settings, scope, updated_at)
+            "INSERT INTO app_configs (id, vault_id, provider, enabled, credentials, settings, scope, updated_at)
              VALUES ($1, $2, 'gitlab', true, $3, $4, 'workspace', now())",
         )
         .bind(&config_id)
@@ -211,11 +215,12 @@ impl World {
                     "scope": "api",
                 })
                 .to_string(),
+                &crypto::owners::APP_CONNECTION_CREDENTIALS.owner(&org_id, &connection_id),
             )
             .await
             .expect("encrypt credentials");
         sqlx::query(
-            "INSERT INTO app_connections (id, workspace_id, provider, status, credentials, scope, app_config_id, updated_at)
+            "INSERT INTO app_connections (id, vault_id, provider, status, credentials, scope, app_config_id, updated_at)
              VALUES ($1, $2, 'gitlab', 'connected', $3, 'workspace', $4, now())",
         )
         .bind(&connection_id)
@@ -229,9 +234,16 @@ impl World {
         Self {
             pool,
             tag,
+            org_id,
             connection_id,
             workspace_id,
         }
+    }
+
+    /// The owner of the connection's stored credentials: the row itself, in
+    /// its organization. A value sealed for any other owner does not open.
+    fn owner(&self) -> crypto::CiphertextOwner<'_> {
+        crypto::owners::APP_CONNECTION_CREDENTIALS.owner(&self.org_id, &self.connection_id)
     }
 
     async fn stored(&self, engine: &PolicyEngine) -> Option<Value> {
@@ -242,8 +254,12 @@ impl World {
                 .await
                 .expect("read connection");
         let ciphertext = row.flatten()?;
-        let json = engine.crypto.decrypt(&ciphertext).await.expect("decrypt");
-        Some(serde_json::from_str(&json).expect("credentials json"))
+        let json = engine
+            .crypto
+            .decrypt(&ciphertext, &self.owner())
+            .await
+            .expect("decrypt");
+        Some(serde_json::from_str(json.expose()).expect("credentials json"))
     }
 
     /// Whether the row carries the needs-reconnect flag.
@@ -262,7 +278,7 @@ impl World {
     async fn reconnect(&self, engine: &PolicyEngine, creds: &Value) {
         let ciphertext = engine
             .crypto
-            .encrypt(&creds.to_string())
+            .encrypt(&creds.to_string(), &self.owner())
             .await
             .expect("encrypt");
         sqlx::query(
@@ -303,9 +319,12 @@ impl Drop for World {
                 return;
             };
             for sql in [
+                "DELETE FROM audit_logs WHERE organization_id LIKE $1",
+                "DELETE FROM organization_members WHERE organization_id LIKE $1",
+                "DELETE FROM users WHERE id LIKE $1",
                 "DELETE FROM app_connections WHERE id LIKE $1",
                 "DELETE FROM app_configs WHERE id LIKE $1",
-                "DELETE FROM workspaces WHERE id LIKE $1",
+                "DELETE FROM vaults WHERE id LIKE $1",
                 "DELETE FROM organizations WHERE id LIKE $1",
             ] {
                 let _ = sqlx::query(sql).bind(&like).execute(&mut conn).await;
@@ -397,6 +416,109 @@ async fn concurrent_refreshes_across_instances_spend_the_token_once() {
     assert!(stored["expires_at"].as_i64().expect("expiry") > super::now_secs());
 }
 
+/// A refresh's write-back is audited by the gateway itself, in the same
+/// statement: one `rotate` row with actor kind `service` and service actor
+/// `gateway`, user columns on the organization's owner (never another
+/// member), and `rotated_at` moved. A write that misses writes no row.
+#[tokio::test]
+async fn a_refresh_write_back_is_audited_as_the_gateway() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let a = instance(Duration::from_secs(20)).await;
+    let provider = Provider::with_live("rt-0");
+    let cfg = config(serve(Arc::clone(&provider)).await);
+    let world = World::seed(pool, &a).await;
+    let owner = format!("{}-owner", world.tag);
+    let member = format!("{}-member", world.tag);
+    for (user, role, at) in [
+        (&member, "member", "2020-01-01"),
+        (&owner, "owner", "2021-01-01"),
+    ] {
+        sqlx::query(
+            "INSERT INTO users (id, email, external_auth_id, created_at, updated_at) VALUES ($1, $1, $1, now(), now())",
+        )
+        .bind(user)
+        .execute(&world.pool)
+        .await
+        .expect("seed user");
+        sqlx::query(
+            "INSERT INTO organization_members (organization_id, user_id, user_email, role, created_at)
+             VALUES ($1, $2, $2, $3, $4::timestamp)",
+        )
+        .bind(&world.org_id)
+        .bind(user)
+        .bind(role)
+        .bind(at)
+        .execute(&world.pool)
+        .await
+        .expect("seed member");
+    }
+    sqlx::query("UPDATE app_connections SET rotated_at = now() - interval '30 days' WHERE id = $1")
+        .bind(&world.connection_id)
+        .execute(&world.pool)
+        .await
+        .expect("age rotation");
+
+    assert_eq!(
+        token(&refresh_oauth_token(&a, world.refresh(cfg)).await),
+        Some("at-1")
+    );
+
+    type Row = (
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+        Value,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT action, service, actor_kind, service_actor, user_id, vault_id, metadata
+         FROM audit_logs WHERE organization_id = $1",
+    )
+    .bind(&world.org_id)
+    .fetch_all(&world.pool)
+    .await
+    .expect("read audit");
+    let (recent,): (bool,) = sqlx::query_as(
+        "SELECT rotated_at > now() - interval '1 minute' FROM app_connections WHERE id = $1",
+    )
+    .bind(&world.connection_id)
+    .fetch_one(&world.pool)
+    .await
+    .expect("read rotated_at");
+
+    assert_eq!(rows.len(), 1, "one row for one write-back");
+    let (action, service, kind, actor, user, workspace, metadata) = &rows[0];
+    assert_eq!(action, "rotate");
+    assert_eq!(service, "app-connection");
+    assert_eq!(kind, "service");
+    assert_eq!(actor.as_deref(), Some("gateway"));
+    assert_eq!(
+        user, &owner,
+        "the owner fills the required column, never another member"
+    );
+    assert_eq!(workspace.as_deref(), Some(world.workspace_id.as_str()));
+    assert_eq!(metadata, &json!({ "itemId": world.connection_id }));
+    assert!(recent, "rotated_at moved");
+
+    // A compare-and-set that misses writes nothing, and no row.
+    let landed =
+        db::replace_app_connection_credentials(&world.pool, &world.connection_id, "stale", "x")
+            .await
+            .expect("miss");
+    assert!(!landed);
+    let (count,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM audit_logs WHERE organization_id = $1")
+            .bind(&world.org_id)
+            .fetch_one(&world.pool)
+            .await
+            .expect("count");
+    assert_eq!(count, 1);
+}
+
 /// The next expiry spends the token the previous refresh stored. This proves
 /// the rotation chain continues instead of replaying a dead token.
 #[tokio::test]
@@ -418,7 +540,7 @@ async fn a_later_expiry_spends_the_rotated_token() {
     stored["expires_at"] = json!(1);
     let ciphertext = a
         .crypto
-        .encrypt(&stored.to_string())
+        .encrypt(&stored.to_string(), &world.owner())
         .await
         .expect("encrypt");
     sqlx::query("UPDATE app_connections SET credentials = $1 WHERE id = $2")
@@ -459,6 +581,7 @@ async fn a_reconnect_during_a_refresh_is_never_overwritten() {
             .encrypt(
                 &json!({ "access_token": "user-at", "refresh_token": "user-rt", "expires_at": 4_102_444_800_i64 })
                     .to_string(),
+                &world.owner(),
             )
             .await
             .expect("encrypt");
@@ -536,6 +659,7 @@ async fn a_token_refreshed_elsewhere_is_reused_without_a_provider_call() {
         .encrypt(
             &json!({ "access_token": "elsewhere", "refresh_token": "rt-9", "expires_at": 4_102_444_800_i64 })
                 .to_string(),
+            &world.owner(),
         )
         .await
         .expect("encrypt");
@@ -770,10 +894,14 @@ async fn a_flagged_connection_resolves_to_needs_reconnect_without_caching() {
         id: world.connection_id.clone(),
         provider: "gitlab".to_string(),
         scope: "workspace".to_string(),
+        // The organization the seeded row belongs to: its credentials are
+        // sealed for it and open for no other.
+        owner_org_id: world.org_id.clone(),
         credentials,
         label: Some("jo@acme.test".to_string()),
         metadata: None,
-        session_policy: None,
+        access_limit: None,
+        ..Default::default()
     };
     let cache = cache::in_memory();
 
@@ -975,6 +1103,7 @@ async fn a_stored_remint_clears_the_needs_reconnect_flag() {
     super::persist(
         &a.crypto,
         &a.pool,
+        &world.org_id,
         &world.connection_id,
         "gitlab",
         &read,

@@ -29,6 +29,8 @@ pub fn parse_jwt_exp(token: &str) -> Option<i64> {
 /// `pub(crate)` so the policy engine reuses the exact host matcher for its
 /// network targets. Behavior is unchanged.
 pub fn host_matches(request_host: &str, pattern: &str) -> bool {
+    // An IPv6 rule host may be stored bracketed; the request host is bare.
+    let pattern = unbracket(pattern);
     // TWO REGIMES, split on wildcard count.
     //
     // A pattern with 0 or 1 `*` takes the original path below, byte for byte.
@@ -130,9 +132,37 @@ fn label_matches(host_label: &str, pattern_label: &str) -> bool {
     }
 }
 
-/// Strip port from a `host:port` string, returning just the hostname.
+/// The host and port an authority names (`host`, `host:port`, `[v6]:port`).
+///
+/// Bracket-aware: `[::1]:443` is the IPv6 loopback on 443, and the host comes
+/// back with its brackets, `[::1]`. A bare IPv6 address has colons but no
+/// brackets, so no port can be told apart from its last group and none is
+/// taken. `default_port` when none is named, or when the named one does not
+/// parse.
+#[must_use]
+pub fn split_authority(authority: &str, default_port: u16) -> (&str, u16) {
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if host.ends_with(']') || !host.contains(':') => {
+            (host, port.parse().ok())
+        }
+        _ => (authority, None),
+    };
+    (host, port.unwrap_or(default_port))
+}
+
+/// The bare hostname of a `host[:port]` authority: no port, no brackets.
+/// `[::1]:443` is `::1`, so an IPv6 literal parses as an `IpAddr` and a leaf
+/// certificate for it carries an IP SAN.
+#[must_use]
 pub fn strip_port(host: &str) -> &str {
-    host.split(':').next().unwrap_or(host)
+    unbracket(split_authority(host, 0).0)
+}
+
+/// `[v6]` without its brackets. Anything else is returned as is.
+fn unbracket(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 #[cfg(test)]
@@ -141,9 +171,15 @@ mod tests {
 
     #[test]
     fn parse_jwt_exp_extracts_expiry() {
-        // JWT with payload {"exp": 1700000000}
-        let token = "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjE3MDAwMDAwMDB9.signature";
-        assert_eq!(parse_jwt_exp(token), Some(1700000000));
+        // A JWT with payload {"exp":1700000000}, built here so no literal
+        // token sits in the source.
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let token = format!(
+            "{}.{}.signature",
+            b64.encode(r#"{"alg":"HS256"}"#),
+            b64.encode(r#"{"exp":1700000000}"#)
+        );
+        assert_eq!(parse_jwt_exp(&token), Some(1700000000));
     }
 
     #[test]
@@ -400,11 +436,38 @@ mod tests {
     }
 
     #[test]
-    fn strip_port_handles_ipv6_no_brackets() {
-        // IPv6 with port typically uses brackets, but strip_port just splits on ':'
-        // For bracket-wrapped IPv6 like [::1]:443, it returns "[" — this is acceptable
-        // since hyper always sends host:port format for CONNECT
-        assert_eq!(strip_port("[::1]:443"), "[");
+    fn strip_port_handles_ipv6() {
+        assert_eq!(strip_port("[::1]:443"), "::1");
+        assert_eq!(strip_port("[::1]"), "::1");
+        assert_eq!(strip_port("[2001:db8::1]:8443"), "2001:db8::1");
+        // Unbracketed: the last group is never taken for a port.
+        assert_eq!(strip_port("::1"), "::1");
+        assert_eq!(strip_port("2001:db8::1"), "2001:db8::1");
+        assert!(strip_port("[::1]:443").parse::<std::net::IpAddr>().is_ok());
+    }
+
+    #[test]
+    fn split_authority_keeps_a_bracketed_ipv6_literal_whole() {
+        assert_eq!(split_authority("[::1]:443", 80), ("[::1]", 443));
+        assert_eq!(split_authority("[::1]", 443), ("[::1]", 443));
+        assert_eq!(split_authority("::1", 443), ("::1", 443));
+        assert_eq!(
+            split_authority("example.com:nope", 443),
+            ("example.com", 443)
+        );
+        assert_eq!(split_authority("10.0.0.5:80", 443), ("10.0.0.5", 80));
+    }
+
+    /// A rule host may be stored with or without brackets; the request host
+    /// arrives bare (`strip_port`), and both spellings match it.
+    #[test]
+    fn host_matches_an_ipv6_rule_host_either_way() {
+        let host = strip_port("[::1]:443");
+        assert!(host_matches(host, "::1"));
+        assert!(host_matches(host, "[::1]"));
+        assert!(host_matches(host, "[::1]".to_ascii_uppercase().as_str()));
+        assert!(!host_matches(host, "[::2]"));
+        assert!(!host_matches("::1", "["));
     }
 
     #[test]

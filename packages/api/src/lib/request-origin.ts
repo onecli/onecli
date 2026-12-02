@@ -1,4 +1,4 @@
-import { IS_CLOUD } from "./env";
+import { buildCapability } from "./build-capabilities";
 import { getSelfUrl } from "../providers/self-url";
 import {
   configuredApiUrl,
@@ -28,7 +28,7 @@ const headerOrigin = (request: Request): string | undefined =>
   );
 
 export const getRequestOrigin = (request: Request): string => {
-  if (IS_CLOUD) return getSelfUrl();
+  if (buildCapability("pinnedSelfOrigin")) return getSelfUrl();
 
   return headerOrigin(request) ?? getSelfUrl();
 };
@@ -50,7 +50,7 @@ export const getRequestOrigin = (request: Request): string => {
  * identically, or the exchange fails; they do by both calling this.
  */
 export const getApiCallbackOrigin = (request: Request): string => {
-  if (IS_CLOUD) return getSelfUrl();
+  if (buildCapability("pinnedSelfOrigin")) return getSelfUrl();
 
   return configuredApiUrl() ?? headerOrigin(request) ?? getSelfUrl();
 };

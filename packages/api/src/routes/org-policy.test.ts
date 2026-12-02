@@ -10,67 +10,93 @@ import type { ApiEnv } from "../types";
 // Editing is gated off by default during the cutover; enable it for these
 // mutation tests (the gate itself is covered separately).
 
-const ORG_KEY = "oc_org_test-key";
-
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "cloud";
+// The key is made in the hoisted block: this file imports the app at the
+// top, so the stand-in database is built before any plain `const` is set.
+const ORG_KEY = await vi.hoisted(async () => {
+  const { installTestCapabilities } =
+    await import("../testing/build-capabilities");
+  installTestCapabilities(true);
   process.env.SECRET_ENCRYPTION_KEY = "test-secret";
   process.env.OAUTH_STATE_SECRET = "test-secret";
+  // A key is found by its hash, and a hash needs the pepper. A test
+  // value, in parts so the file holds no key-shaped literal.
+  process.env.CREDENTIAL_PEPPER_SECRET = [
+    "unit-credential-pepper",
+    "0123456789abcdef",
+  ].join("-");
+  const { oldKeyToken } = await import("../testing/old-key");
+  return oldKeyToken("41", "organization");
 });
 
 const store = vi.hoisted(() => ({
   members: [] as { organizationId: string; userId: string; role: string }[],
   throwOnCreate: null as null | "FORBIDDEN" | "UNPROCESSABLE",
   throwOnReorder: null as null | "CONFLICT",
+  throwOnUpdate: null as null | "CONFLICT",
   throwOnGet: null as null | "NOT_FOUND",
 }));
 
-vi.mock("@onecli/db", () => ({
-  Prisma: {},
-  db: {
-    apiKey: {
-      findUnique: async ({ where }: { where: { key: string } }) =>
-        where.key === ORG_KEY
-          ? { userId: "user-1", organizationId: "org-1", scope: "organization" }
-          : null,
-      findMany: async () => [], // withAudit's gateway flush enumerates keys
-    },
-    user: {
-      findUnique: async () => ({ email: "admin@example.com" }),
-    },
-    organizationMember: {
-      findUnique: async ({
-        where,
-      }: {
-        where: {
-          organizationId_userId: { organizationId: string; userId: string };
-        };
-      }) => {
-        const { organizationId, userId } = where.organizationId_userId;
-        return (
-          store.members.find(
-            (m) => m.organizationId === organizationId && m.userId === userId,
-          ) ?? null
-        );
+vi.mock("@onecli/db", async () => {
+  const { auditRawAsCreate, mockTransaction } =
+    await import("../testing/audit-raw-mock");
+  const { mockedOldKeys } = await import("../testing/old-key-mock");
+  const mock = {
+    Prisma: {},
+    db: {
+      managingKey: mockedOldKeys([
+        {
+          key: ORG_KEY,
+          userId: "user-1",
+          organizationId: "org-1",
+          workspaceId: null,
+        },
+      ]),
+      user: {
+        findUnique: async () => ({ email: "admin@example.com" }),
       },
+      organizationMember: {
+        // Sign-in asks whether the key's person is still an active member.
+        findFirst: async ({
+          where,
+        }: {
+          where: { organizationId: string; userId: string };
+        }) => {
+          const member = store.members.find(
+            (m) =>
+              m.organizationId === where.organizationId &&
+              m.userId === where.userId,
+          );
+          return member ? { userId: member.userId } : null;
+        },
+        findUnique: async ({
+          where,
+        }: {
+          where: {
+            organizationId_userId: { organizationId: string; userId: string };
+          };
+        }) => {
+          const { organizationId, userId } = where.organizationId_userId;
+          return (
+            store.members.find(
+              (m) => m.organizationId === organizationId && m.userId === userId,
+            ) ?? null
+          );
+        },
+      },
+      auditLog: { create: async () => ({}) },
     },
-    auditLog: { create: async () => ({}) },
-  },
-}));
+  };
+  const db = (mock as { db: Record<string, unknown> }).db;
+  db.$executeRaw ??= auditRawAsCreate(async () => ({}));
+  db.$transaction ??= mockTransaction(() => db);
+  return mock;
+});
 
 const calls = vi.hoisted(() => ({
   create: 0,
   reorder: 0,
   publish: 0,
   del: 0,
-  homeBumps: [] as unknown[],
-}));
-
-// The route refreshes agent homes after every write (a write publishes).
-vi.mock("../services/home-sync-service", () => ({
-  bumpHomeForScope: async (scope: unknown) => {
-    calls.homeBumps.push(scope);
-  },
 }));
 
 vi.mock("../services/policy-service", async () => {
@@ -106,7 +132,14 @@ vi.mock("../services/policy-service", async () => {
       calls.create += 1;
       return rule;
     },
-    updatePolicyRule: async () => rule,
+    updatePolicyRule: async () => {
+      if (store.throwOnUpdate)
+        throw new ServiceError(
+          store.throwOnUpdate,
+          "Edit this rule in its vault.",
+        );
+      return rule;
+    },
     deletePolicyRule: async () => {
       calls.del += 1;
     },
@@ -131,7 +164,7 @@ vi.mock("../services/policy-service", async () => {
 });
 
 import { createApiApp } from "../app";
-import { getUserRole } from "../ee/services/authorization-service";
+import { membershipAccessCheck } from "../testing/membership-access-check";
 
 const nullSession = { getSession: async () => null };
 
@@ -139,7 +172,7 @@ let app: Hono<ApiEnv>;
 beforeAll(() => {
   // `/org/policy` is mounted by the shared block in `createApiApp` since the
   // licensing split; mounting it again here would run its admin middleware twice.
-  app = createApiApp(nullSession, { roleResolver: { getUserRole } });
+  app = createApiApp(nullSession, { accessCheck: membershipAccessCheck });
 });
 
 const authed = { headers: { Authorization: `Bearer ${ORG_KEY}` } };
@@ -156,12 +189,12 @@ beforeEach(() => {
   ];
   store.throwOnCreate = null;
   store.throwOnReorder = null;
+  store.throwOnUpdate = null;
   store.throwOnGet = null;
   calls.create = 0;
   calls.reorder = 0;
   calls.publish = 0;
   calls.del = 0;
-  calls.homeBumps = [];
 });
 
 const validRule = {
@@ -303,6 +336,32 @@ describe("PUT /rules/order", () => {
   });
 });
 
+describe("editing a rule", () => {
+  const patch = (body: object) =>
+    app.request("/v1/org/policy/rules/r1", {
+      ...authed,
+      method: "PATCH",
+      body: JSON.stringify(body),
+    });
+
+  it("updates a rule (200)", async () => {
+    const res = await patch({ name: "renamed" });
+    expect(res.status).toBe(200);
+  });
+
+  it("409s an edit the service refuses for a rule naming a vault, with the one error shape", async () => {
+    store.throwOnUpdate = "CONFLICT";
+    const res = await patch({ identities: [] });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({
+      error: {
+        message: "Edit this rule in its vault.",
+        type: "invalid_request_error",
+      },
+    });
+  });
+});
+
 describe("default + publish", () => {
   it("gets the default rule", async () => {
     const res = await app.request("/v1/org/policy/default", authed);
@@ -317,8 +376,6 @@ describe("default + publish", () => {
       body: JSON.stringify({ action: "block" }),
     });
     expect(res.status).toBe(200);
-    // Enforced immediately, so the org's agent homes are refreshed.
-    expect(calls.homeBumps).toEqual([{ organizationId: "org-1" }]);
   });
 
   it("422s an invalid default action", async () => {

@@ -128,7 +128,6 @@ describe("posthog region detection", () => {
     );
     await expect(resolveMetadata({ apiKey: "phx_scoped" })).resolves.toEqual({
       region: "us",
-      name: "API Key",
     });
   });
 

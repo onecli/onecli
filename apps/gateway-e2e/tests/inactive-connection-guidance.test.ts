@@ -74,12 +74,12 @@ const requestThroughProvider = async (
 
 describe("an app account that is off for the agent (wire-level)", () => {
   scenario(
-    "an organization's account that is off for the agent is offered as a switch, connecting another as the alternative",
+    "a vault account that is off for the agent is offered as a switch, connecting another as the alternative",
     async (cx) => {
       const { res, body, upstreamCalls, authorization } =
         await requestThroughProvider(
           cx,
-          { appConnections: [{ provider: "resend", scope: "organization" }] },
+          { appConnections: [{ provider: "resend" }] },
           "http://api.resend.com/emails",
         );
 
@@ -100,9 +100,7 @@ describe("an app account that is off for the agent (wire-level)", () => {
           `^${workspace}/connections\\?connect=resend&source=agent&agent_name=`,
         ),
       );
-      expect(body.message).toContain(
-        "Resend is already connected in OneCLI (shared by your organization), but it is turned off for this agent.",
-      );
+      expect(body.message).toContain("but it is turned off for this agent.");
       // No account is ever named or identified to the agent.
       expect(JSON.stringify(body)).not.toContain(`${cx.ids.workspace}-conn-0`);
       expect(JSON.stringify(body)).not.toContain("resend-0");

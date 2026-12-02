@@ -1,3 +1,5 @@
+import { isScreensPath } from "@/lib/navigation";
+
 /**
  * Whether the session belongs to no org: no workspace of its own, and (on
  * cloud, which reports it) no membership either. Such a viewer goes to org
@@ -14,7 +16,12 @@ export const getDashboardRedirect = (
     return "/create-org";
   }
 
-  const isOrgPage = pathname.startsWith("/org/") || pathname === "/org";
+  // The 3.0 screens (`/o/<id>`) name their organization like `/org/<id>`
+  // does, so a member with no workspace stays on them too.
+  const isOrgPage =
+    pathname.startsWith("/org/") ||
+    pathname === "/org" ||
+    isScreensPath(pathname);
 
   if (
     !data.workspaceId &&

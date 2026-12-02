@@ -157,12 +157,26 @@ export const attioPermissions: AppPermissionDefinition = {
           method: "POST",
         },
         {
+          // Attio's "assert": updates the record matching an attribute
+          // (`?matching_attribute=email_addresses`), or CREATES one when none
+          // matches. Its own permission: it can create, so neither "Update
+          // record" nor "Create record" alone may stand for it.
+          id: "upsert_record",
+          name: "Create or update record",
+          description:
+            "Create a record, or update the one matching an attribute (email, domain)",
+          hostPattern: "api.attio.com",
+          pathPattern: "/v2/objects/*/records",
+          method: "PUT",
+        },
+        {
+          // PATCH appends multiselect values, PUT overwrites them.
           id: "update_record",
           name: "Update record",
           description: "Update an existing record",
           hostPattern: "api.attio.com",
           pathPattern: "/v2/objects/*/records/*",
-          method: "PATCH",
+          methods: ["PATCH", "PUT"],
         },
         {
           id: "delete_record",
@@ -181,12 +195,22 @@ export const attioPermissions: AppPermissionDefinition = {
           method: "POST",
         },
         {
+          // Adds the parent record to the list, or updates its entry there.
+          id: "upsert_list_entry",
+          name: "Add or update list entry",
+          description: "Add a record to a list, or update its entry there",
+          hostPattern: "api.attio.com",
+          pathPattern: "/v2/lists/*/entries",
+          method: "PUT",
+        },
+        {
+          // PATCH appends multiselect values, PUT overwrites them.
           id: "update_list_entry",
           name: "Update list entry",
           description: "Update a list entry",
           hostPattern: "api.attio.com",
           pathPattern: "/v2/lists/*/entries/*",
-          method: "PATCH",
+          methods: ["PATCH", "PUT"],
         },
         {
           id: "delete_list_entry",

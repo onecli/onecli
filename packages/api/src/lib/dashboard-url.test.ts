@@ -53,7 +53,7 @@ describe("dashboardUrl", () => {
       ),
     ).toBe("https://box.example/w/p1/connections");
     expect(
-      dashboardUrl("/billing", { organizationId: "o1" }, "https://box.example"),
-    ).toBe("https://box.example/org/o1/billing");
+      dashboardUrl("/usage", { organizationId: "o1" }, "https://box.example"),
+    ).toBe("https://box.example/org/o1/usage");
   });
 });

@@ -1,27 +1,16 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { ReactElement } from "react";
-import {
-  fireEvent,
-  render as testingRender,
-  screen,
-  waitFor,
-} from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
 import { guideHref } from "@/lib/components/setup-guide-link";
-import { CredentialsFlow } from "./credentials-flow";
+import { CredentialsFlow, type CredentialsFlowProps } from "./credentials-flow";
 
 vi.mock("@/lib/api-fetch", () => ({
   apiFetch: vi.fn(),
   getWorkspaceId: () => undefined,
   getOrganizationId: () => undefined,
 }));
-
-const render = (ui: ReactElement) =>
-  testingRender(
-    <QueryClientProvider client={new QueryClient()}>{ui}</QueryClientProvider>,
-  );
 
 beforeEach(() => vi.clearAllMocks());
 
@@ -42,18 +31,26 @@ const fields = [
   },
 ];
 
-describe("credential control accessibility", () => {
-  it("reveals and hides a password with Tab and keyboard without submitting", async () => {
-    const { apiFetch } = await import("@/lib/api-fetch");
-    render(
+/** Renders the form for Navan's two fields in workspace "w"; a test passes
+ *  only the props it is about. */
+const renderFlow = (props: Partial<CredentialsFlowProps> = {}) =>
+  render(
+    <QueryClientProvider client={new QueryClient()}>
       <CredentialsFlow
         workspaceId="w"
         app={app}
         fields={fields}
-        onSuccess={vi.fn()}
-        onError={vi.fn()}
-      />,
-    );
+        onSuccess={() => {}}
+        onError={() => {}}
+        {...props}
+      />
+    </QueryClientProvider>,
+  );
+
+describe("credential control accessibility", () => {
+  it("reveals and hides a password with Tab and keyboard without submitting", async () => {
+    const { apiFetch } = await import("@/lib/api-fetch");
+    renderFlow();
     const secret = screen.getByLabelText(/Secret Key/);
     fireEvent.change(secret, { target: { value: "kept-secret" } });
     await userEvent.tab();
@@ -73,36 +70,30 @@ describe("credential control accessibility", () => {
   });
 
   it("exposes required semantics, touch sizes, readable helpers and reduced motion", () => {
-    render(
-      <CredentialsFlow
-        workspaceId="w"
-        app={app}
-        fields={[
-          ...fields,
-          {
-            name: "region",
-            label: "Region",
-            placeholder: "Region",
-            options: [{ value: "us", label: "US" }],
-            defaultValue: "us",
-          },
-          {
-            name: "certificate",
-            label: "Certificate",
-            placeholder: "PEM",
-            secret: false,
-          },
-          {
-            name: "note",
-            label: "Note",
-            placeholder: "Optional",
-            optional: true,
-          },
-        ]}
-        onSuccess={vi.fn()}
-        onError={vi.fn()}
-      />,
-    );
+    renderFlow({
+      fields: [
+        ...fields,
+        {
+          name: "region",
+          label: "Region",
+          placeholder: "Region",
+          options: [{ value: "us", label: "US" }],
+          defaultValue: "us",
+        },
+        {
+          name: "certificate",
+          label: "Certificate",
+          placeholder: "PEM",
+          secret: false,
+        },
+        {
+          name: "note",
+          label: "Note",
+          placeholder: "Optional",
+          optional: true,
+        },
+      ],
+    });
     for (const label of [/Client ID/, /Secret Key/, /Region/, /Certificate/])
       expect(screen.getByLabelText(label)).toHaveAttribute(
         "aria-required",
@@ -147,14 +138,7 @@ describe("ordinary credentials ambient scope", () => {
       new Response(JSON.stringify({ success: true, connectionId: "ordinary" })),
     );
     const onSuccess = vi.fn();
-    render(
-      <CredentialsFlow
-        app={app}
-        fields={fields}
-        onSuccess={onSuccess}
-        onError={vi.fn()}
-      />,
-    );
+    renderFlow({ onSuccess, workspaceId: undefined });
     fireEvent.change(screen.getByLabelText(/Client ID/), {
       target: { value: "client" },
     });
@@ -184,20 +168,15 @@ describe("PostgreSQL advanced defaults", () => {
         }),
       ),
     );
-    render(
-      <CredentialsFlow
-        workspaceId="w"
-        app={{
-          id: "postgres",
-          name: "PostgreSQL",
-          icon: "/icons/postgresql.svg",
-          connectionType: "api_key",
-        }}
-        fields={postgres.connectionMethod.fields}
-        onSuccess={() => {}}
-        onError={() => {}}
-      />,
-    );
+    renderFlow({
+      app: {
+        id: "postgres",
+        name: "PostgreSQL",
+        icon: "/icons/postgresql.svg",
+        connectionType: "api_key",
+      },
+      fields: postgres.connectionMethod.fields,
+    });
     expect(screen.queryByRole("combobox")).toBeNull();
     for (const [label, value] of [
       [/Password/, "local-proof-password"],
@@ -221,18 +200,12 @@ describe("PostgreSQL advanced defaults", () => {
 
 describe("CredentialsFlow setup guide", () => {
   it("links the setup guide in a new tab when the app has one", () => {
-    render(
-      <CredentialsFlow
-        workspaceId="w"
-        app={{
-          ...app,
-          setupGuideUrl: "https://onecli.sh/docs/integrations/navan",
-        }}
-        fields={fields}
-        onSuccess={() => {}}
-        onError={() => {}}
-      />,
-    );
+    renderFlow({
+      app: {
+        ...app,
+        setupGuideUrl: "https://onecli.sh/docs/integrations/navan",
+      },
+    });
     const link = screen.getByRole("link", {
       name: /Follow the Navan setup guide/,
     });
@@ -244,15 +217,7 @@ describe("CredentialsFlow setup guide", () => {
   });
 
   it("shows no guide link when the app has none", () => {
-    render(
-      <CredentialsFlow
-        workspaceId="w"
-        app={app}
-        fields={fields}
-        onSuccess={() => {}}
-        onError={() => {}}
-      />,
-    );
+    renderFlow();
     expect(screen.queryByRole("link", { name: /setup guide/ })).toBeNull();
   });
 });
@@ -269,15 +234,7 @@ describe("CredentialsFlow field hint", () => {
       helpUrl: "https://circleback.ai/docs/api",
       helpLabel: "Get your API key",
     };
-    render(
-      <CredentialsFlow
-        workspaceId="w"
-        app={{ ...app, connectionType: "api_key" }}
-        fields={[field]}
-        onSuccess={() => {}}
-        onError={() => {}}
-      />,
-    );
+    renderFlow({ app: { ...app, connectionType: "api_key" }, fields: [field] });
     const help = screen.getByRole("link", { name: "Get your API key" });
     expect(help.getAttribute("href")).toBe(field.helpUrl);
     expect(help.getAttribute("target")).toBe("_blank");
@@ -312,15 +269,10 @@ describe("CredentialsFlow option fields", () => {
   ];
 
   it("renders a dropdown showing the default, not a text box", () => {
-    render(
-      <CredentialsFlow
-        workspaceId="w"
-        app={{ ...app, connectionType: "api_key" }}
-        fields={regionFields}
-        onSuccess={() => {}}
-        onError={() => {}}
-      />,
-    );
+    renderFlow({
+      app: { ...app, connectionType: "api_key" },
+      fields: regionFields,
+    });
     const trigger = screen.getByRole("combobox");
     expect(trigger.id).toBe("connect-region");
     expect(trigger.textContent).toContain("US (api.pagerduty.com)");
@@ -342,15 +294,10 @@ describe("CredentialsFlow option fields", () => {
         { status: 200 },
       ),
     );
-    render(
-      <CredentialsFlow
-        workspaceId="w"
-        app={{ ...app, name: "PagerDuty", connectionType: "api_key" }}
-        fields={regionFields}
-        onSuccess={() => {}}
-        onError={() => {}}
-      />,
-    );
+    renderFlow({
+      app: { ...app, name: "PagerDuty", connectionType: "api_key" },
+      fields: regionFields,
+    });
     const key = document.getElementById("connect-apiKey") as HTMLInputElement;
     fireEvent.change(key, { target: { value: "pd-key" } });
     const button = screen.getByRole("button", { name: "Connect PagerDuty" });
@@ -379,16 +326,11 @@ describe("CredentialsFlow option fields", () => {
         { status: 200 },
       ),
     );
-    render(
-      <CredentialsFlow
-        workspaceId="w"
-        app={{ ...app, name: "PagerDuty", connectionType: "api_key" }}
-        fields={regionFields}
-        agentId="agent-7"
-        onSuccess={() => {}}
-        onError={() => {}}
-      />,
-    );
+    renderFlow({
+      app: { ...app, name: "PagerDuty", connectionType: "api_key" },
+      fields: regionFields,
+      agentId: "agent-7",
+    });
     const key = document.getElementById("connect-apiKey") as HTMLInputElement;
     fireEvent.change(key, { target: { value: "pd-key" } });
     fireEvent.click(screen.getByRole("button", { name: "Connect PagerDuty" }));
@@ -406,15 +348,7 @@ describe("CredentialsFlow label placeholder", () => {
     ['e.g. "Orders (prod, read-only)"', "Orders (prod, read-only)"],
     [undefined, "personal, work…"],
   ])("shows %j as %j", (labelHint, placeholder) => {
-    render(
-      <CredentialsFlow
-        workspaceId="w"
-        app={{ ...app, labelHint }}
-        fields={fields}
-        onSuccess={() => {}}
-        onError={() => {}}
-      />,
-    );
+    renderFlow({ app: { ...app, labelHint } });
     fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
     expect(screen.getByLabelText("Connection label")).toHaveAttribute(
       "placeholder",
@@ -449,15 +383,7 @@ describe("CredentialsFlow conditional certificate upload", () => {
   ];
 
   it("hides the CA under Encrypt only and offers an upload under Verify", async () => {
-    render(
-      <CredentialsFlow
-        workspaceId="w"
-        app={app}
-        fields={caFields}
-        onSuccess={() => {}}
-        onError={() => {}}
-      />,
-    );
+    renderFlow({ fields: caFields });
     fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
     expect(screen.queryByText("CA certificate")).toBeNull();
     fireEvent.change(document.querySelector('select[name="sslmode"]')!, {
@@ -495,15 +421,10 @@ describe("CredentialsFlow connection string paste", () => {
   ];
 
   it("fills the fields, opens Advanced for a custom port, and clears the box", async () => {
-    render(
-      <CredentialsFlow
-        workspaceId="w"
-        app={{ ...app, database: { engine: "postgres" } }}
-        fields={dbFields}
-        onSuccess={() => {}}
-        onError={() => {}}
-      />,
-    );
+    renderFlow({
+      app: { ...app, database: { engine: "postgres" } },
+      fields: dbFields,
+    });
     fireEvent.click(
       screen.getByRole("button", { name: /Paste a connection string/ }),
     );
@@ -552,15 +473,7 @@ describe("CredentialsFlow option warning", () => {
   ];
 
   it("shows an option's warning only while it is chosen", async () => {
-    render(
-      <CredentialsFlow
-        workspaceId="w"
-        app={app}
-        fields={tlsFields}
-        onSuccess={() => {}}
-        onError={() => {}}
-      />,
-    );
+    renderFlow({ fields: tlsFields });
     fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
     expect(screen.queryByText(/cross the internet unencrypted/)).toBeNull();
     fireEvent.change(document.querySelector('select[name="sslmode"]')!, {

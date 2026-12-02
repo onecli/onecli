@@ -10,6 +10,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { proofDatabaseUrl } from "../testing/pg-proof.js";
+import { withTodaysNames } from "../testing/shipped-migration.js";
 import type { ConnectionGrantInput } from "../validations/grants";
 import { catalogToolIds } from "../apps/app-permissions/validate";
 
@@ -41,7 +42,7 @@ const MIGRATION = join(
 );
 const applyMigration = () =>
   db.$executeRawUnsafe(
-    readFileSync(MIGRATION, "utf8")
+    withTodaysNames(readFileSync(MIGRATION, "utf8"))
       .split("\n")
       .filter((line) => !line.trim().startsWith("--"))
       .join("\n"),
@@ -126,9 +127,6 @@ beforeAll(async () => {
       identifier: AGENT,
       name: AGENT,
       workspaceId: WORKSPACE,
-      accessToken: `aoc_${AGENT}`,
-      kind: "hosted",
-      harness: "fake",
     },
   });
   for (const provider of ["github", "gitlab", "linear", "notion", "aws-role"]) {

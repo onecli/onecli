@@ -6,8 +6,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // the real resolver + org resolver + service over a keyed in-memory AppConfig
 // table.
 
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "cloud";
+await vi.hoisted(async () => {
+  (await import("../testing/build-capabilities")).installTestCapabilities(true);
 });
 
 type Row = {

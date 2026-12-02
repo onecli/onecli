@@ -78,7 +78,8 @@ describe("resolveConnectCredentials", () => {
     expect(result).toMatchObject({
       ok: true,
       credentials: { access_token: "sk-123", apiKey: "sk-123" },
-      metadata: { name: "API Key" },
+      // No account named: the key takes its app's name, never "API Key".
+      metadata: { name: "Key App" },
     });
   });
 
@@ -219,6 +220,48 @@ describe("resolveConnectCredentials", () => {
     expect(JSON.stringify(vi.mocked(logger.warn).mock.calls)).not.toContain(
       "sk-echoed-secret",
     );
+  });
+
+  // A key whose provider answers with no account (a narrow key, an
+  // outage) keeps what the provider did say and is named after its app.
+  it("names a key after its app when the provider names no account", async () => {
+    const regionOnly: AppDefinition = {
+      ...apiKeyApp,
+      connectionMethod: {
+        type: "api_key",
+        fields: [{ name: "apiKey", label: "API Key", placeholder: "key" }],
+        resolveMetadata: async () => ({ tags: ["EU"] }),
+      },
+    };
+    const result = await resolveConnectCredentials(
+      "keyapp",
+      regionOnly,
+      { fields: { apiKey: "sk-1" } },
+      ORG,
+    );
+    expect(result).toMatchObject({
+      ok: true,
+      metadata: { tags: ["EU"], name: "Key App" },
+    });
+  });
+
+  it("keeps the account a provider names", async () => {
+    const named: AppDefinition = {
+      ...apiKeyApp,
+      connectionMethod: {
+        type: "api_key",
+        fields: [{ name: "apiKey", label: "API Key", placeholder: "key" }],
+        resolveMetadata: async () => ({ email: "ada@acme.io" }),
+      },
+    };
+    const result = await resolveConnectCredentials(
+      "keyapp",
+      named,
+      { fields: { apiKey: "sk-1" } },
+      ORG,
+    );
+    expect(result).toMatchObject({ ok: true });
+    expect(result.ok && result.metadata).toEqual({ email: "ada@acme.io" });
   });
 
   it("validates credentials_import group fields by privateKey presence", async () => {
@@ -436,13 +479,13 @@ describe("describeExchangeFailure", () => {
   it("never logs the message of any other error, which may echo input", () => {
     let parseError: unknown;
     try {
-      JSON.parse("873c5e26ab6b4414a9f96db4d2c7bf12 not json");
+      JSON.parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa not json");
     } catch (e) {
       parseError = e;
     }
     const logged = describeExchangeFailure(parseError);
     expect(logged).toEqual({ errorName: "SyntaxError" });
-    expect(JSON.stringify(logged)).not.toContain("873c5e26");
+    expect(JSON.stringify(logged)).not.toContain("aaaaaaaa");
   });
 
   it("handles non-Error throws", () => {

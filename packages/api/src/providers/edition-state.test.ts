@@ -1,26 +1,20 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 // The uniform slot semantics every provider seam now shares (override wins,
-// null resets, cloud fails loud without injection, onprem resolves the static
-// default) — plus the two distinct fail-loud messages. Fresh module per test:
-// `IS_CLOUD` and the `applied` flag are captured at import time.
-
-const ORIGINAL_EDITION = process.env.EDITION;
-const ORIGINAL_PUBLIC_EDITION = process.env.NEXT_PUBLIC_EDITION;
+// null resets, strict wiring fails loud without injection, otherwise the static
+// default resolves) plus the two distinct fail-loud messages. Fresh module per
+// test isolates the installed answers and the applied flag.
 
 const loadEditionState = async (edition: "cloud" | "onprem") => {
   vi.resetModules();
-  process.env.EDITION = edition === "cloud" ? "cloud" : "";
-  process.env.NEXT_PUBLIC_EDITION = process.env.EDITION;
+  // The build's answers for this arm, in the same fresh module graph.
+  (await import("../testing/build-capabilities")).installTestCapabilities(
+    edition === "cloud",
+  );
   return import("./edition-state");
 };
 
 afterEach(() => {
-  if (ORIGINAL_EDITION === undefined) delete process.env.EDITION;
-  else process.env.EDITION = ORIGINAL_EDITION;
-  if (ORIGINAL_PUBLIC_EDITION === undefined)
-    delete process.env.NEXT_PUBLIC_EDITION;
-  else process.env.NEXT_PUBLIC_EDITION = ORIGINAL_PUBLIC_EDITION;
   vi.resetModules();
 });
 
@@ -91,8 +85,8 @@ describe("the process-wide slot store", () => {
   // Next dev evaluates route graphs in isolated module registries, so the
   // same seam is instantiated once per graph. The state must be shared by
   // NAME or an injection performed in one graph is invisible to another — on
-  // an entitled self-host the role-resolver read as null in layout-only
-  // renders and `canAccessWorkspaceAsUser` silently denied the workspace's
+  // an entitled self-host the access check read as empty in layout-only
+  // renders and `canUseVault` silently denied the workspace's
   // own owner (the fresh-install /org wedge). Under NODE_ENV=test the store
   // is module-scoped for isolation, so two instantiations WITHIN one module
   // instance stand in for two graphs.
@@ -111,5 +105,27 @@ describe("the process-wide slot store", () => {
     const two = createEditionSlot<string | null>("slot-two", null);
     one.init("only-in-one");
     expect(two.get()).toBeNull();
+  });
+});
+
+describe("createEditionSlot.tryGet", () => {
+  // For a read that only decorates its answer (a vault's members): a host
+  // that wired only the providers its routes need, as the hosted-edition
+  // pg suites do, must still answer the list. `get` would throw there.
+  it("answers undefined on cloud where get fails loud, and the value once wired", async () => {
+    const { createEditionSlot } = await loadEditionState("cloud");
+    const slot = createEditionSlot<string>("teamHooksProbe", "onprem-only");
+    expect(() => slot.get()).toThrow(/has not been injected/);
+    expect(slot.tryGet()).toBeUndefined();
+    slot.setCloudDefault("wired");
+    expect(slot.tryGet()).toBe("wired");
+    slot.init("override");
+    expect(slot.tryGet()).toBe("override");
+  });
+
+  it("answers the static default on onprem, as get does", async () => {
+    const { createEditionSlot } = await loadEditionState("onprem");
+    const slot = createEditionSlot<string>("teamHooksProbe", "static");
+    expect(slot.tryGet()).toBe("static");
   });
 });

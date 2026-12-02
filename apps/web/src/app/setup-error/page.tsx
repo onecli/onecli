@@ -1,7 +1,10 @@
+import type { Metadata } from "next";
 import { redirect } from "next/navigation";
-import Image from "next/image";
 import { AlertTriangle } from "lucide-react";
+import { BrandLogo } from "@/lib/components/brand-logo";
 import { NODE_ENV } from "@/lib/env";
+
+export const metadata: Metadata = { title: "Setup problem" };
 
 const isDev = NODE_ENV === "development";
 
@@ -68,28 +71,11 @@ export default async function SetupErrorPage({
 
   return (
     <div className="bg-background flex min-h-svh flex-col items-center justify-center px-6 pb-24">
-      <div className="mb-8">
-        <Image
-          src="/onecli-full-logo.png"
-          alt="onecli"
-          width={140}
-          height={40}
-          priority
-          className="dark:hidden"
-        />
-        <Image
-          src="/onecli-full-logo-dark.png"
-          alt="onecli"
-          width={140}
-          height={40}
-          priority
-          className="hidden dark:block"
-        />
-      </div>
+      <BrandLogo />
 
       <div className="w-full max-w-md rounded-2xl border border-destructive/50 bg-card p-8">
         <div className="flex items-center gap-3">
-          <div className="flex size-9 shrink-0 items-center justify-center rounded-full bg-destructive/10">
+          <div className="flex size-9 shrink-0 items-center justify-center rounded-none bg-destructive/10">
             <AlertTriangle className="size-4 text-destructive" />
           </div>
           <h1 className="text-base font-medium">{error.title}</h1>
@@ -104,6 +90,8 @@ export default async function SetupErrorPage({
 
 function Code({ children }: { children: React.ReactNode }) {
   return (
-    <code className="bg-muted rounded px-1.5 py-0.5 text-xs">{children}</code>
+    <code className="bg-muted rounded-none px-1.5 py-0.5 text-xs">
+      {children}
+    </code>
   );
 }

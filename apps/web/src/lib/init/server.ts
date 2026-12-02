@@ -1,4 +1,5 @@
 import { ensureEditionDefaults } from "@onecli/api";
+import { apiHooks } from "@private/server";
 
 // Server actions call the shared services directly — they never run
 // `createApiApp` — so the edition's process-wide registry defaults (the EE
@@ -6,4 +7,4 @@ import { ensureEditionDefaults } from "@onecli/api";
 // this eager server-init path too. The provider seams themselves (crypto, EE
 // apps, role resolver, rule action gate, …) need no init call: each getter
 // resolves its edition default at call time.
-ensureEditionDefaults();
+ensureEditionDefaults(apiHooks);

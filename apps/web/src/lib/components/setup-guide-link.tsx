@@ -1,13 +1,16 @@
 import { ExternalLink } from "lucide-react";
-import { IS_CLOUD } from "@/lib/env";
+import { selfHostedGuides } from "@private/guide-links";
 
 /**
  * Self-hosted users land straight on the page's self-hosted section: every
  * integration page on onecli.sh/docs marks it with `<a id="self-hosted">`.
  * Cloud opens the top of the page, where one-click connect is explained.
+ * `selfHosted` is the build's answer unless a caller passes one.
  */
-export const guideHref = (url: string, isCloud: boolean = IS_CLOUD): string =>
-  isCloud || url.includes("#") ? url : `${url}#self-hosted`;
+export const guideHref = (
+  url: string,
+  selfHosted: boolean = selfHostedGuides(),
+): string => (!selfHosted || url.includes("#") ? url : `${url}#self-hosted`);
 
 export interface SetupGuideLinkProps {
   appName: string;

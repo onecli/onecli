@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "fs";
-import { GATEWAY_CA_CERT, GATEWAY_CA_PEM_FILE, HOME, IS_CLOUD } from "./env";
+import { GATEWAY_CA_CERT, GATEWAY_CA_PEM_FILE, HOME } from "./env";
+import { buildCapability } from "./build-capabilities";
 
 const CA_PEM_FILE_DOCKER = "/app/data/gateway/ca.pem";
 const CA_PEM_FILE_LOCAL = `${HOME}/.onecli/gateway/ca.pem`;
@@ -22,7 +23,7 @@ export const loadCaCertificate = (): string | null => {
     }
   }
 
-  if (IS_CLOUD) return null;
+  if (!buildCapability("caFromHomeDir")) return null;
 
   const path = getCaPemFilePath();
   try {

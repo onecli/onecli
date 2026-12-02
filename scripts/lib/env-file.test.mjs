@@ -260,14 +260,14 @@ test("expand handles ${VAR}, $VAR, defaults and the \\$ escape", () => {
 
 test("resolveEnv: file order expansion, single quotes literal, shell always wins", () => {
   const env = load(
-    "EDITION=cloud\nNEXT_PUBLIC_EDITION=${EDITION}\nLITERAL='${EDITION}'\nHOME_REF=${FAKE_HOME}/x\nSHELL_BEATS=file\n",
+    "FLAVOR=mint\nPUBLIC_FLAVOR=${FLAVOR}\nLITERAL='${FLAVOR}'\nHOME_REF=${FAKE_HOME}/x\nSHELL_BEATS=file\n",
   );
   const resolved = resolveEnv(env, {
     FAKE_HOME: "/home/u",
     SHELL_BEATS: "shell",
   });
-  assert.equal(resolved.NEXT_PUBLIC_EDITION, "cloud");
-  assert.equal(resolved.LITERAL, "${EDITION}");
+  assert.equal(resolved.PUBLIC_FLAVOR, "mint");
+  assert.equal(resolved.LITERAL, "${FLAVOR}");
   assert.equal(resolved.HOME_REF, "/home/u/x");
   assert.equal(resolved.SHELL_BEATS, "shell");
 });
@@ -280,9 +280,9 @@ test("resolveEnv: a forward reference resolves to empty (pinned semantics)", () 
 });
 
 test("resolveEnv: a shell variable beats the file even inside expansions", () => {
-  const env = load("EDITION=cloud\nTWIN=${EDITION}\n");
-  const resolved = resolveEnv(env, { EDITION: "" });
-  assert.equal(resolved.EDITION, "");
+  const env = load("FLAVOR=mint\nTWIN=${FLAVOR}\n");
+  const resolved = resolveEnv(env, { FLAVOR: "" });
+  assert.equal(resolved.FLAVOR, "");
   assert.equal(resolved.TWIN, "");
 });
 

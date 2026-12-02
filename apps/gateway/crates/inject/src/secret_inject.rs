@@ -38,13 +38,13 @@ pub fn build_injections(
             if is_oauth {
                 vec![Injection::ReplaceHeader {
                     name: "authorization".to_string(),
-                    value: format!("Bearer {decrypted_value}"),
+                    value: format!("Bearer {decrypted_value}").into(),
                 }]
             } else {
                 vec![
                     Injection::SetHeader {
                         name: "x-api-key".to_string(),
-                        value: decrypted_value.to_string(),
+                        value: decrypted_value.to_string().into(),
                     },
                     Injection::RemoveHeader {
                         name: "authorization".to_string(),
@@ -77,19 +77,19 @@ pub fn build_injections(
                 }
                 let mut injections = vec![Injection::SetHeader {
                     name: "authorization".to_string(),
-                    value: format!("Bearer {access_token}"),
+                    value: format!("Bearer {access_token}").into(),
                 }];
                 if !account_id.is_empty() {
                     injections.push(Injection::SetHeader {
                         name: "chatgpt-account-id".to_string(),
-                        value: account_id.to_string(),
+                        value: account_id.to_string().into(),
                     });
                 }
                 injections
             } else {
                 vec![Injection::SetHeader {
                     name: "authorization".to_string(),
-                    value: format!("Bearer {decrypted_value}"),
+                    value: format!("Bearer {decrypted_value}").into(),
                 }]
             }
         }
@@ -121,7 +121,7 @@ pub fn build_injections(
 
                 vec![Injection::SetHeader {
                     name: header_name.to_string(),
-                    value,
+                    value: value.into(),
                 }]
             } else if let Some(param_name) = param_name {
                 let param_format = config
@@ -135,7 +135,7 @@ pub fn build_injections(
 
                 vec![Injection::SetParam {
                     name: param_name.to_string(),
-                    value,
+                    value: value.into(),
                 }]
             } else if let Some(path_template) = config
                 .and_then(|c| c.get("pathTemplate"))
@@ -143,7 +143,7 @@ pub fn build_injections(
             {
                 vec![Injection::SetPath {
                     template: path_template.to_string(),
-                    value: decrypted_value.to_string(),
+                    value: decrypted_value.to_string().into(),
                 }]
             } else if let (Some(path_regex), Some(path_replacement)) = (
                 config
@@ -156,7 +156,7 @@ pub fn build_injections(
                 vec![Injection::ReplacePathRegex {
                     pattern: path_regex.to_string(),
                     replacement: path_replacement.to_string(),
-                    value: decrypted_value.to_string(),
+                    value: decrypted_value.to_string().into(),
                 }]
             } else {
                 vec![]
@@ -263,8 +263,7 @@ pub fn secret_injects_on_host(
 /// Whether a secret `type` is one of the LLM provider types whose credential
 /// shape the gateway knows (`build_injections` derives the headers from the
 /// type alone). The one list every "is this an LLM key" check reads, so the
-/// platform trial-credit eligibility (`ee::platform_llm`) and the per-provider
-/// collapse below can never disagree about which types count.
+/// per-provider collapse below and any other caller agree on which types count.
 #[must_use]
 pub fn is_llm_provider_type(secret_type: &str) -> bool {
     matches!(secret_type, "anthropic" | "openai")
@@ -305,8 +304,6 @@ pub fn is_llm_provider_type(secret_type: &str) -> bool {
 /// lower-precedence one is deliberately not a fallback, since that would be
 /// the same cross-scope substitution this prevents.
 ///
-/// Borrows rather than consumes: `connect.rs` still hands the uncollapsed list
-/// to budget resolution, so this fix changes nothing on that (dormant) path.
 /// Several generic secrets on one host are a legitimate configuration
 /// (different headers, different params) and are never collapsed.
 #[must_use]
@@ -353,6 +350,7 @@ pub async fn refresh_openai_oauth_if_expired(
     crypto: &CryptoService,
     pool: &sqlx::PgPool,
     decrypted_json: &str,
+    org_id: &str,
     secret_id: &str,
 ) -> Option<String> {
     let mut auth: serde_json::Value = serde_json::from_str(decrypted_json).ok()?;
@@ -380,7 +378,8 @@ pub async fn refresh_openai_oauth_if_expired(
 
             let updated_json = serde_json::to_string(&auth).ok()?;
 
-            if let Ok(encrypted) = crypto.encrypt(&updated_json).await {
+            let owner = crypto::owners::SECRET_VALUE.owner(org_id, secret_id);
+            if let Ok(encrypted) = crypto.encrypt(&updated_json, &owner).await {
                 if let Err(e) = db::update_secret_value(pool, secret_id, &encrypted).await {
                     warn!(error = ?e, "failed to persist refreshed openai oauth token");
                 }
@@ -425,7 +424,9 @@ fn refresh_token_form(refresh_token: &str) -> [(&'static str, &str); 3] {
 async fn refresh_openai_oauth_token(
     refresh_token: &str,
 ) -> anyhow::Result<(String, Option<String>)> {
-    let resp = reqwest::Client::new()
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let resp = CLIENT
+        .get_or_init(reqwest::Client::new)
         .post(OPENAI_TOKEN_URL)
         .timeout(std::time::Duration::from_secs(10))
         .form(&refresh_token_form(refresh_token))
@@ -471,7 +472,7 @@ struct SecretHostRow {
 }
 
 /// Resolve the host patterns of the acting org+workspace custom secrets so the
-/// block/allow engine can let a `secret` target permit/deny its host (step 8).
+/// block/allow engine can let a `secret` target permit/deny its host.
 /// ORG+WORKSPACE-FENCED on every arm — a workspace secret via `workspace_id = $2` (a
 /// workspace id is unique and belongs to one org, mirroring `find_secrets_by_workspace`),
 /// an org secret via `organization_id = $1 AND scope = 'organization'` — so a
@@ -486,8 +487,9 @@ pub async fn find_secret_hosts(
     let rows: Vec<SecretHostRow> = sqlx::query_as::<_, SecretHostRow>(
         r#"
         SELECT id, host_pattern, scope, type, metadata FROM secrets
-        WHERE workspace_id = $2
-           OR (organization_id = $1 AND scope = 'organization')
+        WHERE (vault_id = $2
+           OR (organization_id = $1 AND scope = 'organization'))
+          AND deleted_at IS NULL
         "#,
     )
     .bind(organization_id)
@@ -565,6 +567,7 @@ mod tests {
             path_pattern: None,
             injection_config: None,
             metadata: None,
+            ..Default::default()
         }
     }
 
@@ -677,7 +680,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "x-api-key".to_string(),
-                value: "sk-ant-api03-test".to_string(),
+                value: "sk-ant-api03-test".to_string().into(),
             }
         );
         assert_eq!(
@@ -696,7 +699,7 @@ mod tests {
             injections[0],
             Injection::ReplaceHeader {
                 name: "authorization".to_string(),
-                value: "Bearer sk-ant-oat-test-token".to_string(),
+                value: "Bearer sk-ant-oat-test-token".to_string().into(),
             }
         );
     }
@@ -711,7 +714,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer sk-proj-abc123".to_string(),
+                value: "Bearer sk-proj-abc123".to_string().into(),
             }
         );
     }
@@ -728,14 +731,14 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer eyJhbGciOiJ".to_string(),
+                value: "Bearer eyJhbGciOiJ".to_string().into(),
             }
         );
         assert_eq!(
             injections[1],
             Injection::SetHeader {
                 name: "chatgpt-account-id".to_string(),
-                value: "acc_123".to_string(),
+                value: "acc_123".to_string().into(),
             }
         );
     }
@@ -762,7 +765,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer my-secret".to_string(),
+                value: "Bearer my-secret".to_string().into(),
             }
         );
     }
@@ -778,7 +781,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "x-custom-key".to_string(),
-                value: "raw-value".to_string(),
+                value: "raw-value".to_string().into(),
             }
         );
     }
@@ -807,7 +810,7 @@ mod tests {
             injections[0],
             Injection::SetParam {
                 name: "api_key".to_string(),
-                value: "my-secret".to_string(),
+                value: "my-secret".to_string().into(),
             }
         );
     }
@@ -821,7 +824,7 @@ mod tests {
             injections[0],
             Injection::SetParam {
                 name: "token".to_string(),
-                value: "Bearer-my-secret".to_string(),
+                value: "Bearer-my-secret".to_string().into(),
             }
         );
     }
@@ -848,7 +851,7 @@ mod tests {
             injections[0],
             Injection::SetPath {
                 template: "/bot{value}".to_string(),
-                value: "123:ABC".to_string(),
+                value: "123:ABC".to_string().into(),
             }
         );
     }
@@ -866,7 +869,7 @@ mod tests {
             Injection::ReplacePathRegex {
                 pattern: "^/bot[^/]+(/.*)?$".to_string(),
                 replacement: "/bot{value}$1".to_string(),
-                value: "123:ABC".to_string(),
+                value: "123:ABC".to_string().into(),
             }
         );
     }

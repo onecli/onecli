@@ -16,9 +16,10 @@
  *    audited for reads (Cloudflare), AWS's block terminal, an already split
  *    stack, a disabled row, and a terminal the policy editor gave a second
  *    agent are untouched (the last one used to abort the whole migration);
- *  - a second application changes nothing (deploy retries);
- *  - a grant save racing the migration waits for it, and lands exactly its
- *    own stack (no orphan "all other reads" row above it).
+ *  - a second application changes nothing (deploy retries).
+ *
+ * A grant save racing the migration is no longer proved here: nothing
+ * writes a per-agent grant stack since 3.0, so there is no save to race.
  *
  * `prisma migrate deploy` has already applied the migration to the proof
  * database, so the file is re-applied by hand over the seeded rows.
@@ -27,11 +28,8 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import {
-  deferred,
-  proofDatabaseUrl,
-  waitForLockWaiters,
-} from "../testing/pg-proof.js";
+import { proofDatabaseUrl } from "../testing/pg-proof.js";
+import { withTodaysNames } from "../testing/shipped-migration.js";
 import type { ConnectionGrantInput } from "../validations/grants";
 
 const PROOF_URL = proofDatabaseUrl();
@@ -40,7 +38,6 @@ type DbModule = typeof import("@onecli/db");
 let db: DbModule["db"];
 let Prisma: DbModule["Prisma"];
 let compile: typeof import("./grants-compile");
-let grants: typeof import("./grants-service");
 let RULE_INCLUDE: (typeof import("./policy-service"))["RULE_INCLUDE"];
 
 const P = "grant-split-reads-";
@@ -64,7 +61,7 @@ const MIGRATION = join(
 /** The migration's two statements (the lock, then the conversion), comment
  * lines dropped: `$executeRawUnsafe` runs one statement at a time. No
  * statement holds a `;` inside a literal. */
-const [LOCK, CONVERT] = readFileSync(MIGRATION, "utf8")
+const [LOCK, CONVERT] = withTodaysNames(readFileSync(MIGRATION, "utf8"))
   .split("\n")
   .filter((line) => !line.trim().startsWith("--"))
   .join("\n")
@@ -73,12 +70,10 @@ const [LOCK, CONVERT] = readFileSync(MIGRATION, "utf8")
   .filter((statement) => statement !== "");
 
 /** As `prisma migrate deploy` runs it: one transaction. Resolves to the
- * number of stacks converted (the rows the final insert wrote). `pause` runs
- * after the lock is taken, before anything is read. */
-const applyMigration = (pause?: () => Promise<void>) =>
+ * number of stacks converted (the rows the final insert wrote). */
+const applyMigration = () =>
   db.$transaction(async (tx) => {
     await tx.$executeRawUnsafe(LOCK ?? "");
-    await pause?.();
     return tx.$executeRawUnsafe(CONVERT ?? "");
   });
 
@@ -203,7 +198,6 @@ beforeAll(async () => {
   process.env.DATABASE_URL = PROOF_URL;
   ({ db, Prisma } = await import("@onecli/db"));
   compile = await import("./grants-compile");
-  grants = await import("./grants-service");
   ({ RULE_INCLUDE } = await import("./policy-service"));
   await cleanup();
   await db.organization.create({ data: { id: ORG, name: ORG, slug: ORG } });
@@ -217,9 +211,6 @@ beforeAll(async () => {
         identifier: id,
         name: id,
         workspaceId: WORKSPACE,
-        accessToken: `aoc_${id}`,
-        kind: "hosted",
-        harness: "fake",
       },
     });
   }
@@ -456,90 +447,5 @@ describe.skipIf(!PROOF_URL)("grant_split_default_other_reads migration", () => {
     const after = await shape();
     expect(await applyMigration()).toBe(0);
     expect(await shape()).toEqual(after);
-  });
-
-  it("holds a racing grant save until it commits, so the save lands its own stack", async () => {
-    await cleanupRules();
-    // The save is the real service; its plan gate is not under test. Under
-    // the CI cloud env that slot fails loudly unless injected (the same
-    // permissive default the grants suites use).
-    const providers = await import("../providers");
-    providers.initRuleActionGate({ assertAllowed: async () => {} });
-    const legacy: StackSeed = {
-      key: "legacy",
-      agentId: AGENT_A,
-      connectionId: CONN_ATTIO,
-      provider: "attio",
-      lineage: "race",
-      conditions: null,
-      status: "draft",
-      generation: 0,
-      createdAt: BEFORE,
-    };
-    await seed(legacy);
-    // A rule after the stack, so the save appends past it: an orphan row the
-    // migration wrote for the replaced stack would land ABOVE the new one.
-    await db.policyRuleV2.create({
-      data: {
-        scope: "workspace",
-        workspaceId: WORKSPACE,
-        status: "draft",
-        generation: 0,
-        priority: 10,
-        source: "custom",
-        name: `${P}custom`,
-        action: "allow",
-        targets: {
-          create: [{ kind: "network", hostPattern: "example.com" }],
-        },
-      },
-    });
-    const saved: ConnectionGrantInput = {
-      // A real change (a second read tool), or the save is a no-op that
-      // never reaches the lock and the proof would pass vacuously.
-      access: "custom",
-      allow: ["get_record", "list_records"],
-      ask: [],
-      otherReads: "ask",
-      otherWrites: "ask",
-    };
-
-    const locked = deferred();
-    const hold = deferred();
-    const migration = applyMigration(async () => {
-      locked.release();
-      await hold.promise;
-    });
-    await locked.promise;
-    const save = grants.setConnectionGrant(
-      { workspaceId: WORKSPACE, organizationId: ORG },
-      AGENT_A,
-      CONN_ATTIO,
-      saved,
-      null,
-    );
-    try {
-      // A save that fails before reaching the lock must fail this test, not
-      // time it out waiting for a lock waiter that never comes.
-      await Promise.race([
-        waitForLockWaiters(db, { queryLike: "%policy_rules_v2%" }),
-        save.then(() => {
-          throw new Error("the save finished without waiting for the lock");
-        }),
-      ]);
-    } finally {
-      hold.release();
-    }
-    expect(await migration).toBe(1);
-    expect((await save).changed).toBe(true);
-
-    // The save replaced the converted draft whole: exactly the stack it
-    // compiled, nothing left over from the migration.
-    expect(
-      compile.stackEquals(
-        await stackRows(legacy),
-        compile.compileConnectionStack(nameBase(legacy), "attio", saved),
-      ),
-    ).toBe(true);
   });
 });
