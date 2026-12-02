@@ -1,7 +1,7 @@
 {{/*
 The one-origin path split, shared by the Ingress and the HTTPRoute:
 
-  /v1, /auth, /scim/v2  → api        (api surface; better-auth lives at /auth)
+  /v1, /v2, /auth       → api        (api surface; better-auth lives at /auth)
   /gw                   → gateway    (prefix-stripped: /gw/x → /x)
   the dashboard's own /auth pages → web (exact: /auth/login{,/*}, /auth/signup,
                         /auth/cli, /auth/forgot-password, /auth/reset-password;
@@ -23,8 +23,8 @@ scripts/helm-chart.test.mjs pins the two together.
 
 {{- define "onecli.routes.apiPrefixes" -}}
 - /v1
+- /v2
 - /auth
-- /scim/v2
 {{- end -}}
 
 {{/* The host part of externalUrl (no scheme, no port). */}}

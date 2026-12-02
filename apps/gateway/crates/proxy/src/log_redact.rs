@@ -177,7 +177,7 @@ mod tests {
 
     #[test]
     fn a_bare_path_is_masked_the_same_way() {
-        // WebSocket upgrades and the granular-access guard log the
+        // WebSocket upgrades and the per-request access check log the
         // path-and-query, and upgrades routinely carry the token there.
         let out = redact_for_log("/socket?room=general&access_token=wss_LIVE");
         assert_eq!(out, "/socket?room=general&access_token=***");

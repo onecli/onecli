@@ -61,6 +61,12 @@ const PRIVATE_HOST: Failure = (
     "The host resolves to a private or reserved address, which this OneCLI gateway does not connect to. Use the server's public address, or ask your OneCLI administrator to allow it.",
 );
 
+const LOOKUP_TIMED_OUT: Failure = (
+    StatusCode::GATEWAY_TIMEOUT,
+    "DESTINATION_LOOKUP_TIMEOUT",
+    "OneCLI could not look up the host in time, so it did not connect. Try again.",
+);
+
 /// Which step of the login failed, in words a user can act on. Only the
 /// variant is read: the server's own text never reaches the response.
 fn login_failure(error: &dbproxy_postgres::server::UpstreamError) -> Failure {
@@ -72,6 +78,9 @@ fn login_failure(error: &dbproxy_postgres::server::UpstreamError) -> Failure {
         UpstreamError::Rejected(_) => LOGIN_REJECTED,
         UpstreamError::Dial(dbproxy::upstream::DialError::Unreachable) => UNREACHABLE,
         UpstreamError::Dial(dbproxy::upstream::DialError::Refused { .. }) => PRIVATE_HOST,
+        UpstreamError::Dial(dbproxy::upstream::DialError::LookupTimedOut { .. }) => {
+            LOOKUP_TIMED_OUT
+        }
         UpstreamError::Unsupported(_) => FAILED,
     }
 }
@@ -151,7 +160,7 @@ pub async fn test_connection(
                 .await
                 .map_err(|_| unauthorized())?;
             claim_rate(&auth.user_id, Instant::now())?;
-            if auth.auth_method.starts_with("api_key:")
+            if auth.workspace_key
                 || auth
                     .organization_id
                     .as_ref()
@@ -217,13 +226,14 @@ async fn check(state: &GatewayState, auth: &ConnectionUser, id: &str) -> Result<
             "Connection management permission is required.",
         ));
     }
+    let owner = crypto::owners::APP_CONNECTION_CREDENTIALS.owner(&row.organization_id, &row.id);
     let decrypted = state
         .policy_engine
         .crypto
-        .decrypt(&row.credentials)
+        .decrypt(&row.credentials, &owner)
         .await
         .map_err(|_| INTERNAL)?;
-    let target = dbproxy::target::DbTarget::from_credentials(&decrypted).map_err(|_| {
+    let target = dbproxy::target::DbTarget::from_credentials(decrypted.expose()).map_err(|_| {
         (
             StatusCode::BAD_REQUEST,
             "INVALID_CONNECTION",
@@ -277,6 +287,12 @@ mod tests {
                     host: secret.into(),
                 }),
                 "PRIVATE_DESTINATION",
+            ),
+            (
+                UpstreamError::Dial(DialError::LookupTimedOut {
+                    host: secret.into(),
+                }),
+                "DESTINATION_LOOKUP_TIMEOUT",
             ),
             (
                 UpstreamError::Unsupported(secret.into()),

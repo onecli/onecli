@@ -34,22 +34,37 @@ test("an empty file gets every SECRET_SPECS secret, in valid shapes", () => {
   env.save();
 
   const again = new EnvFile(env.path);
-  assert.match(again.get("RUNNER_TOKEN"), /^rnr_[0-9a-f]{64}$/);
-  assert.match(again.get("CHANNEL_ADAPTER_TOKEN"), /^cha_[0-9a-f]{64}$/);
-  // The supervisor-session keyring: `kid.secret`, so a later rotation can
-  // append `,kid2.secret2` without touching the first key's meaning.
-  assert.match(again.get("RUNNER_SESSION_KEY"), /^k1\.[0-9a-f]{64}$/);
   for (const key of [
     "BETTER_AUTH_SECRET",
     "SECRET_ENCRYPTION_KEY",
     "GATEWAY_INTERNAL_SECRET",
+    "CREDENTIAL_PEPPER_SECRET",
   ])
     assert.equal(Buffer.from(again.get(key), "base64").length, 32);
+  assert.equal(again.get("CREDENTIAL_PEPPER_SECRET").length, 44);
+  assert.equal(again.has("CREDENTIAL_PEPPER_SECRET_OLD"), false);
+});
+
+test("a CREDENTIAL_PEPPER_SECRET shorter than 32 characters is replaced, one of 32 is kept", () => {
+  const short = load(`CREDENTIAL_PEPPER_SECRET=${"a".repeat(31)}\n`);
+  const { replaced } = run(short);
+  assert.deepEqual(replaced, ["CREDENTIAL_PEPPER_SECRET"]);
+  short.save();
+  assert.equal(
+    new EnvFile(short.path).get("CREDENTIAL_PEPPER_SECRET").length,
+    44,
+  );
+
+  const kept = `CREDENTIAL_PEPPER_SECRET=${"b".repeat(32)}\n`;
+  const exact = load(kept);
+  assert.ok(!run(exact).generated.includes("CREDENTIAL_PEPPER_SECRET"));
+  assert.deepEqual(run(exact).replaced, []);
+  assert.ok(readFileSync(exact.path, "utf8").includes(kept));
 });
 
 test("valid existing values are never touched — the file is byte-identical", () => {
   const key = Buffer.alloc(32, 7).toString("base64");
-  const content = `BETTER_AUTH_SECRET=keep-me-exactly\nSECRET_ENCRYPTION_KEY=${key}\nGATEWAY_INTERNAL_SECRET=alive\nRUNNER_TOKEN=rnr_custom\nCHANNEL_ADAPTER_TOKEN=cha_custom\nRUNNER_SESSION_KEY=k1.custom\nSSH_TERMINATOR_SECRET=ssh-secret-kept\n`;
+  const content = `BETTER_AUTH_SECRET=keep-me-exactly\nSECRET_ENCRYPTION_KEY=${key}\nGATEWAY_INTERNAL_SECRET=alive\nCREDENTIAL_PEPPER_SECRET=${"p".repeat(48)}\n`;
   const env = load(content);
   const { generated, replaced } = run(env);
   assert.deepEqual(generated, []);
@@ -63,10 +78,7 @@ test("a present-empty secret is filled in place", () => {
   const { generated } = run(env);
   assert.ok(generated.includes("BETTER_AUTH_SECRET"));
   env.save();
-  assert.match(
-    readFileSync(env.path, "utf8"),
-    /^BETTER_AUTH_SECRET=.+\n/,
-  );
+  assert.match(readFileSync(env.path, "utf8"), /^BETTER_AUTH_SECRET=.+\n/);
 });
 
 test("a whitespace-only quoted secret counts as empty and is regenerated", () => {
@@ -90,16 +102,16 @@ test("an invalid SECRET_ENCRYPTION_KEY in the FILE is replaced (it never encrypt
 test("a shell export suppresses minting, and an invalid shell value is only reported", () => {
   const env = load();
   const shell = {
-    RUNNER_TOKEN: "rnr_from_shell",
+    GATEWAY_INTERNAL_SECRET: "from_shell",
     SECRET_ENCRYPTION_KEY: "too-short",
   };
   const { generated, replaced, shadowedInvalid } = run(env, shell);
-  assert.ok(!generated.includes("RUNNER_TOKEN"));
+  assert.ok(!generated.includes("GATEWAY_INTERNAL_SECRET"));
   assert.deepEqual(replaced, []);
   assert.deepEqual(shadowedInvalid, ["SECRET_ENCRYPTION_KEY"]);
   env.save();
   const written = readFileSync(env.path, "utf8");
-  assert.ok(!written.includes("RUNNER_TOKEN"));
+  assert.ok(!written.includes("GATEWAY_INTERNAL_SECRET"));
   assert.ok(!written.includes("SECRET_ENCRYPTION_KEY"));
 });
 
@@ -107,7 +119,9 @@ test("EDITION=cloud: an absent SECRET_ENCRYPTION_KEY stays absent (KMS mode), an
   const absent = load("EDITION=cloud\n");
   run(absent);
   absent.save();
-  assert.ok(!readFileSync(absent.path, "utf8").includes("SECRET_ENCRYPTION_KEY"));
+  assert.ok(
+    !readFileSync(absent.path, "utf8").includes("SECRET_ENCRYPTION_KEY"),
+  );
 
   const invalid = load("EDITION=cloud\nSECRET_ENCRYPTION_KEY=bogus\n");
   const { replaced } = run(invalid);

@@ -5,6 +5,8 @@
 //! TLS with clients while forwarding to the real upstream server. Also home to
 //! the one "verify nothing" upstream verifier every lane shares.
 
+pub mod public;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -58,7 +60,7 @@ pub enum AppProtocol {
 }
 
 impl AppProtocol {
-    fn alpn_id(self) -> &'static [u8] {
+    pub(crate) fn alpn_id(self) -> &'static [u8] {
         match self {
             Self::Http1 => b"http/1.1",
             Self::Postgres => b"postgresql",
@@ -786,6 +788,24 @@ mod tests {
                 .permissions();
             assert_eq!(perms.mode() & 0o777, 0o600);
         }
+    }
+
+    /// The MITM lane mints for `strip_port`'s output: a bare `::1` gets an
+    /// IP SAN, the only form a client checks an IPv6 literal against.
+    #[test]
+    fn an_ipv6_leaf_carries_an_ip_san() {
+        let params = CertificateAuthority::leaf_params("::1").expect("params");
+        assert_eq!(
+            params.subject_alt_names,
+            vec![rcgen::SanType::IpAddress(std::net::IpAddr::V6(
+                std::net::Ipv6Addr::LOCALHOST
+            ))]
+        );
+        let dns = CertificateAuthority::leaf_params("example.com").expect("params");
+        assert!(matches!(
+            dns.subject_alt_names[..],
+            [rcgen::SanType::DnsName(_)]
+        ));
     }
 
     #[test]

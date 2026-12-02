@@ -4,7 +4,7 @@ import type { AuthContext } from "../providers";
 import { authMiddleware, requireWorkspaceId } from "../middleware/auth";
 import { ServiceError } from "../services/errors";
 import {
-  withAudit,
+  withAuditTx,
   AUDIT_ACTIONS,
   AUDIT_SERVICES,
   AUDIT_SOURCE,
@@ -22,14 +22,18 @@ import {
   setSecretGrant,
   type GrantScope,
 } from "../services/grants-service";
+import { VAULT_POLICY_TX_OPTIONS } from "../services/permission-service";
 
 // ── The attach-model grants surface (plans/project-attach-model.md §4.3) ────
 // Workspace scope only — org policy stays the rules surface. Two orientations
 // over the same service: the agent side (the step-3 tabs) composes onto
 // /v1/agents, the connection side (the step-4 dialog) onto /v1/connections,
-// following the policy-reflect mount pattern. Every mutation wraps withAudit,
-// which also flushes the gateway cache server-side — grants change what the
-// gateway injects and decides, so the flush is load-bearing.
+// following the policy-reflect mount pattern. Every mutation wraps
+// withAuditTx (fail closed: the grant and its audit row commit together),
+// which also flushes the gateway cache server-side after the commit. Grants
+// change what the gateway injects and decides, so the flush is load-bearing.
+// Each of the four writes publishes the vault's whole draft, so each runs
+// with the vault policy transaction's limits, not Prisma's five seconds.
 
 const grantScope = (auth: AuthContext): GrantScope => ({
   workspaceId: requireWorkspaceId(auth),
@@ -77,14 +81,15 @@ const putConnectionGrant = async (c: ConnectionGrantContext) => {
   const agentId = c.req.param("agentId");
   const connectionId = c.req.param("connectionId");
   const input = await parseGrantBody(c);
-  const result = await withAudit(
-    () =>
+  const result = await withAuditTx(
+    (tx) =>
       setConnectionGrant(
         grantScope(auth),
         agentId,
         connectionId,
         input,
         auth.userId,
+        tx,
       ),
     (r) => ({
       ...auditBase(auth),
@@ -98,6 +103,7 @@ const putConnectionGrant = async (c: ConnectionGrantContext) => {
         ruleIds: r.ruleIds,
       },
     }),
+    VAULT_POLICY_TX_OPTIONS,
   );
   return c.json(result.grants);
 };
@@ -106,19 +112,21 @@ const deleteConnectionGrant = async (c: ConnectionGrantContext) => {
   const auth = c.get("auth");
   const agentId = c.req.param("agentId");
   const connectionId = c.req.param("connectionId");
-  await withAudit(
-    () =>
+  await withAuditTx(
+    (tx) =>
       removeConnectionGrant(
         grantScope(auth),
         agentId,
         connectionId,
         auth.userId,
+        tx,
       ),
     (r) => ({
       ...auditBase(auth),
       action: AUDIT_ACTIONS.DELETE,
       metadata: { agentId, connectionId, changed: r.changed },
     }),
+    VAULT_POLICY_TX_OPTIONS,
   );
   return c.body(null, 204);
 };
@@ -149,13 +157,15 @@ export const agentGrantsRoutes = () => {
     const auth = c.get("auth");
     const agentId = c.req.param("agentId");
     const secretId = c.req.param("secretId");
-    const result = await withAudit(
-      () => setSecretGrant(grantScope(auth), agentId, secretId, auth.userId),
+    const result = await withAuditTx(
+      (tx) =>
+        setSecretGrant(grantScope(auth), agentId, secretId, auth.userId, tx),
       (r) => ({
         ...auditBase(auth),
         action: AUDIT_ACTIONS.UPDATE,
         metadata: { agentId, secretId, changed: r.changed, ruleIds: r.ruleIds },
       }),
+      VAULT_POLICY_TX_OPTIONS,
     );
     return c.json(result.grants);
   });
@@ -165,13 +175,15 @@ export const agentGrantsRoutes = () => {
     const auth = c.get("auth");
     const agentId = c.req.param("agentId");
     const secretId = c.req.param("secretId");
-    await withAudit(
-      () => removeSecretGrant(grantScope(auth), agentId, secretId, auth.userId),
+    await withAuditTx(
+      (tx) =>
+        removeSecretGrant(grantScope(auth), agentId, secretId, auth.userId, tx),
       (r) => ({
         ...auditBase(auth),
         action: AUDIT_ACTIONS.DELETE,
         metadata: { agentId, secretId, changed: r.changed },
       }),
+      VAULT_POLICY_TX_OPTIONS,
     );
     return c.body(null, 204);
   });

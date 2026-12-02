@@ -45,25 +45,17 @@ import { createApiApp } from "../app";`;
     });
   });
 
-  it("the shared model-key grant is a load-safe import", () => {
-    const source = `import { grantModelKey } from "../testing/model-key-grant.js";\n${pinInBeforeAll}`;
-    expect(classifyPgSuite(source)).toEqual({
-      invariant: true,
-      reason: "pin-before-dynamic-imports",
-    });
-  });
-
   it("a type-only import never counts against the pin", () => {
     const source = `import type { db } from "@onecli/db";\n${pinInBeforeAll}`;
     expect(classifyPgSuite(source).invariant).toBe(true);
   });
 
   it("a static import of anything else keeps the suite in both lanes", () => {
-    const source = `import { isEntitled } from "../lib/entitlements";\n${pinInBeforeAll}`;
+    const source = `import { isBuildFeature } from "../lib/build-feature-labels";\n${pinInBeforeAll}`;
     expect(classifyPgSuite(source)).toEqual({
       invariant: false,
       reason: "static-import-before-pin",
-      imports: ["../lib/entitlements"],
+      imports: ["../lib/build-feature-labels"],
     });
   });
 
@@ -103,7 +95,7 @@ describe("the real pg suites", () => {
   const invariant = laneInvariantPgSuites(PACKAGE_DIR);
 
   it("finds the suites at all (the scan is not silently empty)", () => {
-    expect(all.length).toBeGreaterThan(50);
+    expect(all.length).toBeGreaterThan(25);
   });
 
   it("keeps the unpinned and import-first suites in the onprem lane", () => {

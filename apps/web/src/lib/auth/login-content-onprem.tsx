@@ -76,16 +76,7 @@ export const OnpremLoginContent = ({
   const canSubmit = email.trim() !== "" && password !== "" && !submitting;
 
   return (
-    <AuthScreen
-      title="Log in"
-      subtitle={
-        <>
-          Continue with your account to
-          <br />
-          authenticate connections
-        </>
-      }
-    >
+    <AuthScreen title="Log in">
       {googleConfigured && (
         <>
           <GoogleButton

@@ -158,9 +158,8 @@ describe("connect notes", () => {
   });
 });
 
-describe("Slack is a channel, not a gateway app (plans/channel-aware-agents.md)", () => {
-  // An agent's Slack access is its own Slack app (agent_channels); the
-  // gateway never injects Slack credentials. The registry is the one source
+describe("Slack is not a gateway app", () => {
+  // The gateway never injects Slack credentials. The registry is the one source
   // the dashboard's Apps tab, the connect picker, the permissions UI and the
   // gateway's embedded catalog all read, so its silence here is what keeps
   // "Connect Slack" out of every surface at once. The purge migration

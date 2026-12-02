@@ -1,20 +1,24 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { useSearchParams } from "next/navigation";
 import { Button } from "@onecli/ui/components/button";
 import { Input } from "@onecli/ui/components/input";
+import { Label } from "@onecli/ui/components/label";
 import { cn } from "@onecli/ui/lib/utils";
 import { PasswordInput } from "@/components/password-input";
 import { useAuth } from "@/providers/auth-provider";
-import { AuthScreen } from "@/lib/auth/_components/auth-screen";
 import { AuthDivider } from "@/lib/auth/_components/auth-divider";
 import { AuthFormError } from "@/lib/auth/_components/auth-form-error";
 import { AuthSyncError } from "@/lib/auth/_components/auth-sync-error";
 import { GoogleButton } from "@/lib/auth/_components/google-button";
 import { redirectErrorMessage } from "@/lib/auth/auth-errors";
-import { usePostAuthRedirect } from "@/lib/auth/use-post-auth-redirect";
+import {
+  usePostAuthRedirect,
+  type PostAuthStep,
+} from "@/lib/auth/use-post-auth-redirect";
 import { PendingLanding } from "@/lib/dashboard/shell/pending-landing";
+import { OnboardingFrame } from "@/lib/screens/onboarding/onboarding-frame";
 
 /** Matches the identity layer's own floor, so the form refuses before the API does. */
 const MIN_PASSWORD_LENGTH = 8;
@@ -30,43 +34,50 @@ export interface OnpremSignupContentProps {
   /** Whether this registration takes over an existing pre-2.0 install. */
   adoptsExistingInstall: boolean;
   /**
-   * Present when the visitor arrived from a join link. Resolved server-side
-   * from the token, never from the URL — the email is what the invitation was
-   * addressed to, so the field is fixed rather than merely pre-filled.
+   * A sign-up for a purpose the server already resolved (a build with
+   * members has one). Each slot is optional: an email the account must use
+   * (shown fixed, since another address would be a dead end), a heading and
+   * a line under it, whether the Google round trip comes back to this URL,
+   * and the step the post-auth sync takes instead of the plain landing.
+   * A purposed sign-up offers no login link: it stays single-purpose.
    */
-  invitation?: {
-    token: string;
-    email: string;
-    organizationName: string;
+  purpose?: {
+    lockedEmail?: string;
+    title?: string;
+    subtitle?: ReactNode;
+    returnHere?: boolean;
+    step?: PostAuthStep;
   };
 }
 
 /**
  * Create an account. Registration is open — the route serves this screen to
  * anyone — and the server-resolved props pick the framing: the deployment's
- * first account, a pre-2.0 takeover, an invited teammate, or an ordinary
+ * first account, a pre-2.0 takeover, a purposed sign-up, or an ordinary
  * signup that starts an organization of its own.
+ *
+ * It draws in the onboarding frame, the first page of the steps a new
+ * account goes through. Signing in keeps its own screen.
  */
 export const OnpremSignupContent = ({
   googleConfigured,
   firstAccount,
   adoptsExistingInstall,
-  invitation,
+  purpose,
 }: OnpremSignupContentProps) => {
   const { isAuthenticated, signIn, signUpWithPassword } = useAuth();
   const searchParams = useSearchParams();
 
   const [name, setName] = useState("");
-  const [email, setEmail] = useState(invitation?.email ?? "");
+  const [email, setEmail] = useState(purpose?.lockedEmail ?? "");
+  const lockedEmail = purpose?.lockedEmail !== undefined;
   const [password, setPassword] = useState("");
   const [passwordTouched, setPasswordTouched] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [redirecting, setRedirecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const syncError = usePostAuthRedirect({
-    invitationToken: invitation?.token,
-  });
+  const syncError = usePostAuthRedirect(purpose?.step);
 
   const redirectError = searchParams.get("error");
 
@@ -121,15 +132,11 @@ export const OnpremSignupContent = ({
   }
 
   return (
-    <AuthScreen
-      title={invitation ? "Join the team" : "Create your account"}
+    <OnboardingFrame
+      title={purpose?.title ?? "Create your account"}
       subtitle={
-        invitation ? (
-          <>
-            You have been invited to
-            <br />
-            {invitation.organizationName}.
-          </>
+        purpose?.subtitle ? (
+          purpose.subtitle
         ) : adoptsExistingInstall ? (
           <>
             This account becomes the owner of this
@@ -152,7 +159,7 @@ export const OnpremSignupContent = ({
       }
     >
       {adoptsExistingInstall && (
-        <p className="border-border/60 bg-muted/40 text-muted-foreground mb-6 rounded-lg border px-4 py-3 text-sm">
+        <p className="border-border/60 bg-muted/40 text-muted-foreground mb-5 rounded-lg border px-4 py-3 text-sm">
           Your existing organization, workspaces, agents and API keys move to
           this account. There is nothing to migrate by hand.
         </p>
@@ -166,13 +173,13 @@ export const OnpremSignupContent = ({
             disabled={submitting}
             onClick={() => {
               setRedirecting(true);
-              // An invited signup must come back to THIS URL: the invitation
-              // token only lives in it, and the post-auth accept (and the
-              // personal-org suppression it rides on) needs it. The default
-              // callback — the dashboard origin — would drop the token on
-              // the floor across the OAuth round-trip.
+              // A purposed sign-up may live in this page's URL (its token):
+              // the default callback, the dashboard origin, would drop it
+              // across the OAuth round trip.
               signIn(
-                invitation ? { callbackURL: window.location.href } : undefined,
+                purpose?.returnHere
+                  ? { callbackURL: window.location.href }
+                  : undefined,
               );
             }}
           />
@@ -185,33 +192,41 @@ export const OnpremSignupContent = ({
           e.preventDefault();
           if (canSubmit) submit();
         }}
-        className="space-y-4"
+        className="space-y-3.5"
       >
-        <Input
-          placeholder="Name"
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          autoComplete="name"
-          autoFocus
-          disabled={submitting}
-        />
-        <Input
-          type="email"
-          placeholder="Email"
-          value={email}
-          onChange={(e) => setEmail(e.target.value)}
-          autoComplete="email"
-          // Fixed by the invitation: an account under a different address
-          // could not accept it, so editing it can only produce a dead end.
-          readOnly={Boolean(invitation)}
-          aria-readonly={invitation ? true : undefined}
-          disabled={submitting}
-          className={cn(invitation && "text-muted-foreground")}
-        />
-        <div className="space-y-2">
+        <div className="space-y-1.5">
+          <Label htmlFor="signup-name">Name</Label>
+          <Input
+            id="signup-name"
+            className="h-10"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            autoComplete="name"
+            autoFocus
+            disabled={submitting}
+          />
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="signup-email">Email</Label>
+          <Input
+            id="signup-email"
+            type="email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            autoComplete="email"
+            // Fixed by the purpose: an account under a different address
+            // could not serve it, so editing it can only produce a dead end.
+            readOnly={lockedEmail}
+            aria-readonly={lockedEmail ? true : undefined}
+            disabled={submitting}
+            className={cn("h-10", lockedEmail && "text-muted-foreground")}
+          />
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="signup-password">Password</Label>
           <PasswordInput
             id="signup-password"
-            placeholder="Password"
+            placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`}
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             onBlur={() => setPasswordTouched(true)}
@@ -223,7 +238,7 @@ export const OnpremSignupContent = ({
             aria-describedby={
               showPasswordError ? "signup-password-error" : undefined
             }
-            className={cn(showPasswordError && "border-destructive")}
+            className={cn("h-10", showPasswordError && "border-destructive")}
           />
           {showPasswordError && (
             <p id="signup-password-error" className="text-destructive text-xs">
@@ -234,7 +249,7 @@ export const OnpremSignupContent = ({
         <Button
           size="lg"
           type="submit"
-          className="w-full text-base"
+          className="h-[42px] w-full"
           loading={submitting}
           disabled={!canSubmit}
         >
@@ -242,25 +257,39 @@ export const OnpremSignupContent = ({
         </Button>
       </form>
 
-      {!invitation && !firstAccount && (
-        // Two variants go without the link: the invited screen stays
-        // single-purpose (its visitor was asked for by email, and a plain
-        // login would lose the token), and while the deployment awaits its
+      {!purpose && !firstAccount && (
+        // Two variants go without the link: a purposed screen stays
+        // single-purpose (a plain login would lose what it was for), and
+        // while the deployment awaits its
         // first account — adoption included — the login page redirects right
         // back here, so the link would be a silent dead end.
-        <p className="text-muted-foreground mt-4 text-center text-xs">
+        <p className="text-muted-foreground mt-[18px] text-center">
           Already have an account?{" "}
-          <a href="/auth/login" className="hover:text-foreground underline">
+          <a
+            href="/auth/login"
+            className="text-brand-ink font-medium underline underline-offset-[3px]"
+          >
             Log in
           </a>
         </p>
       )}
+
+      <p className="text-muted-foreground mt-2.5 text-center text-xs">
+        By continuing, you acknowledge OneCLI&apos;s{" "}
+        <a
+          href="https://onecli.sh/privacy"
+          className="hover:text-foreground underline"
+        >
+          Privacy Policy
+        </a>
+        .
+      </p>
 
       <AuthFormError
         message={
           error ?? (redirectError ? redirectErrorMessage(redirectError) : null)
         }
       />
-    </AuthScreen>
+    </OnboardingFrame>
   );
 };

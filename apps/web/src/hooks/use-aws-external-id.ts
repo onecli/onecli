@@ -2,7 +2,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { awsExternalId } from "@/lib/api";
-import { queryKeys } from "@/lib/api/keys";
+import { useQueryKeys } from "@/hooks/use-query-keys";
 
 /**
  * The organization's AWS `sts:ExternalId`, for the AWS Role connect screen.
@@ -19,9 +19,11 @@ import { queryKeys } from "@/lib/api/keys";
 export const useAwsExternalId = (scope?: {
   workspaceId?: string;
   orgId?: string;
-}) =>
-  useQuery({
+}) => {
+  const queryKeys = useQueryKeys();
+  return useQuery({
     queryKey: queryKeys.awsExternalId.all(scope),
     queryFn: async () => (await awsExternalId.get(scope)).externalId,
     staleTime: Infinity,
   });
+};

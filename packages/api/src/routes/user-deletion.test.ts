@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { oldKeyToken } from "../testing/old-key";
 
 // The account-deletion pair on /v1/user answers the PERSON, not a tenant:
 //
@@ -7,10 +8,21 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 //     not even resolve such a session);
 //   - an API key — which acts for a workspace or an org — is refused, even
 //     a valid one, because a key must never delete the account that owns it;
-//   - the edition's session enforcer (enterprise "require SSO") still
+//   - the build's session policy (a hook that may refuse a session) still
 //     applies, exactly as on every other session route;
 //   - the service's refusal (an owned org with other members) reaches the
 //     wire as the documented 409 envelope, not a 500.
+
+const ORG_KEY_TOKEN = oldKeyToken("55", "organization");
+
+vi.hoisted(() => {
+  // A key is found by its hash, and a hash needs the pepper. A test
+  // value, in parts so the file holds no key-shaped literal.
+  process.env.CREDENTIAL_PEPPER_SECRET = [
+    "unit-credential-pepper",
+    "0123456789abcdef",
+  ].join("-");
+});
 
 const state = vi.hoisted(() => ({
   session: null as { id: string; email: string } | null,
@@ -18,34 +30,38 @@ const state = vi.hoisted(() => ({
   deleted: 0,
 }));
 
-vi.mock("@onecli/db", () => ({
-  Prisma: { PrismaClientKnownRequestError: class extends Error {} },
-  db: {
-    apiKey: {
-      findUnique: async () => ({
-        userId: "user-1",
-        organizationId: "org-1",
-        scope: "organization",
-      }),
-      findFirst: async () => null,
+vi.mock("@onecli/db", async () => {
+  const { mockedOldKeys } = await import("../testing/old-key-mock");
+  return {
+    Prisma: { PrismaClientKnownRequestError: class extends Error {} },
+    db: {
+      managingKey: mockedOldKeys([
+        {
+          key: ORG_KEY_TOKEN,
+          userId: "user-1",
+          organizationId: "org-1",
+          workspaceId: null,
+        },
+      ]),
+      user: {
+        findUnique: async ({
+          where,
+        }: {
+          where: { externalAuthId?: string; id?: string };
+        }) =>
+          where.externalAuthId === "ext-1" || where.id === "user-1"
+            ? { id: "user-1", email: "person@example.com" }
+            : null,
+      },
+      // The org-less session has no memberships anywhere. The key's person
+      // is an active member of the key's organization, asked for by name.
+      organizationMember: {
+        findFirst: async ({ where }: { where: { organizationId?: string } }) =>
+          where.organizationId === "org-1" ? { userId: "user-1" } : null,
+      },
     },
-    user: {
-      findUnique: async ({
-        where,
-      }: {
-        where: { externalAuthId?: string; id?: string };
-      }) =>
-        where.externalAuthId === "ext-1" || where.id === "user-1"
-          ? { id: "user-1", email: "person@example.com" }
-          : null,
-    },
-    // The org-less session has no memberships anywhere.
-    organizationMember: { findFirst: async () => null },
-    // CI's cloud lane injects the enterprise "require SSO" enforcer, which
-    // asks whether the session's email domain is enforced; no domain is.
-    organizationDomain: { findFirst: async () => null },
-  },
-}));
+  };
+});
 
 vi.mock("../services/account-deletion-service", async () => {
   const { ServiceError } = await import("../services/errors");
@@ -62,13 +78,19 @@ vi.mock("../services/account-deletion-service", async () => {
 
 const { createApiApp } = await import("../app");
 const { initSessionEnforcer } = await import("../providers");
+const { fixedAccessCheck } = await import("../testing/fixed-access-check");
 
+// On the cloud lane the session check is a slot the build fills; this stand-in
+// lets every session through, as a build whose check finds nothing to refuse.
 const app = createApiApp(
   { getSession: async () => state.session },
-  { roleResolver: { getUserRole: async () => "owner" } },
+  {
+    accessCheck: fixedAccessCheck("owner"),
+    hooks: { sessionCheck: async () => null },
+  },
 );
 
-const ORG_KEY = { Authorization: "Bearer oc_org_test-key" };
+const ORG_KEY = { Authorization: `Bearer ${ORG_KEY_TOKEN}` };
 
 afterEach(() => {
   state.session = null;
@@ -103,13 +125,13 @@ describe("GET /v1/user/deletion-impact", () => {
   it("honors the edition's session enforcer", async () => {
     state.session = { id: "ext-1", email: "person@example.com" };
     initSessionEnforcer(async () => ({
-      error: "SSO required",
-      code: "sso_required",
+      error: "Session refused by policy",
+      code: "session_refused",
     }));
     const res = await app.request("/v1/user/deletion-impact");
     expect(res.status).toBe(401);
     expect(await res.json()).toMatchObject({
-      error: { code: "sso_required", message: "SSO required" },
+      error: { code: "session_refused", message: "Session refused by policy" },
     });
   });
 });

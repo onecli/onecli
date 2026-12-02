@@ -5,19 +5,52 @@
 // install must be complete ON DISK — a value living only in the wizard's
 // shell would vanish with it.
 
+import { randomBytes } from "node:crypto";
+
 import { resolveEnv } from "../lib/env-file.mjs";
 import { ensureSecrets } from "../lib/secrets.mjs";
-import { ensureSshEnv } from "../lib/ssh-env.mjs";
 import {
+  databaseVolumeExists,
   detectBindHost,
-  detectDockerGid,
   legacyVolumeSecret,
+  pgVolumeName,
 } from "./detect.mjs";
 import { SetupError } from "./errors.mjs";
+import {
+  hostForUrl,
+  isIPv6Bind,
+  LOOPBACK_HOSTS,
+  plainHost,
+  WILDCARD_HOSTS,
+} from "./hosts.mjs";
 import { log } from "./ui.mjs";
 
-const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
-const WILDCARD_HOSTS = new Set(["0.0.0.0", "::", "[::]"]);
+/**
+ * The host agents are given for the gateway, or undefined to keep the
+ * compose default (127.0.0.1 and the port) on a loopback or wildcard bind.
+ * agent.env and the connect script take host:port with a name or an IPv4
+ * address, never an IPv6 literal, so an IPv6 bind gives agents the URL's
+ * host name, and refuses when the URL has none.
+ */
+const agentGatewayHost = (bind, url) => {
+  const plain = plainHost(bind);
+  if (LOOPBACK_HOSTS.has(plain) || WILDCARD_HOSTS.has(plain)) return undefined;
+  if (!isIPv6Bind(bind)) return bind;
+  let name;
+  try {
+    name = new URL(url ?? "").hostname;
+  } catch {
+    name = undefined;
+  }
+  if (name && !name.startsWith("[") && !LOOPBACK_HOSTS.has(name)) return name;
+  throw new SetupError(
+    `--bind=${bind} is an IPv6 address, and agents reach the gateway by a host name or an IPv4 address.`,
+    [
+      "Re-run with --external-url=http://<a name that resolves to it>:10254",
+      "Or set ONECLI_AGENT_PROXY_ADDRESS=<that name>:10255 in docker/.env first",
+    ],
+  );
+};
 
 /**
  * Strict validation for the canonical URL only (the legacy APP_URL alias
@@ -58,7 +91,7 @@ export const resolveDisplayUrls = (envFile) => {
     canonical ??
     alias ??
     (bind && !LOOPBACK_HOSTS.has(bind) && !WILDCARD_HOSTS.has(bind)
-      ? `http://${bind}:${appPort}`
+      ? `http://${hostForUrl(bind)}:${appPort}`
       : `http://localhost:${appPort}`);
   if (!canonical && alias)
     return {
@@ -118,6 +151,29 @@ export const provisionEnv = async (envFile, opts) => {
       `Replaced ${key}: the app rejects the existing value at runtime, so it never encrypted anything.`,
     );
 
+  // The bundled database's password. postgres sets it only when it first
+  // makes the database, so a database that already exists keeps the old
+  // compose default, written down here so the file says what is in use.
+  if (!envFile.get("POSTGRES_PASSWORD")) {
+    const existing = (opts.databaseExists ?? databaseVolumeExists)(
+      pgVolumeName(process.env, envFile.get("COMPOSE_PROJECT_NAME")),
+    );
+    envFile.upsert(
+      "POSTGRES_PASSWORD",
+      existing ? "onecli" : randomBytes(24).toString("hex"),
+      {
+        comment: existing
+          ? "The bundled database's password, as it was made. To change it, see Upgrading in docs/self-hosting.md."
+          : "The bundled database's password. Set once, when the database is first made.",
+      },
+    );
+    if (existing)
+      log.warn(
+        "The database was made with the default password. docs/self-hosting.md (Upgrading) says how to change it.",
+      );
+    else log.step("Generated POSTGRES_PASSWORD");
+  }
+
   const existingBind = envFile.get("ONECLI_BIND_HOST");
   if (!existingBind) {
     const bind = opts.bind || detectBindHost();
@@ -162,16 +218,40 @@ export const provisionEnv = async (envFile, opts) => {
       });
   } else if (!envFile.get("ONECLI_EXTERNAL_URL") && !envFile.get("APP_URL")) {
     if (bind && !LOOPBACK_HOSTS.has(bind) && !WILDCARD_HOSTS.has(bind)) {
-      envFile.upsert("ONECLI_EXTERNAL_URL", `http://${bind}:${appPort}`, {
-        comment:
-          "Frozen at install from the detected bind address; edit to the address people browse to.",
-      });
+      envFile.upsert(
+        "ONECLI_EXTERNAL_URL",
+        `http://${hostForUrl(bind)}:${appPort}`,
+        {
+          comment:
+            "Frozen at install from the detected bind address; edit to the address people browse to.",
+        },
+      );
     } else {
       envFile.hintStub("ONECLI_EXTERNAL_URL", `http://localhost:${appPort}`, {
         comment:
           "The URL people open OneCLI at; every other address derives from it.\nhttp means ports; https means a proxy in front. Uncomment to change:",
       });
     }
+  }
+
+  // Where agents reach the gateway. On a bridge or LAN bind, that address
+  // answers from the host and from containers on the default bridge alike.
+  // A loopback bind keeps the compose default (127.0.0.1 and the port).
+  if (
+    !envFile.get("ONECLI_AGENT_PROXY_ADDRESS") &&
+    !envFile.get("GATEWAY_BASE_URL") &&
+    bind
+  ) {
+    const host = agentGatewayHost(
+      bind,
+      envFile.get("ONECLI_EXTERNAL_URL") ?? envFile.get("APP_URL"),
+    );
+    const gatewayPort = envFile.get("ONECLI_GATEWAY_PORT") ?? "10255";
+    if (host)
+      envFile.upsert("ONECLI_AGENT_PROXY_ADDRESS", `${host}:${gatewayPort}`, {
+        comment:
+          "Where agents reach the gateway, from this host and from its containers.",
+      });
   }
 
   // Cross-check: a bind and a URL that disagree about reachability are the
@@ -192,69 +272,10 @@ export const provisionEnv = async (envFile, opts) => {
         log.warn(
           `The URL says ${urlHost} but ports publish only on 127.0.0.1, so nobody at ${urlHost} can reach them. Re-run with --bind=${urlHost} (or a proxy in front) if others should connect directly.`,
         );
-      else if (!bindIsLoopback && bind !== "0.0.0.0" && urlIsLoopback)
+      else if (!bindIsLoopback && !WILDCARD_HOSTS.has(bind) && urlIsLoopback)
         log.warn(
-          `Ports publish on ${bind} but the URL says ${urlHost}, so emails, Slack buttons and agent links will point at ${urlHost} and only work on this machine.`,
+          `Ports publish on ${bind} but the URL says ${urlHost}, so emails and agent links will point at ${urlHost} and only work on this machine.`,
         );
     }
   }
-
-  // Hosted agents are the point — the runner is always on, no question asked
-  // (`--no-runner` is the scripted opt-out), with the price named out loud:
-  // the runner mounts the Docker socket. An existing COMPOSE_PROFILES line is
-  // the operator's choice and is never rewritten; present-empty means
-  // deliberately off.
-  let profiles = envFile.get("COMPOSE_PROFILES");
-  if (profiles === undefined) {
-    const list = [];
-    if (!opts.noRunner) list.push("runner");
-    if (opts.channelAdapter) list.push("channel-adapter");
-    profiles = list.join(",");
-    envFile.upsert("COMPOSE_PROFILES", profiles, {
-      comment:
-        "Optional services: runner = hosted agents, channel-adapter = Slack. Empty disables both.",
-    });
-    log.step(
-      opts.noRunner
-        ? "Hosted agents off. Set COMPOSE_PROFILES=runner here later to enable them"
-        : "Hosted agents enabled (runner profile; the runner mounts the Docker socket to start sandboxes)",
-    );
-  } else if (opts.noRunner || opts.channelAdapter)
-    log.warn(
-      "--no-runner/--channel-adapter ignored: docker/.env already sets COMPOSE_PROFILES; edit that line to change the services.",
-    );
-
-  // Written unconditionally (matching install.sh): the documented later-enable
-  // path is editing COMPOSE_PROFILES in docker/.env, and the runner must not
-  // then start with group_add "0" for want of a GID nobody detected.
-  if (!envFile.has("DOCKER_GID"))
-    envFile.upsert("DOCKER_GID", detectDockerGid(), {
-      comment:
-        "Group of /var/run/docker.sock as CONTAINERS see it (Docker Desktop's host view is wrong).",
-    });
-
-  // SSH into hosted agents rides the runner profile — meaningless without it,
-  // and gating here means a --no-runner install advertises no dead door.
-  // Provisioned AFTER the external URL is frozen, so SSH_HOST derives from the
-  // real hostname (not a stale localhost). Skipped whole on the cloud edition.
-  const runnerOn = profiles
-    .split(",")
-    .map((p) => p.trim())
-    .includes("runner");
-  if (runnerOn) {
-    const { external } = resolveDisplayUrls(envFile);
-    let hostname = "localhost";
-    try {
-      hostname = new URL(external).hostname;
-    } catch {
-      /* keep localhost — provisioning must never crash the wizard */
-    }
-    const sshGenerated = ensureSshEnv(envFile, resolveEnv(envFile, {}), {
-      hostname,
-    });
-    if (sshGenerated.length)
-      log.step(`Generated ${sshGenerated.join(", ")} (SSH into hosted agents)`);
-  }
-
-  return { profiles };
 };

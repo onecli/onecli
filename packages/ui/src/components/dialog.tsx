@@ -60,19 +60,32 @@ function DialogContent({
       <DialogOverlay />
       <DialogPrimitive.Content
         data-slot="dialog-content"
-        // LOCAL DEVIATION from upstream shadcn (one segment, re-apply after a
-        // `shadcn add dialog`): `max-h-[calc(100dvh-2rem)] overflow-y-auto
-        // overscroll-contain`. Upstream bounds only the WIDTH, so a dialog
-        // whose content outgrows the viewport centers itself around the
-        // midpoint and hangs off both ends — and because it is `fixed`, the
-        // page cannot scroll to it either: the title and the footer buttons
-        // become literally unreachable. This is the floor that keeps every
-        // dialog operable. Dialogs with a known-long region should still lay
-        // themselves out as `flex flex-col` + `DialogBody` (below), which
-        // keeps the header, footer, and close button pinned while only the
-        // body scrolls; `cn` lets those override the `grid`/`max-h` here.
+        // LOCAL DEVIATIONS from upstream shadcn (two segments here, plus
+        // `wrap-anywhere` on `DialogTitle` and `DialogDescription`; re-apply
+        // all after a `shadcn add dialog`):
+        //
+        // 1. `max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain`.
+        //    Upstream bounds only the WIDTH, so a dialog whose content
+        //    outgrows the viewport centers itself around the midpoint and
+        //    hangs off both ends — and because it is `fixed`, the page cannot
+        //    scroll to it either: the title and the footer buttons become
+        //    literally unreachable. This is the floor that keeps every dialog
+        //    operable. Dialogs with a known-long region should still lay
+        //    themselves out as `flex flex-col` + `DialogBody` (below), which
+        //    keeps the header, footer, and close button pinned while only the
+        //    body scrolls; `cn` lets those override the `grid`/`max-h` here.
+        //
+        // 2. `grid-cols-1`: one column of `minmax(0, 1fr)`, so the column is
+        //    exactly the dialog's width. Upstream leaves the grid's column
+        //    implicit (`auto`), and a grid item's minimum width is its
+        //    content's: one line that does not wrap (a `truncate`d command,
+        //    a long name in a flex row) widened the column past the dialog,
+        //    so that line could never truncate, and with (1)'s overflow the
+        //    whole dialog scrolled sideways, its buttons and the close button
+        //    off to one side. Bounded, every child gets the dialog's width
+        //    and its own `truncate` / `min-w-0` / `break-words` work.
         className={cn(
-          "bg-card data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-[0.97] data-[state=closed]:zoom-out-[0.97] fixed top-[50%] left-[50%] z-50 grid max-h-[calc(100dvh-2rem)] w-full max-w-[calc(100%-2rem)] translate-x-[-50%] translate-y-[-50%] gap-4 overflow-y-auto overscroll-contain rounded-xl border p-6 shadow-lg duration-200 outline-none sm:max-w-lg",
+          "bg-card data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-[0.97] data-[state=closed]:zoom-out-[0.97] fixed top-[50%] left-[50%] z-50 grid max-h-[calc(100dvh-2rem)] w-full max-w-[calc(100%-2rem)] translate-x-[-50%] translate-y-[-50%] grid-cols-1 gap-4 overflow-y-auto overscroll-contain rounded-xl border p-6 shadow-lg duration-200 outline-none sm:max-w-lg",
           className,
         )}
         {...props}
@@ -200,7 +213,14 @@ function DialogTitle({
   return (
     <DialogPrimitive.Title
       data-slot="dialog-title"
-      className={cn("text-lg leading-none font-semibold", className)}
+      // LOCAL DEVIATION (re-apply after a `shadcn add dialog`): `wrap-anywhere`
+      // here and on `DialogDescription`, so a name with no space in it (an
+      // id, a token-shaped name) wraps inside the dialog instead of running
+      // past it and scrolling the dialog sideways.
+      className={cn(
+        "text-lg leading-none font-semibold wrap-anywhere",
+        className,
+      )}
       {...props}
     />
   );
@@ -213,7 +233,7 @@ function DialogDescription({
   return (
     <DialogPrimitive.Description
       data-slot="dialog-description"
-      className={cn("text-muted-foreground text-sm", className)}
+      className={cn("text-muted-foreground text-sm wrap-anywhere", className)}
       {...props}
     />
   );

@@ -34,7 +34,7 @@ use crate::reason;
 use crate::tokens::MAX_IDENTIFIER_BYTES;
 
 /// The most memory a session's tracked statements may take (their names and
-/// audit text, plus [`ENTRY_BYTES`] each). Drivers that cache statements
+/// audit text, plus `ENTRY_BYTES` each). Drivers that cache statements
 /// hold a few hundred; past the budget, preparing another is refused, since
 /// a statement the gateway did not track would be judged blind.
 pub const MAX_PREPARED_BYTES: usize = 2 * 1024 * 1024;

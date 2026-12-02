@@ -8,7 +8,7 @@
  *
  * `local-admin` is unforgeable as a marker: it was written by exactly one
  * function, it is unique-constrained, and nothing can produce it now — the
- * identity layer stamps `ba:<uuid>` and Cognito stamps a provider subject.
+ * identity layer stamps `ba:<uuid>` and the hosted sign-in stamps a provider subject.
  *
  * These retire once the upgrade window closes; nothing else may depend on them.
  */

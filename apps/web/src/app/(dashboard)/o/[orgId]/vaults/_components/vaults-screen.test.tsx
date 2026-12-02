@@ -1,0 +1,967 @@
+// @vitest-environment jsdom
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { useSyncExternalStore } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { V2Page } from "@/lib/api/v2-client";
+import type { Vault, VaultListQuery } from "@/lib/api/v2-vaults";
+
+// A small stand-in for the router: `push` and `replace` change the URL the
+// screen reads, as the real one does.
+const nav = vi.hoisted(() => {
+  const listeners = new Set<() => void>();
+  const state = { search: "" };
+  const go = (href: string) => {
+    state.search = href.includes("?") ? href.slice(href.indexOf("?")) : "";
+    for (const listener of listeners) listener();
+  };
+  return {
+    state,
+    listeners,
+    push: vi.fn(go),
+    replace: vi.fn(go),
+  };
+});
+// The shallow URL moves (tabs, filters, pages of a list) land where the
+// router's do.
+vi.mock("@/lib/shallow-url", () => ({
+  pushUrl: nav.push,
+  replaceUrl: nav.replace,
+}));
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ push: nav.push, replace: nav.replace }),
+  useSearchParams: () =>
+    new URLSearchParams(
+      useSyncExternalStore(
+        (listener) => {
+          nav.listeners.add(listener);
+          return () => nav.listeners.delete(listener);
+        },
+        () => nav.state.search,
+      ),
+    ),
+}));
+
+vi.mock("sonner", () => ({
+  toast: { success: vi.fn(), error: vi.fn() },
+}));
+
+const api = vi.hoisted(() => ({
+  list: vi.fn<(query?: VaultListQuery) => Promise<V2Page<Vault>>>(),
+  create: vi.fn<(name: string, key: string) => Promise<Vault>>(),
+  rename: vi.fn<(id: string, name: string) => Promise<Vault>>(),
+  remove: vi.fn<(id: string) => Promise<void>>(),
+}));
+vi.mock("@/lib/api/v2-vaults", () => ({ ...api, VAULTS_PAGE_SIZE: 50 }));
+
+const { VaultsScreen } = await import("./vaults-screen");
+const { V2ApiError } = await import("@/lib/api/v2-client");
+const { toast } = await import("sonner");
+
+const vault = (n: number, over: Partial<Vault> = {}): Vault => ({
+  id: `v${n}`,
+  name: `Vault ${n}`,
+  slug: `vault-${n}`,
+  personal: false,
+  agentCount: n,
+  itemCount: n + 1,
+  lastUsedAt: null,
+  createdAt: "2026-11-01T10:00:00.000Z",
+  members: [],
+  memberCount: 0,
+  ...over,
+});
+
+const page = (data: Vault[], nextCursor: string | null = null) => ({
+  data,
+  nextCursor,
+});
+
+const refusal = (status: number) =>
+  new V2ApiError({
+    status,
+    code: null,
+    message: 'A workspace with slug "x" already exists',
+    details: [],
+    requestId: "req-7",
+  });
+
+const show = (search = "") => {
+  nav.state.search = search;
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={client}>
+      <VaultsScreen orgId="o1" />
+    </QueryClientProvider>,
+  );
+};
+
+/** The vaults' names in order, from the table or from the grid's cards. */
+const rowNames = () =>
+  screen.queryByRole("table")
+    ? screen
+        .getAllByRole("row")
+        .slice(1)
+        .map((row) => within(row).getByRole("link").textContent)
+    : within(screen.getByRole("list", { name: "Vaults" }))
+        .getAllByRole("link")
+        .map((link) => link.textContent);
+
+const openMenu = async (name: string, item: string) => {
+  await userEvent.click(
+    screen.getByRole("button", { name: `More actions for ${name}` }),
+  );
+  await userEvent.click(await screen.findByRole("menuitem", { name: item }));
+};
+
+afterEach(() => {
+  for (const fn of Object.values(api)) fn.mockReset();
+  nav.push.mockClear();
+  nav.replace.mockClear();
+  nav.listeners.clear();
+  vi.mocked(toast.success).mockClear();
+});
+
+describe("the vaults screen: reading", () => {
+  it("shows a skeleton, then each vault with its counts and a link built from its id", async () => {
+    api.list.mockResolvedValue(page([vault(1), vault(2)]));
+    show("?view=list");
+    expect(screen.getByText("Loading vaults")).toBeInTheDocument();
+    expect(
+      await screen.findByRole("link", { name: "Vault 1" }),
+    ).toHaveAttribute("href", "/o/o1/v/v1");
+    expect(screen.queryByText("Loading vaults")).toBeNull();
+    expect(
+      screen.getAllByRole("columnheader").map((th) => th.textContent),
+    ).toEqual(["Vault", "Items", "Agents", "Created", "Actions"]);
+    const cells = within(screen.getAllByRole("row")[2] as HTMLElement)
+      .getAllByRole("cell")
+      .map((td) => td.textContent);
+    expect(cells.slice(0, 3)).toEqual(["Vault 2", "3", "2"]);
+    expect(api.list).toHaveBeenCalledWith({ q: "", cursor: null }, undefined);
+    // One page of vaults: nothing to page through.
+    expect(screen.queryByRole("navigation")).toBeNull();
+  });
+
+  it("draws a vault's name as text, whatever it holds", async () => {
+    const name = '<img src=x onerror="alert(1)">';
+    api.list.mockResolvedValue(page([vault(1, { name })]));
+    const { container } = show();
+    expect(await screen.findByRole("link", { name })).toBeInTheDocument();
+    expect(container.querySelector("img")).toBeNull();
+  });
+
+  it("builds a vault's link from its id, encoded, never from its name", async () => {
+    api.list.mockResolvedValue(
+      page([vault(1, { id: "../../auth/login", name: "javascript:alert(1)" })]),
+    );
+    show();
+    expect(
+      await screen.findByRole("link", { name: "javascript:alert(1)" }),
+    ).toHaveAttribute("href", "/o/o1/v/..%2F..%2Fauth%2Flogin");
+  });
+
+  it("shows a slug under a name only where another vault shares that name", async () => {
+    api.list.mockResolvedValue(
+      page([
+        vault(1, { name: "Engineering", slug: "engineering" }),
+        vault(2, { name: " engineering ", slug: "engineering-2" }),
+        vault(3, { name: "Staging", slug: "staging" }),
+      ]),
+    );
+    show("?view=list");
+    await screen.findByRole("link", { name: "Staging" });
+    const rows = screen.getAllByRole("row").slice(1) as HTMLElement[];
+    const firstCell = (row: HTMLElement) =>
+      within(row).getAllByRole("cell")[0]?.textContent;
+    expect(rows.map(firstCell)).toEqual([
+      "Engineeringengineering",
+      " engineering engineering-2",
+      "Staging",
+    ]);
+    // The link's name stays the vault's name alone.
+    expect(screen.getByRole("link", { name: "Engineering" })).toHaveAttribute(
+      "href",
+      "/o/o1/v/v1",
+    );
+  });
+
+  it("says nothing about a vault's kind, in either view", async () => {
+    api.list.mockResolvedValue(page([vault(1)]));
+    for (const search of ["", "?view=list"]) {
+      const { unmount } = show(search);
+      const link = await screen.findByRole("link", { name: "Vault 1" });
+      const holder = link.closest("li, tr");
+      expect(holder?.textContent).not.toMatch(/private|shared|personal/i);
+      unmount();
+    }
+  });
+
+  it("tints a shared vault's tile teal and a personal one brand green, with no badge", async () => {
+    api.list.mockResolvedValue(
+      page([vault(1, { name: "Engineering" }), vault(2, { personal: true })]),
+    );
+    show();
+    const shared = (await screen.findByRole("link", { name: "Engineering" }))
+      .closest("li")
+      ?.querySelector('[data-kind="shared"]');
+    const personal = screen
+      .getByRole("link", { name: "Vault 2" })
+      .closest("li")
+      ?.querySelector('[data-kind="personal"]');
+    expect(shared).toHaveClass("bg-vault-shared");
+    expect(shared).toHaveTextContent("En");
+    expect(personal).toHaveClass("bg-brand");
+    expect(personal).not.toHaveClass("bg-vault-shared");
+  });
+
+  it("stacks a card's members as initials, four at most, then +N", async () => {
+    const person = (n: number, name: string) => ({
+      id: `u${n}`,
+      name,
+      email: `person${n}@example.com`,
+      image: null,
+    });
+    api.list.mockResolvedValue(
+      page([
+        vault(1, {
+          members: [
+            person(1, "Dana Levi"),
+            person(2, "person2@example.com"),
+            person(3, "Omer"),
+            person(4, "Yael Cohen"),
+            person(5, "Noa Bar"),
+          ],
+          memberCount: 6,
+        }),
+        vault(2),
+      ]),
+    );
+    show();
+    const card = (await screen.findByRole("link", { name: "Vault 1" })).closest(
+      "li",
+    ) as HTMLElement;
+    const strip = within(card).getByRole("list", { name: "Members" });
+    const faces = within(strip).getAllByRole("img");
+    expect(faces.map((face) => face.textContent)).toEqual([
+      "DL",
+      "PE",
+      "OM",
+      "+3",
+    ]);
+    expect(faces.map((face) => face.getAttribute("aria-label"))).toEqual([
+      "Dana Levi",
+      "person2@example.com",
+      "Omer",
+      "3 more",
+    ]);
+    expect(faces[0]).toHaveClass("size-8", "rounded-full", "ring-2");
+    // A vault with nobody listed shows no strip at all.
+    const bare = screen.getByRole("link", { name: "Vault 2" }).closest("li");
+    expect(within(bare as HTMLElement).queryByRole("list")).toBeNull();
+  });
+
+  it("shows a failed read with its request id, and retries in place", async () => {
+    api.list.mockRejectedValueOnce(refusal(500));
+    show();
+    expect(
+      await screen.findByText("Could not load your vaults"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("req-7")).toBeInTheDocument();
+    expect(screen.queryByText(/workspace|slug/i)).toBeNull();
+
+    api.list.mockResolvedValue(page([vault(1)]));
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(
+      await screen.findByRole("link", { name: "Vault 1" }),
+    ).toBeInTheDocument();
+  });
+
+  it("offers New vault when the person can use no vault here", async () => {
+    api.list.mockResolvedValue(page([]));
+    show();
+    expect(await screen.findByText("No vaults yet")).toBeInTheDocument();
+    expect(screen.queryByRole("table")).toBeNull();
+    // The header's button and the empty state's.
+    expect(screen.getAllByRole("button", { name: "New vault" })).toHaveLength(
+      2,
+    );
+  });
+});
+
+describe("the vaults screen: search", () => {
+  it("asks the server once typing rests, and keeps the search in the URL", async () => {
+    api.list.mockImplementation(async ({ q } = {}) =>
+      q ? page([vault(2, { name: "Prod" })]) : page([vault(1), vault(2)]),
+    );
+    show();
+    await screen.findByRole("link", { name: "Vault 1" });
+    // `delay: null`: the three keys go in without yielding to the event
+    // loop. The default yields a task between keys, and on a loaded machine
+    // that gap can outlast the 250 ms rest, which searches for "p" (seen in
+    // a loaded run). The debounce is still what keeps "p" and "pr" from
+    // being sent.
+    await userEvent.type(
+      screen.getByRole("searchbox", { name: "Search vaults and items" }),
+      "pro",
+      { delay: null },
+    );
+    await waitFor(() => expect(rowNames()).toEqual(["Prod"]));
+    // One history entry for the search, not one per letter, and no call
+    // for "p" or "pr".
+    expect(nav.replace).toHaveBeenCalledTimes(1);
+    expect(nav.replace).toHaveBeenCalledWith("/o/o1/vaults?q=pro");
+    expect(nav.push).not.toHaveBeenCalled();
+    expect(api.list.mock.calls.map(([query]) => query?.q)).toEqual(["", "pro"]);
+  });
+
+  it("reads the search from a link, and fills the field with it", async () => {
+    api.list.mockResolvedValue(page([vault(1)]));
+    show("?q=stag");
+    await screen.findByRole("link", { name: "Vault 1" });
+    expect(screen.getByRole("searchbox")).toHaveValue("stag");
+    expect(api.list).toHaveBeenCalledWith(
+      { q: "stag", cursor: null },
+      undefined,
+    );
+  });
+
+  it("trims and bounds a search from a link, as the API does", async () => {
+    api.list.mockResolvedValue(page([]));
+    show(`?q=${"%20".repeat(3)}${"x".repeat(150)}`);
+    await screen.findByText("No vaults match");
+    expect(api.list).toHaveBeenCalledWith(
+      { q: "x".repeat(100), cursor: null },
+      undefined,
+    );
+  });
+
+  it("says no vault matches, as text, and clears the search", async () => {
+    const q = "<b>nope</b>";
+    api.list.mockImplementation(async ({ q: asked } = {}) =>
+      asked ? page([]) : page([vault(1)]),
+    );
+    const { container } = show(`?q=${encodeURIComponent(q)}`);
+    expect(await screen.findByText("No vaults match")).toBeInTheDocument();
+    expect(screen.getByText(q)).toBeInTheDocument();
+    expect(container.querySelector("b")).toBeNull();
+
+    // Two buttons clear the search here: the field's own and this one.
+    const empty = container.querySelector<HTMLElement>('[data-slot="empty"]');
+    expect(empty).not.toBeNull();
+    expect(
+      screen.getAllByRole("button", { name: "Clear search" }),
+    ).toHaveLength(2);
+    await userEvent.click(
+      within(empty as HTMLElement).getByRole("button", {
+        name: "Clear search",
+      }),
+    );
+    expect(
+      await screen.findByRole("link", { name: "Vault 1" }),
+    ).toBeInTheDocument();
+    expect(nav.replace).toHaveBeenLastCalledWith("/o/o1/vaults");
+    expect(screen.getByRole("searchbox")).toHaveValue("");
+  });
+
+  it("a new search starts at its first page", async () => {
+    api.list.mockResolvedValue(page([vault(1)], "c9"));
+    show("?cursor=c2");
+    await screen.findByRole("link", { name: "Vault 1" });
+    await userEvent.type(screen.getByRole("searchbox"), "ab");
+    await waitFor(() =>
+      expect(nav.replace).toHaveBeenCalledWith("/o/o1/vaults?q=ab"),
+    );
+    expect(api.list).toHaveBeenLastCalledWith(
+      { q: "ab", cursor: null },
+      undefined,
+    );
+  });
+});
+
+describe("the vaults screen: pages", () => {
+  const pages = () =>
+    api.list.mockImplementation(async ({ cursor } = {}) =>
+      cursor === "c2"
+        ? page([vault(51), vault(52)], "c3")
+        : cursor === "c3"
+          ? page([vault(101)])
+          : page([vault(1), vault(2)], "c2"),
+    );
+
+  it("walks forward with the API's cursor in the URL, and back", async () => {
+    pages();
+    show();
+    await screen.findByRole("link", { name: "Vault 1" });
+    const pager = () =>
+      within(screen.getByRole("navigation", { name: "Pages of vaults" }));
+    expect(screen.getByText("Showing 1 to 2")).toBeInTheDocument();
+    expect(
+      pager().getByRole("link", { name: "Go to next page" }),
+    ).toHaveAttribute("href", "/o/o1/vaults?cursor=c2");
+    // The first page has nothing before it: not a link, not in tab order.
+    const off = pager().getByLabelText("Go to previous page");
+    expect(off).not.toHaveAttribute("href");
+    expect(off).toHaveAttribute("aria-disabled", "true");
+
+    await userEvent.click(
+      pager().getByRole("link", { name: "Go to next page" }),
+    );
+    await screen.findByRole("link", { name: "Vault 51" });
+    expect(nav.push).toHaveBeenLastCalledWith("/o/o1/vaults?cursor=c2");
+    expect(screen.getByText("Showing 51 to 52")).toBeInTheDocument();
+
+    await userEvent.click(
+      pager().getByRole("link", { name: "Go to next page" }),
+    );
+    await screen.findByRole("link", { name: "Vault 101" });
+    expect(screen.getByText("Showing 101")).toBeInTheDocument();
+    expect(pager().getByLabelText("Go to next page")).not.toHaveAttribute(
+      "href",
+    );
+
+    const back = pager().getByRole("link", { name: "Go to previous page" });
+    expect(back).toHaveAttribute("href", "/o/o1/vaults?cursor=c2");
+    await userEvent.click(back);
+    await screen.findByRole("link", { name: "Vault 51" });
+    expect(
+      pager().getByRole("link", { name: "Go to previous page" }),
+    ).toHaveAttribute("href", "/o/o1/vaults");
+  });
+
+  it("keeps the search on every page link", async () => {
+    api.list.mockImplementation(async ({ cursor } = {}) =>
+      cursor === "c2" ? page([vault(51)], "c3") : page([vault(1)], "c2"),
+    );
+    show("?q=va");
+    await screen.findByRole("link", { name: "Vault 1" });
+    const next = screen.getByRole("link", { name: "Go to next page" });
+    expect(next).toHaveAttribute("href", "/o/o1/vaults?q=va&cursor=c2");
+
+    // Back from page 2 is the first page of the search, not of everything.
+    await userEvent.click(next);
+    await screen.findByRole("link", { name: "Vault 51" });
+    expect(api.list).toHaveBeenLastCalledWith(
+      { q: "va", cursor: "c2" },
+      undefined,
+    );
+    expect(
+      screen.getByRole("link", { name: "Go to previous page" }),
+    ).toHaveAttribute("href", "/o/o1/vaults?q=va");
+    expect(
+      screen.getByRole("link", { name: "Go to next page" }),
+    ).toHaveAttribute("href", "/o/o1/vaults?q=va&cursor=c3");
+  });
+
+  // The rows on screen are still page 1's while page 2 is on its way: the
+  // text must not number them as page 2's, and Next must wait.
+  it("says it is loading, and numbers no rows, until the next page lands", async () => {
+    let land: (answer: V2Page<Vault>) => void = () => {};
+    api.list.mockImplementation(({ cursor } = {}) =>
+      cursor === "c2"
+        ? new Promise<V2Page<Vault>>((resolve) => {
+            land = resolve;
+          })
+        : Promise.resolve(page([vault(1), vault(2)], "c2")),
+    );
+    show("?view=list");
+    await screen.findByRole("link", { name: "Vault 1" });
+    await userEvent.click(
+      screen.getByRole("link", { name: "Go to next page" }),
+    );
+    expect(await screen.findByText("Loading vaults…")).toBeInTheDocument();
+    expect(screen.queryByText(/^Showing/)).toBeNull();
+    expect(rowNames()).toEqual(["Vault 1", "Vault 2"]);
+    expect(screen.getByRole("table").closest("[aria-busy]")).toHaveAttribute(
+      "aria-busy",
+      "true",
+    );
+    expect(screen.getByLabelText("Go to next page")).not.toHaveAttribute(
+      "href",
+    );
+
+    land(page([vault(51)]));
+    expect(await screen.findByText("Showing 51")).toBeInTheDocument();
+    expect(rowNames()).toEqual(["Vault 51"]);
+    expect(screen.queryByText("Loading vaults…")).toBeNull();
+  });
+
+  it("opened on a later page from a link, offers the first page and claims no row numbers", async () => {
+    pages();
+    show("?cursor=c2");
+    await screen.findByRole("link", { name: "Vault 51" });
+    expect(api.list).toHaveBeenCalledWith({ q: "", cursor: "c2" }, undefined);
+    expect(screen.getByRole("link", { name: "First page" })).toHaveAttribute(
+      "href",
+      "/o/o1/vaults",
+    );
+    expect(screen.queryByLabelText("Go to previous page")).toBeNull();
+    expect(
+      screen.getByText("Showing a later page of vaults"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Showing \d/)).toBeNull();
+  });
+
+  it("a page link the API no longer takes is a dead link, not a failure", async () => {
+    api.list.mockRejectedValue(refusal(400));
+    show("?q=va&cursor=forged");
+    expect(await screen.findByText("Nothing on this page")).toBeInTheDocument();
+    expect(screen.queryByText("Could not load your vaults")).toBeNull();
+    expect(
+      screen.getByRole("link", { name: "Go to the first page" }),
+    ).toHaveAttribute("href", "/o/o1/vaults?q=va");
+  });
+
+  it("a later page that came back empty also leads to the first page", async () => {
+    api.list.mockResolvedValue(page([]));
+    show("?cursor=c2");
+    expect(await screen.findByText("Nothing on this page")).toBeInTheDocument();
+    expect(screen.queryByText("No vaults yet")).toBeNull();
+  });
+});
+
+describe("the vaults screen: New vault", () => {
+  const openNew = async () => {
+    api.list.mockResolvedValue(page([vault(1)]));
+    show();
+    await screen.findByRole("link", { name: "Vault 1" });
+    await userEvent.click(screen.getByRole("button", { name: "New vault" }));
+    return within(await screen.findByRole("dialog", { name: "New vault" }));
+  };
+
+  it("draws the vault's tile beside the name, following what is typed", async () => {
+    const dialog = await openNew();
+    const tile = dialog.getByTestId("vault-tile");
+    expect(tile).toHaveAttribute("aria-hidden", "true");
+    expect(tile).toHaveTextContent("+");
+    await userEvent.type(
+      dialog.getByRole("textbox", { name: "Name" }),
+      "model keys",
+    );
+    expect(tile).toHaveTextContent("Mk");
+  });
+
+  it("stops a name the API would refuse, in the field, without a call", async () => {
+    const dialog = await openNew();
+    const submit = dialog.getByRole("button", { name: "Create vault" });
+    // Nothing typed: nothing to send.
+    expect(submit).toBeDisabled();
+    const field = dialog.getByRole("textbox", { name: "Name" });
+    expect(field).toHaveFocus();
+    expect(field).toHaveAccessibleDescription(
+      "2 to 50 characters, with at least one letter or number.",
+    );
+
+    await userEvent.type(field, "a");
+    await userEvent.click(submit);
+    expect(dialog.getByRole("alert")).toHaveTextContent(
+      "Use at least 2 characters for the name.",
+    );
+    expect(field).toHaveAttribute("aria-invalid", "true");
+    expect(field).toHaveAccessibleDescription(
+      /Use at least 2 characters for the name\./,
+    );
+    expect(api.create).not.toHaveBeenCalled();
+
+    // Typing again clears the message.
+    await userEvent.type(field, "b");
+    expect(dialog.queryByRole("alert")).toBeNull();
+    expect(field).not.toHaveAttribute("aria-invalid");
+  });
+
+  it("makes the vault with the trimmed name, then opens it", async () => {
+    api.create.mockResolvedValue(vault(9, { name: "Staging" }));
+    const dialog = await openNew();
+    await userEvent.type(
+      dialog.getByRole("textbox", { name: "Name" }),
+      "  Staging {Enter}",
+    );
+    await waitFor(() => expect(nav.push).toHaveBeenCalledWith("/o/o1/v/v9"));
+    expect(api.create).toHaveBeenCalledTimes(1);
+    expect(api.create.mock.calls[0]?.[0]).toBe("Staging");
+    expect(api.create.mock.calls[0]?.[1]).toMatch(/^[\x21-\x7e]{8,255}$/);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(toast.success).toHaveBeenCalledWith("Vault created");
+    // The list is read again: the sidebar and the table share it.
+    await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+  });
+
+  it("shows a failure in the dialog, and a retry of the same name repeats its key", async () => {
+    api.create.mockRejectedValueOnce(refusal(500));
+    const dialog = await openNew();
+    const field = dialog.getByRole("textbox", { name: "Name" });
+    await userEvent.type(field, "Staging{Enter}");
+    expect(await dialog.findByRole("alert")).toHaveTextContent(
+      "Could not create the vault. Nothing changed. Try again.",
+    );
+    expect(dialog.getByRole("alert")).toHaveTextContent("req-7");
+    expect(dialog.getByRole("alert")).not.toHaveTextContent(/workspace|slug/i);
+    expect(nav.push).not.toHaveBeenCalled();
+    expect(toast.success).not.toHaveBeenCalled();
+
+    // The same name again: the same request, so the same key. If the
+    // first call did make the vault, the API answers with it, not a twin.
+    api.create.mockRejectedValueOnce(refusal(500));
+    await userEvent.click(dialog.getByRole("button", { name: "Create vault" }));
+    await waitFor(() => expect(api.create).toHaveBeenCalledTimes(2));
+    expect(api.create.mock.calls[1]?.[1]).toBe(api.create.mock.calls[0]?.[1]);
+
+    // Another name is another request: a new key.
+    api.create.mockResolvedValue(vault(9));
+    await userEvent.type(field, " 2{Enter}");
+    await waitFor(() => expect(api.create).toHaveBeenCalledTimes(3));
+    expect(api.create.mock.calls[2]?.[0]).toBe("Staging 2");
+    expect(api.create.mock.calls[2]?.[1]).not.toBe(
+      api.create.mock.calls[0]?.[1],
+    );
+  });
+
+  it("does not send twice while the first call is running", async () => {
+    let finish: (made: Vault) => void = () => {};
+    api.create.mockReturnValue(
+      new Promise<Vault>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const dialog = await openNew();
+    const field = dialog.getByRole("textbox", { name: "Name" });
+    await userEvent.type(field, "Staging{Enter}");
+    const busy = await dialog.findByRole("button", { name: "Creating…" });
+    expect(busy).toBeDisabled();
+    expect(dialog.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    await userEvent.type(field, "{Enter}");
+    await userEvent.keyboard("{Escape}");
+    // Still open, still one call: closing would hide how it ends.
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(api.create).toHaveBeenCalledTimes(1);
+    finish(vault(9));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("starts empty again after Cancel", async () => {
+    const dialog = await openNew();
+    await userEvent.type(dialog.getByRole("textbox", { name: "Name" }), "a");
+    await userEvent.click(dialog.getByRole("button", { name: "Create vault" }));
+    await userEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await userEvent.click(screen.getByRole("button", { name: "New vault" }));
+    const again = within(await screen.findByRole("dialog"));
+    expect(again.getByRole("textbox", { name: "Name" })).toHaveValue("");
+    expect(again.queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("the vaults screen: Rename", () => {
+  const openRename = async () => {
+    api.list.mockResolvedValue(page([vault(1), vault(2)]));
+    show();
+    await screen.findByRole("link", { name: "Vault 1" });
+    await openMenu("Vault 2", "Rename");
+    return within(await screen.findByRole("dialog", { name: "Rename vault" }));
+  };
+
+  it("starts from the vault's name, and saves the new one to that vault", async () => {
+    api.rename.mockResolvedValue(vault(2, { name: "Prod" }));
+    const dialog = await openRename();
+    const field = dialog.getByRole("textbox", { name: "Name" });
+    expect(field).toHaveValue("Vault 2");
+    await userEvent.clear(field);
+    await userEvent.type(field, "Prod");
+    await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(api.rename).toHaveBeenCalledTimes(1);
+    expect(api.rename).toHaveBeenCalledWith("v2", "Prod");
+    expect(toast.success).toHaveBeenCalledWith("Vault renamed");
+    await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+    expect(nav.push).not.toHaveBeenCalled();
+    // The keyboard is back on the row's menu, not at the top of the page.
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "More actions for Vault 2" }),
+      ).toHaveFocus(),
+    );
+  });
+
+  it("an unchanged name cannot be saved: Save waits for an edit", async () => {
+    const dialog = await openRename();
+    expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled();
+    await userEvent.type(
+      dialog.getByRole("textbox", { name: "Name" }),
+      "{Enter}",
+    );
+    expect(api.rename).not.toHaveBeenCalled();
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [409, "Could not rename the vault just now. Nothing changed. Try again."],
+    [403, "You do not have permission to change this vault."],
+    [404, "This vault no longer exists."],
+  ])("explains a %i in the dialog, in our words", async (status, message) => {
+    api.rename.mockRejectedValue(refusal(status));
+    const dialog = await openRename();
+    const field = dialog.getByRole("textbox", { name: "Name" });
+    await userEvent.type(field, " b{Enter}");
+    const alert = await dialog.findByRole("alert");
+    expect(alert).toHaveTextContent(message);
+    expect(alert).not.toHaveTextContent(/workspace|slug|req-7/i);
+    expect(field).toHaveValue("Vault 2 b");
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+});
+
+describe("the vaults screen: a vault's menu", () => {
+  it("offers Rename and Delete vault, and nothing the API cannot do", async () => {
+    api.list.mockResolvedValue(page([vault(1)]));
+    show();
+    await screen.findByRole("link", { name: "Vault 1" });
+    await userEvent.click(
+      screen.getByRole("button", { name: "More actions for Vault 1" }),
+    );
+    const items = await screen.findAllByRole("menuitem");
+    expect(items.map((item) => item.textContent)).toEqual([
+      "Rename",
+      "Delete vault",
+    ]);
+    // Red text on the menu's plain focus fill. The menu's own destructive
+    // variant puts a red tint under it, which is under AA when focused.
+    const remove = items[1] as HTMLElement;
+    expect(remove).toHaveClass("text-destructive", "focus:text-destructive");
+    expect(remove).toHaveClass("focus:bg-accent");
+    expect(remove).toHaveAttribute("data-variant", "default");
+  });
+
+  it("has no menu for a personal vault, in either view, and keeps the others'", async () => {
+    for (const search of ["", "?view=list"]) {
+      api.list.mockResolvedValue(
+        page([vault(1, { name: "Personal", personal: true }), vault(2)]),
+      );
+      const { unmount } = show(search);
+      await screen.findByRole("link", { name: "Personal" });
+      expect(
+        screen.queryByRole("button", { name: "More actions for Personal" }),
+      ).toBeNull();
+      // Control: the vault beside it keeps its menu.
+      expect(
+        screen.getByRole("button", { name: "More actions for Vault 2" }),
+      ).toBeInTheDocument();
+      unmount();
+    }
+  });
+});
+
+describe("the vaults screen: Delete", () => {
+  const openDelete = async () => {
+    api.list.mockResolvedValue(page([vault(1), vault(2)]));
+    show();
+    await screen.findByRole("link", { name: "Vault 1" });
+    await openMenu("Vault 2", "Delete vault");
+    return within(
+      await screen.findByRole("alertdialog", { name: "Delete Vault 2?" }),
+    );
+  };
+
+  it("says what goes with the vault, and does nothing on Cancel", async () => {
+    const dialog = await openDelete();
+    expect(
+      dialog.getByText(
+        "Its 3 items are deleted with it, and its 2 agents are disconnected. This cannot be undone.",
+      ),
+    ).toBeInTheDocument();
+    await userEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(api.remove).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "More actions for Vault 2" }),
+      ).toHaveFocus(),
+    );
+  });
+
+  // The row is gone with its menu button: the keyboard goes to New vault.
+  it("puts the keyboard on New vault once the deleted row is gone", async () => {
+    api.remove.mockResolvedValue(undefined);
+    const dialog = await openDelete();
+    api.list.mockResolvedValue(page([vault(1)]));
+    await userEvent.click(dialog.getByRole("button", { name: "Delete vault" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    await waitFor(() => expect(rowNames()).toEqual(["Vault 1"]));
+    expect(screen.getByRole("button", { name: "New vault" })).toHaveFocus();
+  });
+
+  it("deletes that vault once, then reads the list again", async () => {
+    api.remove.mockResolvedValue(undefined);
+    const dialog = await openDelete();
+    await userEvent.click(dialog.getByRole("button", { name: "Delete vault" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(api.remove).toHaveBeenCalledTimes(1);
+    expect(api.remove.mock.calls[0]?.[0]).toBe("v2");
+    expect(toast.success).toHaveBeenCalledWith("Vault deleted");
+    await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+  });
+
+  it.each([
+    [400, "This is the organization's last vault, so it cannot be deleted."],
+    [403, "You do not have permission to change this vault."],
+  ])("stays open on a %i and explains it", async (status, message) => {
+    api.remove.mockRejectedValue(refusal(status));
+    const dialog = await openDelete();
+    await userEvent.click(dialog.getByRole("button", { name: "Delete vault" }));
+    const alert = await dialog.findByRole("alert");
+    expect(alert).toHaveTextContent(message);
+    expect(alert).not.toHaveTextContent(/workspace|slug/i);
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it("does not send twice while the first call is running", async () => {
+    let finish: () => void = () => {};
+    api.remove.mockReturnValue(
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const dialog = await openDelete();
+    await userEvent.click(dialog.getByRole("button", { name: "Delete vault" }));
+    const busy = await dialog.findByRole("button", { name: "Deleting…" });
+    expect(busy).toBeDisabled();
+    expect(dialog.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    await userEvent.keyboard("{Escape}");
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+    expect(api.remove).toHaveBeenCalledTimes(1);
+    finish();
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+  });
+});
+
+describe("the vaults screen: grid and list", () => {
+  const NOW = Date.parse("2026-11-27T12:00:00.000Z");
+
+  it("shows cards by default: tile, name, counts, last use and a menu", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: NOW });
+    try {
+      api.list.mockResolvedValue(
+        page([
+          vault(1, {
+            name: "Engineering",
+            itemCount: 5,
+            agentCount: 2,
+            lastUsedAt: "2026-11-27T11:58:00.000Z",
+          }),
+          vault(2, {
+            name: "Solo",
+            itemCount: 1,
+            agentCount: 1,
+            lastUsedAt: null,
+          }),
+        ]),
+      );
+      show();
+      const link = await screen.findByRole("link", { name: "Engineering" });
+      expect(link).toHaveAttribute("href", "/o/o1/v/v1");
+      // Control: no table in the grid.
+      expect(screen.queryByRole("table")).toBeNull();
+      const card = link.closest("li") as HTMLElement;
+      expect(within(card).getByText("En")).toHaveAttribute(
+        "aria-hidden",
+        "true",
+      );
+      expect(within(card).getByText("5 items · 2 agents")).toBeInTheDocument();
+      expect(within(card).getByText("Used 2 minutes ago")).toHaveAttribute(
+        "datetime",
+        "2026-11-27T11:58:00.000Z",
+      );
+      expect(
+        within(card).getByRole("button", {
+          name: "More actions for Engineering",
+        }),
+      ).toBeInTheDocument();
+      // One of each: singular words, and a vault never used.
+      const solo = screen
+        .getByRole("link", { name: "Solo" })
+        .closest("li") as HTMLElement;
+      expect(within(solo).getByText("1 item · 1 agent")).toBeInTheDocument();
+      expect(within(solo).getByText("Not used yet")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ends the last page with a dashed New vault card that opens the dialog", async () => {
+    api.list.mockResolvedValue(page([vault(1)]));
+    show();
+    await screen.findByRole("link", { name: "Vault 1" });
+    const card = screen.getByRole("button", {
+      name: /Shared with the people you pick/,
+    });
+    await userEvent.click(card);
+    expect(
+      await screen.findByRole("dialog", { name: "New vault" }),
+    ).toBeInTheDocument();
+  });
+
+  it("has no New vault card on a page with more after it (control)", async () => {
+    api.list.mockResolvedValue(page([vault(1)], "c2"));
+    show();
+    await screen.findByRole("link", { name: "Vault 1" });
+    expect(
+      screen.queryByRole("button", { name: /Shared with the people you pick/ }),
+    ).toBeNull();
+    // The pager is there in the grid too.
+    expect(
+      screen.getByRole("link", { name: "Go to next page" }),
+    ).toHaveAttribute("href", "/o/o1/vaults?cursor=c2");
+  });
+
+  it("switches to the list and back, keeping the page and the search in the URL", async () => {
+    api.list.mockResolvedValue(page([vault(1)], "c3"));
+    show("?q=va&cursor=c2");
+    await screen.findByRole("link", { name: "Vault 1" });
+    const grid = screen.getByRole("radio", { name: "Grid" });
+    expect(grid).toHaveAttribute("aria-checked", "true");
+
+    await userEvent.click(screen.getByRole("radio", { name: "List" }));
+    expect(nav.replace).toHaveBeenLastCalledWith(
+      "/o/o1/vaults?q=va&cursor=c2&view=list",
+    );
+    expect(await screen.findByRole("table")).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "List" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    // The list's next link keeps the view.
+    expect(
+      screen.getByRole("link", { name: "Go to next page" }),
+    ).toHaveAttribute("href", "/o/o1/vaults?q=va&cursor=c3&view=list");
+
+    await userEvent.click(screen.getByRole("radio", { name: "Grid" }));
+    expect(nav.replace).toHaveBeenLastCalledWith("/o/o1/vaults?q=va&cursor=c2");
+    await waitFor(() => expect(screen.queryByRole("table")).toBeNull());
+  });
+
+  it("does nothing on a click on the view that is on (control)", async () => {
+    api.list.mockResolvedValue(page([vault(1)]));
+    show();
+    await screen.findByRole("link", { name: "Vault 1" });
+    await userEvent.click(screen.getByRole("radio", { name: "Grid" }));
+    expect(nav.replace).not.toHaveBeenCalled();
+  });
+
+  it("renames and deletes from a card's menu", async () => {
+    api.list.mockResolvedValue(page([vault(1), vault(2)]));
+    show();
+    await screen.findByRole("link", { name: "Vault 1" });
+    await openMenu("Vault 2", "Rename");
+    expect(
+      await screen.findByRole("dialog", { name: /Rename/ }),
+    ).toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    await openMenu("Vault 2", "Delete vault");
+    expect(
+      await screen.findByRole("alertdialog", { name: "Delete Vault 2?" }),
+    ).toBeInTheDocument();
+  });
+});

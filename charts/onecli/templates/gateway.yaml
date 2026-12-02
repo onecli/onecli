@@ -4,9 +4,6 @@ the gateway-ca Secret, so it needs no volume and runs on a read-only root
 (proven on kind). Port 10255 is both the browser-facing HTTP surface (the
 route /gw/* prefix-strips onto it) and the raw CONNECT proxy agents dial;
 the Service stays ClusterIP unless gateway.service.type says otherwise.
-
-Pod label onecli.sh/role=gateway is what the sandbox namespace's egress
-policy selects; it must stay in step with networkpolicy.yaml.
 */ -}}
 {{- $name := include "onecli.component" (dict "root" . "component" "gateway") }}
 apiVersion: v1
@@ -85,11 +82,26 @@ spec:
                 secretKeyRef:
                   name: {{ include "onecli.secretsName" . }}
                   key: SECRET_ENCRYPTION_KEY
+            - name: SECRET_ENCRYPTION_FORMAT
+              value: {{ .Values.secretEncryptionFormat | quote }}
             - name: GATEWAY_INTERNAL_SECRET
               valueFrom:
                 secretKeyRef:
                   name: {{ include "onecli.secretsName" . }}
                   key: GATEWAY_INTERNAL_SECRET
+            # The same value as the api: the gateway checks an agent's
+            # credential, and an old key moved to hashed storage, against
+            # the hashes the api stored. While rotating it, set earlier
+            # values, comma-separated, as CREDENTIAL_PEPPER_SECRET_OLD
+            # through gateway.extraEnv (and api.extraEnv). Optional so an
+            # existingSecret made before this key still starts: the gateway
+            # then refuses every hashed credential until the key is added.
+            - name: CREDENTIAL_PEPPER_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "onecli.secretsName" . }}
+                  key: CREDENTIAL_PEPPER_SECRET
+                  optional: true
             - name: GATEWAY_CA_KEY
               valueFrom:
                 secretKeyRef:
@@ -101,7 +113,6 @@ spec:
                   name: {{ include "onecli.gatewayCaSecretName" . }}
                   key: GATEWAY_CA_CERT
             {{- include "onecli.publicUrlEnv" . | nindent 12 }}
-            {{- include "onecli.flagsEnv" . | nindent 12 }}
             # Internal vault calls go to the api Service, never the public URL.
             - name: INTERNAL_API_URL
               value: {{ include "onecli.apiUrl" . | quote }}

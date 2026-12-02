@@ -5,6 +5,7 @@ import { getResourceHooks } from "../providers";
 import {
   listSecrets,
   createSecret,
+  isRotation,
   updateSecret,
   deleteSecret,
 } from "../services/secret-service";
@@ -83,15 +84,26 @@ export const orgSecretRoutes = () => {
           { organizationId: authCtx.organizationId },
           secretId,
           parsed.data,
+          { userId: authCtx.userId },
         ),
       () => ({
         organizationId: authCtx.organizationId,
         userId: authCtx.userId,
         userEmail: authCtx.userEmail,
-        action: AUDIT_ACTIONS.UPDATE,
+        // A new value is a rotation.
+        action: isRotation(parsed.data)
+          ? AUDIT_ACTIONS.ROTATE
+          : AUDIT_ACTIONS.UPDATE,
         service: AUDIT_SERVICES.SECRET,
         source: AUDIT_SOURCE.API,
-        metadata: { secretId, scope: "organization" },
+        metadata: {
+          secretId,
+          scope: "organization",
+          // A bare boolean, only when this write changed it.
+          ...(parsed.data.allowPlainHttp !== undefined && {
+            allowPlainHttp: parsed.data.allowPlainHttp,
+          }),
+        },
       }),
     );
     return c.json({ success: true });

@@ -1,3 +1,5 @@
 packages:
   - "apps/*"
   - "packages/*"
+  - "apps/*/src/private"
+  - "packages/*/src/private"

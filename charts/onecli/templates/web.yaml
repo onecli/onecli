@@ -74,10 +74,9 @@ spec:
                 secretKeyRef:
                   name: {{ include "onecli.secretsName" . }}
                   key: SECRET_ENCRYPTION_KEY
+            - name: SECRET_ENCRYPTION_FORMAT
+              value: {{ .Values.secretEncryptionFormat | quote }}
             {{- include "onecli.publicUrlEnv" . | nindent 12 }}
-            {{- include "onecli.flagsEnv" . | nindent 12 }}
-            - name: MAX_ORGS_PER_USER
-              value: {{ .Values.maxOrgsPerUser | quote }}
             - name: GATEWAY_INTERNAL_URL
               value: {{ include "onecli.gatewayUrl" . | quote }}
             - name: API_INTERNAL_URL

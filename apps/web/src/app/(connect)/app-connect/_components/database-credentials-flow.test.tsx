@@ -249,10 +249,14 @@ describe("verified database credentials", () => {
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
     expect(onSuccess).toHaveBeenCalledWith({ id: "saved", label: "DB" });
   });
-  it.each([undefined, "existing"])(
-    "uses org scope and returned ID for create/reconnect %s without attach marker",
-    async (id) => {
-      save.mockResolvedValue(response(id ?? "org-created", false));
+  it.each([
+    [undefined, { id: "org-created", label: "DB" }],
+    ["existing", undefined],
+  ])(
+    "uses org scope and returned ID for create/reconnect %s, marking only a create",
+    async (id, created) => {
+      // The API marks only a connection it created, in either scope.
+      save.mockResolvedValue(response(id ?? "org-created", !id));
       test.mockResolvedValue({ ok: true, superuser: true });
       const { submit, onSuccess } = setup(id, "org");
       submit();
@@ -266,7 +270,7 @@ describe("verified database credentials", () => {
         screen.getByRole("note", { name: "Elevated database access" }),
       ).toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-      expect(onSuccess).toHaveBeenCalledWith(undefined);
+      expect(onSuccess).toHaveBeenCalledWith(created);
     },
   );
   it("guards rapid clicks and Enter, disables editing and shows specific save/check progress", async () => {
@@ -361,61 +365,6 @@ describe("verified database credentials", () => {
           .some((m) => JSON.stringify(m.state.variables)?.includes("secret")),
       ).toBe(false),
     );
-  });
-});
-
-describe("reconnect prefill", () => {
-  it("starts from the previous non-secret values and leads with a Name", async () => {
-    save.mockResolvedValueOnce(response("pg-1", false));
-    test.mockResolvedValueOnce({ ok: true, superuser: false });
-    render(
-      <QueryClientProvider client={new QueryClient()}>
-        <DatabaseCredentialsFlow
-          app={{
-            id: "postgres",
-            name: "PostgreSQL",
-            icon: "/icons/postgres.svg",
-            connectionType: "api_key",
-            database: { engine: "postgres" },
-          }}
-          fields={[
-            { name: "host", label: "Host", placeholder: "h", secret: false },
-            {
-              name: "password",
-              label: "Password",
-              placeholder: "p",
-              secret: true,
-            },
-          ]}
-          connectionId="pg-1"
-          prefill={{
-            fields: { host: "db.example.com", password: "leaked" },
-            label: "Orders",
-          }}
-          workspaceId="w"
-          onSuccess={vi.fn()}
-          onError={vi.fn()}
-        />
-      </QueryClientProvider>,
-    );
-    expect(screen.getByLabelText("Name")).toHaveProperty("value", "Orders");
-    expect(screen.getByLabelText(/Host/)).toHaveProperty(
-      "value",
-      "db.example.com",
-    );
-    // A secret is never prefilled, even if one were handed in.
-    expect(screen.getByLabelText(/Password/)).toHaveProperty("value", "");
-    fireEvent.change(screen.getByLabelText(/Password/), {
-      target: { value: "new" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Connect PostgreSQL" }));
-    await waitFor(() => expect(save).toHaveBeenCalled());
-    const body = JSON.parse(String(save.mock.calls[0]?.[1]?.body));
-    expect(body).toMatchObject({
-      connectionId: "pg-1",
-      label: "Orders",
-      fields: { host: "db.example.com", password: "new" },
-    });
   });
 });
 

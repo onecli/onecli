@@ -9,22 +9,22 @@ import {
   configKeysFor,
   credentialsScopeNote,
   expandConfigKeys,
-  groupMembers,
   providersForConfigKey,
   redirectPathFor,
   signedRedirectPath,
+  vendorApps,
   vendorSetupGuideFor,
 } from "./groups";
 
 describe("vendor OAuth client groups", () => {
   it("groups every app that shares a vendor OAuth client", () => {
-    expect(groupMembers("google")).toHaveLength(18);
-    expect(groupMembers("atlassian").sort()).toEqual(["confluence", "jira"]);
-    expect(groupMembers("microsoft")).toHaveLength(4);
+    expect(vendorApps("google")).toHaveLength(18);
+    expect(vendorApps("atlassian").sort()).toEqual(["confluence", "jira"]);
+    expect(vendorApps("microsoft")).toHaveLength(4);
   });
 
   it("keeps vertex-ai (credentials import, no BYOC client) out of the Google group", () => {
-    expect(groupMembers("google")).not.toContain("vertex-ai");
+    expect(vendorApps("google")).not.toContain("vertex-ai");
   });
 
   it("saves under the group key, accepting an app id or the group id", () => {
@@ -157,7 +157,7 @@ describe("vendor OAuth client groups", () => {
         .sort();
     }
     const tsGroups = Object.fromEntries(
-      OAUTH_CLIENT_GROUP_IDS.map((g) => [g, [...groupMembers(g)].sort()]),
+      OAUTH_CLIENT_GROUP_IDS.map((g) => [g, [...vendorApps(g)].sort()]),
     );
     expect(rustGroups).toEqual(tsGroups);
   });

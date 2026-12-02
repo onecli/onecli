@@ -156,3 +156,120 @@ describe("evaluatePolicyOutcome attribution", () => {
     }
   });
 });
+
+// Item permission rules govern their item: a request is decided by the
+// strictest of the items it carries, whatever order they were written in,
+// and a custom rule may tighten an item but never loosen it. The corpus
+// carries the same pairs for both ports (`item permission:` cases).
+describe("item permission rules", () => {
+  const HOST = "httpbin.org";
+  const key = (
+    secretId: string,
+    priority: number,
+    level: "allow" | "ask" | "never",
+    host = HOST,
+  ): NewRule =>
+    rule({
+      source: "permission",
+      name: `key ${secretId}`,
+      priority,
+      action: level === "never" ? "block" : "allow",
+      requireApproval: level === "ask",
+      targets: [{ kind: "secret", hostPatterns: [host], secretId }],
+    });
+  const net = (
+    name: string,
+    priority: number,
+    level: "allow" | "ask" | "never",
+  ): NewRule =>
+    rule({
+      name,
+      priority,
+      action: level === "never" ? "block" : "allow",
+      requireApproval: level === "ask",
+      targets: [
+        { kind: "network", hostPattern: HOST, pathPattern: null, method: null },
+      ],
+    });
+  const carrying = (ids: string[]): PolicyRequest =>
+    request({ host: HOST, injectedSecretIds: ids, hasInjections: true });
+  const winner = (rules: NewRule[], req: PolicyRequest) => {
+    const o = evaluatePolicyOutcome(rules, req);
+    return o.kind === "rule" ? o.rule.name : null;
+  };
+
+  it.each([
+    [10, 11],
+    [11, 10],
+  ])(
+    "an ask key beside an allow key is held, named by itself (%i/%i)",
+    (a, b) => {
+      const rules = [key("a", a, "allow"), key("b", b, "ask")];
+      expect(evaluateNew(rules, carrying(["a", "b"]))).toEqual({
+        action: "allow",
+        requireApproval: true,
+      });
+      expect(winner(rules, carrying(["a", "b"]))).toBe("key b");
+      expect(evaluateNew(rules, carrying(["a"]))).toEqual({ action: "allow" });
+    },
+  );
+
+  it.each([
+    [10, 11],
+    [11, 10],
+  ])(
+    "a never key not carried does not refuse its allow sibling (%i/%i)",
+    (a, n) => {
+      const rules = [key("a", a, "allow"), key("n", n, "never")];
+      expect(evaluateNew(rules, carrying(["a"]))).toEqual({ action: "allow" });
+    },
+  );
+
+  it("a custom allow first never releases an ask key", () => {
+    const rules = [net("open", 1, "allow"), key("k", 10, "ask")];
+    expect(evaluateNew(rules, carrying(["k"]))).toEqual({
+      action: "allow",
+      requireApproval: true,
+    });
+  });
+
+  it("a custom block after an allow key refuses (tightening)", () => {
+    const rules = [key("a", 1, "allow"), net("shut", 10, "never")];
+    expect(evaluateNew(rules, carrying(["a"]))).toEqual({ action: "block" });
+  });
+
+  it("an approval tie is named by the custom rule", () => {
+    const rules = [key("k", 1, "ask"), net("hold", 10, "ask")];
+    expect(winner(rules, carrying(["k"]))).toBe("hold");
+  });
+
+  it("a request that carries no key is not decided by a key", () => {
+    const rules = [key("k", 1, "ask"), key("n", 2, "never")];
+    expect(winner(rules, carrying([]))).toBeNull();
+  });
+
+  // The reflectors pass every granted key on a host, while the gateway
+  // carries one per slot. Over-including errs stricter, never looser.
+  it("two keys filling one slot: the superset is held, the carried one is not", () => {
+    const rules = [key("x", 10, "ask"), key("y", 11, "allow")];
+    expect(evaluateNew(rules, carrying(["x", "y"]))).toEqual({
+      action: "allow",
+      requireApproval: true,
+    });
+    expect(evaluateNew(rules, carrying(["y"]))).toEqual({ action: "allow" });
+  });
+
+  it("a permission row with a level-scope secret target fails closed", () => {
+    const scoped = rule({
+      source: "permission",
+      action: "block",
+      targets: [{ kind: "secret", hostPatterns: [HOST] }],
+    });
+    expect(evaluateNew([scoped], carrying([]))).toEqual({ action: "block" });
+  });
+
+  it("a custom secret target still gates by host", () => {
+    const custom = { ...key("k", 1, "never"), source: "custom" as const };
+    expect(evaluateNew([custom], carrying([]))).toEqual({ action: "block" });
+  });
+});

@@ -4,22 +4,20 @@ node_modules
 .pnp.js
 
 # Local env files. ONE runtime file per checkout: .env, created and topped up
-# by `pnpm dev` (docker/.env — a self-host install's copy, written by
-# `pnpm run setup` — is matched by the same pattern).
+# by `pnpm dev`. A self-host install's copy, docker/.env (written by
+# `pnpm run setup`), is matched by the same pattern. Every other .env name
+# (backups like .env.onprem.bak, per-edition copies, the wizard's Reset
+# archives, a file named foo.env) can hold real secrets, so all of them are
+# ignored. Only the checked-in templates (.env.example, .env.*.example) are
+# tracked.
 .env
-.env.local
-# The wizard's "Reset" archives (docker/.env.bak-<timestamp>) and the env
-# engine's crash-leftover tmp files hold real secrets — never committable.
-.env.bak-*
+.env.*
+*.env
+!.env.example
+!.env.*.example
+# The env engine's crash-leftover tmp files (..env.<name>.tmp), which the
+# patterns above do not match.
 ..env.*.tmp
-# Files from the multi-file era — no longer read, still ignored so a leftover
-# personal copy can never be committed.
-.env.oss
-.env.onprem
-.env.dev.local
-.env.development.local
-.env.test.local
-.env.production.local
 
 # Testing
 coverage
@@ -60,9 +58,10 @@ data/
 cdk.out
 cdk.out.*
 
-# Rust
+# Rust (the shared workspace's target, and one a private-workspace build makes
+# when run without --target-dir)
 apps/gateway/target/
-apps/sandbox-home-device/target/
+apps/gateway/private/target/
 
 # Playwright MCP
 .playwright-mcp

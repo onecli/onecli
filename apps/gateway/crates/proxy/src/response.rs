@@ -10,15 +10,164 @@ use approval::hold::Rejection;
 
 use crate::connect::{InactiveApp, SecretKind};
 
+/// The header on every answer the gateway makes itself, naming why it
+/// answered instead of the upstream. A forwarded answer carries none.
+pub const DECISION_HEADER: &str = "x-onecli-decision";
+
+/// Why the gateway answered a request itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    /// No proxy credential, or one that did not check out.
+    Unauthenticated,
+    /// Too many: the address is blocked, or a policy rule's rate limit.
+    Throttled,
+    /// A policy, a reviewer or a gateway rule refused the request.
+    Blocked,
+    /// Held for a person's approval.
+    NeedsApproval,
+    /// The request needs a credential this agent does not have.
+    NoCredential,
+    /// The destination is not one the gateway sends to.
+    DestinationRefused,
+}
+
+impl Decision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unauthenticated => "unauthenticated",
+            Self::Throttled => "throttled",
+            Self::Blocked => "blocked",
+            Self::NeedsApproval => "needs_approval",
+            Self::NoCredential => "no_credential",
+            Self::DestinationRefused => "destination_refused",
+        }
+    }
+}
+
+/// Mark an answer with the decision that made it.
+pub fn decided<B>(decision: Decision, mut resp: Response<B>) -> Response<B> {
+    resp.headers_mut()
+        .insert(DECISION_HEADER, HeaderValue::from_static(decision.as_str()));
+    resp
+}
+
+/// 429 Too Many Requests: this client address sent too many bad proxy
+/// credentials and is blocked for a while. Nothing was checked.
+pub fn throttled(retry_after_secs: u64) -> Response<axum::body::Body> {
+    decided(Decision::Throttled, {
+        let mut resp = json_error_axum(
+            StatusCode::TOO_MANY_REQUESTS,
+            serde_json::json!({
+                "error": "throttled",
+                "message": "Too many refused proxy credentials from this address. Wait, then retry with a valid one.",
+            }),
+        );
+        if let Ok(val) = HeaderValue::try_from(retry_after_secs.to_string()) {
+            resp.headers_mut().insert("retry-after", val);
+        }
+        resp
+    })
+}
+
 /// 407 Proxy Authentication Required — agent token is missing or invalid.
 pub fn proxy_auth_required() -> Response<axum::body::Body> {
-    let mut resp = Response::new(axum::body::Body::empty());
-    *resp.status_mut() = StatusCode::PROXY_AUTHENTICATION_REQUIRED;
-    resp.headers_mut().insert(
-        "proxy-authenticate",
-        HeaderValue::from_static("Basic realm=\"OneCLI Gateway\""),
-    );
-    resp
+    decided(Decision::Unauthenticated, {
+        let mut resp = Response::new(axum::body::Body::empty());
+        *resp.status_mut() = StatusCode::PROXY_AUTHENTICATION_REQUIRED;
+        resp.headers_mut().insert(
+            "proxy-authenticate",
+            HeaderValue::from_static("Basic realm=\"OneCLI Gateway\""),
+        );
+        resp
+    })
+}
+
+/// 401 Unauthorized: an address-form request with no agent credential, or
+/// one that did not check out. One answer for every kind, as the 407.
+pub fn bearer_required() -> Response<axum::body::Body> {
+    decided(Decision::Unauthenticated, {
+        let mut resp = json_error_axum(
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({
+                "error": "unauthenticated",
+                "message": "Send the agent credential as Authorization: Bearer oc_agent_...",
+            }),
+        );
+        resp.headers_mut().insert(
+            "www-authenticate",
+            HeaderValue::from_static("Bearer realm=\"OneCLI Gateway\""),
+        );
+        resp
+    })
+}
+
+/// The same 407, with a body that says to use TLS: an agent credential
+/// sent over the plain port of a gateway that serves TLS on it. The body
+/// names no part of the credential.
+pub fn proxy_auth_required_use_tls() -> Response<axum::body::Body> {
+    decided(Decision::Unauthenticated, {
+        let body = serde_json::json!({
+            "error": "use_tls",
+            "message": "This gateway takes agent credentials over TLS only. Use the https:// proxy URL.",
+        });
+        let mut resp = Response::new(axum::body::Body::from(body.to_string()));
+        *resp.status_mut() = StatusCode::PROXY_AUTHENTICATION_REQUIRED;
+        resp.headers_mut().insert(
+            "proxy-authenticate",
+            HeaderValue::from_static("Basic realm=\"OneCLI Gateway\""),
+        );
+        resp.headers_mut()
+            .insert("content-type", HeaderValue::from_static("application/json"));
+        resp
+    })
+}
+
+/// A proxy request (CONNECT or absolute form) on the forwarded port, which
+/// serves the address form and the gateway's own routes only.
+pub fn not_on_forwarded_port() -> Response<axum::body::Body> {
+    decided(Decision::DestinationRefused, {
+        with_no_retry(json_error_axum(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({
+                "error": "proxy_not_served",
+                "message": "This port serves the address form and the gateway's own routes, not proxy requests.",
+            }),
+        ))
+    })
+}
+
+/// A proxy request on the internal port, which serves the gateway's own
+/// routes to the API only.
+pub fn not_on_internal_port() -> Response<axum::body::Body> {
+    decided(Decision::DestinationRefused, {
+        with_no_retry(json_error_axum(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({
+                "error": "proxy_not_served",
+                "message": "This port serves the gateway's own routes, not proxy requests.",
+            }),
+        ))
+    })
+}
+
+/// The address form's 401 for an agent credential sent over plain to a
+/// gateway that serves TLS: the same `use_tls` error as the proxy's 407,
+/// pointing at the https:// address rather than a proxy URL.
+pub fn bearer_required_use_tls() -> Response<axum::body::Body> {
+    decided(Decision::Unauthenticated, {
+        let mut resp = json_error_axum(
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({
+                "error": "use_tls",
+                "message": "This gateway takes agent credentials over TLS only. Use the https:// address.",
+            }),
+        );
+        resp.headers_mut().insert(
+            "www-authenticate",
+            HeaderValue::from_static("Bearer realm=\"OneCLI Gateway\""),
+        );
+        resp
+    })
 }
 
 /// Response body type used by [`super::forward::forward_request`].
@@ -69,9 +218,17 @@ pub const ERROR_CREDENTIAL_UNAVAILABLE: &str = "credential_unavailable";
 /// The connection's provider refused its stored credential for good: only
 /// the user reconnecting the account fixes it.
 pub const ERROR_CONNECTION_NEEDS_RECONNECT: &str = "connection_needs_reconnect";
+/// A plain `http://` request would have carried a credential that was not
+/// allowed over clear text, so it was refused before anything was dialed.
+pub const ERROR_CLEARTEXT_REFUSED: &str = "cleartext_refused";
+
+/// The name lookup for the destination did not answer in time, so the request
+/// was refused before anything was sent. Clients match on it to tell a slow
+/// resolver from an upstream that stalled (`upstream_timeout`).
+pub const ERROR_DESTINATION_LOOKUP_TIMEOUT: &str = "destination_lookup_timeout";
 
 // The dashboard-URL resolution lives in `crate::context` (shared with `main`'s
-// startup warnings and the ee agent-facing responses); re-exported so existing
+// startup warnings and the hooks' agent-facing responses); re-exported so existing
 // paths hold.
 pub use context::{
     dashboard_url, resolved_dashboard, scoped_url, DashboardUrlSource, DASHBOARD_URL_FALLBACK,
@@ -115,6 +272,21 @@ pub fn with_no_retry<B>(mut resp: Response<B>) -> Response<B> {
     resp.headers_mut()
         .insert("x-should-retry", HeaderValue::from_static("false"));
     resp
+}
+
+/// 400 Bad Request: the proxy target is not a plain `host[:port]` (it
+/// names a user, or no host). Echoes nothing of the request: the userinfo
+/// part can be a `user:password`.
+pub fn invalid_proxy_target() -> Response<axum::body::Body> {
+    decided(Decision::DestinationRefused, {
+        with_no_retry(json_error_axum(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({
+                "error": "invalid_proxy_target",
+                "message": "The proxy target must be a plain host[:port]. A user or password in the URL authority is not accepted.",
+            }),
+        ))
+    })
 }
 
 /// 502 Bad Gateway — generic internal error (axum body).
@@ -184,16 +356,18 @@ pub fn app_not_connected<S>(
     agent: Option<ConnectingAgent<'_>>,
     workspace_id: Option<&str>,
 ) -> Response<ForwardBody<S>> {
-    let connect_url = connect_url(provider, agent, workspace_id);
-    with_no_retry(json_error(
-        status,
-        serde_json::json!({
-            "error": ERROR_APP_NOT_CONNECTED,
-            "message": format!("{display_name} is not connected in OneCLI. Ask the user to open this URL to connect it: {connect_url}"),
-            "provider": provider,
-            "connect_url": connect_url,
-        }),
-    ))
+    decided(Decision::NoCredential, {
+        let connect_url = connect_url(provider, agent, workspace_id);
+        with_no_retry(json_error(
+            status,
+            serde_json::json!({
+                "error": ERROR_APP_NOT_CONNECTED,
+                "message": format!("{display_name} is not connected in OneCLI. Open this URL in the user's browser if you can, quoted (e.g. `open \"<url>\"` on macOS, `xdg-open \"<url>\"` on Linux, `start \"\" \"<url>\"` on Windows), and always show it to the user too, in case the browser did not open: {connect_url}"),
+                "provider": provider,
+                "connect_url": connect_url,
+            }),
+        ))
+    })
 }
 
 /// JSON error response for requests to a known app host where the specific API path
@@ -206,30 +380,32 @@ pub fn app_not_connected_unknown_provider<S>(
     agent_name: Option<&str>,
     workspace_id: Option<&str>,
 ) -> Response<ForwardBody<S>> {
-    let base = scoped_url(dashboard_url(), "", workspace_id);
-    let encoded_host = utf8_percent_encode(hostname, NON_ALPHANUMERIC);
-    let connect_url = match agent_name {
-        Some(name) => format!(
-            "{base}/connections?request={encoded_host}&source=agent&agent_name={}",
-            utf8_percent_encode(name, NON_ALPHANUMERIC)
-        ),
-        None => format!("{base}/connections?request={encoded_host}"),
-    };
-    with_no_retry(json_error(
-        status,
-        serde_json::json!({
-            "error": ERROR_APP_NOT_CONNECTED,
-            "message": format!(
-                "No app is connected for this API on {hostname}. \
-                 A pre-built link is provided in the `connect_url` field. \
-                 Before sending it to the user, append `&request_name=<name>` with the \
-                 human-readable app/service name (e.g., `&request_name=Google%20Custom%20Search`). \
-                 Then ask the user to open the link to request it."
+    decided(Decision::NoCredential, {
+        let base = scoped_url(dashboard_url(), "", workspace_id);
+        let encoded_host = utf8_percent_encode(hostname, NON_ALPHANUMERIC);
+        let connect_url = match agent_name {
+            Some(name) => format!(
+                "{base}/connections?request={encoded_host}&source=agent&agent_name={}",
+                utf8_percent_encode(name, NON_ALPHANUMERIC)
             ),
-            "hostname": hostname,
-            "connect_url": connect_url,
-        }),
-    ))
+            None => format!("{base}/connections?request={encoded_host}"),
+        };
+        with_no_retry(json_error(
+            status,
+            serde_json::json!({
+                "error": ERROR_APP_NOT_CONNECTED,
+                "message": format!(
+                    "No app is connected for this API on {hostname}. \
+                     A pre-built link is provided in the `connect_url` field. \
+                     Before sending it to the user, append `&request_name=<name>` with the \
+                     human-readable app/service name (e.g., `&request_name=Google%20Custom%20Search`). \
+                     Then ask the user to open the link to request it."
+                ),
+                "hostname": hostname,
+                "connect_url": connect_url,
+            }),
+        ))
+    })
 }
 
 /// The page a secret of `kind` is managed on for this agent, and the noun the
@@ -264,19 +440,21 @@ pub fn secret_access_restricted<S>(
     workspace_id: Option<&str>,
     agent_id: Option<&str>,
 ) -> Response<ForwardBody<S>> {
-    let (provider, display_name) =
-        apps::guidance_provider_for(hostname, path).unwrap_or((hostname, hostname));
-    let (page, noun) = secret_page(kind, agent_id);
-    let manage_url = scoped_url(dashboard_url(), &page, workspace_id);
-    with_no_retry(json_error(
-        status,
-        serde_json::json!({
-            "error": ERROR_ACCESS_RESTRICTED,
-            "message": format!("{display_name} credentials exist in OneCLI but this agent does not have access. Ask the user to attach the {noun} to this agent: {manage_url}"),
-            "provider": provider,
-            "manage_url": manage_url,
-        }),
-    ))
+    decided(Decision::NoCredential, {
+        let (provider, display_name) =
+            apps::guidance_provider_for(hostname, path).unwrap_or((hostname, hostname));
+        let (page, noun) = secret_page(kind, agent_id);
+        let manage_url = scoped_url(dashboard_url(), &page, workspace_id);
+        with_no_retry(json_error(
+            status,
+            serde_json::json!({
+                "error": ERROR_ACCESS_RESTRICTED,
+                "message": format!("{display_name} credentials exist in OneCLI but this agent does not have access. Ask the user to attach the {noun} to this agent: {manage_url}"),
+                "provider": provider,
+                "manage_url": manage_url,
+            }),
+        ))
+    })
 }
 
 /// JSON error response when the agent WAS granted a secret for this host but
@@ -293,19 +471,21 @@ pub fn credential_unavailable<S>(
     workspace_id: Option<&str>,
     agent_id: Option<&str>,
 ) -> Response<ForwardBody<S>> {
-    let (provider, display_name) =
-        apps::guidance_provider_for(hostname, path).unwrap_or((hostname, hostname));
-    let (page, noun) = secret_page(kind, agent_id);
-    let manage_url = scoped_url(dashboard_url(), &page, workspace_id);
-    with_no_retry(json_error(
-        status,
-        serde_json::json!({
-            "error": ERROR_CREDENTIAL_UNAVAILABLE,
-            "message": format!("This agent has a {display_name} {noun} in OneCLI, but its stored value could not be read, so the request was sent without it. Ask the user to re-enter the {noun}: {manage_url}"),
-            "provider": provider,
-            "manage_url": manage_url,
-        }),
-    ))
+    decided(Decision::NoCredential, {
+        let (provider, display_name) =
+            apps::guidance_provider_for(hostname, path).unwrap_or((hostname, hostname));
+        let (page, noun) = secret_page(kind, agent_id);
+        let manage_url = scoped_url(dashboard_url(), &page, workspace_id);
+        with_no_retry(json_error(
+            status,
+            serde_json::json!({
+                "error": ERROR_CREDENTIAL_UNAVAILABLE,
+                "message": format!("This agent has a {display_name} {noun} in OneCLI, but its stored value could not be read, so the request was sent without it. Ask the user to re-enter the {noun}: {manage_url}"),
+                "provider": provider,
+                "manage_url": manage_url,
+            }),
+        ))
+    })
 }
 
 /// JSON error response when the workspace or organization already has a
@@ -326,36 +506,54 @@ pub fn app_access_restricted<S>(
     agent: Option<ConnectingAgent<'_>>,
     workspace_id: Option<&str>,
 ) -> Response<ForwardBody<S>> {
-    // A registry id (`google-calendar`), path- and query-safe as is and
-    // written raw like every other app link: the dashboard routes and the
-    // chat card's link parser expect it verbatim.
-    let provider = app.provider.as_str();
-    let display_name = apps::display_name_for_provider(provider).unwrap_or(provider);
-    let page = match agent_id {
-        Some(id) => format!("/agents/{id}/connections?attach={provider}"),
-        None => format!("/connections/apps/{provider}"),
-    };
-    let manage_url = scoped_url(dashboard_url(), &page, workspace_id);
-    let connect_url = connect_url(provider, agent, workspace_id);
-    let shared = if app.shared_by_organization {
-        " (shared by your organization)"
-    } else {
-        ""
-    };
-    with_no_retry(json_error(
-        status,
-        serde_json::json!({
-            "error": ERROR_ACCESS_RESTRICTED,
-            "message": format!(
-                "{display_name} is already connected in OneCLI{shared}, but it is turned off for this agent. \
-                 Ask the user to turn it on for this agent: {manage_url}\n\
-                 To use a different {display_name} account instead, they can connect one: {connect_url}"
-            ),
-            "provider": provider,
-            "manage_url": manage_url,
-            "connect_url": connect_url,
-        }),
-    ))
+    decided(Decision::NoCredential, {
+        // A registry id (`google-calendar`), path- and query-safe as is and
+        // written raw like every other app link: the dashboard routes and the
+        // chat card's link parser expect it verbatim.
+        let provider = app.provider.as_str();
+        let display_name = apps::display_name_for_provider(provider).unwrap_or(provider);
+        let page = match agent_id {
+            Some(id) => format!("/agents/{id}/connections?attach={provider}"),
+            None => format!("/connections/apps/{provider}"),
+        };
+        let manage_url = scoped_url(dashboard_url(), &page, workspace_id);
+        let connect_url = connect_url(provider, agent, workspace_id);
+        let shared = if app.shared_by_organization {
+            " (shared by your organization)"
+        } else {
+            ""
+        };
+        with_no_retry(json_error(
+            status,
+            serde_json::json!({
+                "error": ERROR_ACCESS_RESTRICTED,
+                "message": format!(
+                    "{display_name} is already connected in OneCLI{shared}, but it is turned off for this agent. \
+                     Ask the user to turn it on for this agent: {manage_url}\n\
+                     To use a different {display_name} account instead, they can connect one: {connect_url}"
+                ),
+                "provider": provider,
+                "manage_url": manage_url,
+                "connect_url": connect_url,
+            }),
+        ))
+    })
+}
+
+/// 403 for an address-form request to a host the agent has no item for:
+/// the gateway sends nothing it would add nothing to. The body is
+/// [`credential_not_found`]'s.
+pub fn credential_not_found_axum(
+    hostname: &str,
+    path: &str,
+    workspace_id: Option<&str>,
+) -> Response<axum::body::Body> {
+    let built: Response<ForwardBody<axum::body::Body>> =
+        credential_not_found(StatusCode::FORBIDDEN, hostname, path, workspace_id);
+    built.map(|body| match body {
+        Either::Left(full) => axum::body::Body::new(full),
+        Either::Right(body) => body,
+    })
 }
 
 /// JSON error response when no credentials are configured for an unknown host.
@@ -369,31 +567,33 @@ pub fn credential_not_found<S>(
     path: &str,
     workspace_id: Option<&str>,
 ) -> Response<ForwardBody<S>> {
-    let base = scoped_url(dashboard_url(), "", workspace_id);
-    let encoded_host = utf8_percent_encode(hostname, NON_ALPHANUMERIC);
-    let secret_url =
-        format!("{base}/connections/custom?create=generic&host={encoded_host}&path=%2F%2A");
-    with_no_retry(json_error(
-        status,
-        serde_json::json!({
-            "error": ERROR_CREDENTIAL_NOT_FOUND,
-            "message": format!(
-                "No credentials configured for {hostname} in OneCLI.\n\
-                 A pre-built link is provided in the `secret_url` field. \
-                 Before sending this link to the user, append a display name: \
-                 &name=<name> (e.g., &name=Stripe%20API%20Key).\n\
-                 Then ask the user to open the link to add their API key.\n\n\
-                 If you know this API's auth method, you can also customize:\n\
-                 - Custom header: append &header=<name> (default: Authorization)\n\
-                 - Custom format: append &format=<format> using {{value}} as placeholder \
-                 (default: Bearer {{value}}, use just {{value}} for raw token)\n\
-                 - Query param auth instead of header: append &param=<name> (e.g., &param=api_key)"
-            ),
-            "hostname": hostname,
-            "path": path,
-            "secret_url": secret_url,
-        }),
-    ))
+    decided(Decision::NoCredential, {
+        let base = scoped_url(dashboard_url(), "", workspace_id);
+        let encoded_host = utf8_percent_encode(hostname, NON_ALPHANUMERIC);
+        let secret_url =
+            format!("{base}/connections/custom?create=generic&host={encoded_host}&path=%2F%2A");
+        with_no_retry(json_error(
+            status,
+            serde_json::json!({
+                "error": ERROR_CREDENTIAL_NOT_FOUND,
+                "message": format!(
+                    "No credentials configured for {hostname} in OneCLI.\n\
+                     A pre-built link is provided in the `secret_url` field. \
+                     Before sending this link to the user, append a display name: \
+                     &name=<name> (e.g., &name=Stripe%20API%20Key).\n\
+                     Then ask the user to open the link to add their API key.\n\n\
+                     If you know this API's auth method, you can also customize:\n\
+                     - Custom header: append &header=<name> (default: Authorization)\n\
+                     - Custom format: append &format=<format> using {{value}} as placeholder \
+                     (default: Bearer {{value}}, use just {{value}} for raw token)\n\
+                     - Query param auth instead of header: append &param=<name> (e.g., &param=api_key)"
+                ),
+                "hostname": hostname,
+                "path": path,
+                "secret_url": secret_url,
+            }),
+        ))
+    })
 }
 
 /// 409 Conflict — multiple connections exist for the same provider, agent must specify which one.
@@ -562,10 +762,12 @@ pub fn connection_host_mismatch<S>(
     path: &str,
     connections: &[crate::connect::ConnectionChoice],
 ) -> Response<ForwardBody<S>> {
-    with_no_retry(json_error(
-        StatusCode::MISDIRECTED_REQUEST,
-        connection_host_mismatch_json(requested_host, path, connections),
-    ))
+    decided(Decision::DestinationRefused, {
+        with_no_retry(json_error(
+            StatusCode::MISDIRECTED_REQUEST,
+            connection_host_mismatch_json(requested_host, path, connections),
+        ))
+    })
 }
 
 /// 421 Misdirected Request — host-gated connection mismatch (axum body).
@@ -574,10 +776,12 @@ pub fn connection_host_mismatch_axum(
     path: &str,
     connections: &[crate::connect::ConnectionChoice],
 ) -> Response<axum::body::Body> {
-    with_no_retry(json_error_axum(
-        StatusCode::MISDIRECTED_REQUEST,
-        connection_host_mismatch_json(requested_host, path, connections),
-    ))
+    decided(Decision::DestinationRefused, {
+        with_no_retry(json_error_axum(
+            StatusCode::MISDIRECTED_REQUEST,
+            connection_host_mismatch_json(requested_host, path, connections),
+        ))
+    })
 }
 
 /// The body for a connection whose refresh token its provider refused. Shared
@@ -630,10 +834,54 @@ pub fn connection_needs_reconnect<S>(
     connection: &crate::connect::ConnectionChoice,
     workspace_id: Option<&str>,
 ) -> Response<ForwardBody<S>> {
-    with_no_retry(json_error(
-        StatusCode::UNAUTHORIZED,
-        connection_needs_reconnect_json(connection, workspace_id),
-    ))
+    decided(Decision::NoCredential, {
+        with_no_retry(json_error(
+            StatusCode::UNAUTHORIZED,
+            connection_needs_reconnect_json(connection, workspace_id),
+        ))
+    })
+}
+
+/// The `https://` form of a refused plain request: scheme, host, port and
+/// path only. The query is dropped on purpose, it can hold a key. The
+/// default http port goes with the scheme; any other port is kept.
+fn https_url_of(authority: &str, path_and_query: &str) -> String {
+    let host = authority.strip_suffix(":80").unwrap_or(authority);
+    let path = path_and_query.split('?').next().unwrap_or("");
+    let path = if path.is_empty() { "/" } else { path };
+    format!("https://{host}{path}")
+}
+
+/// The body of a cleartext refusal. Names the host and the https
+/// form, never which credential was held back or why it was missing.
+fn cleartext_refused_json(
+    hostname: &str,
+    authority: &str,
+    path_and_query: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "error": ERROR_CLEARTEXT_REFUSED,
+        "message": format!(
+            "OneCLI does not send credentials over plain HTTP. Retry over HTTPS, or ask the person who owns the credential for {hostname} to allow plain HTTP for it."
+        ),
+        "host": hostname,
+        "https_url": https_url_of(authority, path_and_query),
+    })
+}
+
+/// 403: the request was plain `http://` and would have carried a credential
+/// not allowed over clear text (axum body). Not retryable as is.
+pub fn cleartext_refused_axum(
+    hostname: &str,
+    authority: &str,
+    path_and_query: &str,
+) -> Response<axum::body::Body> {
+    decided(Decision::Blocked, {
+        with_no_retry(json_error_axum(
+            StatusCode::FORBIDDEN,
+            cleartext_refused_json(hostname, authority, path_and_query),
+        ))
+    })
 }
 
 /// 401: the connection must be reconnected (axum body).
@@ -641,10 +889,12 @@ pub fn connection_needs_reconnect_axum(
     connection: &crate::connect::ConnectionChoice,
     workspace_id: Option<&str>,
 ) -> Response<axum::body::Body> {
-    with_no_retry(json_error_axum(
-        StatusCode::UNAUTHORIZED,
-        connection_needs_reconnect_json(connection, workspace_id),
-    ))
+    decided(Decision::NoCredential, {
+        with_no_retry(json_error_axum(
+            StatusCode::UNAUTHORIZED,
+            connection_needs_reconnect_json(connection, workspace_id),
+        ))
+    })
 }
 
 /// The dashboard link for a GitHub organization's access steps: the GitHub
@@ -695,7 +945,7 @@ pub fn resolution_failed<S>() -> Response<ForwardBody<S>> {
     )
 }
 
-/// 502 Bad Gateway — the request never reached the upstream (DNS, connect,
+/// 502 Bad Gateway: the request never reached the upstream (DNS, connect,
 /// or TLS failure). Named for what happened, so an agent that called a host
 /// that does not exist (`api.snowflake.com`) learns THAT, instead of reading
 /// a rule-resolution failure as "the gateway is broken" or "not connected".
@@ -713,22 +963,73 @@ pub fn upstream_unreachable<S>(host: &str) -> Response<ForwardBody<S>> {
     )
 }
 
+/// 502 Bad Gateway: the commit could not be stamped with the agent's
+/// trailer (its body could not be read, or is over the size the gateway
+/// buffers), so nothing was sent. Forwarding it unstamped or cut short would
+/// write a commit the agent did not ask for.
+pub fn commit_trailer_failed<S>() -> Response<ForwardBody<S>> {
+    decided(Decision::Blocked, {
+        json_error(
+            StatusCode::BAD_GATEWAY,
+            serde_json::json!({
+                "error": "commit_trailer_failed",
+                "message": "OneCLI could not read this commit's body to add the agent's trailer, \
+                            so the request was not sent. Bodies over 10 MB are not supported.",
+            }),
+        )
+    })
+}
+
 /// 403 Forbidden — the destination resolved to a non-public address the
 /// operator has not allowed (see `crate::egress`). Nothing was sent upstream.
 pub fn destination_not_allowed<S>(host: &str) -> Response<ForwardBody<S>> {
-    with_no_retry(json_error(
-        StatusCode::FORBIDDEN,
-        serde_json::json!({
-            "error": "destination_not_allowed",
-            "message": format!(
-                "OneCLI gateway refused to connect to {host}: it resolves to a private, \
-                 loopback, or link-local address. Operators can allow internal destinations \
-                 with {}.",
-                crate::egress::ALLOW_ENV
-            ),
-            "host": host,
-        }),
-    ))
+    decided(Decision::DestinationRefused, {
+        with_no_retry(json_error(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": "destination_not_allowed",
+                "message": format!(
+                    "OneCLI gateway refused to connect to {host}: it resolves to a private, \
+                     loopback, or link-local address. Operators can allow internal destinations \
+                     with {}.",
+                    crate::egress::ALLOW_ENV
+                ),
+                "host": host,
+            }),
+        ))
+    })
+}
+
+/// 504 Gateway Timeout: the name lookup for the destination did not answer in
+/// time (see `crate::egress::LOOKUP_TIMEOUT`). Nothing was sent upstream.
+///
+/// The body names the host and nothing else of the request. Not marked
+/// non-retryable, unlike [`upstream_timeout`]: nothing left the gateway, so
+/// sending the request again cannot repeat an operation.
+pub fn destination_lookup_timeout<S>(host: &str) -> Response<ForwardBody<S>> {
+    decided(Decision::DestinationRefused, {
+        json_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            serde_json::json!({
+                "error": ERROR_DESTINATION_LOOKUP_TIMEOUT,
+                "message": format!(
+                    "OneCLI gateway could not look up {host} in time, so the request was not sent. \
+                     It is safe to send it again."
+                ),
+                "host": host,
+            }),
+        )
+    })
+}
+
+/// The answer for a request the destination guard did not let go on.
+pub fn guard_refusal<S>(refusal: &crate::egress::GuardRefusal) -> Response<ForwardBody<S>> {
+    match refusal {
+        crate::egress::GuardRefusal::NotAllowed(refused) => destination_not_allowed(&refused.host),
+        crate::egress::GuardRefusal::LookupTimedOut(timed_out) => {
+            destination_lookup_timeout(&timed_out.host)
+        }
+    }
 }
 
 /// 504 Gateway Timeout — upstream accepted the request but never returned
@@ -740,8 +1041,8 @@ pub fn destination_not_allowed<S>(host: &str) -> Response<ForwardBody<S>> {
 /// that carries an injected credential in its headers.
 ///
 /// Marked non-retryable. A stalled request may still have been executed
-/// upstream, so the honest signal is "outcome unknown, do not replay", not an
-/// invitation to send it again.
+/// upstream, so the honest signal is "outcome unknown, do not replay", not a
+/// cue to send it again.
 pub fn upstream_timeout<S>() -> Response<ForwardBody<S>> {
     with_no_retry(json_error(
         StatusCode::GATEWAY_TIMEOUT,
@@ -759,43 +1060,31 @@ pub fn manual_approval_denied<S>(
     approval_id: &str,
     outcome: Rejection,
 ) -> Response<ForwardBody<S>> {
-    let (reason, description) = match outcome {
-        Rejection::Declined => ("declined", "The reviewer declined this approval request."),
-        Rejection::Expired => ("expired", "This approval request expired without approval."),
-        // The person changed what they want: the agent must read that and
-        // revise, so the generic "ask before retrying" advice does not apply.
-        Rejection::Superseded => {
-            return with_no_retry(json_error(
-                StatusCode::FORBIDDEN,
-                serde_json::json!({
-                    "error": "manual_approval_denied",
-                    "reason": "superseded",
-                    "message": "The user sent a new message that changes this request, so it was \
-                         withdrawn before anyone approved it. The request was not forwarded to \
-                         the service. Read the user's latest message, then send a revised request \
-                         that reflects it; the revised request requires fresh approval before it \
-                         can execute. Do not resend this exact request unchanged.",
-                    "approval_id": approval_id,
-                }),
-            ));
-        }
-    };
-    with_no_retry(json_error(
-        StatusCode::FORBIDDEN,
-        serde_json::json!({
-            "error": "manual_approval_denied",
-            "reason": reason,
-            "message": format!(
-                "{description} The request was not forwarded to the service. \
-                 This outcome applies only to this request, not a permanent policy block. \
-                 Do not automatically retry or bypass approval. If the user asks for edits, \
-                 revise the draft without sending. When the user explicitly asks to send or \
-                 try again, submit a new request through the same gateway, even if the content \
-                 is unchanged. The new request requires fresh approval before it can execute."
-            ),
-            "approval_id": approval_id,
-        }),
-    ))
+    decided(Decision::Blocked, {
+        let (reason, description) = match outcome {
+            Rejection::Declined => ("declined", "The reviewer declined this approval request."),
+            Rejection::Expired => ("expired", "This approval request expired without approval."),
+        };
+        with_no_retry(json_error(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": "manual_approval_denied",
+                "reason": reason,
+                "message": format!(
+                    "{description} The request was not forwarded to the service. \
+                     This outcome applies only to this request, not a permanent policy block. \
+                     Do not automatically retry or bypass approval. If the user asks for edits, \
+                     revise the draft without sending. When the user explicitly asks to send or \
+                     try again, submit a new request through the same gateway, even if the content \
+                     is unchanged. If this was one of several similar requests (a list or a batch), \
+                     resend ALL the remaining ones together, in parallel, with a new X-OneCLI-Batch \
+                     id, so they share one approval card: never one at a time, waiting on each. \
+                     The new request requires fresh approval before it can execute."
+                ),
+                "approval_id": approval_id,
+            }),
+        ))
+    })
 }
 
 /// 503 Service Unavailable — the gateway is shutting down while this request
@@ -806,18 +1095,20 @@ pub fn manual_approval_denied<S>(
 /// something it was never refused. Retryable on purpose — the replacement
 /// instance can serve it.
 pub fn gateway_restarting<S>(approval_id: &str) -> Response<ForwardBody<S>> {
-    let mut resp = json_error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        serde_json::json!({
-            "error": "gateway_restarting",
-            "message": "OneCLI gateway is restarting and released this request \
-                        before it was reviewed. Retry it.",
-            "approval_id": approval_id,
-        }),
-    );
-    resp.headers_mut()
-        .insert("retry-after", HeaderValue::from_static("1"));
-    resp
+    decided(Decision::NeedsApproval, {
+        let mut resp = json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({
+                "error": "gateway_restarting",
+                "message": "OneCLI gateway is restarting and released this request \
+                            before it was reviewed. Retry it.",
+                "approval_id": approval_id,
+            }),
+        );
+        resp.headers_mut()
+            .insert("retry-after", HeaderValue::from_static("1"));
+        resp
+    })
 }
 
 /// 403 Forbidden: the request asks the upstream to run a different method
@@ -829,26 +1120,28 @@ pub fn method_override_refused<S>(
     path: &str,
     found: &super::method_override::Mismatch,
 ) -> Response<ForwardBody<S>> {
-    let super::method_override::Mismatch { via, named } = found;
-    with_no_retry(json_error(
-        StatusCode::FORBIDDEN,
-        serde_json::json!({
-            "error": "method_override_refused",
-            "message": format!(
-                "OneCLI refused {method} {path}: {via} asks the service to run it as \
-                 \"{named}\" instead of {method}. Services differ on whether they honor \
-                 a method override, so OneCLI can't tell which one would run and never \
-                 forwards a request that could be judged as one method and run as \
-                 another. Send it again using the method you mean as the HTTP method \
-                 itself (for example a real DELETE or PATCH request) and without the \
-                 override. If your HTTP client can only send GET and POST, use one that \
-                 supports the method."
-            ),
-            "method": method,
-            "path": path,
-            "override": named,
-        }),
-    ))
+    decided(Decision::Blocked, {
+        let super::method_override::Mismatch { via, named } = found;
+        with_no_retry(json_error(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": "method_override_refused",
+                "message": format!(
+                    "OneCLI refused {method} {path}: {via} asks the service to run it as \
+                     \"{named}\" instead of {method}. Services differ on whether they honor \
+                     a method override, so OneCLI can't tell which one would run and never \
+                     forwards a request that could be judged as one method and run as \
+                     another. Send it again using the method you mean as the HTTP method \
+                     itself (for example a real DELETE or PATCH request) and without the \
+                     override. If your HTTP client can only send GET and POST, use one that \
+                     supports the method."
+                ),
+                "method": method,
+                "path": path,
+                "override": named,
+            }),
+        ))
+    })
 }
 
 /// The dashboard page where this agent's access is reviewed: its own
@@ -871,26 +1164,28 @@ pub fn blocked_by_policy<S>(
     agent_id: Option<&str>,
     workspace_id: Option<&str>,
 ) -> Response<ForwardBody<S>> {
-    // A workspace-scope block comes from the agent's own grants (changeable
-    // on its page) or from an organization guardrail (which a workspace
-    // member cannot change at all) — so the link informs rather than
-    // promising an edit.
-    let access_url = agent_access_url(agent_id, workspace_id);
-    with_no_retry(json_error(
-        StatusCode::FORBIDDEN,
-        serde_json::json!({
-            "error": "blocked_by_policy",
-            "message": format!(
-                "Blocked by OneCLI policy rule \"{rule_name}\". \
-                 {method} {path} is not allowed. \
-                 Review this agent's access in your OneCLI dashboard."
-            ),
-            "rule_name": rule_name,
-            "method": method,
-            "path": path,
-            "dashboard_url": access_url,
-        }),
-    ))
+    decided(Decision::Blocked, {
+        // A workspace-scope block comes from the agent's own grants (changeable
+        // on its page) or from an organization guardrail (which a workspace
+        // member cannot change at all), so the link informs rather than
+        // promising an edit.
+        let access_url = agent_access_url(agent_id, workspace_id);
+        with_no_retry(json_error(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": "blocked_by_policy",
+                "message": format!(
+                    "Blocked by OneCLI policy rule \"{rule_name}\". \
+                     {method} {path} is not allowed. \
+                     Review this agent's access in your OneCLI dashboard."
+                ),
+                "rule_name": rule_name,
+                "method": method,
+                "path": path,
+                "dashboard_url": access_url,
+            }),
+        ))
+    })
 }
 
 /// 403 Forbidden — no allow rule matched in deny-by-default mode.
@@ -901,24 +1196,26 @@ pub fn blocked_by_default_policy<S>(
     agent_id: Option<&str>,
     workspace_id: Option<&str>,
 ) -> Response<ForwardBody<S>> {
-    let access_url = agent_access_url(agent_id, workspace_id);
-    let hostname = host.split(':').next().unwrap_or(host);
-    with_no_retry(json_error(
-        StatusCode::FORBIDDEN,
-        serde_json::json!({
-            "error": "blocked_by_default_policy",
-            "message": format!(
-                "A default-deny policy blocked this request. \
-                 {method} {hostname}{path} is not permitted for this agent. \
-                 Attach the credential it needs, or ask an organization \
-                 administrator to allow the destination."
-            ),
-            "method": method,
-            "host": hostname,
-            "path": path,
-            "dashboard_url": access_url,
-        }),
-    ))
+    decided(Decision::Blocked, {
+        let access_url = agent_access_url(agent_id, workspace_id);
+        let (hostname, _) = crate::egress::split_authority(host, 0);
+        with_no_retry(json_error(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": "blocked_by_default_policy",
+                "message": format!(
+                    "A default-deny policy blocked this request. \
+                     {method} {hostname}{path} is not permitted for this agent. \
+                     Attach the credential it needs, or ask an organization \
+                     administrator to allow the destination."
+                ),
+                "method": method,
+                "host": hostname,
+                "path": path,
+                "dashboard_url": access_url,
+            }),
+        ))
+    })
 }
 
 /// 429 Too Many Requests — request rate-limited by a policy rule.
@@ -927,19 +1224,21 @@ pub fn rate_limited<S>(
     window: &str,
     retry_after_secs: u64,
 ) -> Response<ForwardBody<S>> {
-    let mut resp = json_error(
-        StatusCode::TOO_MANY_REQUESTS,
-        serde_json::json!({
-            "error": "rate_limited",
-            "message": "This request was rate-limited by an OneCLI policy rule.",
-            "limit": limit,
-            "window": window,
-        }),
-    );
-    if let Ok(val) = HeaderValue::try_from(retry_after_secs.to_string()) {
-        resp.headers_mut().insert("retry-after", val);
-    }
-    resp
+    decided(Decision::Throttled, {
+        let mut resp = json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            serde_json::json!({
+                "error": "rate_limited",
+                "message": "This request was rate-limited by an OneCLI policy rule.",
+                "limit": limit,
+                "window": window,
+            }),
+        );
+        if let Ok(val) = HeaderValue::try_from(retry_after_secs.to_string()) {
+            resp.headers_mut().insert("retry-after", val);
+        }
+        resp
+    })
 }
 
 /// A held request could not receive a trustworthy approval decision.
@@ -1105,14 +1404,21 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).expect("valid JSON");
         assert_eq!(json["error"], "app_not_connected");
         assert_eq!(json["provider"], "github");
-        assert!(json["message"]
-            .as_str()
-            .unwrap()
-            .contains("GitHub is not connected"),);
+        let message = json["message"].as_str().unwrap();
+        assert!(message.contains("GitHub is not connected"));
+        // The link holds `&`: unquoted, a shell would cut it there (bash runs
+        // the rest in the background, zsh refuses the `?`).
+        assert!(message.contains("`open \"<url>\"`"), "{message}");
+        assert!(message.contains("always show it to the user"), "{message}");
         assert!(json["connect_url"]
             .as_str()
             .unwrap()
             .ends_with("/connections?connect=github"),);
+        // The body says what to do in its message: no flag beside it.
+        assert_eq!(
+            json.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["connect_url", "error", "message", "provider"]
+        );
     }
 
     #[tokio::test]
@@ -1265,11 +1571,11 @@ mod tests {
         )
     }
 
-    /// The link follows the denied secret's KIND, never the host. The prod
-    /// incident: a custom PostHog secret, on a host that is also a registered
-    /// app. Linking by host sent the user to the PostHog app page, which has no
-    /// account to attach. Custom secrets and LLM keys are attached on the
-    /// agent's own pages, and each falls back to its workspace list.
+    /// The link follows the denied secret's KIND, never the host: a custom
+    /// PostHog secret sits on a host that is also a registered app, and the
+    /// PostHog app page has no account to attach. Custom secrets and LLM
+    /// keys are attached on the agent's own pages, and each falls back to
+    /// its workspace list.
     #[tokio::test]
     async fn secret_access_restricted_links_the_page_that_attaches_the_secret() {
         let agent = Some("ag-1");
@@ -1617,31 +1923,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn superseded_rejection_tells_the_agent_to_revise() {
-        use http_body_util::BodyExt;
-        let resp: Response<TestBody> = manual_approval_denied("approval-9", Rejection::Superseded);
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-        assert_eq!(resp.headers().get("x-should-retry").unwrap(), "false");
-        let bytes = match resp.into_body() {
-            Either::Left(full) => full.collect().await.expect("collect body").to_bytes(),
-            Either::Right(_) => panic!("expected full response"),
-        };
-        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON");
-        assert_eq!(body["error"], "manual_approval_denied");
-        assert_eq!(body["reason"], "superseded");
-        assert_eq!(body["approval_id"], "approval-9");
-        let message = body["message"].as_str().expect("message");
-        for guidance in [
-            "new message that changes this request",
-            "not forwarded to the service",
-            "Read the user's latest message",
-            "requires fresh approval",
-        ] {
-            assert!(message.contains(guidance), "missing guidance: {guidance}");
-        }
-    }
-
-    #[tokio::test]
     async fn approval_rejection_scopes_outcome_to_one_request() {
         use http_body_util::BodyExt;
         for (outcome, reason, description) in [
@@ -1757,6 +2038,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_default_deny_names_an_ipv6_host_whole() {
+        let deny: Response<TestBody> =
+            blocked_by_default_policy("GET", "/v1/x", "[2001:db8::1]:443", None, None);
+        let body = body_json(deny).await;
+        assert_eq!(body["host"], "[2001:db8::1]");
+        let plain: Response<TestBody> =
+            blocked_by_default_policy("GET", "/v1/x", "api.example.com:443", None, None);
+        assert_eq!(body_json(plain).await["host"], "api.example.com");
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_lookup_is_a_504_that_names_only_the_host() {
+        let refusal = crate::egress::GuardRefusal::LookupTimedOut(crate::egress::LookupTimedOut {
+            host: "api.example.com".to_string(),
+        });
+        let resp: Response<TestBody> = guard_refusal(&refusal);
+
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(
+            resp.headers().get("x-should-retry").is_none(),
+            "nothing was sent, so the client may send the request again",
+        );
+        let json = body_json(resp).await;
+        assert_eq!(json["error"], "destination_lookup_timeout");
+        assert_eq!(json["host"], "api.example.com");
+        let mut keys: Vec<&str> = json
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["error", "host", "message"]);
+    }
+
+    #[tokio::test]
+    async fn an_address_that_is_not_allowed_keeps_its_403() {
+        let refusal =
+            crate::egress::GuardRefusal::NotAllowed(crate::egress::DestinationNotAllowed {
+                host: "localhost".to_string(),
+            });
+        let resp: Response<TestBody> = guard_refusal(&refusal);
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(body_json(resp).await["error"], "destination_not_allowed");
+    }
+
+    #[tokio::test]
     async fn upstream_timeout_is_a_sanitized_non_retryable_504() {
         let resp: Response<TestBody> = upstream_timeout();
 
@@ -1810,9 +2138,9 @@ mod tests {
         }
     }
 
-    /// The prod incident shape: the agent went to `login.salesforce.com` with
-    /// an OAuth path. The answer names the bound host AND the API surface
-    /// that actually carries the credential, so the retry is not another miss.
+    /// The agent went to `login.salesforce.com` with an OAuth path. The
+    /// answer names the bound host AND the API surface that actually carries
+    /// the credential, so the retry is not another miss.
     #[tokio::test]
     async fn connection_host_mismatch_on_off_api_path_names_the_api_prefix() {
         let connections = vec![choice(
@@ -1993,5 +2321,30 @@ mod tests {
             resp.headers().get("content-type").unwrap(),
             "application/json"
         );
+    }
+
+    /// The cleartext refusal is a non-retryable 403 whose https form keeps the
+    /// host, a non-default port and the path, and never the query, which can
+    /// hold a key.
+    #[test]
+    fn cleartext_refusal_drops_the_query() {
+        let resp = cleartext_refused_axum(
+            "api.example.com",
+            "api.example.com:80",
+            "/v1/x?key=secret&a=1",
+        );
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(resp.headers().get("x-should-retry").unwrap(), "false");
+        let body = cleartext_refused_json(
+            "api.example.com",
+            "api.example.com:80",
+            "/v1/x?key=secret&a=1",
+        );
+        assert_eq!(body["error"], ERROR_CLEARTEXT_REFUSED);
+        assert_eq!(body["host"], "api.example.com");
+        assert_eq!(body["https_url"], "https://api.example.com/v1/x");
+        assert!(!body.to_string().contains("secret"), "{body}");
+        assert_eq!(https_url_of("h:8080", ""), "https://h:8080/");
+        assert_eq!(https_url_of("h", "/?q=1"), "https://h/");
     }
 }

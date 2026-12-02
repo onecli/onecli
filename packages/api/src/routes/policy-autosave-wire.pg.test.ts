@@ -14,7 +14,6 @@
  *     and /publish does not change what is enforced.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { initEntitlementForTests } from "../lib/entitlements";
 import { proofDatabaseUrl } from "../testing/pg-proof.js";
 
 const PROOF_URL = proofDatabaseUrl();
@@ -29,6 +28,8 @@ const ORG = `${P}org`;
 const FOREIGN_ORG = `${P}foreign-org`;
 const FOREIGN_RULE = `${P}foreign-rule`;
 const WORKSPACE = `${P}ws`;
+/** A vault: a workspace with its access profile, for the rule that names it. */
+const VAULT = `${P}vault`;
 const OWNER = `${P}owner`;
 const SELF_URL = "https://api.pawire.test";
 
@@ -61,14 +62,14 @@ interface RuleDto {
 const enforced = async () =>
   (
     await db.$queryRaw<{ name: string; action: string; is_default: boolean }[]>`
-      SELECT r.name, r.action, r.is_default FROM policy_rules_v2 r
+      SELECT r.name, r.action, r.is_default FROM policy_rules r
       WHERE r.organization_id = ${ORG} AND r.scope = 'organization'
         AND r.status = 'published' AND r.enabled = true
         AND r.generation = (
-          SELECT max(generation) FROM policy_rules_v2
+          SELECT max(generation) FROM policy_rules
           WHERE organization_id = ${ORG} AND scope = 'organization'
             AND status = 'published')
-      ORDER BY r.priority, r.id`
+      ORDER BY r.priority, r.logical_id, r.id`
   ).map((r) => `${r.is_default ? "DEFAULT" : r.name}:${r.action}`);
 
 /** The dashboard's read: GET /rules (no status) + GET /default. */
@@ -111,7 +112,7 @@ const cleanup = async () => {
   });
   await db.workspaceAccess.deleteMany({ where: { workspaceId: WORKSPACE } });
   await db.organizationMember.deleteMany({ where: { organizationId: ORG } });
-  await db.workspace.deleteMany({ where: { id: WORKSPACE } });
+  await db.workspace.deleteMany({ where: { id: { in: [WORKSPACE, VAULT] } } });
   await db.organization.deleteMany({
     where: { id: { in: [ORG, FOREIGN_ORG] } },
   });
@@ -121,15 +122,17 @@ const cleanup = async () => {
 beforeAll(async () => {
   if (!PROOF_URL) return;
   process.env.DATABASE_URL = PROOF_URL;
-  process.env.EDITION = "onprem";
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+  (await import("../testing/build-capabilities")).installTestCapabilities(
+    false,
+  );
   process.env.SECRET_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
   // Hermetic: the gateway cache flush is an outbound call.
   vi.stubGlobal(
     "fetch",
     vi.fn(async () => new Response("{}", { status: 404 })),
   );
-  initEntitlementForTests(true);
+  // A self-host with no roles (no access checker passed): org policy writes
+  // are free, and the owner reaches the workspace without a checker.
   ({ db } = await import("@onecli/db"));
   const providers = await import("../providers");
   providers.initSelfUrl(SELF_URL);
@@ -161,6 +164,17 @@ beforeAll(async () => {
   await db.workspace.create({
     data: { id: WORKSPACE, name: WORKSPACE, organizationId: ORG },
   });
+  const { vaultAccessProfileCreate } =
+    await import("../services/access-profile-service");
+  await db.workspace.create({
+    data: {
+      id: VAULT,
+      name: VAULT,
+      slug: VAULT,
+      organizationId: ORG,
+      accessProfile: vaultAccessProfileCreate(ORG),
+    },
+  });
   await db.user.create({
     data: {
       id: OWNER,
@@ -183,7 +197,6 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  initEntitlementForTests(null);
   vi.unstubAllGlobals();
   if (!PROOF_URL) return;
   await cleanup();
@@ -323,5 +336,81 @@ describe.skipIf(!PROOF_URL)("Global Policy over the public API", () => {
     expect(
       (published.json as RuleDto[]).map((r) => [r.logicalId, r.name]),
     ).toEqual((await shown()).rules.map((r) => [r.logicalId, r.name]));
+  });
+
+  // Last on purpose: it leaves a rule behind that the tests above do not
+  // expect in the enforced set.
+  it("an edit that sends identities for a rule naming a vault answers 409, and changes nothing", async () => {
+    const rule = await create("vaultrule");
+    const { profileId } = await db.accessProfileVault.findFirstOrThrow({
+      where: { vaultId: VAULT, organizationId: ORG },
+    });
+    // The rule names the vault, as the vault move leaves a rule that named
+    // a moved agent. Then any write, so what is enforced holds it too.
+    await db.policyRuleIdentity.create({
+      data: { ruleId: rule.id, profileId },
+    });
+    expect((await create("after")).name).toBe("after");
+
+    const identities = async () =>
+      (
+        await db.policyRuleIdentity.findMany({
+          where: { rule: { organizationId: ORG, logicalId: rule.logicalId } },
+          select: { profileId: true, rule: { select: { status: true } } },
+        })
+      )
+        .map((i) => `${i.rule.status}:${i.profileId === profileId}`)
+        .sort();
+    const generation = async () =>
+      (
+        await db.policyRuleV2.aggregate({
+          where: { organizationId: ORG, status: "published" },
+          _max: { generation: true },
+        })
+      )._max.generation;
+
+    // The reason: this surface hides the vault's identity, so a client that
+    // sends the list back never holds it.
+    const read = await call("GET", `/v1/org/policy/rules/${rule.id}`);
+    expect(read.status).toBe(200);
+    expect(read.json).toMatchObject({ identities: [] });
+
+    const before = {
+      enforced: await enforced(),
+      shown: await shown(),
+      identities: await identities(),
+      generation: await generation(),
+    };
+    expect(before.identities).toContain("draft:true");
+    expect(before.identities).toContain("published:true");
+
+    for (const body of [
+      { identities: [] },
+      { name: "renamed", identities: [] },
+    ]) {
+      const res = await call("PATCH", `/v1/org/policy/rules/${rule.id}`, body);
+      expect(res.status, JSON.stringify(res.json)).toBe(409);
+      expect(res.json).toEqual({
+        error: {
+          message: "Edit this rule in its vault.",
+          type: "invalid_request_error",
+        },
+      });
+    }
+    expect({
+      enforced: await enforced(),
+      shown: await shown(),
+      identities: await identities(),
+      generation: await generation(),
+    }).toEqual(before);
+
+    // An edit that sends no identities still works, and keeps the vault's.
+    const renamed = await call("PATCH", `/v1/org/policy/rules/${rule.id}`, {
+      name: "vaultrule-renamed",
+    });
+    expect(renamed.status, JSON.stringify(renamed.json)).toBe(200);
+    expect(renamed.json).toMatchObject({ name: "vaultrule-renamed" });
+    expect(await identities()).toContain("draft:true");
+    expect(await enforced()).toContain("vaultrule-renamed:block");
   });
 });

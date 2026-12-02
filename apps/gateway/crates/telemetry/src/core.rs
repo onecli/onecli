@@ -2,8 +2,12 @@
 //! the flush plumbing. The crate root owns the sinks and re-exports
 //! [`RequestEvent`] and [`on_request`].
 
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
+// Re-exported: crates that build events need it without depending on `common`.
+pub use common::item_ref::ItemRef;
 use tokio::sync::{mpsc, watch};
 
 pub const FLUSH_INTERVAL_SECS: u64 = 5;
@@ -11,11 +15,24 @@ pub const FLUSH_BATCH_SIZE: usize = 500;
 pub const CHANNEL_CAPACITY: usize = 10_000;
 const MAX_PATH_LEN: usize = 2048;
 
+/// How long an injected request's event may wait for channel space before
+/// it is dropped. A non-injected event never waits.
+pub const INJECTED_EVENT_WAIT: Duration = Duration::from_millis(50);
+/// At most this many injected events wait at once; past it they are dropped
+/// and counted, so a stuck flush loop cannot pile up waiting tasks.
+const MAX_WAITING_EVENTS: usize = 1_024;
+/// The dropped-events warn line goes out at most this often.
+const DROP_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
 /// What a [`RequestDecision::DestinationRefused`] row is attributed to in the
 /// activity feed's "Blocked by" slot. Not a policy rule: the destination
 /// guard is fixed behavior, so the name says so instead of pretending a
 /// rule exists.
 pub const DESTINATION_GUARD_RULE_NAME: &str = "Non-public destination";
+
+/// What a [`RequestDecision::CleartextRefused`] row is attributed to in the
+/// "Blocked by" slot: fixed behavior, naming no item.
+pub const CLEARTEXT_GUARD_RULE_NAME: &str = "Plain HTTP";
 
 pub enum RequestDecision {
     Allowed,
@@ -49,13 +66,6 @@ pub enum RequestDecision {
         /// The user who approved the request.
         approved_by: Option<String>,
     },
-    /// Let through without a card by an open "Approve similar" window
-    /// (`approval::similar`): `approval_id` is the card the reviewer approved
-    /// that opened it, `approved_by` who.
-    ApprovedBySimilar {
-        approval_id: String,
-        approved_by: Option<String>,
-    },
     BlockedByDefaultPolicy,
     /// The upstream refused an uncredentialed request and the gateway
     /// answered with its own guidance (`app_not_connected`,
@@ -72,6 +82,9 @@ pub enum RequestDecision {
     /// Nothing was dialed. Its own variant so the activity feed shows the
     /// refusal as a block attributed to the guard, not a plain 403.
     DestinationRefused,
+    /// A plain `http://` request that would have carried a credential not
+    /// allowed over clear text. Nothing was dialed.
+    CleartextRefused,
     /// An open-lane CONNECT (`proxy::tunnel`): the client's bytes were relayed
     /// to the host untouched, so there was no request to log; this is the
     /// one row the tunnel leaves, written when it closes, with how much
@@ -85,17 +98,25 @@ pub enum RequestDecision {
     },
 }
 
-/// A metered spend charge attached to a request event (licensed budget feature).
-/// Plain data so this shared core stays independent of the licensed `budget`
-/// module; the telemetry budget flush reads it to accumulate spend. `cost_nanos`
-/// is already priced by the meter — the flush stays provider-agnostic.
-pub struct BudgetCharge {
-    pub secret_id: String,
-    /// Rendered budget subject (`org:<id>` / `user:<id>`) — who the spend is
-    /// attributed to. See `ee::budget::BudgetSubject`.
-    pub subject: String,
-    pub period_key: String,
-    pub cost_nanos: i64,
+impl RequestDecision {
+    /// The request log's `decision` column: `allowed`, `blocked`, `approval`
+    /// or `rate_limited`. `extra_data.decision` keeps the finer word.
+    #[must_use]
+    pub fn column(&self) -> &'static str {
+        match self {
+            // The policy let these through: a guidance answer is about the
+            // credential, a tunnel about the lane, never a refusal by rule.
+            Self::Allowed | Self::NeedsConnection { .. } | Self::Tunneled { .. } => "allowed",
+            Self::Blocked { .. }
+            | Self::BlockedByDefaultPolicy
+            | Self::DestinationRefused
+            | Self::CleartextRefused => "blocked",
+            Self::RateLimited { .. } => "rate_limited",
+            Self::ApprovalPending { .. }
+            | Self::ApprovalDenied { .. }
+            | Self::ApprovalApproved { .. } => "approval",
+        }
+    }
 }
 
 pub struct RequestEvent {
@@ -116,10 +137,6 @@ pub struct RequestEvent {
     pub connection_label: Option<String>,
     pub existing_log_id: Option<String>,
     pub log_id: Option<String>,
-    /// A metered spend charge to accumulate in the budget flush. `None` for
-    /// non-budgeted requests (every request when the deployment lacks the
-    /// enterprise entitlement).
-    pub budget_charge: Option<BudgetCharge>,
     /// The v2 policy rule that decided this request (rule- or default-decided).
     /// `None` for plain allows and whenever the legacy path decided.
     pub matched_rule: Option<policy::MatchedRule>,
@@ -127,12 +144,27 @@ pub struct RequestEvent {
     /// placeholders (`dbproxy`). Recorded in the request log's `extra_data`
     /// only; never sent to analytics. `None` on every HTTP row.
     pub statement: Option<String>,
+    /// The items whose values this request carried: the refs of the rules
+    /// that applied, deduplicated, in order. Ids only, copied out of the
+    /// rules: an event never holds a rule (or a value).
+    pub item_refs: Vec<ItemRef>,
+    /// The agent credential that made the request: the agent id until agent
+    /// credentials carry their own id. Never the token.
+    pub credential_id: Option<String>,
+    /// The vault the agent draws from: set for an agent on its vault's
+    /// profile, `None` for one with no profile row. Not a `request_logs`
+    /// column: that table's `vault_id` is the request's own vault, on
+    /// every row.
+    pub vault_id: Option<String>,
+    /// A granted secret for the host could not be produced, so the request
+    /// went out without it (`extra_data.credential_unavailable`). Never says
+    /// which secret or why.
+    pub credential_unavailable: bool,
 }
 
 /// Common telemetry fields for a proxied request, filled by the forward path
 /// and consumed by [`RequestMeta::into_event`]. Lives here (not in the gateway
-/// hooks) because both the request hooks and the budget meter build events
-/// from it.
+/// hooks) so every crate that records a request builds events the same way.
 pub struct RequestMeta {
     pub org_id: String,
     pub workspace_id: String,
@@ -155,12 +187,19 @@ pub struct RequestMeta {
     pub matched_rule: Option<policy::MatchedRule>,
     /// See [`RequestEvent::statement`].
     pub statement: Option<String>,
+    /// See [`RequestEvent::item_refs`].
+    pub item_refs: Vec<ItemRef>,
+    /// See [`RequestEvent::credential_id`].
+    pub credential_id: Option<String>,
+    /// See [`RequestEvent::vault_id`].
+    pub vault_id: Option<String>,
+    /// See [`RequestEvent::credential_unavailable`].
+    pub credential_unavailable: bool,
 }
 
 impl RequestMeta {
-    /// Build the telemetry event for this request, optionally carrying a metered
-    /// budget charge. Single mapping point so the default and budget paths agree.
-    pub fn into_event(self, budget_charge: Option<BudgetCharge>) -> RequestEvent {
+    /// Build the telemetry event for this request. The single mapping point.
+    pub fn into_event(self) -> RequestEvent {
         RequestEvent {
             org_id: self.org_id,
             workspace_id: self.workspace_id,
@@ -179,22 +218,140 @@ impl RequestMeta {
             connection_label: self.connection_label,
             existing_log_id: self.existing_log_id,
             log_id: None,
-            budget_charge,
             matched_rule: self.matched_rule,
             statement: self.statement,
+            item_refs: self.item_refs,
+            credential_id: self.credential_id,
+            vault_id: self.vault_id,
+            credential_unavailable: self.credential_unavailable,
         }
     }
 }
 
 pub static SENDER: OnceLock<mpsc::Sender<RequestEvent>> = OnceLock::new();
 
-/// Record a request event. Non-blocking (~nanoseconds).
-/// Silently drops events if the channel is full or not initialized.
+/// Events lost because the channel stayed full, and when that was last said.
+/// One per process ([`DROPS`]); its own type so the tests can own one.
+pub struct DropCounter {
+    total: AtomicU64,
+    waiting: AtomicUsize,
+    log: Mutex<DropLog>,
+}
+
+struct DropLog {
+    since_warn: u64,
+    last_warn: Option<Instant>,
+}
+
+impl DropCounter {
+    pub const fn new() -> Self {
+        Self {
+            total: AtomicU64::new(0),
+            waiting: AtomicUsize::new(0),
+            log: Mutex::new(DropLog {
+                since_warn: 0,
+                last_warn: None,
+            }),
+        }
+    }
+
+    /// Every event dropped since the process started.
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.total.load(Ordering::Relaxed)
+    }
+
+    /// Count one drop. Returns the count to warn about when a warn line is
+    /// due: the first drop, then at most once per [`DROP_WARN_INTERVAL`],
+    /// with every drop since the last line.
+    fn record(&self, now: Instant) -> Option<u64> {
+        self.total.fetch_add(1, Ordering::Relaxed);
+        let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        log.since_warn += 1;
+        let due = log
+            .last_warn
+            .is_none_or(|at| now.duration_since(at) >= DROP_WARN_INTERVAL);
+        if !due {
+            return None;
+        }
+        log.last_warn = Some(now);
+        Some(std::mem::take(&mut log.since_warn))
+    }
+
+    fn dropped(&self, injected: bool) {
+        if let Some(count) = self.record(Instant::now()) {
+            // Counts only: no host, path or id of the lost request.
+            tracing::warn!(
+                dropped = count,
+                total = self.total(),
+                injected,
+                "telemetry channel full: request log events dropped"
+            );
+        }
+    }
+}
+
+impl Default for DropCounter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub static DROPS: DropCounter = DropCounter::new();
+
+/// Record a request event, without ever blocking the caller.
+///
+/// A full channel drops a non-injected event at once. An injected event gets
+/// [`INJECTED_EVENT_WAIT`] more on a spawned task: the callers are sync code
+/// on tokio worker threads, which must never block, and a spawned send
+/// leaves the request itself undelayed. Every drop is counted ([`DROPS`]).
 pub fn on_request(mut event: RequestEvent) {
     if let Some(tx) = SENDER.get() {
-        event.path.truncate(MAX_PATH_LEN);
-        let _ = tx.try_send(event);
+        // A path can carry raw UTF-8, so cut on a character boundary.
+        let cut = event.path.floor_char_boundary(MAX_PATH_LEN);
+        event.path.truncate(cut);
+        enqueue(
+            tx,
+            event,
+            tokio::runtime::Handle::try_current().ok().as_ref(),
+            &DROPS,
+            INJECTED_EVENT_WAIT,
+        );
     }
+}
+
+/// [`on_request`] with its channel, runtime, counter and wait passed in.
+fn enqueue(
+    tx: &mpsc::Sender<RequestEvent>,
+    event: RequestEvent,
+    runtime: Option<&tokio::runtime::Handle>,
+    drops: &'static DropCounter,
+    wait: Duration,
+) {
+    let event = match tx.try_send(event) {
+        Ok(()) => return,
+        // The flush loop is gone (shutdown): nothing would ever read it.
+        Err(mpsc::error::TrySendError::Closed(_)) => return,
+        Err(mpsc::error::TrySendError::Full(event)) => event,
+    };
+    let injected = event.injected;
+    let Some(runtime) = runtime.filter(|_| injected) else {
+        drops.dropped(injected);
+        return;
+    };
+    if drops.waiting.fetch_add(1, Ordering::AcqRel) >= MAX_WAITING_EVENTS {
+        drops.waiting.fetch_sub(1, Ordering::AcqRel);
+        drops.dropped(injected);
+        return;
+    }
+    let tx = tx.clone();
+    runtime.spawn(async move {
+        let sent = tx.send_timeout(event, wait).await;
+        drops.waiting.fetch_sub(1, Ordering::AcqRel);
+        if let Err(mpsc::error::SendTimeoutError::Timeout(_)) = sent {
+            drops.dropped(true);
+        }
+    });
 }
 
 /// Signals the flush loop to drain and exit. A watch rather than a flag: the
@@ -301,6 +458,32 @@ pub struct BatchColumns {
     pub latencies: Vec<i32>,
     pub injections: Vec<i32>,
     pub matched_rule_logical_ids: Vec<Option<String>>,
+    /// One `{id,id}` Postgres array literal per row (UNNEST cannot bind a
+    /// `text[][]` of ragged rows, so each row's array travels as text).
+    pub item_ids: Vec<String>,
+    pub credential_ids: Vec<Option<String>>,
+    pub decisions: Vec<String>,
+}
+
+/// A Postgres array literal of `ids`, each element quoted and escaped.
+#[must_use]
+pub fn pg_text_array(ids: &[ItemRef]) -> String {
+    let mut out = String::from("{");
+    for (i, item) in ids.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        for c in item.id.chars() {
+            if c == '"' || c == '\\' {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out.push('"');
+    }
+    out.push('}');
+    out
 }
 
 pub fn extract_columns(events: &[&RequestEvent]) -> BatchColumns {
@@ -325,6 +508,12 @@ pub fn extract_columns(events: &[&RequestEvent]) -> BatchColumns {
         matched_rule_logical_ids: events
             .iter()
             .map(|e| e.matched_rule.as_ref().map(|m| m.logical_id.clone()))
+            .collect(),
+        item_ids: events.iter().map(|e| pg_text_array(&e.item_refs)).collect(),
+        credential_ids: events.iter().map(|e| e.credential_id.clone()).collect(),
+        decisions: events
+            .iter()
+            .map(|e| e.decision.column().to_string())
             .collect(),
     }
 }
@@ -352,9 +541,12 @@ mod tests {
             connection_label: None,
             existing_log_id: None,
             log_id: None,
-            budget_charge: None,
             matched_rule: None,
             statement: None,
+            item_refs: Vec::new(),
+            credential_id: None,
+            vault_id: None,
+            credential_unavailable: false,
         }
     }
 
@@ -367,5 +559,202 @@ mod tests {
         on_request(ev);
         let received = rx.try_recv().unwrap();
         assert_eq!(received.path.len(), MAX_PATH_LEN);
+
+        let mut ev = base_event();
+        ev.path = format!("/{}", "é".repeat(MAX_PATH_LEN));
+        on_request(ev);
+        let received = rx.try_recv().unwrap();
+        assert_eq!(received.path.len(), MAX_PATH_LEN - 1);
+    }
+
+    /// Each test owns its counter, so parallel tests never share a count.
+    fn counter() -> &'static DropCounter {
+        Box::leak(Box::new(DropCounter::new()))
+    }
+
+    fn full_channel() -> (mpsc::Sender<RequestEvent>, mpsc::Receiver<RequestEvent>) {
+        let (tx, rx) = mpsc::channel(1);
+        tx.try_send(base_event()).expect("fill");
+        (tx, rx)
+    }
+
+    #[tokio::test]
+    async fn a_full_channel_drops_an_injected_event_after_the_wait() {
+        let (tx, _rx) = full_channel();
+        let drops = counter();
+        let wait = Duration::from_millis(50);
+        let started = Instant::now();
+        enqueue(
+            &tx,
+            base_event(),
+            Some(&tokio::runtime::Handle::current()),
+            drops,
+            wait,
+        );
+        // The caller returned at once: the wait is on a spawned task.
+        assert!(started.elapsed() < Duration::from_millis(20));
+        assert_eq!(drops.total(), 0, "not dropped before the wait");
+        while drops.total() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert!(started.elapsed() < Duration::from_secs(2), "never dropped");
+        }
+        assert!(started.elapsed() >= wait, "{:?}", started.elapsed());
+        assert_eq!(drops.waiting.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn an_injected_event_that_gets_space_in_time_is_kept() {
+        let (tx, mut rx) = full_channel();
+        let drops = counter();
+        let mut ev = base_event();
+        ev.path = "/second".into();
+        enqueue(
+            &tx,
+            ev,
+            Some(&tokio::runtime::Handle::current()),
+            drops,
+            Duration::from_millis(500),
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(rx.recv().await.expect("first").path, "/v1/messages");
+        let second = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("in time")
+            .expect("second");
+        assert_eq!(second.path, "/second");
+        assert_eq!(drops.total(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_non_injected_event_is_dropped_at_once() {
+        let (tx, _rx) = full_channel();
+        let drops = counter();
+        let mut ev = base_event();
+        ev.injected = false;
+        enqueue(
+            &tx,
+            ev,
+            Some(&tokio::runtime::Handle::current()),
+            drops,
+            Duration::from_secs(5),
+        );
+        assert_eq!(drops.total(), 1);
+        assert_eq!(drops.waiting.load(Ordering::Acquire), 0, "nothing waits");
+    }
+
+    #[test]
+    fn outside_a_runtime_an_injected_event_is_dropped_at_once() {
+        let (tx, _rx) = full_channel();
+        let drops = counter();
+        enqueue(&tx, base_event(), None, drops, Duration::from_secs(5));
+        assert_eq!(drops.total(), 1);
+    }
+
+    #[tokio::test]
+    async fn past_the_waiting_cap_an_injected_event_is_dropped_at_once() {
+        let (tx, _rx) = full_channel();
+        let drops = counter();
+        drops.waiting.store(MAX_WAITING_EVENTS, Ordering::Release);
+        enqueue(
+            &tx,
+            base_event(),
+            Some(&tokio::runtime::Handle::current()),
+            drops,
+            Duration::from_secs(5),
+        );
+        assert_eq!(drops.total(), 1);
+        assert_eq!(drops.waiting.load(Ordering::Acquire), MAX_WAITING_EVENTS);
+    }
+
+    #[test]
+    fn the_warn_line_is_rate_limited_and_carries_the_count() {
+        let drops = counter();
+        let t0 = Instant::now();
+        assert_eq!(drops.record(t0), Some(1), "the first drop is said");
+        assert_eq!(drops.record(t0 + Duration::from_secs(1)), None);
+        assert_eq!(drops.record(t0 + Duration::from_secs(59)), None);
+        // A minute on, one line with every drop since the last.
+        assert_eq!(drops.record(t0 + Duration::from_secs(60)), Some(3));
+        assert_eq!(drops.record(t0 + Duration::from_secs(61)), None);
+        assert_eq!(drops.total(), 5);
+    }
+
+    #[test]
+    fn the_decision_column_uses_the_four_words() {
+        let rule = || "r".to_string();
+        let approval = || "a".to_string();
+        let cases = [
+            (RequestDecision::Allowed, "allowed"),
+            (
+                RequestDecision::NeedsConnection { error: "e".into() },
+                "allowed",
+            ),
+            (
+                RequestDecision::Tunneled {
+                    bytes_up: 1,
+                    bytes_down: 2,
+                },
+                "allowed",
+            ),
+            (RequestDecision::Blocked { rule_name: rule() }, "blocked"),
+            (RequestDecision::BlockedByDefaultPolicy, "blocked"),
+            (RequestDecision::DestinationRefused, "blocked"),
+            (RequestDecision::CleartextRefused, "blocked"),
+            (
+                RequestDecision::RateLimited { rule_name: rule() },
+                "rate_limited",
+            ),
+            (
+                RequestDecision::ApprovalPending {
+                    approval_id: approval(),
+                    triggered_at: approval(),
+                    generic_card: false,
+                },
+                "approval",
+            ),
+            (
+                RequestDecision::ApprovalDenied {
+                    approval_id: approval(),
+                    reason: approval(),
+                    triggered_at: approval(),
+                    resolved_at: approval(),
+                    approved_by: None,
+                },
+                "approval",
+            ),
+            (
+                RequestDecision::ApprovalApproved {
+                    approval_id: approval(),
+                    triggered_at: approval(),
+                    resolved_at: approval(),
+                    approved_by: None,
+                },
+                "approval",
+            ),
+        ];
+        for (decision, word) in cases {
+            assert_eq!(decision.column(), word);
+        }
+    }
+
+    #[test]
+    fn the_columns_carry_ids_credential_and_decision() {
+        let mut ev = base_event();
+        ev.item_refs = vec![ItemRef::secret("s1"), ItemRef::app_connection("c1")];
+        ev.credential_id = Some("a1".into());
+        ev.decision = RequestDecision::Blocked {
+            rule_name: "r".into(),
+        };
+        let plain = base_event();
+        let c = extract_columns(&[&ev, &plain]);
+        assert_eq!(c.item_ids, vec![r#"{"s1","c1"}"#, "{}"]);
+        assert_eq!(c.credential_ids, vec![Some("a1".to_string()), None]);
+        assert_eq!(c.decisions, vec!["blocked", "allowed"]);
+    }
+
+    #[test]
+    fn an_array_literal_escapes_quotes_and_backslashes() {
+        let ids = [ItemRef::secret(r#"a"b\c"#), ItemRef::secret("d,e")];
+        assert_eq!(pg_text_array(&ids), r#"{"a\"b\\c","d,e"}"#);
     }
 }

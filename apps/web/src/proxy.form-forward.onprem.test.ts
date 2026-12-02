@@ -8,15 +8,16 @@
  * and an Ingress cannot express one. Now the edge sends the whole page path
  * to the dashboard and the dashboard hands the submit to the api itself.
  *
- * Onprem arm: the forward is self-host only (cloud's auth is Cognito).
+ * Onprem arm: the forward is self-host only (cloud's auth is the hosted sign-in).
  */
 
 import { vi, describe, expect, it, beforeEach, afterEach } from "vitest";
 
-vi.hoisted(() => {
-  delete process.env.NEXT_PUBLIC_EDITION;
-  delete process.env.EDITION;
-});
+// The self-host request policy, whatever build runs the suite.
+vi.mock(
+  "@private/request-policy",
+  () => import("./private-fallback/request-policy"),
+);
 
 import { NextRequest } from "next/server";
 import { ACTION_HEADER } from "next/dist/client/components/app-router-headers";
@@ -91,9 +92,9 @@ describe("onprem: api form submits on dashboard page paths", () => {
   });
 
   it("leaves page subroutes alone: they are dashboard pages too", () => {
-    // `/auth/login/sso` is a page; a POST there is the dashboard's business
-    // (a server function, for instance), not better-auth's.
-    const response = proxy(request("/auth/login/sso", "POST"));
+    // A page under `/auth/login` belongs to the dashboard; a POST there is
+    // its business (a server function, for instance), not better-auth's.
+    const response = proxy(request("/auth/login/other-page", "POST"));
     expect(rewrittenTo(response)).toBeNull();
   });
 
@@ -112,9 +113,10 @@ describe("onprem: api form submits on dashboard page paths", () => {
   });
 
   it("drops any path on API_INTERNAL_URL: it is an origin, not a base", () => {
-    vi.stubEnv("API_INTERNAL_URL", "http://onecli-api:10256/ignored/");
+    const origin = "http://onecli-api:10256";
+    vi.stubEnv("API_INTERNAL_URL", `${origin}/ignored/`);
     const response = proxy(request("/auth/signup", "POST"));
-    expect(rewrittenTo(response)).toBe("http://onecli-api:10256/auth/signup");
+    expect(rewrittenTo(response)).toBe(`${origin}/auth/signup`);
   });
 
   it("falls back to the public api origin when API_INTERNAL_URL is unset", () => {

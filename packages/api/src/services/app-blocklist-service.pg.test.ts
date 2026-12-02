@@ -7,8 +7,9 @@ import { proofDatabaseUrl } from "../testing/pg-proof.js";
  * actually reaches the set the gateway enforces.
  *
  * This is the regression that motivated the suite: the blocklist used to write
- * the old `policy_rules` table and rely on a background pass to copy the rows
- * into `policy_rules_v2`. When that pass was deleted, blocking a host became a
+ * an older `policy_rules` table (dropped since) and rely on a background pass
+ * to copy the rows into the table the gateway reads (then `policy_rules_v2`,
+ * today's `policy_rules`). When that pass was deleted, blocking a host became a
  * silent no-op — the panel said "Blocking npm Registry" and the host stayed
  * reachable. Mocks can't catch that class of bug, because the whole question is
  * WHICH ROWS LAND IN WHICH GENERATION, so this drives real writes and then reads

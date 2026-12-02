@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { profileOf, vaultProfileRows } from "../../testing/vault-profile-mock";
 
 // The effective-agents reflection's contracts (step 9.7b): the CREDENTIAL axis
 // mirrors the gateway's inject_select laws (full for all-mode; viaRule for
@@ -51,6 +52,8 @@ vi.mock("@onecli/db", () => {
       workspaceAccess: model("workspaceAccess"),
       group: model("group"),
       groupMember: model("groupMember"),
+      // No agent has a profile row: every agent takes the per-agent path.
+      agentProfile: model("agentProfile"),
       organizationMember: model("organizationMember"),
       secret: model("secret"),
       appConnection: model("appConnection"),
@@ -60,6 +63,8 @@ vi.mock("@onecli/db", () => {
 });
 
 const { effectiveAgents } = await import("./effective-agents");
+const { initItemLinkHooks } =
+  await import("../../providers/hooks/item-link-hooks");
 const { getAppPermissionDefinition } =
   await import("../../apps/app-permissions");
 import type { SimRuleRow } from "../policy-simulate/load-rules";
@@ -68,6 +73,14 @@ beforeEach(() => {
   state.calls = [];
   state.results = new Map();
   state.responders = new Map();
+  // Every agent is on a vault profile of its own (`profileOf`), unless the
+  // test answers the read itself.
+  state.responders.set(
+    "agentProfile.findMany",
+    (args) =>
+      state.results.get("agentProfile.findMany") ??
+      vaultProfileRows("org-1", "p1")(args),
+  );
   state.aggregate = { _max: { generation: 1 } };
 });
 
@@ -156,6 +169,23 @@ const armStubs = (opts: {
     "agent.findMany",
     opts.agents ?? [{ id: "agent-1", name: "Support bot" }],
   );
+  // The vault's own pool: a workspace connection is in the vault.
+  const connection =
+    opts.connection !== undefined ? opts.connection : GMAIL_CONNECTION;
+  state.responders.set("appConnection.findMany", (args) => {
+    const where = (
+      args as { where?: { deletedAt?: null; workspaceId?: string } }
+    ).where;
+    if (
+      where &&
+      "deletedAt" in where &&
+      where.workspaceId === "p1" &&
+      connection?.scope === "workspace"
+    ) {
+      return [{ id: connection.id }];
+    }
+    return state.results.get("appConnection.findMany") ?? [];
+  });
   // Honour `source: { not: … }` so the DECISION load (equipment dropped) and
   // the INJECTION load (equipment kept) genuinely differ — without this a test
   // passes whichever of the two the code happens to read.
@@ -195,7 +225,7 @@ describe("the credential axis (the old dialog's meaning)", () => {
           logicalId: "equip",
           name: "Gmail",
           source: "equipment",
-          identities: [identityRow({ agentId: "a-equipped" })],
+          identities: [identityRow({ profileId: profileOf("a-equipped") })],
           targets: [
             targetRow({ kind: "connection", appConnectionId: "conn-1" }),
           ],
@@ -233,7 +263,7 @@ describe("the credential axis (the old dialog's meaning)", () => {
         simRow({
           logicalId: "grant",
           name: "Gmail for granted",
-          identities: [identityRow({ agentId: "a-granted" })],
+          identities: [identityRow({ profileId: profileOf("a-granted") })],
           targets: [
             targetRow({ kind: "connection", appConnectionId: "conn-1" }),
           ],
@@ -278,7 +308,7 @@ describe("the credential axis (the old dialog's meaning)", () => {
         simRow({
           logicalId: "pool",
           name: "Gmail workspace pool",
-          identities: [identityRow({ agentId: "a-1" })],
+          identities: [identityRow({ profileId: profileOf("a-1") })],
           targets: [
             targetRow({
               kind: "app",
@@ -292,7 +322,7 @@ describe("the credential axis (the old dialog's meaning)", () => {
           id: "r2",
           logicalId: "wrong-level",
           name: "Gmail org pool",
-          identities: [identityRow({ id: "i2", agentId: "a-1" })],
+          identities: [identityRow({ id: "i2", profileId: profileOf("a-1") })],
           targets: [
             targetRow({
               id: "t2",
@@ -307,7 +337,7 @@ describe("the credential axis (the old dialog's meaning)", () => {
           id: "r3",
           logicalId: "wrong-provider",
           name: "Slack pool",
-          identities: [identityRow({ id: "i3", agentId: "a-1" })],
+          identities: [identityRow({ id: "i3", profileId: profileOf("a-1") })],
           targets: [
             targetRow({
               id: "t3",
@@ -322,7 +352,7 @@ describe("the credential axis (the old dialog's meaning)", () => {
           id: "r4",
           logicalId: "no-scope",
           name: "Gmail allow",
-          identities: [identityRow({ id: "i4", agentId: "a-1" })],
+          identities: [identityRow({ id: "i4", profileId: profileOf("a-1") })],
           targets: [targetRow({ id: "t4", kind: "app", appProvider: "gmail" })],
         }),
       ],
@@ -357,7 +387,7 @@ describe("the decisions rollup", () => {
           logicalId: "block-2",
           name: "Block agent-2 gmail",
           action: "block",
-          identities: [identityRow({ agentId: "agent-2" })],
+          identities: [identityRow({ profileId: profileOf("agent-2") })],
           targets: [targetRow({ kind: "app", appProvider: "gmail" })],
         }),
       ],
@@ -393,7 +423,7 @@ describe("the decisions rollup", () => {
         simRow({
           logicalId: "grant-x",
           name: "Grant conn-x",
-          identities: [identityRow({ agentId: "a-1" })],
+          identities: [identityRow({ profileId: profileOf("a-1") })],
           targets: [
             targetRow({ kind: "connection", appConnectionId: "conn-x" }),
           ],
@@ -421,7 +451,7 @@ describe("the effective-access headline (the user decision)", () => {
         simRow({
           logicalId: "grant-usable",
           name: "Grant Free",
-          identities: [identityRow({ agentId: "a-usable" })],
+          identities: [identityRow({ profileId: profileOf("a-usable") })],
           targets: [
             targetRow({ kind: "connection", appConnectionId: "conn-1" }),
           ],
@@ -430,7 +460,9 @@ describe("the effective-access headline (the user decision)", () => {
           id: "r2",
           logicalId: "grant-blocked",
           name: "Grant Blocked",
-          identities: [identityRow({ id: "i2", agentId: "a-blocked" })],
+          identities: [
+            identityRow({ id: "i2", profileId: profileOf("a-blocked") }),
+          ],
           targets: [
             targetRow({
               id: "t2",
@@ -444,7 +476,9 @@ describe("the effective-access headline (the user decision)", () => {
           logicalId: "block-b",
           name: "Block Blocked from gmail",
           action: "block",
-          identities: [identityRow({ id: "i3", agentId: "a-blocked" })],
+          identities: [
+            identityRow({ id: "i3", profileId: profileOf("a-blocked") }),
+          ],
           targets: [targetRow({ id: "t3", kind: "app", appProvider: "gmail" })],
         }),
       ],
@@ -472,7 +506,7 @@ describe("the effective-access headline (the user decision)", () => {
         simRow({
           logicalId: "grant-x",
           name: "Grant conn-x",
-          identities: [identityRow({ agentId: "a-1" })],
+          identities: [identityRow({ profileId: profileOf("a-1") })],
           targets: [
             targetRow({ kind: "connection", appConnectionId: "conn-x" }),
           ],
@@ -492,7 +526,7 @@ describe("the effective-access headline (the user decision)", () => {
         simRow({
           logicalId: "grant-1",
           name: "Grant conn-1",
-          identities: [identityRow({ agentId: "a-1" })],
+          identities: [identityRow({ profileId: profileOf("a-1") })],
           targets: [
             targetRow({ kind: "connection", appConnectionId: "conn-1" }),
           ],
@@ -503,7 +537,7 @@ describe("the effective-access headline (the user decision)", () => {
           name: "Approve all gmail",
           action: "allow",
           requireApproval: true,
-          identities: [identityRow({ id: "i2", agentId: "a-1" })],
+          identities: [identityRow({ id: "i2", profileId: profileOf("a-1") })],
           targets: [targetRow({ id: "t2", kind: "app", appProvider: "gmail" })],
         }),
       ],
@@ -524,6 +558,7 @@ describe("fencing", () => {
     );
     const fence = state.calls.find((c) => c.model === "appConnection");
     expect((fence?.args as { where: unknown }).where).toEqual({
+      deletedAt: null,
       id: "foreign-conn",
       OR: [
         { workspaceId: "p1" },
@@ -575,7 +610,7 @@ describe("redaction", () => {
           organizationId: "org-1",
           logicalId: "org-a",
           name: BAIT,
-          identities: [identityRow({ agentId: "a-1" })],
+          identities: [identityRow({ profileId: profileOf("a-1") })],
           targets: [
             targetRow({ kind: "connection", appConnectionId: "conn-1" }),
           ],
@@ -587,7 +622,7 @@ describe("redaction", () => {
           organizationId: "org-1",
           logicalId: "org-b",
           name: `${BAIT}-2`,
-          identities: [identityRow({ id: "i2", agentId: "a-1" })],
+          identities: [identityRow({ id: "i2", profileId: profileOf("a-1") })],
           targets: [
             targetRow({
               id: "t2",
@@ -626,7 +661,7 @@ describe("redaction", () => {
         organizationId: "org-1",
         logicalId: "org-a",
         name: BAIT,
-        identities: [identityRow({ agentId: "a-1" })],
+        identities: [identityRow({ profileId: profileOf("a-1") })],
         targets: [targetRow({ kind: "connection", appConnectionId: "conn-1" })],
       }),
       simRow({
@@ -636,7 +671,7 @@ describe("redaction", () => {
         organizationId: "org-1",
         logicalId: "org-b",
         name: `${BAIT}-2`,
-        identities: [identityRow({ id: "i2", agentId: "a-1" })],
+        identities: [identityRow({ id: "i2", profileId: profileOf("a-1") })],
         targets: [
           targetRow({
             id: "t2",
@@ -652,7 +687,7 @@ describe("redaction", () => {
         id: "w1",
         logicalId: "ws-a",
         name: "Workspace grant A",
-        identities: [identityRow({ id: "i3", agentId: "a-1" })],
+        identities: [identityRow({ id: "i3", profileId: profileOf("a-1") })],
         targets: [
           targetRow({
             id: "t3",
@@ -665,7 +700,7 @@ describe("redaction", () => {
         id: "w2",
         logicalId: "ws-b",
         name: "Workspace grant B",
-        identities: [identityRow({ id: "i4", agentId: "a-1" })],
+        identities: [identityRow({ id: "i4", profileId: profileOf("a-1") })],
         targets: [
           targetRow({
             id: "t4",
@@ -678,7 +713,7 @@ describe("redaction", () => {
         id: "w3",
         logicalId: "ws-a",
         name: "Workspace grant A (second row)",
-        identities: [identityRow({ id: "i5", agentId: "a-1" })],
+        identities: [identityRow({ id: "i5", profileId: profileOf("a-1") })],
         targets: [
           targetRow({
             id: "t5",
@@ -759,7 +794,7 @@ describe("redaction", () => {
           organizationId: "org-1",
           logicalId: "org-a",
           name: BAIT,
-          identities: [identityRow({ agentId: "a-1" })],
+          identities: [identityRow({ profileId: profileOf("a-1") })],
           targets: [
             targetRow({ kind: "connection", appConnectionId: "conn-1" }),
           ],
@@ -779,5 +814,63 @@ describe("redaction", () => {
         },
       ],
     });
+  });
+});
+
+describe("an agent on its vault's profile", () => {
+  const ORG_CONNECTION = {
+    id: "org-conn",
+    provider: "gmail",
+    scope: "organization",
+    workspaceId: null,
+  };
+  const profileRule = simRow({
+    scope: "organization",
+    workspaceId: null,
+    organizationId: "org-1",
+    logicalId: "shared-gmail",
+    name: "Org gmail",
+    identities: [identityRow({ profileId: "profile-1" })],
+    targets: [targetRow({ kind: "connection", appConnectionId: "org-conn" })],
+  });
+  const armProfile = (shared: string[]) => {
+    armStubs({ connection: ORG_CONNECTION, orgRows: [profileRule] });
+    state.results.set("agentProfile.findMany", [
+      {
+        agentId: "agent-1",
+        organizationId: "org-1",
+        profile: {
+          id: "profile-1",
+          organizationId: "org-1",
+          vault: { vaultId: "p1", organizationId: "org-1" },
+        },
+      },
+    ]);
+    initItemLinkHooks({
+      linkedItemIds: async (_client, ask) =>
+        ask.table === "connection" ? shared : [],
+    });
+  };
+
+  it("reaches an organization connection shared with its vault", async () => {
+    armProfile(["org-conn"]);
+    try {
+      const result = await effectiveAgents("org-conn", CTX);
+      expect(result.agents[0]?.credential.status).toBe("viaRule");
+    } finally {
+      initItemLinkHooks(null);
+    }
+  });
+
+  it("does not reach one that is not shared, nor any without the hook", async () => {
+    for (const shared of [[], ["other-conn"]]) {
+      armProfile(shared);
+      try {
+        const result = await effectiveAgents("org-conn", CTX);
+        expect(result.agents[0]?.credential).toEqual({ status: "none" });
+      } finally {
+        initItemLinkHooks(null);
+      }
+    }
   });
 });

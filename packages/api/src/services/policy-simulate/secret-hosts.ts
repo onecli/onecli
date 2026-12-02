@@ -18,6 +18,7 @@ export const loadSecretHosts = async (
 ): Promise<SecretHostSet> => {
   const rows = await db.secret.findMany({
     where: {
+      deletedAt: null,
       OR: [{ workspaceId }, { organizationId, scope: "organization" }],
     },
     select: { id: true, hostPattern: true, scope: true },

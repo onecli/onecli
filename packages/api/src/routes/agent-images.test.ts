@@ -6,8 +6,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // disposition — the image must render inline), and hint-free 404s. The
 // key/format laws live in agent-image-service.test.ts.
 
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+await vi.hoisted(async () => {
+  const { installTestCapabilities } =
+    await import("../testing/build-capabilities");
+  installTestCapabilities(false);
 });
 
 const services = vi.hoisted(() => ({

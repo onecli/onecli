@@ -144,6 +144,54 @@ describe("generic approval cards over the wire", () => {
   );
 
   scenario(
+    "a credential injected as a query parameter is not on the card, and reaches the upstream once approved",
+    async (cx) => {
+      const upstream = await cx.upstream();
+      const injected = "injected-query-sentinel";
+      await cx.seed({
+        ...approvalWorld("127.0.0.1"),
+        grantAll: true,
+        secrets: [
+          {
+            hostPattern: "127.0.0.1",
+            value: injected,
+            paramName: "key",
+          },
+        ],
+      });
+      const gw = await cx.startGateway();
+      const held = await startHeldRequest(
+        gw.origin,
+        {
+          method: "POST",
+          url: upstream.url("/v1/notes?topic=e2e"),
+          token: cx.ids.agentToken,
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        },
+        300,
+      );
+      const approval = await waitForApproval(gw, cx.ids.apiKey);
+      // The card shows the request as the agent sent it, before injection.
+      expect(new URL(approval.url).pathname).toBe("/v1/notes");
+      expect(new URL(approval.url).search).toBe("?topic=e2e");
+      const response = await fetch(`${gw.origin}/v1/approvals/pending`, {
+        headers: { authorization: `Bearer ${cx.ids.apiKey}` },
+      });
+      expect(JSON.stringify(await response.json())).not.toContain(injected);
+      expect(upstream.requests()).toHaveLength(0);
+
+      await decideApproval(gw, cx.ids.apiKey, approval.id, "approve");
+      expect((await held.response).status).toBe(200);
+      const seen = upstream.requests();
+      expect(seen).toHaveLength(1);
+      const sent = new URL(seen[0]?.url ?? "/", "http://upstream");
+      expect(sent.searchParams.get("key")).toBe(injected);
+      expect(sent.searchParams.get("topic")).toBe("e2e");
+    },
+  );
+
+  scenario(
     "query credentials are masked while safe query values remain visible",
     async (cx) => {
       const upstream = await cx.upstream();

@@ -1,47 +1,80 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
- * Owner-derived workspace naming. `workspaceNameForOwner` is the single
- * naming law for every auto-provision site; what is pinned here is that its
- * output is ALWAYS a valid workspace name (the ee create path throws on
- * invalid names, so a bad derivation would turn an auto-create flow into a
- * hard failure) and that `bootstrapOrganization` names the workspace after
- * the OWNER, never after the org's display name.
+ * Owner-derived workspace naming. `workspaceNameForOwner` is the naming law
+ * for a vault named after a person; what is pinned here is that its output
+ * is ALWAYS a valid workspace name (the create path throws on invalid
+ * names, so a bad derivation would turn an auto-create flow into a hard
+ * failure). And `bootstrapOrganization` gives the owner their personal
+ * vault, never a vault named after the org's display name.
  */
 
 interface OrgCreateArgs {
+  data: { id: string; name: string; slug: string };
+}
+
+interface VaultCreateArgs {
   data: {
     name: string;
     slug: string;
-    workspaces: { create: { name: string; slug: string } };
+    organizationId: string;
+    personalUserId?: string;
   };
 }
 
 const state = vi.hoisted(() => ({
-  ownerName: null as string | null,
   orgCreates: [] as OrgCreateArgs[],
+  vaultCreates: [] as VaultCreateArgs[],
+  /** Each write in order, and whether it ran inside the transaction. */
+  writes: [] as string[],
+  inTransaction: false,
+  /** Whether the organization already holds the personal vault's slug. */
+  slugTaken: false,
 }));
 
-// Deliberately NO `workspace.create` and NO `$transaction`: the bootstrap must
-// stay a single nested `organization.create` (its atomicity guarantee), so a
-// regression back to split writes crashes here instead of passing silently.
-vi.mock("@onecli/db", () => ({
-  Prisma: { PrismaClientKnownRequestError: class extends Error {} },
-  db: {
-    user: {
-      findUnique: async () => ({ name: state.ownerName }),
-    },
+// The bootstrap is two writes, the organization and then its vault, and its
+// atomicity is the one transaction around them. The plain client here has NO
+// `organization.create` and NO `workspace.create`: a regression to a write
+// outside the transaction crashes instead of passing silently.
+vi.mock("@onecli/db", () => {
+  const tx = {
     organization: {
       create: async (args: OrgCreateArgs) => {
         state.orgCreates.push(args);
+        state.writes.push(`organization:${state.inTransaction}`);
+        return { id: args.data.id };
+      },
+    },
+    workspace: {
+      // The slug probe of the personal vault.
+      findUnique: async () => (state.slugTaken ? { id: "other" } : null),
+      create: async (args: VaultCreateArgs) => {
+        state.vaultCreates.push(args);
+        state.writes.push(`vault:${state.inTransaction}`);
         return {
-          id: "org-1",
-          workspaces: [{ id: "ws-1", organizationId: "org-1" }],
+          id: "ws-1",
+          name: args.data.name,
+          slug: args.data.slug,
+          createdAt: new Date(0),
+          organizationId: args.data.organizationId,
         };
       },
     },
-  },
-}));
+  };
+  return {
+    Prisma: { PrismaClientKnownRequestError: class extends Error {} },
+    db: {
+      $transaction: async (work: (client: typeof tx) => Promise<unknown>) => {
+        state.inTransaction = true;
+        try {
+          return await work(tx);
+        } finally {
+          state.inTransaction = false;
+        }
+      },
+    },
+  };
+});
 
 vi.mock("../providers", () => ({
   getNewOrgPolicySeeder: () => ({ seed: async () => {} }),
@@ -53,8 +86,10 @@ import {
 } from "./organization-service";
 
 beforeEach(() => {
-  state.ownerName = null;
   state.orgCreates.length = 0;
+  state.vaultCreates.length = 0;
+  state.writes.length = 0;
+  state.slugTaken = false;
 });
 
 describe("workspaceNameForOwner", () => {
@@ -97,7 +132,7 @@ describe("workspaceNameForOwner", () => {
     );
   });
 
-  it("converges when the name IS the email (cloud Cognito claim fallback)", () => {
+  it("converges when the name IS the email (the hosted sign-in's claim fallback)", () => {
     expect(
       workspaceNameForOwner("owner@example.com", "owner@example.com"),
     ).toBe("owner@example.com");
@@ -121,37 +156,49 @@ describe("workspaceNameForOwner", () => {
   });
 });
 
-describe("bootstrapOrganization workspace naming", () => {
-  it("names the first workspace after the owner, slug derived", async () => {
-    state.ownerName = "John Smith";
+describe("bootstrapOrganization's first vault", () => {
+  it("is the owner's personal vault, theirs alone", async () => {
     await bootstrapOrganization("user-1", "john@x.com");
-    expect(state.orgCreates[0]?.data.workspaces.create).toMatchObject({
-      name: "John Smith",
-      slug: "john-smith",
+    expect(state.vaultCreates).toHaveLength(1);
+    expect(state.vaultCreates[0]?.data).toMatchObject({
+      name: "Personal",
+      slug: "personal-user-1",
+      personalUserId: "user-1",
+    });
+    // The person's own row with it: organization-service.pg.test.ts.
+  });
+
+  it("writes the organization, then its vault, both in one transaction", async () => {
+    const result = await bootstrapOrganization("user-1", "john@x.com");
+    expect(state.writes).toEqual(["organization:true", "vault:true"]);
+    // The vault names the organization that was just made.
+    const organizationId = state.orgCreates[0]?.data.id;
+    expect(organizationId).toBeTruthy();
+    expect(state.vaultCreates[0]?.data.organizationId).toBe(organizationId);
+    expect(result).toEqual({
+      workspace: { id: "ws-1", organizationId },
+      organization: { id: organizationId },
     });
   });
 
-  it("never names the workspace after the org's display name", async () => {
-    state.ownerName = "John Smith";
+  it("never names the vault after the org's display name", async () => {
     await bootstrapOrganization("user-1", "john@x.com", "Acme Inc");
-    // The org takes the typed display name; the workspace takes the owner's.
+    // The org takes the typed display name; the vault is the owner's own.
     expect(state.orgCreates[0]?.data.name).toBe("Acme Inc");
-    expect(state.orgCreates[0]?.data.workspaces.create.name).toBe("John Smith");
+    expect(state.vaultCreates[0]?.data.name).toBe("Personal");
   });
 
-  it("falls back to the owner's email when they have no display name", async () => {
-    state.ownerName = null;
+  it("takes a random tail when a vault someone named that way holds the slug", async () => {
+    state.slugTaken = true;
     await bootstrapOrganization("user-1", "john@x.com");
-    expect(state.orgCreates[0]?.data.workspaces.create).toMatchObject({
-      name: "john@x.com",
-      slug: "john-x-com",
-    });
+    expect(state.vaultCreates[0]?.data.slug).toMatch(
+      /^personal-user-1-[a-z0-9]{1,6}$/,
+    );
   });
 });
 
 describe("bootstrapOrganization org naming", () => {
   it("names the org after the email's company, never the person", async () => {
-    state.ownerName = "John Smith";
     await bootstrapOrganization("user-1", "john@eu.acme.co.uk");
     expect(state.orgCreates[0]?.data).toMatchObject({
       name: "acme",
@@ -160,7 +207,6 @@ describe("bootstrapOrganization org naming", () => {
   });
 
   it("names a shared mailbox's org after the address's local part", async () => {
-    state.ownerName = "John Smith";
     await bootstrapOrganization("user-1", "john.smith@gmail.com");
     expect(state.orgCreates[0]?.data.name).toBe("john.smith");
   });

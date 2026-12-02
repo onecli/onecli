@@ -1,15 +1,18 @@
 import type { Metadata, Viewport } from "next";
+import { Suspense } from "react";
 import localFont from "next/font/local";
 import { Inter } from "next/font/google";
 import { headers } from "next/headers";
 import "@onecli/ui/globals.css";
 import "./globals.css";
 import { AuthProvider } from "@/providers/auth-provider";
-import { IS_CLOUD } from "@/lib/env";
+import { pinnedOrigins } from "@private/browser-auth";
+import { buildCapability } from "@onecli/api/lib/build-capabilities";
 import { apiOrigin, gatewayHttpOrigin } from "@onecli/api/lib/public-origins";
 import { QueryProvider } from "@/providers/query-provider";
 import { ThemeProvider } from "@/providers/theme-provider";
 import { Toaster } from "@onecli/ui/components/sonner";
+import { NavigationProgress } from "@/lib/navigation-progress/navigation-progress";
 import { ThemeColorSync } from "./_components/theme-color-sync";
 
 // Inter, as on onecli.sh, for the whole interface.
@@ -73,8 +76,14 @@ export default async function RootLayout({
   const nonce = (await headers()).get("x-nonce") ?? undefined;
 
   return (
-    <html lang="en" suppressHydrationWarning className="bg-background">
-      {!IS_CLOUD && (
+    <html
+      lang="en"
+      suppressHydrationWarning
+      // The scrollbar's room is always kept, so a page that scrolls and one
+      // that does not sit in the same place.
+      className="bg-background scrollbar-gutter-stable"
+    >
+      {!pinnedOrigins && (
         <head>
           <script
             nonce={nonce}
@@ -88,7 +97,7 @@ export default async function RootLayout({
         className={`${inter.variable} ${geistMono.variable} font-sans`}
         suppressHydrationWarning
       >
-        <AuthProvider>
+        <AuthProvider localSignIn={buildCapability("localSignIn")}>
           <QueryProvider>
             <ThemeProvider
               attribute="class"
@@ -98,6 +107,11 @@ export default async function RootLayout({
               nonce={nonce}
             >
               <ThemeColorSync />
+              {/* Reads the URL: its own boundary, so it never holds the
+                  page back. */}
+              <Suspense fallback={null}>
+                <NavigationProgress />
+              </Suspense>
               {children}
               <Toaster />
             </ThemeProvider>

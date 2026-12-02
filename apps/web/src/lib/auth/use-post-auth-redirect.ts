@@ -4,9 +4,27 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/providers/auth-provider";
 import { apiFetch } from "@/lib/api-fetch";
-import { refusalMessage } from "@/lib/api/client";
-import { orgLanding } from "@/lib/dashboard/landing";
 import { postAuthLanding } from "@/lib/auth/post-auth-landing";
+import { takeParkedReturn } from "@/lib/auth/post-auth-return";
+import { takeParkedHandoff } from "@private/post-auth-handoff";
+import {
+  onboardingLanding,
+  type SessionLanding,
+} from "@/lib/screens/onboarding/onboarding-landing";
+
+/**
+ * A step this sign-in takes instead of the plain landing: the page that
+ * started it (a build with members has one) knows what the person came for.
+ */
+export interface PostAuthStep {
+  /** The session sync this sign-in needs instead of the plain one. */
+  sessionUrl: string;
+  /**
+   * Runs once the sync lands, and navigates. Returns a sentence when it
+   * cannot finish, shown in place of the spinner.
+   */
+  afterSync: () => Promise<string | null>;
+}
 
 /**
  * Send a freshly authenticated visitor to their dashboard.
@@ -21,12 +39,11 @@ import { postAuthLanding } from "@/lib/auth/post-auth-landing";
  * Returns a message when it cannot finish, because the screens render a
  * spinner while this runs: a failure that is only logged leaves someone who
  * has just signed in successfully watching it forever with nothing to act on.
+ *
+ * `step` (memoized by its caller: it is an effect dependency) replaces the
+ * plain sync and landing.
  */
-export const usePostAuthRedirect = (options?: {
-  /** Present when this signup came from a join link — accept it once the
-   *  session exists, and suppress the personal-org bootstrap on the way. */
-  invitationToken?: string;
-}): string | null => {
+export const usePostAuthRedirect = (step?: PostAuthStep): string | null => {
   const router = useRouter();
   const { isAuthenticated, user, signOut } = useAuth();
   const [error, setError] = useState<string | null>(null);
@@ -36,78 +53,48 @@ export const usePostAuthRedirect = (options?: {
 
     const syncUser = async () => {
       try {
-        // A provision claim in flight (the /claim page stashed the marker
-        // before sending them to sign in): suppress the org bootstrap like an
-        // invitation and label the signup ping, then return to the claim page
-        // — this is the self-host arm of the handoff the cloud login content
-        // handles in ee/auth/login-content.tsx.
-        const claimCallback = localStorage.getItem("claimCallbackUrl");
-        // A join link parked by the /join page (signed out, or signed in as
-        // the wrong account and switched): resume it after the sync, with
-        // the same bootstrap suppression the cloud login applies — they are
-        // joining someone else's org, not starting their own.
-        const inviteCallback = options?.invitationToken
-          ? null
-          : localStorage.getItem("inviteCallbackUrl");
+        // A hand-off another page parked before sending this person to sign
+        // in (a build with members has them: `@private/post-auth-handoff`).
+        // It picks the sync it needs, and where to go once that lands.
+        const handoff = takeParkedHandoff({
+          ownJoin: Boolean(step),
+        });
         const res = await apiFetch(
-          claimCallback
-            ? "/v1/auth/session?fromInvitation=1&fromClaim=1"
-            : options?.invitationToken || inviteCallback
-              ? "/v1/auth/session?fromInvitation=1"
+          handoff
+            ? handoff.sessionUrl
+            : step
+              ? step.sessionUrl
               : "/v1/auth/session",
         );
         if (res.ok) {
-          if (claimCallback) {
-            localStorage.removeItem("claimCallbackUrl");
-            router.replace(claimCallback);
+          if (handoff) {
+            handoff.clear();
+            window.location.assign(handoff.target);
             return;
           }
-          if (inviteCallback) {
-            localStorage.removeItem("inviteCallbackUrl");
-            // Full navigation: the /join page is a server component that
-            // must see the NEW session, not anything cached for the old one.
-            window.location.assign(inviteCallback);
+          if (step) {
+            const failure = await step.afterSync();
+            if (failure) setError(failure);
             return;
           }
-          if (options?.invitationToken) {
-            // Redeem it now: they clicked the link and filled the form, so
-            // making them press "Join" on the next screen would be asking the
-            // same question twice.
-            const accepted = await apiFetch("/v1/invitations/accept", {
-              method: "POST",
-              body: JSON.stringify({ token: options.invitationToken }),
-            });
-            if (!accepted.ok) {
-              // Signed in, but not joined — reachable when the account's
-              // email is not the one the invitation was addressed to (a
-              // Google signup under a different address). The refusal is
-              // written for people; show it rather than navigating into an
-              // account that belongs to no organization. Their own org
-              // arrives self-healingly on the next plain sign-in.
-              const body: unknown = await accepted.json().catch(() => null);
-              setError(
-                refusalMessage(body) ??
-                  "You are signed in, but the invitation could not be redeemed.",
-              );
-              return;
-            }
-            // A full navigation: every server component below has already
-            // rendered for someone who was not a member yet. Straight onto
-            // the joined org's first agent, looked up now (the org layout
-            // pins it as their default); a failed lookup takes the org's
-            // home, which forwards there.
-            const joined = (await accepted.json().catch(() => null)) as {
-              organizationId?: string;
-            } | null;
-            window.location.assign(
-              joined?.organizationId
-                ? await orgLanding(joined.organizationId)
-                : "/",
-            );
+          // A page that sent this person to sign in (only a listed page,
+          // never another origin): back to it, after the sync made their
+          // organization like any plain sign-in. Taken once.
+          const parkedReturn = takeParkedReturn();
+          if (parkedReturn) {
+            router.replace(parkedReturn);
             return;
           }
-          const data = (await res.json()) as { workspaceId?: string };
-          router.replace(await postAuthLanding(data.workspaceId));
+          // A brand-new account starts on the first-run steps. Everyone
+          // else lands where they always did. A parked join link never
+          // reaches here, so it keeps its own landing.
+          const data = (await res.json()) as SessionLanding & {
+            workspaceId?: string;
+          };
+          router.replace(
+            onboardingLanding(data) ??
+              (await postAuthLanding(data.workspaceId)),
+          );
           return;
         }
         if (res.status === 401) {
@@ -135,7 +122,7 @@ export const usePostAuthRedirect = (options?: {
     };
 
     syncUser();
-  }, [isAuthenticated, user, router, signOut, options?.invitationToken]);
+  }, [isAuthenticated, user, router, signOut, step]);
 
   return error;
 };

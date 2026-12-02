@@ -13,7 +13,7 @@
 //! 3. the most specific `path_pattern` wins;
 //! 4. two or more left over is ambiguous.
 //!
-//! Untagged rules (LLM keys, the platform credit, apps, vault) pass through
+//! Untagged rules (LLM keys, apps, vault) pass through
 //! untouched: only generic secrets are ever candidates.
 //!
 //! [`apply_injections`]: crate::apply_injections
@@ -190,17 +190,15 @@ pub fn disambiguate_secret_rules(
 }
 
 /// The display cap for a custom connection's name, in UTF-16 code units (the
-/// unit the TypeScript side and its schemas count). Mirrors
-/// `MAX_CUSTOM_CONNECTION_LABEL_CHARS` in `@onecli/agent-protocol` (`text.ts`).
+/// unit the TypeScript side and its schemas count).
 pub const MAX_LABEL_UTF16: usize = 80;
 
-/// What a blank-named custom connection is shown as. Mirrors
-/// `CUSTOM_CONNECTION_FALLBACK_LABEL` in `@onecli/agent-protocol`.
+/// What a blank-named custom connection is shown as.
 pub const FALLBACK_LABEL: &str = "Custom connection";
 
 /// Invisible Unicode format characters (category Cf) that could reorder or
 /// hide text: bidi embeddings/overrides/isolates, zero-width chars, LRM/RLM,
-/// word joiner, BOM. Mirrors `isFormatChar` in `@onecli/agent-protocol`.
+/// word joiner, BOM.
 fn is_format_char(c: char) -> bool {
     matches!(
         c,
@@ -217,9 +215,8 @@ fn is_format_char(c: char) -> bool {
 /// A secret name made safe to show the agent: control and invisible format
 /// characters dropped, whitespace runs collapsed to one space, clamped to
 /// [`MAX_LABEL_UTF16`] UTF-16 code units without splitting a character, and
-/// [`FALLBACK_LABEL`] when nothing is left. Same output as
-/// `customConnectionLabel` on the TypeScript side: both are pinned to the
-/// shared `custom-connection-label-cases.json` corpus. (After the filter, the
+/// [`FALLBACK_LABEL`] when nothing is left. Pinned to the
+/// `custom-connection-label-cases.json` corpus. (After the filter, the
 /// only characters where `char::is_whitespace` and the JS `\s` class differ,
 /// U+0085 and U+FEFF, are already gone.)
 #[must_use]
@@ -257,13 +254,15 @@ mod tests {
                 name: format!("name-{id}"),
                 scope: scope.to_string(),
             }),
+            item: Some(common::item_ref::ItemRef::secret(id)),
+            allow_plain_http: false,
         }
     }
 
     fn header(name: &str, value: &str) -> Injection {
         Injection::SetHeader {
             name: name.to_string(),
-            value: value.to_string(),
+            value: value.to_string().into(),
         }
     }
 
@@ -424,12 +423,14 @@ mod tests {
 
     #[test]
     fn untagged_rules_are_never_candidates() {
-        // An LLM key and the platform credit carry no tag; two of them on one
+        // LLM keys carry no tag; two of them on one
         // header are left for their own collapsing logic.
         let llm = InjectionRule {
             path_pattern: "*".into(),
             injections: vec![header("x-api-key", "llm")],
             secret: None,
+            item: None,
+            allow_plain_http: false,
         };
         let rules = vec![
             llm.clone(),
@@ -457,14 +458,8 @@ mod tests {
     }
 
     #[test]
-    fn display_label_matches_the_shared_corpus() {
-        // The SAME cases `customConnectionLabel` asserts on the TS side
-        // (packages/agent-protocol/src/text.test.ts). `include_str!` resolves
-        // relative to this file (apps/gateway/crates/inject/src/), so five
-        // `..` reach the repo root.
-        const CORPUS: &str = include_str!(
-            "../../../../../packages/agent-protocol/src/custom-connection-label-cases.json"
-        );
+    fn display_label_matches_the_corpus() {
+        const CORPUS: &str = include_str!("custom-connection-label-cases.json");
         #[derive(serde::Deserialize)]
         struct Case {
             raw: String,
@@ -488,12 +483,22 @@ mod tests {
     }
 
     #[test]
-    fn rule_without_secret_field_deserializes() {
-        // A rule cached by a gateway that predates the tag (rolling deploy).
-        let old = r#"{"path_pattern":"*","injections":[]}"#;
-        let rule: InjectionRule = serde_json::from_str(old).unwrap();
-        assert!(rule.secret.is_none());
-        // And an untagged rule serializes without the field.
-        assert!(!serde_json::to_string(&rule).unwrap().contains("secret"));
+    fn a_rule_prints_its_values_redacted() {
+        // An `InjectionRule` has no serde at all since its values became
+        // `Secret`s, so it can never be cached or written out. What is left
+        // to check is the `Debug` a log line would use.
+        let rule = InjectionRule {
+            path_pattern: "*".to_string(),
+            injections: vec![Injection::SetHeader {
+                name: "authorization".to_string(),
+                value: "Bearer sk-live-do-not-print".into(),
+            }],
+            secret: None,
+            item: None,
+            allow_plain_http: false,
+        };
+        let rendered = format!("{rule:?}");
+        assert!(rendered.contains("authorization"));
+        assert!(!rendered.contains("do-not-print"), "{rendered}");
     }
 }

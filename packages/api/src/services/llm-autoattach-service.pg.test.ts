@@ -1,39 +1,24 @@
-import {
-  afterAll,
-  beforeAll,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  vi,
-} from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import { proofDatabaseUrl } from "../testing/pg-proof.js";
-
-// Pinned onprem: the end-to-end cases below run the real createAgent (default
-// kind byo) against an unstamped org, which the cloud creation-world gate
-// (§3.10 re-decided 2026-08-23) would refuse under the CI job's ambient cloud
-// edition. The gate's own matrix lives in agent-service{,.pg}.test.ts.
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
-});
+import { CAN_SEAL } from "../testing/crypto-stand-in.js";
 
 /**
- * The LLM auto-attach on REAL PostgreSQL — "a new agent can actually run".
+ * The LLM key attach on REAL PostgreSQL: a vault's agents that can reach no
+ * key gain the first one added.
  *
- * Asserted through the real grant compiler and the real credential resolver
- * (`resolveAgentLlmCredential`, the gateway's own predicate), never a
+ * Asserted through the real permission writer and the real credential
+ * resolver (`resolveAgentLlmCredential`, the gateway's own predicate), never a
  * re-derivation: "attached" here means exactly what the gateway will mean at
  * request time, which is the whole point of the feature.
  *
  * The laws, each with its planted negative control:
- *  - LLM keys attach at creation; a GENERIC secret never does (the
- *    fail-closed default must survive the convenience).
- *  - The attach is idempotent — re-running writes nothing.
- *  - A key created later reaches only agents holding NO key; an agent
- *    someone deliberately pointed at a key is never re-pointed.
- *  - The org/workspace fence holds: a foreign workspace's key attaches to
- *    nothing.
+ *  - A GENERIC secret never attaches (the fail-closed default must survive
+ *    the convenience).
+ *  - A key added later reaches the vault only when its agents hold NO key:
+ *    a second key widens nothing.
+ *  - The org/vault fence holds: a foreign vault's key attaches to nothing,
+ *    and a key here never reaches another vault's agent.
  *
  * Env-gated like the other proof suites; see load-rules.pg.test.ts.
  */
@@ -44,14 +29,12 @@ type Db = typeof import("@onecli/db").db;
 type AutoAttach = typeof import("./llm-autoattach-service");
 type Grants = typeof import("./grants-service");
 type LlmCredential = typeof import("./llm-credential-service");
-type Agents = typeof import("./agent-service");
 type Secrets = typeof import("./secret-service");
 
 let db: Db;
 let autoAttach: AutoAttach;
 let grants: Grants;
 let llm: LlmCredential;
-let agentService: Agents;
 let secretService: Secrets;
 
 const P = "laa-";
@@ -81,23 +64,39 @@ const reset = async () => {
   await db.secret.deleteMany({
     where: { OR: [{ id: { startsWith: P } }, { workspaceId: WORKSPACE }] },
   });
+  await db.agentProfile.deleteMany({
+    where: { organizationId: { startsWith: P } },
+  });
   await db.agent.deleteMany({
     where: { OR: [{ id: { startsWith: P } }, { workspaceId: WORKSPACE }] },
   });
   await db.workspace.deleteMany({ where: { id: { startsWith: P } } });
+  await db.accessProfile.deleteMany({
+    where: { organizationId: { startsWith: P } },
+  });
   await db.organization.deleteMany({ where: { id: { startsWith: P } } });
 };
 
-const makeAgent = (id: string, workspaceId = WORKSPACE) =>
-  db.agent.create({
+/** An agent on its vault's profile, as connecting one makes it. */
+const makeAgent = async (id: string, workspaceId = WORKSPACE) => {
+  const link = await db.accessProfileVault.findFirstOrThrow({
+    where: { vaultId: workspaceId },
+  });
+  return db.agent.create({
     data: {
       id,
       workspaceId,
       name: id,
       identifier: id,
-      accessToken: `aoc_${id}_token`,
+      profile: {
+        create: {
+          profileId: link.profileId,
+          organizationId: link.organizationId,
+        },
+      },
     },
   });
+};
 
 const makeSecret = (
   id: string,
@@ -141,12 +140,12 @@ beforeAll(async () => {
   autoAttach = await import("./llm-autoattach-service");
   grants = await import("./grants-service");
   llm = await import("./llm-credential-service");
-  agentService = await import("./agent-service");
   secretService = await import("./secret-service");
   // createSecret encrypts through the crypto provider; the local AES arm is
   // what a self-host runs, so the end-to-end tests exercise a real value.
   const providers = await import("../providers");
   providers.initCrypto({
+    ...CAN_SEAL,
     encrypt: async (v: string) => `enc:${v}`,
     decrypt: async (v: string) => v.replace(/^enc:/, ""),
   });
@@ -155,14 +154,21 @@ beforeAll(async () => {
   for (const id of [ORG, OTHER_ORG]) {
     await db.organization.create({ data: { id, name: id, slug: id } });
   }
+  const { vaultAccessProfileCreate } = await import("./access-profile-service");
   await db.workspace.create({
-    data: { id: WORKSPACE, name: WORKSPACE, organizationId: ORG },
+    data: {
+      id: WORKSPACE,
+      name: WORKSPACE,
+      organizationId: ORG,
+      accessProfile: vaultAccessProfileCreate(ORG),
+    },
   });
   await db.workspace.create({
     data: {
       id: OTHER_WORKSPACE,
       name: OTHER_WORKSPACE,
       organizationId: OTHER_ORG,
+      accessProfile: vaultAccessProfileCreate(OTHER_ORG),
     },
   });
 });
@@ -189,70 +195,41 @@ beforeEach(async () => {
   await db.secret.deleteMany({
     where: { OR: [{ id: { startsWith: P } }, { workspaceId: WORKSPACE }] },
   });
+  await db.agentProfile.deleteMany({
+    where: { organizationId: { startsWith: P } },
+  });
   await db.agent.deleteMany({
     where: { OR: [{ id: { startsWith: P } }, { workspaceId: WORKSPACE }] },
   });
 });
 
 describe.skipIf(!PROOF_URL)("LLM auto-attach over real PostgreSQL", () => {
-  it("a new agent gets every LLM key — and the gateway agrees it can run", async () => {
+  it("the first key reaches every agent on the vault, and the gateway agrees", async () => {
     await makeSecret(ANTHROPIC, "anthropic");
-    await makeSecret(OPENAI, "openai");
     await makeAgent(AGENT);
+    await makeAgent(AGENT_2);
+    expect(await resolved(AGENT)).toBeNull();
 
-    const { secretIds } = await autoAttach.autoAttachLlmKeys(
+    const { agentIds } = await autoAttach.attachLlmKeyToKeylessAgents(
       WORKSPACE,
-      AGENT,
+      ANTHROPIC,
       null,
     );
 
-    expect(secretIds.sort()).toEqual([ANTHROPIC, OPENAI].sort());
-    expect(await attached(AGENT)).toEqual([ANTHROPIC, OPENAI].sort());
+    expect([...agentIds].sort()).toEqual([AGENT, AGENT_2].sort());
+    expect(await attached(AGENT)).toEqual([ANTHROPIC]);
+    expect(await attached(AGENT_2)).toEqual([ANTHROPIC]);
     // The claim that matters: not "a row exists" but "the gateway resolves a
-    // credential" — the exact question that used to answer null and 401.
-    expect(await resolved(AGENT)).not.toBeNull();
+    // credential".
+    expect(await resolved(AGENT)).toBe(ANTHROPIC);
   });
 
-  it("a GENERIC secret is never auto-attached — planted negative control", async () => {
-    await makeSecret(GENERIC, "generic", { hostPattern: "api.example.com" });
-    await makeAgent(AGENT);
-
-    const { secretIds } = await autoAttach.autoAttachLlmKeys(
-      WORKSPACE,
-      AGENT,
-      null,
-    );
-
-    expect(secretIds).toEqual([]);
-    expect(await attached(AGENT)).toEqual([]);
-  });
-
-  it("is idempotent — a second run writes no new rules", async () => {
-    await makeSecret(ANTHROPIC, "anthropic");
-    await makeAgent(AGENT);
-    await autoAttach.autoAttachLlmKeys(WORKSPACE, AGENT, null);
-    const before = await db.policyRuleV2.findMany({
-      where: { workspaceId: WORKSPACE, source: "grant" },
-      select: { id: true },
-      orderBy: { id: "asc" },
-    });
-
-    await autoAttach.autoAttachLlmKeys(WORKSPACE, AGENT, null);
-
-    const after = await db.policyRuleV2.findMany({
-      where: { workspaceId: WORKSPACE, source: "grant" },
-      select: { id: true },
-      orderBy: { id: "asc" },
-    });
-    expect(after).toEqual(before);
-  });
-
-  it("a key added later reaches only the agents holding none", async () => {
+  it("a key added later reaches no agent that holds one already", async () => {
     await makeSecret(ANTHROPIC, "anthropic");
     await makeSecret(OPENAI, "openai");
     await makeAgent(AGENT);
     await makeAgent(AGENT_2);
-    // AGENT is deliberately pointed at one key; AGENT_2 holds nothing.
+    // Someone allowed one key on the vault: every agent there holds it.
     await grants.setSecretGrant(SCOPE, AGENT, ANTHROPIC, null);
 
     const { agentIds } = await autoAttach.attachLlmKeyToKeylessAgents(
@@ -261,10 +238,10 @@ describe.skipIf(!PROOF_URL)("LLM auto-attach over real PostgreSQL", () => {
       null,
     );
 
-    expect(agentIds).toEqual([AGENT_2]);
+    expect(agentIds).toEqual([]);
     // The deliberate choice survives untouched — no silent widening.
     expect(await attached(AGENT)).toEqual([ANTHROPIC]);
-    expect(await attached(AGENT_2)).toEqual([OPENAI]);
+    expect(await attached(AGENT_2)).toEqual([ANTHROPIC]);
   });
 
   it("a generic secret created later attaches to nobody", async () => {
@@ -304,34 +281,18 @@ describe.skipIf(!PROOF_URL)("LLM auto-attach over real PostgreSQL", () => {
       FOREIGN_KEY,
       null,
     );
-    const atCreate = await autoAttach.autoAttachLlmKeys(WORKSPACE, AGENT, null);
 
     expect(later.agentIds).toEqual([]);
-    expect(atCreate.secretIds).toEqual([]);
     expect(await attached(AGENT)).toEqual([]);
     expect(await resolved(AGENT)).toBeNull();
   });
 
-  // ── End-to-end, through the real creation services ───────────────────────
+  // ── End-to-end, through the real creation service ────────────────────────
   //
-  // The hooks live in the SERVICES, not the routes, so the equip guarantee
-  // holds for every caller of the create services (secrets still arrive from
-  // two surfaces — the /v1 routes and the web server actions, onboarding's
-  // first Anthropic key among them). These two assert the user-visible
-  // outcome at that seam: after the ordinary create call, does the gateway
-  // resolve a credential?
-
-  it("createAgent equips the agent it just made", async () => {
-    await makeSecret(ANTHROPIC, "anthropic");
-
-    const created = await agentService.createAgent(WORKSPACE, {
-      name: "E2E agent",
-      identifier: `${P}e2e`,
-    });
-
-    expect(created.llmKeys).toEqual([ANTHROPIC]);
-    expect(await resolved(created.id)).toBe(ANTHROPIC);
-  });
+  // The hook lives in the SERVICE, not the route, so the equip guarantee
+  // holds for every caller of the create service. This asserts the
+  // user-visible outcome at that seam: after the ordinary create call, does
+  // the gateway resolve a credential?
 
   it("createSecret equips the agents that were waiting for a key", async () => {
     // The onboarding order, end to end: the agent exists and cannot run, then
@@ -367,8 +328,22 @@ describe.skipIf(!PROOF_URL)("LLM auto-attach over real PostgreSQL", () => {
     });
     await makeSecret(ANTHROPIC, "anthropic");
     await makeAgent(AGENT);
+    // A real caller is a member of the workspace's organization; the audit
+    // ownership check refuses a row in the name of anyone else.
+    await db.organizationMember.create({
+      data: {
+        organizationId: ORG,
+        userId,
+        userEmail: `${userId}@example.com`,
+        role: "owner",
+      },
+    });
     try {
-      await autoAttach.autoAttachLlmKeys(WORKSPACE, AGENT, userId);
+      await autoAttach.attachLlmKeyToKeylessAgents(
+        WORKSPACE,
+        ANTHROPIC,
+        userId,
+      );
 
       const rows = await db.auditLog.findMany({
         where: { workspaceId: WORKSPACE, service: "grant" },
@@ -380,6 +355,7 @@ describe.skipIf(!PROOF_URL)("LLM auto-attach over real PostgreSQL", () => {
       expect(JSON.stringify(rows[0]?.metadata)).not.toContain("enc:");
     } finally {
       await db.auditLog.deleteMany({ where: { workspaceId: WORKSPACE } });
+      await db.organizationMember.deleteMany({ where: { userId } });
       await db.user.deleteMany({ where: { id: userId } });
     }
   });

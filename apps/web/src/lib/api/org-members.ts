@@ -1,30 +1,43 @@
-import { apiGet, apiPatch } from "./client";
+import { v2Page } from "./v2-client";
 import type {
-  OrgMemberRow,
-  UpdateOrgMemberInput,
   DirectoryPage,
   DirectoryListParams,
   OrgMemberListRow,
 } from "./types";
 
-// Member lifecycle (suspend/reinstate) + break-glass SSO exemption, plus the
-// §3.5 directory reads (the members list feeds the group member picker; the
-// team page's own list stays server-rendered).
-const base = "/v1/org/members";
+// The members list the identity pickers read, through `GET /v2/members`.
+// Admin-only: a plain member gets 403, and the pickers show no people.
 
-export const update = (userId: string, input: UpdateOrgMemberInput) =>
-  apiPatch<OrgMemberRow>(`${base}/${userId}`, input);
+/** One `/v2/members` row, as the route returns it. */
+interface V2Member {
+  id: string;
+  email: string;
+  name: string | null;
+  role: string;
+  status: string;
+  createdAt: string;
+}
 
-export const list = (
+/** `/v2` caps a page at 100 rows. */
+const V2_PAGE_MAX = 100;
+
+/** The row the pickers read, in the shape they always had. */
+export const toMemberRow = (member: V2Member): OrgMemberListRow => ({
+  userId: member.id,
+  email: member.email,
+  name: member.name,
+  role: member.role,
+  status: member.status,
+  joinedAt: member.createdAt,
+});
+
+export const list = async (
   params: DirectoryListParams & { status?: "active" | "suspended" } = {},
-) => {
-  const search = new URLSearchParams();
-  if (params.limit) search.set("limit", String(params.limit));
-  if (params.cursor) search.set("cursor", params.cursor);
-  if (params.q) search.set("q", params.q);
-  if (params.status) search.set("status", params.status);
-  const qs = search.toString();
-  return apiGet<DirectoryPage<OrgMemberListRow>>(
-    `${base}${qs ? `?${qs}` : ""}`,
-  );
+): Promise<DirectoryPage<OrgMemberListRow>> => {
+  const page = await v2Page<V2Member>("/members", {
+    limit: String(Math.min(params.limit ?? V2_PAGE_MAX, V2_PAGE_MAX)),
+    cursor: params.cursor,
+    status: params.status,
+  });
+  return { data: page.data.map(toMemberRow), nextCursor: page.nextCursor };
 };

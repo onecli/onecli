@@ -5,7 +5,7 @@
 // (with the why per site) lives in packages/api/src/lib/public-origins.ts.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -21,14 +21,11 @@ const SITES = [
   "scripts/install.sh",
   "docker/docker-compose.yml",
   "apps/web/next.config.js",
-  // Cloud-only (absent from the OSS mirror; conditional below).
-  "packages/infra/lib/api-server-stack.ts",
 ];
 
 test("every ledgered legacy site carries the marker", () => {
   for (const site of SITES) {
     const path = join(ROOT, site);
-    if (!existsSync(path)) continue; // cloud-only rows in the OSS mirror
     assert.ok(
       readFileSync(path, "utf8").includes(MARKER),
       `${site} lost its ${MARKER} marker; update the ledger in public-origins.ts`,

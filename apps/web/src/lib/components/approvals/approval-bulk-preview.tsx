@@ -18,7 +18,7 @@ import { cn } from "@onecli/ui/lib/utils";
 import { ApprovalLink } from "./approval-link";
 import { CHANGE_COLORS } from "./change-ops";
 
-/** Rows a collapsed table fits before it scrolls (like Slack's CSV
+/** Rows a collapsed table fits before it scrolls (like a CSV
  *  preview); Expand makes the box taller, it still scrolls inside. */
 const COLLAPSED_ROWS = 6;
 

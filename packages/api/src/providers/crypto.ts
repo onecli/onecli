@@ -4,9 +4,9 @@ import { createEditionSlot } from "./edition-state";
 
 // Onprem resolves the local AES service statically. Cloud's default is
 // injected by `ensureEditionDefaults()` — local AES when SECRET_ENCRYPTION_KEY
-// is set, otherwise KMS envelope (the KMS module must never enter a client
-// bundle, so it is not imported here). `initCrypto` remains as a test seam
-// (null resets to the edition default).
+// is set, otherwise the envelope backend the host passes in (it must never
+// enter a client bundle, so it is not imported here). `initCrypto` remains as
+// a test seam (null resets to the edition default).
 const slot = createEditionSlot<CryptoService>("crypto", () => localCrypto);
 
 export const initCrypto = (c: CryptoService | null) => slot.init(c);

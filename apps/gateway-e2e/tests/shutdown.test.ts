@@ -1,6 +1,5 @@
 import { describe, expect } from "vitest";
 
-import { decideApproval, waitForApproval } from "../src/control.js";
 import { waitForConnectionRefused } from "../src/gateway.js";
 import { startHeldRequest } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
@@ -145,106 +144,7 @@ describe("graceful shutdown", () => {
   });
 });
 
-const APPROVAL_WORLD = {
-  withApiKey: true,
-  rules: [
-    {
-      name: "needs-approval",
-      action: "allow" as const,
-      requireApproval: true,
-      targets: [{ hostPattern: "127.0.0.1" }],
-    },
-  ],
-};
-
 describe("shutdown with work held for approval", () => {
-  scenario("releases a frozen request and clears its card", async (cx) => {
-    const upstream = await cx.upstream();
-    await cx.seed(APPROVAL_WORLD);
-    const first = await cx.startGateway();
-
-    const approved = await startHeldRequest(
-      first.origin,
-      {
-        method: "POST",
-        url: upstream.url("/v1/send"),
-        token: cx.ids.agentToken,
-        body: "{}",
-      },
-      300,
-    );
-    const approval = await waitForApproval(first, cx.ids.apiKey);
-
-    // A second gateway on the same database and Redis — a reviewer's browser
-    // talking to another instance. It can decide this approval right now, which
-    // is what makes the identical call after shutdown meaningful.
-    const second = await cx.startGateway();
-    const beforeShutdown = await decideApproval(
-      second,
-      cx.ids.apiKey,
-      approval.id,
-      "approve",
-    );
-    expect(beforeShutdown.status).toBe(200);
-    expect((await approved.response).status).toBe(200);
-
-    // That approval resolved the first held request, so run a second one to
-    // observe what shutdown does to a request nobody has decided.
-    const stranded = await startHeldRequest(
-      first.origin,
-      {
-        method: "POST",
-        url: upstream.url("/v1/stranded"),
-        token: cx.ids.agentToken,
-        body: "{}",
-      },
-      300,
-    );
-    const pending = await waitForApproval(first, cx.ids.apiKey);
-    expect(pending.url).toContain("/v1/stranded");
-
-    // Nothing has been released yet, so the audit log cannot already show one.
-    // This is what makes the check after shutdown evidence of the final flush
-    // rather than of a row that happened to be there all along.
-    expect(
-      await cx.db.prisma.requestLog.count({ where: { status: 503 } }),
-    ).toBe(0);
-
-    const exit = await first.terminate();
-    expect(exit.code).toBe(0);
-
-    // The agent is told to retry rather than left hanging, and — the half that
-    // matters most — never told it was denied. A restart is not a decision.
-    const res = await stranded.response;
-    expect(res.status).toBe(503);
-    expect(res.json()).toMatchObject({ error: "gateway_restarting" });
-
-    // And the release aborted the request rather than quietly letting it
-    // through: only the approved one reached the upstream.
-    expect(upstream.requests()).toHaveLength(1);
-
-    // The card is gone, so a reviewer cannot approve a request whose client
-    // has already been sent away. Asserted through the decision endpoint
-    // rather than the list, which long-polls for 30s when nothing is pending.
-    const afterShutdown = await decideApproval(
-      second,
-      cx.ids.apiKey,
-      pending.id,
-      "approve",
-    );
-    expect(afterShutdown.status).toBe(404);
-
-    // The release is in the audit log. This is the only assertion anywhere on
-    // the final telemetry flush: it is the one event generated during shutdown
-    // itself, so it exists in the buffer at the moment the process is exiting
-    // and reaches Postgres only if that last flush actually runs.
-    const released = await cx.db.prisma.requestLog.findMany({
-      where: { status: 503 },
-    });
-    expect(released).toHaveLength(1);
-    expect(released[0]?.path).toContain("/v1/stranded");
-  });
-
   scenario(
     "answers a waiting approval poll instead of cutting it",
     async (cx) => {

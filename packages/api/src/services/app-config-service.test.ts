@@ -1,9 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-// Pin the edition before any import — lib/env captures env at first load and
-// CI runs the whole workflow with NEXT_PUBLIC_EDITION=cloud.
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "cloud";
+// Select strict credential handling before any import evaluates.
+await vi.hoisted(async () => {
+  const { installTestCapabilities } =
+    await import("../testing/build-capabilities");
+  installTestCapabilities(true);
 });
 
 interface Conn {
@@ -71,7 +72,7 @@ vi.mock("@onecli/db", () => ({
         store.countWheres.push(where);
         return store.connections.filter((c) => matches(c, where)).length;
       },
-      // Step 8: the coherence pre-capture reads the doomed connections (via an
+      // The coherence pre-capture reads the doomed connections (via an
       // OR of the two delete predicates) before deleting them.
       findMany: async ({
         where,
@@ -279,11 +280,13 @@ describe("countAppConfigDependents", () => {
 
     expect(dependents).toEqual({ orgConnections: 2, workspaceConnections: 1 });
     expect(store.countWheres).toContainEqual({
+      deletedAt: null,
       organizationId: "org-1",
       scope: "organization",
       provider: "prov",
     });
     expect(store.countWheres).toContainEqual({
+      deletedAt: null,
       appConfigId: "cfg-1",
       scope: "workspace",
     });

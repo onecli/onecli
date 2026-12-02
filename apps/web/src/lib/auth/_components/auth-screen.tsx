@@ -1,10 +1,9 @@
 import type { ReactNode } from "react";
 import { BrandLogo } from "@/lib/components/brand-logo";
-import { Character } from "@/lib/components/character";
 
 export interface AuthScreenProps {
   title: string;
-  subtitle: ReactNode;
+  subtitle?: ReactNode;
   children: ReactNode;
 }
 
@@ -13,8 +12,7 @@ export interface AuthScreenProps {
  * heading, and the card the form sits in.
  *
  * Extracted because the same markup was already repeated verbatim across the
- * self-hosted login, the cloud login and the reviewer login, and sign-up would
- * have made a fourth copy.
+ * login screens, and sign-up would have made one more copy.
  *
  * The root is the page's `main` landmark: these screens render outside the
  * dashboard chrome, so nothing else gives screen-reader users one.
@@ -25,16 +23,12 @@ export const AuthScreen = ({ title, subtitle, children }: AuthScreenProps) => (
 
     <div className="mb-12 text-center">
       <h1 className="text-3xl font-semibold tracking-tight">{title}</h1>
-      <div className="text-muted-foreground mt-3 text-lg">{subtitle}</div>
+      {subtitle ? (
+        <div className="text-muted-foreground mt-3 text-lg">{subtitle}</div>
+      ) : null}
     </div>
 
-    <div className="bg-card relative w-full max-w-sm rounded-xl border p-8">
-      {/* The green cloud from onecli.sh, perched on the card's top edge. */}
-      <Character
-        name="cloud"
-        size={64}
-        className="absolute -top-[55px] right-7"
-      />
+    <div className="bg-card w-full max-w-sm rounded-xl border p-8">
       {children}
 
       {/* Inside the card, on the card's own surface — where the cloud login

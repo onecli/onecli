@@ -8,11 +8,17 @@
 //! - [`forward`]: request forwarding, header filtering, policy enforcement,
 //!   unconnected-app interception
 //! - [`websocket`]: the upgrade leg, credential-injected and piped
-//! - [`hooks`]: the licensed pre/post-forward extension points
+//! - [`hooks`]: the pre/post-forward extension points
 //! - [`finalizers`] / [`transforms`]: request signing and body transforms
 //! - [`response`]: pre-built gateway responses
 //! - [`egress`]: the destination guard — no non-public upstream without an
 //!   operator allowlist entry
+#[cfg(test)]
+mod agent_credential_pg_test;
+#[cfg(test)]
+mod agent_profile_pg_test;
+#[cfg(test)]
+mod allow_plain_http_pg_test;
 pub mod approval_enrich;
 pub mod body;
 #[cfg(test)]
@@ -26,6 +32,10 @@ pub mod github_org_access;
 mod guidance_connections_pg_test;
 pub mod hints;
 pub mod hooks;
+#[cfg(test)]
+mod item_deleted_pg_test;
+#[cfg(test)]
+mod item_enabled_pg_test;
 mod log_redact;
 pub mod method_override;
 pub mod mitm;
@@ -37,6 +47,11 @@ mod shared_github_source_pg_test;
 pub mod stale_token;
 #[cfg(test)]
 mod test_support;
+pub mod throttle;
 pub mod transforms;
 pub mod tunnel;
+#[cfg(test)]
+mod vault_borrow_cache_pg_test;
+#[cfg(test)]
+mod vault_only_pg_test;
 pub mod websocket;

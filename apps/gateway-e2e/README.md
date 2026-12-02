@@ -12,28 +12,25 @@ move essentially every file in it. A suite coupled to internals would break duri
 and protect nothing; a suite that only knows the wire protocol survives it and is exactly the
 regression net the restructure needs.
 
-## The edition model: enterprise by default, arms per lane
+## The edition model: two binaries, one project each
 
-The binary is edition-less; the runtime env selects behavior. The suite's default spawn env
-is the **enterprise edition** — an entitled self-host (`EDITION=onprem` +
-`ENTERPRISE_ENABLED=true`) running the **licensed Redis-backed HA stores** (`REDIS_HOST`
-set) and the local AES crypto backend (`SECRET_ENCRYPTION_KEY`, pinned by
-`vitest.config.ts`). That is the canonical licensed deployment, and it exercises the
-entitled feature set (group principals, resource scoping, budgets, RBAC rechecks, HA
-stores) that a plain self-host never runs.
+The binaries are edition-less; the runtime env selects behavior (the self-host default for both
+projects, plus the local AES crypto backend: `SECRET_ENCRYPTION_KEY`, pinned by
+`vitest.config.ts`).
 
-Two lanes override it per test:
+- **The public binary** (`tests/`) is the open-source gateway: a plain self-host on
+  the in-memory stores. `public-build.test.ts` seeds data for the private features and
+  proves it changes nothing there, and that a shared-store-configured public gateway refuses to
+  start.
+- **The private binary** (`private/`, absent from the open-source build) has its private features
+  always on (group principals, connection access limits, app availability, role rechecks, the org
+  routes) and runs the shared stores (`SHARED_STORE_URL` set). `private-build.test.ts`
+  is the twin of `public-build.test.ts`: same seeds, opposite outcome for the private
+  features, the same outcome for the free surfaces.
 
-- **The unlicensed lane** (`unlicensed.test.ts`) blanks `ENTERPRISE_ENABLED` and
-  `REDIS_HOST` and proves the decided flag-off posture from the outside — licensed features
-  get a differential twin (same seeds, opposite outcome), free surfaces get parity twins.
-- **The cloud lane** (`platform-llm.test.ts`) sets `EDITION=cloud` and covers cloud-only
-  wire behavior: the platform Anthropic trial credit and the cloud boot posture. The
-  Cognito/KMS values it sets are dummies satisfying the cloud fail-fast — never dialed
-  (sessions stay on agent tokens; the pinned `SECRET_ENCRYPTION_KEY` selects local AES by
-  config precedence). The KMS envelope FORMAT itself is unit-pinned on both sides of the
-  TS↔Rust contract (`packages/api/src/ee/kms-crypto.contract.test.ts`,
-  `apps/gateway/crates/ee/ee/src/kms_crypto.rs`); only the live AWS KMS call is proven by deploys.
+The hosted key service's envelope format is unit-pinned outside this suite, on the
+TypeScript side and the Rust side, over one committed fixture; only the live key-service
+call is proven by deploys.
 
 ## Running locally
 
@@ -48,7 +45,7 @@ docker run -d --name gwe2e-db -p 5434:5432 \
   -e POSTGRES_USER=ci -e POSTGRES_PASSWORD=ci -e POSTGRES_DB=onecli \
   postgres:18-alpine -c max_connections=200
 
-# 2. Redis — the enterprise lane runs the licensed Redis-backed stores.
+# 2. Redis: the private project runs the Redis-backed stores.
 docker run -d --name gwe2e-redis -p 6379:6379 redis:7-alpine
 
 # 3. Create and migrate the template database the tests clone per test.
@@ -64,7 +61,7 @@ DATABASE_URL=postgresql://ci:ci@127.0.0.1:5434/onecli_e2e_template \
 #    into everyone's default test command.
 export E2E_ADMIN_DATABASE_URL=postgresql://ci:ci@127.0.0.1:5434/postgres
 export E2E_TEMPLATE_DB=onecli_e2e_template
-export E2E_REDIS_HOST=127.0.0.1
+export E2E_SHARED_STORE_HOST=127.0.0.1
 pnpm --filter @onecli/gateway-e2e test:e2e
 ```
 
@@ -140,13 +137,19 @@ Known gaps, all deliberate:
   `credential-refresh.test.ts`: they point the gateway's outbound clients at a recording
   forward proxy (`src/forward-proxy.ts`, via `HTTPS_PROXY`/`HTTP_PROXY`), which counts
   token-refresh attempts as refused `CONNECT`s and reads the credential injected into a
-  plain-`http://` request, still with no egress. A client-credentials connection stores its
+  plain-`http://` request. No request reaches the provider, but the gateway does look the
+  target's name up first, so these tests depend on the machine's resolver (see the note in
+  `src/forward-proxy.ts`). A full run can therefore fail with
+  `504 destination_lookup_timeout` when the machine's name lookups are slow: the harness sends
+  such a request once more, and the run's last line counts the retries and names the hosts
+  (`[e2e] proxy requests retried after a name lookup timeout: 2 (api.example.com, ...)`).
+  When you see that code in a failure, run the suite again. A client-credentials connection stores its
   own token URL, so `credential-refresh.test.ts` also completes a real re-mint against a
   local stub (exempted with `NO_PROXY`). The resolution outcomes (ambiguity, not-found) are
   covered elsewhere, since they answer before any socket opens.
 - **No approval timeout in the default run.** The opt-in expiration suite above
   exercises the real 180-second deadline on both approval backends.
-- **No live KMS decryption.** The KMS backend is hosted-cloud plumbing; its envelope format
+- **No live key-service decryption.** The hosted key service is deployment plumbing; its envelope format
   is unit-pinned cross-language (see above), and the live AWS round-trip is proven by cloud
   deploys, not this suite.
 

@@ -3,6 +3,7 @@ import type { PrismaClient } from "@prisma/client";
 import { describe, expect } from "vitest";
 
 import { startForwardProxy } from "../src/forward-proxy.js";
+import { connectionOwner } from "../src/owners.js";
 import { throughMitm } from "../src/mitm.js";
 import { throughProxy } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
@@ -43,16 +44,23 @@ const expiredAtlas = (tokenUrl: string) => ({
   ],
 });
 
-/** The connection's stored credentials, decrypted, as the gateway would read them. */
+/**
+ * The connection's stored credentials, decrypted, as the gateway would read
+ * them: for the row's own owner. So this also proves what the gateway wrote
+ * back was sealed for that row.
+ */
 const storedCredentials = async (
   prisma: PrismaClient,
+  orgId: string,
   id: string,
 ): Promise<unknown> => {
   const row = await prisma.appConnection.findUniqueOrThrow({ where: { id } });
   if (row.credentials === null) {
     throw new Error("connection has no credentials");
   }
-  return JSON.parse(await cryptoService.decrypt(row.credentials));
+  return JSON.parse(
+    await cryptoService.decrypt(row.credentials, connectionOwner(orgId, id)),
+  );
 };
 
 describe("non-OAuth credential refresh", () => {
@@ -88,12 +96,12 @@ describe("non-OAuth credential refresh", () => {
         "Bearer atlas-fresh",
       );
       // The compare-and-set write lands when nothing else changed the row.
-      expect(await storedCredentials(cx.db.prisma, connectionId)).toMatchObject(
-        {
-          access_token: "atlas-fresh",
-          client_secret: "e2e-atlas-secret",
-        },
-      );
+      expect(
+        await storedCredentials(cx.db.prisma, cx.ids.org, connectionId),
+      ).toMatchObject({
+        access_token: "atlas-fresh",
+        client_secret: "e2e-atlas-secret",
+      });
     } finally {
       await proxy.close();
     }
@@ -146,6 +154,7 @@ describe("non-OAuth credential refresh", () => {
           data: {
             credentials: await cryptoService.encrypt(
               JSON.stringify(reconnected),
+              connectionOwner(cx.ids.org, connectionId),
             ),
           },
         });
@@ -157,9 +166,9 @@ describe("non-OAuth credential refresh", () => {
         );
         // ...but the write yields: the reconnect survives intact. A plain
         // overwrite would have put the old client's secret back.
-        expect(await storedCredentials(cx.db.prisma, connectionId)).toEqual(
-          reconnected,
-        );
+        expect(
+          await storedCredentials(cx.db.prisma, cx.ids.org, connectionId),
+        ).toEqual(reconnected);
       } finally {
         await proxy.close();
       }
@@ -440,6 +449,7 @@ describe("a credential the provider refuses for good", () => {
                 client_secret: "e2e-atlas-secret-2",
                 token_url: tokens.url("/token"),
               }),
+              connectionOwner(cx.ids.org, connectionId),
             ),
           },
         });

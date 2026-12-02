@@ -2,7 +2,7 @@ import { getAppConfigCredentials } from "../services/app-config-service";
 import { getOrgAppConfig } from "../providers";
 import { configKeysFor } from "./oauth/groups";
 import type { AppDefinition } from "./types";
-import type { ResourceScope } from "../services/resource-scope";
+import type { TenantScope } from "../services/tenant-scope";
 
 export interface ResolvedAppCredentials {
   values: Record<string, string>;
@@ -28,7 +28,7 @@ export interface ResolvedAppCredentials {
  * Exported for the org resolver, which applies the same rule at org scope.
  */
 export const resolveScopedAppConfig = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   app: AppDefinition,
 ): Promise<ResolvedAppCredentials | null> => {
   if (!app.configurable) return null;

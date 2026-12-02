@@ -1,9 +1,13 @@
+import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { registrationState } from "@onecli/api/lib/registration";
-import { findPendingInvitationByToken } from "@onecli/api/services/invitation-service";
 import { logger } from "@onecli/api/lib/logger";
-import { GOOGLE_CLIENT_ID, IS_CLOUD } from "@/lib/env";
+import { buildCapability } from "@onecli/api/lib/build-capabilities";
+import { GOOGLE_CLIENT_ID } from "@/lib/env";
+import { tokenSignUpPage } from "@private/sharing-server";
 import { SignupContent } from "./_components/signup-content";
+
+export const metadata: Metadata = { title: "Create your account" };
 
 /**
  * Creating an account. Registration is open on self-host — every account gets
@@ -12,48 +16,28 @@ import { SignupContent } from "./_components/signup-content";
  *
  *  - **First run** — the instance has no account yet, and the one being
  *    created is its first (possibly adopting a pre-2.0 install's data).
- *  - **Invited** — this visitor holds an invitation and is joining an
- *    existing organization. Their email is fixed by that invitation, so the
- *    form shows it locked: registering under a different address would
- *    produce an account the invitation cannot be accepted by.
+ *  - **From a link**: a build with members may answer a `token` in the
+ *    address with its own screen (`@private/sharing-server`). A build
+ *    without returns nothing, and the visitor signs up as anyone else does.
  *  - **Otherwise** — an ordinary signup that starts an organization of its
  *    own.
  *
- * Self-hosted only; cloud sign-up lives inside its Cognito login screen. If
- * the state cannot be read, the visitor is sent to the login screen, which
- * has its own failure copy.
+ * Only where this server runs the local sign-in. A build with its own sign-in
+ * signs people up inside its login screen. If the state cannot be read, the
+ * visitor is sent to the login screen, which has its own failure copy.
  */
 export default async function SignupPage({
   searchParams,
 }: {
   searchParams: Promise<{ token?: string }>;
 }) {
-  if (IS_CLOUD) redirect("/auth/login");
+  if (!buildCapability("localSignIn")) redirect("/auth/login");
 
   const { token } = await searchParams;
 
   if (token) {
-    const invitation = await findPendingInvitationByToken(token).catch(
-      (err: unknown) => {
-        logger.error({ err }, "could not resolve an invitation token");
-        return null;
-      },
-    );
-    // /join explains WHY (expired, used, cancelled) instead of a bare error.
-    if (!invitation) redirect(`/join?token=${encodeURIComponent(token)}`);
-
-    return (
-      <SignupContent
-        googleConfigured={Boolean(GOOGLE_CLIENT_ID)}
-        firstAccount={false}
-        adoptsExistingInstall={false}
-        invitation={{
-          token,
-          email: invitation.email,
-          organizationName: invitation.organizationName,
-        }}
-      />
-    );
+    const fromLink = await tokenSignUpPage(token, Boolean(GOOGLE_CLIENT_ID));
+    if (fromLink) return fromLink;
   }
 
   let state;

@@ -1,5 +1,6 @@
 import type { Prisma } from "@onecli/db";
 import { getAppPermissionDefinition } from "../apps/app-permissions";
+import { sortKeys } from "../lib/sort-keys";
 import {
   defaultOtherReads,
   methodsOf,
@@ -242,19 +243,7 @@ export const conditionsEqual = (a: unknown, b: unknown): boolean =>
 
 const canonicalJson = (value: unknown): string => {
   if (value === null || value === undefined) return "null";
-  return JSON.stringify(sortKeysDeep(value)) ?? "null";
-};
-
-const sortKeysDeep = (value: unknown): unknown => {
-  if (Array.isArray(value)) return value.map(sortKeysDeep);
-  if (value !== null && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>)
-        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-        .map(([key, nested]) => [key, sortKeysDeep(nested)]),
-    );
-  }
-  return value;
+  return JSON.stringify(sortKeys(value)) ?? "null";
 };
 
 /**

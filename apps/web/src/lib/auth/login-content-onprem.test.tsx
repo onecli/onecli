@@ -50,6 +50,17 @@ beforeEach(() => {
 
 afterEach(cleanup);
 
+const renderScreen = (
+  props?: Partial<Parameters<typeof OnpremLoginContent>[0]>,
+) =>
+  render(
+    <OnpremLoginContent
+      googleConfigured={false}
+      emailConfigured={false}
+      {...props}
+    />,
+  );
+
 const signIntoForm = async (user: ReturnType<typeof userEvent.setup>) => {
   await user.type(screen.getByPlaceholderText("Email"), "op@example.test");
   await user.type(screen.getByPlaceholderText("Password"), "hunter22hunter");
@@ -59,9 +70,7 @@ const signIntoForm = async (user: ReturnType<typeof userEvent.setup>) => {
 describe("self-hosted sign-in screen", () => {
   it("signs in with email and password", async () => {
     const user = userEvent.setup({ delay: null });
-    render(
-      <OnpremLoginContent googleConfigured={false} emailConfigured={false} />,
-    );
+    renderScreen();
     await signIntoForm(user);
 
     expect(signInWithPassword).toHaveBeenCalledWith(
@@ -75,9 +84,7 @@ describe("self-hosted sign-in screen", () => {
       new Error("That email and password don't match an account."),
     );
     const user = userEvent.setup({ delay: null });
-    render(
-      <OnpremLoginContent googleConfigured={false} emailConfigured={false} />,
-    );
+    renderScreen();
     await signIntoForm(user);
 
     await waitFor(() => {
@@ -90,38 +97,38 @@ describe("self-hosted sign-in screen", () => {
   });
 
   it("cannot be submitted empty", () => {
-    render(
-      <OnpremLoginContent googleConfigured={false} emailConfigured={false} />,
-    );
+    renderScreen();
     expect(
       screen.getByRole("button", { name: "Sign in" }).hasAttribute("disabled"),
     ).toBe(true);
   });
 
+  it("says only 'Log in', with no connect-flow line under it", () => {
+    renderScreen();
+    expect(screen.getByRole("heading", { name: "Log in" })).toBeTruthy();
+    expect(screen.queryByText(/authenticate connections/)).toBeNull();
+  });
+
   it("offers Google only where it is configured", () => {
     // A password-only install is the normal shape, not a misconfiguration.
-    render(
-      <OnpremLoginContent googleConfigured={false} emailConfigured={false} />,
-    );
+    renderScreen();
     expect(screen.queryByRole("button", { name: /Google/ })).toBeNull();
     expect(screen.getByPlaceholderText("Password")).toBeTruthy();
 
     cleanup();
-    render(<OnpremLoginContent googleConfigured emailConfigured={false} />);
+    renderScreen({ googleConfigured: true });
     expect(screen.getByRole("button", { name: /Google/ })).toBeTruthy();
     expect(screen.getByPlaceholderText("Password")).toBeTruthy();
   });
 
   it("explains a refused social sign-in that redirected back here", () => {
     searchParams.set("error", "SIGNUP_BLOCKED_BY_UPGRADE");
-    render(<OnpremLoginContent googleConfigured emailConfigured={false} />);
+    renderScreen({ googleConfigured: true });
     expect(screen.getByText(/finishing an upgrade/i)).toBeTruthy();
   });
 
   it("offers the signup screen — registration is open", () => {
-    render(
-      <OnpremLoginContent googleConfigured={false} emailConfigured={false} />,
-    );
+    renderScreen();
     const link = screen.getByRole("link", { name: "Create an account" });
     expect(link.getAttribute("href")).toBe("/auth/signup");
   });
@@ -130,19 +137,15 @@ describe("self-hosted sign-in screen", () => {
     // Nearly everyone here is signed out: a spinner in its place would
     // flash the form away and back on every visit.
     Object.assign(auth, { isLoading: true });
-    const { container } = render(
-      <OnpremLoginContent googleConfigured={false} emailConfigured={false} />,
-    );
+    const { container } = renderScreen();
     expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
     expect(container.querySelector(".animate-spin")).toBeNull();
   });
 
   it("gives way to the dashboard's skeleton once signed in", () => {
     Object.assign(auth, { isAuthenticated: true });
-    const { container } = render(
-      <OnpremLoginContent googleConfigured={false} emailConfigured={false} />,
-    );
-    expect(container.querySelector("[data-agent-nav-skeleton]")).not.toBeNull();
+    const { container } = renderScreen();
+    expect(container.querySelector("[data-pending-landing]")).not.toBeNull();
     expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull();
     expect(container.querySelector(".animate-spin")).toBeNull();
     expect(container.textContent).not.toMatch(/Signing you in|Loading\.\.\./);
@@ -151,10 +154,8 @@ describe("self-hosted sign-in screen", () => {
   it("replaces the skeleton with the reason a signed-in sync could not finish", () => {
     Object.assign(auth, { isAuthenticated: true });
     sync.error = "Could not reach the server. Reload to try again.";
-    const { container } = render(
-      <OnpremLoginContent googleConfigured={false} emailConfigured={false} />,
-    );
+    const { container } = renderScreen();
     expect(screen.getByRole("alert").textContent).toBe(sync.error);
-    expect(container.querySelector("[data-agent-nav-skeleton]")).toBeNull();
+    expect(container.querySelector("[data-pending-landing]")).toBeNull();
   });
 });

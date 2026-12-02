@@ -1,3 +1,4 @@
+import { extractLabel } from "../lib/connection-display";
 import { logger } from "../lib/logger";
 import { ensureOrgAwsExternalId } from "../services/aws-external-id-service";
 import { ClientCredentialsExchangeError } from "./oauth/client-credentials";
@@ -23,7 +24,9 @@ export interface ConnectRequestBody {
 export interface ConnectResponse {
   success: true;
   connectionId: string;
-  /** Present only for a newly created workspace connection, for grant setup. */
+  /** Present only for a newly created connection, in either scope: the
+   * dashboard takes it on from there (a vault's agent access, a shared
+   * item's vaults). A reconnect or a re-added account never carries it. */
   connection?: { id: string; label: string | null };
 }
 
@@ -250,8 +253,13 @@ export const resolveConnectCredentials = async (
       }
     }
 
-    if (!metadata) {
-      metadata = { name: "API Key" };
+    // A key that names no account (the provider has no identity call, or
+    // the key may not read it) is named after its app, so its item reads
+    // "Cloudflare", not "API Key". The name is also its duplicate key: a
+    // second unnamed key of the app replaces the first, a labelled one
+    // stays apart.
+    if (!extractLabel(metadata)) {
+      metadata = { ...metadata, name: appDef.name };
     }
   }
 

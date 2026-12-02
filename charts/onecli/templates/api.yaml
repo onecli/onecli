@@ -99,56 +99,49 @@ spec:
                 secretKeyRef:
                   name: {{ include "onecli.secretsName" . }}
                   key: SECRET_ENCRYPTION_KEY
+            - name: SECRET_ENCRYPTION_FORMAT
+              value: {{ .Values.secretEncryptionFormat | quote }}
             - name: GATEWAY_INTERNAL_SECRET
               valueFrom:
                 secretKeyRef:
                   name: {{ include "onecli.secretsName" . }}
                   key: GATEWAY_INTERNAL_SECRET
-            {{- if .Values.runner.enabled }}
-            - name: RUNNER_TOKEN
+            # Hashes stored keys. While rotating it, set earlier values,
+            # comma-separated, as CREDENTIAL_PEPPER_SECRET_OLD through
+            # api.extraEnv. Optional so an existingSecret made before this
+            # key still starts: the api then refuses every key until it is
+            # added.
+            - name: CREDENTIAL_PEPPER_SECRET
               valueFrom:
                 secretKeyRef:
                   name: {{ include "onecli.secretsName" . }}
-                  key: RUNNER_TOKEN
-            {{- end }}
-            {{- if include "onecli.channelAdapter.enabled" . }}
-            # The adapter's registration anchor: the same key the adapter
-            # presents. Set only with the adapter on, so channels stay dark
-            # (nothing can register) otherwise.
-            {{- include "onecli.optionalSecretEnv" (dict "root" . "name" "CHANNEL_ADAPTER_TOKEN") | nindent 12 }}
-            {{- end }}
-            {{- with include "onecli.slackSharedApp.secret" . }}
-            {{- $slackSecret := . }}
-            # The shared Slack app (team onboarding from Slack). Optional
-            # refs: a partial set leaves the arm off, the api's own rule.
-            {{- range list "SLACK_SHARED_CLIENT_ID" "SLACK_SHARED_CLIENT_SECRET" "SLACK_SHARED_SIGNING_SECRET" "SLACK_SHARED_APP_ID" }}
-            - name: {{ . }}
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $slackSecret }}
-                  key: {{ . }}
+                  key: CREDENTIAL_PEPPER_SECRET
                   optional: true
-            {{- end }}
-            - name: SLACK_SHARED_APP_MANAGER_APPROVED
-              value: {{ $.Values.slackSharedApp.appManagerApproved | default false | ternary "true" "" | quote }}
-            {{- end }}
-            # The gateway's CA certificate, served to install flows and to
-            # hosted agents (the api never sees the key).
+            # The gateway's CA certificate, served to install flows (the api
+            # never sees the key).
             - name: GATEWAY_CA_CERT
               valueFrom:
                 secretKeyRef:
                   name: {{ include "onecli.gatewayCaSecretName" . }}
                   key: GATEWAY_CA_CERT
             {{- include "onecli.publicUrlEnv" . | nindent 12 }}
-            {{- include "onecli.flagsEnv" . | nindent 12 }}
-            - name: MAX_ORGS_PER_USER
-              value: {{ .Values.maxOrgsPerUser | quote }}
+            {{- with .Values.trustedProxies }}
+            - name: ONECLI_TRUSTED_PROXIES
+              value: {{ . | quote }}
+            {{- end }}
             - name: GATEWAY_INTERNAL_URL
               value: {{ include "onecli.gatewayUrl" . | quote }}
-            # What hosted agents are told to dial; equals the runner's
-            # RUNNER_KUBE_GATEWAY_HOST so the sandbox's host alias resolves it.
+            # The proxy address agents are told to dial.
             - name: ONECLI_AGENT_PROXY_ADDRESS
               value: {{ include "onecli.agentProxyAddress" . | quote }}
+            # How new agents are told to reach it (http unless the gateway
+            # ends TLS for agents; see values.yaml agentProxy).
+            - name: ONECLI_AGENT_PROXY_SCHEME
+              value: {{ .Values.agentProxy.scheme | default "http" | quote }}
+            {{- with .Values.agentProxy.tlsAddress }}
+            - name: ONECLI_AGENT_PROXY_TLS_ADDRESS
+              value: {{ . | quote }}
+            {{- end }}
             - name: LOG_FORMAT
               value: json
             {{- with .Values.api.extraEnv }}

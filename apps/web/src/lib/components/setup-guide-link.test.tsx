@@ -30,15 +30,15 @@ describe("SetupGuideLink", () => {
 describe("guideHref", () => {
   const url = "https://onecli.sh/docs/integrations/linear";
 
-  it("keeps the page top on Cloud", () => {
-    expect(guideHref(url, true)).toBe(url);
+  it("keeps the page top where guides open at the top", () => {
+    expect(guideHref(url, false)).toBe(url);
   });
 
-  it("jumps to the self-hosted section on self-hosted", () => {
-    expect(guideHref(url, false)).toBe(`${url}#self-hosted`);
+  it("jumps to the self-hosted section where the build says so", () => {
+    expect(guideHref(url, true)).toBe(`${url}#self-hosted`);
   });
 
   it("keeps an explicit anchor", () => {
-    expect(guideHref(`${url}#scopes`, false)).toBe(`${url}#scopes`);
+    expect(guideHref(`${url}#scopes`, true)).toBe(`${url}#scopes`);
   });
 });

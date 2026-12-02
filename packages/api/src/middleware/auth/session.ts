@@ -1,7 +1,11 @@
 import { db } from "@onecli/db";
 import type { AuthContext, SessionDenial } from "../../providers";
 import { getSessionProvider, getSessionEnforcer } from "../../providers";
+import { syncSessionIdentity } from "../../routes/auth-session";
+import { logger } from "../../lib/logger";
 import {
+  mayFallBackToDefault,
+  resolveDefaultOrganizationId,
   resolveOrganizationId,
   resolveOrganizationIdFromWorkspace,
   resolveWorkspaceId,
@@ -28,7 +32,8 @@ export type SessionUserResult =
 
 /**
  * The tenancy-free half of session auth: the session provider's user, their
- * DB row, and the edition's session policy (enterprise "require SSO"). Shared
+ * DB row, and the build's session policy (a hook that may refuse a valid
+ * session; none by default). Shared
  * by `authenticateSession` (which goes on to resolve a workspace/org) and the
  * session-only surfaces that deliberately have NO tenancy — account-level
  * routes must keep working for a user who belongs to no organization at all.
@@ -46,8 +51,8 @@ export const resolveSessionUser = async (
   });
   if (!dbUser) return null;
 
-  // Edition session policy (e.g. enterprise "require SSO") — before workspace
-  // resolution so a rejected session fails early and explicitly.
+  // The build's session policy, before workspace resolution, so a refused
+  // session fails early and explicitly.
   const enforcer = getSessionEnforcer();
   if (enforcer) {
     const denial = await enforcer(user, dbUser);
@@ -63,6 +68,35 @@ export const authenticateSession = async (
 ): Promise<SessionAuthResult> => {
   const resolved = await resolveSessionUser(request);
   if (!resolved || "denied" in resolved) return resolved;
+  const scoped = await scopeSession(request, resolved, requireWorkspace);
+  if (scoped || !mayFallBackToDefault(request)) return scoped;
+
+  // A person with a valid session and no organization at all: on a
+  // self-host that is a first call after sign-up that came before the
+  // dashboard's `GET /auth/session`. Run the same sync that route runs
+  // (idempotent, and the only place an account is provisioned), then
+  // resolve again. A person already set up never reaches this.
+  let synced: Awaited<ReturnType<typeof syncSessionIdentity>>;
+  try {
+    synced = await syncSessionIdentity(request);
+  } catch (err) {
+    // Answered as before this ran: not signed in to anything usable (401),
+    // never a 500 that says why.
+    logger.error({ err }, "first-call session sync failed");
+    return null;
+  }
+  if (synced.kind === "denied") {
+    return { denied: { error: synced.error, code: synced.code } };
+  }
+  if (synced.kind !== "synced" || !synced.workspace) return null;
+  return scopeSession(request, resolved, requireWorkspace);
+};
+
+const scopeSession = async (
+  request: Request,
+  resolved: { userId: string; userEmail: string },
+  requireWorkspace: boolean,
+): Promise<AuthContext | null> => {
   const { userId, userEmail } = resolved;
 
   const workspaceId = await resolveWorkspaceId(request, userId);
@@ -83,7 +117,9 @@ export const authenticateSession = async (
     };
   }
 
-  const organizationId = await resolveOrganizationId(request, userId);
+  const organizationId =
+    (await resolveOrganizationId(request, userId)) ??
+    (await resolveDefaultOrganizationId(request, userId));
   if (!organizationId) return null;
 
   return {

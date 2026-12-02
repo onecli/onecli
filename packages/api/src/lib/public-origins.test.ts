@@ -274,6 +274,94 @@ describe("resolvePublicOrigins — agent proxy address", () => {
   });
 });
 
+describe("resolvePublicOrigins: where agents are told to go", () => {
+  it("http and the plain address when unset, so a plain self-host keeps working", () => {
+    const r = resolvePublicOrigins({ agentProxyAddress: "gateway:10255" });
+    expect(r.agentGateway).toEqual({
+      scheme: "http",
+      address: "gateway:10255",
+    });
+    expect(r.sources.agentProxyScheme).toEqual({ source: "default" });
+  });
+
+  // The hosted shape: the plain address stays as it is and agents are sent
+  // to the TLS listener.
+  it("https sends agents to the TLS address, and leaves the plain one as it is", () => {
+    const r = resolvePublicOrigins({
+      agentProxyAddress: "gw.example:10255",
+      agentProxyScheme: " HTTPS ",
+      agentProxyTlsAddress: "gw.example:443",
+    });
+    expect(r.agentGateway).toEqual({
+      scheme: "https",
+      address: "gw.example:443",
+    });
+    expect(r.agentProxyAddress).toBe("gw.example:10255");
+    expect(r.sources.agentProxyScheme).toEqual({
+      source: "set",
+      envVar: "ONECLI_AGENT_PROXY_SCHEME",
+    });
+    expect(r.sources.agentProxyTlsAddress).toEqual({
+      source: "set",
+      envVar: "ONECLI_AGENT_PROXY_TLS_ADDRESS",
+    });
+  });
+
+  // A self-hosted gateway with its own TLS pair serves both on one port.
+  it("https with no TLS address uses the plain address", () => {
+    const r = resolvePublicOrigins({
+      agentProxyAddress: "gateway:10255",
+      agentProxyScheme: "https",
+    });
+    expect(r.agentGateway).toEqual({
+      scheme: "https",
+      address: "gateway:10255",
+    });
+  });
+
+  it("treats blank values as unset", () => {
+    const r = resolvePublicOrigins({
+      agentProxyScheme: "",
+      agentProxyTlsAddress: " ",
+    });
+    expect(r.agentGateway.scheme).toBe("http");
+  });
+
+  it("refuses a scheme that is not http or https", () => {
+    for (const bad of ["tls", "https://", "socks5", "http s"]) {
+      expect(() =>
+        resolvePublicOrigins({ agentProxyScheme: bad }),
+      ).toThrowError(/ONECLI_AGENT_PROXY_SCHEME/);
+    }
+  });
+
+  it("refuses a TLS address with a scheme or that is not host:port", () => {
+    for (const bad of ["https://gw.example:443", "gw example:443"]) {
+      expect(() =>
+        resolvePublicOrigins({
+          agentProxyScheme: "https",
+          agentProxyTlsAddress: bad,
+        }),
+      ).toThrowError(/ONECLI_AGENT_PROXY_TLS_ADDRESS/);
+    }
+  });
+
+  // An ignored setting is a trap: refuse to start instead.
+  it("refuses a TLS address while the scheme is http", () => {
+    expect(() =>
+      resolvePublicOrigins({ agentProxyTlsAddress: "gw.example:443" }),
+    ).toThrowError(/ONECLI_AGENT_PROXY_SCHEME is http/);
+  });
+
+  // Never guessed from the address: a scheme there is refused and names
+  // the scheme setting, so the two halves are set on purpose.
+  it("a scheme in the address is refused and points at the scheme setting", () => {
+    expect(() =>
+      resolvePublicOrigins({ agentProxyAddress: "https://gw.example:443" }),
+    ).toThrowError(/ONECLI_AGENT_PROXY_SCHEME/);
+  });
+});
+
 describe("buildTrustedOrigins", () => {
   it("single-host default trusts the app origin and its loopback twin", () => {
     const { origins, warnings } = buildTrustedOrigins(resolvePublicOrigins({}));
@@ -376,6 +464,8 @@ const ENV_KEYS = [
   "ONECLI_API_PORT",
   "ONECLI_GATEWAY_PORT",
   "ONECLI_AGENT_PROXY_ADDRESS",
+  "ONECLI_AGENT_PROXY_SCHEME",
+  "ONECLI_AGENT_PROXY_TLS_ADDRESS",
   "ONECLI_TRUSTED_ORIGINS",
   "GATEWAY_BASE_URL",
 ] as const;

@@ -161,7 +161,6 @@ export const coralogix: AppDefinition = {
       }
 
       const fallback: Record<string, unknown> = {
-        name: "API Key",
         tags: [regionTag],
       };
       if (!res?.ok) return fallback;

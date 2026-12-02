@@ -11,9 +11,10 @@ import type {
   OAuthAccessLevels,
 } from "@onecli/api/apps/types";
 import { Button } from "@onecli/ui/components/button";
-import { IS_CLOUD } from "@/lib/env";
+import { managedShortcut } from "@private/guide-links";
 import { API_ORIGIN, getAuthToken, getWorkspaceId } from "@/lib/api-fetch";
 import { SetupGuideLink } from "@/lib/components/setup-guide-link";
+import { orgAppPath, workspacePath } from "@/lib/navigation";
 import { AccessLevelSelect } from "./access-level-select";
 import { ConnectLayout } from "./connect-layout";
 import { ConnectSuccess } from "./connect-success";
@@ -21,7 +22,6 @@ import { CredentialsFlow } from "./credentials-flow";
 import { DatabaseCredentialsFlow } from "./database-credentials-flow";
 import { OrDivider } from "./or-divider";
 import type { MissingPermission } from "@onecli/api/apps/missing-permissions";
-import type { ReconnectPrefill } from "@/lib/actions/reconnect-prefill";
 
 type FlowState = "ready" | "redirecting" | "success" | "error";
 
@@ -45,8 +45,6 @@ interface ConnectFlowProps {
   status?: "success" | "error";
   errorMessage?: string;
   connectionId?: string;
-  /** A reconnect's previous non-secret values, to start the form from. */
-  prefill?: ReconnectPrefill;
   /** The freshly-CREATED connection (the OAuth callback's `connected` param) —
    * handed to the parent window on success so it can offer agent access.
    * Distinct from `connectionId`, which means "re-authenticate this existing
@@ -59,6 +57,9 @@ interface ConnectFlowProps {
   preContent?: ReactNode;
   workspaceId?: string;
   orgId?: string;
+  /** The organization whose settings hold this app's OAuth app: where
+   * "Configure credentials" goes when no window opened this page. */
+  settingsOrgId?: string;
   /** Requested permissions the provider didn't grant (the user unticked them
    * on the consent screen). The success screen warns and offers a retry,
    * which re-authenticates `connectionId` (so it can't create a second). */
@@ -71,13 +72,13 @@ export const ConnectFlow = ({
   status,
   errorMessage,
   connectionId,
-  prefill,
   connectedId,
   agentName,
   agentId,
   preContent,
   workspaceId: explicitWorkspaceId,
   orgId,
+  settingsOrgId,
   missingPermissions = [],
 }: ConnectFlowProps) => {
   const [state, setState] = useState<FlowState>(
@@ -175,6 +176,9 @@ export const ConnectFlow = ({
           agentName={agentName}
           connectedId={connectedId ?? createdConnectionId}
           missingPermissions={missingPermissions}
+          returnTo={
+            explicitWorkspaceId ? workspacePath(explicitWorkspaceId) : undefined
+          }
           onRetry={() => {
             redirectedRef.current = false;
             void doRedirect();
@@ -223,7 +227,6 @@ export const ConnectFlow = ({
         fields={app.fields}
         fileImport={app.fileImport}
         connectionId={connectionId}
-        prefill={prefill}
         preContent={preContent}
         workspaceId={explicitWorkspaceId}
         orgId={orgId}
@@ -289,6 +292,12 @@ export const ConnectFlow = ({
             variant="outline"
             size="sm"
             onClick={() => {
+              // A full page (an agent's link) has no window to hand back to:
+              // it goes to the app's settings itself.
+              if (!window.opener && settingsOrgId) {
+                window.location.assign(orgAppPath(settingsOrgId, app.id));
+                return;
+              }
               try {
                 window.opener?.postMessage(
                   {
@@ -314,7 +323,7 @@ export const ConnectFlow = ({
               Use an API key instead
             </Button>
           )}
-          {!IS_CLOUD && (
+          {managedShortcut() && (
             <>
               <OrDivider label="or" className="pt-1" />
               <p className="text-muted-foreground text-xs">

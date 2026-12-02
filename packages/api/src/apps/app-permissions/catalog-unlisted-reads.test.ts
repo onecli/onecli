@@ -260,10 +260,11 @@ const HELD = new Set([
 ]);
 
 const AGENT = "agent-1";
+const PROFILE = "profile-1";
 const CONNECTION = "conn-1";
 
 /** The default attach's stack as the evaluator reads it: grant rows naming
- * the agent, bound to the connection that wins injection. */
+ * the vault's profile, bound to the connection that wins injection. */
 const defaultStack = (provider: string): NewRule[] =>
   compileConnectionStack(
     "Grant: a · c",
@@ -275,7 +276,7 @@ const defaultStack = (provider: string): NewRule[] =>
     isDefault: false,
     source: "grant",
     name: rule.name,
-    identities: [{ type: "agent", id: AGENT }],
+    identities: [{ type: "profile", id: PROFILE }],
     targets: [
       {
         kind: "connection",
@@ -330,6 +331,7 @@ describe("default Other reads: opt-in per audited catalog", () => {
       path: read.path,
       method: "GET",
       agentId: AGENT,
+      profileId: PROFILE,
       hasInjections: true,
       isLlmHost: false,
       winningConnectionId: CONNECTION,

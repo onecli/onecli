@@ -1,27 +1,25 @@
 //! The borrowed signing key of a shared GitHub App connection against REAL
-//! PostgreSQL: `db::find_source_connection_credentials` lends the source's
-//! credentials only to a connection built on it in the same organization,
-//! only while the source is a connected original, and never across an
-//! organization boundary, however the link arose.
+//! PostgreSQL: `db::find_source_connection_credentials_in_vault` lends the
+//! source's credentials only to a connection built on it in the same vault.
 //!
 //! Gated on `GATEWAY_TEST_DATABASE_URL` like the other gateway DB tests:
 //!
 //!   GATEWAY_TEST_DATABASE_URL=postgres://… cargo test -p proxy shared_github_source_pg
 
-use db::find_source_connection_credentials;
+use db::find_source_connection_credentials_in_vault;
 use sqlx::PgPool;
 
 use crate::test_support::{org, test_pool, workspace};
 
-const P: &str = "gwshr-";
-
-async fn reset(pool: &PgPool) {
-    let like = format!("{P}%");
+/// Drop every row under `prefix`. Each test owns its prefix, so tests that
+/// run at once never wipe one another's rows.
+async fn reset_prefix(pool: &PgPool, prefix: &str) {
+    let like = format!("{prefix}%");
     for sql in [
         // Derived rows first: they reference their source.
         "DELETE FROM app_connections WHERE id LIKE $1 AND source_connection_id IS NOT NULL",
         "DELETE FROM app_connections WHERE id LIKE $1",
-        "DELETE FROM workspaces WHERE id LIKE $1",
+        "DELETE FROM vaults WHERE id LIKE $1",
         "DELETE FROM organizations WHERE id LIKE $1",
     ] {
         sqlx::query(sql).bind(&like).execute(pool).await.unwrap();
@@ -40,7 +38,7 @@ async fn connection(
 ) {
     sqlx::query(
         "INSERT INTO app_connections
-           (id, scope, workspace_id, organization_id, provider, status, credentials, source_connection_id, updated_at)
+           (id, scope, vault_id, organization_id, provider, status, credentials, source_connection_id, updated_at)
          VALUES ($1, $2, $3, $4, 'github-app', $5, $6, $7, now())",
     )
     .bind(id)
@@ -55,110 +53,80 @@ async fn connection(
     .unwrap();
 }
 
+/// The vault-only fence: for an agent on its vault's
+/// profile, a source in the SAME vault lends its key.
 #[tokio::test]
-async fn shared_github_source_pg_lends_the_key_only_inside_the_org() {
+async fn shared_github_source_pg_in_vault_lends_from_the_same_vault() {
     let Some(pool) = test_pool().await else {
         return;
     };
-    reset(&pool).await;
-    let (org_a, org_b) = (format!("{P}org-a"), format!("{P}org-b"));
-    let (ws_a1, ws_a2, ws_b) = (format!("{P}ws-a1"), format!("{P}ws-a2"), format!("{P}ws-b"));
-    org(&pool, &org_a).await;
-    org(&pool, &org_b).await;
-    workspace(&pool, &ws_a1, &org_a).await;
-    workspace(&pool, &ws_a2, &org_a).await;
-    workspace(&pool, &ws_b, &org_b).await;
+    let p = "gwshv1-".to_string();
+    reset_prefix(&pool, &p).await;
+    let o = format!("{p}org");
+    let v = format!("{p}v");
+    org(&pool, &o).await;
+    workspace(&pool, &v, &o).await;
+    let source = format!("{p}src");
+    let derived = format!("{p}d");
+    connection(&pool, &source, Some(&v), None, None, "connected").await;
+    connection(&pool, &derived, Some(&v), None, Some(&source), "connected").await;
+    // The answer names the SOURCE row and its organization (the owner its
+    // key is sealed for), never the borrowing connection.
+    assert_eq!(
+        find_source_connection_credentials_in_vault(&pool, &derived)
+            .await
+            .unwrap(),
+        Some((source.clone(), o.clone(), format!("ciphertext-of-{source}")))
+    );
+    reset_prefix(&pool, &p).await;
+}
 
-    // Originals: one in a workspace of org A, one at org A's level.
-    let ws_source = format!("{P}src-ws");
-    let org_source = format!("{P}src-org");
-    connection(&pool, &ws_source, Some(&ws_a1), None, None, "connected").await;
-    connection(&pool, &org_source, None, Some(&org_a), None, "connected").await;
-
-    // Same org, other workspace, built on the workspace original: lent.
-    let same_org = format!("{P}d-same");
+/// The vault-only fence: another vault's source and an
+/// organization-level source lend nothing.
+#[tokio::test]
+async fn shared_github_source_pg_in_vault_refuses_another_vault_and_the_org() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let p = "gwshv2-".to_string();
+    reset_prefix(&pool, &p).await;
+    let o = format!("{p}org");
+    let (va, vb) = (format!("{p}va"), format!("{p}vb"));
+    org(&pool, &o).await;
+    workspace(&pool, &va, &o).await;
+    workspace(&pool, &vb, &o).await;
+    let other_vault = format!("{p}src-b");
+    let org_level = format!("{p}src-org");
+    connection(&pool, &other_vault, Some(&vb), None, None, "connected").await;
+    connection(&pool, &org_level, None, Some(&o), None, "connected").await;
+    let from_b = format!("{p}d-b");
+    let from_org = format!("{p}d-org");
     connection(
         &pool,
-        &same_org,
-        Some(&ws_a2),
+        &from_b,
+        Some(&va),
         None,
-        Some(&ws_source),
+        Some(&other_vault),
         "connected",
     )
     .await;
-    assert_eq!(
-        find_source_connection_credentials(&pool, &same_org)
-            .await
-            .unwrap()
-            .as_deref(),
-        Some(format!("ciphertext-of-{ws_source}").as_str())
-    );
-
-    // A workspace connection built on the org-level original: lent.
-    let from_org = format!("{P}d-org");
     connection(
         &pool,
         &from_org,
-        Some(&ws_a1),
+        Some(&va),
         None,
-        Some(&org_source),
+        Some(&org_level),
         "connected",
     )
     .await;
-    assert!(find_source_connection_credentials(&pool, &from_org)
-        .await
-        .unwrap()
-        .is_some());
-
-    // Planted cross-tenant link: a workspace of org B pointing at org A's
-    // installation. The API never builds one; the gateway must not honor it.
-    let foreign_ws = format!("{P}d-foreign-ws");
-    connection(
-        &pool,
-        &foreign_ws,
-        Some(&ws_b),
-        None,
-        Some(&ws_source),
-        "connected",
-    )
-    .await;
-    assert_eq!(
-        find_source_connection_credentials(&pool, &foreign_ws)
-            .await
-            .unwrap(),
-        None,
-        "a source in another organization must never lend its key"
-    );
-    let foreign_org = format!("{P}d-foreign-org");
-    connection(
-        &pool,
-        &foreign_org,
-        None,
-        Some(&org_b),
-        Some(&org_source),
-        "connected",
-    )
-    .await;
-    assert_eq!(
-        find_source_connection_credentials(&pool, &foreign_org)
-            .await
-            .unwrap(),
-        None,
-        "an org-level link across organizations must never lend a key"
-    );
-
-    // A disconnected source lends nothing.
-    sqlx::query("UPDATE app_connections SET status = 'disconnected' WHERE id = $1")
-        .bind(&ws_source)
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        find_source_connection_credentials(&pool, &same_org)
-            .await
-            .unwrap(),
-        None
-    );
-
-    reset(&pool).await;
+    for derived in [&from_b, &from_org] {
+        assert_eq!(
+            find_source_connection_credentials_in_vault(&pool, derived)
+                .await
+                .unwrap(),
+            None,
+            "{derived} borrows from outside its vault"
+        );
+    }
+    reset_prefix(&pool, &p).await;
 }

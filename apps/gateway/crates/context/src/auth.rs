@@ -7,21 +7,18 @@
 //!   key auth — a failed validation is a hard 401, never a fallthrough to
 //!   session auth (see `classify_bearer`). LIVENESS (the key's user still an
 //!   active member of the key's org) is re-checked in every edition; the ROLE
-//!   rechecks (org-key admin, workspace-key access binding) enforce on cloud and
-//!   on a licensed self-host — mirroring the Node API's role resolver, which
-//!   no-ops only for unlicensed non-RBAC deployments.
-//! - **Sessions**: only on the cloud edition with `COGNITO_USER_POOL_ID`
-//!   configured (`EDITION=cloud` AND a pool set), a Cognito JWT from the
-//!   `Authorization` header is validated via RS256 + JWKS — the mechanics live
-//!   in the licensed `ee::cognito` (hosted-platform plumbing), installed as
-//!   this module's [`SessionValidator`] by the composition root (`wiring`);
-//!   the edition-gated selection rule ([`use_cognito_sessions`]) stays here. Every other configuration validates the self-hosted
-//!   session cookie — a signed token backed by a `sessions` row, so signing out
-//!   or revoking takes effect here immediately. There is no third arm: a
-//!   request without a valid credential is anonymous.
+//!   rechecks (org-key admin, workspace-key access binding) run only where the
+//!   build installs a [`RoleCheck`].
+//! - **Sessions**: the build's [`SessionValidator`] when one is installed;
+//!   otherwise the self-hosted session cookie, a signed token backed by a
+//!   `sessions` row, so signing out or revoking takes effect here immediately.
+//!   There is no third arm: a request without a valid credential is anonymous.
 //! - **Workspace resolution**: the cloud edition is multi-workspace and requires a
 //!   validated `X-Workspace-Id` (the web sets it from the URL) — never a silent
 //!   default. The onprem edition falls back to the caller's default workspace.
+//!   Either way a session reaches a workspace only through the same two checks
+//!   a workspace key passes: LIVENESS always, and the ROLE check where the
+//!   build installs one.
 
 use std::sync::OnceLock;
 
@@ -35,14 +32,14 @@ use ring::hmac;
 use sqlx::PgPool;
 use tracing::warn;
 
+use crate::credentials::{self, CredentialHasher, Family, PepperMatch};
 use crate::GatewayState;
-use common::edition::{edition, Edition};
 
 // ── AuthError ────────────────────────────────────────────────────────────
 
 /// Authentication error — always returns 401 Unauthorized. The payload is
-/// `pub(crate)` so the licensed Cognito plumbing (`ee::cognito`)
-/// constructs the same error shape as the shared arms.
+/// public so an installed [`SessionValidator`] constructs the same error
+/// shape as the shared arms.
 #[derive(Debug)]
 pub struct AuthError(pub String);
 
@@ -72,30 +69,12 @@ fn better_auth_secret() -> Option<&'static str> {
         .as_deref()
 }
 
-/// Whether the key ROLE rechecks (org-key admin/owner, workspace-key
-/// admin-or-binding) are enforced. RBAC is enforced on cloud and on a
-/// LICENSED self-host (#66); the Node API's role resolver mirrors exactly
-/// that (it is wired on cloud and on entitled onprem), and the gateway must
-/// gate identically or a key would work through the web API and fail at the
-/// gateway — or the reverse.
-///
-/// This gates ONLY the role layer. LIVENESS — the key's user still being an
-/// ACTIVE member of the key's org ([`db::user_is_active_org_member`] for org
-/// keys, [`db::user_can_access_workspace`] for workspace keys) — is unconditional
-/// and checked in every edition, entitled or not.
-pub fn enforce_key_rechecks(edition: Edition, entitled: bool) -> bool {
-    edition == Edition::Cloud || entitled
-}
-
-/// The licensed ROLE-recheck seam (#66). The RBAC queries live in `ee::rbac`;
-/// the composition root installs this resolver at startup when
-/// [`enforce_key_rechecks`] selects enforcement (cloud, or a licensed
-/// self-host). This module never names the licensed code; with no resolver
-/// installed the role layer stands down — exactly the unlicensed-onprem
-/// behavior (every active member of the org is trusted). LIVENESS stays
-/// unconditional either way.
+/// The role-recheck seam. The composition root installs a resolver when the
+/// build carries one; with none installed the role layer stands down (every
+/// active member of the org is trusted). LIVENESS stays unconditional either
+/// way.
 #[async_trait::async_trait]
-pub trait RoleResolver: Send + Sync {
+pub trait RoleCheck: Send + Sync {
     /// Whether the user still holds admin/owner in the org.
     async fn user_is_org_admin(
         &self,
@@ -104,48 +83,132 @@ pub trait RoleResolver: Send + Sync {
         organization_id: &str,
     ) -> anyhow::Result<bool>;
     /// Whether the user still holds per-workspace access (org admin/owner or
-    /// a WorkspaceAccess binding, direct or via a group).
+    /// a grant on the workspace, direct or via a group).
     async fn user_can_manage_workspace(
         &self,
         pool: &PgPool,
         user_id: &str,
         workspace_id: &str,
     ) -> anyhow::Result<bool>;
+    /// The workspace a session gets when its request names none: one the
+    /// user holds per-workspace access to, or `None`.
+    ///
+    /// The pick is the twin of `findUsableDefaultWorkspace`
+    /// (`packages/api/src/services/default-workspace.ts`), so the API and the
+    /// gateway put the same person in the same workspace: in the organization
+    /// of their oldest active membership, the oldest workspace they created
+    /// when they may use it, otherwise the oldest one they may use. A user
+    /// who created none gets none. Oldest is `created_at`, then `id`.
+    async fn default_workspace_for_user(
+        &self,
+        pool: &PgPool,
+        user_id: &str,
+    ) -> anyhow::Result<Option<String>>;
 }
 
-static ROLE_RESOLVER: OnceLock<Box<dyn RoleResolver>> = OnceLock::new();
+/// The installed role check, as every use below names it.
+type Roles = dyn RoleCheck;
+
+static ROLE_RESOLVER: OnceLock<Box<Roles>> = OnceLock::new();
+
+/// The installed resolver, if the build carries one.
+fn role_resolver() -> Option<&'static Roles> {
+    ROLE_RESOLVER.get().map(|resolver| &**resolver)
+}
+
+/// The ROLE check for a workspace a request names. With no resolver the role
+/// layer stands down and every active member passes (the flat team).
+/// LIVENESS is the caller's: this never replaces `user_can_access_workspace`.
+async fn role_allows_workspace(
+    resolver: Option<&Roles>,
+    pool: &PgPool,
+    user_id: &str,
+    workspace_id: &str,
+) -> anyhow::Result<bool> {
+    match resolver {
+        Some(resolver) => {
+            resolver
+                .user_can_manage_workspace(pool, user_id, workspace_id)
+                .await
+        }
+        None => Ok(true),
+    }
+}
+
+/// The workspace of a session request that names none (onprem only).
+///
+/// With a resolver it is the resolver's pick, and the check a named workspace
+/// passes is then asked about that pick and has the last word: a pick it
+/// refuses is no workspace. So leaving the header out reaches nothing the
+/// header would refuse, even if the two readings of the rule ever drift.
+/// With none it is the organization's oldest workspace, as it has always
+/// been on a flat team.
+async fn default_session_workspace(
+    resolver: Option<&Roles>,
+    pool: &PgPool,
+    user_id: &str,
+) -> anyhow::Result<Option<String>> {
+    let Some(resolver) = resolver else {
+        return db::find_default_workspace_id_by_user(pool, user_id).await;
+    };
+    let Some(picked) = resolver.default_workspace_for_user(pool, user_id).await? else {
+        return Ok(None);
+    };
+    if role_allows_workspace(Some(resolver), pool, user_id, &picked).await? {
+        return Ok(Some(picked));
+    }
+    warn!(user_id = %user_id, workspace_id = %picked, "auth: the default pick was refused by the check");
+    Ok(None)
+}
 
 /// Install the role resolver. Called once at startup by the composition root;
 /// a second call is a startup-order bug and panics.
-pub fn install_role_resolver(resolver: Box<dyn RoleResolver>) {
+pub fn install_role_resolver(resolver: Box<Roles>) {
     if ROLE_RESOLVER.set(resolver).is_err() {
         panic!("role resolver installed twice");
     }
 }
 
+static WORKSPACE_FALLBACK: OnceLock<bool> = OnceLock::new();
+
+/// Install whether a session request without a workspace header falls back
+/// to the caller's default workspace. Called once at startup by the
+/// composition root; a second call is a startup-order bug and panics.
+pub fn install_default_workspace_fallback(fallback: bool) {
+    if WORKSPACE_FALLBACK.set(fallback).is_err() {
+        panic!("default workspace fallback installed twice");
+    }
+}
+
+/// The installed answer. Nothing installed fails closed: the header is
+/// required.
+fn default_workspace_fallback() -> bool {
+    WORKSPACE_FALLBACK.get().copied().unwrap_or(false)
+}
+
 /// How a session request's workspace is resolved when no validated
-/// `X-Workspace-Id` header is present. Cloud is multi-workspace and REFUSES —
-/// never a silent default; onprem falls back to the caller's default workspace
-/// (org → first workspace). Takes `Edition` as a parameter so both arms are
-/// table-tested; `edition()` is read only at the call site.
+/// `X-Workspace-Id` header is present: the caller's default workspace
+/// (org, then first workspace) when the build allows the fallback, else a
+/// refusal, never a silent default. Takes the answer as a parameter so
+/// both arms are table-tested; the hook is read only at the call site.
 #[derive(Debug, PartialEq, Eq)]
 enum SessionWorkspaceResolution {
-    /// The validated header workspace wins, in every edition.
+    /// The validated header workspace wins, always.
     Workspace(String),
-    /// Cloud, header absent: 401 — the web always names the workspace.
+    /// No fallback, header absent: 401. The web always names the workspace.
     RequireHeader,
-    /// Onprem, header absent: resolve the caller's default workspace.
+    /// Fallback allowed, header absent: resolve the caller's default workspace.
     DefaultFallback,
 }
 
 fn session_workspace_resolution(
     header_workspace: Option<String>,
-    edition: Edition,
+    fallback: bool,
 ) -> SessionWorkspaceResolution {
-    match (header_workspace, edition) {
+    match (header_workspace, fallback) {
         (Some(id), _) => SessionWorkspaceResolution::Workspace(id),
-        (None, Edition::Cloud) => SessionWorkspaceResolution::RequireHeader,
-        (None, Edition::Onprem) => SessionWorkspaceResolution::DefaultFallback,
+        (None, false) => SessionWorkspaceResolution::RequireHeader,
+        (None, true) => SessionWorkspaceResolution::DefaultFallback,
     }
 }
 
@@ -199,8 +262,8 @@ impl FromRequestParts<GatewayState> for AuthUser {
         // An `oc_` bearer COMMITS the request to API-key auth: a failed
         // validation is a hard 401, never a session fallthrough (see
         // `classify_bearer`).
-        if let BearerDisposition::ApiKey(token) = classify_bearer(bearer_token(&parts.headers)) {
-            let auth = validate_api_key(pool, token, &parts.headers).await?;
+        if let Some(auth) = key_auth(pool, &state.policy_engine.credentials, &parts.headers).await?
+        {
             // An org key must name its workspace explicitly on workspace routes —
             // in every edition (there is no meaningful default inside an org).
             // The key itself is VALID here; the missing workspace gets its own
@@ -223,30 +286,31 @@ impl FromRequestParts<GatewayState> for AuthUser {
         let session = validate_session(pool, &parts.headers).await?;
 
         // A validated X-Workspace-Id always wins; the header-less decision is the
-        // edition branch (see `session_workspace_resolution`).
+        // build's answer (see `session_workspace_resolution`).
         let header_workspace =
             optional_workspace_header(&parts.headers, &session.user_id, pool).await?;
-        let workspace_id = match session_workspace_resolution(header_workspace, edition()) {
-            SessionWorkspaceResolution::Workspace(id) => id,
-            SessionWorkspaceResolution::RequireHeader => {
-                warn!(user_id = %session.user_id, "auth: X-Workspace-Id header is required");
-                return Err(AuthError(
-                    "X-Workspace-Id (formerly X-Project-Id) header is required".to_string(),
-                ));
-            }
-            SessionWorkspaceResolution::DefaultFallback => {
-                db::find_default_workspace_id_by_user(pool, &session.user_id)
-                    .await
-                    .map_err(|e| {
-                        warn!(error = %e, "auth: failed to resolve workspace");
-                        AuthError("internal error".to_string())
-                    })?
-                    .ok_or_else(|| {
-                        warn!(user_id = %session.user_id, "auth: no workspace found for user");
-                        AuthError("no workspace found".to_string())
-                    })?
-            }
-        };
+        let workspace_id =
+            match session_workspace_resolution(header_workspace, default_workspace_fallback()) {
+                SessionWorkspaceResolution::Workspace(id) => id,
+                SessionWorkspaceResolution::RequireHeader => {
+                    warn!(user_id = %session.user_id, "auth: X-Workspace-Id header is required");
+                    return Err(AuthError(
+                        "X-Workspace-Id (formerly X-Project-Id) header is required".to_string(),
+                    ));
+                }
+                SessionWorkspaceResolution::DefaultFallback => {
+                    default_session_workspace(role_resolver(), pool, &session.user_id)
+                        .await
+                        .map_err(|e| {
+                            warn!(error = %e, "auth: failed to resolve workspace");
+                            AuthError("internal error".to_string())
+                        })?
+                        .ok_or_else(|| {
+                            warn!(user_id = %session.user_id, "auth: no workspace found for user");
+                            AuthError("no workspace found".to_string())
+                        })?
+                }
+            };
 
         Ok(Self {
             user_id: session.user_id,
@@ -267,6 +331,10 @@ pub struct OrgAuthUser {
     #[allow(dead_code)]
     pub workspace_id: Option<String>,
     pub organization_id: Option<String>,
+    /// Whether the caller proved itself with a workspace key (`oc_`), which
+    /// reaches one workspace and never an organization route. Typed, so no
+    /// reader has to parse `auth_method`.
+    pub workspace_key: bool,
     pub auth_method: String,
 }
 
@@ -293,11 +361,12 @@ impl FromRequestParts<GatewayState> for OrgAuthUser {
         // An `oc_` bearer COMMITS the request to API-key auth: a failed
         // validation is a hard 401, never a session fallthrough (see
         // `classify_bearer`).
-        if let BearerDisposition::ApiKey(token) = classify_bearer(bearer_token(&parts.headers)) {
-            let auth = validate_api_key(pool, token, &parts.headers).await?;
+        if let Some(auth) = key_auth(pool, &state.policy_engine.credentials, &parts.headers).await?
+        {
             return Ok(Self {
                 user_id: auth.user_id,
                 workspace_id: auth.workspace_id,
+                workspace_key: auth.organization_id.is_none(),
                 organization_id: auth.organization_id,
                 auth_method: auth.auth_method,
             });
@@ -317,6 +386,7 @@ impl FromRequestParts<GatewayState> for OrgAuthUser {
             user_id: session.user_id,
             workspace_id,
             organization_id: None,
+            workspace_key: false,
             auth_method: session.auth_method.to_string(),
         })
     }
@@ -360,6 +430,25 @@ async fn optional_workspace_header(
         return Err(AuthError("workspace not found".to_string()));
     }
 
+    // ROLE, where a resolver is installed: the same per-workspace check a
+    // workspace key passes in `validate_api_key`. Without it any member of the
+    // organization could name any of its workspaces here. The answer is the
+    // one above, so a refusal tells nothing about which check failed.
+    let permitted = role_allows_workspace(role_resolver(), pool, user_id, workspace_id)
+        .await
+        .map_err(|e| {
+            warn!(error = %e, "auth: workspace access check failed");
+            AuthError("internal error".to_string())
+        })?;
+    if !permitted {
+        warn!(
+            user_id = %user_id,
+            workspace_id = %workspace_id,
+            "auth: user has no access to the workspace"
+        );
+        return Err(AuthError("workspace not found".to_string()));
+    }
+
     Ok(Some(workspace_id.to_string()))
 }
 
@@ -393,19 +482,61 @@ fn invalid_api_key() -> AuthError {
 /// is unconditional.) Session auth runs only when no `oc_` bearer is present.
 #[derive(Debug, PartialEq, Eq)]
 enum BearerDisposition<'a> {
-    /// `Authorization: Bearer oc_…` — commit to API-key validation.
+    /// `Authorization: Bearer oc_…` of an old key's family: commit to
+    /// API-key validation.
     ApiKey(&'a str),
-    /// No bearer token, or a non-`oc_` bearer (e.g. a Cognito JWT) — proceed
+    /// An `oc_` bearer of a family these routes never accept: an
+    /// agent's credential, a connect token, a managing key. A hard 401 with
+    /// NO lookup of any kind, and never session auth.
+    Refused(Family),
+    /// No bearer token, or a non-`oc_` bearer (e.g. a JWT): proceed
     /// to session auth.
     Session,
 }
 
 /// Classify the (already extracted) bearer token. See [`BearerDisposition`]
-/// for the commit rule this encodes.
+/// for the commit rule this encodes. The family comes from the prefix alone,
+/// so the refusal needs no database.
 fn classify_bearer(token: Option<&str>) -> BearerDisposition<'_> {
-    match token {
-        Some(t) if t.starts_with("oc_") => BearerDisposition::ApiKey(t),
-        _ => BearerDisposition::Session,
+    let Some(token) = token.filter(|t| t.starts_with("oc_")) else {
+        return BearerDisposition::Session;
+    };
+    match Family::of(token) {
+        // An agent's credential reaches the proxy only. A connect token
+        // makes one agent, at the API. A managing key manages, at the API:
+        // this gateway refuses it on every route.
+        family @ (Family::Agent | Family::Connect | Family::Key) => {
+            BearerDisposition::Refused(family)
+        }
+        _ => BearerDisposition::ApiKey(token),
+    }
+}
+
+/// The refusal of a family these routes never accept. The same 401 body as
+/// any other bad key. The log names the family, never the token.
+fn refuse_family(family: Family) -> AuthError {
+    warn!(
+        family = family.as_str(),
+        "api key auth: this kind of credential is not accepted here"
+    );
+    invalid_api_key()
+}
+
+/// The key half of both extractors, so they can never differ on it.
+/// `Ok(None)`: no `oc_` bearer, go on to session auth. `Err`: a hard 401.
+/// A family these routes never accept is refused HERE, before the pool is
+/// touched.
+async fn key_auth(
+    pool: &PgPool,
+    hasher: &CredentialHasher,
+    headers: &HeaderMap,
+) -> Result<Option<ApiKeyAuth>, AuthError> {
+    match classify_bearer(bearer_token(headers)) {
+        BearerDisposition::Session => Ok(None),
+        BearerDisposition::Refused(family) => Err(refuse_family(family)),
+        BearerDisposition::ApiKey(token) => validate_api_key(pool, hasher, token, headers)
+            .await
+            .map(Some),
     }
 }
 
@@ -414,7 +545,129 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     extract_bearer_token(headers).ok()
 }
 
-/// Validate an `oc_` API key (workspace or org-scoped).
+/// What an old key reaches, once its row is found.
+enum KeyScope {
+    /// An `oc_org_` key: its organization.
+    Organization(String),
+    /// An `oc_` key: its one workspace.
+    Workspace(String),
+}
+
+/// An old key's row.
+struct FoundKey {
+    user_id: String,
+    scope: KeyScope,
+    /// What a log line may say about the key: its row's id. Never any part
+    /// of the key.
+    row_id: String,
+}
+
+impl FoundKey {
+    /// The `auth_method` label. The part before the `:` is the family, and
+    /// nothing after it is ever a piece of the key.
+    fn auth_method(&self) -> String {
+        let family = match self.scope {
+            KeyScope::Organization(_) => "org_api_key",
+            KeyScope::Workspace(_) => "api_key",
+        };
+        format!("{family}:{}", self.row_id)
+    }
+}
+
+/// Find an old key's row: a `managing_keys` row that holds only the key's
+/// hash, found by the HMAC of the whole token. No key is stored as it is,
+/// so there is no other place to look.
+///
+/// A row that is revoked or expired is REFUSED here, and so is a token with
+/// no row. A gateway with no pepper finds no row, so every old key is
+/// refused: there is no other way in.
+async fn find_old_key(
+    pool: &PgPool,
+    hasher: &CredentialHasher,
+    token: &str,
+) -> Result<FoundKey, AuthError> {
+    let org_shape = token.starts_with("oc_org_");
+
+    if credentials::is_old_key_shape(token) && hasher.can_hash() {
+        let candidates = hasher.hash_candidates(token);
+        let row = db::find_managing_key_by_hash(pool, &candidates)
+            .await
+            .map_err(|e| {
+                warn!(error = %e, "api key auth: db error");
+                invalid_api_key()
+            })?;
+        if let Some(row) = row {
+            // The lookup was by hash already. Compared again in constant
+            // time, so the answer never rests on the index alone.
+            let Some(matched) = hasher.matches(token, &row.secret_hash) else {
+                warn!(key_id = %row.id, "api key auth: stored hash does not match");
+                return Err(invalid_api_key());
+            };
+            if row.revoked {
+                warn!(key_id = %row.id, "api key auth: key is revoked");
+                return Err(invalid_api_key());
+            }
+            if credentials::is_expired(row.expires_at_ms, credentials::now_ms()) {
+                warn!(key_id = %row.id, "api key auth: key is expired");
+                return Err(invalid_api_key());
+            }
+            let scope = if org_shape {
+                KeyScope::Organization(row.organization_id.clone())
+            } else {
+                // A moved `oc_` key reaches the one workspace it reached
+                // before, and only while that workspace is in the key's
+                // own organization.
+                let Some(workspace_id) = row.legacy_workspace_id.clone() else {
+                    warn!(key_id = %row.id, "api key auth: moved key names no workspace");
+                    return Err(invalid_api_key());
+                };
+                let in_org = db::verify_workspace_in_org(pool, &workspace_id, &row.organization_id)
+                    .await
+                    .map_err(|e| {
+                        warn!(error = %e, "api key auth: workspace verification failed");
+                        invalid_api_key()
+                    })?;
+                if !in_org {
+                    warn!(
+                        key_id = %row.id,
+                        workspace_id = %workspace_id,
+                        "api key auth: moved key's workspace is not in its organization"
+                    );
+                    return Err(invalid_api_key());
+                }
+                KeyScope::Workspace(workspace_id)
+            };
+            if matched == PepperMatch::Old {
+                if let Some(current) = hasher.hash(token) {
+                    let (pool, id, old) = (pool.clone(), row.id.clone(), row.secret_hash.clone());
+                    tokio::spawn(async move {
+                        if let Err(e) = db::rehash_managing_key(&pool, &id, &old, &current).await {
+                            warn!(key_id = %id, error = %e, "could not rehash key");
+                        }
+                    });
+                }
+            }
+            return Ok(FoundKey {
+                user_id: row.user_id,
+                scope,
+                row_id: row.id,
+            });
+        }
+    }
+
+    // No row answers to this token: it is not the old shape, this gateway
+    // has no pepper to hash it with, or no key with this hash is stored.
+    if org_shape {
+        warn!("org api key auth: unknown key");
+    } else {
+        warn!("api key auth: unknown key");
+    }
+    Err(invalid_api_key())
+}
+
+/// Validate an old `oc_` API key (workspace or org-scoped), found by its
+/// hashed row ([`find_old_key`]). The liveness and role checks
+/// are the same for both.
 ///
 /// Runs only once `classify_bearer` has committed the request to key auth:
 /// every failure returns the hard `invalid API key` 401 and never falls
@@ -424,27 +677,22 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 /// absent), returns `Ok` with `workspace_id: None` — a VALID key with a missing
 /// workspace; the caller decides whether that is an error (`AuthUser` requires a
 /// workspace, `OrgAuthUser` does not). The role rechecks run only where a
-/// resolver is installed — the composition root installs one exactly where
-/// [`enforce_key_rechecks`] says so (cloud, or a licensed self-host).
+/// resolver is installed (see [`install_role_resolver`]).
 async fn validate_api_key(
     pool: &PgPool,
+    hasher: &CredentialHasher,
     token: &str,
     headers: &HeaderMap,
 ) -> Result<ApiKeyAuth, AuthError> {
-    let prefix = token.get(..12).unwrap_or(token);
+    let found = find_old_key(pool, hasher, token).await?;
+    let auth_method = found.auth_method();
 
     // Org key (oc_org_*)
-    if token.starts_with("oc_org_") {
-        let org_key = db::find_org_api_key(pool, token)
-            .await
-            .map_err(|e| {
-                warn!(error = %e, "org api key auth: db error");
-                invalid_api_key()
-            })?
-            .ok_or_else(|| {
-                warn!("org api key auth: unknown key");
-                invalid_api_key()
-            })?;
+    if let KeyScope::Organization(organization_id) = &found.scope {
+        let org_key = db::OrgApiKeyRow {
+            user_id: found.user_id.clone(),
+            organization_id: organization_id.clone(),
+        };
 
         // LIVENESS — every edition: the key authenticates only while its user
         // is still an ACTIVE member of the key's org, so suspension or removal
@@ -465,11 +713,10 @@ async fn validate_api_key(
             return Err(invalid_api_key());
         }
 
-        // ROLE — cloud + licensed onprem (#66): org keys are an admin
+        // ROLE, where a resolver is installed: org keys are an admin
         // capability, so re-check the user still holds admin/owner in the org
-        // and the key stops working after a demotion. Unlicensed onprem
-        // enforces no roles (every active member of the org is trusted) — the
-        // composition root installs no resolver there.
+        // and the key stops working after a demotion. Without one, every
+        // active member of the org is trusted.
         if let Some(resolver) = ROLE_RESOLVER.get() {
             let is_admin = resolver
                 .user_is_org_admin(pool, &org_key.user_id, &org_key.organization_id)
@@ -499,7 +746,7 @@ async fn validate_api_key(
             .or_else(|| common::compat::legacy_workspace_header(headers));
 
         if let Some(workspace_id) = header_workspace_id {
-            let valid = db::verify_workspace_in_org(pool, workspace_id, &org_key.organization_id)
+            let in_org = db::verify_workspace_in_org(pool, workspace_id, &org_key.organization_id)
                 .await
                 .map_err(|e| {
                     warn!(
@@ -508,12 +755,24 @@ async fn validate_api_key(
                     );
                     invalid_api_key()
                 })?;
+            // An org key acts as its person, so it never reaches another
+            // person's personal vault. The same one answer as any refusal.
+            let usable = in_org
+                && db::user_can_access_workspace(pool, &org_key.user_id, workspace_id)
+                    .await
+                    .map_err(|e| {
+                        warn!(
+                            error = %e,
+                            "org api key auth: workspace verification failed"
+                        );
+                        invalid_api_key()
+                    })?;
 
-            if !valid {
+            if !usable {
                 warn!(
                     org_id = %org_key.organization_id,
                     workspace_id = %workspace_id,
-                    "org api key auth: workspace does not belong to organization"
+                    "org api key auth: workspace is not one this key may use"
                 );
                 return Err(invalid_api_key());
             }
@@ -522,7 +781,7 @@ async fn validate_api_key(
                 user_id: org_key.user_id,
                 workspace_id: Some(workspace_id.to_string()),
                 organization_id: Some(org_key.organization_id),
-                auth_method: format!("org_api_key:{prefix}"),
+                auth_method,
             });
         }
 
@@ -533,21 +792,18 @@ async fn validate_api_key(
             user_id: org_key.user_id,
             workspace_id: None,
             organization_id: Some(org_key.organization_id),
-            auth_method: format!("org_api_key:{prefix}"),
+            auth_method,
         });
     }
 
     // Workspace key (oc_*)
-    let api_key = db::find_api_key(pool, token)
-        .await
-        .map_err(|e| {
-            warn!(error = %e, "api key auth: db error");
-            invalid_api_key()
-        })?
-        .ok_or_else(|| {
-            warn!("api key auth: unknown key");
-            invalid_api_key()
-        })?;
+    let KeyScope::Workspace(workspace_id) = found.scope else {
+        return Err(invalid_api_key());
+    };
+    let api_key = db::ApiKeyRow {
+        user_id: found.user_id,
+        workspace_id,
+    };
 
     // LIVENESS — every edition: the key authenticates only while its user is
     // still an ACTIVE member of the workspace's org, so suspension or removal
@@ -567,11 +823,10 @@ async fn validate_api_key(
         return Err(invalid_api_key());
     }
 
-    // ROLE — cloud + licensed onprem (#66): the user must still hold per-workspace access — an
-    // org admin/owner, or a WorkspaceAccess binding (direct or via a group).
-    // Closes the gap where a key keeps working after the user is demoted or
-    // the workspace is unshared. Mirrors the web's `canAccessWorkspaceAsUser`,
-    // which no-ops for non-RBAC editions (no resolver installed).
+    // ROLE, where a resolver is installed: the user must still hold
+    // per-workspace access. Closes the gap where a key keeps working after
+    // the user is demoted or the workspace is unshared. Mirrors the web's
+    // `canAccessWorkspaceAsUser`, which no-ops where no resolver is wired.
     if let Some(resolver) = ROLE_RESOLVER.get() {
         let can_access = resolver
             .user_can_manage_workspace(pool, &api_key.user_id, &api_key.workspace_id)
@@ -594,7 +849,7 @@ async fn validate_api_key(
         user_id: api_key.user_id,
         workspace_id: Some(api_key.workspace_id),
         organization_id: None,
-        auth_method: format!("api_key:{prefix}"),
+        auth_method,
     })
 }
 
@@ -607,22 +862,8 @@ struct SessionAuth {
     auth_method: &'static str,
 }
 
-/// Whether browser sessions are validated as Cognito JWTs: only on the cloud
-/// edition with a pool configured. A self-hosted box whose env carries a pool
-/// id (e.g. a shared dev `.env`) must still validate the session cookie —
-/// auth mode must never switch on env residue. Takes `Edition` as a parameter
-/// so both arms are table-tested; `edition()` and the pool presence are read
-/// only at the call site (`wiring`, which installs the validator when this
-/// returns true).
-pub fn use_cognito_sessions(edition: Edition, pool_configured: bool) -> bool {
-    edition == Edition::Cloud && pool_configured
-}
-
-/// The cloud session-validation seam. The licensed Cognito validator
-/// (`ee::cognito`) implements this, and the composition root installs it at
-/// startup when [`use_cognito_sessions`] selects it. This module never names
-/// the licensed type; without an installed validator the self-hosted session
-/// cookie arm serves.
+/// The session-check seam. The composition root installs one when the build
+/// carries one; without it the self-hosted session cookie arm serves.
 #[async_trait::async_trait]
 pub trait SessionValidator: Send + Sync {
     /// Validate the request's session credential, returning the user ID.
@@ -633,7 +874,7 @@ pub trait SessionValidator: Send + Sync {
 
 static SESSION_VALIDATOR: OnceLock<Box<dyn SessionValidator>> = OnceLock::new();
 
-/// Install the cloud session validator. Called once at startup by the
+/// Install the session validator. Called once at startup by the
 /// composition root; a second call is a startup-order bug and panics.
 pub fn install_session_validator(validator: Box<dyn SessionValidator>) {
     if SESSION_VALIDATOR.set(validator).is_err() {
@@ -641,8 +882,8 @@ pub fn install_session_validator(validator: Box<dyn SessionValidator>) {
     }
 }
 
-/// Validate an incoming browser request: the installed cloud validator
-/// (Cognito Bearer JWT) when present, otherwise the self-hosted session
+/// Validate an incoming browser request: the installed session validator
+/// when present, otherwise the self-hosted session
 /// cookie. There is no unauthenticated arm — a request without a valid
 /// credential is anonymous.
 async fn validate_session(pool: &PgPool, headers: &HeaderMap) -> Result<SessionAuth, AuthError> {
@@ -752,12 +993,141 @@ async fn validate_session_cookie(pool: &PgPool, headers: &HeaderMap) -> Result<S
     Ok(user.id)
 }
 
+// ── The API as a caller ──────────────────────────────────────────────────
+
+/// The header the API presents the shared secret in. The same name the
+/// gateway uses toward the API's own internal routes.
+pub const INTERNAL_SECRET_HEADER: &str = "x-gateway-secret";
+
+fn internal_secret() -> Option<&'static str> {
+    static SECRET: OnceLock<Option<String>> = OnceLock::new();
+    SECRET
+        .get_or_init(|| std::env::var("GATEWAY_INTERNAL_SECRET").ok())
+        .as_deref()
+}
+
+/// The shortest `GATEWAY_INTERNAL_SECRET` the door for the API accepts. A
+/// shorter one is treated as not set. Every tool that makes the secret makes
+/// one of 44 characters or more, so only a value typed by hand falls under it.
+pub const INTERNAL_SECRET_MIN_LENGTH: usize = 32;
+
+/// What the configured secret is good for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InternalSecretState {
+    /// Not set, or blank.
+    Unset,
+    /// Set, and shorter than [`INTERNAL_SECRET_MIN_LENGTH`].
+    TooShort,
+    /// Long enough to open the door.
+    Usable,
+}
+
+/// Judge a configured value. Whitespace around it does not count, and the
+/// length is counted as the API counts it (`String.length`), so the two sides
+/// agree on what "32 characters" means.
+pub fn internal_secret_state(configured: Option<&str>) -> InternalSecretState {
+    let value = configured.map(str::trim).unwrap_or_default();
+    if value.is_empty() {
+        InternalSecretState::Unset
+    } else if value.encode_utf16().count() < INTERNAL_SECRET_MIN_LENGTH {
+        InternalSecretState::TooShort
+    } else {
+        InternalSecretState::Usable
+    }
+}
+
+/// Say once, at start, that the door for the API is shut because the secret
+/// is too short. An operator who typed a short value must be able to see why
+/// a flush goes the slow way. Never the value or its length.
+pub fn warn_if_internal_secret_too_short() {
+    if let Some(line) = internal_secret_warning(internal_secret()) {
+        warn!("{line}");
+    }
+}
+
+fn internal_secret_warning(configured: Option<&str>) -> Option<String> {
+    (internal_secret_state(configured) == InternalSecretState::TooShort).then(|| {
+        format!(
+            "GATEWAY_INTERNAL_SECRET is shorter than {INTERNAL_SECRET_MIN_LENGTH} characters: \
+             the api cannot flush this gateway's cache through /internal/cache/invalidate \
+             until it is longer. Give the api and the gateway the same value. \
+             Generate one with: head -c 32 /dev/urandom | base64"
+        )
+    })
+}
+
+/// Whether `provided` is the shared secret. No secret configured, a blank
+/// one, or one shorter than [`INTERNAL_SECRET_MIN_LENGTH`] matches nothing:
+/// the door stays shut. The two values are compared as
+/// HMAC tags, so the compare takes the same time wherever they differ and
+/// whatever their lengths.
+fn is_internal_secret(expected: Option<&str>, provided: Option<&str>) -> bool {
+    let (Some(expected), Some(provided)) = (expected.map(str::trim), provided) else {
+        return false;
+    };
+    if internal_secret_state(Some(expected)) != InternalSecretState::Usable {
+        return false;
+    }
+    let key = hmac::Key::new(hmac::HMAC_SHA256, b"onecli/internal-caller");
+    let tag = hmac::sign(&key, expected.as_bytes());
+    hmac::verify(&key, provided.as_bytes(), tag.as_ref()).is_ok()
+}
+
+/// The API itself, proven by `GATEWAY_INTERNAL_SECRET` in
+/// [`INTERNAL_SECRET_HEADER`]. Not a person and not an agent: a route that
+/// takes this takes no key, no session and no agent token, and reads none.
+/// The secret proves the caller only. What it may act on comes from the
+/// request, which the API fills from a scope it already checked.
+pub struct InternalCaller;
+
+impl FromRequestParts<GatewayState> for InternalCaller {
+    type Rejection = AuthError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _state: &GatewayState,
+    ) -> Result<Self, Self::Rejection> {
+        let provided = parts
+            .headers
+            .get(INTERNAL_SECRET_HEADER)
+            .and_then(|value| value.to_str().ok());
+        if is_internal_secret(internal_secret(), provided) {
+            Ok(Self)
+        } else {
+            // Never the value, and not whether one was sent.
+            warn!("internal auth: refused");
+            Err(AuthError("unauthorized".to_string()))
+        }
+    }
+}
+
+/// Whether `user_id` may act on `workspace_id` right now, for a route the
+/// API calls in a person's name ([`InternalCaller`]).
+///
+/// The API's secret proves the API. It does not prove the person, so the
+/// gateway asks for itself on every call, with the two checks a workspace key
+/// passes in `validate_api_key`: LIVENESS (an active member of the
+/// workspace's organization) and then ROLE, where a resolver is installed.
+/// A removed or suspended member, a workspace of another organization and a
+/// workspace that does not exist all answer `false`. An error is the
+/// caller's to refuse: it is never a yes.
+pub async fn person_may_use_workspace(
+    pool: &PgPool,
+    user_id: &str,
+    workspace_id: &str,
+) -> anyhow::Result<bool> {
+    if !db::user_can_access_workspace(pool, user_id, workspace_id).await? {
+        return Ok(false);
+    }
+    role_allows_workspace(role_resolver(), pool, user_id, workspace_id).await
+}
+
 // ── Helpers ──────────────────────────────────────────────────────────────
 
 /// Extract the bearer token from the `Authorization` header.
 /// The `Bearer` scheme is case-insensitive per RFC 6750.
-/// `pub(crate)`: the licensed Cognito plumbing (`ee`'s `cognito`) reads
-/// the same header the shared arms do.
+/// Public: an installed session validator reads the same header the shared
+/// arms do.
 pub fn extract_bearer_token(headers: &HeaderMap) -> Result<&str, AuthError> {
     let auth_header = headers
         .get(hyper::header::AUTHORIZATION)
@@ -785,6 +1155,9 @@ fn parse_cookie<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod key_pg_tests;
 
 #[cfg(test)]
 mod tests {
@@ -939,50 +1312,38 @@ mod tests {
         assert!(extract_bearer_token(&headers).is_err());
     }
 
-    // The key rechecks are RBAC enforcement — cloud or a licensed self-host,
-    // mirroring the Node API's role resolver (which no-ops only for the
-    // unlicensed onprem edition).
-    // The header-less session arm is the auth module's second edition branch,
-    // both arms pinned: cloud refuses (multi-workspace, never a silent default);
-    // onprem falls back to the caller's default workspace. A validated header
-    // wins everywhere.
+    // The header-less session arm, both answers pinned: without the fallback
+    // it refuses (never a silent default); with it, the caller's default
+    // workspace. A validated header wins either way.
     #[test]
-    fn session_workspace_resolution_per_edition() {
+    fn session_workspace_resolution_per_answer() {
         assert_eq!(
-            session_workspace_resolution(Some("p1".into()), Edition::Cloud),
+            session_workspace_resolution(Some("p1".into()), false),
             SessionWorkspaceResolution::Workspace("p1".into())
         );
         assert_eq!(
-            session_workspace_resolution(Some("p1".into()), Edition::Onprem),
+            session_workspace_resolution(Some("p1".into()), true),
             SessionWorkspaceResolution::Workspace("p1".into())
         );
         assert_eq!(
-            session_workspace_resolution(None, Edition::Cloud),
+            session_workspace_resolution(None, false),
             SessionWorkspaceResolution::RequireHeader
         );
         assert_eq!(
-            session_workspace_resolution(None, Edition::Onprem),
+            session_workspace_resolution(None, true),
             SessionWorkspaceResolution::DefaultFallback
         );
     }
 
+    // Nothing installed: fail closed. This test process never installs the
+    // answer, so the read sees the unwired default.
     #[test]
-    fn key_rechecks_enforce_on_cloud_and_licensed_onprem() {
-        assert!(enforce_key_rechecks(Edition::Cloud, false));
-        assert!(enforce_key_rechecks(Edition::Cloud, true));
-        assert!(enforce_key_rechecks(Edition::Onprem, true));
-        assert!(!enforce_key_rechecks(Edition::Onprem, false));
-    }
-
-    // The session-validator selector is edition-gated, never config-presence:
-    // a self-hosted box whose env carries a pool id (a shared dev `.env`)
-    // must stay on the cookie arm. Only cloud with a pool routes to Cognito.
-    #[test]
-    fn cognito_sessions_only_on_cloud_with_pool() {
-        assert!(use_cognito_sessions(Edition::Cloud, true));
-        assert!(!use_cognito_sessions(Edition::Cloud, false));
-        assert!(!use_cognito_sessions(Edition::Onprem, true));
-        assert!(!use_cognito_sessions(Edition::Onprem, false));
+    fn unwired_fallback_requires_the_header() {
+        assert!(!default_workspace_fallback());
+        assert_eq!(
+            session_workspace_resolution(None, default_workspace_fallback()),
+            SessionWorkspaceResolution::RequireHeader
+        );
     }
 
     // ── Strict key commit semantics (`classify_bearer`) ──────────────────
@@ -1004,9 +1365,162 @@ mod tests {
         );
     }
 
+    /// The three new families are refused from the prefix alone.
+    /// Never key validation (no lookup), and never session auth.
+    #[test]
+    fn new_family_bearers_are_refused_not_validated_and_not_sessions() {
+        let body = "0".repeat(43);
+        for (token, family) in [
+            (format!("oc_agent_abcdefgh2345_{body}"), Family::Agent),
+            (format!("oc_connect_abcdefgh2345_{body}"), Family::Connect),
+            (format!("oc_key_abcdefgh2345_{body}"), Family::Key),
+            // By prefix, whatever follows it.
+            ("oc_agent_".to_string(), Family::Agent),
+            ("oc_connect_x".to_string(), Family::Connect),
+            ("oc_key_".to_string(), Family::Key),
+        ] {
+            assert_eq!(
+                classify_bearer(Some(&token)),
+                BearerDisposition::Refused(family),
+                "{}",
+                family.as_str()
+            );
+        }
+        // An old agent token (`aoc_`, `oat_`) is not an `oc_` bearer at all:
+        // session auth, where it fails as a bad session. It is never a key.
+        assert_eq!(classify_bearer(Some("aoc_abc")), BearerDisposition::Session);
+        assert_eq!(classify_bearer(Some("oat_abc")), BearerDisposition::Session);
+    }
+
+    /// The refusal is the same 401 body as any other bad key.
+    #[test]
+    fn a_refused_family_reads_like_any_invalid_key() {
+        for family in [Family::Agent, Family::Connect, Family::Key] {
+            assert_eq!(refuse_family(family).0, invalid_api_key().0);
+        }
+    }
+
+    /// The API's door: only the exact secret opens it, and no secret at all
+    /// opens nothing.
+    #[test]
+    fn only_the_exact_internal_secret_is_accepted() {
+        // Built here, exactly at the floor's length, and every near miss
+        // is made from it: no key-shaped literal sits in this file.
+        let built = "ab".repeat(INTERNAL_SECRET_MIN_LENGTH / 2);
+        let secret = built.as_str();
+        assert_eq!(secret.len(), INTERNAL_SECRET_MIN_LENGTH);
+        assert!(is_internal_secret(Some(secret), Some(secret)));
+        // What the env holds may carry whitespace a header cannot.
+        let padded = format!(" {secret}\n");
+        assert!(is_internal_secret(Some(&padded), Some(secret)));
+        let one_short = &secret[..secret.len() - 1];
+        let one_long = format!("{secret}g");
+        let other_case = format!("A{}", &secret[1..]);
+        let led_by_a_space = format!(" {secret}");
+        let as_a_bearer = format!("Bearer {secret}");
+        for provided in [
+            None,
+            Some(""),
+            Some(one_short),
+            Some(one_long.as_str()),
+            Some(other_case.as_str()),
+            Some(led_by_a_space.as_str()),
+            Some(as_a_bearer.as_str()),
+        ] {
+            assert!(!is_internal_secret(Some(secret), provided), "{provided:?}");
+        }
+        // Not configured, or blank: nothing matches, not even nothing.
+        for expected in [None, Some(""), Some("   "), Some("\n")] {
+            for provided in [None, Some(""), Some("   "), Some(secret)] {
+                assert!(
+                    !is_internal_secret(expected, provided),
+                    "{expected:?} {provided:?}"
+                );
+            }
+        }
+    }
+
+    /// The floor: a configured secret under 32 characters opens nothing,
+    /// not even for a caller who presents that exact value.
+    #[test]
+    fn a_secret_shorter_than_the_floor_keeps_the_door_shut() {
+        let short = "s".repeat(INTERNAL_SECRET_MIN_LENGTH - 1);
+        let enough = "s".repeat(INTERNAL_SECRET_MIN_LENGTH);
+        assert!(!is_internal_secret(Some(&short), Some(&short)));
+        assert!(is_internal_secret(Some(&enough), Some(&enough)));
+        // Whitespace around the configured value does not count toward it.
+        let padded = format!("  {short}  \n");
+        assert!(!is_internal_secret(Some(&padded), Some(&short)));
+        assert!(!is_internal_secret(Some(&padded), Some(padded.trim_end())));
+
+        assert_eq!(internal_secret_state(None), InternalSecretState::Unset);
+        assert_eq!(
+            internal_secret_state(Some(" \n")),
+            InternalSecretState::Unset
+        );
+        assert_eq!(
+            internal_secret_state(Some(&short)),
+            InternalSecretState::TooShort
+        );
+        assert_eq!(
+            internal_secret_state(Some(&padded)),
+            InternalSecretState::TooShort
+        );
+        assert_eq!(
+            internal_secret_state(Some(&enough)),
+            InternalSecretState::Usable
+        );
+        // Counted as the API counts it: this is 16 characters to Rust and
+        // 32 to `String.length`.
+        let wide = "\u{1F511}".repeat(16);
+        assert_eq!(
+            internal_secret_state(Some(&wide)),
+            InternalSecretState::Usable
+        );
+    }
+
+    /// The start warning: only for a value that is set and too short, and it
+    /// names the setting and the floor, never the value or its length.
+    #[test]
+    fn the_short_secret_warning_names_the_setting_and_never_the_value() {
+        let short = "hand-typed-secret-31-characters";
+        assert_eq!(short.len(), 31);
+        let line = internal_secret_warning(Some(short)).expect("a short secret warns");
+        assert!(line.contains("GATEWAY_INTERNAL_SECRET"), "{line}");
+        assert!(line.contains("shorter than 32 characters"), "{line}");
+        assert!(!line.contains(short), "{line}");
+        assert!(!line.contains("hand-typed"), "{line}");
+        assert!(!line.contains("31"), "{line}");
+        // Nothing to say when it is not set, or long enough.
+        assert_eq!(internal_secret_warning(None), None);
+        assert_eq!(internal_secret_warning(Some("   ")), None);
+        assert_eq!(
+            internal_secret_warning(Some("internal-secret-0123456789abcdef")),
+            None
+        );
+    }
+
+    /// What a log line may say about a key: its family and its row's id.
+    /// The reader of this label (the organization connection route) uses
+    /// the typed `workspace_key` field instead.
+    #[test]
+    fn the_auth_method_label_holds_a_family_and_a_row_id() {
+        let found = |scope, row_id: &str| FoundKey {
+            user_id: "u".to_string(),
+            scope,
+            row_id: row_id.to_string(),
+        };
+        let (ws, org) = (
+            || KeyScope::Workspace("w".to_string()),
+            || KeyScope::Organization("o".to_string()),
+        );
+        assert_eq!(found(ws(), "row-1").auth_method(), "api_key:row-1");
+        assert_eq!(found(org(), "row-2").auth_method(), "org_api_key:row-2");
+    }
+
     #[test]
     fn non_oc_bearer_goes_to_session_auth() {
-        // A Cognito JWT rides the same header — it must reach session auth.
+        // A JWT rides the same header, so it must reach session auth.
         assert_eq!(
             classify_bearer(Some("eyJhbGciOiJSUzI1NiJ9.x.y")),
             BearerDisposition::Session
@@ -1027,10 +1541,10 @@ mod tests {
     fn bearer_scheme_is_case_insensitive_for_key_commit() {
         for scheme in ["Bearer", "bearer", "BEARER"] {
             let mut headers = HeaderMap::new();
-            headers.insert("authorization", format!("{scheme} oc_key").parse().unwrap());
+            headers.insert("authorization", format!("{scheme} oc_abc").parse().unwrap());
             assert_eq!(
                 classify_bearer(bearer_token(&headers)),
-                BearerDisposition::ApiKey("oc_key")
+                BearerDisposition::ApiKey("oc_abc")
             );
         }
     }
@@ -1053,5 +1567,151 @@ mod tests {
     fn invalid_api_key_body_is_generic() {
         // Clients depend on this exact user-actionable body — pin it.
         assert_eq!(invalid_api_key().0, "invalid API key");
+    }
+
+    /// A resolver with fixed answers. `fail` makes both checks error.
+    struct FixedResolver {
+        allows: bool,
+        pick: Option<&'static str>,
+        fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl RoleCheck for FixedResolver {
+        async fn user_is_org_admin(&self, _: &PgPool, _: &str, _: &str) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        async fn user_can_manage_workspace(
+            &self,
+            _: &PgPool,
+            _: &str,
+            _: &str,
+        ) -> anyhow::Result<bool> {
+            if self.fail {
+                anyhow::bail!("resolver down");
+            }
+            Ok(self.allows)
+        }
+        async fn default_workspace_for_user(
+            &self,
+            _: &PgPool,
+            _: &str,
+        ) -> anyhow::Result<Option<String>> {
+            if self.fail {
+                anyhow::bail!("resolver down");
+            }
+            Ok(self.pick.map(str::to_string))
+        }
+    }
+
+    /// A pool that reaches no database: any query through it fails fast. A
+    /// resolver arm that answers without the database never touches it.
+    fn unreachable_pool() -> PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://unused:unused@127.0.0.1:9/unused")
+            .expect("lazy pool")
+    }
+
+    #[tokio::test]
+    async fn a_named_workspace_passes_the_role_check_only_when_the_resolver_allows_it() {
+        let pool = unreachable_pool();
+        let yes = FixedResolver {
+            allows: true,
+            pick: None,
+            fail: false,
+        };
+        let no = FixedResolver {
+            allows: false,
+            pick: None,
+            fail: false,
+        };
+        assert!(role_allows_workspace(Some(&yes), &pool, "u", "w")
+            .await
+            .unwrap());
+        // The refusal a member without access gets on a workspace they name.
+        assert!(!role_allows_workspace(Some(&no), &pool, "u", "w")
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_named_workspace_passes_when_no_resolver_is_installed() {
+        // The flat team: the role layer stands down, LIVENESS alone decides.
+        assert!(role_allows_workspace(None, &unreachable_pool(), "u", "w")
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_failing_role_check_is_an_error_never_a_pass() {
+        let down = FixedResolver {
+            allows: true,
+            pick: Some("w"),
+            fail: true,
+        };
+        let pool = unreachable_pool();
+        assert!(role_allows_workspace(Some(&down), &pool, "u", "w")
+            .await
+            .is_err());
+        assert!(default_session_workspace(Some(&down), &pool, "u")
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn the_fallback_is_the_resolvers_pick_when_one_is_installed() {
+        let pool = unreachable_pool();
+        let picks = FixedResolver {
+            allows: true,
+            pick: Some("usable"),
+            fail: false,
+        };
+        let none = FixedResolver {
+            allows: true,
+            pick: None,
+            fail: false,
+        };
+        assert_eq!(
+            default_session_workspace(Some(&picks), &pool, "u")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("usable")
+        );
+        // Nothing the user may use: no workspace, never the organization's oldest.
+        assert_eq!(
+            default_session_workspace(Some(&none), &pool, "u")
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn the_check_has_the_last_word_on_the_fallbacks_pick() {
+        // A pick the per-workspace check refuses is no workspace: the two
+        // readings of the rule cannot drift into a wider answer.
+        let drifted = FixedResolver {
+            allows: false,
+            pick: Some("not-usable"),
+            fail: false,
+        };
+        assert_eq!(
+            default_session_workspace(Some(&drifted), &unreachable_pool(), "u")
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn the_fallback_reads_the_database_when_no_resolver_is_installed() {
+        // With no resolver the answer is the organization's oldest workspace,
+        // read from the database. This pool reaches none, so the read fails:
+        // the arm went to the database and made nothing up.
+        assert!(default_session_workspace(None, &unreachable_pool(), "u")
+            .await
+            .is_err());
     }
 }

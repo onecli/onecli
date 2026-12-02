@@ -5,7 +5,7 @@
 //! source of truth, §7.1) — so the two ports stay locked to one hand-computed
 //! `expected`, now independent of the retired old→new translators. (The
 //! `documented_divergence_*` tests below still exercise the old translator/oracle;
-//! they retire with it in step 10's gateway workstream.)
+//! they retire with it.)
 
 use serde::Deserialize;
 
@@ -44,10 +44,14 @@ struct Case {
 #[serde(rename_all = "camelCase")]
 struct CorpusRule {
     scope: Scope,
-    priority: usize,
+    priority: i32,
     is_default: bool,
     #[serde(default)]
     name: String,
+    // The rule's origin. Only `permission` changes how the engine reads a
+    // rule (the item layer); absent = custom.
+    #[serde(default)]
+    source: Option<String>,
     identities: Vec<CorpusIdentity>,
     targets: Vec<CorpusTarget>,
     action: Action,
@@ -61,9 +65,17 @@ struct CorpusRule {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum CorpusIdentity {
-    Agent { id: String },
-    User { id: String },
-    Group { id: String },
+    User {
+        id: String,
+    },
+    Group {
+        id: String,
+    },
+    Profile {
+        id: String,
+    },
+    /// A row naming one agent, or no principal. Never matches.
+    Unresolved,
 }
 
 #[derive(Deserialize)]
@@ -98,6 +110,9 @@ enum CorpusTarget {
     },
     Secret {
         host_patterns: Vec<String>,
+        // The one secret a specific target names; absent = a level scope.
+        #[serde(default)]
+        secret_id: Option<String>,
     },
 }
 
@@ -107,6 +122,7 @@ impl CorpusRule {
             id: String::new(),
             logical_id: String::new(),
             name: self.name,
+            source: self.source.unwrap_or_else(|| "custom".to_string()),
             scope: self.scope,
             priority: self.priority,
             is_default: self.is_default,
@@ -114,9 +130,10 @@ impl CorpusRule {
                 .identities
                 .into_iter()
                 .map(|i| match i {
-                    CorpusIdentity::Agent { id } => Identity::Agent(id),
                     CorpusIdentity::User { id } => Identity::User(id),
                     CorpusIdentity::Group { id } => Identity::Group(id),
+                    CorpusIdentity::Profile { id } => Identity::Profile(id),
+                    CorpusIdentity::Unresolved => Identity::Unresolved,
                 })
                 .collect(),
             targets: self
@@ -144,7 +161,13 @@ impl CorpusRule {
                         tools,
                         methods: MethodFilter::parse(method.as_deref()),
                     },
-                    CorpusTarget::Secret { host_patterns } => Target::Secret { host_patterns },
+                    CorpusTarget::Secret {
+                        host_patterns,
+                        secret_id,
+                    } => Target::Secret {
+                        id: secret_id,
+                        host_patterns,
+                    },
                 })
                 .collect(),
             action: self.action,
@@ -162,8 +185,7 @@ struct CorpusRequest {
     host: String,
     path: String,
     method: String,
-    agent_id: String,
-    // The agent's resolved principal set (step 6). Optional so the existing
+    // The agent's resolved principal set. Optional so the existing
     // agent-only cases parse unchanged (absent → empty → only agent/"any" match).
     #[serde(default)]
     user_ids: Vec<String>,
@@ -176,6 +198,13 @@ struct CorpusRequest {
     // `Connection` target never matches).
     #[serde(default)]
     winning_connection_id: Option<String>,
+    // The agent's vault profile. Optional so earlier cases parse.
+    #[serde(default)]
+    profile_id: Option<String>,
+    // The secrets this request carries. Optional so earlier cases parse
+    // (absent = none, so no item permission on a secret matches).
+    #[serde(default)]
+    injected_secret_ids: Vec<String>,
     body: Option<String>,
 }
 
@@ -197,14 +226,14 @@ fn corpus_keeps_the_workspace_only_reduction_slice() {
                 r.scope == Scope::Workspace
                     && r.identities
                         .iter()
-                        .all(|i| matches!(i, CorpusIdentity::Agent { .. }))
+                        .all(|i| matches!(i, CorpusIdentity::Profile { .. }))
                     && r.targets
                         .iter()
                         .all(|t| matches!(t, CorpusTarget::Network { .. }))
             })
         })
         .collect();
-    assert_eq!(workspace_only.len(), 13, "workspace-only slice drifted");
+    assert_eq!(workspace_only.len(), 15, "workspace-only slice drifted");
     let conditioned = workspace_only
         .iter()
         .filter(|c| {
@@ -221,19 +250,20 @@ fn corpus_keeps_the_workspace_only_reduction_slice() {
 #[test]
 fn corpus_engine_matches_expected() {
     let cases: Vec<Case> = serde_json::from_str(CORPUS).expect("parse policy-cases.json");
-    assert_eq!(cases.len(), 49, "corpus case count changed");
+    assert_eq!(cases.len(), 67, "corpus case count changed");
 
     for case in cases {
         let request = PolicyRequest {
             host: case.request.host,
             path: case.request.path,
             method: case.request.method,
-            agent_id: case.request.agent_id,
             user_ids: case.request.user_ids,
             group_ids: case.request.group_ids,
             has_injections: case.request.has_injections,
             is_llm_host: case.request.is_llm_host,
             winning_connection_id: case.request.winning_connection_id,
+            profile_id: case.request.profile_id,
+            injected_secret_ids: case.request.injected_secret_ids.clone(),
         };
         let body = case
             .request
@@ -256,6 +286,87 @@ fn corpus_engine_matches_expected() {
     }
 }
 
+// The vault move's decided cases: the API's move test decides a
+// fixed set of requests for every agent before and after the move, writes each
+// distinct one to this file, and fails when the file no longer holds what it
+// decides (`packages/api/src/testing/vault-move-cases.ts`). Running the same
+// bytes here keeps the two evaluators agreeing on the move's own cases.
+const MOVE_CASES: &str = include_str!(
+    "../../../../../packages/api/src/services/policy-translation/corpus/vault-move-cases.json"
+);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MoveCases {
+    rule_sets: Vec<Vec<CorpusRule>>,
+    cases: Vec<MoveCase>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MoveCase {
+    name: String,
+    rule_set: usize,
+    request: CorpusRequest,
+    expected: Decision,
+}
+
+#[test]
+fn move_cases_engine_matches_expected() {
+    let file: MoveCases = serde_json::from_str(MOVE_CASES).expect("parse vault-move-cases.json");
+    assert_eq!(file.cases.len(), 374, "move case count changed");
+    let rule_sets: Vec<Vec<NewRule>> = file
+        .rule_sets
+        .into_iter()
+        .map(|set| set.into_iter().map(CorpusRule::into_new_rule).collect())
+        .collect();
+
+    // Every disagreement is collected, so one run names them all.
+    let mut disagreements: Vec<String> = Vec::new();
+    for case in file.cases {
+        let rules = rule_sets
+            .get(case.rule_set)
+            .unwrap_or_else(|| panic!("no rule set {} for: {}", case.rule_set, case.name));
+        let request = PolicyRequest {
+            host: case.request.host,
+            path: case.request.path,
+            method: case.request.method,
+            user_ids: case.request.user_ids,
+            group_ids: case.request.group_ids,
+            has_injections: case.request.has_injections,
+            is_llm_host: case.request.is_llm_host,
+            winning_connection_id: case.request.winning_connection_id,
+            profile_id: case.request.profile_id,
+            injected_secret_ids: case.request.injected_secret_ids.clone(),
+        };
+        let engine = evaluate_new(rules, &request, ConditionBody::None);
+        // The live path reads the outcome, not the collapsed decision: a
+        // default's block and nothing else is a deny-default there.
+        let by_default = matches!(
+            evaluate_outcome(rules, &request, ConditionBody::None),
+            Outcome::DenyDefault(_)
+        );
+        if engine != case.expected || by_default != case.expected.by_default {
+            disagreements.push(format!(
+                "{} | {} {} {} profile {:?} | gateway {:?} | api {:?}",
+                case.name,
+                request.method,
+                request.host,
+                request.path,
+                request.profile_id,
+                engine,
+                case.expected
+            ));
+        }
+    }
+    assert!(
+        disagreements.is_empty(),
+        "{} move cases decide differently here:\n{}",
+        disagreements.len(),
+        disagreements.join("\n")
+    );
+}
+
 /// A managed (injected) POST request at `path` — the shared input for the
 /// default-law tests below (the deny-default carve keys on injected + non-LLM).
 fn floor_req(path: &str, injected: bool, llm: bool) -> PolicyRequest {
@@ -263,12 +374,13 @@ fn floor_req(path: &str, injected: bool, llm: bool) -> PolicyRequest {
         host: "api.example.com".to_string(),
         path: path.to_string(),
         method: "POST".to_string(),
-        agent_id: "agent-1".to_string(),
         user_ids: Vec::new(),
         group_ids: Vec::new(),
         has_injections: injected,
         is_llm_host: llm,
         winning_connection_id: None,
+        profile_id: None,
+        injected_secret_ids: Vec::new(),
     }
 }
 
@@ -329,12 +441,13 @@ fn directory_identity_rule_matches_via_principal_set() {
         host: "api.example.com".to_string(),
         path: "/x".to_string(),
         method: "GET".to_string(),
-        agent_id: "a1".to_string(),
         user_ids: Vec::new(),
         group_ids,
         has_injections: false,
         is_llm_host: false,
         winning_connection_id: None,
+        profile_id: None,
+        injected_secret_ids: Vec::new(),
     };
 
     // Agent inherits group g1 → the g1 block rule matches.
@@ -389,12 +502,13 @@ fn empty_target_non_default_rule_matches_nothing() {
         host: "api.example.com".to_string(),
         path: "/anything".to_string(),
         method: "GET".to_string(),
-        agent_id: "a1".to_string(),
         user_ids: Vec::new(),
         group_ids: Vec::new(),
         has_injections: false,
         is_llm_host: false,
         winning_connection_id: None,
+        profile_id: None,
+        injected_secret_ids: Vec::new(),
     };
 
     // A non-default BLOCK rule with ZERO targets, plus a permissive org Default.
@@ -485,12 +599,13 @@ fn secret_target_permits_its_host() {
         host: host.to_string(),
         path: "/v1".to_string(),
         method: "GET".to_string(),
-        agent_id: "a1".to_string(),
         user_ids: Vec::new(),
         group_ids: Vec::new(),
         has_injections: true,
         is_llm_host: false,
         winning_connection_id: None,
+        profile_id: None,
+        injected_secret_ids: Vec::new(),
     };
     let decide = |org: &[db::PolicyRuleV2Row], workspace: &[db::PolicyRuleV2Row], host: &str| {
         let rules = super::assemble::assemble_v2(
@@ -574,7 +689,7 @@ fn secret_target_permits_its_host() {
     );
 }
 
-/// The step-8 symmetry closed for the APP shapes: an `app` target with NO tools
+/// The secret-target symmetry closed for the APP shapes: an `app` target with NO tools
 /// (the dialog's "All connections at a level" — and the bare provider-only API
 /// shape) and a resolved `connection` target PERMIT/deny their provider's
 /// catalog hosts — host-only, any path/method — exactly like a `secret` target.
@@ -632,12 +747,13 @@ fn app_scope_and_connection_targets_permit_their_provider_hosts() {
         host: host.to_string(),
         path: "/gmail/v1/users/me/messages".to_string(),
         method: "GET".to_string(),
-        agent_id: "a1".to_string(),
         user_ids: Vec::new(),
         group_ids: Vec::new(),
         has_injections: true,
         is_llm_host: false,
         winning_connection_id: Some("c-gmail".to_string()),
+        profile_id: None,
+        injected_secret_ids: Vec::new(),
     };
     // A request with an explicit method + path AND winner — for the per-tool
     // endpoint tests and the per-account differentials.
@@ -645,12 +761,13 @@ fn app_scope_and_connection_targets_permit_their_provider_hosts() {
         host: host.to_string(),
         path: path.to_string(),
         method: method.to_string(),
-        agent_id: "a1".to_string(),
         user_ids: Vec::new(),
         group_ids: Vec::new(),
         has_injections: true,
         is_llm_host: false,
         winning_connection_id: winner.map(str::to_string),
+        profile_id: None,
+        injected_secret_ids: Vec::new(),
     };
     let decide_req = |org: &[db::PolicyRuleV2Row],
                       workspace: &[db::PolicyRuleV2Row],

@@ -29,7 +29,7 @@ import {
   AUDIT_SOURCE,
 } from "../services/audit-service";
 import { getApiCallbackOrigin, getAppOrigin } from "../lib/request-origin";
-import { invalidateGatewayCacheForOrg } from "../lib/gateway-invalidate";
+import { flushGatewayCache } from "../lib/gateway-invalidate";
 import { initBlocklistDefaults } from "../services/app-blocklist-service";
 import {
   signOAuthState,
@@ -39,17 +39,9 @@ import {
   oauthStateCookieOptions,
 } from "../lib/oauth-state";
 import { logger } from "../lib/logger";
-import {
-  SKILLS_ONLY_UNAVAILABLE,
-  SKILLS_PURPOSE,
-  isSkillsOnlyState,
-  signLibraryGrant,
-} from "../services/skill-library-grant";
-import { githubInstallsAreProven } from "./github-app";
 import { db } from "@onecli/db";
-import { ROLE_HIERARCHY } from "../providers";
+import { roleAtLeast, roleOf } from "../providers/access-check";
 import type { AuthContext } from "../providers";
-import { CAPS } from "../lib/env";
 import type { ConnectResponse } from "./connect-credentials";
 
 /**
@@ -57,38 +49,26 @@ import type { ConnectResponse } from "./connect-credentials";
  * /org/apps routes gate via `auth({ role: "admin" })`, but the legacy
  * interceptors ride the plain-auth workspace endpoints (`?_org=`,
  * `X-Organization-Id`), so the same threshold must hold here or the admin
- * gate is one header away from moot. Membership (non-suspended) is the fence
- * on every deployment; the admin threshold applies only where roles are
- * enforced (`CAPS.rbac`) — flat teams pass every active member, matching
- * `requireRole`.
+ * gate is one header away from moot. The access check answers both parts:
+ * no standing (not a member, or suspended) is refused first, then anyone
+ * below admin.
  */
 const requireOrgDoor = async (
   userId: string,
   organizationId: string,
 ): Promise<Response | null> => {
-  const membership = await db.organizationMember.findUnique({
-    where: {
-      organizationId_userId: { organizationId, userId },
-    },
-    select: { status: true, role: true },
-  });
-  if (!membership || membership.status === "suspended") {
+  const role = await roleOf(userId, organizationId);
+  if (!role) {
     return Response.json(
       { error: "Not a member of this organization" },
       { status: 403 },
     );
   }
-  if (CAPS.rbac) {
-    const role = membership.role as keyof typeof ROLE_HIERARCHY;
-    if (
-      !(role in ROLE_HIERARCHY) ||
-      ROLE_HIERARCHY[role] < ROLE_HIERARCHY.admin
-    ) {
-      return Response.json(
-        { error: "Insufficient permissions" },
-        { status: 403 },
-      );
-    }
+  if (!roleAtLeast(role, "admin")) {
+    return Response.json(
+      { error: "Insufficient permissions" },
+      { status: 403 },
+    );
   }
   return null;
 };
@@ -122,10 +102,6 @@ export const orgAuthorize = async (
   }
 
   const connectionId = c.req.query("connectionId");
-  // "Install GitHub for skills only": the callback stores no connection
-  // (see `skill-library-grant`). GitHub App only.
-  const skillsOnly =
-    provider === "github-app" && c.req.query("purpose") === SKILLS_PURPOSE;
 
   const accessLevel = resolveAccessLevel(
     app.connectionMethod,
@@ -144,11 +120,6 @@ export const orgAuthorize = async (
   }
 
   const { values: creds } = resolved;
-  // A skills-only grant hands out read access by installation id, so it is
-  // only offered where GitHub proves the user can access that installation.
-  if (skillsOnly && !githubInstallsAreProven(creds.appId)) {
-    return Response.json({ error: SKILLS_ONLY_UNAVAILABLE }, { status: 400 });
-  }
   const redirectPath = redirectPathFor(provider, resolved.configKey);
 
   // Same reasoning as the workspace-scoped authorize in `routes/apps.ts`: decide
@@ -164,9 +135,9 @@ export const orgAuthorize = async (
     redirectPath,
     ...(connectionId ? { connectionId } : {}),
     ...(accessLevel.value ? { accessLevel: accessLevel.value } : {}),
-    // Who started it: a skills-only install hands its grant to this user.
+    // Who started it: the callback re-checks this user's org door and
+    // attributes the GitHub App connection to them.
     ...(auth.userId ? { userId: auth.userId } : {}),
-    ...(skillsOnly ? { purpose: SKILLS_PURPOSE } : {}),
   });
 
   // The API origin the provider must send the browser back to — same rule as
@@ -330,38 +301,6 @@ export const tryHandleOrgCallback = async (
     const { credentials, scopes, metadata } =
       await app.connectionMethod.exchangeCode(exchangeParams);
 
-    // Skills only: the ownership proof above passed; store NOTHING, hand the
-    // popup a signed grant the library's connect accepts (same org + user).
-    // Belt: never for an installation id nothing proved (the authorize leg
-    // refuses to start one, but the config may have changed since).
-    if (isSkillsOnlyState(state)) {
-      const userId = typeof state.userId === "string" ? state.userId : null;
-      const installationId = credentials.installation_id;
-      if (!githubInstallsAreProven(resolved.values.appId)) {
-        return errorRedirect(SKILLS_ONLY_UNAVAILABLE);
-      }
-      if (!userId || typeof installationId !== "string") {
-        return errorRedirect("Invalid state parameter");
-      }
-      const grant = signLibraryGrant({
-        organizationId,
-        userId,
-        grant: {
-          installationId,
-          account:
-            typeof metadata?.username === "string" ? metadata.username : null,
-          accountType:
-            typeof metadata?.accountType === "string"
-              ? metadata.accountType
-              : null,
-        },
-      });
-      // In the fragment: never sent to a server, so never in access logs.
-      return finish(
-        `${appOrigin}/app-connect/${provider}?status=library#g=${encodeURIComponent(grant)}`,
-      );
-    }
-
     const initiatingUserId =
       typeof state.userId === "string" ? state.userId : null;
     if (provider === "github-app") {
@@ -427,6 +366,11 @@ export const tryHandleOrgCallback = async (
             metadata,
             appConfigId: resolved.appConfigId,
           });
+    // Only a brand-new connection rides the success redirect, as on the
+    // workspace callback: one that existed keeps everything it had.
+    const created = githubResult
+      ? githubResult.status === "created"
+      : !reconnectId;
 
     if (app.blocklist?.length) {
       await initBlocklistDefaults({ organizationId }, provider, app.blocklist);
@@ -434,7 +378,7 @@ export const tryHandleOrgCallback = async (
 
     // An org connection serves every workspace in the org — flush them all, not
     // just the workspace the dance started from.
-    invalidateGatewayCacheForOrg(organizationId);
+    flushGatewayCache({ organizationId });
 
     if (githubResult?.promoted && initiatingUserId) {
       await recordAuditEvent({
@@ -453,6 +397,9 @@ export const tryHandleOrgCallback = async (
     }
 
     const successParams = new URLSearchParams({ status: "success" });
+    // `connected` (not `connectionId`, which asks the window to
+    // re-authenticate): the window tells the dashboard what was added.
+    if (created) successParams.set("connected", connection.id);
     // Same partial-grant warning as the workspace callback: the popup offers
     // to re-authenticate this org connection.
     setPartialGrantParams(successParams, provider, scopes, {
@@ -498,6 +445,10 @@ export const orgConnect = async (
   // reconnecting (mirrors the workspace path in routes/apps.ts).
   const connectOpts = { ...options, appConfigId: undefined };
   let connection: { id: string };
+  // The freshly-CREATED connection (never a reconnect or a re-added
+  // account): the connect window hands it to the dashboard, which takes the
+  // new shared item on to its vaults.
+  let created: { id: string; label: string | null } | null = null;
 
   if (connectionId) {
     connection = await reconnectConnection(
@@ -527,12 +478,14 @@ export const orgConnect = async (
         connectOpts,
       );
     } else {
-      connection = await createConnection(
+      const fresh = await createConnection(
         { organizationId },
         provider,
         credentials,
         connectOpts,
       );
+      connection = fresh;
+      created = { id: fresh.id, label: fresh.label };
     }
   }
 
@@ -558,11 +511,12 @@ export const orgConnect = async (
 
   // An org connection serves every workspace in the org — flush them all, not
   // just the workspace the request was scoped to.
-  invalidateGatewayCacheForOrg(organizationId);
+  flushGatewayCache({ organizationId });
 
   return Response.json({
     success: true,
     connectionId: connection.id,
+    ...(created ? { connection: created } : {}),
   } satisfies ConnectResponse);
 };
 

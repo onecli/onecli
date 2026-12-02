@@ -5,9 +5,8 @@ import { onpremSessionHooks } from "./onprem-session-hooks";
  * The self-hosted session policy.
  *
  * Provisioning is keyed on "this user has no organization" rather than "this
- * request created them", which makes it self-healing. The one exception is the
- * invited signup: they are joining someone else's organization, and giving
- * them their own first would leave one signup owning two.
+ * request created them", which makes it self-healing. In this build one
+ * person uses the instance, so a query string changes nothing.
  */
 const request = (url: string) => new Request(url);
 const SESSION = "http://localhost:10256/v1/auth/session";
@@ -32,14 +31,11 @@ describe("onprem shouldBootstrapOrg", () => {
     ).toBe(true);
   });
 
-  it("does NOT provision someone arriving through an invitation", () => {
-    // They are about to join an existing organization. Bootstrapping first
-    // would hand them a personal one they never asked for.
+  it("provisions whatever the query says", () => {
     expect(
-      onpremSessionHooks.shouldBootstrapOrg?.(
-        request(`${SESSION}?fromInvitation=1`),
-        { isNewUser: true },
-      ),
-    ).toBe(false);
+      onpremSessionHooks.shouldBootstrapOrg?.(request(`${SESSION}?x=1`), {
+        isNewUser: true,
+      }),
+    ).toBe(true);
   });
 });

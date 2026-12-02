@@ -9,15 +9,8 @@
  */
 
 /** The ops a cell can carry, as the gateway serializes them
- *  (`summary::bulk::CellOp`): the one list validators and types read. */
-export const CELL_OPS = [
-  "untouched",
-  "same",
-  "fill",
-  "overwrite",
-  "clear",
-] as const;
-export type CellOp = (typeof CELL_OPS)[number];
+ *  (`summary::bulk::CellOp`). */
+export type CellOp = "untouched" | "same" | "fill" | "overwrite" | "clear";
 /** The ops a reviewer sees (an untouched cell is shown as such, never
  *  counted). */
 export type ShownOp = Exclude<CellOp, "untouched">;
@@ -25,16 +18,12 @@ export type ShownOp = Exclude<CellOp, "untouched">;
 /** Riskiest first: how legends and counts list the kinds. */
 export const CHANGE_ORDER = ["clear", "overwrite", "fill", "same"] as const;
 
-/** Each kind in words: the legend's label, a cell's one-word mark, and the
- *  dot Slack shows beside it (the web uses the same colors, as CSS). */
-export const CHANGE_WORDS: Record<
-  ShownOp,
-  { label: string; mark: string; dot: string }
-> = {
-  clear: { label: "Clears", mark: "cleared", dot: "🔴" },
-  overwrite: { label: "Updates", mark: "updated", dot: "🔵" },
-  fill: { label: "Fills", mark: "filled", dot: "🟢" },
-  same: { label: "No change", mark: "no change", dot: "⚪" },
+/** Each kind in words, as the legend labels it. */
+export const CHANGE_WORDS: Record<ShownOp, { label: string }> = {
+  clear: { label: "Clears" },
+  overwrite: { label: "Updates" },
+  fill: { label: "Fills" },
+  same: { label: "No change" },
 };
 
 /** The row shape these helpers read (the web and adapter types both fit). */
@@ -72,8 +61,6 @@ export const shownValue = (v: string | null | undefined): string =>
 /** A field this update leaves alone, as its cell says it: never a blank
  *  cell, which reads as "set to empty" or as a value that failed to load. */
 export const UNTOUCHED_TEXT = "no change";
-/** The same, with the "no change" dot, where cells carry dots (Slack). */
-export const UNTOUCHED_CELL = `${CHANGE_WORDS.same.dot} ${UNTOUCHED_TEXT}`;
 
 /** "Contacts", "Opportunities", "Deposit batches", or the label itself for
  *  one. Same rule as the gateway's titles (`summary::salesforce::plural`). */
@@ -86,7 +73,7 @@ export const pluralLabel = (label: string, n: number): string => {
 
 /** What a change does to its records, as a title's verb (the gateway's
  *  titles use the same words). */
-export const BULK_VERBS = {
+const BULK_VERBS = {
   update: "Update",
   create: "Create",
   delete: "Delete",

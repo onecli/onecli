@@ -13,9 +13,8 @@ import {
   proofDatabaseUrl,
   waitForLockWaiters,
 } from "../testing/pg-proof";
+import { ciphertextOwner } from "../lib/ciphertext-owners";
 
-const homes = vi.hoisted(() => vi.fn(async () => {}));
-vi.mock("./home-sync-service", () => ({ bumpHomeForScope: homes }));
 const url = proofDatabaseUrl();
 let db: typeof import("@onecli/db").db;
 let service: typeof import("./github-installation-connect-service");
@@ -57,8 +56,9 @@ const seed = (target = scope, grant = credentials) =>
 beforeAll(async () => {
   if (!url) return;
   process.env.DATABASE_URL = url;
-  process.env.EDITION = "onprem";
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+  (await import("../testing/build-capabilities")).installTestCapabilities(
+    false,
+  );
   process.env.SECRET_ENCRYPTION_KEY ||= randomBytes(32).toString("base64");
   ({ db } = await import("@onecli/db"));
   (await import("../edition-defaults")).ensureEditionDefaults();
@@ -81,7 +81,6 @@ beforeAll(async () => {
 afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
-  homes.mockClear();
   if (url)
     await db.appConnection.deleteMany({
       where: {
@@ -125,13 +124,11 @@ describe.skipIf(!url)(
       });
       expect(hook).toHaveBeenCalledTimes(1);
       expect(await rows()).toHaveLength(1);
-      expect(homes).toHaveBeenCalledTimes(2);
     });
 
     it("returns updated without mutation or create-hook side effects when another workspace owns the installation", async () => {
       await seed({ workspaceId: ws2 });
       const before = await rows();
-      homes.mockClear();
       const hook = vi.fn(async () => {});
       expect(
         await service.connectGitHubInstallation({
@@ -141,7 +138,6 @@ describe.skipIf(!url)(
       ).toEqual({ status: "updated" });
       expect(await rows()).toEqual(before);
       expect(hook).not.toHaveBeenCalled();
-      expect(homes).not.toHaveBeenCalled();
     });
 
     it("returns updated for an org installation without mutating it from a workspace", async () => {
@@ -270,7 +266,6 @@ describe.skipIf(!url)(
         }),
       ).rejects.toThrow("connection cap");
       expect(await rows()).toEqual([]);
-      expect(homes).not.toHaveBeenCalled();
     });
 
     it("serializes concurrent first callbacks, with a checked lock waiter and fresh post-lock reads", async () => {
@@ -398,8 +393,8 @@ describe.skipIf(!url)(
           repositories: ["acme/web"],
           access_token: "concurrent-edit-token",
         }),
+        ciphertextOwner("appConnection", org, original.id),
       );
-      homes.mockClear();
       vi.stubGlobal(
         "fetch",
         vi.fn(async () => {
@@ -430,7 +425,6 @@ describe.skipIf(!url)(
       const current = (await rows())[0]!;
       expect(current.credentials).toBe(concurrent);
       expect(current.metadata).toMatchObject({ repos: ["acme/web"] });
-      expect(homes).not.toHaveBeenCalled();
     });
 
     it("preserves a reconnect's repository pin and remints only that subset", async () => {
@@ -459,7 +453,14 @@ describe.skipIf(!url)(
         }),
       );
       const row = (await rows())[0]!;
-      expect(JSON.parse(await crypto.decrypt(row.credentials!))).toMatchObject({
+      expect(
+        JSON.parse(
+          await crypto.decrypt(
+            row.credentials!,
+            ciphertextOwner("appConnection", org, row.id),
+          ),
+        ),
+      ).toMatchObject({
         repositories: ["acme/api"],
         access_token: "pinned-token",
       });

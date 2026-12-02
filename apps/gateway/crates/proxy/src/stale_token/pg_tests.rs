@@ -213,7 +213,7 @@ impl World {
             .execute(&pool)
             .await
             .expect("seed org");
-        sqlx::query("INSERT INTO workspaces (id, organization_id, created_at, updated_at) VALUES ($1, $2, now(), now())")
+        sqlx::query("INSERT INTO vaults (id, organization_id, created_at, updated_at) VALUES ($1, $2, now(), now())")
             .bind(&workspace_id)
             .bind(&org_id)
             .execute(&pool)
@@ -221,11 +221,14 @@ impl World {
             .expect("seed workspace");
         let client_secret = engine
             .crypto
-            .encrypt(&json!({ "clientSecret": "test-secret" }).to_string())
+            .encrypt(
+                &json!({ "clientSecret": "test-secret" }).to_string(),
+                &crypto::owners::APP_CONFIG_CREDENTIALS.owner(&org_id, &config_id),
+            )
             .await
             .expect("encrypt");
         sqlx::query(
-            "INSERT INTO app_configs (id, workspace_id, provider, enabled, credentials, settings, scope, updated_at)
+            "INSERT INTO app_configs (id, vault_id, provider, enabled, credentials, settings, scope, updated_at)
              VALUES ($1, $2, 'salesforce', true, $3, $4, 'workspace', now())",
         )
         .bind(&config_id)
@@ -245,11 +248,12 @@ impl World {
                     "instance_host": "acme.my.salesforce.com",
                 })
                 .to_string(),
+                &crypto::owners::APP_CONNECTION_CREDENTIALS.owner(&org_id, &connection_id),
             )
             .await
             .expect("encrypt");
         sqlx::query(
-            "INSERT INTO app_connections (id, workspace_id, provider, status, credentials, scope, app_config_id, updated_at)
+            "INSERT INTO app_connections (id, vault_id, provider, status, credentials, scope, app_config_id, updated_at)
              VALUES ($1, $2, 'salesforce', 'connected', $3, 'workspace', $4, now())",
         )
         .bind(&connection_id)
@@ -283,8 +287,16 @@ impl World {
                 .fetch_one(&self.pool)
                 .await
                 .expect("read");
-        let json = engine.crypto.decrypt(&ciphertext).await.expect("decrypt");
-        serde_json::from_str(&json).expect("json")
+        let json = engine
+            .crypto
+            .decrypt(
+                &ciphertext,
+                &crypto::owners::APP_CONNECTION_CREDENTIALS
+                    .owner(&self.org_id, &self.connection_id),
+            )
+            .await
+            .expect("decrypt");
+        serde_json::from_str(json.expose()).expect("json")
     }
 
     /// The rules resolution produces for this connection: `token` injected as
@@ -295,26 +307,28 @@ impl World {
                 path_pattern: "*".to_string(),
                 injections: vec![inject::Injection::SetHeader {
                     name: "authorization".to_string(),
-                    value: format!("Bearer {token}"),
+                    value: format!("Bearer {token}").into(),
                 }],
                 secret: None,
+                item: None,
+                allow_plain_http: false,
             }],
             pending_injections: Vec::new(),
             policy_rules_v2: db::PolicyV2Rules::default(),
-            available_apps: db::AvailableApps::default(),
+            reachable_apps: db::ReachableApps::default(),
             access_restricted: None,
             credential_unavailable: None,
+            credential_skipped: false,
             intercept_token: None,
             plan: "free".to_string(),
             rewrite_host: None,
             connection_label: None,
             finalizer: None,
             body_transform: None,
-            session_policy: None,
+            access_limit: None,
             winning_connection_id: Some(self.connection_id.clone()),
             winning_provider: Some("salesforce".to_string()),
             github_org_access: None,
-            budget_bindings: Vec::new(),
             host_mismatch: None,
         }
     }
@@ -341,7 +355,7 @@ impl Drop for World {
                 for sql in [
                     "DELETE FROM app_connections WHERE id LIKE $1",
                     "DELETE FROM app_configs WHERE id LIKE $1",
-                    "DELETE FROM workspaces WHERE id LIKE $1",
+                    "DELETE FROM vaults WHERE id LIKE $1",
                     "DELETE FROM organizations WHERE id LIKE $1",
                 ] {
                     let _ = sqlx::query(sql).bind(&like).execute(&mut conn).await;
@@ -409,6 +423,7 @@ async fn gateway(
         agent_name: None,
         agent_identifier: None,
         agent_token: "agent-token".to_string(),
+        vault_id: None,
     });
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.expect("accept");

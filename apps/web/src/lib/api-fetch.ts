@@ -1,43 +1,36 @@
-import { IS_CLOUD } from "@/lib/env";
+import { bearerAuth, pinnedOrigins } from "@private/browser-auth";
 import { apiOrigin } from "@onecli/api/lib/public-origins";
-import { WORKSPACE_PATH_RE, ORG_PATH_RE } from "@/lib/navigation";
+import { committedApiScope } from "@/lib/api/api-scope";
 
 /**
  * Every edition serves /v1 from the dedicated api-server origin. Cloud
- * authenticates with a Cognito bearer token against the baked origin;
+ * authenticates with the hosted sign-in's bearer token against the baked origin;
  * self-host rides the session cookie cross-port (cookies are per-host, not
  * per-port — the same proven posture as the dashboard→gateway calls) against
  * the runtime origin injected by the root layout, since prebuilt images
  * cannot bake a deployment's URL.
  */
-export const API_ORIGIN = IS_CLOUD
+export const API_ORIGIN = pinnedOrigins
   ? apiOrigin()
   : (typeof window !== "undefined" &&
       ((window as unknown as Record<string, unknown>).__API_URL__ as string)) ||
     apiOrigin();
 
 export const getAuthToken = async (): Promise<string | undefined> => {
-  // Cookie auth outside cloud — no bearer token. The dynamic import keeps the
-  // amplify client chunk out of non-cloud bundles.
-  if (!IS_CLOUD) return undefined;
-  try {
-    const { fetchAuthSession } = await import("aws-amplify/auth");
-    const session = await fetchAuthSession();
-    return session.tokens?.idToken?.toString();
-  } catch {
-    return undefined;
-  }
+  // Cookie auth unless the build signs calls with a bearer token. The dynamic
+  // import keeps that sign-in chunk out of cookie-auth bundles.
+  if (!bearerAuth) return undefined;
+  const { getSessionToken } = await import("@private/session-token");
+  return getSessionToken();
 };
 
-export const getWorkspaceId = (): string | undefined => {
-  if (typeof window === "undefined") return undefined;
-  return window.location.pathname.match(WORKSPACE_PATH_RE)?.[1];
-};
+/** The `/w/<id>` workspace of the screen on display (`committedApiScope`). */
+export const getWorkspaceId = (): string | undefined =>
+  committedApiScope().workspaceId;
 
-export const getOrganizationId = (): string | undefined => {
-  if (typeof window === "undefined") return undefined;
-  return window.location.pathname.match(ORG_PATH_RE)?.[1];
-};
+/** The organization of the screen on display (`committedApiScope`). */
+export const getOrganizationId = (): string | undefined =>
+  committedApiScope().organizationId;
 
 export const apiFetch = async (
   path: string,
@@ -53,7 +46,7 @@ export const apiFetch = async (
     // session cookie must be sent explicitly (the api-server allows this
     // origin — it is one of the deployment's own). Cloud uses the bearer
     // token instead.
-    ...(IS_CLOUD ? null : { credentials: "include" as const }),
+    ...(bearerAuth ? null : { credentials: "include" as const }),
     headers: {
       "Content-Type": "application/json",
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -73,30 +66,29 @@ export const apiFetch = async (
 export const apiUpload = async (
   path: string,
   body: Blob,
-  options?: {
+  options: {
     contentType?: string;
-    signal?: AbortSignal;
-    /** POST creates under a collection (attachments); PUT replaces THE
-     * resource at the path (an agent's one avatar). */
-    method?: "POST" | "PUT";
-    /** A workspace the URL does not carry (onboarding). */
-    workspaceId?: string;
+    /** Spread last, so a call can name its own scope (an organization's
+     *  logo names the organization it changes). */
+    headers?: Record<string, string>;
   },
 ): Promise<Response> => {
   const token = await getAuthToken();
-  const workspaceId = options?.workspaceId ?? getWorkspaceId();
+  const workspaceId = getWorkspaceId();
   const organizationId = getOrganizationId();
 
   return fetch(`${API_ORIGIN}${path}`, {
-    method: options?.method ?? "POST",
+    // PUT replaces THE resource at the path (an agent's one avatar, an
+    // organization's one logo).
+    method: "PUT",
     body,
-    ...(IS_CLOUD ? null : { credentials: "include" as const }),
-    ...(options?.signal ? { signal: options.signal } : {}),
+    ...(bearerAuth ? null : { credentials: "include" as const }),
     headers: {
-      "Content-Type": options?.contentType || "application/octet-stream",
+      "Content-Type": options.contentType || "application/octet-stream",
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(workspaceId ? { "X-Workspace-Id": workspaceId } : {}),
       ...(organizationId ? { "X-Organization-Id": organizationId } : {}),
+      ...options.headers,
     },
   });
 };

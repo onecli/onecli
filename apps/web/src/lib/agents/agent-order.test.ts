@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { sortAgentsOldestFirst, workspaceLandingPath } from "./agent-order";
+import { sortAgentsOldestFirst } from "./agent-order";
 
 describe("sortAgentsOldestFirst", () => {
   it("orders oldest first without mutating the input", () => {
@@ -24,20 +24,5 @@ describe("sortAgentsOldestFirst", () => {
         { id: "m", createdAt: at },
       ]).map((a) => a.id),
     ).toEqual(["m", "z"]);
-  });
-});
-
-describe("workspaceLandingPath", () => {
-  it("lands a hosted agent on Chat and a BYO agent on Connections", () => {
-    expect(workspaceLandingPath("ws1", { id: "a1", kind: "hosted" })).toBe(
-      "/w/ws1/agents/a1/chat",
-    );
-    expect(workspaceLandingPath("ws1", { id: "a2", kind: "byo" })).toBe(
-      "/w/ws1/agents/a2/connections",
-    );
-  });
-
-  it("lands on the agents page (agent creation) when the workspace has no agent", () => {
-    expect(workspaceLandingPath("ws1", null)).toBe("/w/ws1/agents");
   });
 });

@@ -1,54 +1,23 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 /**
- * The §3.13 auto-hide proof, route level (step 13): `GET /v1/instance` is the
- * ONE place the browser learns whether hosted agents exist here, so the
- * route's contract — unauthenticated, `runners` always present, exactly two
- * booleans, truthfully derived from the Runner table — IS the merge gate's
- * API half. The web half (the sidebar rendering each posture) lives in
- * apps/web/src/lib/dashboard/dashboard-sidebar.test.tsx.
+ * `GET /v1/instance` is the browser's runtime source for the edition and for
+ * whether this build has its added features (never baked `NEXT_PUBLIC_*`),
+ * so its contract
+ * (unauthenticated, posture never data, exactly these fields) is pinned here.
  */
 
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
-  delete process.env.ENTERPRISE_ENABLED;
+await vi.hoisted(async () => {
+  const { installTestCapabilities } =
+    await import("../testing/build-capabilities");
+  installTestCapabilities(false);
 });
-
-const store = vi.hoisted(() => ({
-  total: 0,
-  online: 0,
-  // Capabilities of the online runner findFirst returns. `{}` fails the
-  // schema parse → homeDurability omitted (the pre-step-3 two-boolean shape).
-  onlineCaps: {} as unknown,
-}));
-
-vi.mock("@onecli/db", () => ({
-  db: {
-    runner: {
-      // registered = any runner exists.
-      count: async () => store.total,
-      // online = the oldest runner within the liveness window, or null; its
-      // capabilities carry the declared home-durability class (step 3).
-      findFirst: async () =>
-        store.online > 0 ? { capabilities: store.onlineCaps } : null,
-    },
-  },
-}));
 
 const { createApiApp } = await import("../app");
-const { initEntitlementForTests } = await import("../lib/entitlements");
-const { resetRunnerAvailabilityCache } =
-  await import("../services/runner-service");
+const caps = await import("../lib/build-capabilities");
+const { testCapabilities } = await import("../testing/build-capabilities");
 
 const app = createApiApp({ getSession: async () => null });
-
-beforeEach(() => {
-  store.total = 0;
-  store.online = 0;
-  store.onlineCaps = {};
-  // The 5s availability cache would otherwise leak one case into the next.
-  resetRunnerAvailabilityCache();
-});
 
 describe("GET /v1/instance/egress (mount + posture)", () => {
   it("is mounted under /v1/instance on the shared app and needs no session", async () => {
@@ -64,93 +33,87 @@ describe("GET /v1/instance/egress (mount + posture)", () => {
   });
 });
 
-describe("GET /v1/instance (the auto-hide fact)", () => {
+describe("GET /v1/instance (deployment posture)", () => {
   it("answers unauthenticated — posture, never data", async () => {
     const res = await app.request("/v1/instance");
     expect(res.status).toBe(200);
   });
 
-  it("a deployment that never had a runner: registered:false, online:false", async () => {
-    const res = await app.request("/v1/instance");
-    const body = (await res.json()) as { runners: unknown };
-    expect(body.runners).toEqual({ registered: false, online: false });
-  });
-
-  it("a registered-but-stale runner reads offline, never absent", async () => {
-    store.total = 1;
-    store.online = 0;
-    const res = await app.request("/v1/instance");
-    const body = (await res.json()) as { runners: unknown };
-    expect(body.runners).toEqual({ registered: true, online: false });
-  });
-
-  it("a fresh heartbeat reads ready", async () => {
-    store.total = 1;
-    store.online = 1;
-    const res = await app.request("/v1/instance");
-    const body = (await res.json()) as { runners: unknown };
-    expect(body.runners).toEqual({ registered: true, online: true });
-  });
-
-  it("entitled flips with the license flag — the ONE fact the browser gates on", async () => {
-    initEntitlementForTests(false);
-    const off = (await (await app.request("/v1/instance")).json()) as {
+  it("entitled is false on a self-host build that passed no access checker", async () => {
+    // `app` was built with no hooks: the shape of a build without the added
+    // features. The build with them is pinned in
+    // providers/edition-defaults-wiring.test.ts.
+    const body = (await (await app.request("/v1/instance")).json()) as {
       entitled: boolean;
     };
-    expect(off.entitled).toBe(false);
-
-    initEntitlementForTests(true);
-    const on = (await (await app.request("/v1/instance")).json()) as {
-      entitled: boolean;
-    };
-    expect(on.entitled).toBe(true);
-
-    initEntitlementForTests(null);
+    expect(body.entitled).toBe(false);
   });
 
-  it("surfaces the online runner's home-durability class when it advertises one (§3.9)", async () => {
-    store.total = 1;
-    store.online = 1;
-    store.onlineCaps = {
-      maxSandboxes: 4,
-      backend: "cloud",
-      homeDurability: "snapshot",
-    };
-    const res = await app.request("/v1/instance");
-    const body = (await res.json()) as { runners: Record<string, unknown> };
-    expect(body.runners).toEqual({
-      registered: true,
-      online: true,
-      homeDurability: "snapshot",
-    });
-  });
-
-  it("omits home-durability when the online runner's capabilities don't declare one", async () => {
-    store.total = 1;
-    store.online = 1;
-    store.onlineCaps = {}; // unparseable → absence, never a fabricated default
-    const res = await app.request("/v1/instance");
-    const body = (await res.json()) as { runners: Record<string, unknown> };
-    expect(body.runners).toEqual({ registered: true, online: true });
-  });
-
-  it("carries exactly the posture surface: edition, entitlement, version, origins, runner booleans", async () => {
+  it("carries exactly the posture surface: edition, entitlement, version, origins", async () => {
     const res = await app.request("/v1/instance");
     const body = (await res.json()) as Record<string, unknown>;
     expect(Object.keys(body).sort()).toEqual([
+      "capabilities",
       "edition",
       "entitled",
       "origins",
-      "runners",
       "version",
-    ]);
-    // Two booleans, no runner identity, no counts — the posture-not-data rule.
-    expect(Object.keys(body.runners as object).sort()).toEqual([
-      "online",
-      "registered",
     ]);
     expect(body.edition).toBe("onprem");
     expect(typeof body.entitled).toBe("boolean");
+  });
+
+  /** The `capabilities` object, read with the given install state. */
+  const capabilitiesWith = async (
+    setup: () => void,
+  ): Promise<Record<string, unknown>> => {
+    const saved = caps.forgetBuildCapabilities();
+    try {
+      setup();
+      const body = (await (await app.request("/v1/instance")).json()) as {
+        capabilities: Record<string, unknown>;
+      };
+      return body.capabilities;
+    } finally {
+      caps.restoreBuildCapabilities(saved);
+    }
+  };
+
+  it("capabilities carries exactly three booleans, no data", async () => {
+    const body = await capabilitiesWith(() =>
+      caps.installBuildCapabilities(testCapabilities(true)),
+    );
+    expect(Object.keys(body).sort()).toEqual([
+      "paidPlans",
+      "passwordSignIn",
+      "roleChecks",
+    ]);
+    for (const value of Object.values(body))
+      expect(typeof value).toBe("boolean");
+  });
+
+  it("the public build's answers: no plans, no role screens, password sign-in", async () => {
+    expect(
+      await capabilitiesWith(() =>
+        caps.installBuildCapabilities(testCapabilities(false)),
+      ),
+    ).toEqual({ paidPlans: false, roleChecks: false, passwordSignIn: true });
+  });
+
+  it("the hosted answers: plans, role screens, no password sign-in", async () => {
+    expect(
+      await capabilitiesWith(() =>
+        caps.installBuildCapabilities(testCapabilities(true)),
+      ),
+    ).toEqual({ paidPlans: true, roleChecks: true, passwordSignIn: false });
+  });
+
+  it("private code loaded but not installed takes the public answers", async () => {
+    expect(await capabilitiesWith(() => caps.notePrivateBuild())).toEqual({
+      paidPlans: false,
+      roleChecks: false,
+      passwordSignIn: true,
+    });
   });
 
   it("exposes the resolved public origins — advertised addresses only", async () => {

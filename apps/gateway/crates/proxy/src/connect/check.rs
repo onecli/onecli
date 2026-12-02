@@ -1,0 +1,1387 @@
+//! What the gateway would decide for a request, with nothing sent.
+//!
+//! [`check`] walks the steps a real request walks: the destination guard,
+//! the agent's rules, which stored secret and which app connection would
+//! serve, then the policy decision. It stops before anything is read or
+//! spent:
+//!
+//! - no value is read. Secrets are chosen from their stored rows
+//!   ([`PolicyEngineExt::select_secrets_for_host`]) and connections are
+//!   previewed ([`PolicyEngineExt::select_app_injection`]), so nothing is
+//!   decrypted and no provider is asked for a token;
+//! - no cache is read or written. The entry takes none, so every answer is
+//!   read fresh and nothing of it is kept. The one thing kept for a check
+//!   is outside it: the caller's count of how many an agent asked for
+//!   ([`budget_spent`]), under a key no decision reads;
+//! - no rate counter moves ([`policy_engine::preview`]);
+//! - no usage is counted. The build's usage meter is asked what a real
+//!   request would be told ([`UsageMeter::admit`], which reads and never
+//!   writes) and is never told of a call;
+//! - nothing is sent, and nothing is recorded as a request.
+//!
+//! The answer is advice. Whatever could not be decided without one of the
+//! things above is [`CheckFailure::Undecided`], never "allowed".
+
+use tracing::warn;
+
+use cache::CacheStore;
+use common::item_ref::ItemRef;
+use context::hooks::{Admit, UsageMeter};
+use context::ProxyContext;
+use inject::secret_inject;
+use inject::InjectionRule;
+use policy_engine::PreviewDecision;
+
+use super::{
+    secret_injection_rule, AppConnectionResult, AppResolve, AppResolveKind, PolicyEngine,
+    PolicyEngineExt, SecretSelection,
+};
+
+/// The request asked about.
+#[derive(Debug, Clone, Copy)]
+pub struct CheckRequest<'a> {
+    pub method: &'a str,
+    pub url: &'a str,
+}
+
+/// What would happen to the request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckDecision {
+    /// It would be sent, with a credential of the agent's.
+    Allowed,
+    /// A rule of the agent's, or a gateway rule, refuses it.
+    Blocked,
+    /// It would be held for a person.
+    NeedsApproval,
+    /// Nothing refuses it, and nothing the agent may use serves it: it
+    /// would be sent with no credential.
+    NoItem,
+    /// The destination is not one the gateway sends to.
+    DestinationRefused,
+}
+
+impl CheckDecision {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allowed => "allowed",
+            Self::Blocked => "blocked",
+            Self::NeedsApproval => "needs_approval",
+            Self::NoItem => "no_item",
+            Self::DestinationRefused => "destination_refused",
+        }
+    }
+}
+
+/// The rule that decided. `id` is set for a rule of the agent's own vault
+/// only, as on a held request's row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckRule {
+    pub id: Option<String>,
+    pub name: String,
+}
+
+/// What an answer says of the rule that decided. A rule of the agent's own
+/// vault is named, with its id. A rule set above the vault is named only
+/// when it blocks, as the refusal of the real request names it, and never
+/// with its id.
+fn rule_shown(matched: Option<policy::MatchedRule>, blocks: bool) -> Option<CheckRule> {
+    let matched = matched?;
+    match matched.workspace_logical_id() {
+        Some(id) => Some(CheckRule {
+            id: Some(id),
+            name: matched.name,
+        }),
+        None if blocks => Some(CheckRule {
+            id: None,
+            name: matched.name,
+        }),
+        None => None,
+    }
+}
+
+/// How many checks one agent may ask for in a window.
+pub const CHECKS_PER_WINDOW: u64 = 30;
+pub const CHECK_WINDOW_SECS: u64 = 60;
+/// Where the count of an agent's checks is kept. No rule's rate counter
+/// and no stored decision has a key that starts this way.
+const BUDGET_KEY_PREFIX: &str = "check-budget:";
+
+/// Count one check against the agent's own budget of checks, and say how
+/// long to wait when it is spent. A check costs database reads and no
+/// request of the agent's is counted by it, so it has a budget of its own.
+/// This count is the one thing kept for a check: its key holds ids only,
+/// and no request and no check is decided from it. A store that cannot
+/// count lets the check through, as a rule's rate limit does.
+pub async fn budget_spent(
+    cache: &dyn CacheStore,
+    organization_id: &str,
+    agent_id: &str,
+) -> Option<u64> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let window = now / CHECK_WINDOW_SECS;
+    let key = format!("{BUDGET_KEY_PREFIX}{organization_id}:{agent_id}:{window}");
+    match cache.incr(&key, CHECK_WINDOW_SECS).await {
+        Some(count) if count > CHECKS_PER_WINDOW => Some(
+            ((window + 1) * CHECK_WINDOW_SECS)
+                .saturating_sub(now)
+                .max(1),
+        ),
+        _ => None,
+    }
+}
+
+/// The answer: ids, names and words only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckAnswer {
+    pub decision: CheckDecision,
+    /// The item whose credential the request would carry.
+    pub item: Option<ItemRef>,
+    pub rule: Option<CheckRule>,
+    pub reason: String,
+    /// Set when the usage meter refuses: the code a real request would be
+    /// answered with, as the meter gave it.
+    pub code: Option<String>,
+}
+
+/// Why there is no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckFailure {
+    /// Not an `http://` or `https://` address with a host.
+    InvalidUrl,
+    /// The gateway could not decide. The words say why, with no detail of
+    /// the failure.
+    Undecided(&'static str),
+}
+
+const RULES_UNREADABLE: &str = "The agent's rules could not be read.";
+const ITEMS_UNREADABLE: &str = "The agent's items could not be read.";
+const MORE_THAN_ONE: &str =
+    "More than one of the agent's items serves this request, and the request names none.";
+const NEEDS_THE_CREDENTIAL: &str =
+    "Which item serves this request can only be told with the item's credential, which a check never reads.";
+const BROKEN_LINK: &str = "The agent's link to its vault is broken.";
+/// Said when the meter refuses with a body that carries no words.
+const METER_REFUSES: &str = "A usage limit refuses this request.";
+
+/// The code and the words of the meter's refusal, read from the answer a
+/// real request would get. So a check and that request cannot say two
+/// things, and nothing here names what the meter counts.
+async fn refusal_words(
+    refusal: hyper::Response<context::ForwardResponseBody>,
+) -> (Option<String>, String) {
+    use http_body_util::BodyExt;
+
+    let http_body_util::Either::Left(body) = refusal.into_body() else {
+        return (None, METER_REFUSES.to_string());
+    };
+    let bytes = body
+        .collect()
+        .await
+        .map(http_body_util::Collected::to_bytes)
+        .unwrap_or_default();
+    let Ok(told) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return (None, METER_REFUSES.to_string());
+    };
+    let word = |field: &str| told.get(field).and_then(|v| v.as_str()).map(str::to_string);
+    (
+        word("error"),
+        word("message").unwrap_or_else(|| METER_REFUSES.to_string()),
+    )
+}
+
+/// A store that holds nothing. The steps [`check`] shares with a real
+/// request take a cache. They are given this one, so a check cannot reach
+/// the gateway's.
+struct NoStore;
+
+#[async_trait::async_trait]
+impl CacheStore for NoStore {
+    async fn get_raw(&self, _key: &str) -> Option<String> {
+        None
+    }
+    async fn set_raw(&self, _key: &str, _value: &str, _ttl_secs: u64) {}
+    async fn del(&self, _key: &str) {}
+    async fn del_by_prefix(&self, _prefix: &str) {}
+    async fn incr(&self, _key: &str, _ttl_secs: u64) -> Option<u64> {
+        None
+    }
+    async fn incrby(&self, _key: &str, _amount: u64, _ttl_secs: u64) -> Option<u64> {
+        None
+    }
+}
+
+/// What the gateway would decide for `request` made by `agent`. See the
+/// module text for what it never does.
+pub async fn check(
+    engine: &PolicyEngine,
+    agent: &db::AgentRow,
+    request: &CheckRequest<'_>,
+) -> Result<CheckAnswer, CheckFailure> {
+    check_with(
+        engine,
+        agent,
+        request,
+        &NoStore,
+        context::hooks::usage_meter(),
+    )
+    .await
+}
+
+fn answer(decision: CheckDecision, reason: impl Into<String>) -> CheckAnswer {
+    CheckAnswer {
+        decision,
+        item: None,
+        rule: None,
+        reason: reason.into(),
+        code: None,
+    }
+}
+
+/// [`check`], with the store its shared steps are handed and the usage
+/// meter that is asked. Only the tests pass others, to count what reaches
+/// the store and to choose what the meter says.
+async fn check_with(
+    engine: &PolicyEngine,
+    agent: &db::AgentRow,
+    request: &CheckRequest<'_>,
+    cache: &dyn CacheStore,
+    meter: &dyn UsageMeter,
+) -> Result<CheckAnswer, CheckFailure> {
+    let url = reqwest::Url::parse(request.url).map_err(|_| CheckFailure::InvalidUrl)?;
+    let scheme = url.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(CheckFailure::InvalidUrl);
+    }
+    let Some(hostname) = url.host_str() else {
+        return Err(CheckFailure::InvalidUrl);
+    };
+    let method = request.method.to_ascii_uppercase();
+    let path = match url.query() {
+        Some(query) => format!("{}?{query}", url.path()),
+        None => url.path().to_string(),
+    };
+
+    // The destination guard, on the address alone. No name is looked up.
+    if crate::egress::check_url(crate::egress::policy(), url.as_str()).is_err() {
+        return Ok(answer(
+            CheckDecision::DestinationRefused,
+            "The gateway does not send to this address.",
+        ));
+    }
+
+    // The rules and the selection, as a real request resolves them, read
+    // from the database every time.
+    let profile_id = match agent.access() {
+        db::AgentAccess::Profile(id) => id,
+        db::AgentAccess::Broken(_) => return Err(CheckFailure::Undecided(BROKEN_LINK)),
+    };
+    let rules_v2 = policy_engine::load_connect_v2(
+        &engine.pool,
+        &agent.organization_id,
+        &agent.workspace_id,
+        Some(profile_id.as_str()),
+    )
+    .await
+    .map_err(|e| {
+        warn!(agent_id = %agent.id, error = %e, "check: the rules could not be read");
+        CheckFailure::Undecided(RULES_UNREADABLE)
+    })?;
+    let selection =
+        policy_engine::derive_inject_selection(&rules_v2, context::hooks::request_scope());
+    let unreadable = |e: super::ConnectError| {
+        warn!(agent_id = %agent.id, error = ?e, "check: the items could not be read");
+        CheckFailure::Undecided(ITEMS_UNREADABLE)
+    };
+
+    // The secrets: the same rows, the same one per provider, the same rule
+    // shape, with an empty value where the real build puts the secret's.
+    let secrets = engine
+        .select_secrets_for_host(agent, hostname, &selection)
+        .await
+        .map_err(unreadable)?;
+    let secret_rules: Vec<InjectionRule> = secret_inject::one_credential_per_llm_provider(&secrets)
+        .into_iter()
+        .map(|secret| secret_injection_rule(secret, ""))
+        .collect();
+    let app_connections = engine
+        .resolve_app_connections(agent, hostname, &selection)
+        .await
+        .map_err(unreadable)?;
+    let secret_rules = match super::select_secret_rules(
+        secret_rules,
+        &app_connections,
+        hostname,
+        Some(&path),
+        None,
+    ) {
+        SecretSelection::Rules { rules, .. } => rules,
+        SecretSelection::Ambiguous(_) | SecretSelection::NotFound(_) => {
+            return Err(CheckFailure::Undecided(MORE_THAN_ONE));
+        }
+    };
+
+    // The app connection that serves, chosen as a real request chooses it.
+    let mut app_rules: Vec<InjectionRule> = Vec::new();
+    let mut serving_connection: Option<String> = None;
+    if !app_connections.is_empty() {
+        let secrets_serve = inject::rules_serve_path(&secret_rules, Some(&path));
+        match engine
+            .select_app_injection(
+                &app_connections,
+                hostname,
+                Some(&path),
+                None,
+                &agent.organization_id,
+                &agent.workspace_id,
+                cache,
+                AppResolve(AppResolveKind::Preview),
+            )
+            .await
+        {
+            Ok(AppConnectionResult::Rules {
+                rules,
+                connection_id,
+                ..
+            }) => {
+                app_rules = rules;
+                serving_connection = connection_id;
+            }
+            Ok(AppConnectionResult::NoConnections) => {}
+            // A real request goes on with its secret rules alone here.
+            Ok(_) | Err(_) if secrets_serve => {}
+            Ok(
+                AppConnectionResult::Ambiguous { .. }
+                | AppConnectionResult::MultipleProviders { .. }
+                | AppConnectionResult::NotFound { .. },
+            ) => return Err(CheckFailure::Undecided(MORE_THAN_ONE)),
+            Ok(_) | Err(_) => return Err(CheckFailure::Undecided(NEEDS_THE_CREDENTIAL)),
+        }
+    }
+
+    // A serving connection that may reach nothing refuses the request.
+    let reaches_nothing = serving_connection
+        .as_deref()
+        .and_then(|id| app_connections.iter().find(|c| c.id == id))
+        .is_some_and(super::reaches_nothing);
+    if reaches_nothing {
+        return Ok(answer(
+            CheckDecision::Blocked,
+            "This request is outside what the agent's connection may reach.",
+        ));
+    }
+
+    let rules = inject::merge_injection_rules(app_rules, secret_rules);
+    let has_injections = !rules.is_empty();
+
+    let reachable = super::reachable_apps(engine, agent).await;
+    if let Some(provider) =
+        context::hooks::app_access().refused_provider(hostname, &path, &reachable)
+    {
+        return Ok(answer(
+            CheckDecision::Blocked,
+            format!("The \"{provider}\" app is not available to this agent's vault."),
+        ));
+    }
+
+    if scheme == "http" && !inject::cleartext_allowed(&rules, [], false) {
+        return Ok(answer(
+            CheckDecision::Blocked,
+            "The gateway does not send this credential over plain http.",
+        ));
+    }
+
+    let ctx = ProxyContext {
+        workspace_id: Some(agent.workspace_id.clone()),
+        organization_id: Some(agent.organization_id.clone()),
+        agent_id: Some(agent.id.clone()),
+        agent_name: None,
+        agent_identifier: None,
+        agent_token: String::new(),
+        vault_id: None,
+    };
+    let (decision, matched) = policy_engine::preview(
+        &ctx,
+        hostname,
+        &method,
+        &path,
+        has_injections,
+        policy::is_llm_host(hostname),
+        serving_connection.as_deref(),
+        &inject::secret_ids_on_path(&rules, &path),
+        &rules_v2,
+    );
+    let rule = rule_shown(matched, matches!(decision, PreviewDecision::Blocked { .. }));
+
+    // The item whose rule applies on this path, as the request log names it.
+    let mut scratch_headers = hyper::HeaderMap::new();
+    let mut scratch_path = path.clone();
+    let (_, items) =
+        inject::apply_injections_tracked(&mut scratch_headers, &mut scratch_path, &rules);
+    let item = items.into_iter().next();
+
+    let (decision, reason) = match decision {
+        PreviewDecision::Blocked { rule_name } => (
+            CheckDecision::Blocked,
+            format!("The rule \"{rule_name}\" blocks this request."),
+        ),
+        PreviewDecision::BlockedByDefault => (
+            CheckDecision::Blocked,
+            "No rule allows this request.".to_string(),
+        ),
+        PreviewDecision::NeedsApproval { rule_id } if rule_id.is_empty() => (
+            CheckDecision::NeedsApproval,
+            "This request returns a secret, so a person must approve it.".to_string(),
+        ),
+        PreviewDecision::NeedsApproval { .. } => (
+            CheckDecision::NeedsApproval,
+            "A rule holds this request for a person's approval.".to_string(),
+        ),
+        PreviewDecision::Allow | PreviewDecision::AllowWithinLimit { .. } if item.is_none() => (
+            CheckDecision::NoItem,
+            "No item of the agent's serves this host and path. The request would be sent with no credential."
+                .to_string(),
+        ),
+        PreviewDecision::Allow => (
+            CheckDecision::Allowed,
+            "The agent's rules allow this request. A rule that reads the request's body was judged without one."
+                .to_string(),
+        ),
+        PreviewDecision::AllowWithinLimit { limit, window, .. } => {
+            let named = match &rule {
+                Some(rule) => format!("The rule \"{}\"", rule.name),
+                None => "A rule".to_string(),
+            };
+            (
+                CheckDecision::Allowed,
+                format!(
+                    "{named} allows this request up to {limit} times a {window}. A check does not count, so it cannot tell whether that limit is used up."
+                ),
+            )
+        }
+    };
+
+    // The usage meter, where a real request meets it: after every refusal
+    // above, and only for a call that would be sent with a credential. A
+    // request that would be held is not asked about: the real one waits for
+    // a person first and meets the meter after. Asking reads and counts
+    // nothing, and the meter is never told of a call here.
+    if decision == CheckDecision::Allowed {
+        let plan = super::usage_tier(meter, agent).await;
+        if let Admit::Refuse(refusal) = meter.admit(&ctx, hostname, &plan).await {
+            let (code, reason) = refusal_words(refusal).await;
+            return Ok(CheckAnswer {
+                decision: CheckDecision::Blocked,
+                item: None,
+                rule: None,
+                reason,
+                code,
+            });
+        }
+    }
+
+    Ok(CheckAnswer {
+        decision,
+        item,
+        rule,
+        reason,
+        code: None,
+    })
+}
+
+/// The agent row the tests seed, in a test-only file.
+#[cfg(test)]
+mod seed_test;
+
+/// Against REAL PostgreSQL, gated on `GATEWAY_TEST_DATABASE_URL` like the
+/// other gateway database tests:
+///
+///   GATEWAY_TEST_DATABASE_URL=postgres://… cargo test -p proxy check_pg
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use sqlx::PgPool;
+
+    use super::seed_test::agent_row;
+    use super::*;
+    use crate::test_support::{org, test_pool, workspace};
+
+    const HOST: &str = "api.check.test";
+    const GATED_HOST: &str = "acme.my.salesforce.com";
+    /// Stands in for a stored value: no answer may carry it.
+    const PLANTED: &str = "planted-value-41c7d09be2";
+
+    /// A store that counts every call made to it, keeps the key of every
+    /// count asked of it, and holds nothing.
+    #[derive(Default)]
+    struct CountingStore {
+        calls: AtomicUsize,
+        counted: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl CountingStore {
+        fn touch(&self) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CacheStore for CountingStore {
+        async fn get_raw(&self, _key: &str) -> Option<String> {
+            self.touch();
+            None
+        }
+        async fn set_raw(&self, _key: &str, _value: &str, _ttl_secs: u64) {
+            self.touch();
+        }
+        async fn del(&self, _key: &str) {
+            self.touch();
+        }
+        async fn del_by_prefix(&self, _prefix: &str) {
+            self.touch();
+        }
+        async fn incr(&self, key: &str, _ttl_secs: u64) -> Option<u64> {
+            self.touch();
+            self.counted.lock().unwrap().push(key.to_string());
+            None
+        }
+        async fn incrby(&self, _key: &str, _amount: u64, _ttl_secs: u64) -> Option<u64> {
+            self.touch();
+            None
+        }
+    }
+
+    async fn reset(pool: &PgPool, prefix: &str) {
+        let like = format!("{prefix}%");
+        for sql in [
+            "DELETE FROM policy_rule_targets WHERE rule_id LIKE $1",
+            "DELETE FROM policy_rule_identities WHERE rule_id LIKE $1",
+            "DELETE FROM policy_rules WHERE id LIKE $1",
+            "DELETE FROM access_profile_agents WHERE agent_id LIKE $1",
+            "DELETE FROM agents WHERE id LIKE $1",
+            "DELETE FROM secrets WHERE id LIKE $1",
+            "DELETE FROM app_connections WHERE id LIKE $1",
+            "DELETE FROM access_profile_vaults WHERE vault_id LIKE $1",
+            "DELETE FROM access_profiles WHERE id LIKE $1",
+            "DELETE FROM vaults WHERE id LIKE $1",
+            "DELETE FROM organizations WHERE id LIKE $1",
+        ] {
+            sqlx::query(sql).bind(&like).execute(pool).await.unwrap();
+        }
+    }
+
+    /// A vault with its profile and one agent on it.
+    async fn vault_with_agent(pool: &PgPool, org_id: &str, vault: &str, agent: &str) -> String {
+        workspace(pool, vault, org_id).await;
+        let profile = format!("{vault}-profile");
+        sqlx::query("INSERT INTO access_profiles (id, organization_id) VALUES ($1, $2)")
+            .bind(&profile)
+            .bind(org_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO access_profile_vaults (access_profile_id, vault_id, organization_id)
+             VALUES ($1, $2, $3)",
+        )
+        .bind(&profile)
+        .bind(vault)
+        .bind(org_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        agent_row(pool, vault, agent).await;
+        sqlx::query(
+            "INSERT INTO access_profile_agents (agent_id, access_profile_id, organization_id)
+             VALUES ($1, $2, $3)",
+        )
+        .bind(agent)
+        .bind(&profile)
+        .bind(org_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        profile
+    }
+
+    /// A generic secret of `vault` on `HOST`, holding `stored` as it is.
+    async fn secret(pool: &PgPool, id: &str, vault: &str, stored: &str) {
+        secret_on(pool, id, vault, stored, HOST).await;
+    }
+
+    /// A generic secret of `vault` on `host`, holding `stored` as it is.
+    async fn secret_on(pool: &PgPool, id: &str, vault: &str, stored: &str, host: &str) {
+        sqlx::query(
+            "INSERT INTO secrets
+               (id, scope, vault_id, name, type, encrypted_value, host_pattern,
+                injection_config, updated_at)
+             VALUES ($1, 'workspace', $2, $1, 'generic', $3, $4,
+                     '{\"headerName\":\"x-test-key\"}'::jsonb, now())",
+        )
+        .bind(id)
+        .bind(vault)
+        .bind(stored)
+        .bind(host)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// `PLANTED`, sealed as the product seals a secret's value.
+    async fn sealed(engine: &PolicyEngine, org_id: &str, id: &str) -> String {
+        engine
+            .crypto
+            .encrypt(PLANTED, &crypto::owners::SECRET_VALUE.owner(org_id, id))
+            .await
+            .unwrap()
+    }
+
+    struct Rule<'a> {
+        id: &'a str,
+        vault: &'a str,
+        profile: &'a str,
+        priority: i32,
+        action: &'a str,
+        require_approval: bool,
+        rate_limit: Option<i32>,
+        target: (&'a str, &'a [(&'a str, &'a str)]),
+    }
+
+    /// A published rule of `vault` naming its profile, with one target row
+    /// given as column values.
+    async fn rule(pool: &PgPool, rule: Rule<'_>) {
+        sqlx::query(
+            "INSERT INTO policy_rules
+               (id, scope, vault_id, status, generation, priority, name, action,
+                require_approval, rate_limit, rate_limit_window, updated_at)
+             VALUES ($1, 'workspace', $2, 'published', 1, $3, $1, $4, $5, $6, $7, now())",
+        )
+        .bind(rule.id)
+        .bind(rule.vault)
+        .bind(rule.priority)
+        .bind(rule.action)
+        .bind(rule.require_approval)
+        .bind(rule.rate_limit)
+        .bind(rule.rate_limit.map(|_| "minute"))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO policy_rule_identities (id, rule_id, access_profile_id)
+             VALUES ($1 || '-i', $1, $2)",
+        )
+        .bind(rule.id)
+        .bind(rule.profile)
+        .execute(pool)
+        .await
+        .unwrap();
+        let (kind, columns) = rule.target;
+        let names: Vec<&str> = columns.iter().map(|(c, _)| *c).collect();
+        let binds: Vec<String> = (0..columns.len()).map(|i| format!("${}", i + 3)).collect();
+        let sql = format!(
+            "INSERT INTO policy_rule_targets (id, rule_id, kind, {}) VALUES ($1 || '-t', $1, $2, {})",
+            names.join(", "),
+            binds.join(", ")
+        );
+        let mut query = sqlx::query(&sql).bind(rule.id).bind(kind);
+        for (_, value) in columns {
+            query = query.bind(*value);
+        }
+        query.execute(pool).await.unwrap();
+    }
+
+    struct World {
+        engine: PolicyEngine,
+        org: String,
+        agent: db::AgentRow,
+        secret: String,
+    }
+
+    /// One organization, one vault, one agent, one secret on `HOST` that a
+    /// rule lets the agent use, and three more rules by path: a block, an
+    /// approval and a rate limit.
+    async fn world(prefix: &str, stored: Option<&str>) -> Option<World> {
+        let pool = test_pool().await?;
+        reset(&pool, prefix).await;
+        let engine = PolicyEngine::test_with_pool(pool.clone(), std::time::Duration::from_secs(1));
+        let id = |s: &str| format!("{prefix}{s}");
+        let (o, vault, agent_id, secret_id) = (id("org"), id("v"), id("agent"), id("secret"));
+        org(&pool, &o).await;
+        let profile = vault_with_agent(&pool, &o, &vault, &agent_id).await;
+        let value = match stored {
+            Some(stored) => stored.to_string(),
+            None => sealed(&engine, &o, &secret_id).await,
+        };
+        secret(&pool, &secret_id, &vault, &value).await;
+        let base = |rule_id: &'static str| (id(rule_id), vault.clone(), profile.clone());
+        let (rid, v, p) = base("r-secret");
+        rule(
+            &pool,
+            Rule {
+                id: &rid,
+                vault: &v,
+                profile: &p,
+                priority: 50,
+                action: "allow",
+                require_approval: false,
+                rate_limit: None,
+                target: ("secret", &[("secret_id", &secret_id)]),
+            },
+        )
+        .await;
+        for (name, path, action, require_approval, rate_limit) in [
+            ("r-block", "/blocked/*", "block", false, None),
+            ("r-ask", "/ask/*", "allow", true, None),
+            ("r-limit", "/limited/*", "allow", false, Some(1)),
+        ] {
+            let (rid, v, p) = base(name);
+            rule(
+                &pool,
+                Rule {
+                    id: &rid,
+                    vault: &v,
+                    profile: &p,
+                    priority: 1,
+                    action,
+                    require_approval,
+                    rate_limit,
+                    target: ("network", &[("host_pattern", HOST), ("path_pattern", path)]),
+                },
+            )
+            .await;
+        }
+        let agent = db::find_agent_by_id_in_organization(&pool, &o, &agent_id)
+            .await
+            .unwrap()
+            .expect("the agent, by id in its organization");
+        Some(World {
+            engine,
+            org: o,
+            agent,
+            secret: secret_id,
+        })
+    }
+
+    async fn ask(world: &World, method: &str, url: &str) -> Result<CheckAnswer, CheckFailure> {
+        check(&world.engine, &world.agent, &CheckRequest { method, url }).await
+    }
+
+    /// What a real request to `path` on `HOST` would get: the item its
+    /// credential comes from, and the live decision. The decision counts
+    /// against `cache`, as a real request does.
+    async fn real(
+        world: &World,
+        path: &str,
+        cache: &dyn CacheStore,
+    ) -> (Option<ItemRef>, policy::PolicyDecision) {
+        let resolved = world
+            .engine
+            .resolve_uncached(&world.agent, HOST)
+            .await
+            .expect("the real resolve");
+        let mut headers = hyper::HeaderMap::new();
+        let mut sent_path = path.to_string();
+        let (_, items) = inject::apply_injections_tracked(
+            &mut headers,
+            &mut sent_path,
+            &resolved.injection_rules,
+        );
+        let ctx = ProxyContext {
+            workspace_id: Some(world.agent.workspace_id.clone()),
+            organization_id: Some(world.agent.organization_id.clone()),
+            agent_id: Some(world.agent.id.clone()),
+            agent_name: None,
+            agent_identifier: None,
+            agent_token: String::new(),
+            vault_id: None,
+        };
+        let (decision, _) = policy_engine::evaluate(
+            &ctx,
+            HOST,
+            "GET",
+            path,
+            policy::ConditionBody::None,
+            !resolved.injection_rules.is_empty(),
+            false,
+            None,
+            &inject::secret_ids_on_path(&resolved.injection_rules, path),
+            cache,
+            &resolved.policy_rules_v2,
+        )
+        .await;
+        (items.into_iter().next(), decision)
+    }
+
+    /// Every decision word, and the item and rule each names.
+    #[tokio::test]
+    async fn check_pg_answers_each_decision() {
+        let Some(world) = world("gwchk-d-", None).await else {
+            return;
+        };
+        let url = |path: &str| format!("https://{HOST}{path}");
+        let item = Some(ItemRef::secret(&world.secret));
+
+        let allowed = ask(&world, "GET", &url("/v1/things")).await.unwrap();
+        assert_eq!(allowed.decision, CheckDecision::Allowed);
+        assert_eq!(allowed.item, item);
+        // The vault's own rule is named, with its id.
+        let rule = allowed.rule.expect("the rule that allowed it");
+        assert_eq!(rule.name, "gwchk-d-r-secret");
+        assert!(rule.id.is_some());
+
+        let blocked = ask(&world, "GET", &url("/blocked/x")).await.unwrap();
+        assert_eq!(blocked.decision, CheckDecision::Blocked);
+        assert_eq!(
+            blocked.rule.map(|r| r.name),
+            Some(format!("{}r-block", "gwchk-d-"))
+        );
+
+        let held = ask(&world, "POST", &url("/ask/x")).await.unwrap();
+        assert_eq!(held.decision, CheckDecision::NeedsApproval);
+
+        // A lower-case method is the same method.
+        let limited = ask(&world, "get", &url("/limited/x")).await.unwrap();
+        assert_eq!(limited.decision, CheckDecision::Allowed);
+        assert!(
+            limited.reason.contains("1 times a minute"),
+            "{}",
+            limited.reason
+        );
+
+        // A host nothing of the agent's serves.
+        let none = ask(&world, "GET", "https://api.elsewhere.test/v1")
+            .await
+            .unwrap();
+        assert_eq!(none.decision, CheckDecision::NoItem);
+        assert_eq!(none.item, None);
+
+        let refused = ask(&world, "GET", "https://10.0.0.1/v1").await.unwrap();
+        assert_eq!(refused.decision, CheckDecision::DestinationRefused);
+
+        for url in ["ftp://api.check.test/x", "not a url", "https://"] {
+            assert_eq!(
+                ask(&world, "GET", url).await,
+                Err(CheckFailure::InvalidUrl),
+                "{url}"
+            );
+        }
+    }
+
+    /// A usage meter that writes down what it is asked and told, and
+    /// refuses when told to.
+    #[derive(Default)]
+    struct TestMeter {
+        refuse: bool,
+        /// The organization, the host and the plan label of each question.
+        asked: std::sync::Mutex<Vec<(Option<String>, String, String)>>,
+        told: AtomicUsize,
+    }
+
+    const REFUSAL_CODE: &str = "meter_refused";
+    const REFUSAL_WORDS: &str = "the test meter refused this call";
+
+    #[async_trait::async_trait]
+    impl UsageMeter for TestMeter {
+        async fn admit(&self, ctx: &ProxyContext, host: &str, plan: &str) -> Admit {
+            self.asked.lock().unwrap().push((
+                ctx.organization_id.clone(),
+                host.to_string(),
+                plan.to_string(),
+            ));
+            if self.refuse {
+                Admit::Refuse(context::hooks::forbidden(REFUSAL_CODE, REFUSAL_WORDS))
+            } else {
+                Admit::Allow
+            }
+        }
+
+        fn record(&self, _call: context::hooks::MeteredCall) {
+            self.told.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A meter that is the shared default and nothing more.
+    struct DefaultMeter;
+    impl UsageMeter for DefaultMeter {}
+
+    async fn ask_with(world: &World, url: &str, meter: &dyn UsageMeter) -> CheckAnswer {
+        let request = CheckRequest { method: "GET", url };
+        check_with(&world.engine, &world.agent, &request, &NoStore, meter)
+            .await
+            .unwrap()
+    }
+
+    /// The meter is asked where a real request asks it: once for a call
+    /// that would be sent with a credential, under the agent's own
+    /// organization and the meter's own tier for it (empty for a meter
+    /// with no tiers). It is not asked about a request a
+    /// rule blocks, one that would be held, one with no item, or one the
+    /// destination guard refuses. It is never told of a call.
+    #[tokio::test]
+    async fn check_pg_asks_the_usage_meter_only_for_a_call_that_would_be_sent() {
+        let Some(world) = world("gwchk-m-", None).await else {
+            return;
+        };
+        let meter = TestMeter::default();
+        let url = |path: &str| format!("https://{HOST}{path}");
+
+        let allowed = ask_with(&world, &url("/v1/things"), &meter).await;
+        assert_eq!(allowed.decision, CheckDecision::Allowed);
+        assert_eq!(allowed.code, None);
+        assert_eq!(
+            meter.asked.lock().unwrap().clone(),
+            vec![(Some(world.org.clone()), HOST.to_string(), String::new())]
+        );
+
+        for (address, decision) in [
+            (url("/blocked/x"), CheckDecision::Blocked),
+            (url("/ask/x"), CheckDecision::NeedsApproval),
+            (
+                "https://api.elsewhere.test/v1".to_string(),
+                CheckDecision::NoItem,
+            ),
+            (
+                "https://10.0.0.1/v1".to_string(),
+                CheckDecision::DestinationRefused,
+            ),
+        ] {
+            let answer = ask_with(&world, &address, &meter).await;
+            assert_eq!(answer.decision, decision, "{address}");
+        }
+        assert_eq!(meter.asked.lock().unwrap().len(), 1, "asked again");
+        assert_eq!(meter.told.load(Ordering::SeqCst), 0, "told of a call");
+    }
+
+    /// A refusal by the meter is the check's answer, in the meter's own
+    /// code and words, and it names no item: none would be used. What
+    /// refuses before the meter still answers as itself.
+    #[tokio::test]
+    async fn check_pg_answers_the_usage_meters_refusal_in_its_own_words() {
+        let Some(world) = world("gwchk-u-", None).await else {
+            return;
+        };
+        let meter = TestMeter {
+            refuse: true,
+            ..TestMeter::default()
+        };
+        let url = |path: &str| format!("https://{HOST}{path}");
+
+        let refused = ask_with(&world, &url("/v1/things"), &meter).await;
+        assert_eq!(
+            refused,
+            CheckAnswer {
+                decision: CheckDecision::Blocked,
+                item: None,
+                rule: None,
+                reason: REFUSAL_WORDS.to_string(),
+                code: Some(REFUSAL_CODE.to_string()),
+            }
+        );
+
+        let by_rule = ask_with(&world, &url("/blocked/x"), &meter).await;
+        assert_eq!(by_rule.decision, CheckDecision::Blocked);
+        assert_eq!(by_rule.code, None);
+        assert!(by_rule.rule.is_some(), "the rule that blocks is named");
+        let held = ask_with(&world, &url("/ask/x"), &meter).await;
+        assert_eq!(held.decision, CheckDecision::NeedsApproval);
+        assert_eq!(held.code, None);
+        assert_eq!(meter.told.load(Ordering::SeqCst), 0, "told of a call");
+    }
+
+    /// With the shared default meter, which the public build runs, an
+    /// allowed check stays allowed and carries no meter code.
+    #[tokio::test]
+    async fn check_pg_the_default_meter_changes_no_answer() {
+        let Some(world) = world("gwchk-p-", None).await else {
+            return;
+        };
+        let allowed = ask_with(&world, &format!("https://{HOST}/v1/things"), &DefaultMeter).await;
+        assert_eq!(allowed.decision, CheckDecision::Allowed);
+        assert_eq!(allowed.item, Some(ItemRef::secret(&world.secret)));
+        assert_eq!(allowed.code, None);
+        assert!(allowed.rule.is_some());
+    }
+
+    /// A refusal with no words, or one that is not JSON, still answers.
+    #[tokio::test]
+    async fn a_refusal_with_no_words_gets_the_plain_ones() {
+        use http_body_util::{Either, Full};
+        use hyper::body::Bytes;
+
+        let body = |text: &'static str| {
+            hyper::Response::new(Either::Left(Full::new(Bytes::from_static(text.as_bytes()))))
+        };
+        assert_eq!(
+            refusal_words(body(r#"{"error":"some_code"}"#)).await,
+            (Some("some_code".to_string()), METER_REFUSES.to_string())
+        );
+        assert_eq!(
+            refusal_words(body("not json")).await,
+            (None, METER_REFUSES.to_string())
+        );
+        assert_eq!(
+            refusal_words(body(r#"{"error":7,"message":"why"}"#)).await,
+            (None, "why".to_string())
+        );
+    }
+
+    /// The check and a real request name the same item and reach the same
+    /// decision, for an allowed, a blocked and a held request.
+    #[tokio::test]
+    async fn check_pg_agrees_with_a_real_request() {
+        let Some(world) = world("gwchk-r-", None).await else {
+            return;
+        };
+        let cache = cache::in_memory();
+        let mut seen = Vec::new();
+        for path in ["/v1/things", "/blocked/x", "/ask/x"] {
+            let (real_item, real_decision) = real(&world, path, &*cache).await;
+            let answer = ask(&world, "GET", &format!("https://{HOST}{path}"))
+                .await
+                .unwrap();
+            let real_word = match real_decision {
+                policy::PolicyDecision::Allow => CheckDecision::Allowed,
+                policy::PolicyDecision::ManualApproval { .. } => CheckDecision::NeedsApproval,
+                _ => CheckDecision::Blocked,
+            };
+            assert_eq!(answer.decision, real_word, "{path}");
+            assert_eq!(answer.item, real_item, "{path}: the item");
+            assert_eq!(answer.item, Some(ItemRef::secret(&world.secret)), "{path}");
+            seen.push(answer.decision);
+        }
+        assert_eq!(
+            seen,
+            [
+                CheckDecision::Allowed,
+                CheckDecision::Blocked,
+                CheckDecision::NeedsApproval
+            ]
+        );
+    }
+
+    /// A whole check, its budget and its decision, on one store. The store
+    /// sees one call for each check and no other: the count of the agent's
+    /// checks, under the budget's own key. Nothing is read from it, so no
+    /// decision comes from a cache, and nothing else is written.
+    /// After many checks of a rate-limited request, the one request the
+    /// limit allows is still there.
+    #[tokio::test]
+    async fn check_pg_leaves_no_cache_entry_and_counts_nothing() {
+        let Some(world) = world("gwchk-c-", None).await else {
+            return;
+        };
+        let counting = CountingStore::default();
+        let mut checks = 0;
+        for path in ["/v1/things", "/blocked/x", "/ask/x", "/limited/x"] {
+            let url = format!("https://{HOST}{path}");
+            let request = CheckRequest {
+                method: "GET",
+                url: &url,
+            };
+            for _ in 0..5 {
+                assert_eq!(
+                    budget_spent(&counting, &world.org, &world.agent.id).await,
+                    None
+                );
+                check_with(
+                    &world.engine,
+                    &world.agent,
+                    &request,
+                    &counting,
+                    context::hooks::usage_meter(),
+                )
+                .await
+                .unwrap();
+                checks += 1;
+            }
+        }
+        let counted = counting.counted.lock().unwrap().clone();
+        assert_eq!(counting.calls.load(Ordering::SeqCst), checks);
+        assert_eq!(counted.len(), checks);
+        let budget_key = format!("check-budget:{}:{}:", world.org, world.agent.id);
+        for key in &counted {
+            assert!(key.starts_with(&budget_key), "{key}");
+        }
+
+        // The real decision counts: the first is allowed, the second is not.
+        let cache = cache::in_memory();
+        for _ in 0..20 {
+            let answer = ask(&world, "GET", &format!("https://{HOST}/limited/x"))
+                .await
+                .unwrap();
+            assert_eq!(answer.decision, CheckDecision::Allowed);
+        }
+        let (_, first) = real(&world, "/limited/x", &*cache).await;
+        assert!(matches!(first, policy::PolicyDecision::Allow), "{first:?}");
+        let (_, second) = real(&world, "/limited/x", &*cache).await;
+        assert!(
+            matches!(second, policy::PolicyDecision::RateLimited { .. }),
+            "{second:?}"
+        );
+    }
+
+    /// A check reads no value. The stored value here is not a ciphertext,
+    /// so a real resolve cannot read it and injects nothing. The check still
+    /// names the item: it never tried.
+    #[tokio::test]
+    async fn check_pg_never_reads_a_value() {
+        let Some(world) = world("gwchk-n-", Some("not a ciphertext")).await else {
+            return;
+        };
+        let resolved = world
+            .engine
+            .resolve_uncached(&world.agent, HOST)
+            .await
+            .unwrap();
+        assert!(resolved.injection_rules.is_empty());
+        assert!(resolved.credential_skipped);
+
+        let answer = ask(&world, "GET", &format!("https://{HOST}/v1/things"))
+            .await
+            .unwrap();
+        assert_eq!(answer.decision, CheckDecision::Allowed);
+        assert_eq!(answer.item, Some(ItemRef::secret(&world.secret)));
+    }
+
+    /// No answer carries a stored value, in any field.
+    #[tokio::test]
+    async fn check_pg_answers_carry_no_value() {
+        let Some(world) = world("gwchk-v-", None).await else {
+            return;
+        };
+        // The value is really there: a real resolve injects it.
+        let resolved = world
+            .engine
+            .resolve_uncached(&world.agent, HOST)
+            .await
+            .unwrap();
+        let mut headers = hyper::HeaderMap::new();
+        let mut path = "/v1/things".to_string();
+        inject::apply_injections(&mut headers, &mut path, &resolved.injection_rules);
+        assert_eq!(
+            headers.get("x-test-key").and_then(|v| v.to_str().ok()),
+            Some(PLANTED)
+        );
+
+        for path in ["/v1/things", "/blocked/x", "/ask/x", "/limited/x"] {
+            let answer = ask(&world, "GET", &format!("https://{HOST}{path}")).await;
+            let shown = format!("{answer:?}");
+            assert!(!shown.contains(PLANTED), "{path}: {shown}");
+        }
+    }
+
+    /// A connection whose host is inside its credential is not decided:
+    /// the check says so and never guesses.
+    #[tokio::test]
+    async fn check_pg_does_not_decide_for_a_host_gated_connection() {
+        let prefix = "gwchk-g-";
+        let Some(world) = world(prefix, None).await else {
+            return;
+        };
+        let pool = &world.engine.pool;
+        let conn = format!("{prefix}conn");
+        sqlx::query(
+            "INSERT INTO app_connections
+               (id, scope, vault_id, provider, status, credentials, updated_at)
+             VALUES ($1, 'workspace', $2, 'salesforce', 'connected', 'x', now())",
+        )
+        .bind(&conn)
+        .bind(&world.agent.workspace_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        let rid = format!("{prefix}r-conn");
+        let profile = format!("{}-profile", world.agent.workspace_id);
+        rule(
+            pool,
+            Rule {
+                id: &rid,
+                vault: &world.agent.workspace_id,
+                profile: &profile,
+                priority: 60,
+                action: "allow",
+                require_approval: false,
+                rate_limit: None,
+                target: ("connection", &[("app_connection_id", &conn)]),
+            },
+        )
+        .await;
+        let answer = ask(
+            &world,
+            "GET",
+            &format!("https://{GATED_HOST}/services/data/v60.0/query"),
+        )
+        .await;
+        assert_eq!(answer, Err(CheckFailure::Undecided(NEEDS_THE_CREDENTIAL)));
+    }
+
+    /// Two agents, each on a vault of its own, that a rule each gives a
+    /// secret of its own.
+    /// A check names what the asking agent would use and nothing of the
+    /// other's: the other's secret is no item of its answer, and the
+    /// other's rule is no rule of it.
+    #[tokio::test]
+    async fn check_pg_names_nothing_of_another_agent_of_the_vault() {
+        const OTHER_HOST: &str = "api.other-agent.test";
+        let prefix = "gwchk-s-";
+        let Some(world) = world(prefix, None).await else {
+            return;
+        };
+        let pool = &world.engine.pool;
+        let id = |s: &str| format!("{prefix}{s}");
+        let (vault, other_agent, other_secret, other_rule) =
+            (id("v2"), id("agent-two"), id("secret-two"), id("r-two"));
+        // A vault has one profile, and its agents share what the profile's
+        // rules give. Agents with different access are on different vaults.
+        let profile = vault_with_agent(pool, &world.org, &vault, &other_agent).await;
+        let value = sealed(&world.engine, &world.org, &other_secret).await;
+        secret_on(pool, &other_secret, &vault, &value, OTHER_HOST).await;
+        rule(
+            pool,
+            Rule {
+                id: &other_rule,
+                vault: &vault,
+                profile: &profile,
+                priority: 50,
+                action: "allow",
+                require_approval: false,
+                rate_limit: None,
+                target: ("secret", &[("secret_id", &other_secret)]),
+            },
+        )
+        .await;
+        let other = db::find_agent_by_id_in_organization(pool, &world.org, &other_agent)
+            .await
+            .unwrap()
+            .expect("the second agent");
+        async fn ask_as(engine: &PolicyEngine, agent: &db::AgentRow, host: &str) -> CheckAnswer {
+            let url = format!("https://{host}/v1/things");
+            let request = CheckRequest {
+                method: "GET",
+                url: &url,
+            };
+            check(engine, agent, &request).await.unwrap()
+        }
+        let engine = &world.engine;
+
+        // Each agent on its own host: its own secret.
+        let own = ask_as(engine, &other, OTHER_HOST).await;
+        assert_eq!(own.decision, CheckDecision::Allowed);
+        assert_eq!(own.item, Some(ItemRef::secret(&other_secret)));
+        let own = ask_as(engine, &world.agent, HOST).await;
+        assert_eq!(own.item, Some(ItemRef::secret(&world.secret)));
+
+        // Each agent on the other's host: no item, and no word of the
+        // other's secret or rule.
+        for (agent, host, foreign) in [
+            (
+                &world.agent,
+                OTHER_HOST,
+                [other_secret.as_str(), other_rule.as_str()],
+            ),
+            (&other, HOST, [world.secret.as_str(), "gwchk-s-r-secret"]),
+        ] {
+            let answer = ask_as(engine, agent, host).await;
+            assert_eq!(answer.decision, CheckDecision::NoItem, "{host}");
+            assert_eq!(answer.item, None, "{host}");
+            let said = format!("{answer:?}");
+            for name in foreign {
+                assert!(!said.contains(name), "{host}: {said}");
+            }
+        }
+    }
+
+    /// The count of an agent's checks stops at the budget, and another
+    /// agent's, or the same id in another organization, is not counted
+    /// with it.
+    #[tokio::test]
+    async fn an_agent_has_its_own_budget_of_checks() {
+        let cache = cache::in_memory();
+        for n in 1..=CHECKS_PER_WINDOW {
+            assert_eq!(budget_spent(&*cache, "o1", "a1").await, None, "check {n}");
+        }
+        let wait = budget_spent(&*cache, "o1", "a1").await;
+        assert!(
+            wait.is_some_and(|secs| (1..=CHECK_WINDOW_SECS).contains(&secs)),
+            "{wait:?}"
+        );
+        assert_eq!(budget_spent(&*cache, "o1", "a2").await, None);
+        assert_eq!(budget_spent(&*cache, "o2", "a1").await, None);
+    }
+
+    /// The budget of checks is no rule's counter. After more checks than
+    /// the budget holds, on the store a rule counts in, a rule that allows
+    /// one request a day still lets that one through, and refuses the next.
+    #[tokio::test]
+    async fn the_budget_of_checks_moves_no_rule_counter() {
+        let cache = cache::in_memory();
+        for _ in 0..CHECKS_PER_WINDOW + 5 {
+            budget_spent(&*cache, "o1", "a1").await;
+        }
+        let real =
+            || policy::check_rate_limit("o1", "w1", "r1", "one a day", 1, 86_400, "a1", &*cache);
+        let first = real().await;
+        assert!(first.is_none(), "{first:?}");
+        let second = real().await;
+        assert!(
+            matches!(second, Some(policy::PolicyDecision::RateLimited { .. })),
+            "{second:?}"
+        );
+    }
+
+    /// A rule of the agent's vault is named with its id. A rule set above
+    /// the vault is named only when it blocks, and never with its id.
+    #[test]
+    fn a_rule_set_above_the_vault_is_named_only_when_it_blocks() {
+        let matched = |scope: &str| {
+            Some(policy::MatchedRule {
+                logical_id: "logical-1".to_string(),
+                name: "a rule".to_string(),
+                scope: scope.to_string(),
+                grant_tool: None,
+            })
+        };
+        let own = Some(CheckRule {
+            id: Some("logical-1".to_string()),
+            name: "a rule".to_string(),
+        });
+        assert_eq!(rule_shown(matched("workspace"), false), own);
+        assert_eq!(rule_shown(matched("workspace"), true), own);
+        assert_eq!(rule_shown(matched("organization"), false), None);
+        assert_eq!(
+            rule_shown(matched("organization"), true),
+            Some(CheckRule {
+                id: None,
+                name: "a rule".to_string(),
+            })
+        );
+        assert_eq!(rule_shown(None, true), None);
+    }
+
+    /// The agent is read by its id inside one organization: another
+    /// organization's name with the same agent id finds nothing.
+    #[tokio::test]
+    async fn check_pg_an_agent_of_another_organization_is_not_found() {
+        let prefix = "gwchk-o-";
+        let Some(world) = world(prefix, None).await else {
+            return;
+        };
+        let pool = &world.engine.pool;
+        let other = format!("{prefix}other-org");
+        org(pool, &other).await;
+        let mut found = Vec::new();
+        for organization in [world.org.as_str(), other.as_str(), ""] {
+            found.push(
+                db::find_agent_by_id_in_organization(pool, organization, &world.agent.id)
+                    .await
+                    .unwrap()
+                    .map(|agent| agent.id),
+            );
+        }
+        assert_eq!(found, [Some(world.agent.id.clone()), None, None]);
+    }
+}

@@ -1,7 +1,7 @@
 //! One unit of database work, judged the way an HTTP request is.
 //!
 //! The same steps as the forward path, in the same order: the workspace's
-//! app availability, then the first-match policy engine over the published
+//! reachable apps, then the first-match policy engine over the published
 //! rules, then a human approval when a rule asks for one. Each refusal and
 //! each approval step leaves its request-log row, and an allowed unit leaves
 //! one once its result is known ([`Admitted::finish`]). The engine adapter
@@ -104,7 +104,7 @@ impl Admitted {
             existing_log_id = Some(held.log_id);
         }
         meta.existing_log_id = existing_log_id;
-        telemetry::on_request(meta.into_event(None));
+        telemetry::on_request(meta.into_event());
     }
 }
 
@@ -164,7 +164,7 @@ impl Gate<'_> {
         // A restricted workspace reaches only the apps it was granted, on
         // every lane.
         if let Some(provider) =
-            ee::principals::app_availability_block(host, path, &self.resolved.available_apps)
+            context::hooks::app_access().refused_provider(host, path, &self.resolved.reachable_apps)
         {
             self.record(
                 RequestDecision::Blocked {
@@ -195,6 +195,7 @@ impl Gate<'_> {
             true,
             false,
             Some(&self.login.connection_id),
+            &[],
             self.cache,
             &self.resolved.policy_rules_v2,
         )
@@ -305,7 +306,10 @@ impl Gate<'_> {
             raw_body: None,
             app: Some(self.engine.provider.to_string()),
             batch: None,
-            similar: None,
+            rule_id: matched_rule
+                .as_ref()
+                .and_then(MatchedRule::workspace_logical_id),
+            grant_tool: matched_rule.as_ref().and_then(|m| m.grant_tool.clone()),
             created_at: now,
             expires_at: now + APPROVAL_TIMEOUT_SECS,
         };
@@ -327,7 +331,7 @@ impl Gate<'_> {
                         generic_card: false,
                     });
                     meta.matched_rule = matched_rule.clone();
-                    let mut event = meta.into_event(None);
+                    let mut event = meta.into_event();
                     event.log_id = Some(log_id.clone());
                     telemetry::on_request(event);
                 }
@@ -346,7 +350,7 @@ impl Gate<'_> {
                 });
                 meta.existing_log_id = Some(log_id.clone());
                 meta.matched_rule = matched_rule.clone();
-                telemetry::on_request(meta.into_event(None));
+                telemetry::on_request(meta.into_event());
             }
         };
 
@@ -461,6 +465,10 @@ impl Gate<'_> {
         meta.provider = self.engine.provider.to_string();
         meta.injected = true;
         meta.injection_count = 1;
+        // The login is the connection's credential: name it.
+        meta.item_refs = vec![telemetry::core::ItemRef::app_connection(
+            &self.login.connection_id,
+        )];
         meta.connection_label = self.login.connection_label.clone();
         meta.statement = Some(unit.normalized.to_string());
         Some(meta)
@@ -477,7 +485,7 @@ impl Gate<'_> {
         if let Some(mut meta) = self.meta(unit, class, 403, elapsed_ms(start)) {
             meta.decision = Some(decision);
             meta.matched_rule = matched_rule;
-            telemetry::on_request(meta.into_event(None));
+            telemetry::on_request(meta.into_event());
         }
     }
 }
@@ -513,10 +521,6 @@ fn rejection_message(rejection: Rejection) -> String {
         Rejection::Expired => {
             "Nobody approved this statement in time; it was not run. Ask the user before retrying."
         }
-        Rejection::Superseded => {
-            "The user sent a new message that changes this request, so the statement was withdrawn before anyone \
-             approved it; it was not run. Read the user's latest message and send a revised statement."
-        }
     }
     .to_string()
 }
@@ -527,11 +531,7 @@ mod tests {
 
     #[test]
     fn rejections_say_nothing_ran_and_what_to_do() {
-        for rejection in [
-            Rejection::Declined,
-            Rejection::Expired,
-            Rejection::Superseded,
-        ] {
+        for rejection in [Rejection::Declined, Rejection::Expired] {
             let message = rejection_message(rejection);
             assert!(message.contains("not run"), "{rejection:?}: {message}");
         }

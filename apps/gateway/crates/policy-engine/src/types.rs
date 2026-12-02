@@ -40,9 +40,8 @@ pub(super) struct PolicyRequest {
     pub host: String,
     pub path: String,
     pub method: String,
-    pub agent_id: String,
-    /// The requesting agent's resolved principal set (step 6): the human users +
-    /// directory groups its workspace inherits via WorkspaceAccess. Resolved once at
+    /// The requesting agent's resolved principal set: the human users +
+    /// groups its workspace is granted, directly or through a group. Resolved once at
     /// connect (never per request); a `User`/`Group` rule identity matches iff it
     /// is in the matching set. Empty for pure-agent traffic (and always in OSS)
     /// → only `Agent`/"any" rules can match.
@@ -56,6 +55,14 @@ pub(super) struct PolicyRequest {
     /// connection serves it (uncredentialed, secret-served, vault, or the
     /// non-serving wipe). `Target::Connection` matches only against this id.
     pub winning_connection_id: Option<String>,
+    /// The agent's vault profile, `None` for an agent with no
+    /// profile row. `Identity::Profile` matches only this id.
+    pub profile_id: Option<String>,
+    /// The secrets this request carries: the ids of the injection rules that
+    /// apply on its path, after secret disambiguation
+    /// (`inject::injected_items`, the same set the forward path applies). An
+    /// item permission rule's secret target matches only these.
+    pub injected_secret_ids: Vec<String>,
 }
 
 impl PolicyRequest {
@@ -136,17 +143,20 @@ impl Decision {
 
 // ── Internal new-model shapes for the evaluator ──────────────────────────────
 
-/// A rule identity. `Agent` matches the requesting agent by id; the directory
-/// kinds (step 6) match against the connection's resolved principal set —
-/// `User`/`Group` ∈ the request's `user_ids`/`group_ids`. Empty `identities`
+/// A rule identity. The directory kinds match against the connection's
+/// resolved principal set: `User`/`Group` ∈ the request's
+/// `user_ids`/`group_ids`. A row naming one agent decodes to `Unresolved`:
+/// access is the vault profile's, never the agent's own. Empty `identities`
 /// on a rule = "any". `Unresolved` is the fail-safe for a row with no
 /// principal (the DB `one_principal` CHECK makes this unreachable) — it never
 /// matches, so a malformed rule can't silently widen to "any".
 #[derive(Debug, Clone)]
 pub(super) enum Identity {
-    Agent(String),
     User(String),
     Group(String),
+    /// A vault's access profile: matches the agents on it, which
+    /// is `request.profile_id`.
+    Profile(String),
     Unresolved,
 }
 
@@ -226,7 +236,7 @@ mod method_filter_tests {
 /// (§7.7) — or, with NO tools, the whole app: host-only against every catalog
 /// tool host of the provider; `Connection` binds one specific connection —
 /// winner-id equality plus the same catalog expansion; `Secret` gates its
-/// resolved host(s) (step 8). The translator (step-4 shadow / corpus) only
+/// resolved host(s). The translator (shadow mode and the corpus) only
 /// emits `Network`; the live v2 assembler emits all four.
 #[derive(Debug, Clone)]
 pub(super) enum Target {
@@ -271,7 +281,15 @@ pub(super) enum Target {
     /// allow rule (and inject at connect), block on a block rule — symmetric with an
     /// `App` target. Empty = the secret couldn't be resolved (e.g. deleted) → never
     /// matches (fail-closed).
-    Secret { host_patterns: Vec<String> },
+    ///
+    /// `id` is the one secret a specific target names (`None` for a level
+    /// scope). On an item permission rule (`source = "permission"`) the
+    /// target governs that ITEM, not its host: it matches only when this
+    /// request injects that secret (`PolicyRequest::injected_secret_ids`).
+    Secret {
+        id: Option<String>,
+        host_patterns: Vec<String>,
+    },
     /// A target the block/allow engine can't resolve: an unknown kind, a
     /// provider-less app row, or a `connection` target whose connection is absent
     /// from the fenced connect-time map (deleted in the cache window, or a
@@ -291,8 +309,16 @@ pub(super) struct NewRule {
     /// Generation-stable identity for the rate counter (see PolicyRuleV2Row).
     pub logical_id: String,
     pub name: String,
+    /// Rule origin (`grant` | `custom` | `default` | ...): a `grant` row that
+    /// holds for approval names, on its pending row, the catalog tool the
+    /// request hit (`MatchedRule::grant_tool`).
+    pub source: String,
     pub scope: Scope,
-    pub priority: usize,
+    /// First-match order within a scope, lower first. Signed, the column's own
+    /// type: the loaders order by it as it is stored (`ORDER BY r.priority,
+    /// r.logical_id, r.id`) and so does the API's evaluator, so the sort here
+    /// must too.
+    pub priority: i32,
     pub is_default: bool,
     pub identities: Vec<Identity>,
     pub targets: Vec<Target>,

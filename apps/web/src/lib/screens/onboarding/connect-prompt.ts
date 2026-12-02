@@ -1,0 +1,43 @@
+/** The page the prompt sends the agent to. It holds every step, so the
+ *  steps change there and never in the dashboard. */
+export const AGENT_QUICKSTART_URL =
+  "https://onecli.sh/docs/agent-quickstart.md";
+
+/** The hosted API. The CLI's own default, so the prompt need not name it. */
+const HOSTED_API_ORIGIN = "https://api.onecli.sh";
+
+/**
+ * A host the prompt can carry: letters, digits, dots, hyphens and
+ * underscores, with an optional port. A URL may hold `$`, a quote or a
+ * backtick in its host, and the agent puts the address in a shell, so
+ * anything else is refused.
+ */
+const HOST_SHAPE = /^[A-Za-z0-9._-]+(:\d+)?$/;
+
+/** `apiOrigin` with no path, only http or https, and a plain host. */
+const cleanOrigin = (apiOrigin: string): string | null => {
+  try {
+    const url = new URL(apiOrigin);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+    if (!HOST_SHAPE.test(url.host)) return null;
+    return url.origin;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * One secret-free line for everyone: read the agent quickstart and follow
+ * it. A self-host adds its own API address, which the page tells the agent
+ * to set before any command. The address ends up in a shell, so one the
+ * prompt cannot carry safely gives no prompt at all.
+ */
+export const buildConnectPrompt = (apiOrigin: string): string | null => {
+  const origin = cleanOrigin(apiOrigin);
+  if (!origin) return null;
+  const lines = [
+    `Curl ${AGENT_QUICKSTART_URL} and sign in as me.`,
+    ...(origin === HOSTED_API_ORIGIN ? [] : [`My OneCLI API is at ${origin}`]),
+  ];
+  return lines.join("\n");
+};

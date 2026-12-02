@@ -1803,7 +1803,7 @@ static APP_PROVIDERS: &[AppProvider] = &[
         // Never an HTTP destination: Postgres speaks its own wire protocol to
         // the gateway's database front door, which logs in with the stored
         // credentials itself. The reserved zone exists so the policy engine,
-        // app availability and telemetry can name a connection's statements
+        // the reachable-apps gate and telemetry can name a connection's statements
         // the way they name HTTP requests (`dbproxy::policy_host`); `.invalid`
         // never resolves, and nothing is ever injected.
         host_rules: &[HostRule {
@@ -2914,7 +2914,7 @@ pub fn provider_for_host(hostname: &str) -> Option<(&'static str, &'static str)>
 /// Whether `path` falls under a host rule's `path_prefix` — exactly the paths
 /// that rule's injection pattern (`{prefix}*`) puts the credential on. Defined
 /// by `inject::path_matches` itself so that the requests a provider is
-/// IDENTIFIED for (its granular guard, availability gate, policy adoption) are
+/// IDENTIFIED for (its per-request access check, availability gate, policy adoption) are
 /// never narrower than the ones its credential reaches: `/batch/drive` (no
 /// trailing slash, a live Drive batch endpoint) carries the Drive token, so it
 /// must be judged as Drive too.
@@ -3071,7 +3071,7 @@ fn is_host_bound(provider: &str) -> bool {
 static TENANT_ONLY_ZONES: &[&str] = &["salesforce", "snowflake"];
 
 /// Whether a 404 on a sibling host in `provider`'s zone means the agent
-/// called the wrong tenant (see [`TENANT_ONLY_ZONES`]).
+/// called the wrong tenant (see `TENANT_ONLY_ZONES`).
 #[must_use]
 pub fn zone_404_means_wrong_host(provider: &str) -> bool {
     TENANT_ONLY_ZONES.contains(&provider)
@@ -3166,14 +3166,14 @@ pub fn build_app_injections(provider: &str, hostname: &str, token: &str) -> Vec<
     match rule.strategy {
         AuthStrategy::Bearer => vec![Injection::SetHeader {
             name: "authorization".to_string(),
-            value: format!("Bearer {token}"),
+            value: format!("Bearer {token}").into(),
         }],
         AuthStrategy::BasicXAccessToken => {
             let b64 = base64::engine::general_purpose::STANDARD;
             let encoded = b64.encode(format!("x-access-token:{token}"));
             vec![Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: format!("Basic {encoded}"),
+                value: format!("Basic {encoded}").into(),
             }]
         }
         AuthStrategy::BasicXTokenAuth => {
@@ -3181,11 +3181,11 @@ pub fn build_app_injections(provider: &str, hostname: &str, token: &str) -> Vec<
         }
         AuthStrategy::ZohoOauthtoken => vec![Injection::SetHeader {
             name: "authorization".to_string(),
-            value: format!("Zoho-oauthtoken {token}"),
+            value: format!("Zoho-oauthtoken {token}").into(),
         }],
         AuthStrategy::PagerDutyToken => vec![Injection::SetHeader {
             name: "authorization".to_string(),
-            value: format!("Token token={token}"),
+            value: format!("Token token={token}").into(),
         }],
         AuthStrategy::BasicCredentials => vec![basic_credentials_header(token)],
         AuthStrategy::None => vec![],
@@ -3197,7 +3197,7 @@ fn basic_credentials_header(pair: &str) -> Injection {
     let b64 = base64::engine::general_purpose::STANDARD;
     Injection::SetHeader {
         name: "authorization".to_string(),
-        value: format!("Basic {}", b64.encode(pair)),
+        value: format!("Basic {}", b64.encode(pair)).into(),
     }
 }
 
@@ -3224,14 +3224,14 @@ pub fn build_app_injection_rules(
             let injections = match rule.strategy {
                 AuthStrategy::Bearer => vec![Injection::SetHeader {
                     name: "authorization".to_string(),
-                    value: format!("Bearer {token}"),
+                    value: format!("Bearer {token}").into(),
                 }],
                 AuthStrategy::BasicXAccessToken => {
                     let b64 = base64::engine::general_purpose::STANDARD;
                     let encoded = b64.encode(format!("x-access-token:{token}"));
                     vec![Injection::SetHeader {
                         name: "authorization".to_string(),
-                        value: format!("Basic {encoded}"),
+                        value: format!("Basic {encoded}").into(),
                     }]
                 }
                 AuthStrategy::BasicXTokenAuth => {
@@ -3239,11 +3239,11 @@ pub fn build_app_injection_rules(
                 }
                 AuthStrategy::ZohoOauthtoken => vec![Injection::SetHeader {
                     name: "authorization".to_string(),
-                    value: format!("Zoho-oauthtoken {token}"),
+                    value: format!("Zoho-oauthtoken {token}").into(),
                 }],
                 AuthStrategy::PagerDutyToken => vec![Injection::SetHeader {
                     name: "authorization".to_string(),
-                    value: format!("Token token={token}"),
+                    value: format!("Token token={token}").into(),
                 }],
                 AuthStrategy::BasicCredentials => vec![basic_credentials_header(token)],
                 AuthStrategy::None => vec![],
@@ -4034,7 +4034,7 @@ fn github_mint_refusal_is_permanent(status: reqwest::StatusCode, message: &str) 
 pub async fn try_refresh_credentials(
     cred_type: &str,
     creds: &serde_json::Value,
-    _session_policy: Option<&serde_json::Value>,
+    _access_limit: Option<&serde_json::Value>,
 ) -> Option<anyhow::Result<(String, i64)>> {
     match cred_type {
         "github_app" => {
@@ -4154,6 +4154,18 @@ async fn refresh_docker_hub_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An unsigned JWT for `payload` (a JSON object), built at run time so no
+    /// literal token sits in the source. The signature is a fixed placeholder:
+    /// the code under test only reads the payload.
+    fn test_jwt(payload: &str) -> String {
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        format!(
+            "{}.{}.c2ln",
+            b64.encode(r#"{"alg":"HS256"}"#),
+            b64.encode(payload)
+        )
+    }
 
     #[test]
     fn github_app_pin_absent_null_or_listed() {
@@ -4286,7 +4298,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer ghp_test123".to_string(),
+                value: "Bearer ghp_test123".to_string().into(),
             }
         );
     }
@@ -4298,10 +4310,10 @@ mod tests {
         match &injections[0] {
             Injection::SetHeader { name, value } => {
                 assert_eq!(name, "authorization");
-                assert!(value.starts_with("Basic "));
+                assert!(value.expose().starts_with("Basic "));
                 // Decode and verify
                 let b64 = base64::engine::general_purpose::STANDARD;
-                let encoded = &value["Basic ".len()..];
+                let encoded = &value.expose()["Basic ".len()..];
                 let decoded = String::from_utf8(b64.decode(encoded).unwrap()).unwrap();
                 assert_eq!(decoded, "x-access-token:ghp_test123");
             }
@@ -4317,7 +4329,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer ghp_test123".to_string(),
+                value: "Bearer ghp_test123".to_string().into(),
             }
         );
     }
@@ -4332,7 +4344,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer ya29.test".to_string(),
+                value: "Bearer ya29.test".to_string().into(),
             }
         );
     }
@@ -4355,7 +4367,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer ya29.cal_test".to_string(),
+                value: "Bearer ya29.cal_test".to_string().into(),
             }
         );
     }
@@ -4398,7 +4410,7 @@ mod tests {
                 injections[0],
                 Injection::SetHeader {
                     name: "authorization".to_string(),
-                    value: "Bearer ya29.drive_test".to_string(),
+                    value: "Bearer ya29.drive_test".to_string().into(),
                 }
             );
         }
@@ -4496,7 +4508,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer ya29.gsc_test".to_string(),
+                value: "Bearer ya29.gsc_test".to_string().into(),
             }
         );
     }
@@ -4535,7 +4547,7 @@ mod tests {
                 injections[0],
                 Injection::SetHeader {
                     name: "authorization".to_string(),
-                    value: "Bearer ya29.test".to_string(),
+                    value: "Bearer ya29.test".to_string().into(),
                 },
                 "{provider} on {host} should use Bearer auth"
             );
@@ -4593,7 +4605,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer eyJ0eXAi.test".to_string(),
+                value: "Bearer eyJ0eXAi.test".to_string().into(),
             }
         );
     }
@@ -4606,7 +4618,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer eyJ0eXAi.test".to_string(),
+                value: "Bearer eyJ0eXAi.test".to_string().into(),
             }
         );
     }
@@ -4654,7 +4666,7 @@ mod tests {
                 injections[0],
                 Injection::SetHeader {
                     name: "authorization".to_string(),
-                    value: "Bearer ya29.yt_test".to_string(),
+                    value: "Bearer ya29.yt_test".to_string().into(),
                 }
             );
         }
@@ -4681,7 +4693,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer test_token_abc".to_string(),
+                value: "Bearer test_token_abc".to_string().into(),
             }
         );
     }
@@ -4702,13 +4714,13 @@ mod tests {
 
     #[test]
     fn stripe_api_uses_bearer() {
-        let injections = build_app_injections("stripe", "api.stripe.com", "rk_live_test123");
+        let injections = build_app_injections("stripe", "api.stripe.com", "rk_test_fixture");
         assert_eq!(injections.len(), 1);
         assert_eq!(
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer rk_live_test123".to_string(),
+                value: "Bearer rk_test_fixture".to_string().into(),
             }
         );
     }
@@ -4722,7 +4734,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer rk_live_test123".to_string(),
+                value: "Bearer rk_live_test123".to_string().into(),
             }
         );
     }
@@ -4775,7 +4787,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer vca_test123".to_string(),
+                value: "Bearer vca_test123".to_string().into(),
             }
         );
     }
@@ -4795,7 +4807,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer re_test123".to_string(),
+                value: "Bearer re_test123".to_string().into(),
             }
         );
     }
@@ -4815,7 +4827,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer cfut_test123".to_string(),
+                value: "Bearer cfut_test123".to_string().into(),
             }
         );
     }
@@ -4841,7 +4853,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer ntn_test123".to_string(),
+                value: "Bearer ntn_test123".to_string().into(),
             }
         );
     }
@@ -4946,7 +4958,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer eyJtest.token".to_string(),
+                value: "Bearer eyJtest.token".to_string().into(),
             }
         );
     }
@@ -4982,7 +4994,7 @@ mod tests {
             injections,
             vec![Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer navan-token".to_string(),
+                value: "Bearer navan-token".to_string().into(),
             }]
         );
     }
@@ -5032,7 +5044,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer eyJjwt_token_here".to_string(),
+                value: "Bearer eyJjwt_token_here".to_string().into(),
             }
         );
     }
@@ -5075,7 +5087,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer test_token".to_string(),
+                value: "Bearer test_token".to_string().into(),
             }
         );
     }
@@ -5110,7 +5122,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer test_token".to_string(),
+                value: "Bearer test_token".to_string().into(),
             }
         );
     }
@@ -5375,7 +5387,7 @@ mod tests {
             rules[0].1,
             vec![Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer ya29.test".to_string(),
+                value: "Bearer ya29.test".to_string().into(),
             }]
         );
     }
@@ -5421,7 +5433,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer glpat-test123".to_string(),
+                value: "Bearer glpat-test123".to_string().into(),
             }
         );
     }
@@ -5457,7 +5469,7 @@ mod tests {
             injections,
             vec![Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer bb-tok".to_string(),
+                value: "Bearer bb-tok".to_string().into(),
             }]
         );
     }
@@ -5470,7 +5482,7 @@ mod tests {
             injections,
             vec![Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: format!("Basic {}", b64.encode("x-token-auth:bb-tok")),
+                value: format!("Basic {}", b64.encode("x-token-auth:bb-tok")).into(),
             }]
         );
     }
@@ -5629,7 +5641,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer t".to_string(),
+                value: "Bearer t".to_string().into(),
             }
         );
     }
@@ -5689,7 +5701,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer pat".to_string(),
+                value: "Bearer pat".to_string().into(),
             }
         );
     }
@@ -5874,7 +5886,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer t".to_string(),
+                value: "Bearer t".to_string().into(),
             }
         );
     }
@@ -6062,13 +6074,13 @@ Some("https://test.salesforce.com/services/oauth2/token")
 
     #[test]
     fn zoom_api_uses_bearer() {
-        let injections = build_app_injections("zoom", "api.zoom.us", "eyJ0eXAi.zoom_test");
+        let injections = build_app_injections("zoom", "api.zoom.us", "zoom-test-access-token");
         assert_eq!(injections.len(), 1);
         assert_eq!(
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer eyJ0eXAi.zoom_test".to_string(),
+                value: "Bearer zoom-test-access-token".to_string().into(),
             }
         );
     }
@@ -6109,13 +6121,14 @@ Some("https://test.salesforce.com/services/oauth2/token")
 
     #[test]
     fn linkedin_api_uses_bearer() {
-        let injections = build_app_injections("linkedin", "api.linkedin.com", "AQXNnd2kXITHE.test");
+        let injections =
+            build_app_injections("linkedin", "api.linkedin.com", "linkedin-test-access-token");
         assert_eq!(injections.len(), 1);
         assert_eq!(
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer AQXNnd2kXITHE.test".to_string(),
+                value: "Bearer linkedin-test-access-token".to_string().into(),
             }
         );
     }
@@ -6162,7 +6175,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer sbp_test123".to_string(),
+                value: "Bearer sbp_test123".to_string().into(),
             }
         );
     }
@@ -6215,7 +6228,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer test_api_key".to_string(),
+                value: "Bearer test_api_key".to_string().into(),
             }
         );
     }
@@ -6228,7 +6241,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer test_api_key".to_string(),
+                value: "Bearer test_api_key".to_string().into(),
             }
         );
     }
@@ -6427,7 +6440,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer eyJ0eXAi.onenote_test".to_string(),
+                value: "Bearer eyJ0eXAi.onenote_test".to_string().into(),
             }
         );
     }
@@ -6486,7 +6499,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer sl.test_token_abc".to_string(),
+                value: "Bearer sl.test_token_abc".to_string().into(),
             }
         );
     }
@@ -6500,7 +6513,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer sl.test_token_abc".to_string(),
+                value: "Bearer sl.test_token_abc".to_string().into(),
             }
         );
     }
@@ -6532,7 +6545,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer FlyV1 fm2_test123".to_string(),
+                value: "Bearer FlyV1 fm2_test123".to_string().into(),
             }
         );
     }
@@ -6545,7 +6558,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer FlyV1 fm2_test123".to_string(),
+                value: "Bearer FlyV1 fm2_test123".to_string().into(),
             }
         );
     }
@@ -6594,7 +6607,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer test_token_abc".to_string(),
+                value: "Bearer test_token_abc".to_string().into(),
             }
         );
     }
@@ -6607,7 +6620,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer test_token_abc".to_string(),
+                value: "Bearer test_token_abc".to_string().into(),
             }
         );
     }
@@ -6633,7 +6646,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer grn_test123".to_string(),
+                value: "Bearer grn_test123".to_string().into(),
             }
         );
     }
@@ -6683,7 +6696,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
             injections,
             vec![Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer abc123".to_string(),
+                value: "Bearer abc123".to_string().into(),
             }]
         );
         assert!(needs_access_token("timeless"));
@@ -6729,7 +6742,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
             injections,
             vec![Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer cb_abc123".to_string(),
+                value: "Bearer cb_abc123".to_string().into(),
             }]
         );
         assert!(needs_access_token("circleback"));
@@ -6776,7 +6789,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
                 "/api/*".to_string(),
                 vec![Injection::SetHeader {
                     name: "authorization".to_string(),
-                    value: "Bearer cb_abc123".to_string(),
+                    value: "Bearer cb_abc123".to_string().into(),
                 }]
             )]
         );
@@ -6816,7 +6829,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
                 injections,
                 vec![Injection::SetHeader {
                     name: "authorization".to_string(),
-                    value: "Bearer tok".to_string(),
+                    value: "Bearer tok".to_string().into(),
                 }],
                 "{host}"
             );
@@ -6930,7 +6943,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
         for host in ["api.pagerduty.com", "api.eu.pagerduty.com"] {
             let expected = vec![Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Token token=tok".to_string(),
+                value: "Token token=tok".to_string().into(),
             }];
             assert_eq!(build_app_injections("pagerduty", host, "tok"), expected);
             let rules = build_app_injection_rules("pagerduty", host, "tok");
@@ -7001,6 +7014,11 @@ Some("https://test.salesforce.com/services/oauth2/token")
         }
     }
 
+    // Coralogix API hosts the rewrite tests call.
+    const CORALOGIX_US2: &str = "api.us2.coralogix.com";
+    const CORALOGIX_LEGACY_CX498: &str = "api.cx498.coralogix.com";
+    const CORALOGIX_LEGACY_EU1: &str = "api.eu1.coralogix.com";
+
     #[test]
     fn coralogix_uses_bearer_and_rewrites_to_the_stored_region() {
         let injections = build_app_injections("coralogix", "api.us2.coralogix.com", "tok");
@@ -7008,7 +7026,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
             injections,
             vec![Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer tok".to_string(),
+                value: "Bearer tok".to_string().into(),
             }]
         );
         assert!(needs_access_token("coralogix"));
@@ -7021,7 +7039,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
         ] {
             let creds = serde_json::json!({"access_token": "tok", "region": stored});
             // A legacy host the agent called still lands on the region.
-            for called in ["api.cx498.coralogix.com", "api.eu1.coralogix.com"] {
+            for called in [CORALOGIX_LEGACY_CX498, CORALOGIX_LEGACY_EU1] {
                 assert_eq!(
                     rewrite_host("coralogix", &creds, called),
                     Some(want.to_string()),
@@ -7036,7 +7054,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
         for region in ["", "us9", "evil.example", "us2.evil.example", "gov1"] {
             let creds = serde_json::json!({"access_token": "tok", "region": region});
             assert_eq!(
-                rewrite_host("coralogix", &creds, "api.us2.coralogix.com"),
+                rewrite_host("coralogix", &creds, CORALOGIX_US2),
                 None,
                 "{region:?}"
             );
@@ -7188,7 +7206,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
                 injections,
                 &vec![Injection::SetHeader {
                     name: "authorization".to_string(),
-                    value: "Bearer tok".to_string(),
+                    value: "Bearer tok".to_string().into(),
                 }]
             );
         }
@@ -7230,7 +7248,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
             vec![Injection::SetHeader {
                 name: "authorization".to_string(),
                 // base64("SKabc:s3cret")
-                value: "Basic U0thYmM6czNjcmV0".to_string(),
+                value: "Basic U0thYmM6czNjcmV0".to_string().into(),
             }]
         );
         assert!(needs_access_token("twilio"));
@@ -7305,7 +7323,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
             injections,
             vec![Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer zd_token".to_string(),
+                value: "Bearer zd_token".to_string().into(),
             }]
         );
     }
@@ -7431,7 +7449,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer ff_test123".to_string(),
+                value: "Bearer ff_test123".to_string().into(),
             }
         );
     }
@@ -7470,7 +7488,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
                     pattern.to_string(),
                     vec![Injection::SetHeader {
                         name: "authorization".to_string(),
-                        value: "Bearer tvly-tok".to_string(),
+                        value: "Bearer tvly-tok".to_string().into(),
                     }]
                 )],
                 "{host}"
@@ -7535,7 +7553,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer test_token_abc".to_string(),
+                value: "Bearer test_token_abc".to_string().into(),
             }
         );
     }
@@ -7548,7 +7566,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer test_token_abc".to_string(),
+                value: "Bearer test_token_abc".to_string().into(),
             }
         );
     }
@@ -7621,7 +7639,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
                 build_app_injections("posthog", host, "phx_abc"),
                 vec![Injection::SetHeader {
                     name: "authorization".to_string(),
-                    value: "Bearer phx_abc".to_string(),
+                    value: "Bearer phx_abc".to_string().into(),
                 }]
             );
         }
@@ -7683,7 +7701,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer lin_oauth_test".to_string(),
+                value: "Bearer lin_oauth_test".to_string().into(),
             }
         );
     }
@@ -7721,7 +7739,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer test_token_abc".to_string(),
+                value: "Bearer test_token_abc".to_string().into(),
             }
         );
     }
@@ -7766,7 +7784,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer test_token".to_string(),
+                value: "Bearer test_token".to_string().into(),
             }
         );
     }
@@ -7798,7 +7816,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer test_token_abc".to_string(),
+                value: "Bearer test_token_abc".to_string().into(),
             }
         );
     }
@@ -8290,18 +8308,15 @@ Some("https://test.salesforce.com/services/oauth2/token")
     #[tokio::test]
     async fn docker_hub_mints_with_the_access_token_endpoint() {
         // A JWT whose payload is {"exp":4102444800}.
-        const JWT: &str = "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDB9.c2ln";
-        let (url, seen) = stub_endpoint(
-            200,
-            r#"{"access_token":"eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDB9.c2ln"}"#,
-        )
-        .await;
+        let jwt = test_jwt(r#"{"exp":4102444800}"#);
+        let body: &'static str = format!(r#"{{"access_token":"{jwt}"}}"#).leak();
+        let (url, seen) = stub_endpoint(200, body).await;
 
         let (token, expires_at) = refresh_docker_hub_token(&url, "octo", "dckr_pat_x")
             .await
             .expect("minted");
 
-        assert_eq!(token, JWT);
+        assert_eq!(token, jwt);
         assert_eq!(expires_at, 4_102_444_800 - 60);
         let sent: serde_json::Value =
             serde_json::from_str(&seen.lock().expect("lock")[0]).expect("json body");

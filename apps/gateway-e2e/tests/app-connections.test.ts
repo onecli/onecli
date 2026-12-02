@@ -241,12 +241,19 @@ describe("app connection resolution", () => {
 
   // The #1137 incident, replayed verbatim through the real binary: a granted
   // Salesforce connection bound to one org, and the agent's request going to
-  // the docs' placeholder hostname. That host is NXDOMAIN (it was in
-  // production and it is here: `.my.salesforce.com` labels are per-tenant and
-  // `your-domain` is nobody's), so the request dies at DNS exactly as it did
-  // on 2026-09-23 — and the response is what changed. Before: an opaque
+  // the docs' placeholder hostname. `.my.salesforce.com` labels are per-tenant
+  // and `your-domain` is nobody's, so the request ends at the name lookup, as
+  // it did on 2026-09-23, and the response is what changed. Before: an opaque
   // `502 resolution_failed`. After: a 421 that names the bound host and the
   // exact URL to re-send to.
+  //
+  // The lookup is the machine's own, and it ends one of two ways. A resolver
+  // that says at once the name does not exist, and one that does not answer
+  // within the gateway's limit: both get the same 421, so the case holds on
+  // either kind of machine (the second takes the limit's five seconds). The
+  // name has to stay under `.my.salesforce.com`, because that suffix is what
+  // makes the gateway record the mismatch. A reserved `.invalid` name would
+  // not.
   //
   // Both proxy paths, because the gateway has two: the CONNECT tunnel (what
   // the production agent used) and absolute-form HTTP.

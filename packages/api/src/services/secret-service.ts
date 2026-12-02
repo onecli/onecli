@@ -1,10 +1,18 @@
 import { db, Prisma } from "@onecli/db";
 import { getCrypto } from "../providers";
+import { randomUUID } from "node:crypto";
+import { ownerOrgId, scopedOwner } from "../lib/ciphertext-owners";
+import {
+  keyFenceOf,
+  lockKeyInTx,
+  versionConfigOf,
+  writeVersionInTx,
+} from "./item-version-service";
 import { ServiceError } from "./errors";
 import { attachLlmKeyToKeylessAgents } from "./llm-autoattach-service";
 import { isLlmProviderId } from "../llm/registry";
-import type { ResourceScope } from "./resource-scope";
-import { scopeWhere, scopeCreate, scopeOwnership } from "./resource-scope";
+import type { TenantScope } from "./tenant-scope";
+import { scopeWhere, scopeCreate, scopeOwnership } from "./tenant-scope";
 import {
   detectAnthropicAuthMode,
   detectOpenaiAuthMode,
@@ -42,9 +50,15 @@ const SECRET_TYPE_LABELS: Record<string, string> = {
   generic: "Custom",
 };
 
-const buildPreview = (plaintext: string): string => {
-  if (plaintext.length <= 8) return "•".repeat(plaintext.length);
-  return `${plaintext.slice(0, 4)}${"•".repeat(8)}${plaintext.slice(-4)}`;
+/**
+ * What a person sees of a stored value: the last 4 characters, and
+ * only when the value has at least 16, so it shows at most a quarter of it.
+ * Anything shorter is 8 dots, whatever its length, so the preview never
+ * tells a short value's length either.
+ */
+export const buildPreview = (plaintext: string): string => {
+  if (plaintext.length < 16) return "•".repeat(8);
+  return `${"•".repeat(8)}${plaintext.slice(-4)}`;
 };
 
 const buildInjectionConfig = (
@@ -165,9 +179,9 @@ const keyHealthPathWhere = {
   })),
 };
 
-export const listSecrets = async (scope: ResourceScope) => {
+export const listSecrets = async (scope: TenantScope) => {
   const secrets = await db.secret.findMany({
-    where: scopeWhere(scope),
+    where: { ...scopeWhere(scope), deletedAt: null },
     select: {
       id: true,
       name: true,
@@ -284,8 +298,8 @@ export const listSecrets = async (scope: ResourceScope) => {
 /**
  * Hand a newly created WORKSPACE LLM key to the agents that can reach no key
  * at all (`llm-autoattach-service`), applied to BOTH creation arms (inline
- * and 1Password). A second key would re-point an agent's provider, drop its
- * chosen model, and respawn its sandbox, so an agent that has one is skipped.
+ * and 1Password). A second key would re-point an agent's provider, so an
+ * agent that has one is skipped.
  *
  * A CUSTOM (generic) secret is granted to no agent: the user picks who gets
  * it (the workspace's "choose agents" window, or the agent page that created
@@ -299,7 +313,7 @@ export const listSecrets = async (scope: ResourceScope) => {
  * grant must never turn that into a failed request.
  */
 const attachNewLlmKey = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   secret: { id: string; type: string },
   userId: string | null,
 ): Promise<string[]> => {
@@ -312,12 +326,23 @@ const attachNewLlmKey = async (
   return agentIds;
 };
 
-export const createSecret = async (
-  scope: ResourceScope,
+/**
+ * Checks a new secret and builds its row: the name, host, injection config
+ * and, for an inline value, its ciphertext. No write. `createSecret` and the
+ * `/v2` item create (which writes the row and its permission in one
+ * transaction) both build it here, so the two can never check differently.
+ * `preview` is the masked form the `/v1` answer shows; it is never stored.
+ */
+export const buildSecretCreate = async (
+  scope: Parameters<typeof scopeCreate>[0],
   input: CreateSecretInput,
-  /** Who to record as the grantor of an auto-attached LLM key grant. */
-  userId: string | null = null,
-) => {
+): Promise<{
+  data: Prisma.SecretUncheckedCreateInput;
+  preview: string | null;
+  /** The value as given, for its first version. Null for a 1Password
+   *  reference. In memory only: never returned to a client. */
+  plaintext: string | null;
+}> => {
   const name = input.name.trim();
   if (!name || name.length > 255) {
     throw new ServiceError(
@@ -373,7 +398,7 @@ export const createSecret = async (
     if (input.type === "anthropic") hostPattern = "api.anthropic.com";
     if (input.type === "openai") hostPattern = "api.openai.com";
 
-    const opSecret = await db.secret.create({
+    return {
       data: {
         name,
         type: input.type,
@@ -386,21 +411,8 @@ export const createSecret = async (
         metadata: buildOnePasswordMetadata(input.type, input.opDisplay),
         ...scopeCreate(scope),
       },
-      select: {
-        id: true,
-        name: true,
-        type: true,
-        valueSource: true,
-        opRef: true,
-        hostPattern: true,
-        pathPattern: true,
-        createdAt: true,
-      },
-    });
-
-    return {
-      ...opSecret,
-      attachedAgents: await attachNewLlmKey(scope, opSecret, userId),
+      preview: null,
+      plaintext: null,
     };
   }
 
@@ -414,61 +426,121 @@ export const createSecret = async (
     hostPattern = normalized.hostPattern;
   }
 
-  const secret = await db.secret.create({
+  // The id is made here so the value is sealed for its own row (one insert).
+  // Every caller inserts `data` as it is, so the row keeps this id.
+  const id = randomUUID();
+  return {
     data: {
+      id,
       name,
       type: input.type,
       valueSource: "inline",
-      encryptedValue: await getCrypto().encrypt(value),
+      encryptedValue: await getCrypto().encrypt(
+        value,
+        await scopedOwner("secret", scope, id),
+      ),
       hostPattern,
       pathPattern,
       injectionConfig,
       metadata: buildMetadata(input.type, value),
       ...scopeCreate(scope),
     },
-    select: {
-      id: true,
-      name: true,
-      type: true,
-      valueSource: true,
-      opRef: true,
-      hostPattern: true,
-      pathPattern: true,
-      createdAt: true,
-    },
-  });
+    preview: buildPreview(value),
+    plaintext: value,
+  };
+};
 
+const createdSecretSelect = {
+  id: true,
+  name: true,
+  type: true,
+  valueSource: true,
+  opRef: true,
+  hostPattern: true,
+  pathPattern: true,
+  createdAt: true,
+} satisfies Prisma.SecretSelect;
+
+export const createSecret = async (
+  scope: TenantScope,
+  input: CreateSecretInput,
+  /** Who to record as the grantor of an auto-attached LLM key grant. */
+  userId: string | null = null,
+) => {
+  const { data, preview, plaintext } = await buildSecretCreate(scope, input);
+  const organizationId = await ownerOrgId(scope);
+  const secret = await db.$transaction(async (tx) => {
+    const made = await tx.secret.create({
+      data,
+      select: createdSecretSelect,
+    });
+    await writeVersionInTx(
+      tx,
+      // Made in this transaction: nobody can have moved it yet.
+      { secretId: made.id, organizationId, fence: null },
+      plaintext,
+      versionConfigOf(data),
+      userId,
+    );
+    return made;
+  });
   return {
     ...secret,
-    preview: buildPreview(value),
+    ...(preview === null ? {} : { preview }),
     attachedAgents: await attachNewLlmKey(scope, secret, userId),
   };
 };
 
-export const deleteSecret = async (scope: ResourceScope, secretId: string) => {
-  const secret = await db.secret.findFirst({
-    where: scopeOwnership(scope, secretId),
-    select: { id: true },
-  });
+/**
+ * Deletes a key. A vault (workspace) key is deleted softly: it leaves every
+ * read at once and stays restorable until the daily job destroys it. An
+ * organization key (deprecated) has no restore, so it goes at once.
+ */
+export const deleteSecret = async (scope: TenantScope, secretId: string) => {
+  const where = { ...scopeOwnership(scope, secretId), deletedAt: null };
+  const { count } = scope.organizationId
+    ? await db.secret.deleteMany({ where })
+    : await db.secret.updateMany({ where, data: { deletedAt: new Date() } });
 
-  if (!secret) throw new ServiceError("NOT_FOUND", "Secret not found");
-
-  await db.secret.delete({ where: { id: secretId } });
+  if (count === 0) throw new ServiceError("NOT_FOUND", "Secret not found");
 };
 
+/**
+ * Whether an update sets a new value (an inline value, or a 1Password
+ * reference): a rotation, audited as `rotate`, which moves `rotated_at`.
+ */
+export const isRotation = (input: UpdateSecretInput): boolean =>
+  input.valueSource === "onepassword" || input.value !== undefined;
+
 export const updateSecret = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   secretId: string,
   input: UpdateSecretInput,
+  opts: {
+    /** Who set it, recorded on the version a new value writes. */
+    userId?: string | null;
+    /** The version the caller last read; a newer one answers 409. */
+    ifVersion?: number;
+    /**
+     * Set by the sign-in refresh job only: the metadata and the sealed
+     * refresh token that go with its new value, on the same statement.
+     */
+    refreshed?: {
+      metadata: Prisma.InputJsonObject;
+      refreshCiphertext: string;
+    };
+  } = {},
 ) => {
   const secret = await db.secret.findFirst({
-    where: scopeOwnership(scope, secretId),
-    select: { id: true, type: true },
+    where: { ...scopeOwnership(scope, secretId), deletedAt: null },
+    select: { id: true, type: true, organizationId: true, workspaceId: true },
   });
 
   if (!secret) throw new ServiceError("NOT_FOUND", "Secret not found");
 
   const data: Record<string, unknown> = {};
+  /** Set when this update writes a value, so it writes a version too. */
+  let newValue: { plaintext: string | null } | null = null;
 
   if (input.name !== undefined) {
     const name = input.name.trim();
@@ -491,6 +563,8 @@ export const updateSecret = async (
     data.valueSource = "onepassword";
     data.encryptedValue = null;
     data.opRef = input.opRef;
+    data.rotatedAt = new Date();
+    newValue = { plaintext: null };
     if (secret.type === "anthropic") data.hostPattern = "api.anthropic.com";
     if (secret.type === "openai") data.hostPattern = "api.openai.com";
     data.metadata = buildOnePasswordMetadata(secret.type, input.opDisplay);
@@ -506,12 +580,26 @@ export const updateSecret = async (
     }
 
     data.valueSource = "inline";
-    data.encryptedValue = await getCrypto().encrypt(value);
+    data.encryptedValue = await getCrypto().encrypt(
+      value,
+      await scopedOwner("secret", secret, secret.id),
+    );
     data.opRef = null;
+    // A new value: the item was rotated now.
+    data.rotatedAt = new Date();
+    newValue = { plaintext: value };
 
     if (secret.type === "anthropic" || secret.type === "openai") {
       data.metadata = buildMetadata(secret.type, value);
     }
+  }
+
+  if (newValue) {
+    // A sign-in's refresh token goes with the value it came with. Any other
+    // new value (pasted, from 1Password) leaves nothing to refresh, so the
+    // job never puts the old account's token back over it.
+    data.refreshCiphertext = opts.refreshed?.refreshCiphertext ?? null;
+    if (opts.refreshed) data.metadata = opts.refreshed.metadata;
   }
 
   if (input.hostPattern !== undefined) {
@@ -530,9 +618,47 @@ export const updateSecret = async (
     assertPathValueSafe(input.injectionConfig, input.valueSource, input.value);
   }
 
+  if (input.allowPlainHttp !== undefined) {
+    data.allowPlainHttp = input.allowPlainHttp;
+  }
+
   if (Object.keys(data).length === 0) {
     throw new ServiceError("BAD_REQUEST", "No fields to update");
   }
 
-  await db.secret.update({ where: { id: secretId }, data });
+  // The read above ran outside the transaction. The lock checks again that
+  // the key is still where `scope` says, so a key moved to another vault
+  // since is not found, and this write never lands there.
+  const fence = keyFenceOf(scope);
+  await db.$transaction(async (tx) => {
+    const current = await lockKeyInTx(tx, secretId, fence);
+    if (current === null)
+      throw new ServiceError("NOT_FOUND", "Secret not found");
+    if (opts.ifVersion !== undefined && current !== opts.ifVersion) {
+      throw new ServiceError(
+        "CONFLICT",
+        `This item changed since you loaded it (now version ${current}). Reload and try again.`,
+      );
+    }
+    const after = await tx.secret.update({
+      where: { id: secretId },
+      data,
+      select: {
+        valueSource: true,
+        opRef: true,
+        hostPattern: true,
+        pathPattern: true,
+        injectionConfig: true,
+      },
+    });
+    if (newValue) {
+      await writeVersionInTx(
+        tx,
+        { secretId, organizationId: await ownerOrgId(secret, tx), fence },
+        newValue.plaintext,
+        versionConfigOf(after),
+        opts.userId ?? null,
+      );
+    }
+  });
 };

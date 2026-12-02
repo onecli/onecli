@@ -44,7 +44,7 @@ use crate::wire::{self, Frame, FrameReader, Reader, TxStatus};
 const SCRAM_SHA_256_PLUS: &str = "SCRAM-SHA-256-PLUS";
 
 /// The connection to the database server: TLS, unless the connection was
-/// stored with TLS explicitly off (see [`TlsMode::Disable`]).
+/// stored with TLS explicitly off (see [`dbproxy::target::TlsMode::Disable`]).
 pub enum ServerStream {
     Tls(Box<TlsStream<TcpStream>>),
     Plain(TcpStream),

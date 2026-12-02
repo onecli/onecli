@@ -51,8 +51,7 @@ export const DatabaseCredentialsFlow = (props: CredentialsFlowProps) => {
     setSavedId(response.connectionId);
     // Reconnect replies intentionally omit the attach marker. Do not lose the
     // original create marker when correcting a freshly-created connection.
-    if (response.connection && !props.orgId)
-      freshConnection.current = response.connection;
+    if (response.connection) freshConnection.current = response.connection;
     await check(response.connectionId);
   };
   const formFields = [

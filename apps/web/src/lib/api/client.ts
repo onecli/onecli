@@ -27,7 +27,7 @@ export class ApiError extends Error {
  * The API answers in two envelopes: `{ error: { message, type } }` from the
  * global error handler (every ServiceError-mapped refusal) and a bare
  * `{ error: "…" }` from the routes that answer directly (the upload's 413,
- * billing's plan checks, the invitation accept). Read BOTH.
+ * the plan checks, the team accept). Read BOTH.
  *
  * `body` is whatever `res.json()` parsed — `null`, an array, a number, or an
  * envelope whose `message` is not a string are all possible when something
@@ -53,7 +53,7 @@ export const refusalMessage = (body: unknown): string | null => {
   return null;
 };
 
-/** Exported for the raw-body callers (`uploadImage`, the attachments door)
+/** Exported for the raw-body callers (`uploadImage`)
  * that can't ride the JSON verbs below — every refusal parse lives here,
  * whatever the verb. */
 export const refusal = async (res: Response): Promise<ApiError> => {
@@ -102,19 +102,6 @@ export const apiPost = async <T>(
   });
   if (!res.ok) throw await refusal(res);
   return res.json();
-};
-
-/** A POST whose success is `204 No Content` (a hint, an idempotent verb):
- * nothing to parse, so nothing is. */
-export const apiPostNoContent = async (
-  path: string,
-  body: unknown = {},
-): Promise<void> => {
-  const res = await apiFetch(path, {
-    method: "POST",
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) throw await refusal(res);
 };
 
 export const apiPatch = async <T>(

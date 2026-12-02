@@ -3,40 +3,23 @@
 import { useEffect, useState, useRef, useCallback } from "react";
 import { useRouter, usePathname } from "next/navigation";
 import { useAuth } from "@/providers/auth-provider";
-import { checkDashboardRedirect } from "@/lib/user-plan";
-import {
-  getDashboardRedirect,
-  isOrgless,
-} from "@/lib/dashboard/session-redirect";
+import { parkReturn } from "@/lib/auth/post-auth-return";
+import { getDashboardRedirect } from "@/lib/dashboard/session-redirect";
 import { apiFetch } from "@/lib/api-fetch";
-import { matchAgentPage } from "@/lib/navigation";
-import { isTheaterAgentSection } from "@/lib/agents/agent-sections";
-import { PlanGateProvider } from "@/lib/plan-gate";
-import { DashboardShell } from "@/lib/dashboard/shell/dashboard-shell";
+import { ScreensShell } from "@/lib/dashboard/screens-shell/screens-shell";
 import { PendingDashboard } from "@/lib/dashboard/shell/pending-dashboard";
 import { PendingLanding } from "@/lib/dashboard/shell/pending-landing";
-import {
-  isAccountPath,
-  isRedirectOnlyPath,
-} from "@/lib/dashboard/redirect-only-routes";
-import { THEATER_FRAME } from "@/lib/dashboard/shell/shell-geometry";
+import { isRedirectOnlyPath } from "@/lib/dashboard/redirect-only-routes";
 
 export default function DashboardLayout({
   children,
-  settings,
 }: {
   children: React.ReactNode;
-  /** The `@settings` slot: the Settings modal over the page, from
-   *  `?settings=<page>`. Null whenever the param is absent. */
-  settings?: React.ReactNode;
 }) {
   const { isAuthenticated, isLoading, signOut } = useAuth();
   const router = useRouter();
   const pathname = usePathname();
   const [ready, setReady] = useState(false);
-  // The session said this viewer belongs to no org: the account's
-  // addresses render the profile for them instead of forwarding.
-  const [orgless, setOrgless] = useState(false);
   const signOutRef = useRef(signOut);
   useEffect(() => {
     signOutRef.current = signOut;
@@ -44,6 +27,12 @@ export default function DashboardLayout({
 
   useEffect(() => {
     if (!isLoading && !isAuthenticated) {
+      // An agent's connect link: back to it after sign-in, so the app the
+      // agent asked for is still asked for.
+      parkReturn(
+        window.location.pathname,
+        new URLSearchParams(window.location.search),
+      );
       router.replace("/auth/login");
     }
   }, [isLoading, isAuthenticated, router]);
@@ -83,25 +72,12 @@ export default function DashboardLayout({
       }
     }
 
-    try {
-      if (sessionData) {
-        setOrgless(isOrgless(sessionData));
-        const sessionRedirect = getDashboardRedirect(sessionData, pathname);
-        if (sessionRedirect) {
-          router.replace(sessionRedirect);
-          return;
-        }
+    if (sessionData) {
+      const sessionRedirect = getDashboardRedirect(sessionData, pathname);
+      if (sessionRedirect) {
+        router.replace(sessionRedirect);
+        return;
       }
-
-      if (!pathname.startsWith("/account")) {
-        const redirectTo = await checkDashboardRedirect();
-        if (redirectTo) {
-          router.replace(redirectTo);
-          return;
-        }
-      }
-    } catch {
-      // redirect checks failed (server down during deploy) — render dashboard anyway
     }
 
     setReady(true);
@@ -124,27 +100,14 @@ export default function DashboardLayout({
   // skeleton stays up (the same one as the wait above, so nothing moves),
   // instead of drawing the old page's scope around an empty panel. The page
   // mounts in the skeleton's panel, so its redirect goes through and an
-  // error shows where the page would be. The account's addresses forward
-  // the same way, unless the viewer has no org: then they are the page.
-  if (isRedirectOnlyPath(pathname) || (isAccountPath(pathname) && !orgless)) {
+  // error shows where the page would be.
+  if (isRedirectOnlyPath(pathname)) {
     return <PendingLanding>{children}</PendingLanding>;
   }
 
-  // The theater (the agent's full-page desktop) owns the whole viewport:
-  // no rail, sidebar or top bar around it.
-  if (isTheaterAgentSection(matchAgentPage(pathname)?.section ?? "")) {
-    return (
-      <PlanGateProvider>
-        <main className={THEATER_FRAME}>{children}</main>
-        {settings}
-      </PlanGateProvider>
-    );
-  }
-
-  return (
-    <PlanGateProvider>
-      {settings}
-      <DashboardShell>{children}</DashboardShell>
-    </PlanGateProvider>
-  );
+  // Every page that renders draws the new shell: the 3.0 screens
+  // (`/o/<orgId>/...`), the person's own profile (`/account`), and the few
+  // others (the design gallery). The old shell is gone. No plan gate around
+  // it: that reads the old API, and these screens call only `/v2`.
+  return <ScreensShell>{children}</ScreensShell>;
 }

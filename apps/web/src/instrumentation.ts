@@ -17,15 +17,16 @@ export async function register() {
   // env re-export the branch survives DCE and the dynamic imports below get
   // traced into node:crypto/node:fs, warning on every Edge build.
   if (process.env.NEXT_RUNTIME === "nodejs") {
-    // Fill the provider seams (role resolver, team hooks, policy seeder, …)
+    // Fill the provider seams (access check, team hooks, policy seeder, …)
     // as a property of the PROCESS, before any request renders. Relying on
-    // `@/lib/init/server` alone (sole importer: lib/actions/resolve-user.ts)
+    // `@/lib/init/server` alone (sole importer: lib/server/resolve-user.ts)
     // left renders whose module graph never touched that file with EMPTY
-    // seams — on an entitled self-host the role-resolver slot read as null
-    // and `canAccessWorkspaceAsUser` silently denied the workspace's own
+    // seams: on an entitled self-host the access check slot read as empty
+    // and `canUseVault` silently denied the workspace's own
     // owner, bouncing the browser to /org on a fresh install's first open.
     const { ensureEditionDefaults } = await import("@onecli/api");
-    ensureEditionDefaults();
+    const { apiHooks } = await import("@private/server");
+    ensureEditionDefaults(apiHooks);
 
     // One boot-time report of the advertised addresses this process will
     // inject into every page, each tagged with where it came from. A
