@@ -70,18 +70,3 @@ export const defaultGrantConsent = (
     ? "Writes need your approval."
     : "Writes, and reads that could expose secrets, need your approval.";
 };
-
-/** The same half for a door that cannot know the app yet (the app picker):
- * the strictest case, plus the one exception. */
-export const ANY_APP_GRANT_CONSENT =
-  "Writes, and reads that could expose secrets, need your approval (an app with no tool list gets full access).";
-
-/** The half for a door offering several apps at once (the chat card): their
- * shared sentence when every app lands the same default, otherwise the
- * any-app line, so no app is promised less approval than it gets. */
-export const defaultGrantConsentForAll = (
-  catalogs: (AppPermissionDefinitionSummary | undefined)[],
-): string => {
-  const [only, ...rest] = new Set(catalogs.map(defaultGrantConsent));
-  return only !== undefined && rest.length === 0 ? only : ANY_APP_GRANT_CONSENT;
-};

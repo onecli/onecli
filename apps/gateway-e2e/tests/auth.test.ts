@@ -1,4 +1,4 @@
-import { describe, expect } from "vitest";
+import { describe, expect, vi } from "vitest";
 
 import { connectThroughProxy, throughProxy } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
@@ -18,6 +18,7 @@ describe("proxy authentication", () => {
 
       expect(res.status).toBe(407);
       expect(res.header("proxy-authenticate")).toContain("Basic");
+      expect(res.header("x-onecli-decision")).toBe("unauthenticated");
       // Rejection must happen before egress, not after.
       expect(upstream.requests()).toHaveLength(0);
     },
@@ -69,4 +70,89 @@ describe("proxy authentication", () => {
     });
     expect(tokened.status).toBe(200);
   });
+
+  scenario(
+    "an empty or null-looking token never resolves to an agent that holds no token",
+    async (cx) => {
+      // An agent connected the new way has no old token, so its
+      // `access_token` is NULL. Nothing a caller can put in the token slot
+      // may reach it, on either proxy path.
+      const upstream = await cx.upstream();
+      await cx.seed();
+      const tokenless = `${cx.ids.agent}-tokenless`;
+      await cx.db.prisma.agent.create({
+        data: {
+          id: tokenless,
+          workspaceId: cx.ids.workspace,
+          name: tokenless,
+          identifier: tokenless,
+        },
+      });
+      const gw = await cx.startGateway();
+
+      // The agent from before, in the same vault, still gets through. Asked
+      // first: the 20 refusals below block this address (the throttle).
+      const tokened = await connectThroughProxy(gw.origin, upstream.authority, {
+        token: cx.ids.agentToken,
+      });
+      expect(tokened.status).toBe(200);
+
+      const basic = (pair: string): string =>
+        `Basic ${Buffer.from(pair).toString("base64")}`;
+      // No token at all, in each shape the gateway parses. The front door
+      // refuses these itself, before any lookup.
+      const empty = [basic(":"), basic(""), "Basic", "Bearer "];
+      // A token that is not one. These reach the lookup, which finds no
+      // agent: a NULL column matches nothing.
+      const guesses = [
+        // The older shape: the token in the username slot.
+        basic("x:"),
+        basic(" : "),
+        // What a client that prints a missing value would send.
+        basic("x:null"),
+        basic("x:NULL"),
+        basic("x:undefined"),
+        // The agent's own id and name are not a token.
+        basic(`x:${tokenless}`),
+      ];
+      for (const proxyAuthorization of [...empty, ...guesses]) {
+        const connect = await connectThroughProxy(
+          gw.origin,
+          upstream.authority,
+          { proxyAuthorization },
+        );
+        expect(connect.status, `CONNECT ${proxyAuthorization}`).toBe(407);
+        const absolute = await throughProxy(gw.origin, {
+          url: upstream.url("/v1/models"),
+          headers: { "proxy-authorization": proxyAuthorization },
+        });
+        expect(absolute.status, `GET ${proxyAuthorization}`).toBe(407);
+      }
+      expect(upstream.requests()).toHaveLength(0);
+
+      // Each guard alone. The gateway logs which one refused: the front
+      // door ("no agent token") or the lookup ("invalid agent token").
+      // An empty token that reached the lookup would be counted there, so
+      // removing the front door check fails here by itself. The lookup by
+      // itself is pinned in the gateway's tokenless_agent_pg_test.
+      const count = (needle: string): number =>
+        gw.logs().split(needle).length - 1;
+      await vi.waitFor(
+        () => {
+          expect({
+            connectNoToken: count("CONNECT rejected: no agent token"),
+            proxyNoToken: count("HTTP proxy rejected: no agent token"),
+            connectInvalid: count("CONNECT rejected: invalid agent token"),
+            proxyInvalid: count("HTTP proxy rejected: invalid agent token"),
+          }).toEqual({
+            connectNoToken: empty.length,
+            proxyNoToken: empty.length,
+            connectInvalid: guesses.length,
+            proxyInvalid: guesses.length,
+          });
+        },
+        { timeout: 10_000, interval: 100 },
+      );
+    },
+  );
 });

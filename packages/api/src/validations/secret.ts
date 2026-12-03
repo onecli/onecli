@@ -349,6 +349,8 @@ export const updateSecretSchema = z
     hostPattern: hostPatternSchema.optional(),
     pathPattern: z.string().max(1000).nullable().optional(),
     injectionConfig: injectionConfigSchema,
+    // Send this secret over plain http:// too. Off by default.
+    allowPlainHttp: z.boolean().optional(),
   })
   .refine((data) => Object.keys(data).length > 0, {
     message: "At least one field must be provided",

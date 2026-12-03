@@ -15,6 +15,7 @@ export const loadConnectionProviders = async (
 ): Promise<Map<string, string>> => {
   const rows = await db.appConnection.findMany({
     where: {
+      deletedAt: null,
       OR: [{ workspaceId }, { organizationId, scope: "organization" }],
     },
     select: { id: true, provider: true },

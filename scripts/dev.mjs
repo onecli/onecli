@@ -5,10 +5,8 @@
 // working stack. This launcher makes that true by doing, in order: create or
 // adopt `.env` (the ONLY env file), generate whatever secrets are missing
 // (existing values are sacred), start what it can start (postgres,
-// migrations, the prisma client, redis on cloud), skip what it can't (the
-// runner, when Docker or the agent image is missing — with one line saying
-// how to enable it), and then hand the terminal to turbo, which owns the
-// process tree and Ctrl-C.
+// migrations, the prisma client, redis on cloud), and then hand the terminal
+// to turbo, which owns the process tree and Ctrl-C.
 //
 // Precedence is dotenv-cli's rule, kept on purpose: shell env beats `.env`,
 // `.env` beats the built-in dev defaults below.
@@ -16,18 +14,21 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { constants as osConstants, homedir, platform } from "node:os";
-import { createInterface } from "node:readline/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { normalizeDevArgs } from "./lib/args.mjs";
-import { AGENT_DEV_TAG, buildAgentImages } from "./lib/agent-image.mjs";
-import { devExcludeFilters } from "./lib/dev-services.mjs";
+import {
+  ownStoreSettings,
+  profileApplies,
+  profileFindings,
+  readDevProfile,
+} from "./lib/dev-profile.mjs";
+import { sharedStoreFrom, sharedStorePlan } from "./lib/gateway-dev.mjs";
 import { EnvFile, resolveEnv } from "./lib/env-file.mjs";
 import { portBusy } from "./lib/ports.mjs";
 import { generatedClientFresh } from "./lib/prisma-client.mjs";
 import { ensureDatabaseUrl, ensureSecrets } from "./lib/secrets.mjs";
-import { DEFAULT_SSH_PORT, ensureSshEnv } from "./lib/ssh-env.mjs";
 
 // fileURLToPath, not `.pathname`: the latter is percent-encoded, so a repo
 // cloned under a path with a space breaks every check and every spawn.
@@ -65,40 +66,15 @@ const lastLines = (r, n = 3) =>
 // is absent from both `.env` and the shell — a present-empty `KEY=` in `.env`
 // counts as set (that is how you disable one).
 const DEV_DEFAULTS = {
-  // How a sandbox dials the runner's control channel: `host.docker.internal`
-  // is the container→host name Docker Desktop provides. On Linux it does not
-  // resolve — `pnpm dev` warns and you set the docker bridge IP in .env.
-  RUNNER_ADVERTISED_HOST: "host.docker.internal",
-  // The sandbox network must have a route to the host, because the gateway is
-  // a host process here. SECURITY: this turns OFF the sandbox egress boundary
-  // for dev sandboxes; compose keeps it on, and so does any real deployment
-  // (the runner's own default is `true`).
-  RUNNER_NETWORK_INTERNAL: "false",
-  // A DIFFERENT network from compose's `onecli-sandboxes`: compose creates
-  // that one internal, and a runner that finds an existing internal network
-  // where it wanted a routable one only warns and reuses it — dev sandboxes
-  // would boot with no route to the gateway.
-  RUNNER_SANDBOX_NETWORK: "onecli-sandboxes-dev",
-  RUNNER_AGENT_IMAGE: AGENT_DEV_TAG,
-  RUNNER_NAME: "dev",
   // better-auth refuses sign-in/sign-up POSTs from any origin it was not told
   // about, and dev can't enumerate its origins anyway: the dev server proxies
   // the whole stack under itself, and that origin may be an ad-hoc tunnel
   // whose hostname exists for one run. So dev trusts every origin. DEV ONLY:
   // the api ignores this flag outright when NODE_ENV=production.
   DEV_TRUST_ANY_AUTH_ORIGIN: "1",
-  // Where the api reads the gateway's CA to put in a sandbox's trust store.
-  // The gateway writes it on its first boot; the api re-reads per spawn, so
-  // the first run self-heals within one runner poll.
+  // Where the api reads the gateway's CA to serve to install flows. The
+  // gateway writes it on its first boot; the api re-reads it on demand.
   GATEWAY_CA_PEM_FILE: join(homedir(), ".onecli", "gateway", "ca.pem"),
-  CHANNEL_ADAPTER_NAME: "dev",
-  // The dev terminator reaches the api over the host loopback (the api is a
-  // host process here, like the runner's control-plane URL) and its
-  // control-plane token IS the shared SSH_TERMINATOR_SECRET (mapped into the
-  // env below, since it is generated, not a static default). It listens on
-  // the same port the dashboard advertises as SSH_PORT (10257).
-  TERMINATOR_CONTROL_PLANE_URL: "http://localhost:10256",
-  TERMINATOR_PORT: DEFAULT_SSH_PORT,
 };
 
 const ENV_HEADER = [
@@ -106,17 +82,10 @@ const ENV_HEADER = [
   "#",
   "# The launcher fills in anything missing (secrets, DATABASE_URL) and never",
   "# overwrites a value you set. Your shell environment always beats this file.",
-  "# The edition is data here too: no EDITION means self-host (onprem); a cloud",
-  "# configuration block makes `pnpm dev` run the cloud edition.",
   "# `.env.example` documents the optional settings.",
 ];
 
-// ── docker-dependent checks (runner plane) ──────────────────────────────────
-// Keyed on the directory rather than an edition or a date: the day the runner
-// syncs to the OSS mirror, these checks start applying there with no edit.
-const runnerInThisCheckout = () =>
-  existsSync(join(ROOT, "apps/runner/package.json"));
-
+// ── docker ─────────────────────────────────────────────────────────────────
 const dockerUp = () => {
   try {
     execFileSync("docker", ["info"], { stdio: "ignore" });
@@ -124,87 +93,6 @@ const dockerUp = () => {
   } catch {
     return false;
   }
-};
-
-const agentImageBuilt = (image) => {
-  try {
-    return (
-      execFileSync("docker", ["images", "-q", image], {
-        encoding: "utf8",
-      }).trim() !== ""
-    );
-  } catch {
-    return false;
-  }
-};
-
-/**
- * One y/n question over plain readline — the launcher stays dependency-free.
- * Returns null when there is no terminal to ask in (the caller falls back to
- * its non-interactive behavior).
- */
-const askYesNo = async (question, def = true) => {
-  if (!process.stdin.isTTY || !process.stdout.isTTY) return null;
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
-  // readline swallows Ctrl-C into an event; without this the prompt would eat it.
-  rl.on("SIGINT", () => {
-    console.log();
-    process.exit(130);
-  });
-  try {
-    const raw = (await rl.question(question)).trim().toLowerCase();
-    return raw === "" ? def : raw === "y" || raw === "yes";
-  } catch {
-    // Ctrl-D / stdin closed mid-question: nobody can answer — same fallback
-    // as having no terminal at all.
-    console.log();
-    return null;
-  } finally {
-    rl.close();
-  }
-};
-
-/**
- * Hosted agents need the sandbox image. When it's our own local dev tag,
- * offer to build it on the spot (the exact build `pnpm agent:build` runs) —
- * a custom RUNNER_AGENT_IMAGE isn't ours to build. Returns true when the
- * runner can start.
- */
-const offerAgentImageBuild = async (image) => {
-  if (image !== AGENT_DEV_TAG) {
-    warn(
-      `The agent image ${image} is not available — runner skipped.`,
-      "Pull or build it, then re-run pnpm dev.",
-    );
-    return false;
-  }
-  const build = await askYesNo(
-    `${yellow("?")} Hosted agents need the sandbox image (${image}), which isn't built yet.\n` +
-      `  Build it now? One-time, ~3 min — "n" starts everything except hosted agents. [Y/n] `,
-  );
-  if (build === null) {
-    warn(
-      `The agent image ${image} is not built — runner skipped.`,
-      "Build it once (~3 min): pnpm agent:build",
-    );
-    return false;
-  }
-  if (!build) {
-    warn(
-      "Starting without hosted agents.",
-      "Build the image any time: pnpm agent:build",
-    );
-    return false;
-  }
-  if (!buildAgentImages(ROOT, image)) {
-    warn(
-      "The agent image build failed — starting without hosted agents.",
-      "Retry with: pnpm agent:build",
-    );
-    return false;
-  }
-  note("agent image built — hosted agents enabled");
-  return true;
 };
 
 // ── postgres ────────────────────────────────────────────────────────────────
@@ -289,51 +177,39 @@ const checkPostgres = async (mergedEnv) => {
 // dev`, never regenerates). So the gate is freshness, not loadability.
 const ensurePrismaClient = () => {
   if (generatedClientFresh(join(ROOT, "packages/db"))) return;
-  const gen = spawnSync("pnpm", ["--filter", "@onecli/db", "prisma", "generate"], {
-    cwd: ROOT,
-    encoding: "utf8",
-  });
+  const gen = spawnSync(
+    "pnpm",
+    ["--filter", "@onecli/db", "prisma", "generate"],
+    {
+      cwd: ROOT,
+      encoding: "utf8",
+    },
+  );
   if (gen.status !== 0) fail("prisma generate failed:", lastLines(gen));
   note("generated the Prisma client");
 };
 
-// ── cloud edition ───────────────────────────────────────────────────────────
-// Checked here because the GATEWAY exits on these rather than degrading — and
-// it exits after turbo has painted four panes, so the reason scrolls away.
-const checkCloudEdition = async (mergedEnv) => {
-  const missing = ["COGNITO_USER_POOL_ID", "REDIS_HOST", "KMS_KEY_ARN"].filter(
-    (k) => !mergedEnv[k],
-  );
+// ── the gateway build's own start-up checks ────────────────────────────────
+// A build that needs more settings than the public one lists them in its dev
+// profile (scripts/lib/dev-profile.mjs). Checked here because the GATEWAY
+// exits on these rather than degrading, after turbo has painted four panes,
+// so the reason scrolls away.
+const checkDevProfile = (profile, mergedEnv, store) => {
+  const { missing, warnings } = profileFindings(profile, mergedEnv, {
+    storeConfigured: store !== null,
+  });
   if (missing.length)
     fail(
-      `EDITION=cloud requires ${missing.join(", ")} — the gateway exits without ${missing.length > 1 ? "them" : "it"}.`,
-      "Set them in .env, or remove the cloud block to run self-host mode.",
+      `${profile.label} requires ${missing.join(", ")}, and the gateway exits without ${missing.length > 1 ? "them" : "it"}.`,
+      `Set them in .env, or unset ${profile.when.name}.`,
     );
-  if (!mergedEnv.SECRET_ENCRYPTION_KEY)
-    warn(
-      "No SECRET_ENCRYPTION_KEY, so the cloud edition encrypts secrets through KMS.",
-      "Storing or reading a model key needs working AWS credentials.",
-    );
+  for (const w of warnings) warn(w.problem, w.fix);
 };
 
-// ── redis: who needs it, and starting it ────────────────────────────────────
-// Both rules mirror the GATEWAY's own source, so the launcher can never
-// disagree with what the gateway will do at boot:
-//   entitlement — apps/gateway/crates/common/src/edition.rs `parse_entitled`: trimmed,
-//     "true" case-insensitive or exactly "1" (cloud is always entitled);
-//   refusal — apps/gateway/crates/ee/ee/src/ha.rs `check_ha_entitlement`: unentitled +
-//     non-empty-after-trim REDIS_HOST refuses to boot.
-const entitled = (mergedEnv) => {
-  const raw = (mergedEnv.ENTERPRISE_ENABLED ?? "").trim();
-  return raw.toLowerCase() === "true" || raw === "1";
-};
-
-const redisConfigured = (mergedEnv) =>
-  (mergedEnv.REDIS_HOST ?? "").trim() !== "";
-
-const ensureRedis = async (mergedEnv) => {
-  const host = mergedEnv.REDIS_HOST;
-  const port = Number(mergedEnv.REDIS_PORT || 6379);
+// ── the shared store: who needs it, and starting it ─────────────────────────
+// The rule lives in scripts/lib/gateway-dev.mjs `sharedStorePlan`, beside the
+// choice of binary, and mirrors the gateway's own boot check.
+const ensureRedis = async (mergedEnv, { host, port }) => {
   // Only a LOCAL redis is ours to start; one already serving needs nothing.
   if (!/^(127\.0\.0\.1|localhost|::1)$/.test(host) || (await portBusy(port)))
     return;
@@ -346,8 +222,22 @@ const ensureRedis = async (mergedEnv) => {
   // (and project) as postgres, so it groups and lifecycles with the rest.
   const up = spawnSync(
     "docker",
-    ["compose", "--project-directory", ".", "-f", "docker/docker-compose.dev.yml", "up", "-d", "--wait", "redis"],
-    { cwd: ROOT, encoding: "utf8", env: mergedEnv },
+    [
+      "compose",
+      "--project-directory",
+      ".",
+      "-f",
+      "docker/docker-compose.dev.yml",
+      "up",
+      "-d",
+      "--wait",
+      "redis",
+    ],
+    {
+      cwd: ROOT,
+      encoding: "utf8",
+      env: { ...mergedEnv, SHARED_STORE_PORT: String(port) },
+    },
   );
   if (up.status !== 0) fail("Could not start redis:", lastLines(up));
   note(`started redis (docker compose, onecli-redis-1) on :${port}`);
@@ -360,14 +250,12 @@ const checkPorts = async () => {
     [10254, "web"],
     [10255, "gateway"],
     [10256, "api"],
-    [8484, "runner control channel"],
-    [10257, "ssh terminator"],
   ])
     if (await portBusy(port)) taken.push(`${port} (${who})`);
   if (taken.length)
     warn(
       `Already in use: ${taken.join(", ")} — a compose stack is probably up.`,
-      "docker compose -f docker/docker-compose.yml --profile runner down",
+      "docker compose -f docker/docker-compose.yml down",
     );
 };
 
@@ -375,15 +263,13 @@ const checkPlatform = () => {
   if (platform() !== "linux") return;
   warn(
     "On Linux `host.docker.internal` does not resolve from a container.",
-    "Set RUNNER_ADVERTISED_HOST and ONECLI_AGENT_PROXY_ADDRESS to the docker bridge (usually 172.17.0.1) in .env.",
+    "Set ONECLI_AGENT_PROXY_ADDRESS to the docker bridge (usually 172.17.0.1) in .env.",
   );
 };
 
 // ── run ─────────────────────────────────────────────────────────────────────
 const main = async () => {
-  const { args: userArgs, userFiltered } = normalizeDevArgs(
-    process.argv.slice(2),
-  );
+  const userArgs = normalizeDevArgs(process.argv.slice(2));
 
   // 1 · one .env, created if missing, topped up if incomplete.
   const env = new EnvFile(ENV_PATH, { label: "pnpm dev" });
@@ -394,20 +280,8 @@ const main = async () => {
   const resolved = resolveEnv(env);
   const { generated, replaced, shadowedInvalid } = ensureSecrets(env, resolved);
   ensureDatabaseUrl(env, resolved);
-  // Self-host SSH out of the box: mint the CA/host key/secret/host/port so
-  // the terminator boots and the dashboard's SSH surface lights up. dev's
-  // hostname is always localhost. Skipped whole on the cloud edition.
-  const sshGenerated = ensureSshEnv(env, resolved, {
-    hostname: "localhost",
-    sshPort: DEFAULT_SSH_PORT,
-  });
-  if (
-    env.save() &&
-    (generated.length || replaced.length || sshGenerated.length)
-  )
-    note(
-      `generated ${[...generated, ...replaced, ...sshGenerated].join(", ")} → .env`,
-    );
+  if (env.save() && (generated.length || replaced.length))
+    note(`generated ${[...generated, ...replaced].join(", ")} → .env`);
   for (const key of replaced)
     warn(
       `${key} in .env was not a usable key (the app rejects it at first use) — replaced it.`,
@@ -424,77 +298,57 @@ const main = async () => {
 
   // 2 · the environment the stack will actually see.
   const mergedEnv = { ...DEV_DEFAULTS, ...resolveEnv(env) };
-  const isCloud = (mergedEnv.EDITION ?? "").trim().toLowerCase() === "cloud";
 
-  // The terminator's control-plane token is the shared SSH_TERMINATOR_SECRET
-  // (one value, two processes — the api verifies what the terminator sends).
-  // Mapped here rather than as a static DEV_DEFAULT because it is generated;
-  // add-if-absent so a shell override still wins.
-  if (mergedEnv.SSH_TERMINATOR_SECRET && !mergedEnv.TERMINATOR_CONTROL_PLANE_TOKEN)
-    mergedEnv.TERMINATOR_CONTROL_PLANE_TOKEN = mergedEnv.SSH_TERMINATOR_SECRET;
-
-  // Pre-flight coherence: an unentitled non-cloud config with REDIS_HOST set
-  // is GUARANTEED to be refused by the gateway — but only after turbo has
-  // painted five panes and the reason has scrolled away. Catch it here.
-  if (!isCloud && redisConfigured(mergedEnv) && !entitled(mergedEnv))
+  // Pre-flight coherence: the public gateway build refuses a configured
+  // shared store at boot, but only after turbo has painted five panes and the
+  // reason has scrolled away. Catch it here.
+  const hasPrivate = existsSync(
+    join(ROOT, "apps", "gateway", "private", "Cargo.toml"),
+  );
+  const profile = readDevProfile(
+    join(ROOT, "apps", "gateway", "private", "dev-profile.json"),
+  );
+  const profileOn = profileApplies(profile, mergedEnv);
+  // A build may still read its own older store settings, so an existing
+  // .env keeps working.
+  const store = sharedStoreFrom({
+    hasPrivate,
+    env: mergedEnv,
+    own: ownStoreSettings(profile),
+  });
+  const storePlan = sharedStorePlan({
+    hasPrivate,
+    needsStore: profileOn && profile.requiresSharedStore === true,
+    storeConfigured: store !== null,
+  });
+  if (storePlan === "refuse")
     fail(
-      "REDIS_HOST is set, but this config is neither the cloud edition nor Enterprise-enabled — the gateway will refuse to boot (self-hosted Redis/HA is licensed).",
-      "Pick one in .env: remove REDIS_HOST (default self-host) · EDITION=cloud (cloud dev) · ENTERPRISE_ENABLED=true (licensed self-host)",
+      "SHARED_STORE_URL is set, but this gateway build keeps its cache and approvals in memory, so it will refuse to boot.",
+      "Remove SHARED_STORE_URL from .env to run a single gateway on the in-memory stores.",
     );
 
-  // 3 · adapt to the machine. A user-supplied --filter/-F takes over service
-  // selection entirely, so the runner checks only run when we own it.
-  let skipRunner = false;
-  // The terminator needs ONLY the docker daemon (it execs into agent
-  // containers), never the agent image — a separate flag so a declined image
-  // build disables the runner but leaves SSH-into-an-agent working. It also
-  // must not run unless SSH is actually provisioned (the cloud edition, or an
-  // operator who cleared the keys, leaves it unconfigured — a boot ConfigError
-  // would take the whole persistent fan-out down).
-  let skipTerminator = !mergedEnv.TERMINATOR_HOST_KEY;
-  if (!userFiltered && runnerInThisCheckout()) {
-    if (!dockerUp()) {
-      skipRunner = true;
-      skipTerminator = true;
-      warn(
-        "Docker is down — starting without hosted agents (runner skipped).",
-        "Start Docker and re-run pnpm dev to enable them.",
-      );
-    } else if (!agentImageBuilt(mergedEnv.RUNNER_AGENT_IMAGE)) {
-      skipRunner = !(await offerAgentImageBuild(mergedEnv.RUNNER_AGENT_IMAGE));
-    }
-  }
-
+  // 3 · adapt to the machine.
   await checkPostgres(mergedEnv);
   ensurePrismaClient();
-  if (isCloud) await checkCloudEdition(mergedEnv);
-  // Redis is needed by exactly two configs — cloud, and an entitled self-host
-  // that set REDIS_HOST — and pnpm dev starts what a config needs.
-  if (isCloud || (redisConfigured(mergedEnv) && entitled(mergedEnv)))
-    await ensureRedis(mergedEnv);
+  if (profileOn) checkDevProfile(profile, mergedEnv, store);
+  // The shared store is needed where the build's profile asks for one and
+  // wherever one is configured, and pnpm dev starts what a config needs.
+  if (storePlan === "start" && store) await ensureRedis(mergedEnv, store);
   await checkPorts();
   checkPlatform();
 
-  console.log(
-    skipRunner || userFiltered
-      ? `${dim("▸")} web :10254   api :10256   gateway :10255${dim(userFiltered ? "" : "   (no runner — hosted agents are off)")}`
-      : `${dim("▸")} web :10254   api :10256   gateway :10255   runner :8484` +
-          `${skipTerminator ? "" : "   ssh :10257"}` +
-          `${dim("   (a sandbox needs a GRANTED model key before it will start)")}`,
-  );
+  console.log(`${dim("▸")} web :10254   api :10256   gateway :10255`);
 
   // 4 · hand the terminal to turbo.
+  // Loose env mode for this run only: the dev tasks are uncached, and each
+  // service reads its own settings from the environment built above, so the
+  // turbo config does not have to list every name a service might read.
   const turboArgs = [
     "run",
     "dev",
     "--ui",
     "stream",
-    // Container-only packages never join the host fan-out — see
-    // lib/dev-services.mjs. Unconditional (a user filter does not lift it):
-    // one such process exiting takes every persistent dev task down with it.
-    ...devExcludeFilters(),
-    ...(skipRunner ? ["--filter=!@onecli/runner"] : []),
-    ...(skipTerminator ? ["--filter=!@onecli/ssh-terminator"] : []),
+    "--env-mode=loose",
     ...userArgs,
   ];
   const child = spawn(join(ROOT, "node_modules/.bin/turbo"), turboArgs, {
@@ -519,7 +373,9 @@ const main = async () => {
       } catch {}
     });
   child.on("exit", (code, signal) =>
-    process.exit(code ?? (signal ? 128 + (osConstants.signals[signal] ?? 15) : 0)),
+    process.exit(
+      code ?? (signal ? 128 + (osConstants.signals[signal] ?? 15) : 0),
+    ),
   );
 };
 

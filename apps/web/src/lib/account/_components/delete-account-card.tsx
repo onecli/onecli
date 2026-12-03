@@ -98,7 +98,7 @@ export const DeleteAccountCard = ({ email }: Props) => {
       },
       onError: (err) =>
         toast.error(
-          err instanceof Error ? err.message : "Failed to delete account",
+          err instanceof Error ? err.message : "Could not delete your account",
         ),
     });
   };
@@ -110,8 +110,9 @@ export const DeleteAccountCard = ({ email }: Props) => {
           <div>
             <h3 className="text-base font-semibold">Delete account</h3>
             <p className="text-muted-foreground text-sm">
-              Permanently delete your account, the organizations only you belong
-              to, and your personal workspaces. This action cannot be undone.
+              Permanently delete your account and every organization only you
+              belong to, with its vaults. You leave shared organizations, and
+              the vaults you made there that no one else uses are deleted.
             </p>
           </div>
           <div className="flex justify-end">
@@ -229,7 +230,7 @@ export const DeleteAccountCard = ({ email }: Props) => {
                 <div className="grid gap-2 py-2">
                   <p className="text-sm font-medium">
                     Type{" "}
-                    <code className="bg-muted cursor-text select-text rounded px-1.5 py-0.5 font-mono">
+                    <code className="bg-muted cursor-text select-text rounded-none px-1.5 py-0.5 font-mono">
                       {email}
                     </code>{" "}
                     to confirm.
@@ -255,7 +256,7 @@ export const DeleteAccountCard = ({ email }: Props) => {
                   handleDelete();
                 }}
                 disabled={!canConfirm}
-                className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+                className="bg-destructive-fill text-white hover:bg-destructive-fill/90"
               >
                 {pending ? "Deleting..." : "I understand, delete my account"}
               </AlertDialogAction>

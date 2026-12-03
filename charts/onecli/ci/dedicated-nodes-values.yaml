@@ -1,5 +1,4 @@
-# Sandboxes on their own node pool with gVisor, hooks-driven migrations,
-# a pinned image tag, an external proxy for remote agents.
+# Hooks-driven migrations, a pinned image tag, an external proxy for remote agents.
 externalUrl: https://onecli.example.com
 trustedOrigins: https://onecli-alt.example.com
 image:
@@ -19,23 +18,6 @@ gateway:
     type: LoadBalancer
     annotations:
       service.beta.kubernetes.io/aws-load-balancer-scheme: internal
-runner:
-  maxSandboxes: 25
-sandboxes:
-  home:
-    size: 50Gi
-    storageClass: gp3
-  memoryMb: 4096
-  cpus: 4
-  nodeSelector:
-    onecli.sh/pool: sandboxes
-  tolerations:
-    - key: onecli.sh/sandbox
-      operator: Equal
-      value: "true"
-      effect: NoSchedule
-  runtimeClassName: gvisor
-  imagePullSecrets: [ghcr-pull]
 migrations:
   useHelmHooks: true
 commonLabels:

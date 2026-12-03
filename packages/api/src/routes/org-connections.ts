@@ -9,8 +9,9 @@ import {
 } from "../services/connection-service";
 import { removeAllBlocklistRules } from "../services/app-blocklist-service";
 import { getApp } from "../apps/registry";
+import { updateConnectionSchema } from "../validations/connection";
 import { db } from "@onecli/db";
-import { invalidateGatewayCacheForOrg } from "../lib/gateway-invalidate";
+import { flushGatewayCache } from "../lib/gateway-invalidate";
 import {
   withAudit,
   AUDIT_ACTIONS,
@@ -61,7 +62,12 @@ export const orgConnectionRoutes = () => {
     const organizationId = authCtx.organizationId;
 
     const conn = await db.appConnection.findFirst({
-      where: { id: connectionId, organizationId, scope: "organization" },
+      where: {
+        deletedAt: null,
+        id: connectionId,
+        organizationId,
+        scope: "organization",
+      },
       select: { provider: true },
     });
 
@@ -91,7 +97,7 @@ export const orgConnectionRoutes = () => {
         );
         // withAudit's flush ran before the blocklist cleanup — flush once
         // more so removed deny-rules can't linger in the gateway cache.
-        invalidateGatewayCacheForOrg(organizationId);
+        flushGatewayCache({ organizationId });
       }
     }
 
@@ -103,16 +109,21 @@ export const orgConnectionRoutes = () => {
     const connectionId = c.req.param("connectionId");
     const organizationId = authCtx.organizationId;
 
-    const body = (await c.req.json().catch(() => null)) as {
-      label?: string;
-    } | null;
-    const label = body?.label?.trim();
-    if (!label) {
-      return c.json({ error: "Label is required" }, 400);
+    const parsed = updateConnectionSchema.safeParse(
+      await c.req.json().catch(() => null),
+    );
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues[0]?.message ?? "Invalid request body" },
+        400,
+      );
     }
+    const input = parsed.data;
 
+    // withAudit flushes the org's gateway cache, so the setting reaches the
+    // next request.
     const updated = await withAudit(
-      () => updateConnectionLabel({ organizationId }, connectionId, label),
+      () => updateConnectionLabel({ organizationId }, connectionId, input),
       () => ({
         organizationId,
         userId: authCtx.userId,
@@ -120,7 +131,14 @@ export const orgConnectionRoutes = () => {
         action: AUDIT_ACTIONS.UPDATE,
         service: AUDIT_SERVICES.APP_CONNECTION,
         source: AUDIT_SOURCE.API,
-        metadata: { connectionId, scope: "organization" },
+        metadata: {
+          connectionId,
+          scope: "organization",
+          // A bare boolean, only when this write changed it.
+          ...(input.allowPlainHttp !== undefined && {
+            allowPlainHttp: input.allowPlainHttp,
+          }),
+        },
       }),
     );
     return c.json(updated);

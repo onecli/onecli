@@ -126,7 +126,6 @@ export const pylon: AppDefinition = {
       // The connection label the user may type is applied by the connect
       // route itself and wins over any name returned here.
       const fallback: Record<string, unknown> = {
-        name: "API Key",
         tags: [regionTag],
       };
 

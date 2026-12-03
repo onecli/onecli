@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { sandboxTimezoneSchema } from "./timezone";
 import {
   validateDisplayName,
   DISPLAY_NAME_MIN_LEN,
@@ -18,13 +17,6 @@ export const createWorkspaceSchema = z.object({
   name: nameSchema,
 });
 
-export const updateWorkspaceSchema = z
-  .object({
-    name: nameSchema.optional(),
-    // Null restores the platform default; absent leaves it alone. The
-    // sandbox tier: this value becomes a container's TZ.
-    timezone: sandboxTimezoneSchema.nullable().optional(),
-  })
-  .refine((data) => data.name !== undefined || data.timezone !== undefined, {
-    message: "At least one field must be provided",
-  });
+export const updateWorkspaceSchema = z.object({
+  name: nameSchema,
+});

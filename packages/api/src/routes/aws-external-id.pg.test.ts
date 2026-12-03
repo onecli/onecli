@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import { proofDatabaseUrl } from "../testing/pg-proof.js";
+import { oldKeyToken, seedOldKey } from "../testing/old-key.js";
+import { ciphertextOwner } from "../lib/ciphertext-owners";
 
 /**
  * The AWS external ID on REAL PostgreSQL, driven through the REAL HTTP
@@ -46,48 +48,57 @@ const OTHER_ORG = `${P}other-org`;
 const WORKSPACE = `${P}ws`;
 const USER = `${P}user`;
 const OTHER_USER = `${P}other-user`;
-const KEY = `oc_org_${P}key`;
-const WORKSPACE_KEY = `oc_${P}ws-key`;
-const OTHER_KEY = `oc_org_${P}other-key`;
+const KEY = oldKeyToken("2b", "organization");
+const WORKSPACE_KEY = oldKeyToken("2c");
+const OTHER_KEY = oldKeyToken("2d", "organization");
 
 /** What the gateway reads off the connection to sign an AssumeRole call. */
 const storedExternalId = async (provider: string): Promise<string> => {
   const conn = await db.appConnection.findFirst({
     where: { organizationId: ORG, provider },
-    select: { credentials: true },
+    select: { id: true, credentials: true },
   });
   if (!conn?.credentials) throw new Error("no connection stored");
   // Read it back the way the credential-resolution path does, through the
-  // edition's own crypto service — so this asserts on the real stored bytes.
+  // edition's own crypto service, for the row that owns it — so this asserts
+  // on the real stored bytes, and that they were sealed for this row.
   const { getCrypto } = await import("../providers/index.js");
-  const plaintext = await getCrypto().decrypt(conn.credentials);
+  const plaintext = await getCrypto().decrypt(
+    conn.credentials,
+    ciphertextOwner("appConnection", ORG, conn.id),
+  );
   return (JSON.parse(plaintext) as { externalId: string }).externalId;
 };
 
 describe.skipIf(!PROOF_URL)("AWS external id (real PostgreSQL)", () => {
   beforeAll(async () => {
     process.env.DATABASE_URL = PROOF_URL;
-    process.env.NEXT_PUBLIC_EDITION = "onprem";
+    (await import("../testing/build-capabilities")).installTestCapabilities(
+      false,
+    );
     // A real 32-byte AES key: the connect path encrypts credentials for real
     // here, so the crypto provider must actually accept it.
     process.env.SECRET_ENCRYPTION_KEY =
       "7eeHVTcHkPw4rfI6wb0LSZje0mKDphzuz8QLocq0Egw=";
     process.env.OAUTH_STATE_SECRET = "proof-oauth-state-secret";
+    // An old key is found by its hash, which needs the pepper.
+    process.env.CREDENTIAL_PEPPER_SECRET =
+      "pg-proof-credential-pepper-0123456789ab";
 
     ({ db } = await import("@onecli/db"));
     const { createApiApp } = await import("../app.js");
-    const { initRoleResolver } = await import("../providers/index.js");
-    const { getUserRole } =
-      await import("../ee/services/authorization-service.js");
+    const { initAccessCheck } = await import("../providers/access-check.js");
+    const { membershipAccessCheck } =
+      await import("../testing/membership-access-check.js");
     // The browser reaches this endpoint by SESSION, where the ROLE GATE (not
     // key authentication) is what refuses a non-admin — a different code path
     // from the org-key tests, so it needs its own coverage.
-    initRoleResolver({ getUserRole });
+    initAccessCheck(membershipAccessCheck);
     ({ ensureOrgAwsExternalId } =
       await import("../services/aws-external-id-service.js"));
 
     // A session provider driven by a header the test controls, so a request
-    // can act as any user without minting real Cognito/better-auth tokens.
+    // can act as any user without minting real sign-in tokens.
     app = createApiApp({
       getSession: async (request: Request) => {
         const who = request.headers.get("x-test-user");
@@ -101,8 +112,8 @@ describe.skipIf(!PROOF_URL)("AWS external id (real PostgreSQL)", () => {
     await db.appConnection.deleteMany({
       where: { organizationId: { in: [ORG, OTHER_ORG] } },
     });
-    await db.apiKey.deleteMany({
-      where: { key: { in: [KEY, OTHER_KEY, WORKSPACE_KEY] } },
+    await db.managingKey.deleteMany({
+      where: { organizationId: { in: [ORG, OTHER_ORG] } },
     });
     await db.workspace.deleteMany({ where: { id: WORKSPACE } });
     await db.organizationMember.deleteMany({
@@ -146,35 +157,23 @@ describe.skipIf(!PROOF_URL)("AWS external id (real PostgreSQL)", () => {
     await db.workspace.create({
       data: { id: WORKSPACE, name: WORKSPACE, organizationId: ORG },
     });
-    await db.apiKey.create({
-      data: {
-        key: KEY,
-        name: "proof",
-        userId: USER,
-        userEmail: `${P}u@example.com`,
-        organizationId: ORG,
-        scope: "organization",
-      },
+    await seedOldKey({
+      key: KEY,
+      userId: USER,
+      organizationId: ORG,
+      workspaceId: null,
     });
-    await db.apiKey.create({
-      data: {
-        key: WORKSPACE_KEY,
-        name: "proof-workspace",
-        userId: USER,
-        userEmail: `${P}u@example.com`,
-        workspaceId: WORKSPACE,
-        scope: "workspace",
-      },
+    await seedOldKey({
+      key: WORKSPACE_KEY,
+      userId: USER,
+      organizationId: ORG,
+      workspaceId: WORKSPACE,
     });
-    await db.apiKey.create({
-      data: {
-        key: OTHER_KEY,
-        name: "proof-other",
-        userId: OTHER_USER,
-        userEmail: `${P}o@example.com`,
-        organizationId: OTHER_ORG,
-        scope: "organization",
-      },
+    await seedOldKey({
+      key: OTHER_KEY,
+      userId: OTHER_USER,
+      organizationId: OTHER_ORG,
+      workspaceId: null,
     });
   });
 
@@ -264,48 +263,30 @@ describe.skipIf(!PROOF_URL)("AWS external id (real PostgreSQL)", () => {
     expect(externalId).toBe(await ensureOrgAwsExternalId(ORG));
   });
 
-  it("RBAC: a plain MEMBER on a session is refused (the browser's path)", async () => {
+  it("roles: a plain MEMBER on a session is refused (the browser's path)", async () => {
     // The org-key test proves the key itself dies at authentication. This is
     // the other door: a real session whose user holds `member`, refused by the
-    // ROLE GATE.
-    //
-    // This suite pins the onprem edition (flat team, CAPS.rbac off), where the
-    // gate is a no-op by design — so an `if (!CAPS.rbac) return` here would
-    // make the case silently vanish, which is exactly the "green means
-    // nothing" trap pg-proof.ts exists to prevent. Flip the capability for
-    // this one assertion instead, so the gate is genuinely exercised.
-    const env = await import("../lib/env.js");
-    const original = env.CAPS.rbac;
-    Object.defineProperty(env.CAPS, "rbac", {
-      value: true,
-      configurable: true,
+    // ROLE GATE, which asks the suite's access check (it reads the
+    // membership row).
+    await db.organizationMember.update({
+      where: {
+        organizationId_userId: { organizationId: ORG, userId: USER },
+      },
+      data: { role: "member" },
     });
-    try {
-      await db.organizationMember.update({
-        where: {
-          organizationId_userId: { organizationId: ORG, userId: USER },
-        },
-        data: { role: "member" },
-      });
 
-      const res = await app.request("/v1/org/apps/aws-external-id", {
-        headers: { "x-test-user": USER, "x-organization-id": ORG },
-      });
+    const res = await app.request("/v1/org/apps/aws-external-id", {
+      headers: { "x-test-user": USER, "x-organization-id": ORG },
+    });
 
-      expect(res.status).toBe(403);
-      // And the refusal happened BEFORE any mint: a member must not be able to
-      // create org state as a side effect of being refused.
-      const row = await db.organization.findUnique({
-        where: { id: ORG },
-        select: { awsExternalId: true },
-      });
-      expect(row?.awsExternalId).toBeNull();
-    } finally {
-      Object.defineProperty(env.CAPS, "rbac", {
-        value: original,
-        configurable: true,
-      });
-    }
+    expect(res.status).toBe(403);
+    // And the refusal happened BEFORE any mint: a member must not be able to
+    // create org state as a side effect of being refused.
+    const row = await db.organization.findUnique({
+      where: { id: ORG },
+      select: { awsExternalId: true },
+    });
+    expect(row?.awsExternalId).toBeNull();
   });
 
   it("a SUSPENDED admin can no longer read the org id", async () => {
@@ -408,11 +389,16 @@ describe.skipIf(!PROOF_URL)("AWS external id (real PostgreSQL)", () => {
     const { getCrypto } = await import("../providers/index.js");
     const conns = await db.appConnection.findMany({
       where: { organizationId: ORG, provider: "aws-role" },
-      select: { credentials: true },
+      select: { id: true, credentials: true },
     });
     expect(conns.length).toBeGreaterThan(0);
     for (const c of conns) {
-      const creds = JSON.parse(await getCrypto().decrypt(c.credentials!)) as {
+      const creds = JSON.parse(
+        await getCrypto().decrypt(
+          c.credentials!,
+          ciphertextOwner("appConnection", ORG, c.id),
+        ),
+      ) as {
         externalId?: string;
       };
       expect(creds.externalId).toBeTruthy();

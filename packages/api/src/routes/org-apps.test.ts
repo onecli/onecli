@@ -6,35 +6,27 @@ import type { ApiEnv } from "../types";
 // compat interceptors, exercising the real middleware chain (org API key →
 // role gate → handler) against the hand-rolled @onecli/db mock.
 
-const ORG_KEY = "oc_org_test-key";
-
-// This suite pins the unwired and the standard boot-wired semantics, so it
-// must be hermetic to the ambient edition: CI runs the whole workflow with
-// NEXT_PUBLIC_EDITION=cloud, under which CAPS.rbac flips the org-key auth
-// re-check and oauth-state requires OAUTH_STATE_SECRET. Pinned onprem.
-// lib/env captures the env at first load, so pin everything before any import
-// evaluates (vi.hoisted runs first).
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
-  process.env.SECRET_ENCRYPTION_KEY = "test-oauth-state-secret";
-  process.env.OAUTH_STATE_SECRET = "test-oauth-state-secret";
+// Made in `vi.hoisted`: the stand-in database below reads it while the
+// imports are still loading.
+const ORG_KEY = await vi.hoisted(async () => {
+  const { oldKeyToken } = await import("../testing/old-key");
+  return oldKeyToken("e5", "organization");
 });
 
-// Flat team vs enforced roles rides CAPS.rbac (captured at lib/env load) —
-// flip it per test through a mutable getter.
-const caps = vi.hoisted(() => ({ rbac: false }));
-
-vi.mock("../lib/env", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../lib/env")>();
-  return {
-    ...actual,
-    CAPS: {
-      ...actual.CAPS,
-      get rbac() {
-        return caps.rbac;
-      },
-    },
-  };
+// Select local sign-in and default access checks before loading the routes.
+// Both unwired and standard boot-wired semantics are tested below.
+await vi.hoisted(async () => {
+  const { installTestCapabilities } =
+    await import("../testing/build-capabilities");
+  installTestCapabilities(false);
+  // A key is found by its hash, and a hash needs the pepper. A test
+  // value, in parts so the file holds no key-shaped literal.
+  process.env.CREDENTIAL_PEPPER_SECRET = [
+    "unit-credential-pepper",
+    "0123456789abcdef",
+  ].join("-");
+  process.env.SECRET_ENCRYPTION_KEY = "test-oauth-state-secret";
+  process.env.OAUTH_STATE_SECRET = "test-oauth-state-secret";
 });
 
 const store = vi.hoisted(() => ({
@@ -56,132 +48,134 @@ const store = vi.hoisted(() => ({
   orgs: [] as { id: string; awsExternalId: string | null }[],
 }));
 
-vi.mock("@onecli/db", () => ({
-  Prisma: {},
-  db: {
-    apiKey: {
-      findUnique: async ({ where }: { where: { key: string } }) =>
-        where.key === "oc_org_test-key"
-          ? {
-              userId: "user-1",
-              organizationId: "org-1",
-              scope: "organization",
-            }
-          : null,
-    },
-    user: {
-      findUnique: async () => ({ email: "admin@example.com" }),
-    },
-    organizationMember: {
-      findUnique: async ({
-        where,
-      }: {
-        where: {
-          organizationId_userId: { organizationId: string; userId: string };
-        };
-      }) => {
-        const { organizationId, userId } = where.organizationId_userId;
-        return (
+vi.mock("@onecli/db", async () => {
+  const { mockedOldKeys } = await import("../testing/old-key-mock");
+  return {
+    Prisma: {},
+    db: {
+      managingKey: mockedOldKeys([
+        {
+          key: ORG_KEY,
+          userId: "user-1",
+          organizationId: "org-1",
+          workspaceId: null,
+        },
+      ]),
+      user: {
+        findUnique: async () => ({ email: "admin@example.com" }),
+      },
+      organizationMember: {
+        findUnique: async ({
+          where,
+        }: {
+          where: {
+            organizationId_userId: { organizationId: string; userId: string };
+          };
+        }) => {
+          const { organizationId, userId } = where.organizationId_userId;
+          return (
+            store.members.find(
+              (m) => m.organizationId === organizationId && m.userId === userId,
+            ) ?? null
+          );
+        },
+        // The active-membership fence in the auth middleware, and the default
+        // access check.
+        findFirst: async ({
+          where,
+        }: {
+          where: { organizationId?: string; userId?: string };
+        }) =>
           store.members.find(
-            (m) => m.organizationId === organizationId && m.userId === userId,
-          ) ?? null
-        );
+            (m) =>
+              (!where.organizationId ||
+                m.organizationId === where.organizationId) &&
+              (!where.userId || m.userId === where.userId),
+          ) ?? null,
       },
-      // The flat-team active-membership fence in the auth middleware.
-      findFirst: async ({
-        where,
-      }: {
-        where: { organizationId?: string; userId?: string };
-      }) =>
-        store.members.find(
-          (m) =>
-            (!where.organizationId ||
-              m.organizationId === where.organizationId) &&
-            (!where.userId || m.userId === where.userId),
-        ) ?? null,
-    },
-    appConnection: {
-      findMany: async ({
-        where,
-      }: {
-        where: { organizationId?: string; scope?: string; provider?: string };
-      }) =>
-        store.connections.filter(
-          (c) =>
-            (!where.organizationId ||
-              c.organizationId === where.organizationId) &&
-            (!where.scope || c.scope === where.scope) &&
-            (!where.provider || c.provider === where.provider),
-        ),
-      findFirst: async ({ where }: { where: { id?: string } }) =>
-        store.connections.find((c) => !where.id || c.id === where.id) ?? null,
-      create: async ({
-        data,
-      }: {
-        data: Omit<
-          (typeof store.connections)[number],
-          "id" | "connectedAt" | "label"
-        > & { label: string | null };
-      }) => {
-        const row = {
-          ...data,
-          id: `conn-${++store.seq}`,
-          connectedAt: new Date(),
-        };
-        store.connections.push(row);
-        return row;
+      appConnection: {
+        findMany: async ({
+          where,
+        }: {
+          where: { organizationId?: string; scope?: string; provider?: string };
+        }) =>
+          store.connections.filter(
+            (c) =>
+              (!where.organizationId ||
+                c.organizationId === where.organizationId) &&
+              (!where.scope || c.scope === where.scope) &&
+              (!where.provider || c.provider === where.provider),
+          ),
+        findFirst: async ({ where }: { where: { id?: string } }) =>
+          store.connections.find((c) => !where.id || c.id === where.id) ?? null,
+        create: async ({
+          data,
+        }: {
+          data: Omit<
+            (typeof store.connections)[number],
+            "id" | "connectedAt" | "label"
+          > & { label: string | null };
+        }) => {
+          const row = {
+            ...data,
+            id: `conn-${++store.seq}`,
+            connectedAt: new Date(),
+          };
+          store.connections.push(row);
+          return row;
+        },
+        update: async ({
+          where,
+          data,
+        }: {
+          where: { id: string };
+          data: Partial<(typeof store.connections)[number]>;
+        }) => {
+          const row = store.connections.find((c) => c.id === where.id);
+          if (!row) throw new Error("not found");
+          Object.assign(row, data);
+          return row;
+        },
       },
-      update: async ({
-        where,
-        data,
-      }: {
-        where: { id: string };
-        data: Partial<(typeof store.connections)[number]>;
-      }) => {
-        const row = store.connections.find((c) => c.id === where.id);
-        if (!row) throw new Error("not found");
-        Object.assign(row, data);
-        return row;
+      organization: {
+        findUnique: async ({ where }: { where: { id: string } }) =>
+          store.orgs.find((o) => o.id === where.id) ?? null,
+        updateMany: async ({
+          where,
+          data,
+        }: {
+          where: { id: string; awsExternalId: null };
+          data: { awsExternalId: string };
+        }) => {
+          const org = store.orgs.find((o) => o.id === where.id);
+          if (!org || org.awsExternalId !== null) return { count: 0 };
+          org.awsExternalId = data.awsExternalId;
+          return { count: 1 };
+        },
+      },
+      appConfig: {
+        // Org-level BYO credentials for the oauth fixture (settings-only, no
+        // encrypted blob → no crypto in the credential-resolve path).
+        findUnique: async () => ({
+          settings: { clientId: "cid-1", clientSecret: "csec-1" },
+          credentials: null,
+          enabled: true,
+        }),
+        // The configured-providers list (reached because the default access
+        // check reads an active member as the owner).
+        findMany: async () => [],
       },
     },
-    organization: {
-      findUnique: async ({ where }: { where: { id: string } }) =>
-        store.orgs.find((o) => o.id === where.id) ?? null,
-      updateMany: async ({
-        where,
-        data,
-      }: {
-        where: { id: string; awsExternalId: null };
-        data: { awsExternalId: string };
-      }) => {
-        const org = store.orgs.find((o) => o.id === where.id);
-        if (!org || org.awsExternalId !== null) return { count: 0 };
-        org.awsExternalId = data.awsExternalId;
-        return { count: 1 };
-      },
-    },
-    appConfig: {
-      // Org-level BYO credentials for the oauth fixture (settings-only, no
-      // encrypted blob → no crypto in the credential-resolve path).
-      findUnique: async () => ({
-        settings: { clientId: "cid-1", clientSecret: "csec-1" },
-        credentials: null,
-        enabled: true,
-      }),
-      // The configured-providers list (reached now that flat teams pass the
-      // admin gate without a resolver).
-      findMany: async () => [],
-    },
-  },
-}));
+  };
+});
 
 vi.mock("../lib/gateway-invalidate", () => ({
-  invalidateGatewayCacheForOrg: (organizationId: string) => {
-    store.orgFlushes.push(organizationId);
+  // Only a flush of a whole organization is recorded.
+  flushGatewayCache: async (
+    scope: { organizationId: string } | { workspaceId: string },
+  ) => {
+    if ("organizationId" in scope) store.orgFlushes.push(scope.organizationId);
   },
-  invalidateGatewayCacheForAccount: () => {},
-  invalidateGatewayCache: () => {},
-  invalidateGatewayCacheForKeys: () => {},
 }));
 
 vi.mock("../lib/logger", () => {
@@ -266,12 +260,15 @@ vi.mock("../apps/registry", () => ({
 }));
 
 import { createApiApp } from "../app";
-import { initRoleResolver, initCrypto, initOAuthOrg } from "../providers";
-import { getUserRole } from "../ee/services/authorization-service";
+import { initCrypto, initOAuthOrg } from "../providers";
+import { initAccessCheck } from "../providers/access-check";
+import { membershipAccessCheck } from "../testing/membership-access-check";
 import * as oauthOrg from "../apps/oauth-org";
+import { CAN_SEAL } from "../testing/crypto-stand-in";
 
 const nullSession = { getSession: async () => null };
 const fakeCrypto = {
+  ...CAN_SEAL,
   encrypt: async (plaintext: string) => `enc:${plaintext}`,
   decrypt: async (encrypted: string) => encrypted.slice(4),
 };
@@ -295,7 +292,7 @@ beforeEach(() => {
   ];
 });
 
-// Module-level provider singletons (oauthOrg, roleResolver) are write-once per
+// Module-level provider singletons (oauthOrg, the access check) are write-once per
 // worker, so the boot-wiring and unwired expectations MUST run before the
 // wired app is constructed — vitest executes these describes in file order.
 
@@ -305,7 +302,7 @@ describe("the boot wiring itself (edition-defaults, onprem arm)", () => {
   // wiring the org handlers here, exactly like a real self-hosted boot.
   it("serves the legacy org connect out of the box", async () => {
     initCrypto(fakeCrypto);
-    const app = createApiApp(nullSession, { eeRoutes: () => {} });
+    const app = createApiApp(nullSession);
 
     const res = await app.request("/v1/apps/keyapp/connect", {
       method: "POST",
@@ -330,11 +327,9 @@ describe("with the org handlers unwired (mis-wired host)", () => {
     // undo that here: this describe is exactly the mis-wired-host scenario,
     // whose property is that an explicit org context fails LOUD (400) rather
     // than silently minting a workspace-scoped connection.
-    app = createApiApp(nullSession, {
-      eeRoutes: () => {},
-    });
+    app = createApiApp(nullSession);
     initOAuthOrg(null);
-    initRoleResolver(null);
+    initAccessCheck(null);
   });
 
   it("fails loud on explicit org context in connect instead of mis-scoping", async () => {
@@ -362,10 +357,10 @@ describe("with the org handlers unwired (mis-wired host)", () => {
     });
   });
 
-  it("flat team: admin-gated org routes open to active members with no resolver", async () => {
+  it("default access check: admin-gated org routes open to active members", async () => {
     // The org-apps router mounts in the FREE block now, so the request
-    // reaches the role gate; membership was proven at key resolution and no
-    // RBAC means no role enforcement (caps.rbac defaults false here).
+    // reaches the role gate, where the default access check reads an active
+    // member as the owner.
     const res = await app.request("/v1/org/apps/configured", {
       headers: orgKeyHeaders,
     });
@@ -380,13 +375,12 @@ describe("with the standard boot wiring", () => {
 
   beforeAll(() => {
     // Mirrors a booted server: the shared org handlers (nulled by the
-    // previous describe) re-wired through the init* seams, plus the
-    // DB-backed role resolver for the RBAC arm.
+    // previous describe) re-wired through the init* seams, plus an access
+    // check that reads the membership rows.
     initCrypto(fakeCrypto);
     initOAuthOrg(oauthOrg);
     app = createApiApp(nullSession, {
-      roleResolver: { getUserRole },
-      eeRoutes: () => {},
+      accessCheck: membershipAccessCheck,
     });
   });
 
@@ -398,9 +392,11 @@ describe("with the standard boot wiring", () => {
     });
 
     expect(res.status).toBe(200);
+    const created = store.connections[0];
     expect(await res.json()).toEqual({
       success: true,
-      connectionId: store.connections[0]?.id,
+      connectionId: created?.id,
+      connection: { id: created?.id, label: created?.label },
     });
     expect(store.connections).toHaveLength(1);
     expect(store.connections[0]).toMatchObject({
@@ -420,9 +416,11 @@ describe("with the standard boot wiring", () => {
     });
 
     expect(res.status).toBe(200);
+    const created = store.connections[0];
     expect(await res.json()).toEqual({
       success: true,
-      connectionId: store.connections[0]?.id,
+      connectionId: created?.id,
+      connection: { id: created?.id, label: created?.label },
     });
     expect(store.connections[0]).toMatchObject({
       organizationId: "org-1",
@@ -441,7 +439,11 @@ describe("with the standard boot wiring", () => {
         ...orgKeyHeaders,
         ...(legacy ? { "x-organization-id": "org-1" } : {}),
       };
-      for (const connectionId of [undefined, undefined, "conn-1"]) {
+      for (const [n, connectionId] of [
+        undefined,
+        undefined,
+        "conn-1",
+      ].entries()) {
         const res = await app.request(path, {
           method: "POST",
           headers,
@@ -454,39 +456,44 @@ describe("with the standard boot wiring", () => {
         expect(await res.json()).toEqual({
           success: true,
           connectionId: "conn-1",
+          // Only the first answer created it: a re-add and a reconnect
+          // name no new connection.
+          ...(n === 0
+            ? {
+                connection: {
+                  id: "conn-1",
+                  label: store.connections[0]?.label,
+                },
+              }
+            : {}),
         });
         expect(store.connections).toHaveLength(1);
       }
     },
   );
 
-  it("RBAC: an org key held by a mere member dies at authentication", async () => {
-    // With roles enforced, the org-key admin re-check refuses the key itself
-    // (a demoted holder's key stops working) — the request never reaches the
-    // role gate or the handler.
-    caps.rbac = true;
-    try {
-      store.members = [
-        { organizationId: "org-1", userId: "user-1", role: "member" },
-      ];
+  it("an org key held by a mere member dies at authentication", async () => {
+    // The org-key admin re-check refuses the key itself (a demoted holder's
+    // key stops working): the request never reaches the role gate or the
+    // handler.
+    store.members = [
+      { organizationId: "org-1", userId: "user-1", role: "member" },
+    ];
 
-      const res = await app.request("/v1/org/apps/keyapp/connect", {
-        method: "POST",
-        headers: orgKeyHeaders,
-        body: JSON.stringify({ fields: { apiKey: "sk-1" } }),
-      });
+    const res = await app.request("/v1/org/apps/keyapp/connect", {
+      method: "POST",
+      headers: orgKeyHeaders,
+      body: JSON.stringify({ fields: { apiKey: "sk-1" } }),
+    });
 
-      expect(res.status).toBe(401);
-      expect(await res.json()).toEqual({
-        error: {
-          message: "Invalid API key or token.",
-          type: "authentication_error",
-        },
-      });
-      expect(store.connections).toHaveLength(0);
-    } finally {
-      caps.rbac = false;
-    }
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({
+      error: {
+        message: "Invalid API key or token.",
+        type: "authentication_error",
+      },
+    });
+    expect(store.connections).toHaveLength(0);
   });
 
   it("starts an org-scoped OAuth dance via the canonical authorize route", async () => {
@@ -523,21 +530,16 @@ describe("with the standard boot wiring", () => {
   });
   // ── AWS external ID ────────────────────────────────────────────────────
 
-  it("RBAC: a mere member cannot read the org external id", async () => {
-    caps.rbac = true;
-    try {
-      store.members = [
-        { organizationId: "org-1", userId: "user-1", role: "member" },
-      ];
+  it("a mere member cannot read the org external id", async () => {
+    store.members = [
+      { organizationId: "org-1", userId: "user-1", role: "member" },
+    ];
 
-      const res = await app.request("/v1/org/apps/aws-external-id", {
-        headers: orgKeyHeaders,
-      });
+    const res = await app.request("/v1/org/apps/aws-external-id", {
+      headers: orgKeyHeaders,
+    });
 
-      expect(res.status).toBe(401);
-    } finally {
-      caps.rbac = false;
-    }
+    expect(res.status).toBe(401);
   });
 
   it("refuses a legacy connect naming an org the caller is not in", async () => {

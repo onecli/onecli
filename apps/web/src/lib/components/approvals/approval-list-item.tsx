@@ -19,7 +19,7 @@ interface ApprovalListItemProps {
 }
 
 /**
- * One held request in the bell inbox, a compact version of the chat card:
+ * One held request in the bell inbox:
  * the app's logo, the action, who asked, the first couple of fields, and the
  * decision. The bell lists every agent's approvals, so each row stays short.
  */
@@ -75,12 +75,7 @@ export const ApprovalListItem = ({
         >
           Details
         </Button>
-        <ApprovalActions
-          approvalId={approval.id}
-          similar={approval.similar}
-          agentName={approval.agent.name}
-          size="xs"
-        />
+        <ApprovalActions approvals={[approval]} size="xs" />
       </div>
     </div>
   );

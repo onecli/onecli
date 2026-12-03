@@ -18,28 +18,31 @@ use dashmap::DashMap;
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::Request;
 use regex::Regex;
-use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use vault::VaultCredential;
+use external_source::ExternalSourceCredential;
+pub use secret::Secret;
 
 // ── Data types ──────────────────────────────────────────────────────────
 
-/// A single injection instruction returned by the API.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "action", rename_all = "snake_case")]
+/// A single injection instruction.
+///
+/// Each value is a [`Secret`]: printed redacted, never serialized, wiped on
+/// drop. So an `Injection` (and an [`InjectionRule`]) cannot be written to a
+/// cache or a log by accident: the compiler refuses.
+#[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::enum_variant_names)]
 pub enum Injection {
     SetHeader {
         name: String,
-        value: String,
+        value: Secret,
     },
     /// Replace a header only if it already exists in the request.
     /// Used for OAuth: replace Authorization when the SDK sends the exchange
     /// request, but leave x-api-key untouched on subsequent requests.
     ReplaceHeader {
         name: String,
-        value: String,
+        value: Secret,
     },
     RemoveHeader {
         name: String,
@@ -47,7 +50,7 @@ pub enum Injection {
     /// Add or replace a URL query parameter.
     SetParam {
         name: String,
-        value: String,
+        value: Secret,
     },
     /// Substitute the secret into a `{value}` hole in the URL path (template mode).
     /// The agent emits the natural URL shape with any/empty filler in the secret's
@@ -57,7 +60,7 @@ pub enum Injection {
         /// Path template containing exactly one `{value}` hole, e.g. `/bot{value}`.
         template: String,
         /// The resolved secret value substituted into the hole.
-        value: String,
+        value: Secret,
     },
     /// Rewrite the URL path via a regex (advanced mode). `replacement` may use
     /// `$N` capture references and a literal `{value}` token for the secret.
@@ -68,20 +71,40 @@ pub enum Injection {
         /// is replaced with the secret (so a `$` in the secret is never reinterpreted).
         replacement: String,
         /// The resolved secret value.
-        value: String,
+        value: Secret,
     },
 }
 
 /// A rule matching a path pattern with injection instructions.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct InjectionRule {
     pub path_pattern: String,
     pub injections: Vec<Injection>,
     /// The custom (generic) secret this rule came from, if any. Drives
-    /// per-request disambiguation (`secret_choice`). Optional on the wire so
-    /// rules cached by an older gateway still deserialize (rolling deploy).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// per-request disambiguation (`secret_choice`).
     pub secret: Option<secret_choice::SecretRef>,
+    /// The item whose value this rule carries (any secret, or an app
+    /// connection), for the request log. Ids only: the event copies this
+    /// ref out and never holds the rule.
+    pub item: Option<common::item_ref::ItemRef>,
+    /// The item's person allowed it over plain `http://`. False for
+    /// vault rules and for anything with no such setting: the gateway then
+    /// refuses to send this rule over clear text.
+    pub allow_plain_http: bool,
+}
+
+/// Whether a plain `http://` request may go out with these rules and
+/// mints: yes only when it carries no credential at all, or when
+/// every credential it would carry was allowed over clear text. A skipped
+/// credential refuses too, so the answer does not change when it comes back.
+pub fn cleartext_allowed<'a>(
+    rules: &[InjectionRule],
+    pending_allowed: impl IntoIterator<Item = &'a bool>,
+    credential_skipped: bool,
+) -> bool {
+    !credential_skipped
+        && rules.iter().all(|r| r.allow_plain_http)
+        && pending_allowed.into_iter().all(|allowed| *allowed)
 }
 
 // ── Agent token extraction ──────────────────────────────────────────────
@@ -191,19 +214,31 @@ pub fn apply_injections(
     request_path: &mut String,
     rules: &[InjectionRule],
 ) -> usize {
+    apply_injections_tracked(headers, request_path, rules).0
+}
+
+/// [`apply_injections`], plus the items of the rules that applied at least
+/// one action: deduplicated, in rule order. What the request log records.
+pub fn apply_injections_tracked(
+    headers: &mut hyper::HeaderMap,
+    request_path: &mut String,
+    rules: &[InjectionRule],
+) -> (usize, Vec<common::item_ref::ItemRef>) {
     let mut count = 0;
+    let mut items = Vec::new();
 
     for rule in rules {
         if !path_matches(request_path, &rule.path_pattern) {
             continue;
         }
+        let before = count;
 
         for injection in &rule.injections {
             match injection {
                 Injection::SetHeader { name, value } => {
                     if let (Ok(header_name), Ok(header_value)) = (
                         HeaderName::from_bytes(name.as_bytes()),
-                        HeaderValue::from_str(value),
+                        HeaderValue::from_str(value.expose()),
                     ) {
                         headers.insert(header_name, header_value);
                         count += 1;
@@ -217,7 +252,7 @@ pub fn apply_injections(
                 Injection::ReplaceHeader { name, value } => {
                     if let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) {
                         if headers.contains_key(&header_name) {
-                            if let Ok(header_value) = HeaderValue::from_str(value) {
+                            if let Ok(header_value) = HeaderValue::from_str(value.expose()) {
                                 headers.insert(header_name, header_value);
                                 count += 1;
                             }
@@ -232,11 +267,11 @@ pub fn apply_injections(
                     }
                 }
                 Injection::SetParam { name, value } => {
-                    apply_set_param(request_path, name, value);
+                    apply_set_param(request_path, name, value.expose());
                     count += 1;
                 }
                 Injection::SetPath { template, value } => {
-                    if apply_set_path(request_path, template, value) {
+                    if apply_set_path(request_path, template, value.expose()) {
                         count += 1;
                     }
                 }
@@ -245,15 +280,49 @@ pub fn apply_injections(
                     replacement,
                     value,
                 } => {
-                    if apply_replace_path_regex(request_path, pattern, replacement, value) {
+                    if apply_replace_path_regex(request_path, pattern, replacement, value.expose())
+                    {
                         count += 1;
                     }
                 }
             }
         }
+        if count > before {
+            if let Some(item) = &rule.item {
+                common::item_ref::push_unique(&mut items, item);
+            }
+        }
     }
 
-    count
+    (count, items)
+}
+
+/// The rules whose path pattern covers `request_path`, in order: the filter
+/// [`apply_injections_tracked`] runs on the request's path before injecting.
+pub fn rules_on_path<'a>(
+    rules: &'a [InjectionRule],
+    request_path: &'a str,
+) -> impl Iterator<Item = &'a InjectionRule> + 'a {
+    rules
+        .iter()
+        .filter(move |rule| path_matches(request_path, &rule.path_pattern))
+}
+
+/// The ids of the secrets a request on `request_path` carries: the secret
+/// items of [`rules_on_path`], deduplicated in rule order. `rules` must be
+/// the request's final set (after secret disambiguation), the same one
+/// [`apply_injections_tracked`] is given. The policy decides an item
+/// permission only for a secret in this set.
+pub fn secret_ids_on_path(rules: &[InjectionRule], request_path: &str) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for rule in rules_on_path(rules, request_path) {
+        if let Some(item) = &rule.item {
+            if item.kind == common::item_ref::ItemKind::Secret && !ids.contains(&item.id) {
+                ids.push(item.id.clone());
+            }
+        }
+    }
+    ids
 }
 
 /// The names of the headers [`apply_injections`] sets on `request_path`:
@@ -276,7 +345,7 @@ pub fn injected_header_names(rules: &[InjectionRule], request_path: &str) -> Vec
             };
             let (Ok(name), Ok(_)) = (
                 HeaderName::from_bytes(name.as_bytes()),
-                HeaderValue::from_str(value),
+                HeaderValue::from_str(value.expose()),
             ) else {
                 continue;
             };
@@ -664,7 +733,10 @@ fn segment_matches(segment: &str, pattern: &str) -> bool {
 
 /// Convert a vault credential to injection rules for a given hostname.
 /// Anthropic uses `x-api-key`, everything else defaults to `Authorization: Bearer`.
-pub fn vault_credential_to_rules(hostname: &str, cred: &VaultCredential) -> Vec<InjectionRule> {
+pub fn external_source_credential_to_rules(
+    hostname: &str,
+    cred: &ExternalSourceCredential,
+) -> Vec<InjectionRule> {
     let password = match cred.password.as_deref() {
         Some(p) if !p.is_empty() => p,
         _ => return vec![],
@@ -674,7 +746,7 @@ pub fn vault_credential_to_rules(hostname: &str, cred: &VaultCredential) -> Vec<
         "api.anthropic.com" => vec![
             Injection::SetHeader {
                 name: "x-api-key".to_string(),
-                value: password.to_string(),
+                value: password.to_string().into(),
             },
             Injection::RemoveHeader {
                 name: "authorization".to_string(),
@@ -682,7 +754,7 @@ pub fn vault_credential_to_rules(hostname: &str, cred: &VaultCredential) -> Vec<
         ],
         _ => vec![Injection::SetHeader {
             name: "authorization".to_string(),
-            value: format!("Bearer {password}"),
+            value: format!("Bearer {password}").into(),
         }],
     };
 
@@ -690,6 +762,10 @@ pub fn vault_credential_to_rules(hostname: &str, cred: &VaultCredential) -> Vec<
         path_pattern: "*".to_string(),
         injections,
         secret: None,
+        // An external vault's entry has no stored item id to name.
+        item: None,
+        // Nor a setting to allow it over clear text: never sent over http://.
+        allow_plain_http: false,
     }]
 }
 
@@ -1239,14 +1315,151 @@ mod tests {
             path_pattern: path_pattern.to_string(),
             injections,
             secret: None,
+            item: None,
+            allow_plain_http: false,
         }
     }
 
     fn set_header(name: &str, value: &str) -> Injection {
         Injection::SetHeader {
             name: name.to_string(),
-            value: value.to_string(),
+            value: value.to_string().into(),
         }
+    }
+
+    // ── no credential over plain http:// ───────────────────────────────
+
+    fn allowed(mut rule: InjectionRule) -> InjectionRule {
+        rule.allow_plain_http = true;
+        rule
+    }
+
+    #[test]
+    fn cleartext_is_allowed_only_when_every_credential_allows_it() {
+        let off = make_rule("*", vec![set_header("authorization", "t")]);
+        let on = allowed(off.clone());
+        // Nothing to carry: nothing to protect.
+        assert!(cleartext_allowed(&[], &[], false));
+        assert!(cleartext_allowed(std::slice::from_ref(&on), &[true], false));
+        // Any one rule or mint not allowed refuses the whole request.
+        assert!(!cleartext_allowed(std::slice::from_ref(&off), &[], false));
+        assert!(!cleartext_allowed(&[on.clone(), off], &[], false));
+        assert!(!cleartext_allowed(
+            std::slice::from_ref(&on),
+            &[false],
+            false
+        ));
+        assert!(!cleartext_allowed(&[], &[true, false], false));
+        // A skipped credential refuses even when the rest allow it.
+        assert!(!cleartext_allowed(&[], &[], true));
+        assert!(!cleartext_allowed(&[on], &[true], true));
+    }
+
+    #[test]
+    fn a_vault_rule_is_never_allowed_over_cleartext() {
+        let rules = external_source_credential_to_rules(
+            "api.example.com",
+            &ExternalSourceCredential {
+                username: None,
+                password: Some("p".to_string()),
+            },
+        );
+        assert!(!rules.is_empty());
+        assert!(rules.iter().all(|r| !r.allow_plain_http));
+        assert!(!cleartext_allowed(&rules, &[], false));
+    }
+
+    // ── the items a request carried ────────────────────────────────────
+
+    use common::item_ref::ItemRef;
+
+    fn from_item(pattern: &str, header: &str, item: ItemRef) -> InjectionRule {
+        InjectionRule {
+            item: Some(item),
+            ..make_rule(pattern, vec![set_header(header, "v")])
+        }
+    }
+
+    #[test]
+    fn two_applied_rules_name_both_items_once_each_in_order() {
+        let rules = vec![
+            from_item("*", "x-a", ItemRef::secret("s2")),
+            from_item("*", "x-b", ItemRef::secret("s1")),
+            // A second rule of the first secret: named once.
+            from_item("/v1/*", "x-c", ItemRef::secret("s2")),
+        ];
+        let mut headers = hyper::HeaderMap::new();
+        let (count, items) =
+            apply_injections_tracked(&mut headers, &mut "/v1/x".to_string(), &rules);
+        assert_eq!(count, 3);
+        assert_eq!(items, vec![ItemRef::secret("s2"), ItemRef::secret("s1")]);
+    }
+
+    /// The secrets the policy decides on are the secrets the request carries:
+    /// `secret_ids_on_path` over the resolved rules equals the secret items
+    /// `apply_injections_tracked` applies, after app rules are merged in as
+    /// the forward path materializes them.
+    #[test]
+    fn the_secrets_decided_on_are_the_secrets_applied() {
+        let secret_rules = vec![
+            from_item("*", "x-a", ItemRef::secret("s1")),
+            from_item("/v1/*", "x-b", ItemRef::secret("s2")),
+            from_item("/v2/*", "x-c", ItemRef::secret("s3")),
+        ];
+        let app_rules = vec![from_item("*", "x-d", ItemRef::app_connection("c1"))];
+        let merged = merge_injection_rules(app_rules, secret_rules.clone());
+        for path in ["/v1/x", "/v2/y", "/other", "/v1/x?q=1"] {
+            let decided = secret_ids_on_path(&secret_rules, path);
+            let (_, items) = apply_injections_tracked(
+                &mut hyper::HeaderMap::new(),
+                &mut path.to_string(),
+                &merged,
+            );
+            let applied: Vec<String> = items
+                .into_iter()
+                .filter(|i| i.kind == common::item_ref::ItemKind::Secret)
+                .map(|i| i.id)
+                .collect();
+            assert_eq!(decided, applied, "{path}");
+        }
+    }
+
+    #[test]
+    fn an_app_connection_rule_names_its_connection() {
+        let rules = vec![from_item(
+            "*",
+            "authorization",
+            ItemRef::app_connection("conn_1"),
+        )];
+        let mut headers = hyper::HeaderMap::new();
+        let (_, items) = apply_injections_tracked(&mut headers, &mut "/".to_string(), &rules);
+        assert_eq!(items, vec![ItemRef::app_connection("conn_1")]);
+    }
+
+    #[test]
+    fn a_rule_that_applied_nothing_names_nothing() {
+        let rules = vec![
+            // Path does not match.
+            from_item("/v2/*", "x-a", ItemRef::secret("s1")),
+            // Matches, but a replace of an absent header does nothing.
+            InjectionRule {
+                item: Some(ItemRef::secret("s2")),
+                ..make_rule(
+                    "*",
+                    vec![Injection::ReplaceHeader {
+                        name: "authorization".into(),
+                        value: "v".into(),
+                    }],
+                )
+            },
+            // Applies, but carries no item (an external vault's entry).
+            make_rule("*", vec![set_header("x-b", "v")]),
+        ];
+        let mut headers = hyper::HeaderMap::new();
+        let (count, items) =
+            apply_injections_tracked(&mut headers, &mut "/v1/x".to_string(), &rules);
+        assert_eq!(count, 1);
+        assert!(items.is_empty(), "{items:?}");
     }
 
     // ── merge_injection_rules / secret+app coexistence (#428) ───────────
@@ -1322,7 +1535,7 @@ mod tests {
             "/youtube/*",
             vec![Injection::SetParam {
                 name: "key".to_string(),
-                value: "yt-key".to_string(),
+                value: "yt-key".to_string().into(),
             }],
         )];
         let apps = vec![make_rule(
@@ -1473,7 +1686,7 @@ mod tests {
             "*",
             vec![Injection::ReplaceHeader {
                 name: "authorization".to_string(),
-                value: "Bearer real-token".to_string(),
+                value: "Bearer real-token".to_string().into(),
             }],
         )];
 
@@ -1491,7 +1704,7 @@ mod tests {
             "*",
             vec![Injection::ReplaceHeader {
                 name: "authorization".to_string(),
-                value: "Bearer real-token".to_string(),
+                value: "Bearer real-token".to_string().into(),
             }],
         )];
 
@@ -1585,25 +1798,26 @@ mod tests {
         assert_eq!(count, 0);
     }
 
-    // ── vault_credential_to_rules ──────────────────────────────────────
+    // ── external_source_credential_to_rules ──────────────────────────────────────
 
-    fn cred(password: Option<&str>) -> VaultCredential {
-        VaultCredential {
+    fn cred(password: Option<&str>) -> ExternalSourceCredential {
+        ExternalSourceCredential {
             username: None,
             password: password.map(|s| s.to_string()),
         }
     }
 
     #[test]
-    fn vault_cred_anthropic_uses_x_api_key() {
-        let rules = vault_credential_to_rules("api.anthropic.com", &cred(Some("sk-ant-123")));
+    fn external_source_cred_anthropic_uses_x_api_key() {
+        let rules =
+            external_source_credential_to_rules("api.anthropic.com", &cred(Some("sk-ant-123")));
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].injections.len(), 2);
         assert_eq!(
             rules[0].injections[0],
             Injection::SetHeader {
                 name: "x-api-key".to_string(),
-                value: "sk-ant-123".to_string(),
+                value: "sk-ant-123".to_string().into(),
             }
         );
         assert_eq!(
@@ -1615,26 +1829,27 @@ mod tests {
     }
 
     #[test]
-    fn vault_cred_default_uses_bearer() {
-        let rules = vault_credential_to_rules("api.openai.com", &cred(Some("sk-proj-abc")));
+    fn external_source_cred_default_uses_bearer() {
+        let rules =
+            external_source_credential_to_rules("api.openai.com", &cred(Some("sk-proj-abc")));
         assert_eq!(rules.len(), 1);
         assert_eq!(
             rules[0].injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer sk-proj-abc".to_string(),
+                value: "Bearer sk-proj-abc".to_string().into(),
             }
         );
     }
 
     #[test]
-    fn vault_cred_no_password_returns_empty() {
-        assert!(vault_credential_to_rules("api.openai.com", &cred(None)).is_empty());
+    fn external_source_cred_no_password_returns_empty() {
+        assert!(external_source_credential_to_rules("api.openai.com", &cred(None)).is_empty());
     }
 
     #[test]
-    fn vault_cred_empty_password_returns_empty() {
-        assert!(vault_credential_to_rules("api.openai.com", &cred(Some(""))).is_empty());
+    fn external_source_cred_empty_password_returns_empty() {
+        assert!(external_source_credential_to_rules("api.openai.com", &cred(Some(""))).is_empty());
     }
 
     // ── SetParam ───────────────────────────────────────────────────────
@@ -1642,7 +1857,7 @@ mod tests {
     fn set_param(name: &str, value: &str) -> Injection {
         Injection::SetParam {
             name: name.to_string(),
-            value: value.to_string(),
+            value: value.to_string().into(),
         }
     }
 
@@ -1800,7 +2015,7 @@ mod tests {
     fn set_path(template: &str, value: &str) -> Injection {
         Injection::SetPath {
             template: template.to_string(),
-            value: value.to_string(),
+            value: value.to_string().into(),
         }
     }
 
@@ -1910,7 +2125,7 @@ mod tests {
         Injection::ReplacePathRegex {
             pattern: pattern.to_string(),
             replacement: replacement.to_string(),
-            value: value.to_string(),
+            value: value.to_string().into(),
         }
     }
 

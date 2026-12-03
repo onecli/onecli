@@ -6,7 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const MIGRATE_SH = fileURLToPath(new URL("../docker/migrate.sh", import.meta.url));
+const MIGRATE_SH = fileURLToPath(
+  new URL("../docker/migrate.sh", import.meta.url),
+);
 
 // A stand-in for the prisma CLI: appends every invocation to STUB_LOG and
 // exits per STUB_MODE, so the tests can assert exactly which subcommands the
@@ -57,7 +59,10 @@ const run = (mode, extraEnv = {}) => {
       ...extraEnv,
     },
   });
-  return { result, calls: readFileSync(log, "utf8").trim().split("\n").filter(Boolean) };
+  return {
+    result,
+    calls: readFileSync(log, "utf8").trim().split("\n").filter(Boolean),
+  };
 };
 
 const DB_URL = "postgresql://user:pw@localhost:5432/onecli";
@@ -115,5 +120,8 @@ test("a preset DATABASE_URL wins over DB_* parts", () => {
     DB_PASSWORD: "ignored",
   });
   assert.equal(result.status, 0);
-  assert.match(calls[0], new RegExp(`url=${DB_URL.replace(/[/@:]/g, "\\$&")}$`));
+  assert.match(
+    calls[0],
+    new RegExp(`url=${DB_URL.replace(/[/@:]/g, "\\$&")}$`),
+  );
 });

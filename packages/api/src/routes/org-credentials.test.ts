@@ -3,17 +3,30 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // Request-level coverage for the freed org-credential doors: /v1/org/secrets
 // and /v1/org/connections through the REAL middleware chain (org API key →
 // flat-team role gate → handler), plus the wire-compat aliases. The routers
-// were enterprise-gated until the org-credentials carve; these pin the free
-// posture the carve promises: they answer on an unlicensed self-host, fenced
-// by the caller's organization.
+// were gated by edition until the org-credentials carve; these pin the free
+// posture the carve promises: they answer on a self-host without the private
+// features, fenced by the caller's organization.
 
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+await vi.hoisted(async () => {
+  const { installTestCapabilities } =
+    await import("../testing/build-capabilities");
+  installTestCapabilities(false);
+  // A key is found by its hash, and a hash needs the pepper. A test
+  // value, in parts so the file holds no key-shaped literal.
+  process.env.CREDENTIAL_PEPPER_SECRET = [
+    "unit-credential-pepper",
+    "0123456789abcdef",
+  ].join("-");
   process.env.SECRET_ENCRYPTION_KEY = "test-oauth-state-secret";
   process.env.OAUTH_STATE_SECRET = "test-oauth-state-secret";
 });
 
-const ORG_KEY = "oc_org_test-key";
+// Made in `vi.hoisted`: the stand-in database below reads it while the
+// imports are still loading.
+const ORG_KEY = await vi.hoisted(async () => {
+  const { oldKeyToken } = await import("../testing/old-key");
+  return oldKeyToken("e6", "organization");
+});
 
 const store = vi.hoisted(() => ({
   members: [{ organizationId: "org-1", userId: "user-1", role: "owner" }],
@@ -43,146 +56,170 @@ const store = vi.hoisted(() => ({
   orgFlushes: [] as string[],
   deleteTransactionEvents: [] as string[],
   inTransaction: false,
+  versions: 0,
 }));
 
-vi.mock("@onecli/db", () => ({
-  Prisma: { TransactionIsolationLevel: { Serializable: "Serializable" } },
-  db: {
-    $transaction: async <T>(
-      run: (tx: typeof import("@onecli/db").db) => Promise<T>,
-      options: { isolationLevel: string },
-    ) => {
-      expect(options.isolationLevel).toBe("Serializable");
-      const snapshot = structuredClone(store.connections);
-      store.inTransaction = true;
-      store.deleteTransactionEvents.push("begin");
-      try {
-        const { db } = await import("@onecli/db");
-        const result = await run(db);
-        store.deleteTransactionEvents.push("commit");
-        return result;
-      } catch (error) {
-        store.connections = snapshot;
-        store.deleteTransactionEvents.push("rollback");
-        throw error;
-      } finally {
-        store.inTransaction = false;
-      }
-    },
-    $queryRaw: async (
-      query: TemplateStringsArray,
-      id: string,
-      organizationId: string,
-    ) => {
-      expect(store.inTransaction).toBe(true);
-      expect(query.join("?")).toBe(
-        "SELECT id FROM app_connections WHERE id = ? AND scope = 'organization' AND organization_id = ? FOR UPDATE",
-      );
-      expect(organizationId).toBe("org-1");
-      store.deleteTransactionEvents.push(`lock:${id}`);
-      return store.connections
-        .filter(
-          (row) =>
-            row.id === id &&
-            row.scope === "organization" &&
-            row.organizationId === organizationId,
-        )
-        .map(({ id }) => ({ id }));
-    },
-    apiKey: {
-      findUnique: async ({ where }: { where: { key: string } }) =>
-        where.key === ORG_KEY
-          ? { userId: "user-1", organizationId: "org-1", scope: "organization" }
-          : null,
-    },
-    user: {
-      findUnique: async () => ({ id: "user-1", email: "admin@example.com" }),
-    },
-    organizationMember: {
-      findUnique: async () => store.members[0] ?? null,
-      findFirst: async () => store.members[0] ?? null,
-    },
-    appConnection: {
-      findMany: async ({
-        where,
-      }: {
-        where: {
-          organizationId?: string;
-          scope?: string;
-          provider?: string;
-          sourceConnectionId?: string;
-        };
-      }) =>
-        // No connection here is a copy built on another one.
-        where.sourceConnectionId
-          ? []
-          : store.connections.filter(
-              (c) =>
-                (!where.organizationId ||
-                  c.organizationId === where.organizationId) &&
-                (!where.scope || c.scope === where.scope) &&
-                (!where.provider || c.provider === where.provider),
-            ),
-      findFirst: async ({
-        where,
-      }: {
-        where: { id?: string; organizationId?: string };
-      }) =>
-        store.connections.find(
-          (c) =>
-            (!where.id || c.id === where.id) &&
-            (!where.organizationId ||
-              c.organizationId === where.organizationId),
-        ) ?? null,
-      update: async ({
-        where,
-        data,
-      }: {
-        where: { id: string };
-        data: Partial<(typeof store.connections)[number]>;
-      }) => {
-        const row = store.connections.find((c) => c.id === where.id);
-        if (!row) throw new Error("not found");
-        Object.assign(row, data);
-        return row;
+vi.mock("@onecli/db", async () => {
+  const { mockedOldKeys } = await import("../testing/old-key-mock");
+  return {
+    Prisma: { TransactionIsolationLevel: { Serializable: "Serializable" } },
+    db: {
+      managingKey: mockedOldKeys([
+        {
+          key: ORG_KEY,
+          userId: "user-1",
+          organizationId: "org-1",
+          workspaceId: null,
+        },
+      ]),
+      $transaction: async <T>(
+        run: (tx: typeof import("@onecli/db").db) => Promise<T>,
+        options?: { isolationLevel: string },
+      ) => {
+        // A secret's create writes its first version in a plain transaction.
+        if (options === undefined) {
+          const { db } = await import("@onecli/db");
+          return run(db);
+        }
+        expect(options.isolationLevel).toBe("Serializable");
+        const snapshot = structuredClone(store.connections);
+        store.inTransaction = true;
+        store.deleteTransactionEvents.push("begin");
+        try {
+          const { db } = await import("@onecli/db");
+          const result = await run(db);
+          store.deleteTransactionEvents.push("commit");
+          return result;
+        } catch (error) {
+          store.connections = snapshot;
+          store.deleteTransactionEvents.push("rollback");
+          throw error;
+        } finally {
+          store.inTransaction = false;
+        }
       },
-      delete: async ({ where }: { where: { id: string } }) => {
+      $queryRaw: async (
+        query: TemplateStringsArray,
+        id: string,
+        organizationId: string,
+      ) => {
+        // A secret's first version reads the row's version under its lock.
+        if (query.join("?").includes("FROM secrets")) {
+          return [{ current_version: 0 }];
+        }
         expect(store.inTransaction).toBe(true);
-        expect(store.deleteTransactionEvents).toContain(`lock:${where.id}`);
-        store.deleteTransactionEvents.push(`delete:${where.id}`);
-        const i = store.connections.findIndex((c) => c.id === where.id);
-        if (i < 0) throw new Error("not found");
-        return store.connections.splice(i, 1)[0];
+        expect(query.join("?")).toBe(
+          "SELECT id FROM app_connections WHERE id = ? AND scope = 'organization' AND organization_id = ? FOR UPDATE",
+        );
+        expect(organizationId).toBe("org-1");
+        store.deleteTransactionEvents.push(`lock:${id}`);
+        return store.connections
+          .filter(
+            (row) =>
+              row.id === id &&
+              row.scope === "organization" &&
+              row.organizationId === organizationId,
+          )
+          .map(({ id }) => ({ id }));
       },
-    },
-    secret: {
-      findMany: async ({ where }: { where: { organizationId?: string } }) =>
-        store.secrets.filter(
-          (s) =>
-            !where.organizationId || s.organizationId === where.organizationId,
-        ),
-      create: async ({ data }: { data: Record<string, unknown> }) => {
-        const row = {
-          hostPattern: null,
-          ...data,
-          id: `sec-${++store.seq}`,
-          createdAt: new Date(),
-        } as (typeof store.secrets)[number];
-        store.secrets.push(row);
-        return row;
+      user: {
+        findUnique: async () => ({ id: "user-1", email: "admin@example.com" }),
       },
+      organizationMember: {
+        findUnique: async () => store.members[0] ?? null,
+        findFirst: async () => store.members[0] ?? null,
+      },
+      appConnection: {
+        findMany: async ({
+          where,
+        }: {
+          where: {
+            organizationId?: string;
+            scope?: string;
+            provider?: string;
+            sourceConnectionId?: string;
+          };
+        }) =>
+          // No connection here is a copy built on another one.
+          where.sourceConnectionId
+            ? []
+            : store.connections.filter(
+                (c) =>
+                  (!where.organizationId ||
+                    c.organizationId === where.organizationId) &&
+                  (!where.scope || c.scope === where.scope) &&
+                  (!where.provider || c.provider === where.provider),
+              ),
+        findFirst: async ({
+          where,
+        }: {
+          where: { id?: string; organizationId?: string };
+        }) =>
+          store.connections.find(
+            (c) =>
+              (!where.id || c.id === where.id) &&
+              (!where.organizationId ||
+                c.organizationId === where.organizationId),
+          ) ?? null,
+        update: async ({
+          where,
+          data,
+        }: {
+          where: { id: string };
+          data: Partial<(typeof store.connections)[number]>;
+        }) => {
+          const row = store.connections.find((c) => c.id === where.id);
+          if (!row) throw new Error("not found");
+          Object.assign(row, data);
+          return row;
+        },
+        delete: async ({ where }: { where: { id: string } }) => {
+          expect(store.inTransaction).toBe(true);
+          expect(store.deleteTransactionEvents).toContain(`lock:${where.id}`);
+          store.deleteTransactionEvents.push(`delete:${where.id}`);
+          const i = store.connections.findIndex((c) => c.id === where.id);
+          if (i < 0) throw new Error("not found");
+          return store.connections.splice(i, 1)[0];
+        },
+      },
+      secret: {
+        findMany: async ({ where }: { where: { organizationId?: string } }) =>
+          store.secrets.filter(
+            (s) =>
+              !where.organizationId ||
+              s.organizationId === where.organizationId,
+          ),
+        create: async ({ data }: { data: Record<string, unknown> }) => {
+          const row = {
+            hostPattern: null,
+            ...data,
+            id: `sec-${++store.seq}`,
+            createdAt: new Date(),
+          } as (typeof store.secrets)[number];
+          store.secrets.push(row);
+          return row;
+        },
+        update: async () => ({}),
+      },
+      itemVersion: {
+        create: async () => {
+          store.versions += 1;
+          return {};
+        },
+        deleteMany: async () => ({ count: 0 }),
+      },
+      auditLog: { create: async () => ({}) },
     },
-    auditLog: { create: async () => ({}) },
-  },
-}));
+  };
+});
 
 vi.mock("../lib/gateway-invalidate", () => ({
-  invalidateGatewayCacheForOrg: (organizationId: string) => {
-    store.orgFlushes.push(organizationId);
+  // Only a flush of a whole organization is recorded.
+  flushGatewayCache: async (
+    scope: { organizationId: string } | { workspaceId: string },
+  ) => {
+    if ("organizationId" in scope) store.orgFlushes.push(scope.organizationId);
   },
-  invalidateGatewayCacheForAccount: () => {},
-  invalidateGatewayCache: () => {},
-  invalidateGatewayCacheForKeys: () => {},
 }));
 
 vi.mock("../lib/logger", () => {
@@ -198,20 +235,21 @@ vi.mock("../lib/logger", () => {
 
 import { createApiApp } from "../app";
 import { initCrypto, initResourceHooks } from "../providers";
+import { CAN_SEAL } from "../testing/crypto-stand-in";
 
 const beforeCreateSecret = vi.fn(async () => {});
 
-const app = createApiApp(
-  { getSession: async () => null },
-  { eeRoutes: () => {} },
-);
+const app = createApiApp({ getSession: async () => null });
 initCrypto({
+  ...CAN_SEAL,
   encrypt: async (plaintext: string) => `enc:${plaintext}`,
   decrypt: async (encrypted: string) => encrypted.slice(4),
 });
 initResourceHooks({
   beforeCreateAgent: async () => {},
   beforeCreateSecret,
+  beforeCreateWorkspace: async () => {},
+  workspaceLimit: async () => ({ current: 0, limit: Infinity, plan: "free" }),
 });
 
 const orgKeyHeaders = {
@@ -316,8 +354,10 @@ describe("/v1/org/secrets (free, org-fenced)", () => {
       }),
     });
     expect(res.status).toBe(201);
-    // The quota question rides the provider seam — cloud enforces there,
-    // self-host no-ops — never a static quota-service import.
+    // Its value is the key's first version.
+    expect(store.versions).toBe(1);
+    // The limit question rides the provider seam (the hosted build answers
+    // there, a self-host no-ops), never a static private import.
     expect(beforeCreateSecret).toHaveBeenCalledWith("org-1");
     expect(store.secrets[0]).toMatchObject({
       organizationId: "org-1",

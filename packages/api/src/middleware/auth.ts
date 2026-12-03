@@ -1,20 +1,36 @@
 import { createMiddleware } from "hono/factory";
-import type { AuthContext, OrgRole } from "../providers";
-import {
-  getRoleResolver,
-  getStrictApiKeyAuth,
-  ROLE_HIERARCHY,
+import type {
+  AuthContext,
+  KeyPermission,
+  OrgRole,
+  SessionDenial,
 } from "../providers";
-import { CAPS } from "../lib/env";
+import { getStrictApiKeyAuth } from "../providers";
+import { roleAtLeast, roleOf } from "../providers/access-check";
+import { recordRequestOrg } from "../lib/request-log";
 import { ServiceError } from "../services/errors";
 import type { ApiEnv } from "../types";
 import { apiKeyBearer, authenticateApiKey } from "./auth/api-key";
-import { hasActiveMembership } from "./auth/resolve";
 import { authenticateSession, resolveSessionUser } from "./auth/session";
 
 export interface AuthOptions {
   requireWorkspace?: boolean;
   role?: OrgRole;
+  /**
+   * What a managing key must carry to call this route. Default `manage`:
+   * every route but answering an approval. A signed-in session passes.
+   */
+  permission?: KeyPermission;
+  /** `false`: a signed-in session only, every key is refused with 403. */
+  keys?: boolean;
+  /**
+   * `false`: a signed-in session that names no organization and no
+   * workspace is answered as the person alone (`c.var.unscopedPerson`), with
+   * no organization resolved and none guessed, in every edition. A named
+   * scope and every key resolve as on any route. Only `/v2/me` sets it: the
+   * list a page checks its URL against cannot depend on that URL.
+   */
+  requireOrganization?: false;
 }
 
 const UNAUTHORIZED = {
@@ -44,6 +60,43 @@ const FORBIDDEN_INSUFFICIENT = {
     type: "authentication_error",
   },
 } as const;
+
+const FORBIDDEN_KEY_PERMISSION = {
+  error: {
+    message: "This key does not have the permission this call needs.",
+    type: "authentication_error",
+    code: "key_permission",
+  },
+} as const;
+
+const FORBIDDEN_SESSION_ONLY = {
+  error: {
+    message: "This call needs a signed-in session, not a key.",
+    type: "authentication_error",
+    code: "session_required",
+  },
+} as const;
+
+/**
+ * A live agent credential on a person's route. 403, not 401: the credential
+ * is good, it is just not a person's, so signing in again would not help.
+ */
+const FORBIDDEN_AGENT_CREDENTIAL = {
+  error: {
+    message: "This call is for a person, not an agent.",
+    type: "authentication_error",
+    code: "person_required",
+  },
+} as const;
+
+/** The sign-in policy refused a valid session: its own words and code. */
+const deniedBody = (denial: SessionDenial) => ({
+  error: {
+    message: denial.error,
+    type: "authentication_error",
+    code: denial.code,
+  },
+});
 
 export const auth = (options?: AuthOptions) => {
   const requireWorkspace = options?.requireWorkspace ?? true;
@@ -91,7 +144,7 @@ export const auth = (options?: AuthOptions) => {
     let authResult: AuthContext | null =
       typeof apiKeyAuth === "string" ? null : apiKeyAuth;
 
-    // Strict API-key mode (EE editions): an `oc_` bearer commits to API-key
+    // Strict API-key mode: an `oc_` bearer commits to API-key
     // auth — a failed key authentication 401s instead of falling through to
     // session auth, where an ambient local session would silently resolve the
     // caller to the user's default workspace. Strict in EVERY edition since the
@@ -104,25 +157,39 @@ export const auth = (options?: AuthOptions) => {
       if (apiKeyAuth === "invalid-key") {
         return c.json(UNAUTHORIZED, 401);
       }
+      if (apiKeyAuth === "agent-credential") {
+        return c.json(FORBIDDEN_AGENT_CREDENTIAL, 403);
+      }
     }
 
     // Session — cloud reads the JWT from Authorization; self-host reads the
     // session cookie
+    const namesScope =
+      !!request.headers.get("x-workspace-id") ||
+      !!request.headers.get("x-organization-id");
+    if (
+      !authResult &&
+      apiKeyAuth === null &&
+      options?.requireOrganization === false &&
+      !namesScope
+    ) {
+      // The person alone. No default organization is looked up, so the
+      // hosted rule (no scope named, none resolved) and the self-host
+      // fallback give the same answer here.
+      const resolved = await resolveSessionUser(request);
+      if (!resolved) return c.json(UNAUTHORIZED, 401);
+      if ("denied" in resolved) {
+        return c.json(deniedBody(resolved.denied), 401);
+      }
+      c.set("unscopedPerson", resolved);
+      return next();
+    }
     if (!authResult) {
       const sessionAuth = await authenticateSession(request, requireWorkspace);
       if (sessionAuth && "denied" in sessionAuth) {
-        // The edition's session enforcer rejected a valid session (e.g.
-        // enterprise "require SSO") — explicit 401, never the generic one.
-        return c.json(
-          {
-            error: {
-              message: sessionAuth.denied.error,
-              type: "authentication_error",
-              code: sessionAuth.denied.code,
-            },
-          },
-          401,
-        );
+        // The build's session policy refused a valid session: an explicit
+        // 401 with its reason, never the generic one.
+        return c.json(deniedBody(sessionAuth.denied), 401);
       }
       authResult = sessionAuth;
     }
@@ -130,44 +197,40 @@ export const auth = (options?: AuthOptions) => {
     if (!authResult) {
       return c.json(UNAUTHORIZED, 401);
     }
+    c.set("auditCaller", authResult);
 
-    // Role check (only when role option is specified). Non-RBAC
-    // deployments (unlicensed self-host) enforce no roles — every active
-    // member passes, the same flat-team choke point `requireRole`,
-    // `userIsOrgAdmin`, and the invitations router already apply.
+    // Keys: a session-only route refuses every key, and a managing key
+    // must carry the route's permission. A session has no permission list:
+    // it may do everything its person can.
+    if (options?.keys === false && authResult.scope !== "session") {
+      return c.json(FORBIDDEN_SESSION_ONLY, 403);
+    }
+    const needed = options?.permission ?? "manage";
+    if (authResult.permissions && !authResult.permissions.includes(needed)) {
+      return c.json(FORBIDDEN_KEY_PERMISSION, 403);
+    }
+
+    // The standing check, when the route names a minimum. The access check
+    // answers for the organization of this auth context, never for one the
+    // client sent. No standing (not a member, or suspended) is refused
+    // first: a key carries its organization from its own row, so a departed
+    // or suspended holder's key is fenced here on every request.
     if (minimumRole) {
-      if (CAPS.rbac) {
-        const resolver = getRoleResolver();
-        if (!resolver) {
-          return c.json(FORBIDDEN_NOT_MEMBER, 403);
-        }
-        const userRole = await resolver.getUserRole(
-          authResult.userId,
-          authResult.organizationId,
-        );
-        if (!userRole) {
-          return c.json(FORBIDDEN_NOT_MEMBER, 403);
-        }
-        if (ROLE_HIERARCHY[userRole] < ROLE_HIERARCHY[minimumRole]) {
-          return c.json(FORBIDDEN_INSUFFICIENT, 403);
-        }
-        authResult.role = userRole;
-      } else if (
-        // Flat team: no role enforcement, but the ACTIVE-MEMBERSHIP fence
-        // still holds. Session principals proved it during org resolution
-        // (resolve.ts); API-key principals carry the org from the key row,
-        // so a departed or suspended holder's key must be re-fenced here
-        // before it can exercise a role-gated surface.
-        !(await hasActiveMembership(
-          authResult.userId,
-          authResult.organizationId,
-        ))
-      ) {
+      const userRole = await roleOf(
+        authResult.userId,
+        authResult.organizationId,
+      );
+      if (!userRole) {
         return c.json(FORBIDDEN_NOT_MEMBER, 403);
       }
+      if (!roleAtLeast(userRole, minimumRole)) {
+        return c.json(FORBIDDEN_INSUFFICIENT, 403);
+      }
+      authResult.role = userRole;
     }
 
     c.set("auth", authResult);
+    recordRequestOrg(c.req.raw, authResult.organizationId);
     return next();
   });
 };
@@ -191,16 +254,45 @@ export const sessionAuth = () =>
     const resolved = await resolveSessionUser(c.req.raw);
     if (!resolved) return c.json(UNAUTHORIZED, 401);
     if ("denied" in resolved) {
-      return c.json(
-        {
-          error: {
-            message: resolved.denied.error,
-            type: "authentication_error",
-            code: resolved.denied.code,
-          },
-        },
-        401,
-      );
+      return c.json(deniedBody(resolved.denied), 401);
+    }
+    c.set("sessionUser", resolved);
+    return next();
+  });
+
+/**
+ * The person alone, for a `/v2` route that has no organization to resolve
+ * (taking up an invite: the caller belongs to none yet). It sets
+ * `c.var.sessionUser` and never `auth`.
+ *
+ * A key is answered exactly as `auth({ keys: false })` answers it, in the
+ * same order: the key is looked up first, one that does not check out is
+ * 401, and one that does is 403 `session_required`. Then the session, its
+ * user row and the sign-in policy, through the same `resolveSessionUser`
+ * the organization path uses.
+ *
+ * Not `sessionAuth()` above, which answers 401 to every key: `/v1` keeps
+ * that answer.
+ */
+export const personAuth = () =>
+  createMiddleware<ApiEnv>(async (c, next) => {
+    const keyAuth = await authenticateApiKey(c.req.raw, false);
+    if (typeof keyAuth === "string") {
+      // As `auth()`: strict mode refuses here. Without it the bearer is
+      // not a session either, so the session read below finds none.
+      if (getStrictApiKeyAuth()) {
+        return keyAuth === "agent-credential"
+          ? c.json(FORBIDDEN_AGENT_CREDENTIAL, 403)
+          : c.json(UNAUTHORIZED, 401);
+      }
+    } else if (keyAuth) {
+      return c.json(FORBIDDEN_SESSION_ONLY, 403);
+    }
+
+    const resolved = await resolveSessionUser(c.req.raw);
+    if (!resolved) return c.json(UNAUTHORIZED, 401);
+    if ("denied" in resolved) {
+      return c.json(deniedBody(resolved.denied), 401);
     }
     c.set("sessionUser", resolved);
     return next();

@@ -55,7 +55,6 @@ const reExportTarget = (file: string, source: string): string | null => {
 const REDIRECTS = new Set([
   "redirect",
   "permanentRedirect",
-  "redirectToSettingsModal",
   "redirectMergedSection",
 ]);
 
@@ -102,9 +101,7 @@ const routeOf = (pageFile: string): string =>
     .map((s) => (/^\[.*\]$/.test(s) ? "*" : s))
     .join("/")}`.replace(/\/$/, "") || "/";
 
-const pages = walk(DASHBOARD).filter(
-  (f) => f.endsWith(`${sep}page.tsx`) && !f.includes(`${sep}@settings${sep}`),
-);
+const pages = walk(DASHBOARD).filter((f) => f.endsWith(`${sep}page.tsx`));
 
 describe("REDIRECT_ONLY_ROUTES", () => {
   it("names exactly the dashboard pages that only redirect", () => {
@@ -113,8 +110,15 @@ describe("REDIRECT_ONLY_ROUTES", () => {
   });
 
   it("leaves out every page that renders something", () => {
-    const rendering = pages.filter((f) => !onlyRedirects(f)).map(routeOf);
-    expect(rendering.length).toBeGreaterThan(10);
+    // The old workspace page renders a skeleton while its lookup runs, then
+    // forwards: it is matched on purpose (`OLD_WORKSPACE`), so skip it here.
+    const rendering = pages
+      .filter((f) => !onlyRedirects(f))
+      .map(routeOf)
+      .filter((route) => route !== "/w/*" && !route.startsWith("/w/*/"))
+      // The org index forwards from the browser too (`ORG_INDEX`).
+      .filter((route) => route !== "/org");
+    expect(rendering.length).toBeGreaterThan(5);
     for (const route of rendering) {
       const sample = route.replaceAll("*", "x1");
       expect(isRedirectOnlyPath(sample), route).toBe(false);
@@ -124,39 +128,32 @@ describe("REDIRECT_ONLY_ROUTES", () => {
 
 describe("isRedirectOnlyPath", () => {
   it("matches each old address with real ids in it", () => {
-    for (const route of REDIRECT_ONLY_ROUTES) {
+    for (const route of REDIRECT_ONLY_ROUTES as readonly string[]) {
       expect(isRedirectOnlyPath(route.replaceAll("*", "abc123")), route).toBe(
         true,
       );
     }
   });
 
-  it("matches an old address with a trailing slash", () => {
-    expect(isRedirectOnlyPath("/org/o1/team/")).toBe(true);
+  it("matches the org index, a client forwarder, with or without a slash", () => {
+    expect(isRedirectOnlyPath("/org")).toBe(true);
+    expect(isRedirectOnlyPath("/org/")).toBe(true);
   });
 
   it("does not match the pages the old addresses forward to", () => {
-    for (const path of [
-      "/",
-      "/w/w1/agents",
-      "/w/w1/agents/a1",
-      "/w/w1/agents/a1/chat",
-      "/w/w1/agents/a1/knowledge",
-      "/w/w1/agents/a1/settings",
-      "/w/w1/agents/a1/contacts",
-      "/w/w1/agents/a1/connections",
-      "/w/w1/settings/install",
-      "/w/w1/files/f1",
-      "/org/o1/workspaces",
-      "/org/o1/skills",
-    ]) {
+    for (const path of ["/", "/o/o1", "/o/o1/v/w1", "/w"]) {
       expect(isRedirectOnlyPath(path), path).toBe(false);
     }
   });
 
   it("does not match deeper paths under an old address", () => {
-    expect(isRedirectOnlyPath("/org/o1/team/extra")).toBe(false);
-    expect(isRedirectOnlyPath("/w/w1/agents/a1/memory/m1")).toBe(false);
+    expect(isRedirectOnlyPath("/org/o1")).toBe(false);
+  });
+
+  it("matches every old workspace address, at any depth", () => {
+    for (const path of ["/w/w1", "/w/w1/", "/w/w1/agents/a1/apps/x1"]) {
+      expect(isRedirectOnlyPath(path), path).toBe(true);
+    }
   });
 });
 
@@ -168,7 +165,7 @@ describe("isAccountPath", () => {
     const onDisk = pages
       .map(routeOf)
       .filter((route) => route === "/account" || route.startsWith("/account/"));
-    expect(onDisk.length).toBeGreaterThanOrEqual(4);
+    expect(onDisk.length).toBeGreaterThanOrEqual(3);
     for (const route of onDisk) expect(isAccountPath(route), route).toBe(true);
   });
 

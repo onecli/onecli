@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { AlertTriangle, Check, X } from "lucide-react";
+import { AlertTriangle } from "lucide-react";
 import {
   batchArrival,
   batchArrivalNote,
@@ -21,7 +21,7 @@ import type {
   GroupedOutcome,
   PendingApproval,
 } from "@/lib/api/approvals";
-import type { ApprovalResult } from "@/lib/api/approval-outcomes";
+import { ApprovalActions, type CardDecision } from "./approval-actions";
 import { ApprovalAppIcon } from "./approval-app-icon";
 import { ApprovalBulkPreview } from "./approval-bulk-preview";
 import { ApprovalChangeSummary, NAMES_SHOWN } from "./approval-change-summary";
@@ -32,20 +32,16 @@ import { GroupedApprovalRow, groupRowFields } from "./grouped-approval-row";
 import { formatCountdown, secondsUntil, useNow } from "./use-countdown";
 
 /** Rows shown before "Show all" on a long batch. A batch of up to
- *  `OPEN_ROWS` shows every row at once, so Approve all is one click: a
+ *  `OPEN_ROWS` shows every row at once, so allowing is one click: a
  *  reviewer is never asked to approve rows they haven't seen, and a
  *  20-record task fits on screen. */
 const COLLAPSED_ROWS = 5;
 const OPEN_ROWS = 25;
 
 /** A member decided already, kept on the card with its outcome. */
-export interface SettledMember {
+interface SettledMember {
   approval: PendingApproval;
   outcome: GroupedOutcome;
-  /** Where a person decided it (`slack`, `web`), when known. */
-  via?: string;
-  /** What an approved request actually did upstream, when known. */
-  result?: ApprovalResult;
 }
 
 /** A colour per kind of change, so the sections of one stacked card read as
@@ -76,8 +72,8 @@ const actionTone = (action: string): { dot: string; pill: string } => {
 /**
  * One card for a task's held requests, the answer to "approve 39 contacts
  * one by one": every request is listed (odd actions pinned first and
- * flagged), each decidable on its own, plus Approve all / Deny all over
- * EXACTLY the rows on screen at the click. Rows that arrive later join as
+ * flagged) read-only, and the card's three buttons (Allow once, Always
+ * allow, Deny) decide EXACTLY the rows on screen at the click. Rows that arrive later join as
  * new, undecided rows.
  *
  * The title is always what the gateway read from the requests ("Create
@@ -94,9 +90,9 @@ export const GroupedApprovalCard = ({
 }: {
   group: ApprovalGroup<PendingApproval>;
   /** Members already decided: kept on the card, disabled, each showing the
-   *  decision made. Never part of Approve all. */
+   *  decision made. Never part of a card's decision. */
   settled?: SettledMember[];
-  /** The bell lists every agent's approvals; the chat thread is one agent's. */
+  /** The bell lists every agent's approvals, so it names the agent. */
   showAgent?: boolean;
   /** Bell density: no row list until expanded, no keyboard shortcuts. */
   compact?: boolean;
@@ -110,13 +106,9 @@ export const GroupedApprovalCard = ({
   const [details, setDetails] = useState<PendingApproval | null>(null);
   // One clock for the countdown and the batch hold.
   const now = useNow();
-  // A row decided here keeps its outcome until the thread's own settled
-  // record catches up: the pending list drops a decided id at once, so the
-  // row's approval is snapshotted too, or it would vanish from the card.
-  const [local, setLocal] = useState<Record<string, SettledMember>>({});
   // A batch of record lists (one task split by field set: 6 x industry,
-  // 1 x employees, 2 x both) reads as the ONE table it is, by the same rule
-  // Slack uses (`mergeBatchTables`). Its per-request titles name their own
+  // 1 x employees, 2 x both) reads as the ONE table it is, by the shared
+  // rule (`mergeBatchTables`). Its per-request titles name their own
   // counts, so the action grouping would otherwise flag rows as odd ones
   // out that are the same change. Memoized on the group: the card's own
   // countdown re-renders it every second, and must not rebuild (and so
@@ -134,12 +126,12 @@ export const GroupedApprovalCard = ({
 
   const outcomeOf = new Map<string, SettledMember>();
   const rowById = new Map(group.approvals.map((a) => [a.id, a]));
-  for (const s of [...Object.values(local), ...settled]) {
+  for (const s of settled) {
     outcomeOf.set(s.approval.id, s);
     if (!rowById.has(s.approval.id)) rowById.set(s.approval.id, s.approval);
   }
   // Odd actions first (a delete among creates can't hide), then by the
-  // record's name ("Test01 … Test20"), the same order Slack lists.
+  // record's name ("Test01 … Test20").
   const rows = orderGroupRows(group, [...rowById.values()]);
   const shown = rows.slice(
     0,
@@ -150,10 +142,10 @@ export const GroupedApprovalCard = ({
         : COLLAPSED_ROWS,
   );
   const hidden = rows.length - shown.length;
-  const ids = group.approvals
-    .map((a) => a.id)
-    .filter((id) => !outcomeOf.has(id));
-  // A tagged batch still arriving holds Approve all, so the reviewer never
+  // What the card's buttons decide: the group's still-undecided requests.
+  const pendingApprovals = group.approvals.filter((a) => !outcomeOf.has(a.id));
+  const ids = pendingApprovals.map((a) => a.id);
+  // A tagged batch still arriving holds the allow buttons, so the reviewer never
   // approves part of a list believing it is the whole task. `now` ticks
   // every second, so the hold lifts on its own once the batch is complete
   // or goes quiet.
@@ -196,7 +188,7 @@ export const GroupedApprovalCard = ({
   // as a summary stays honest (no row decided yet).
   const summarizable = changeLines !== null;
   const summarized = summarizable && !eachShown;
-  // Every record is named on the summary, so Approve all needs no reveal.
+  // Every record is named on the summary, so allowing needs no reveal.
   // The merged table lists every record (it scrolls), so neither does it.
   const unseen = table
     ? false
@@ -241,38 +233,22 @@ export const GroupedApprovalCard = ({
     group.mainAction
   );
 
-  const decideRow = (a: PendingApproval, decision: ApprovalDecisionInput) => {
-    setLocal((m) => ({
-      ...m,
-      [a.id]: {
-        approval: a,
-        outcome: decision === "approve" ? "approved" : "denied",
-      },
-    }));
-    decide.mutate(
-      { ids: [a.id], decision },
-      // A decision that didn't go through makes the row live again.
-      {
-        onSuccess: ({ failed }) => {
-          if (failed.length === 0) return;
-          setLocal((m) =>
-            Object.fromEntries(Object.entries(m).filter(([id]) => id !== a.id)),
-          );
-        },
-      },
-    );
-  };
-
-  // Approve all only ever covers rows the reviewer can see: while some are
+  // Allowing only ever covers rows the reviewer can see: while some are
   // collapsed behind "Show all", the approve button reveals them instead.
-  // Denying is the safe direction, so Deny all stays one click.
-  const decideAll = (decision: ApprovalDecisionInput) => {
-    if (decision === "approve" && arrival.arriving) return;
-    if (decision === "approve" && unseen) {
+  // Denying is the safe direction, so Deny stays one click.
+  // Always allow is an approval too: the same reveal-first rule.
+  const mayDecide = (decision: CardDecision): boolean => {
+    if (decision === "deny") return true;
+    if (arrival.arriving) return false;
+    if (unseen) {
       setEachShown(true);
       setExpanded(true);
-      return;
+      return false;
     }
+    return true;
+  };
+  const decideAll = (decision: ApprovalDecisionInput) => {
+    if (!mayDecide(decision)) return;
     decide.mutate({ ids, decision });
   };
 
@@ -356,7 +332,7 @@ export const GroupedApprovalCard = ({
           ids.length > 1 &&
           (table
             ? ` · one approval covers all ${table.rows.length}, exactly as in the table`
-            : " · decide each row, or all at once")}
+            : " · the buttons decide them all at once")}
         {compact && (
           <span
             className={cn(
@@ -423,7 +399,7 @@ export const GroupedApprovalCard = ({
               }}
               className="text-muted-foreground hover:text-foreground -ms-2"
             >
-              {`Decide each request (${rows.length})`}
+              {`Show each request (${rows.length})`}
             </Button>
           </div>
         </>
@@ -457,7 +433,7 @@ export const GroupedApprovalCard = ({
           <ul
             className={cn(
               "px-2 pb-1",
-              // A long batch scrolls inside the card, so Approve all stays in
+              // A long batch scrolls inside the card, so the buttons stay in
               // view beside the rows it decides.
               shown.length > 10 && "max-h-96 overflow-y-auto",
             )}
@@ -469,11 +445,7 @@ export const GroupedApprovalCard = ({
                 layout={layoutOf(a)}
                 ordinal={ordinalOf.get(a.id)}
                 odd={!merged && isOddOneOut(group, a)}
-                busy={busy}
                 outcome={outcomeOf.get(a.id)?.outcome}
-                via={outcomeOf.get(a.id)?.via}
-                result={outcomeOf.get(a.id)?.result}
-                onDecide={(decision) => decideRow(a, decision)}
                 onDetails={() => setDetails(a)}
               />
             ))}
@@ -515,7 +487,7 @@ export const GroupedApprovalCard = ({
         {!compact && (
           <p className="text-muted-foreground min-w-0 truncate text-xs">
             <span className="hidden group-focus/card:inline">
-              {unseen ? "↵ show all" : "↵ approve all"} · esc deny all
+              {unseen ? "↵ show all" : "↵ allow once"} · esc deny
             </span>
             <span className="group-focus/card:hidden">
               Undecided means denied.
@@ -523,36 +495,24 @@ export const GroupedApprovalCard = ({
           </p>
         )}
         <div className="ms-auto flex shrink-0 items-center gap-2">
-          <Button
-            variant="outline"
+          {arrival.arriving && (
+            <span className="text-muted-foreground text-xs">
+              {`Waiting for ${(arrival.total ?? 0) - arrival.arrived} more`}
+            </span>
+          )}
+          <ApprovalActions
+            approvals={pendingApprovals}
             size="xs"
-            disabled={busy || ids.length === 0}
-            onClick={() => decideAll("deny")}
-            className="text-destructive hover:text-destructive"
-          >
-            <X aria-hidden="true" className="size-3.5" />
-            Deny all
-          </Button>
-          <Button
-            size="xs"
-            disabled={busy || ids.length === 0 || arrival.arriving}
-            onClick={() => decideAll("approve")}
-          >
-            <Check aria-hidden="true" className="size-3.5" />
-            {arrival.arriving
-              ? `Waiting for ${(arrival.total ?? 0) - arrival.arrived} more`
-              : unseen
-                ? `Review all ${ids.length}`
-                : // Counted in records, like Slack's "Approve all 9":
-                  // what the reviewer is approving is the table.
-                  `Approve all ${table ? table.rows.length : ids.length}`}
-          </Button>
+            approveHeld={busy || arrival.arriving}
+            onBeforeDecide={mayDecide}
+          />
         </div>
       </div>
 
       <ApprovalDetailsDialog
         approval={details}
         onClose={() => setDetails(null)}
+        actions={false}
       />
     </div>
   );

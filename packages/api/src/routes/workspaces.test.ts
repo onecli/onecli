@@ -7,13 +7,28 @@ import type { ApiEnv } from "../types";
 // delete against the key's organization), exercising the real middleware
 // chain and workspace-service against the hand-rolled @onecli/db mock.
 
-const ORG_KEY = "oc_org_test-key";
+// Made in `vi.hoisted`: the stand-in database below reads them while the
+// imports are still loading. WS_A_KEY is an old key of user-1 that reaches
+// ws-a only.
+const { ORG_KEY, WS_A_KEY } = await vi.hoisted(async () => {
+  const { oldKeyToken } = await import("../testing/old-key");
+  return {
+    ORG_KEY: oldKeyToken("e7", "organization"),
+    WS_A_KEY: oldKeyToken("e8"),
+  };
+});
 
-// Pin the edition + signing key before any import evaluates (vi.hoisted runs
-// first) — this suite pins the cloud semantics (CAPS.rbac on) regardless of
-// the ambient env.
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "cloud";
+// Select role checks and signing keys before any import evaluates.
+await vi.hoisted(async () => {
+  const { installTestCapabilities } =
+    await import("../testing/build-capabilities");
+  installTestCapabilities(true);
+  // A key is found by its hash, and a hash needs the pepper. A test
+  // value, in parts so the file holds no key-shaped literal.
+  process.env.CREDENTIAL_PEPPER_SECRET = [
+    "unit-credential-pepper",
+    "0123456789abcdef",
+  ].join("-");
   process.env.SECRET_ENCRYPTION_KEY = "test-oauth-state-secret";
   process.env.OAUTH_STATE_SECRET = "test-oauth-state-secret";
 });
@@ -26,7 +41,6 @@ interface WorkspaceRow {
   createdByUserId: string;
   createdByUserEmail: string;
   createdAt: Date;
-  timezone?: string | null;
 }
 
 const store = vi.hoisted(() => ({
@@ -39,24 +53,27 @@ const store = vi.hoisted(() => ({
     createdByUserId: string;
     createdByUserEmail: string;
     createdAt: Date;
-    timezone?: string | null;
   }[],
-  apiKeys: [] as { key: string; userId: string; workspaceId: string }[],
   agents: [] as { workspaceId: string }[],
-  flushedKeys: [] as string[],
-  // Workspace ids whose live sandboxes were asked for (the timezone respawn).
-  sandboxLookups: [] as string[],
+  // Old keys that were hashed, each tied to the one workspace it reached.
+  hashedKeys: [] as { legacyWorkspaceId: string; revokedAt: Date | null }[],
+  // Each flush of one workspace the gateway was asked for, in order.
+  // `rowThere` says whether the workspace still had its row at that moment.
+  flushes: [] as { workspaceId: string; rowThere: boolean }[],
 }));
 
-vi.mock("@onecli/db", () => {
+vi.mock("@onecli/db", async () => {
+  const { mockedOldKeys } = await import("../testing/old-key-mock");
   // Everything the factory uses must live inside it (vi.mock hoists above
   // top-level declarations); `store` is safe because it is vi.hoisted.
   // The routes select {id, name, slug, createdAt}; honor `select` on workspace
   // reads so the asserted response shapes match production.
   const pickWorkspace = (
-    row: (typeof store.workspaces)[number],
+    stored: (typeof store.workspaces)[number],
     select?: Record<string, boolean>,
   ) => {
+    // A real row always has the column: no one's personal vault unless set.
+    const row = { personalUserId: null, ...stored };
     if (!select) return row;
     return Object.fromEntries(
       Object.keys(select)
@@ -162,45 +179,11 @@ vi.mock("@onecli/db", () => {
     },
   });
 
-  const apiKeyModel = () => ({
-    findUnique: async ({ where }: { where: { key: string } }) =>
-      where.key === ORG_KEY
-        ? { userId: "user-1", organizationId: "org-1", scope: "organization" }
-        : (store.apiKeys.find((k) => k.key === where.key) ?? null),
-    findFirst: async ({
-      where,
-    }: {
-      where: { userId?: string; workspaceId?: string };
-    }) =>
-      store.apiKeys.find(
-        (k) =>
-          (!where.userId || k.userId === where.userId) &&
-          (!where.workspaceId || k.workspaceId === where.workspaceId),
-      ) ?? null,
-    findMany: async ({ where }: { where: { workspaceId?: string } }) =>
-      store.apiKeys.filter(
-        (k) => !where.workspaceId || k.workspaceId === where.workspaceId,
-      ),
-    create: async ({ data }: { data: (typeof store.apiKeys)[number] }) => {
-      store.apiKeys.push(data);
-      return data;
-    },
-    deleteMany: async ({ where }: { where: { workspaceId?: string } }) => {
-      store.apiKeys = store.apiKeys.filter(
-        (k) => where.workspaceId && k.workspaceId !== where.workspaceId,
-      );
-      return {};
-    },
-  });
-
   const agentModel = () => ({
     findFirst: async ({ where }: { where: { workspaceId?: string } }) =>
       store.agents.find(
         (a) => !where.workspaceId || a.workspaceId === where.workspaceId,
       ) ?? null,
-    // The channel teardown asks for a workspace's agents that HAVE presences;
-    // none of these fixtures do, so it is an empty list.
-    findMany: async () => [],
     create: async ({ data }: { data: { workspaceId: string } }) => {
       store.agents.push({ workspaceId: data.workspaceId });
       return data;
@@ -215,29 +198,45 @@ vi.mock("@onecli/db", () => {
 
   const noopDeleteMany = { deleteMany: async () => ({}) };
 
-  const models = () => ({
-    // No channel presences in this route fixture: the lifecycle lock is
-    // granted, the enqueue finds nothing, and processing an empty id list is
-    // a no-op. Real locking, enqueue and retry behavior are covered by the
-    // PostgreSQL cleanup proof suites.
-    $queryRaw: async (sql: TemplateStringsArray) =>
-      sql.join("").includes("pg_try_advisory_xact_lock")
-        ? [{ locked: true }]
-        : [],
-    agentChannel: { findMany: async () => [] },
-    // The timezone respawn asks for the workspace's live sandboxes; none
-    // here, so it records the ask and respawns nothing.
-    sandbox: {
-      findMany: async ({
-        where,
-      }: {
-        where: { agent: { workspaceId: string } };
-      }) => {
-        store.sandboxLookups.push(where.agent.workspaceId);
-        return [];
+  // Sign-in finds the two keys by their hash. `updateMany` below stays the
+  // one that turns off a deleted workspace's keys: the note of a key's last
+  // use names no workspace, so it matches no row there.
+  const hashedKeyModel = () => ({
+    ...mockedOldKeys([
+      {
+        id: "key-org",
+        key: ORG_KEY,
+        userId: "user-1",
+        organizationId: "org-1",
+        workspaceId: null,
       },
+      {
+        id: "key-ws-a",
+        key: WS_A_KEY,
+        userId: "user-1",
+        organizationId: "org-1",
+        workspaceId: "ws-a",
+      },
+    ]),
+    updateMany: async ({
+      where,
+      data,
+    }: {
+      where: { legacyWorkspaceId: string; revokedAt: null };
+      data: { revokedAt: Date };
+    }) => {
+      const rows = store.hashedKeys.filter(
+        (k) =>
+          k.legacyWorkspaceId === where.legacyWorkspaceId &&
+          k.revokedAt === null,
+      );
+      for (const row of rows) row.revokedAt = data.revokedAt;
+      return { count: rows.length };
     },
-    apiKey: apiKeyModel(),
+  });
+
+  const models = () => ({
+    managingKey: hashedKeyModel(),
     agent: agentModel(),
     workspace: workspaceModel(),
     organizationMember: {
@@ -255,6 +254,18 @@ vi.mock("@onecli/db", () => {
           ) ?? null
         );
       },
+      // The active-membership fence in the auth middleware.
+      findFirst: async ({
+        where,
+      }: {
+        where: { organizationId?: string; userId?: string };
+      }) =>
+        store.members.find(
+          (m) =>
+            (!where.organizationId ||
+              m.organizationId === where.organizationId) &&
+            (!where.userId || m.userId === where.userId),
+        ) ?? null,
       findMany: async ({ where }: { where: { userId?: string } }) =>
         store.members.filter((m) => !where.userId || m.userId === where.userId),
     },
@@ -275,6 +286,10 @@ vi.mock("@onecli/db", () => {
     appConfig: noopDeleteMany,
     vaultConnection: noopDeleteMany,
     onboardingSurvey: noopDeleteMany,
+    accessProfile: noopDeleteMany,
+    // The delete reads the vault's access record to clean up rules that
+    // name it. None here: that cleanup is tested on real PostgreSQL.
+    accessProfileVault: { findFirst: async () => null },
   });
 
   const db = {
@@ -285,12 +300,18 @@ vi.mock("@onecli/db", () => {
 });
 
 vi.mock("../lib/gateway-invalidate", () => ({
-  invalidateGatewayCacheForKeys: (keys: string[]) => {
-    store.flushedKeys.push(...keys);
+  // A flush of a whole organization is not recorded: when a delete makes
+  // one is proven on real PostgreSQL, where the rules are real rows.
+  flushGatewayCache: async (
+    scope: { organizationId: string } | { workspaceId: string },
+  ) => {
+    if (!("workspaceId" in scope)) return;
+    const { workspaceId } = scope;
+    store.flushes.push({
+      workspaceId,
+      rowThere: store.workspaces.some((p) => p.id === workspaceId),
+    });
   },
-  invalidateGatewayCacheForOrg: () => {},
-  invalidateGatewayCacheForAccount: () => {},
-  invalidateGatewayCache: () => {},
 }));
 
 vi.mock("../lib/logger", () => {
@@ -305,7 +326,32 @@ vi.mock("../lib/logger", () => {
 });
 
 import { createApiApp } from "../app";
-import { getUserRole } from "../ee/services/authorization-service";
+import type { AccessCheck } from "../providers/access-check";
+
+// The access check this suite runs on, as a build with teams answers it: an
+// org owner or admin reaches every workspace in the org. The real one is
+// private code with its own tests.
+const roleIn = (userId: string, organizationId: string) =>
+  store.members.find(
+    (m) => m.userId === userId && m.organizationId === organizationId,
+  )?.role ?? null;
+const isOrgAdmin = (userId: string, organizationId: string) => {
+  const role = roleIn(userId, organizationId);
+  return role === "owner" || role === "admin";
+};
+const accessCheck: AccessCheck = {
+  roleOf: async (userId, organizationId) => {
+    const role = roleIn(userId, organizationId);
+    return role === "owner" || role === "admin" || role === "member"
+      ? role
+      : null;
+  },
+  canUseVault: async (userId, vault) =>
+    isOrgAdmin(userId, vault.organizationId),
+  anotherOwnerOf: async () => null,
+  seesOrgRules: async (userId, organizationId) =>
+    isOrgAdmin(userId, organizationId),
+};
 
 const nullSession = { getSession: async () => null };
 const orgKeyHeaders = {
@@ -317,8 +363,8 @@ let app: Hono<ApiEnv>;
 
 beforeAll(() => {
   // `/workspaces` is mounted by the shared block in `createApiApp` since the
-  // licensing split; only the DB-backed role resolver still needs injecting.
-  app = createApiApp(nullSession, { roleResolver: { getUserRole } });
+  // licensing split. The access check is the only thing to pass.
+  app = createApiApp(nullSession, { accessCheck });
 });
 
 beforeEach(() => {
@@ -345,10 +391,9 @@ beforeEach(() => {
       createdAt: new Date("2026-01-02"),
     },
   ];
-  store.apiKeys = [{ key: "oc_a", userId: "user-1", workspaceId: "ws-a" }];
   store.agents = [{ workspaceId: "ws-a" }];
-  store.flushedKeys = [];
-  store.sandboxLookups = [];
+  store.hashedKeys = [];
+  store.flushes = [];
 });
 
 describe("GET /v1/workspaces (org key)", () => {
@@ -365,7 +410,7 @@ describe("GET /v1/workspaces (org key)", () => {
 });
 
 describe("POST /v1/workspaces (org key)", () => {
-  it("provisions a workspace with its API key and no agent", async () => {
+  it("provisions a workspace with no agent, and hands out no key", async () => {
     const res = await app.request("/v1/workspaces", {
       method: "POST",
       headers: orgKeyHeaders,
@@ -383,14 +428,16 @@ describe("POST /v1/workspaces (org key)", () => {
       name: "Probe User A",
       slug: "probe-user-a",
     });
-    // The headless-provisioning contract: the creator's workspace key comes back.
-    expect(workspace.apiKey).toMatch(/^oc_/);
+    // No key comes back: a key is made by name and shown once elsewhere.
+    // The field stays, empty, for clients that read it.
+    expect(workspace).toHaveProperty("apiKey", null);
+    expect(JSON.stringify(workspace)).not.toContain("oc_");
     // No agent is seeded — a workspace starts empty and the user creates the
     // agents they want.
     expect(store.agents.some((a) => a.workspaceId === workspace.id)).toBe(
       false,
     );
-    // The creator's WorkspaceAccess binding is seeded owner (step 13c) with the workspace.
+    // The creator's owner binding is seeded with the workspace (step 13c).
     const created = store.workspaces.find((p) => p.id === workspace.id) as {
       accessBindings?: unknown;
     };
@@ -399,7 +446,7 @@ describe("POST /v1/workspaces (org key)", () => {
     });
   });
 
-  it("409s on a slug conflict within the shared org", async () => {
+  it("accepts a taken name within the shared org, with a tail on the slug", async () => {
     store.workspaces[0]!.slug = "probe-user-a";
 
     const res = await app.request("/v1/workspaces", {
@@ -408,7 +455,12 @@ describe("POST /v1/workspaces (org key)", () => {
       body: JSON.stringify({ name: "Probe User A" }),
     });
 
-    expect(res.status).toBe(409);
+    expect(res.status).toBe(201);
+    const made = (await res.json()) as { name: string; slug: string };
+    expect(made.name).toBe("Probe User A");
+    expect(made.slug).toMatch(/^probe-user-a-[a-z0-9]{6}$/);
+    // The first holder keeps the plain slug.
+    expect(store.workspaces[0]!.slug).toBe("probe-user-a");
   });
 
   it("rejects an org key whose user dropped below admin (the demotion re-check)", async () => {
@@ -441,45 +493,24 @@ describe("PATCH + DELETE /v1/workspaces/:id (org key)", () => {
       name: "Renamed Team",
       slug: "renamed-team",
     });
-    expect(store.sandboxLookups).toEqual([]);
   });
 
-  it("sets the timezone and reaches for the workspace's live sandboxes", async () => {
+  it("renames a workspace to a name another one holds (the slugs differ)", async () => {
+    store.workspaces[0]!.slug = "renamed-team";
+
     const res = await app.request("/v1/workspaces/ws-b", {
       method: "PATCH",
       headers: orgKeyHeaders,
-      body: JSON.stringify({ timezone: "Asia/Jerusalem" }),
+      body: JSON.stringify({ name: "Renamed Team" }),
     });
 
     expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({
-      id: "ws-b",
-      timezone: "Asia/Jerusalem",
-    });
-    expect(store.sandboxLookups).toEqual(["ws-b"]);
+    const renamed = (await res.json()) as { name: string; slug: string };
+    expect(renamed.name).toBe("Renamed Team");
+    expect(renamed.slug).toMatch(/^renamed-team-[a-z0-9]{6}$/);
   });
 
-  it("refuses a zone the sandbox could not resolve, before anything is written", async () => {
-    for (const timezone of ["PST", "Mars/Olympus", "america/new_york"]) {
-      const res = await app.request("/v1/workspaces/ws-b", {
-        method: "PATCH",
-        headers: orgKeyHeaders,
-        body: JSON.stringify({ timezone }),
-      });
-      expect(res.status, timezone).toBe(400);
-      expect(await res.json()).toMatchObject({
-        error: expect.stringContaining("Unknown timezone"),
-      });
-    }
-    expect(store.workspaces.find((p) => p.id === "ws-b")?.timezone).toBe(
-      undefined,
-    );
-    expect(store.sandboxLookups).toEqual([]);
-  });
-
-  it("deletes a workspace transactionally and flushes its keys", async () => {
-    store.apiKeys.push({ key: "oc_b", userId: "user-2", workspaceId: "ws-b" });
-
+  it("deletes a workspace transactionally and flushes it before its row goes", async () => {
     const res = await app.request("/v1/workspaces/ws-b", {
       method: "DELETE",
       headers: orgKeyHeaders,
@@ -487,8 +518,28 @@ describe("PATCH + DELETE /v1/workspaces/:id (org key)", () => {
 
     expect(res.status).toBe(204);
     expect(store.workspaces.map((p) => p.id)).toEqual(["ws-a"]);
-    expect(store.apiKeys.some((k) => k.workspaceId === "ws-b")).toBe(false);
-    expect(store.flushedKeys).toEqual(["oc_b"]);
+    // One workspace flushed, the deleted one only, asked while its row was
+    // still there: the gateway finds what to drop by reading that row.
+    expect(store.flushes).toEqual([{ workspaceId: "ws-b", rowThere: true }]);
+  });
+
+  it("deleting a workspace turns off the hashed old keys tied to it, and keeps their rows", async () => {
+    store.hashedKeys = [
+      { legacyWorkspaceId: "ws-b", revokedAt: null },
+      { legacyWorkspaceId: "ws-a", revokedAt: null },
+    ];
+
+    const res = await app.request("/v1/workspaces/ws-b", {
+      method: "DELETE",
+      headers: orgKeyHeaders,
+    });
+
+    expect(res.status).toBe(204);
+    // Turned off, not deleted: both rows are still there.
+    expect(store.hashedKeys).toHaveLength(2);
+    expect(store.hashedKeys[0]!.revokedAt).toBeInstanceOf(Date);
+    // The key of the workspace that stays is untouched.
+    expect(store.hashedKeys[1]!.revokedAt).toBeNull();
   });
 
   it("refuses to delete the only workspace in the org", async () => {
@@ -524,11 +575,11 @@ describe("PATCH + DELETE /v1/workspaces/:id (org key)", () => {
 });
 
 describe("workspace-scoped key confinement (manage routes)", () => {
-  // `oc_a` is bound to ws-a; it must not reach sibling ws-b, even though its
+  // The key is bound to ws-a; it must not reach sibling ws-b, even though its
   // user (user-1) could via a session or org key. Closes the blast-radius gap
   // where a leaked workspace key inherits the user's org-wide management authority.
   const wsKeyHeaders = {
-    authorization: "Bearer oc_a",
+    authorization: `Bearer ${WS_A_KEY}`,
     "content-type": "application/json",
   };
 

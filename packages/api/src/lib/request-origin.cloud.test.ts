@@ -5,13 +5,18 @@ import { afterEach, describe, expect, it, vi } from "vitest";
  * `selfUrl` — never env URLs, never request headers. The api-server pins its
  * own address via `createApiApp({ selfUrl })`, so the OAuth redirect_uri was
  * already the API origin there; this file exists so the onprem fix can never
- * drift the cloud arm. Own file because `IS_CLOUD` is bound at module load and
- * the sibling `request-origin.test.ts` pins self-hosted.
+ * drift the cloud arm. Own file because the sibling `request-origin.test.ts`
+ * pins the unpinned answer for the whole file.
  */
 
-vi.mock("./env", () => ({
-  IS_CLOUD: true,
-}));
+vi.mock("./build-capabilities", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./build-capabilities")>();
+  return {
+    ...actual,
+    buildCapability: (name: "pinnedSelfOrigin") =>
+      name === "pinnedSelfOrigin" ? true : actual.buildCapability(name),
+  };
+});
 
 vi.mock("../providers/self-url", () => ({
   getSelfUrl: () => "https://api.cloud.example",

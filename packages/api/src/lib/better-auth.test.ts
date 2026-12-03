@@ -1,7 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BetterAuthOptions } from "better-auth";
-import { createOnpremAuth, trustedOrigins } from "./better-auth";
 import {
+  createOnpremAuth,
+  isForeignOrigin,
+  trustedOrigins,
+} from "./better-auth";
+import {
+  NO_PROVIDER_TOKENS,
+  PROVIDER_TOKEN_PATHS,
   SESSION_COOKIE_NAMES,
   readExternalAuthId,
 } from "./better-auth-contract";
@@ -26,6 +32,10 @@ const sessionCookieFor = async (baseURL: string, cookieDomain?: string) => {
 
 const cookieNameFor = async (baseURL: string): Promise<string> =>
   (await sessionCookieFor(baseURL)).name;
+
+// The whole refusal, so a test fails if it still names a vendor.
+const REFUSAL =
+  "better-auth is the self-hosted identity layer; cloud authenticates with the hosted sign-in.";
 
 describe("onprem auth configuration", () => {
   it("names the session cookie exactly what the gateway looks for", async () => {
@@ -87,16 +97,31 @@ describe("onprem auth configuration", () => {
     ).toThrow(/BETTER_AUTH_SECRET/);
   });
 
-  it("is never built on cloud, which authenticates with Cognito", async () => {
-    vi.stubEnv("NEXT_PUBLIC_EDITION", "cloud");
+  it("is never built on cloud, which authenticates with the hosted sign-in", async () => {
     vi.resetModules();
+    const caps = await import("./build-capabilities");
+    const saved = caps.forgetBuildCapabilities();
+    (await import("../testing/build-capabilities")).installTestCapabilities(
+      true,
+    );
     const { getOnpremAuth } = await import("./better-auth");
 
     // The api-server guards the mount on the edition; this is the second
     // lock, so a future caller cannot quietly stand up a second identity
-    // system beside Cognito.
-    expect(() => getOnpremAuth()).toThrow(/Cognito/);
-    vi.unstubAllEnvs();
+    // system beside the hosted sign-in.
+    expect(() => getOnpremAuth()).toThrow(REFUSAL);
+    caps.restoreBuildCapabilities(saved);
+    vi.resetModules();
+  });
+
+  it("fails closed: private code loaded, nothing installed, never built", async () => {
+    vi.resetModules();
+    const caps = await import("./build-capabilities");
+    const saved = caps.forgetBuildCapabilities();
+    caps.notePrivateBuild();
+    const { getOnpremAuth } = await import("./better-auth");
+    expect(() => getOnpremAuth()).toThrow(REFUSAL);
+    caps.restoreBuildCapabilities(saved);
     vi.resetModules();
   });
 
@@ -209,6 +234,107 @@ describe("trustedOrigins", () => {
       "https://app.acme.com",
       "https://api.acme.com",
     ]);
+  });
+
+  it("isForeignOrigin refuses another page and passes no Origin", () => {
+    pin({ ONECLI_EXTERNAL_URL: "https://app.acme.com" });
+    expect(isForeignOrigin(undefined)).toBe(false);
+    expect(isForeignOrigin("https://app.acme.com")).toBe(false);
+    expect(isForeignOrigin("https://app.acme.com/")).toBe(false);
+    expect(isForeignOrigin("https://evil.acme.com")).toBe(true);
+    expect(isForeignOrigin("null")).toBe(true);
+  });
+
+  it("isForeignOrigin trusts every page under the dev flag", () => {
+    pin({ DEV_TRUST_ANY_AUTH_ORIGIN: "1" });
+    expect(isForeignOrigin("https://evil.example")).toBe(false);
+  });
+});
+
+describe("a provider's sign-in tokens", () => {
+  const build = () =>
+    createOnpremAuth({ secret, baseURL: "http://localhost:10256" });
+
+  /** Every route the library serves, by the path it compares. */
+  const libraryPaths = (auth: ReturnType<typeof build>): string[] =>
+    Object.values(auth.api).flatMap((endpoint) =>
+      "path" in endpoint && typeof endpoint.path === "string"
+        ? [endpoint.path]
+        : [],
+    );
+
+  it("turns off exactly the three routes that hand them back", () => {
+    expect(build().options.disabledPaths).toEqual([
+      "/get-access-token",
+      "/refresh-token",
+      "/account-info",
+    ]);
+    expect([...PROVIDER_TOKEN_PATHS]).toEqual(build().options.disabledPaths);
+  });
+
+  it("names routes the library really has", () => {
+    // A path is matched as text. If an upgrade renames one of these routes,
+    // the old name here turns nothing off and the route is back on. This
+    // fails first.
+    const paths = libraryPaths(build());
+    expect(paths.length).toBeGreaterThan(20);
+    for (const path of PROVIDER_TOKEN_PATHS) expect(paths).toContain(path);
+  });
+
+  it("knows every library route by name, so a new one is looked at", () => {
+    // An upgrade that adds a route fails here until someone decides whether
+    // it hands a stored token back.
+    expect(libraryPaths(build()).sort()).toEqual(
+      [
+        "/account-info",
+        "/callback/:id",
+        "/change-email",
+        "/change-password",
+        "/delete-user",
+        "/delete-user/callback",
+        "/error",
+        "/get-access-token",
+        "/get-session",
+        "/link-social",
+        "/list-accounts",
+        "/list-sessions",
+        "/ok",
+        "/refresh-token",
+        "/request-password-reset",
+        "/reset-password",
+        "/reset-password/:token",
+        "/revoke-other-sessions",
+        "/revoke-session",
+        "/revoke-sessions",
+        "/send-verification-email",
+        "/sign-in/email",
+        "/sign-in/social",
+        "/sign-out",
+        "/sign-up/email",
+        "/unlink-account",
+        "/update-session",
+        "/update-user",
+        "/verify-email",
+        "/verify-password",
+      ].sort(),
+    );
+  });
+
+  it("blanks the three fields on every account write, and only those", async () => {
+    const hooks = build().options.databaseHooks?.account;
+    const blank = { accessToken: null, refreshToken: null, idToken: null };
+    expect(NO_PROVIDER_TOKENS).toEqual(blank);
+
+    // The library merges what a hook returns over the row it is writing, so
+    // a hook that returns the blanks whatever the row holds clears them.
+    // Neither hook reads the row.
+    expect(await hooks?.create?.before()).toEqual({ data: blank });
+    expect(await hooks?.update?.before()).toEqual({ data: blank });
+  });
+
+  it("does not keep them in a cookie either", () => {
+    const account: BetterAuthOptions["account"] = build().options.account;
+    expect(account?.storeAccountCookie).toBeUndefined();
   });
 });
 

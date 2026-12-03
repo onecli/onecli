@@ -13,6 +13,9 @@
  */
 export const SIGNUP_BLOCKED_BY_UPGRADE = "SIGNUP_BLOCKED_BY_UPGRADE";
 
+/** A second sign-up on a build with no team: it has its one person. */
+export const SIGNUP_ONE_PERSON = "SIGNUP_ONE_PERSON";
+
 /**
  * A Map, not an object literal: the lookup key arrives from the query string
  * on the social-refusal path, so it is attacker-chosen. An object would answer
@@ -24,6 +27,10 @@ const MESSAGES = new Map<string, string>([
   [
     SIGNUP_BLOCKED_BY_UPGRADE,
     "This instance is finishing an upgrade. Its owner needs to sign in first; try again in a moment.",
+  ],
+  [
+    SIGNUP_ONE_PERSON,
+    "This OneCLI has its owner. Ask them to share access, or run OneCLI Cloud for a team.",
   ],
   [
     "INVALID_EMAIL_OR_PASSWORD",

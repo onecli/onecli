@@ -1,6 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
-import { initEntitlementForTests } from "../lib/entitlements";
 import { proofDatabaseUrl, waitForLockWaiters } from "../testing/pg-proof.js";
 
 /**
@@ -104,6 +103,20 @@ const rule = (
 const publish = (organizationId = ORG) =>
   policy.publishPolicy({ organizationId }, OWNER);
 
+/** The same transaction the build with groups runs on delete: the rules naming
+ * only the group go first, then the group (its identity rows cascade). That
+ * service and its routes are private code, proven over HTTP by their own
+ * suite; the laws here are the shared half. */
+const deleteGroup = (groupId: string) =>
+  db.$transaction(async (tx) => {
+    await policy.dropPrincipalFromPolicyInTx(tx, {
+      kind: "group",
+      id: groupId,
+      organizationId: ORG,
+    });
+    await tx.group.delete({ where: { id: groupId } });
+  });
+
 /** The org's decision for a request by `userIds` / `groupIds`. */
 const decide = async (
   host: string,
@@ -171,20 +184,17 @@ beforeAll(async () => {
   process.env.DATABASE_URL = PROOF_URL;
   ({ db } = await import("@onecli/db"));
   policy = await import("./policy-service");
-  // Directory identities (users, groups) are licensed on self-host.
-  initEntitlementForTests(true);
 });
 
 afterAll(async () => {
-  initEntitlementForTests(null);
   if (!PROOF_URL) return;
   await reset();
 });
 
 beforeEach(async () => {
   if (!PROOF_URL) return;
-  // The rule-action gate is not under test (directory identities are
-  // plan-gated on cloud); give every write the permissive default.
+  // The rule-action gate is not under test (directory identities depend on
+  // the build); give every write the permissive default.
   const providers = await import("../providers");
   providers.initRuleActionGate({ assertAllowed: async () => {} });
   providers.initPolicyValidator({ validate: async () => {} });
@@ -205,9 +215,6 @@ beforeEach(async () => {
 describe.skipIf(!PROOF_URL)(
   "deleting a group drops the rules naming only it",
   () => {
-    const deleteGroup = async (groupId: string) =>
-      (await import("../ee/services/group-service")).deleteGroup(ORG, groupId);
-
     it("a non-member stays blocked past the org's deny default", async () => {
       await makeGroup(GROUP);
       await policy.setPolicyDefaultAction(ORG_SCOPE, "block", OWNER);
@@ -414,25 +421,6 @@ describe.skipIf(!PROOF_URL)(
 
       expect(changed).toEqual([ORG, OTHER_ORG].sort());
     });
-
-    it("a placeholder user's rules go with it", async () => {
-      await makeUser(LEAVER);
-      await rule(ORG_SCOPE, "placeholder block", "block", "p.example.test", [
-        { type: "user", id: LEAVER },
-      ]);
-      await publish();
-      await db.organizationMember.deleteMany({ where: { userId: LEAVER } });
-
-      const { deletePlaceholderUser } =
-        await import("../ee/services/user-service");
-      const flush = await db.$transaction((tx) =>
-        deletePlaceholderUser(LEAVER, tx),
-      );
-      flush();
-
-      expect(await everyoneRules()).toEqual([]);
-      expect(await db.user.count({ where: { id: LEAVER } })).toBe(0);
-    });
   },
 );
 
@@ -488,9 +476,7 @@ describe.skipIf(!PROOF_URL)(
     it("group", async () => {
       await makeGroup(GROUP);
       const { writer, release } = await holdIdentityWrite({ groupId: GROUP });
-      const deleting = (
-        await import("../ee/services/group-service")
-      ).deleteGroup(ORG, GROUP);
+      const deleting = deleteGroup(GROUP);
       // Commit the writer only once the delete is parked on its row lock.
       await waitForLockWaiters(db);
       release();

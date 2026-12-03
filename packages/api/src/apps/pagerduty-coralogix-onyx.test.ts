@@ -128,7 +128,6 @@ describe("pagerduty", () => {
   it.each([400, 403, 429, 500])("accepts the key on %s", async (status) => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json(status)));
     await expect(resolve({ apiKey: "k", region: "us" })).resolves.toEqual({
-      name: "API Key",
       tags: ["US"],
     });
   });
@@ -153,7 +152,6 @@ describe("pagerduty", () => {
   it("never hard-fails when PagerDuty is unreachable", async () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
     await expect(resolve({ apiKey: "k", region: "us" })).resolves.toEqual({
-      name: "API Key",
       tags: ["US"],
     });
   });
@@ -237,7 +235,6 @@ describe("coralogix", () => {
   it.each([403, 429, 500])("accepts the key on %s", async (status) => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json(status)));
     await expect(resolve({ apiKey: "k", region: "us2" })).resolves.toEqual({
-      name: "API Key",
       tags: ["US2"],
     });
   });

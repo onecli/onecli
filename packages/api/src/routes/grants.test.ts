@@ -1,15 +1,25 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { successRows } from "../testing/audit-raw-mock";
+import { oldKeyToken } from "../testing/old-key";
 
 // The grants routes' HTTP contract: auth, param/body validation, status codes,
 // and the service-call wiring (services are mocked — their laws live in
 // grants-service.test.ts and grants-service.pg.test.ts).
 
-const ORG_KEY = "oc_org_test-key";
+const ORG_KEY = oldKeyToken("40", "organization");
 
-vi.hoisted(() => {
-  // Pinned oss: CAPS.rbac off, so the org-key auth needs no role resolver —
-  // the suite tests the routes' HTTP contract, not role enforcement.
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+await vi.hoisted(async () => {
+  // With the default access check, an active member is the
+  // owner. The suite tests the routes' HTTP contract, not role enforcement.
+  const { installTestCapabilities } =
+    await import("../testing/build-capabilities");
+  installTestCapabilities(false);
+  // A key is found by its hash, and a hash needs the pepper. A test
+  // value, in parts so the file holds no key-shaped literal.
+  process.env.CREDENTIAL_PEPPER_SECRET = [
+    "unit-credential-pepper",
+    "0123456789abcdef",
+  ].join("-");
 });
 
 const services = vi.hoisted(() => ({
@@ -19,40 +29,59 @@ const services = vi.hoisted(() => ({
   removeConnectionGrant: vi.fn(),
   setSecretGrant: vi.fn(),
   removeSecretGrant: vi.fn(),
-  listAgentsWithGrantsSummary: vi.fn(),
-  listAgents: vi.fn(),
 }));
 
 /** Every audit row the routes write, in order. */
 const auditCreate = vi.hoisted(() => vi.fn(async () => ({})));
 
-vi.mock("@onecli/db", () => ({
-  Prisma: {},
-  db: {
-    apiKey: {
-      findUnique: async ({ where }: { where: { key: string } }) =>
-        where.key === ORG_KEY
-          ? { userId: "user-1", organizationId: "org-1", scope: "organization" }
-          : null,
-      // withAudit's server-side gateway flush borrows a workspace key; none here
-      // → the flush no-ops (fire-and-forget), which is what the tests want.
-      findFirst: async () => null,
+/** The limits each audited transaction was opened with, in order. */
+const txOptions = vi.hoisted(() => [] as unknown[]);
+
+vi.mock("@onecli/db", async () => {
+  const { auditRawAsCreate, mockTransaction } =
+    await import("../testing/audit-raw-mock");
+  const { mockedOldKeys } = await import("../testing/old-key-mock");
+  const mock = {
+    Prisma: {},
+    db: {
+      // The audit write's gateway flush goes through the gateway's door.
+      // None is set up here, so the flush is skipped, which is what the
+      // tests want.
+      managingKey: mockedOldKeys([
+        {
+          key: ORG_KEY,
+          userId: "user-1",
+          organizationId: "org-1",
+          workspaceId: null,
+        },
+      ]),
+      user: { findUnique: async () => ({ email: "admin@example.com" }) },
+      organizationMember: {
+        // The default access check asks for an active membership.
+        findFirst: async () => ({ userId: "user-1" }),
+        findUnique: async () => ({
+          organizationId: "org-1",
+          userId: "user-1",
+          role: "owner",
+        }),
+      },
+      workspace: {
+        findFirst: async ({ where }: { where: { id: string } }) =>
+          where.id === "p1" ? { id: "p1", organizationId: "org-1" } : null,
+        // The access check asks whether a vault is one person's own.
+        findUnique: async () => ({ personalUserId: null }),
+      },
+      auditLog: { create: auditCreate },
+      $executeRaw: auditRawAsCreate(auditCreate),
+      // withAuditTx: the callback gets this same mock db as its client.
+      $transaction: async (arg: unknown, options?: unknown) => {
+        txOptions.push(options);
+        return mockTransaction((): unknown => mock.db)(arg);
+      },
     },
-    user: { findUnique: async () => ({ email: "admin@example.com" }) },
-    organizationMember: {
-      findUnique: async () => ({
-        organizationId: "org-1",
-        userId: "user-1",
-        role: "owner",
-      }),
-    },
-    workspace: {
-      findFirst: async ({ where }: { where: { id: string } }) =>
-        where.id === "p1" ? { id: "p1" } : null,
-    },
-    auditLog: { create: auditCreate },
-  },
-}));
+  };
+  return mock;
+});
 
 vi.mock("../services/grants-service", () => ({
   getAgentGrants: services.getAgentGrants,
@@ -63,17 +92,10 @@ vi.mock("../services/grants-service", () => ({
   removeSecretGrant: services.removeSecretGrant,
 }));
 
-vi.mock("../services/grants-summary-service", () => ({
-  listAgentsWithGrantsSummary: services.listAgentsWithGrantsSummary,
-}));
-
 vi.mock("../services/agent-service", () => ({
-  listAgents: services.listAgents,
-  createAgent: vi.fn(),
-  agentExistsByIdentifier: vi.fn(),
+  getAgentDetail: vi.fn(),
   updateAgent: vi.fn(),
   deleteAgent: vi.fn(),
-  regenerateAgentToken: vi.fn(),
 }));
 
 const { createApiApp } = await import("../app");
@@ -95,6 +117,7 @@ const GRANTS = {
 beforeEach(() => {
   for (const fn of Object.values(services)) fn.mockReset();
   auditCreate.mockClear();
+  txOptions.length = 0;
   services.getAgentGrants.mockResolvedValue(GRANTS);
   services.setConnectionGrant.mockResolvedValue({
     grants: GRANTS,
@@ -124,8 +147,6 @@ beforeEach(() => {
     ruleIds: [],
     generation: 3,
   });
-  services.listAgentsWithGrantsSummary.mockResolvedValue([]);
-  services.listAgents.mockResolvedValue([]);
 });
 
 describe("agent grants routes", () => {
@@ -167,6 +188,8 @@ describe("agent grants routes", () => {
       "c1",
       { access: "full" },
       "user-1",
+      // The transaction client from withAuditTx.
+      expect.anything(),
     );
   });
 
@@ -189,6 +212,8 @@ describe("agent grants routes", () => {
       "c1",
       { ...custom, otherReads: "allow", otherWrites: "never" },
       "user-1",
+      // The transaction client from withAuditTx.
+      expect.anything(),
     );
 
     services.setConnectionGrant.mockClear();
@@ -236,7 +261,31 @@ describe("agent grants routes", () => {
       "a1",
       "c1",
       "user-1",
+      // The transaction client from withAuditTx.
+      expect.anything(),
     );
+  });
+});
+
+describe("a grant write's transaction limits", () => {
+  // Each write publishes the vault's whole draft, so it runs with the vault
+  // policy transaction's limits, not Prisma's five seconds. The limits
+  // themselves are proven on real PostgreSQL (audit-fail-closed.pg.test.ts).
+  it.each([
+    ["PUT", "/v1/agents/a1/grants/connections/c1", { access: "full" }],
+    ["DELETE", "/v1/agents/a1/grants/connections/c1", undefined],
+    ["PUT", "/v1/connections/c1/grants/agents/a1", { access: "full" }],
+    ["DELETE", "/v1/connections/c1/grants/agents/a1", undefined],
+    ["PUT", "/v1/agents/a1/grants/secrets/s1", {}],
+    ["DELETE", "/v1/agents/a1/grants/secrets/s1", undefined],
+  ] as const)("%s %s", async (method, path, body) => {
+    const res = await app.request(path, {
+      method,
+      headers: { ...AUTH, "content-type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    expect(res.status).toBeLessThan(300);
+    expect(txOptions).toEqual([{ timeout: 30_000, maxWait: 10_000 }]);
   });
 });
 
@@ -267,6 +316,8 @@ describe("secret grant routes", () => {
       "a1",
       "s1",
       "user-1",
+      // The transaction client from withAuditTx.
+      expect.anything(),
     );
   });
 
@@ -281,6 +332,8 @@ describe("secret grant routes", () => {
       "a1",
       "s1",
       "user-1",
+      // The transaction client from withAuditTx.
+      expect.anything(),
     );
   });
 });
@@ -307,34 +360,9 @@ describe("connection grants routes", () => {
       "c1",
       { access: "full" },
       "user-1",
+      // The transaction client from withAuditTx.
+      expect.anything(),
     );
-  });
-});
-
-describe("GET /v1/agents include projection", () => {
-  it("plain GET keeps today's exact behavior", async () => {
-    const res = await app.request("/v1/agents", { headers: AUTH });
-    expect(res.status).toBe(200);
-    expect(services.listAgents).toHaveBeenCalledWith("p1");
-    expect(services.listAgentsWithGrantsSummary).not.toHaveBeenCalled();
-  });
-
-  it("include=grants-summary routes to the summary service", async () => {
-    const res = await app.request("/v1/agents?include=grants-summary", {
-      headers: AUTH,
-    });
-    expect(res.status).toBe(200);
-    expect(services.listAgentsWithGrantsSummary).toHaveBeenCalledWith(
-      "p1",
-      "org-1",
-    );
-  });
-
-  it("an unknown include is 422", async () => {
-    const res = await app.request("/v1/agents?include=everything", {
-      headers: AUTH,
-    });
-    expect(res.status).toBe(422);
   });
 });
 
@@ -426,6 +454,8 @@ describe("connection grant writes, from either side", () => {
         "c1",
         { access: "full" },
         "user-1",
+        // The transaction client from withAuditTx.
+        expect.anything(),
       );
       expect(auditCreate.mock.calls).toEqual([
         [
@@ -456,6 +486,8 @@ describe("connection grant writes, from either side", () => {
         "c1",
         { access: "default", resources: null },
         "user-1",
+        // The transaction client from withAuditTx.
+        expect.anything(),
       );
       expect(auditCreate.mock.calls).toEqual([
         [
@@ -486,6 +518,8 @@ describe("connection grant writes, from either side", () => {
         "c1",
         custom,
         "user-1",
+        // The transaction client from withAuditTx.
+        expect.anything(),
       );
       expect(auditCreate.mock.calls).toEqual([
         [
@@ -511,7 +545,7 @@ describe("connection grant writes, from either side", () => {
       expect(await res.json()).toMatchObject({
         error: { message: "Connection not found" },
       });
-      expect(auditCreate).not.toHaveBeenCalled();
+      expect(successRows(auditCreate.mock.calls)).toEqual([]);
     });
 
     it("DELETE detaches with an empty 204 and audits the removal", async () => {
@@ -529,6 +563,8 @@ describe("connection grant writes, from either side", () => {
         "a1",
         "c1",
         "user-1",
+        // The transaction client from withAuditTx.
+        expect.anything(),
       );
       expect(auditCreate.mock.calls).toEqual([
         [
@@ -555,7 +591,7 @@ describe("connection grant writes, from either side", () => {
       );
       const res = await app.request(path, { method: "DELETE", headers: AUTH });
       expect(res.status).toBe(404);
-      expect(auditCreate).not.toHaveBeenCalled();
+      expect(successRows(auditCreate.mock.calls)).toEqual([]);
     });
   });
 });

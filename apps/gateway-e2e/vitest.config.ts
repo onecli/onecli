@@ -1,4 +1,25 @@
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
 import { defineConfig } from "vitest/config";
+
+// Two projects, one per binary. `tests/` runs the public gateway on the
+// in-memory stores. `private/` (absent from the open-source build) runs the
+// private build with every private feature switched on. The harness reads
+// GATEWAY_E2E_TARGET to pick the binary and its spawn env (src/binary.ts).
+const privateDir = fileURLToPath(new URL("./private", import.meta.url));
+const projects = [
+  { name: "public", include: ["tests/**/*.test.ts"], target: "public" },
+  ...(existsSync(privateDir)
+    ? [
+        {
+          name: "private",
+          include: ["private/**/*.test.ts"],
+          target: "private",
+        },
+      ]
+    : []),
+];
 
 export default defineConfig({
   test: {
@@ -20,16 +41,23 @@ export default defineConfig({
       // The one symmetric secret every process in a scenario must share: the
       // fixtures encrypt with it (via @onecli/api's local-AES service, which
       // reads it at module load) and the spawned gateway decrypts with it. A
-      // fixed test key, never a production value.
-      SECRET_ENCRYPTION_KEY: "3q2+7wEhI0VniavN7xEjRWeJq83vESNFZ4mrze8RI0U=",
+      // fixed test key, never a production value: 32 bytes counting up from
+      // 0, built here so the file holds no key-shaped literal.
+      SECRET_ENCRYPTION_KEY: Buffer.from(
+        Array.from({ length: 32 }, (_, i) => i),
+      ).toString("base64"),
       // The in-process API (fixtures, and the scenarios that drive the
       // control plane directly) runs the edition every spawned gateway runs:
-      // onprem with local AES. CI sets NEXT_PUBLIC_EDITION=cloud job-wide,
-      // and @onecli/api reads the edition at module load, so without this the
-      // in-process API expected KMS and could not read what the fixtures
-      // encrypted.
+      // onprem with local AES. CI sets the hosted value of the two settings
+      // below job-wide, and @onecli/api reads the edition at module load, so
+      // without this the in-process API expected the key service and could
+      // not read what the fixtures encrypted.
       EDITION: "onprem",
       NEXT_PUBLIC_EDITION: "onprem",
     },
+    projects: projects.map(({ name, include, target }) => ({
+      extends: true,
+      test: { name, include, env: { GATEWAY_E2E_TARGET: target } },
+    })),
   },
 });

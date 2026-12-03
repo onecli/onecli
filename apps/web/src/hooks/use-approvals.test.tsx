@@ -4,7 +4,10 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PendingApproval } from "@/lib/api/approvals";
-import { queryKeys } from "@/lib/api/keys";
+import { queryKeysFor } from "@/lib/api/keys";
+
+// Rendered without `ApiScopeProvider`: the keys of a page naming no scope.
+const queryKeys = queryKeysFor({});
 
 const state = vi.hoisted(() => ({
   list: [] as { id: string }[],
@@ -14,9 +17,13 @@ const state = vi.hoisted(() => ({
   beforeRefusal: () => {},
   /** The gateway's long-poll is holding: no answer yet. */
   holding: false,
+  /** What the API answers to "Always allow": a refusal throws it. */
+  alwaysRefusal: null as Error | null,
 }));
 
 vi.mock("next/navigation", () => ({ usePathname: () => "/w/ws-1/activity" }));
+const gateway = vi.hoisted(() => ({ invalidateGatewayCache: vi.fn() }));
+vi.mock("@/lib/api/cache", () => gateway);
 vi.mock("sonner", () => ({
   toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() },
 }));
@@ -38,6 +45,10 @@ vi.mock("@/lib/api/approvals", async (importOriginal) => ({
     }
     state.list = state.list.filter((a) => a.id !== id);
     return "delivered";
+  }),
+  alwaysAllow: vi.fn(async (ids: string[]) => {
+    if (state.alwaysRefusal) throw state.alwaysRefusal;
+    return { decided: ids, alreadySettled: [], failed: [] };
   }),
 }));
 
@@ -85,6 +96,7 @@ afterEach(() => {
   state.failing = new Set();
   state.beforeRefusal = () => {};
   state.holding = false;
+  state.alwaysRefusal = null;
 });
 
 describe("usePendingApprovals", () => {
@@ -159,78 +171,56 @@ describe("useDecideApprovals", () => {
   });
 });
 
-describe("useApproveCustomConnection", () => {
-  it("does not keep the pasted key in the mutation cache after success", async () => {
-    vi.doMock("@/lib/api/channels", async (importOriginal) => ({
-      ...(await importOriginal<typeof import("@/lib/api/channels")>()),
-      approveCustomConnection: vi.fn(async () => ({
-        kind: "decided",
-        status: "executed",
-      })),
-    }));
-    vi.doMock("@/lib/api/cache", () => ({
-      invalidateGatewayCache: vi.fn(async () => {}),
-    }));
-    const { useApproveCustomConnection } = await load();
-    const { client, wrapper } = setup();
-    const { result } = renderHook(() => useApproveCustomConnection("ag-1"), {
-      wrapper,
-    });
-    const cached = () =>
-      JSON.stringify(
-        client
-          .getMutationCache()
-          .getAll()
-          .map((m) => m.state),
-      );
-
-    await act(async () => {
-      await result.current.mutateAsync({
-        approvalId: "aa-1",
-        value: "sk-live-secret",
-      });
-    });
-    // The card resets the observer on settle; gcTime 0 then drops it.
-    act(() => result.current.reset());
-    await vi.waitFor(() => expect(cached()).not.toContain("sk-live-secret"));
-    expect(client.getMutationCache().getAll()).toHaveLength(0);
-    vi.doUnmock("@/lib/api/channels");
-    vi.doUnmock("@/lib/api/cache");
-  });
-
-  it("does not keep the pasted key after a refused approve either", async () => {
-    vi.doMock("@/lib/api/channels", async (importOriginal) => ({
-      ...(await importOriginal<typeof import("@/lib/api/channels")>()),
-      approveCustomConnection: vi.fn(async () => {
-        throw new Error("This request was already decided.");
-      }),
-    }));
-    const { useApproveCustomConnection } = await load();
-    const { client, wrapper } = setup();
-    const { result } = renderHook(() => useApproveCustomConnection("ag-1"), {
-      wrapper,
-    });
-
-    await act(async () => {
-      await result.current
-        .mutateAsync({ approvalId: "aa-1", value: "sk-live-secret" })
-        .catch(() => undefined);
-    });
-    act(() => result.current.reset());
-    await vi.waitFor(() =>
-      expect(client.getMutationCache().getAll()).toHaveLength(0),
+describe("useAlwaysAllow", () => {
+  // The API flushes the gateway after the grant commits (withAuditTx in
+  // always-allow-service). A flush from the browser has no vault on an
+  // /o/ page and is refused there.
+  it("leaves the gateway flush to the API", async () => {
+    const { usePendingApprovals, useAlwaysAllow } = await load();
+    state.list = [approval("held", { lifeMs: 60_000 })];
+    const { wrapper } = setup();
+    const { result } = renderHook(
+      () => ({ list: usePendingApprovals(), always: useAlwaysAllow() }),
+      { wrapper },
     );
-    vi.doUnmock("@/lib/api/channels");
+    await vi.waitFor(() => expect(result.current.list.data).toHaveLength(1));
+    await act(async () => {
+      await result.current.always.mutateAsync({ ids: ["held"] });
+    });
+    expect(gateway.invalidateGatewayCache).not.toHaveBeenCalled();
   });
-});
 
-describe("approvedToast", () => {
-  it("says the handler's outcome when it gave one, else the generic line", async () => {
-    const { approvedToast } = await import("./use-approvals");
-    expect(approvedToast("Sent to Sam.", false)).toBe("Sent to Sam.");
-    expect(approvedToast("  ", false)).toBe("Approved and done.");
-    expect(approvedToast(undefined, true)).toBe(
-      "Done. Always allowed from now on.",
+  it("a refusal brings the cards back and says the server's own words", async () => {
+    const { toast } = await import("sonner");
+    const { usePendingApprovals, useAlwaysAllow } = await load();
+    // The hook's own copy of the class: `load()` resets the module graph.
+    const { ApiError } = await import("@/lib/api/client");
+    state.list = [approval("held", { lifeMs: 60_000 })];
+    state.alwaysRefusal = new ApiError(
+      "Always allow isn't offered for this request. Allow it once instead.",
+      422,
+    );
+    const { client, wrapper } = setup();
+    const { result } = renderHook(
+      () => ({ list: usePendingApprovals(), always: useAlwaysAllow() }),
+      { wrapper },
+    );
+    await vi.waitFor(() => expect(result.current.list.data).toHaveLength(1));
+
+    state.holding = true;
+    await act(async () => {
+      await result.current.always
+        .mutateAsync({ ids: ["held"] })
+        .catch(() => {});
+    });
+
+    expect(
+      client
+        .getQueryData<PendingApproval[]>(queryKeys.approvals.list())
+        ?.map((a) => a.id),
+    ).toEqual(["held"]);
+    expect(toast.error).toHaveBeenCalledWith(
+      "Always allow isn't offered for this request. Allow it once instead.",
     );
   });
 });

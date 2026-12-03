@@ -11,8 +11,19 @@
     },
     "allowInsecureExternalUrl": { "type": "boolean" },
     "trustedOrigins": { "type": "string" },
-    "enterpriseEnabled": { "type": "boolean" },
-    "maxOrgsPerUser": { "type": ["integer", "string"] },
+    "trustedProxies": { "type": "string" },
+    "agentProxy": {
+      "type": "object",
+      "properties": {
+        "scheme": { "type": "string", "enum": ["http", "https"] },
+        "tlsAddress": { "type": "string" }
+      }
+    },
+    "secretEncryptionFormat": {
+      "type": "string",
+      "enum": ["", "v2", "v1"],
+      "description": "The format new stored values are written in. Empty means v2."
+    },
     "image": {
       "type": "object",
       "properties": {
@@ -95,84 +106,6 @@
             "type": {
               "type": "string",
               "enum": ["ClusterIP", "LoadBalancer", "NodePort"]
-            }
-          }
-        }
-      }
-    },
-    "runner": {
-      "type": "object",
-      "properties": {
-        "enabled": { "type": "boolean" },
-        "name": { "type": "string", "minLength": 1 },
-        "maxSandboxes": { "type": "integer", "minimum": 1 }
-      }
-    },
-    "channelAdapter": {
-      "type": "object",
-      "properties": {
-        "enabled": { "type": "boolean" },
-        "resources": { "type": "object" },
-        "podAnnotations": { "type": "object" },
-        "nodeSelector": { "type": "object" },
-        "tolerations": { "type": "array" },
-        "affinity": { "type": "object" },
-        "extraEnv": { "type": "array" }
-      }
-    },
-    "slackSharedApp": {
-      "type": "object",
-      "properties": {
-        "existingSecret": { "type": "string" },
-        "appManagerApproved": { "type": "boolean" }
-      }
-    },
-    "sandboxes": {
-      "type": "object",
-      "properties": {
-        "namespace": {
-          "type": "object",
-          "properties": {
-            "name": {
-              "type": "string",
-              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
-            },
-            "create": { "type": "boolean" }
-          }
-        },
-        "memoryMb": { "type": "integer", "minimum": 256 },
-        "cpus": { "type": "number", "exclusiveMinimum": 0 },
-        "ephemeralStorageLimit": { "type": "string" },
-        "home": {
-          "type": "object",
-          "properties": {
-            "size": {
-              "type": "string",
-              "pattern": "^[0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|k|M|G|T)?$"
-            },
-            "storageClass": { "type": "string" }
-          }
-        },
-        "runtimeClassName": { "type": "string" },
-        "imagePullSecrets": { "type": "array", "items": { "type": "string" } },
-        "quota": {
-          "type": "object",
-          "properties": { "enabled": { "type": "boolean" } }
-        },
-        "networkPolicy": {
-          "type": "object",
-          "properties": {
-            "enabled": { "type": "boolean" },
-            "dns": {
-              "type": "object",
-              "properties": {
-                "namespace": { "type": "string", "minLength": 1 },
-                "podLabels": { "type": "object", "minProperties": 1 },
-                "cidr": {
-                  "type": "string",
-                  "pattern": "^([0-9.]+/[0-9]+|[0-9a-fA-F:]+/[0-9]+)?$"
-                }
-              }
             }
           }
         }

@@ -7,67 +7,101 @@ import type { ApiEnv } from "../types";
 // these guard: with local auth the session is ambient (local admin), so an org
 // key that failed key auth — e.g. no X-Workspace-Id header — silently resolved
 // to the user's DEFAULT workspace. Pin onprem so the ambient-session fallthrough
-// is actually reachable (and CAPS.rbac is off, so the org-key role re-check is
-// skipped).
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+// is actually reachable (and the default access check reads an active member
+// as the owner, so the org key passes its role re-check).
+const keys = await vi.hoisted(async () => {
+  const { installTestCapabilities } =
+    await import("../testing/build-capabilities");
+  installTestCapabilities(false);
+  // A key is found by its hash, and a hash needs the pepper. A test
+  // value, in parts so the file holds no key-shaped literal.
+  process.env.CREDENTIAL_PEPPER_SECRET = [
+    "unit-credential-pepper",
+    "0123456789abcdef",
+  ].join("-");
+  // Made here, so the database stand-in below can read them: it is built
+  // before the rest of this file runs.
+  const { oldKeyToken } = await import("../testing/old-key");
+  return {
+    org: oldKeyToken("51", "organization"),
+    workspace: oldKeyToken("52"),
+    // Right shape, but no row holds them.
+    orgWithNoRow: oldKeyToken("59", "organization"),
+    workspaceWithNoRow: oldKeyToken("5a"),
+  };
 });
 
 const USER = "user-1";
 const ORG = "org-1";
 const TARGET_WORKSPACE = "proj-target";
 const DEFAULT_WORKSPACE = "proj-default";
-const ORG_KEY = "oc_org_valid-key";
-// Workspace keys (oc_, not oc_org_). A kind:"user" key authenticates; a
-// kind:"service" key (platform-minted, e.g. a channel presence's approvals key)
-// must be REJECTED on the general /v1 surface.
-const WORKSPACE_USER_KEY = "oc_workspace-user-key";
-const WORKSPACE_SERVICE_KEY = "oc_workspace-service-key";
+const ORG_KEY = keys.org;
+// A workspace key (oc_, not oc_org_) authenticates to its own workspace.
+const WORKSPACE_USER_KEY = keys.workspace;
 
-vi.mock("@onecli/db", () => ({
-  Prisma: {},
-  db: {
-    apiKey: {
-      findUnique: async ({ where }: { where: { key?: string } }) => {
-        if (where.key === ORG_KEY)
-          return { userId: USER, organizationId: ORG, scope: "organization" };
-        if (where.key === WORKSPACE_USER_KEY)
-          return { userId: USER, workspaceId: TARGET_WORKSPACE, kind: "user" };
-        if (where.key === WORKSPACE_SERVICE_KEY)
-          return {
-            userId: USER,
-            workspaceId: TARGET_WORKSPACE,
-            kind: "service",
-          };
-        return null;
-      },
-    },
-    user: {
-      findUnique: async ({ select }: { select?: Record<string, unknown> }) =>
-        select?.organizationMemberships
-          ? { organizationMemberships: [{ organizationId: ORG }] }
-          : { id: USER, email: "owner@example.test" },
-    },
-    organizationMember: {
-      findFirst: async () => ({ organizationId: ORG }),
-    },
-    workspace: {
-      // Org-key path verifies the header workspace belongs to the key's org
-      // (findFirst by id+org); the ambient default fallback queries without id.
-      findFirst: async ({ where }: { where: { id?: string } }) =>
-        where?.id
-          ? where.id === TARGET_WORKSPACE
-            ? { id: where.id, organizationId: ORG, createdByUserId: USER }
-            : null
-          : { id: DEFAULT_WORKSPACE, organizationId: ORG },
-      // Workspace-key path resolves the key's own workspace (id + org).
-      findUnique: async () => ({ id: TARGET_WORKSPACE, organizationId: ORG }),
-    },
-  },
+vi.mock("../services/agent-auth", () => ({
+  authenticateAgentCredential: async (token: string) =>
+    token === LIVE_AGENT
+      ? {
+          agentId: "agent-1",
+          credentialId: "a".repeat(12),
+          organizationId: ORG,
+          vaultId: TARGET_WORKSPACE,
+          expiresAt: null,
+        }
+      : null,
 }));
 
-import { auth } from "./auth";
+vi.mock("@onecli/db", async () => {
+  const { mockedOldKeys } = await import("../testing/old-key-mock");
+  return {
+    Prisma: {},
+    db: {
+      managingKey: mockedOldKeys([
+        {
+          key: keys.org,
+          userId: "user-1",
+          organizationId: "org-1",
+          workspaceId: null,
+        },
+        {
+          key: keys.workspace,
+          userId: "user-1",
+          organizationId: "org-1",
+          workspaceId: "proj-target",
+        },
+      ]),
+      user: {
+        findUnique: async ({ select }: { select?: Record<string, unknown> }) =>
+          select?.organizationMemberships
+            ? { organizationMemberships: [{ organizationId: ORG }] }
+            : { id: USER, email: "owner@example.test" },
+      },
+      organizationMember: {
+        findFirst: async () => ({ organizationId: ORG }),
+      },
+      workspace: {
+        // Org-key path verifies the header workspace belongs to the key's org
+        // (findFirst by id+org); the ambient default fallback queries without id.
+        findFirst: async ({ where }: { where: { id?: string } }) =>
+          where?.id
+            ? where.id === TARGET_WORKSPACE
+              ? { id: where.id, organizationId: ORG, createdByUserId: USER }
+              : null
+            : { id: DEFAULT_WORKSPACE, organizationId: ORG },
+        // Workspace-key path resolves the key's own workspace (id + org).
+        findUnique: async () => ({ id: TARGET_WORKSPACE, organizationId: ORG }),
+      },
+    },
+  };
+});
+
+import { auth, personAuth } from "./auth";
 import { initSession, initStrictApiKeyAuth } from "../providers";
+
+// Well formed, so `parseCredential` reads them as an agent's credential.
+const LIVE_AGENT = `oc_agent_${"a".repeat(12)}_${"A".repeat(43)}`;
+const DEAD_AGENT = `oc_agent_${"b".repeat(12)}_${"B".repeat(43)}`;
 
 const makeApp = () => {
   const app = new Hono<ApiEnv>();
@@ -77,6 +111,7 @@ const makeApp = () => {
   app.get("/org-level", auth({ requireWorkspace: false }), (c) =>
     c.json({ workspaceId: c.get("auth").workspaceId ?? null }),
   );
+  app.get("/person", personAuth(), (c) => c.json({ ok: true }));
   return app;
 };
 
@@ -114,6 +149,45 @@ describe("auth middleware — strict API-key mode", () => {
       expect(res.status).toBe(401);
       const body = await res.json();
       expect(body.error.message).toBe("Invalid API key or token.");
+    });
+
+    it("a well-shaped old key that no row holds → 401 generic, refused by the lookup", async () => {
+      for (const token of [keys.orgWithNoRow, keys.workspaceWithNoRow]) {
+        for (const path of ["/scoped", "/org-level"]) {
+          const res = await makeApp().request(path, {
+            headers: {
+              authorization: `Bearer ${token}`,
+              "x-workspace-id": TARGET_WORKSPACE,
+            },
+          });
+          expect({ path, status: res.status }).toEqual({ path, status: 401 });
+          const body = await res.json();
+          expect(body.error.message).toBe("Invalid API key or token.");
+        }
+      }
+    });
+
+    it("a live agent credential → 403 person_required on every person route, naming nothing", async () => {
+      for (const path of ["/scoped", "/org-level", "/person"]) {
+        const res = await makeApp().request(path, bearer(LIVE_AGENT));
+        expect({ path, status: res.status }).toEqual({ path, status: 403 });
+        expect(await res.json()).toEqual({
+          error: {
+            message: "This call is for a person, not an agent.",
+            type: "authentication_error",
+            code: "person_required",
+          },
+        });
+      }
+    });
+
+    it("an agent credential that does not check out → 401, never the 403", async () => {
+      for (const path of ["/scoped", "/org-level", "/person"]) {
+        const res = await makeApp().request(path, bearer(DEAD_AGENT));
+        expect({ path, status: res.status }).toEqual({ path, status: 401 });
+        const body = await res.json();
+        expect(body.error.message).toBe("Invalid API key or token.");
+      }
     });
 
     it("org key with a valid X-Workspace-Id resolves that workspace", async () => {
@@ -155,29 +229,13 @@ describe("auth middleware — strict API-key mode", () => {
       expect(await res.json()).toEqual({ workspaceId: DEFAULT_WORKSPACE });
     });
 
-    it("a kind:user workspace key authenticates to its own workspace", async () => {
+    it("a workspace key authenticates to its own workspace", async () => {
       const res = await makeApp().request(
         "/scoped",
         bearer(WORKSPACE_USER_KEY),
       );
       expect(res.status).toBe(200);
       expect(await res.json()).toEqual({ workspaceId: TARGET_WORKSPACE });
-    });
-
-    it("a kind:service workspace key is REJECTED with 401 — a machine key can't reach /v1", async () => {
-      // MUTATION-TESTED: delete `if (apiKey.kind === "service") return
-      // "invalid-key"` in api-key.ts and this 200s — a leaked channel-presence
-      // approvals key could then call POST /v1/agents/:id/regenerate-token and
-      // lift the agent's proxy credential (the very thing the gateway injects
-      // with). The narrow machine key must never authenticate the general /v1
-      // surface. The refusal is the same generic 401 as any invalid key.
-      const res = await makeApp().request(
-        "/scoped",
-        bearer(WORKSPACE_SERVICE_KEY),
-      );
-      expect(res.status).toBe(401);
-      const body = await res.json();
-      expect(body.error.message).toBe("Invalid API key or token.");
     });
   });
 

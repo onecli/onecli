@@ -21,7 +21,8 @@ import type {
   SecretAgentAccessEntry,
 } from "@/lib/api";
 import { defaultGrantAccess } from "@/lib/api/default-grant";
-import { queryKeys } from "@/lib/api/keys";
+import { useQueryKeys } from "@/hooks/use-query-keys";
+import type { QueryKeys } from "@/lib/api/keys";
 import {
   combineRollbacks,
   installItem,
@@ -46,35 +47,41 @@ import {
 // effective-access reflections (what the agent can actually DO) are never
 // guessed: they refresh once the last grant write settles.
 
-export const useAgentGrants = (agentId: string, enabled = true) =>
-  useQuery({
+export const useAgentGrants = (agentId: string, enabled = true) => {
+  const queryKeys = useQueryKeys();
+  return useQuery({
     queryKey: queryKeys.grants.agent(agentId),
     queryFn: () => grants.forAgent(agentId),
     enabled: enabled && agentId.length > 0,
   });
+};
 
-export const useConnectionGrants = (connectionId: string, enabled = true) =>
-  useQuery({
+export const useConnectionGrants = (connectionId: string, enabled = true) => {
+  const queryKeys = useQueryKeys();
+  return useQuery({
     queryKey: queryKeys.grants.connection(connectionId),
     queryFn: () => grants.forConnection(connectionId),
     enabled: enabled && connectionId.length > 0,
   });
+};
 
 /** Every agent of the workspace against one secret: the custom connection's
  * "choose agents" window. Keyed under grants: `useAttachSecret` /
  * `useDetachSecret` move its switch at once (optimistic), and every grant
  * write's settle refetches it. */
-export const useSecretAgentAccess = (secretId: string, enabled = true) =>
-  useQuery({
+export const useSecretAgentAccess = (secretId: string, enabled = true) => {
+  const queryKeys = useQueryKeys();
+  return useQuery({
     queryKey: queryKeys.grants.secret(secretId),
     queryFn: () => grants.forSecret(secretId),
     enabled: enabled && secretId.length > 0,
   });
+};
 
 /** Every view a grant write makes stale. Also for writes the SERVER makes on
  * the client's behalf: a connection created from an agent's context arrives
  * already granted to that agent (the API's connecting-agent grant). */
-const invalidateGrantViews = (qc: QueryClient) =>
+const invalidateGrantViews = (qc: QueryClient, queryKeys: QueryKeys) =>
   Promise.all([
     qc.invalidateQueries({ queryKey: queryKeys.grants.all() }),
     // A grant IS a policy write (source-tagged rules + an atomic publish), and
@@ -87,10 +94,11 @@ const invalidateGrantViews = (qc: QueryClient) =>
   ]);
 
 export const useInvalidateGrants = () => {
+  const queryKeys = useQueryKeys();
   const qc = useQueryClient();
   return useCallback(() => {
-    void invalidateGrantViews(qc);
-  }, [qc]);
+    void invalidateGrantViews(qc, queryKeys);
+  }, [qc, queryKeys]);
 };
 
 /** The family every grant write belongs to: one settle refetch per burst. */
@@ -136,6 +144,7 @@ const connectionAgent = (agentId: string) =>
  * agent-side grant carries. Any cached connections list will do. */
 const cachedConnection = (
   qc: QueryClient,
+  queryKeys: QueryKeys,
   connectionId: string,
 ): Connection | undefined => {
   for (const [, list] of qc.getQueriesData<Connection[]>({
@@ -148,7 +157,11 @@ const cachedConnection = (
   return undefined;
 };
 
-const cachedCatalog = (qc: QueryClient, provider: string) =>
+const cachedCatalog = (
+  qc: QueryClient,
+  queryKeys: QueryKeys,
+  provider: string,
+) =>
   qc
     .getQueryData<
       AppPermissionDefinitionSummary[]
@@ -201,11 +214,12 @@ const nextGrant = (
  * in both orientations at once: the agent's view and the connection's. */
 const applyConnectionGrant = (
   qc: QueryClient,
+  queryKeys: QueryKeys,
   agentId: string,
   connectionId: string,
   input: ConnectionGrantInput | undefined,
 ) => {
-  const connection = cachedConnection(qc, connectionId);
+  const connection = cachedConnection(qc, queryKeys, connectionId);
   const agentSide = patchItem(
     qc,
     queryKeys.grants.agent(agentId),
@@ -220,7 +234,7 @@ const applyConnectionGrant = (
         scope:
           current?.scope ??
           (connection?.scope === "organization" ? "organization" : "workspace"),
-        ...nextGrant(input, current, cachedCatalog(qc, provider)),
+        ...nextGrant(input, current, cachedCatalog(qc, queryKeys, provider)),
       };
     },
   );
@@ -233,7 +247,7 @@ const applyConnectionGrant = (
       const provider = connection?.provider ?? "";
       return {
         agentId,
-        ...nextGrant(input, current, cachedCatalog(qc, provider)),
+        ...nextGrant(input, current, cachedCatalog(qc, queryKeys, provider)),
       };
     },
   );
@@ -244,6 +258,7 @@ const applyConnectionGrant = (
  * entry for this connection into the connection's view. */
 const confirmConnectionGrant = (
   qc: QueryClient,
+  queryKeys: QueryKeys,
   result: AgentGrants,
   agentId: string,
   connectionId: string,
@@ -274,8 +289,12 @@ const confirmConnectionGrant = (
   );
 };
 
-const connectionName = (qc: QueryClient, connectionId: string) => {
-  const connection = cachedConnection(qc, connectionId);
+const connectionName = (
+  qc: QueryClient,
+  queryKeys: QueryKeys,
+  connectionId: string,
+) => {
+  const connection = cachedConnection(qc, queryKeys, connectionId);
   if (!connection) return "this connection";
   return (
     connection.label ?? getApp(connection.provider)?.name ?? connection.provider
@@ -300,7 +319,7 @@ const hasAgentRows = (
 /** The agent's name from whatever view the page has cached: an agents list,
  * the agent page's own detail, or a connection's effective-agents view (the
  * account card). Only for the failure toast's wording. */
-const agentName = (qc: QueryClient, agentId: string) => {
+const agentName = (qc: QueryClient, queryKeys: QueryKeys, agentId: string) => {
   for (const [, data] of qc.getQueriesData({
     queryKey: queryKeys.agents.root(),
   })) {
@@ -331,88 +350,105 @@ interface PairVariables {
 
 const grantFailure = (
   qc: QueryClient,
+  queryKeys: QueryKeys,
   { agentId, connectionId }: PairVariables,
   verb: string,
 ) =>
-  `Couldn't ${verb} ${connectionName(qc, connectionId)} for ${agentName(qc, agentId)}`;
+  `Couldn't ${verb} ${connectionName(qc, queryKeys, connectionId)} for ${agentName(qc, queryKeys, agentId)}`;
 
 /** Attach, or change, one agent's grant on one connection (agent orientation:
  * the agent page's switches, the attach dialog, the Manage sheet's save). */
-export const useSetConnectionGrant = () =>
-  useOptimisticMutation<AgentGrants, ConnectionGrantVariables>({
+export const useSetConnectionGrant = () => {
+  const queryKeys = useQueryKeys();
+  return useOptimisticMutation<AgentGrants, ConnectionGrantVariables>({
     family: GRANTS_FAMILY,
     itemKey: ({ agentId, connectionId }) =>
       pairKey(agentId, "connection", connectionId),
     write: ({ agentId, connectionId, input }) =>
       grants.setConnectionGrant(agentId, connectionId, input),
     apply: (qc, { agentId, connectionId, input }) =>
-      applyConnectionGrant(qc, agentId, connectionId, input),
+      applyConnectionGrant(qc, queryKeys, agentId, connectionId, input),
     confirm: (qc, result, { agentId, connectionId }) =>
-      confirmConnectionGrant(qc, result, agentId, connectionId),
-    refresh: invalidateGrantViews,
+      confirmConnectionGrant(qc, queryKeys, result, agentId, connectionId),
+    refresh: (qc) => invalidateGrantViews(qc, queryKeys),
     failure: (qc, variables) =>
       grantFailure(
         qc,
+        queryKeys,
         variables,
         variables.input.access === "default" ? "turn on" : "update",
       ),
   });
+};
 
-export const useDetachConnection = () =>
-  useOptimisticMutation<void, PairVariables>({
+export const useDetachConnection = () => {
+  const queryKeys = useQueryKeys();
+  return useOptimisticMutation<void, PairVariables>({
     family: GRANTS_FAMILY,
     itemKey: ({ agentId, connectionId }) =>
       pairKey(agentId, "connection", connectionId),
     write: ({ agentId, connectionId }) =>
       grants.detachConnection(agentId, connectionId),
     apply: (qc, { agentId, connectionId }) =>
-      applyConnectionGrant(qc, agentId, connectionId, undefined),
-    refresh: invalidateGrantViews,
-    failure: (qc, variables) => grantFailure(qc, variables, "turn off"),
+      applyConnectionGrant(qc, queryKeys, agentId, connectionId, undefined),
+    refresh: (qc) => invalidateGrantViews(qc, queryKeys),
+    failure: (qc, variables) =>
+      grantFailure(qc, queryKeys, variables, "turn off"),
   });
+};
 
 /** The connection-dialog twins (connection orientation: the account card's
  * agent rows, the post-connect Agent access dialog). Same pair queue as the
  * agent orientation, so the two surfaces can never reorder each other. */
-export const useSetConnectionGrantForAgent = () =>
-  useOptimisticMutation<AgentGrants, ConnectionGrantVariables>({
+export const useSetConnectionGrantForAgent = () => {
+  const queryKeys = useQueryKeys();
+  return useOptimisticMutation<AgentGrants, ConnectionGrantVariables>({
     family: GRANTS_FAMILY,
     itemKey: ({ agentId, connectionId }) =>
       pairKey(agentId, "connection", connectionId),
     write: ({ connectionId, agentId, input }) =>
       grants.setForConnection(connectionId, agentId, input),
     apply: (qc, { agentId, connectionId, input }) =>
-      applyConnectionGrant(qc, agentId, connectionId, input),
+      applyConnectionGrant(qc, queryKeys, agentId, connectionId, input),
     confirm: (qc, result, { agentId, connectionId }) =>
-      confirmConnectionGrant(qc, result, agentId, connectionId),
-    refresh: invalidateGrantViews,
+      confirmConnectionGrant(qc, queryKeys, result, agentId, connectionId),
+    refresh: (qc) => invalidateGrantViews(qc, queryKeys),
     failure: (qc, variables) =>
       grantFailure(
         qc,
+        queryKeys,
         variables,
         variables.input.access === "default" ? "turn on" : "restore",
       ),
   });
+};
 
-export const useDetachConnectionForAgent = () =>
-  useOptimisticMutation<void, PairVariables>({
+export const useDetachConnectionForAgent = () => {
+  const queryKeys = useQueryKeys();
+  return useOptimisticMutation<void, PairVariables>({
     family: GRANTS_FAMILY,
     itemKey: ({ agentId, connectionId }) =>
       pairKey(agentId, "connection", connectionId),
     write: ({ connectionId, agentId }) =>
       grants.detachForConnection(connectionId, agentId),
     apply: (qc, { agentId, connectionId }) =>
-      applyConnectionGrant(qc, agentId, connectionId, undefined),
-    refresh: invalidateGrantViews,
-    failure: (qc, variables) => grantFailure(qc, variables, "turn off"),
+      applyConnectionGrant(qc, queryKeys, agentId, connectionId, undefined),
+    refresh: (qc) => invalidateGrantViews(qc, queryKeys),
+    failure: (qc, variables) =>
+      grantFailure(qc, queryKeys, variables, "turn off"),
   });
+};
 
 interface SecretVariables {
   agentId: string;
   secretId: string;
 }
 
-const cachedSecret = (qc: QueryClient, secretId: string) => {
+const cachedSecret = (
+  qc: QueryClient,
+  queryKeys: QueryKeys,
+  secretId: string,
+) => {
   for (const [, list] of qc.getQueriesData<Secret[]>({
     queryKey: queryKeys.secrets.all(),
   })) {
@@ -425,10 +461,11 @@ const cachedSecret = (qc: QueryClient, secretId: string) => {
 
 const applySecretGrant = (
   qc: QueryClient,
+  queryKeys: QueryKeys,
   { agentId, secretId }: SecretVariables,
   attached: boolean,
 ) => {
-  const secret = cachedSecret(qc, secretId);
+  const secret = cachedSecret(qc, queryKeys, secretId);
   const placeholder: AgentGrantSecret = {
     secretId,
     name: secret?.name ?? "",
@@ -454,17 +491,19 @@ const applySecretGrant = (
 
 const secretFailure = (
   qc: QueryClient,
+  queryKeys: QueryKeys,
   { agentId, secretId }: SecretVariables,
   verb: string,
 ) =>
-  `Couldn't ${verb} ${cachedSecret(qc, secretId)?.name ?? "this key"} for ${agentName(qc, agentId)}`;
+  `Couldn't ${verb} ${cachedSecret(qc, queryKeys, secretId)?.name ?? "this key"} for ${agentName(qc, queryKeys, agentId)}`;
 
-export const useAttachSecret = () =>
-  useOptimisticMutation<AgentGrants, SecretVariables>({
+export const useAttachSecret = () => {
+  const queryKeys = useQueryKeys();
+  return useOptimisticMutation<AgentGrants, SecretVariables>({
     family: GRANTS_FAMILY,
     itemKey: ({ agentId, secretId }) => pairKey(agentId, "secret", secretId),
     write: ({ agentId, secretId }) => grants.attachSecret(agentId, secretId),
-    apply: (qc, variables) => applySecretGrant(qc, variables, true),
+    apply: (qc, variables) => applySecretGrant(qc, queryKeys, variables, true),
     confirm: (qc, result, { agentId, secretId }) => {
       if (!result || !Array.isArray(result.secrets)) return;
       installItem(
@@ -474,19 +513,24 @@ export const useAttachSecret = () =>
         result.secrets.find((s) => s.secretId === secretId),
       );
     },
-    refresh: invalidateGrantViews,
-    failure: (qc, variables) => secretFailure(qc, variables, "turn on"),
+    refresh: (qc) => invalidateGrantViews(qc, queryKeys),
+    failure: (qc, variables) =>
+      secretFailure(qc, queryKeys, variables, "turn on"),
   });
+};
 
-export const useDetachSecret = () =>
-  useOptimisticMutation<void, SecretVariables>({
+export const useDetachSecret = () => {
+  const queryKeys = useQueryKeys();
+  return useOptimisticMutation<void, SecretVariables>({
     family: GRANTS_FAMILY,
     itemKey: ({ agentId, secretId }) => pairKey(agentId, "secret", secretId),
     write: ({ agentId, secretId }) => grants.detachSecret(agentId, secretId),
-    apply: (qc, variables) => applySecretGrant(qc, variables, false),
-    refresh: invalidateGrantViews,
-    failure: (qc, variables) => secretFailure(qc, variables, "turn off"),
+    apply: (qc, variables) => applySecretGrant(qc, queryKeys, variables, false),
+    refresh: (qc) => invalidateGrantViews(qc, queryKeys),
+    failure: (qc, variables) =>
+      secretFailure(qc, queryKeys, variables, "turn off"),
   });
+};
 
 /** Narrow a pending write's variables to the grant pair it targets. */
 export const grantTarget = (

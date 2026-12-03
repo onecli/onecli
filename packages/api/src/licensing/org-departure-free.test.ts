@@ -2,17 +2,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 // ── Org departure is FREE — and stays free ─────────────────────────────────
 //
-// Member departure is the deliberate free escape from the otherwise-dark EE
-// surface: a member (or a flat-team admin) removing a membership must keep
-// working with the flag off, or unlicensed orgs could never shed members.
-// Nothing pinned that before — someone adding assertEntitled to removeMember
-// would have silently killed the escape.
+// Member departure must keep working in a build with no added features: a
+// member (or a flat-team admin) removing a membership is how an org sheds
+// members. Nothing pinned that before: a feature gate added to removeMember
+// would have silently killed it.
 //
-// Behavioral, with a recording proxy db (the sso-trust style): the unlicensed
-// departure path completes, the owner-block still holds (it is a domain rule,
-// not a license rule), voluntary leave never revokes the login, and the
-// POSITIVE CONTROL proves this harness would catch a license gate — the gated
-// sibling in the same file (changeMemberRole) does throw it here.
+// Behavioral, with a recording proxy db: the departure path completes with
+// the no-op team hooks a build without added features uses, the owner-block
+// still holds (a domain rule), voluntary leave never revokes the login, and
+// the POSITIVE CONTROL proves this harness would catch a refusal: team hooks
+// that refuse make removeMember fail.
 
 vi.hoisted(() => {
   process.env.SECRET_ENCRYPTION_KEY ??= "test-secret";
@@ -57,25 +56,36 @@ vi.mock("@onecli/db", () => {
 });
 
 import {
-  changeMemberRole,
   findDeletablePersonalWorkspaces,
-  listMembers,
   removeMember,
-} from "../ee/services/team-service";
-import { initEntitlementForTests } from "../lib/entitlements";
-import { enterpriseLicenseMessage } from "../lib/entitlements-guard";
+} from "../services/team-service";
+import { initTeamHooks, type TeamHooks } from "../providers/hooks/team-hooks";
+import { ServiceError } from "../services/errors";
+
+// The free service reaches the edition through the team hooks. The stand-in
+// ends nothing, the same as the default a build without private code uses,
+// so both test lanes walk the same path (on cloud a bare slot would refuse to
+// resolve). What the hosted build ends on removal is private code with its
+// own tests.
+const standInTeamHooks: TeamHooks = {
+  beforeAddingSeat: async () => {},
+  afterMemberJoined: async () => {},
+  membersWithManagedRoles: async () => [],
+  vaultMembers: async () => new Map(),
+  afterMemberRemoved: async () => "skipped",
+};
+initTeamHooks(standInTeamHooks);
 
 describe("org departure stays free (the deliberate escape)", () => {
   afterEach(() => {
-    initEntitlementForTests(null);
+    initTeamHooks(standInTeamHooks);
     store.role = "member";
     store.calls = [];
   });
 
-  it("unlicensed removeMember completes — never the license refusal", async () => {
-    initEntitlementForTests(false);
+  it("removeMember completes, never a refusal", async () => {
     // Voluntary-leave shape: revokeIdentity:false ⇒ "skipped" — the leaver
-    // keeps their own login, and Cognito is never consulted.
+    // keeps their own login, and the hosted sign-in is never consulted.
     await expect(
       removeMember("org-1", "user-2", { revokeIdentity: false }),
     ).resolves.toBe("skipped");
@@ -83,39 +93,35 @@ describe("org departure stays free (the deliberate escape)", () => {
     expect(store.calls).toContain("organizationMember.delete");
   });
 
-  it("the owner-block is a domain rule, alive with the flag off", async () => {
-    initEntitlementForTests(false);
+  it("the owner-block is a domain rule, alive without added features", async () => {
     store.role = "owner";
     await expect(removeMember("org-1", "user-2")).rejects.toThrow(
       "The organization owner cannot be removed",
     );
   });
 
-  it("unlicensed listMembers answers — the flat-team page's only data source", async () => {
-    // The /v1/org/members ROUTE is licensed (members_directory), so the free
-    // self-host team page reads through this service via the web action
-    // instead. Gating it (an easy confusion with its licensed sibling
-    // listMembersPage in the same file) would blank that page — this arm is
-    // what makes the documented free escape true rather than aspirational.
-    initEntitlementForTests(false);
-    await expect(listMembers("org-1")).resolves.toBeDefined();
-  });
-
-  it("unlicensed findDeletablePersonalWorkspaces answers — the leave dialog's warning", async () => {
+  it("findDeletablePersonalWorkspaces answers: the leave dialog's warning", async () => {
     // The dialog that tells a leaver which workspaces vanish with them; a
-    // license gate here would make voluntary leave silently lossy.
-    initEntitlementForTests(false);
+    // gate here would make voluntary leave silently lossy.
     await expect(
       findDeletablePersonalWorkspaces("org-1", "user-2"),
     ).resolves.toBeDefined();
   });
 
-  it("positive control: the gated sibling in the same file DOES refuse here", async () => {
-    // Proves this harness surfaces a license gate — so the passing arms above
-    // mean removeMember truly has none, not that the mock swallowed it.
-    initEntitlementForTests(false);
-    await expect(changeMemberRole("org-1", "user-2", "admin")).rejects.toThrow(
-      enterpriseLicenseMessage("rbac"),
+  it("positive control: team hooks that refuse DO fail removeMember here", async () => {
+    // Proves this harness surfaces a refusal, so the passing arms above mean
+    // removeMember truly has none, not that the mock swallowed it.
+    initTeamHooks({
+      ...standInTeamHooks,
+      afterMemberRemoved: async () => {
+        throw new ServiceError(
+          "FORBIDDEN",
+          "Not available on this deployment.",
+        );
+      },
+    });
+    await expect(removeMember("org-1", "user-2")).rejects.toThrow(
+      "Not available on this deployment.",
     );
   });
 });

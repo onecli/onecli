@@ -1,12 +1,11 @@
+import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { getApp } from "@onecli/api/apps/registry";
 import { describeScopes } from "@onecli/api/apps/missing-permissions";
-import { checkAppConfigExists } from "@/lib/actions/app-config";
-import { getReconnectPrefill } from "@/lib/actions/reconnect-prefill";
+import { checkAppConfigExists } from "@/lib/server/app-config";
 import { ConnectFlow } from "../_components/connect-flow";
 import { ConnectLayout } from "../_components/connect-layout";
 import { ConnectUpdated } from "../_components/connect-updated";
-import { LibraryGranted } from "../_components/library-granted";
 
 interface Props {
   params: Promise<{ provider: string }>;
@@ -18,11 +17,14 @@ interface Props {
      * distinct from `connectionId`, which means "re-authenticate". */
     connected?: string;
     agent_name?: string;
-    /** The agent the connect started from (its page, its chat, its connect
-     * link): the API switches the new account on for it. */
+    /** The agent the connect started from (its page, its connect link): the API switches the new account on for it. */
     agent_id?: string;
     workspaceId?: string;
     orgId?: string;
+    /** The organization whose settings hold this app's OAuth app, for a
+     * full-page connect (an agent's link). Only ever a link target: it does
+     * not make the connection an organization's. */
+    settingsOrg?: string;
     /** Space-joined scopes the user didn't grant (the OAuth callback's
      * success redirect, beside the `connectionId` a retry re-authenticates).
      * Resolved to the app's own permission names, so only scopes the app
@@ -30,6 +32,13 @@ interface Props {
     missing?: string;
   }>;
 }
+
+export const generateMetadata = async ({
+  params,
+}: Pick<Props, "params">): Promise<Metadata> => {
+  const app = getApp((await params).provider);
+  return { title: app ? `Connect ${app.name}` : "Connect an app" };
+};
 
 export default async function ConnectPage({ params, searchParams }: Props) {
   const { provider } = await params;
@@ -42,6 +51,7 @@ export default async function ConnectPage({ params, searchParams }: Props) {
     agent_id,
     workspaceId,
     orgId,
+    settingsOrg,
     missing,
   } = await searchParams;
 
@@ -57,21 +67,6 @@ export default async function ConnectPage({ params, searchParams }: Props) {
         variant="success"
       >
         <ConnectUpdated appName={app.name} />
-      </ConnectLayout>
-    );
-  }
-
-  // "Install GitHub for skills only": nothing was stored here; the popup
-  // hands the signed grant to the Skills page and closes.
-  if (provider === "github-app" && status === "library") {
-    return (
-      <ConnectLayout
-        appName={app.name}
-        appIcon={app.icon}
-        appDarkIcon={app.darkIcon}
-        variant="success"
-      >
-        <LibraryGranted />
       </ConnectLayout>
     );
   }
@@ -105,12 +100,6 @@ export default async function ConnectPage({ params, searchParams }: Props) {
       ? apiKeyMethod.fields
       : undefined;
 
-  // Reconnecting a database: start from what was typed last time.
-  const prefill =
-    connectionId && app.database
-      ? await getReconnectPrefill(provider, connectionId, orgId)
-      : null;
-
   return (
     <ConnectFlow
       app={{
@@ -142,12 +131,12 @@ export default async function ConnectPage({ params, searchParams }: Props) {
       status={status === "success" || status === "error" ? status : undefined}
       errorMessage={message}
       connectionId={connectionId}
-      prefill={prefill ?? undefined}
       connectedId={connected}
       agentName={agent_name}
       agentId={agent_id}
       workspaceId={workspaceId}
       orgId={orgId}
+      settingsOrgId={settingsOrg ?? orgId}
       missingPermissions={missingPermissions}
     />
   );

@@ -2,9 +2,12 @@ import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { isMissingSessionSecret } from "@onecli/api/lib/session-secret";
 import { getApiInternalUrl } from "@onecli/api/lib/env";
-import { IS_CLOUD, SECRET_ENCRYPTION_KEY } from "@/lib/env";
+import { isApiSurfacePath } from "@onecli/api/lib/api-surface";
+import { SECRET_ENCRYPTION_KEY } from "@/lib/env";
+import { localSignInPages, perRequestCsp } from "@private/request-policy";
 import { buildCsp, createCspNonce } from "@/lib/csp";
 import { WORKSPACE_PATH_RE, ORG_PATH_RE } from "@/lib/navigation";
+import { isGalleryEnabled } from "@/app/(dashboard)/design/_components/gallery-enabled";
 
 type SetupErrorCode = "missing-auth-secret" | "missing-encryption-key";
 
@@ -16,7 +19,7 @@ type SetupErrorCode = "missing-auth-secret" | "missing-encryption-key";
  * so "no Google credentials" describes most installs rather than a fault.
  */
 const getSetupError = (): SetupErrorCode | null => {
-  if (IS_CLOUD) return null;
+  if (!localSignInPages()) return null;
 
   // Nothing can sign a session. Reported here because otherwise the first
   // symptom is an unhandled error on every page: the identity layer refuses
@@ -37,12 +40,13 @@ const getSetupError = (): SetupErrorCode | null => {
  * The dashboard's own pages under `/auth/*`, which must KEEP the setup-error
  * redirect below: they render HTML, and the setup screen is exactly the right
  * answer on a misconfigured install. Everything else under `/auth/` (and all
- * of `/v1/`, `/gw/`) is API surface the dev server proxies to the api-server
+ * of `/v1/`, `/v2/`, `/gw/`) is API surface the dev server proxies to the api-server
  * and gateway (`next.config.js` rewrites) — this middleware runs BEFORE those
  * rewrites, and their callers expect JSON or better-auth's own responses, not
  * a 307 to an HTML page; the API reports its own configuration errors.
  *
- * A prefix here covers its subroutes (`/auth/login` covers `/auth/login/sso`).
+ * A prefix here covers its subroutes (`/auth/login` covers any
+ * `/auth/login/<page>`).
  * `proxy.test.ts` pins this list against the filesystem router, so a new
  * `/auth/<page>` cannot silently lose its setup gate.
  */
@@ -85,17 +89,17 @@ const SERVER_FUNCTION_HEADER = "next-action";
  * and forwards the non-page-load methods to the api itself, server-side,
  * over `API_INTERNAL_URL`. The browser never sees the hop: it posted to the
  * dashboard origin, and the api's response (set-cookie included) comes back
- * through the same connection. Self-host only: cloud's auth is Cognito and
+ * through the same connection. Self-host only: cloud's auth is the hosted sign-in and
  * has no better-auth endpoint to forward to.
  *
  * Only the exact page paths are forwarded, never their subroutes: a
- * subroute under a page (`/auth/login/sso`) is also a dashboard page, and
+ * subroute under a page (`/auth/login/<page>`) is also a dashboard page, and
  * the api's own `/auth/reset-password/<token>` is not a page at all (it is
  * routed to the api by `isProxiedApiPath` before this is consulted). Nor is
  * a server-function call, which the page itself answers.
  */
 const apiFormSubmitOnPagePath = (request: NextRequest): URL | null => {
-  if (IS_CLOUD || isPageLoad(request.method)) return null;
+  if (!localSignInPages() || isPageLoad(request.method)) return null;
   if (request.headers.has(SERVER_FUNCTION_HEADER)) return null;
   const { pathname } = request.nextUrl;
   if (!WEB_AUTH_PAGES.includes(pathname)) return null;
@@ -105,8 +109,10 @@ const apiFormSubmitOnPagePath = (request: NextRequest): URL | null => {
   return target;
 };
 
-const isProxiedApiPath = (pathname: string): boolean => {
-  if (pathname.startsWith("/v1/") || pathname.startsWith("/gw/")) return true;
+/** API surface the dev server proxies on (the api's version prefixes, `/gw`, and
+ *  `/auth/*` outside the dashboard's own pages). It skips the setup gate. */
+export const isProxiedApiPath = (pathname: string): boolean => {
+  if (isApiSurfacePath(pathname) || pathname.startsWith("/gw/")) return true;
   return pathname.startsWith("/auth/") && !isWebAuthPage(pathname);
 };
 
@@ -115,13 +121,25 @@ export const proxy = (request: NextRequest) => {
 
   // A local dashboard run against a remote deployment (`pnpm web:dev` sets
   // this) holds that deployment's database login, and a few pages read the
-  // database before any session exists (an invitation looked up by token).
+  // database before any session exists (a link looked up by its token).
   // A DNS-rebinding page names its own host while resolving to this
   // machine, so refuse every Host but the one the developer browses to.
   // Unset everywhere else: no effect on any deployed dashboard.
   const pinnedHost = process.env.WEB_DEV_PINNED_HOST;
   if (pinnedHost && request.headers.get("host") !== pinnedHost) {
     return new NextResponse("Unexpected Host", { status: 421 });
+  }
+
+  // The design gallery, switched off: a real 404 status. The page's own
+  // `notFound()` gives the not-found body but a 200 under the dashboard
+  // layout (measured: a pass-through layout there gives 404). Next sends
+  // the status with the first streamed chunk, before the page's not-found
+  // can change it (Next's streaming docs, "The HTTP contract").
+  if (
+    (pathname === "/design" || pathname.startsWith("/design/")) &&
+    !isGalleryEnabled()
+  ) {
+    return new NextResponse("Not Found", { status: 404 });
   }
 
   // First: a form submit on one of the dashboard's own page paths is api
@@ -187,7 +205,7 @@ export const proxy = (request: NextRequest) => {
   // components (the layout) for scripts Next does not own. Onprem keeps its
   // current no-CSP behavior; adding one there is a follow-up with its own
   // design (self-host origins are runtime-configured).
-  if (IS_CLOUD) {
+  if (perRequestCsp()) {
     const nonce = createCspNonce();
     const csp = buildCsp(nonce);
     requestHeaders.set("x-nonce", nonce);

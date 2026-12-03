@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { sessionPolicySchema } from "./policy";
+import { accessLimitSchema } from "./policy";
 
 // ── Attach-model grants request shapes (plans/project-attach-model.md §4.3) ──
 // A connection grant is either the uncustomized whole-app attach or an explicit
@@ -7,7 +7,7 @@ import { sessionPolicySchema } from "./policy";
 // laws live here for clean 422s; catalog membership and the plan gate are the
 // service's job.
 //
-// `resources` is the grant's session policy (the "Resources" restriction —
+// `resources` is the grant's access limit (the "Resources" restriction —
 // repositories/folders the injected credential may reach), tri-state:
 // ABSENT = preserve whatever the stack already carries (legacy clients and
 // tools-only dialog saves stay untouched), NULL = clear, OBJECT = set (the
@@ -21,7 +21,7 @@ export const connectionGrantSchema = z
   .discriminatedUnion("access", [
     z.object({
       access: z.literal("full"),
-      resources: sessionPolicySchema.nullish(),
+      resources: accessLimitSchema.nullish(),
     }),
     // The product-default attach (the attach toggles, the connecting agent's
     // grant): the server resolves it per provider (`defaultConnectionGrant`,
@@ -29,7 +29,7 @@ export const connectionGrantSchema = z
     // back.
     z.object({
       access: z.literal("default"),
-      resources: sessionPolicySchema.nullish(),
+      resources: accessLimitSchema.nullish(),
     }),
     z.object({
       access: z.literal("custom"),
@@ -44,7 +44,7 @@ export const connectionGrantSchema = z
       // "allow" here (the service's 422).
       otherReads: unlistedChoiceSchema.optional(),
       otherWrites: unlistedChoiceSchema.optional(),
-      resources: sessionPolicySchema.nullish(),
+      resources: accessLimitSchema.nullish(),
     }),
   ])
   .refine(

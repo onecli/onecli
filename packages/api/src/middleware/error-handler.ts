@@ -1,9 +1,8 @@
 import type { ErrorHandler } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { ServiceError, type ServiceErrorCode } from "../services/errors";
-import { ChannelProviderApiError } from "../services/channels/errors";
-import { channelProvider } from "../services/channels/registry";
 import { logger } from "../lib/logger";
+import { BUSY_MESSAGE, isTransactionTimeout } from "../lib/transaction-timeout";
 
 const STATUS_MAP = {
   NOT_FOUND: 404,
@@ -13,6 +12,7 @@ const STATUS_MAP = {
   FORBIDDEN: 403,
   GONE: 410,
   RATE_LIMITED: 429,
+  UNAVAILABLE: 503,
 } as const satisfies Record<ServiceErrorCode, ContentfulStatusCode>;
 
 const ERROR_TYPE_MAP: Record<ServiceErrorCode, string> = {
@@ -23,6 +23,7 @@ const ERROR_TYPE_MAP: Record<ServiceErrorCode, string> = {
   FORBIDDEN: "authentication_error",
   GONE: "invalid_request_error",
   RATE_LIMITED: "rate_limit_error",
+  UNAVAILABLE: "api_error",
 };
 
 const DOCS_URL = "https://onecli.sh/docs/api-reference";
@@ -46,24 +47,12 @@ export const errorHandler: ErrorHandler = (err, c) => {
       STATUS_MAP[err.code] ?? (500 as const),
     );
   }
-  // A channel provider's API refusal reaching here is a bad-input outcome the
-  // user can act on (an expired token, `managed_app_limit_reached`, …), not a
-  // server bug — surface the provider's own code as a 422 rather than a blank
-  // 500. The plan requires these codes reach the user verbatim. Branches on
-  // the neutral base class; the provider's display name comes from the
-  // registry, so nothing Slack-shaped is imported here.
-  if (err instanceof ChannelProviderApiError) {
-    return c.json(
-      {
-        error: {
-          message: `${channelProvider(err.providerId).displayName} rejected the request (${err.code}).`,
-          type: "validation_error",
-        },
-      },
-      422,
-    );
-  }
   logger.error({ err }, "unhandled api error");
+  // A write that waited too long for another write changed nothing: the
+  // caller may send it again. The log line above keeps the real error.
+  if (isTransactionTimeout(err)) {
+    return c.json({ error: { message: BUSY_MESSAGE, type: "api_error" } }, 503);
+  }
   return c.json(
     {
       error: {

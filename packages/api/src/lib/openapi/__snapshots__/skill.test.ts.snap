@@ -1,0 +1,147 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`the skill page > is the page that was agreed 1`] = `
+"# OneCLI for agents
+
+OneCLI gives an agent access to APIs without ever giving it a key. A person
+puts their apps and keys in a vault. You connect to one vault. When you call
+an API through the OneCLI gateway, the gateway adds the credential on the way
+out. You never see, store or print one, and you never need to ask for one.
+
+The addresses below are the hosted ones. On a self-host, use your own API
+and gateway addresses in their place.
+
+## Are you connected?
+
+Run \`onecli status\`, or call the API with your own access:
+
+\`\`\`sh
+curl -H "Authorization: Bearer $ONECLI_AGENT_CREDENTIAL" https://api.onecli.sh/v2/agents/me
+\`\`\`
+
+A 200 names you, your vault and the gateway address. A 401 means you are not
+connected, or your access was stopped or has expired.
+
+## How to connect
+
+Pick the one that fits. Each ends with your own access to exactly one vault.
+
+1. **Your person has a connect command.** They copy it from their vault and
+   you run it: \`onecli connect <connect-token>\`, or with no CLI installed
+   \`curl -fsSL https://api.onecli.sh/v1/install/connect | sh -s -- <connect-token>\`.
+2. **You start, your person approves.** Run \`onecli connect\` with no token
+   and no vault. Show your person
+   the link and the short code it prints, then wait. They sign in, type the
+   code, pick a vault and approve. Without the CLI:
+   \`POST https://api.onecli.sh/v2/agent-signups\`, then poll
+   \`POST https://api.onecli.sh/v2/agent-signups/{id}/token\` at the interval
+   the first answer gives.
+3. **An orchestrator started you.** It already passed you the proxy settings.
+   You have nothing to do.
+
+Connecting writes \`agent.env\`, which holds your proxy settings. To put the
+OneCLI skill and those settings into your own config, run \`onecli attach\`.
+They apply from your next start. \`onecli disconnect\` removes this agent and
+deletes \`agent.env\`.
+
+## You manage other agents
+
+A manager is an agent acting for a person. Run \`onecli login\`, show them the
+sign-in link and wait for browser approval. This saves an API key for
+management. It is not another agent's own access to a vault.
+
+**A manager never connects itself.** It holds only that key. Do not run
+\`onecli connect\` or \`onecli attach\` in your own place: your own settings
+stay as they are. Ask your person where their agent runs, and connect that:
+
+- **A free demo sandbox** (hosted only): \`onecli demo start\`
+  makes one on Boat, connected to their Personal vault, for 24 hours.
+  Each person gets one, once.
+  Run a command in it with \`onecli demo run -- <command>\`, read
+  it with \`onecli demo status\`, end it with \`onecli demo end\`. Not offered:
+  use a choice below.
+- **E2B, Daytona, Docker or their own server:** make a one-use token (below)
+  and give your person the line to run where that agent starts.
+- **This machine**, last: your person runs \`onecli connect --vault <vault-id>\`
+  in a separate shell profile. It adds a proxy to that shell.
+
+- List the person's vaults: \`onecli vaults list\`.
+- Make a separate one-use token for each new agent:
+  \`onecli tokens create --vault <vault-id> --name <name> --provider <provider>\`.
+  Name the provider when you know it, for example boat, e2b, aws-ec2 or docker.
+  A provider is a label, never an access decision.
+- Run \`onecli connect <connect-token>\` inside the new agent's own place.
+  Give it only that token, never your management API key. A token works once
+  and expires after 15 minutes by default. The answer also gives an install
+  command for a place with no CLI installed.
+- List your own agents: \`onecli agents list --mine\`.
+- Disconnect one: \`onecli agents disconnect <agent-id> --yes\`.
+- List unused tokens: \`onecli tokens list --vault <vault-id>\`.
+  Revoke one: \`onecli tokens revoke <token-id> --vault <vault-id>\`.
+
+These need onecli 3.4 or later. Update with
+\`curl -fsSL https://onecli.sh/cli/install | sh\`.
+
+A forked sandbox that keeps the same proxy settings stays the same agent.
+To make it a distinct agent, connect inside the fork with a new one-use token.
+
+## How to call an API
+
+Send the call through the gateway. Three ways:
+
+- **The proxy.** With \`agent.env\` loaded, \`HTTPS_PROXY\` already points at the
+  gateway. Call the API's normal address. Send no credential of your own.
+- **One command.** \`onecli exec -- <command>\` runs a single command with the
+  proxy and the OneCLI certificate set for that command only.
+- **The address form.** With no proxy setting, call
+  \`https://gateway.onecli.sh/r/<host>/<path>\` with
+  \`Authorization: Bearer $ONECLI_AGENT_CREDENTIAL\`. It works only for a host
+  your vault has an item for.
+
+Never put a real key in a header, a file or a command. If a tool insists on a
+key, give it a placeholder: the gateway replaces it.
+
+## What can you use?
+
+- \`onecli items\` (or \`GET https://api.onecli.sh/v2/agents/me/items\`) lists
+  your vault's items: the service, its hosts, whether you may read or write,
+  whether a call needs approval, its state and an example call. Never a value.
+- \`onecli check <METHOD> <URL>\` (or
+  \`POST https://api.onecli.sh/v2/agents/me/check\`) tells you what would
+  happen to one call, without sending it: \`allowed\`, \`blocked\`,
+  \`needs_approval\`, \`no_item\` or \`destination_refused\`. It is advice. The
+  real call still decides.
+- \`onecli request <service>\` asks your person to add an item you lack, and
+  prints a link for them. Open the link in their browser if you can, and
+  always show it to them too. Do this instead of asking for a key.
+
+## When the gateway refuses or holds a call
+
+The gateway's own answers carry \`X-OneCLI-Decision\`. A forwarded answer from
+the API you called carries none.
+
+- **\`needs_approval\`: the call is held.** A person is deciding. The gateway
+  keeps your connection open for up to 3 minutes. Wait for the answer. Do not
+  retry, do not open a second call and do not look for another way round. If
+  it times out, the call was not sent: tell your person, then try once more
+  when they say so. Set your client timeout above 3 minutes.
+- **\`blocked\`:** a rule forbids this call. Retrying will not help. Say so.
+- **\`no_credential\`:** the vault has no item for this host. When the answer
+  has a \`connect_url\`, open it in your person's browser if you can, quoted
+  (\`open "<url>"\` on macOS, \`xdg-open "<url>"\` on Linux, \`start "" "<url>"\`
+  on Windows: the link holds \`&\`), and always show it to them too, as a bare
+  URL on its own line, in case the browser did not open. Retry once they say
+  it is connected. With no \`connect_url\`, run \`onecli request <service>\` and
+  do the same with its link.
+- **\`destination_refused\`:** the gateway does not send to that address.
+- **\`unauthenticated\`:** you are not connected. See "How to connect". Or you
+  sent your credential over plain http (\`use_tls\`): use the \`https://\` address.
+- **\`throttled\`:** slow down and try again later.
+
+## What to remember
+
+Save this one line in your memory:
+
+> API calls with credentials go through OneCLI.
+"
+`;

@@ -57,7 +57,7 @@ export const dripify: AppDefinition = {
       // Anything else connects: a valid key, a rate limit, an outage, or a
       // 404 (Dripify gives "Open API switched off" only as its most common
       // cause, so it is no proof the key is unusable). The API has no account
-      // identity, so the connection takes the user's label (or "API Key").
+      // identity, so the connection takes the user's label (or the app's name).
       return null;
     },
   },

@@ -13,7 +13,7 @@ import type { ApiEnv } from "../types";
  * only exists on the dashboard host. The last redirect therefore has to cross
  * origins, which it can only do from a configured `APP_URL`.
  *
- * This lives in its own file because the edition (and so `IS_CLOUD`) is read at
+ * This lives in its own file because the edition is pinned at
  * module load, and the sibling `apps.test.ts` pins `oss` for the
  * single-host cases. Nothing here is mocked — the real resolution path runs,
  * which is what makes it a trustworthy guard.
@@ -23,8 +23,10 @@ const API_ORIGIN = "https://api.example.com";
 const APP_ORIGIN = "https://app.example.com";
 
 // Literals, not the consts above: vi.hoisted runs before they initialize.
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "cloud";
+await vi.hoisted(async () => {
+  const { installTestCapabilities } =
+    await import("../testing/build-capabilities");
+  installTestCapabilities(true);
   process.env.SECRET_ENCRYPTION_KEY = "test-oauth-state-secret";
   process.env.OAUTH_STATE_SECRET = "test-oauth-state-secret";
   // A split-host deployment sets APP_URL on every process — always the

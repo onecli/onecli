@@ -1,6 +1,6 @@
 /**
  * The one `/app-connect/<provider>` OAuth popup opener every connect surface
- * shares (connections tabs, app detail, the chat's connect card) — the
+ * shares (connections tabs, app detail, an agent's Apps section) — the
  * geometry, feature string, and window naming stay identical so popups
  * dedupe against each other instead of stacking.
  *
@@ -37,11 +37,11 @@ export const connectPopupHeight = (
 /** GitHub's install and settings pages are desktop layouts (~1024px wide):
  * every popup that lands on them uses this, so none are cut off. Still
  * clamped to the screen by `openCenteredPopup`. */
-export const GITHUB_POPUP = { height: 820, width: 1024 } as const;
+const GITHUB_POPUP = { height: 820, width: 1024 } as const;
 
 /** A centered popup with the connect popup's geometry, for any URL (e.g. a
  * GitHub settings page). `null` = a blocker ate it. */
-export const openCenteredPopup = (
+const openCenteredPopup = (
   url: string,
   name: string,
   height = 700,

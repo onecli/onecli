@@ -12,7 +12,7 @@ approval = { path = "../approval" }
 ca = { path = "../ca" }
 cache = { path = "../cache" }
 context = { path = "../context" }
-ee = { path = "../ee/ee" }
+crypto = { path = "../crypto" }
 policy = { path = "../policy" }
 policy-engine = { path = "../policy-engine" }
 proxy = { path = "../proxy" }

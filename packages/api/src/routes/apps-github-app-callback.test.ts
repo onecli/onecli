@@ -2,6 +2,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Hono } from "hono";
 import type { ApiEnv } from "../types";
+import { ciphertextOwner } from "../lib/ciphertext-owners";
 
 /**
  * The GitHub App connect, end to end through the real routes and the real
@@ -12,17 +13,29 @@ import type { ApiEnv } from "../types";
  * return connects only an installation the user can access, and only in the
  * browser that ran `/authorize`.
  *
- * Onprem-pinned in its own file: the edition is read at module load.
+ * Its own file selects the local sign-in answers before loading the routes.
  */
 
-const WORKSPACE_KEY = "oc_test-workspace-key";
-
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+const keys = await vi.hoisted(async () => {
+  const { installTestCapabilities } =
+    await import("../testing/build-capabilities");
+  installTestCapabilities(false);
   process.env.SECRET_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
   process.env.OAUTH_STATE_SECRET = "test-oauth-state-secret";
   delete process.env.API_URL;
+  // A key is found by its hash, and a hash needs the pepper. A test
+  // value, in parts so the file holds no key-shaped literal.
+  process.env.CREDENTIAL_PEPPER_SECRET = [
+    "unit-credential-pepper",
+    "0123456789abcdef",
+  ].join("-");
+  // Made here, so the database stand-in below can read it: it is built
+  // before the rest of this file runs.
+  const { oldKeyToken } = await import("../testing/old-key");
+  return { workspace: oldKeyToken("e4") };
 });
+
+const WORKSPACE_KEY = keys.workspace;
 
 const PLATFORM_APP_ID = "1000";
 const CALLBACK = "/v1/apps/github-app/callback";
@@ -51,61 +64,79 @@ const granted = vi.hoisted(
   () => [] as { connectionId: string; agentId: string | undefined }[],
 );
 
-vi.mock("@onecli/db", () => ({
-  Prisma: { TransactionIsolationLevel: { ReadCommitted: "ReadCommitted" } },
-  db: {
-    $transaction: async <T>(run: (tx: unknown) => Promise<T>) =>
-      run({
-        $queryRaw: async () => [{ locked: 1 }],
-        workspace: { findFirst: async () => ({ id: "ws-1" }) },
-        appConnection: {
-          findFirst: async () => ({
-            credentials: await (await import("../providers"))
-              .getCrypto()
-              .encrypt(
-                JSON.stringify({
-                  type: "github_app",
-                  app_id: storedIdentity.appId,
-                  installation_id: storedIdentity.installationId,
-                  private_key: privateKey,
-                }),
-              ),
-          }),
+vi.mock("@onecli/db", async () => {
+  const { mockedOldKeys } = await import("../testing/old-key-mock");
+  return {
+    Prisma: { TransactionIsolationLevel: { ReadCommitted: "ReadCommitted" } },
+    db: {
+      // The key's row holds its hash. The real sign-in code finds it.
+      managingKey: mockedOldKeys([
+        {
+          key: keys.workspace,
+          userId: "user-1",
+          organizationId: "org-1",
+          workspaceId: "ws-1",
         },
-      }),
-    apiKey: {
-      findUnique: async ({ where }: { where: { key: string } }) =>
-        where.key === WORKSPACE_KEY
-          ? { userId: "user-1", workspaceId: "ws-1" }
-          : null,
+      ]),
+      $transaction: async <T>(run: (tx: unknown) => Promise<T>) =>
+        run({
+          $queryRaw: async () => [{ locked: 1 }],
+          workspace: {
+            findFirst: async () => ({ id: "ws-1" }),
+            findUnique: async () => ({ organizationId: "org-1" }),
+          },
+          appConnection: {
+            findFirst: async () => ({
+              id: "conn-old",
+              workspaceId: "ws-1",
+              organizationId: null,
+              credentials: await (await import("../providers"))
+                .getCrypto()
+                .encrypt(
+                  JSON.stringify({
+                    type: "github_app",
+                    app_id: storedIdentity.appId,
+                    installation_id: storedIdentity.installationId,
+                    private_key: privateKey,
+                  }),
+                  // The row and organization the mocked lookups below name.
+                  ciphertextOwner("appConnection", "org-1", "conn-old"),
+                ),
+            }),
+          },
+        }),
+      // The key's person is an active member of its organization.
+      organizationMember: {
+        findFirst: async () => ({ userId: "user-1" }),
+      },
+      workspace: {
+        findUnique: async () => ({ id: "ws-1", organizationId: "org-1" }),
+        findFirst: async () => ({ id: "ws-1", organizationId: "org-1" }),
+      },
+      user: {
+        findUnique: async () => ({ email: "admin@example.com" }),
+      },
+      // A vault with no access record: the connect writes no default
+      // permission (`appDefaultFor`). The default has its own pg tests.
+      accessProfileVault: { findUnique: async () => null },
+      // The connecting-agent fence's lookup: only "agent-1" is ws-1's.
+      agent: {
+        findFirst: async ({
+          where,
+        }: {
+          where: { id: string; workspaceId: string };
+        }) =>
+          where.id === "agent-1" && where.workspaceId === "ws-1"
+            ? { id: "agent-1" }
+            : null,
+      },
     },
-    workspace: {
-      findUnique: async () => ({ id: "ws-1", organizationId: "org-1" }),
-      findFirst: async () => ({ id: "ws-1" }),
-    },
-    user: {
-      findUnique: async () => ({ email: "admin@example.com" }),
-    },
-    // The connecting-agent fence's lookup: only "agent-1" is ws-1's.
-    agent: {
-      findFirst: async ({
-        where,
-      }: {
-        where: { id: string; workspaceId: string };
-      }) =>
-        where.id === "agent-1" && where.workspaceId === "ws-1"
-          ? { id: "agent-1" }
-          : null,
-    },
-  },
-}));
+  };
+});
 
-vi.mock("../services/home-sync-service", () => ({
-  bumpHomeForScope: async () => {},
-}));
-
-vi.mock("../services/workspace-access-check", () => ({
-  canAccessWorkspaceAsUser: async () => true,
+vi.mock("../providers/access-check", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../providers/access-check")>()),
+  canUseVault: async () => true,
 }));
 
 vi.mock("../apps/resolve-credentials", () => ({
@@ -149,8 +180,7 @@ vi.mock("../services/agent-connect-grant-service", async (importOriginal) => ({
 }));
 
 vi.mock("../lib/gateway-invalidate", () => ({
-  invalidateGatewayCache: () => undefined,
-  invalidateGatewayCacheForAccount: () => undefined,
+  flushGatewayCache: async () => undefined,
 }));
 
 import { createApiApp } from "../app";

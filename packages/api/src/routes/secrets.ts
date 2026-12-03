@@ -1,10 +1,10 @@
 import { Hono } from "hono";
 import type { ApiEnv } from "../types";
 import { authMiddleware, requireWorkspaceId } from "../middleware/auth";
-import { invalidateGatewayCache } from "../lib/gateway-invalidate";
 import {
   listSecrets,
   createSecret,
+  isRotation,
   updateSecret,
   deleteSecret,
 } from "../services/secret-service";
@@ -71,7 +71,7 @@ export const secretRoutes = () => {
         },
       }),
     );
-    invalidateGatewayCache(c.req.raw);
+    // The audited write has flushed this vault at the gateway already.
     return c.json(secret, 201);
   });
 
@@ -104,12 +104,33 @@ export const secretRoutes = () => {
       );
     }
 
-    await updateSecret(
-      { workspaceId: requireWorkspaceId(auth) },
-      secretId,
-      parsed.data,
+    const workspaceId = requireWorkspaceId(auth);
+    await withAudit(
+      () =>
+        updateSecret({ workspaceId }, secretId, parsed.data, {
+          userId: auth.userId,
+        }),
+      () => ({
+        workspaceId,
+        userId: auth.userId,
+        userEmail: auth.userEmail,
+        // A new value is a rotation.
+        action: isRotation(parsed.data)
+          ? AUDIT_ACTIONS.ROTATE
+          : AUDIT_ACTIONS.UPDATE,
+        service: AUDIT_SERVICES.SECRET,
+        source: AUDIT_SOURCE.API,
+        // Ids only, never the value. The plain-http setting as a bare
+        // boolean, and only when this write changed it.
+        metadata: {
+          secretId,
+          ...(parsed.data.allowPlainHttp !== undefined && {
+            allowPlainHttp: parsed.data.allowPlainHttp,
+          }),
+        },
+      }),
     );
-    invalidateGatewayCache(c.req.raw);
+    // The audited write has flushed this vault at the gateway already.
     return c.json({ success: true });
   });
 
@@ -117,8 +138,21 @@ export const secretRoutes = () => {
   app.delete("/:secretId", async (c) => {
     const auth = c.get("auth");
     const secretId = c.req.param("secretId");
-    await deleteSecret({ workspaceId: requireWorkspaceId(auth) }, secretId);
-    invalidateGatewayCache(c.req.raw);
+    const workspaceId = requireWorkspaceId(auth);
+    await withAudit(
+      () => deleteSecret({ workspaceId }, secretId),
+      () => ({
+        workspaceId,
+        userId: auth.userId,
+        userEmail: auth.userEmail,
+        action: AUDIT_ACTIONS.DELETE,
+        service: AUDIT_SERVICES.SECRET,
+        source: AUDIT_SOURCE.API,
+        // The id only, never the name or the value.
+        metadata: { secretId },
+      }),
+    );
+    // The audited write has flushed this vault at the gateway already.
     return c.body(null, 204);
   });
 

@@ -28,8 +28,8 @@ export const isOAuthClientGroupId = (id: string): id is OAuthClientGroupId =>
 export const oauthClientGroupName = (group: OAuthClientGroupId): string =>
   GROUP_NAMES[group];
 
-/** Member app ids of a group, in registry order. */
-export const groupMembers = (group: OAuthClientGroupId): string[] =>
+/** The apps one vendor OAuth client serves, in registry order. */
+export const vendorApps = (group: OAuthClientGroupId): string[] =>
   getApps()
     .filter((a) => a.configurable?.group === group)
     .map((a) => a.id);
@@ -61,7 +61,7 @@ export const configKeysFor = (app: AppDefinition): string[] => {
  * else the key itself (an app id).
  */
 export const providersForConfigKey = (key: string): string[] =>
-  isOAuthClientGroupId(key) ? groupMembers(key) : [key];
+  isOAuthClientGroupId(key) ? vendorApps(key) : [key];
 
 /**
  * Expand a list of AppConfig `provider` keys to app ids (group keys become
@@ -126,7 +126,7 @@ export const authorizeScopesFor = (
   if (configKey !== "atlassian") return own;
   return [
     ...new Set(
-      groupMembers("atlassian").flatMap((id) => {
+      vendorApps("atlassian").flatMap((id) => {
         const method = getApp(id)?.connectionMethod;
         return method?.type === "oauth" ? (method.defaultScopes ?? []) : [];
       }),
@@ -186,7 +186,7 @@ export const GOOGLE_ENABLE_APIS_URL =
 
 /** "One Google client for all Google apps (Gmail, Drive, Calendar +15 more)". */
 const vendorClientSummary = (group: OAuthClientGroupId): string => {
-  const names = groupMembers(group)
+  const names = vendorApps(group)
     .map((id) => getApp(id)?.name)
     .filter((n): n is string => !!n);
   const more = names.length > 3 ? ` +${names.length - 3} more` : "";

@@ -1,11 +1,13 @@
 // Pending-approval value picker — list and resolve held requests through the
 // gateway. Like the 1Password client, these hit the gateway directly (different
 // base URL + auth) rather than the typed JSON API, so they use
-// getGatewayApiUrl() + getGatewayFetchOptions() (edition-aware: Cognito Bearer +
-// X-Workspace-Id in cloud, cookie credentials in OSS).
+// getGatewayApiUrl() + getGatewayFetchOptions() (edition-aware: the hosted
+// sign-in's Bearer + X-Workspace-Id in cloud, cookie credentials in OSS).
 import type { CellOp } from "@onecli/api/lib/record-change";
+import { offersAlwaysAllow as offersAlwaysAllowShared } from "@onecli/api/lib/always-allow";
 import { getGatewayApiUrl } from "@/hooks/use-vault-status";
 import { getGatewayFetchOptions } from "@/lib/gateway-auth";
+import { apiPost } from "@/lib/api/client";
 
 export interface ApprovalDetail {
   label: string;
@@ -54,7 +56,7 @@ export interface ApprovalBulkField {
   label: string;
 }
 
-/** What a change does to one field (shared with Slack's card). */
+/** What a change does to one field. */
 export type ApprovalCellOp = CellOp;
 
 export interface ApprovalBulkRow {
@@ -123,13 +125,13 @@ export interface PendingApproval {
   rawBody?: ApprovalRawBody;
   /** Catalog app id this request is for (e.g. `salesforce`), for its logo. */
   app?: string;
+  /** The connection grant's catalog tool the request hit, when a grant row
+   *  that asks for it is what held the request: the permission Always allow
+   *  flips to allowed. Absent = nothing to flip, no Always allow. */
+  grantTool?: { connectionId: string; toolId: string } | null;
   /** The agent's claim that this request is one of a task's several, so
    *  cards can group them. Grouping only: it grants nothing. */
   batch?: ApprovalBatch;
-  /** "Approve similar", when the gateway offers it for this request (a
-   *  documented update of one record): what it would also allow, and its
-   *  bounds. */
-  similar?: ApprovalSimilar | null;
   agent: PendingApprovalAgent;
   /** RFC 3339 timestamp. */
   createdAt: string;
@@ -139,15 +141,25 @@ export interface PendingApproval {
 
 export type ApprovalDecisionInput = "approve" | "deny";
 
-/** The gateway's "Approve similar" offer on one held request. */
-export interface ApprovalSimilar {
-  /** What it covers, e.g. "Attio updates to companies". */
-  label: string;
-  /** How long the window stays open. */
-  windowMinutes: number;
-  /** How many requests the window lets through before the next one asks. */
-  maxRequests: number;
-}
+/** Whether "Always allow" may be offered for these requests: each names a
+ *  grant tool to flip and none reaches another person
+ *  (`@onecli/api/lib/always-allow`, the same classifier the API's write path
+ *  uses). Who may change permissions is checked
+ *  separately. */
+export const offersAlwaysAllow = (
+  approvals: readonly Pick<
+    PendingApproval,
+    "method" | "path" | "summary" | "grantTool"
+  >[],
+): boolean =>
+  offersAlwaysAllowShared(
+    approvals.map((a) => ({
+      method: a.method,
+      path: a.path,
+      title: a.summary?.action ?? null,
+      grantTool: a.grantTool ?? null,
+    })),
+  );
 
 /** How a decision landed: delivered, or the approval was already gone
  * (expired, decided elsewhere, withdrawn when the agent stopped waiting, or
@@ -159,7 +171,7 @@ export type DecisionOutcome = "delivered" | "already_settled";
  *  deadline ("expired"). Otherwise it is "unknown" until the API's record
  *  says how it ended: another surface's decision, or "cancelled" when the
  *  agent stopped waiting and no one decided it. */
-export type SettledOutcome =
+type SettledOutcome =
   | "approved"
   | "denied"
   | "unknown"
@@ -213,18 +225,33 @@ export const listPending = (opts?: {
 export const decide = async (
   id: string,
   decision: ApprovalDecisionInput,
-  /** `similar`: approve this and the agent's similar updates for a while. */
-  scope?: "similar",
 ): Promise<DecisionOutcome> => {
   const { headers, credentials } = await getGatewayFetchOptions();
   const resp = await fetch(`${base()}/${encodeURIComponent(id)}/decision`, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...headers },
     credentials,
-    body: JSON.stringify({ decision, ...(scope && { scope }) }),
+    body: JSON.stringify({ decision }),
   });
   if (resp.ok) return "delivered";
   if (resp.status === 410 || resp.status === 404) return "already_settled";
   const data = (await resp.json().catch(() => ({}))) as { error?: string };
   throw new Error(data.error ?? `Request failed (${resp.status})`);
 };
+
+/** What "Always allow" did: the requests it released, the ones already
+ *  gone, and the ones the gateway couldn't take (still pending). */
+export interface AlwaysAllowResult {
+  decided: string[];
+  alreadySettled: string[];
+  failed: string[];
+}
+
+/**
+ * "Always allow": approve these held requests and move each one's grant tool
+ * to "allowed". The API re-checks what changes against the grant; a refusal
+ * (422 not offered, 403 not an admin) throws an `ApiError` with the
+ * server's words.
+ */
+export const alwaysAllow = (ids: string[]): Promise<AlwaysAllowResult> =>
+  apiPost<AlwaysAllowResult>("/v1/policy/always-allow", { approvalIds: ids });

@@ -12,14 +12,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  *     (409), before anything is destroyed;
  *   - leaves run before deletes, so a license-freeze on delete cannot fire
  *     after a sibling org is already gone;
- *   - rows the user AUTHORED in an org that outlives them (invitations sent,
- *     provisions minted — both RESTRICT FKs) pass to that org's owner, so a
- *     departed admin's open invitations and pending placeholders survive
- *     and the user row can go;
+ *   - offers to join (invitations, a RESTRICT FK) the user sent in an org
+ *     that outlives them pass to that org's owner, so a departed admin's
+ *     open invitations survive and the user row can go;
  *   - the policy rules naming only this user go in the same transaction,
  *     before the user row (their identities cascade, and an identity-less
- *     rule applies to everyone), and those orgs' gateway caches are flushed;
- *   - the user's remaining API keys are flushed from the gateway cache.
+ *     rule applies to everyone), and those orgs' gateway caches are flushed
+ *     after that transaction commits.
  */
 
 const state = vi.hoisted(() => ({
@@ -33,17 +32,16 @@ const state = vi.hoisted(() => ({
     };
   }[],
   personal: {} as Record<string, { id: string; name: string | null }[]>,
-  /** Orgs where the user still authored invitations / provisions. */
+  /** Orgs where the user still has invitations they sent. */
   authoredIn: [] as string[],
   /** Owner found per org for the reassignment (null = broken org). */
   ownerOf: {} as Record<string, string | null>,
-  userKeys: [] as string[],
   /** Orgs whose rules named only this user (`dropPrincipalFromPolicyInTx`). */
   policyOrgs: [] as string[],
   calls: [] as string[],
   deleteOrgError: null as Error | null,
-  flushedOrgs: [] as string[],
-  flushedKeys: [] as string[],
+  /** Each flush: its scope, and whether the user row was already gone. */
+  flushed: [] as { scope: unknown; userDeleted: boolean }[],
 }));
 
 vi.mock("../lib/logger", () => ({
@@ -52,12 +50,14 @@ vi.mock("../lib/logger", () => ({
   },
 }));
 vi.mock("../lib/gateway-invalidate", () => ({
-  invalidateGatewayCacheForOrg: (orgId: string) =>
-    state.flushedOrgs.push(orgId),
-  invalidateGatewayCacheForKeys: (keys: string[]) =>
-    state.flushedKeys.push(...keys),
+  flushGatewayCache: async (scope: unknown) => {
+    state.flushed.push({
+      scope,
+      userDeleted: state.calls.includes("user.delete"),
+    });
+  },
 }));
-vi.mock("../ee/services/team-service", () => ({
+vi.mock("./team-service", () => ({
   findDeletablePersonalWorkspaces: async (orgId: string) =>
     (state.personal[orgId] ?? []).map((w) => ({ ...w, channelApps: [] })),
   removeMember: async (
@@ -71,7 +71,7 @@ vi.mock("../ee/services/team-service", () => ({
     return "skipped";
   },
 }));
-vi.mock("../ee/services/organization-service", () => ({
+vi.mock("./organization-lifecycle", () => ({
   deleteOrganization: async (orgId: string) => {
     if (state.deleteOrgError) throw state.deleteOrgError;
     state.calls.push(`delete:${orgId}`);
@@ -116,11 +116,6 @@ vi.mock("@onecli/db", () => {
     };
   const tx = {
     user: { delete: recorded("user.delete") },
-    apiKey: {
-      findMany: async () => state.userKeys.map((key) => ({ key })),
-      deleteMany: recorded("apiKey.deleteMany"),
-    },
-    userProvision: { deleteMany: dropAuthored("userProvision.deleteMany") },
     onboardingSurvey: { deleteMany: recorded("onboardingSurvey.deleteMany") },
     auditLog: { deleteMany: recorded("auditLog.deleteMany") },
   };
@@ -129,21 +124,12 @@ vi.mock("@onecli/db", () => {
       ...tx,
       organizationMember: {
         findMany: async () => state.memberships,
-        findFirst: async ({ where }: { where: { organizationId: string } }) => {
-          const owner = state.ownerOf[where.organizationId];
-          return owner ? { userId: owner } : null;
-        },
       },
       workspace: { updateMany: recorded("workspace.orphan") },
       invitation: {
         findMany: authored,
         updateMany: reassign("invitation.reassign"),
         deleteMany: dropAuthored("invitation.deleteMany"),
-      },
-      userProvision: {
-        findMany: authored,
-        updateMany: reassign("userProvision.reassign"),
-        deleteMany: dropAuthored("userProvision.deleteMany"),
       },
       $transaction: async (
         arg: Promise<unknown>[] | ((client: typeof tx) => Promise<unknown>),
@@ -154,6 +140,15 @@ vi.mock("@onecli/db", () => {
 
 const { deleteAccount, planAccountDeletion } =
   await import("./account-deletion-service");
+const { initAccessCheck } = await import("../providers/access-check");
+const { fixedAccessCheck } = await import("../testing/fixed-access-check");
+
+// Who inherits a leaving person's rows is the access check's answer.
+initAccessCheck({
+  ...fixedAccessCheck("owner"),
+  anotherOwnerOf: async (_userId, organizationId) =>
+    state.ownerOf[organizationId] ?? null,
+});
 
 const USER = { userId: "u1", userEmail: "u@example.test" };
 
@@ -174,8 +169,6 @@ const org = (
 
 const USER_ROW_TEARDOWN = [
   "workspace.orphan",
-  "apiKey.deleteMany",
-  "userProvision.deleteMany",
   "onboardingSurvey.deleteMany",
   "auditLog.deleteMany",
   "policy.drop:user:u1",
@@ -188,12 +181,10 @@ describe("account deletion with organizations", () => {
     state.personal = {};
     state.authoredIn = [];
     state.ownerOf = {};
-    state.userKeys = [];
     state.policyOrgs = [];
     state.calls = [];
     state.deleteOrgError = null;
-    state.flushedOrgs = [];
-    state.flushedKeys = [];
+    state.flushed = [];
   });
 
   it("plans delete / leave / blocked per organization", async () => {
@@ -224,8 +215,11 @@ describe("account deletion with organizations", () => {
       "delete:solo",
       ...USER_ROW_TEARDOWN,
     ]);
-    // The departed org's gateway cache is flushed even without an audit row.
-    expect(state.flushedOrgs).toEqual(["shared"]);
+    // The departed org's gateway cache is flushed even without an audit row,
+    // once the member is out and before the user row goes.
+    expect(state.flushed).toEqual([
+      { scope: { organizationId: "shared" }, userDeleted: false },
+    ]);
   });
 
   it("refuses with 409 when the user owns an org with other members, touching nothing", async () => {
@@ -243,6 +237,8 @@ describe("account deletion with organizations", () => {
     state.deleteOrgError = new Error("license freeze");
     await expect(deleteAccount(USER)).rejects.toThrow("license freeze");
     expect(state.calls).not.toContain("user.delete");
+    // Nothing committed, nothing flushed.
+    expect(state.flushed).toEqual([]);
   });
 
   it("still deletes an account with no organizations at all", async () => {
@@ -250,7 +246,7 @@ describe("account deletion with organizations", () => {
     expect(state.calls).toEqual(USER_ROW_TEARDOWN);
   });
 
-  it("hands invitations and provisions the user authored to the surviving org's owner", async () => {
+  it("hands invitations the user sent to the surviving org's owner", async () => {
     state.memberships = [org("shared", "admin", 3)];
     state.authoredIn = ["shared"];
     state.ownerOf = { shared: "boss" };
@@ -259,7 +255,6 @@ describe("account deletion with organizations", () => {
       "leave:shared:keep-login",
       "workspace.orphan",
       "invitation.reassign:shared->boss",
-      "userProvision.reassign:shared->boss",
       ...USER_ROW_TEARDOWN.slice(1),
     ]);
   });
@@ -270,20 +265,16 @@ describe("account deletion with organizations", () => {
     state.ownerOf = { shared: null };
     await deleteAccount(USER);
     expect(state.calls).toContain("invitation.deleteMany:shared");
-    expect(state.calls).toContain("userProvision.deleteMany:shared");
     expect(state.calls).not.toContain("invitation.reassign:shared->boss");
     expect(state.calls.at(-1)).toBe("user.delete");
   });
 
-  it("flushes the user's remaining API keys from the gateway cache after the commit", async () => {
-    state.userKeys = ["oc_a", "oc_b"];
-    await deleteAccount(USER);
-    expect(state.flushedKeys).toEqual(["oc_a", "oc_b"]);
-  });
-
-  it("flushes every org whose rules named only this user, including orgs it already left", async () => {
+  it("flushes every org whose rules named only this user, including orgs it already left, after the commit", async () => {
     state.policyOrgs = ["left-earlier", "solo-gone"];
     await deleteAccount(USER);
-    expect(state.flushedOrgs).toEqual(["left-earlier", "solo-gone"]);
+    expect(state.flushed).toEqual([
+      { scope: { organizationId: "left-earlier" }, userDeleted: true },
+      { scope: { organizationId: "solo-gone" }, userDeleted: true },
+    ]);
   });
 });

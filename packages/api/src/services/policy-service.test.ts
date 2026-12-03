@@ -10,7 +10,7 @@ const state = vi.hoisted(() => ({
   creates: [] as { data: Record<string, unknown> }[],
   deleteManyCalls: 0,
   deleteManyWheres: [] as unknown[],
-  // For assertSessionPolicyValid: the workspace→org resolution, the (already
+  // For assertAccessLimitValid: the workspace→org resolution, the (already
   // scope-fenced) connection rows the mock returns, the `where` each fence query
   // is called with, and the validator invocations.
   workspaceOrg: "org-1" as string | null,
@@ -64,7 +64,7 @@ vi.mock("@onecli/db", () => ({
   },
 }));
 
-const { backfillPublishScope, assertSessionPolicyValid, getPolicyDefault } =
+const { backfillPublishScope, assertAccessLimitValid, getPolicyDefault } =
   await import("./policy-service");
 const { initPolicyValidator } = await import("../providers");
 
@@ -147,7 +147,7 @@ describe("backfillPublishScope", () => {
   });
 });
 
-describe("assertSessionPolicyValid", () => {
+describe("assertAccessLimitValid", () => {
   const connTarget = (connectionId: string) => ({
     kind: "connection" as const,
     connectionId,
@@ -168,7 +168,7 @@ describe("assertSessionPolicyValid", () => {
   });
 
   it("is a no-op for behavioral (array) conditions", async () => {
-    await assertSessionPolicyValid(
+    await assertAccessLimitValid(
       { scope: "workspace", workspaceId: "p1" },
       [connTarget("c1")],
       [{ target: "body", operator: "contains", value: "x" }],
@@ -179,7 +179,7 @@ describe("assertSessionPolicyValid", () => {
   });
 
   it("is a no-op for null conditions", async () => {
-    await assertSessionPolicyValid(
+    await assertAccessLimitValid(
       { scope: "workspace", workspaceId: "p1" },
       [connTarget("c1")],
       null,
@@ -190,7 +190,7 @@ describe("assertSessionPolicyValid", () => {
 
   it("rejects a session policy on a BLOCK (a block injects nothing)", async () => {
     await expect(
-      assertSessionPolicyValid(
+      assertAccessLimitValid(
         { scope: "workspace", workspaceId: "p1" },
         [connTarget("c1")],
         { repositories: ["a/b"] },
@@ -204,7 +204,7 @@ describe("assertSessionPolicyValid", () => {
     // The create Zod refine catches this, but an update has no refine — the
     // service throw is the ONLY thing stopping a two-PATCH entitlement bypass.
     await expect(
-      assertSessionPolicyValid(
+      assertAccessLimitValid(
         { scope: "workspace", workspaceId: "p1" },
         [{ kind: "network", hostPattern: "x" }],
         { repositories: ["a/b"] },
@@ -219,13 +219,14 @@ describe("assertSessionPolicyValid", () => {
     // exactly one validate() call. A foreign id resolves to nothing and is never
     // validated — the query-level cross-org fence.
     state.connections = [{ provider: "github", metadata: { repos: ["a/b"] } }];
-    await assertSessionPolicyValid(
+    await assertAccessLimitValid(
       { scope: "workspace", workspaceId: "p1" },
       [connTarget("c1"), connTarget("c1"), connTarget("c2")],
       { repositories: ["a/b"] },
       "allow",
     );
     expect(state.connectionWheres[0]).toEqual({
+      deletedAt: null, // a deleted item is never a valid target
       id: { in: ["c1", "c2"] }, // deduped
       workspaceId: "p1", // fenced to the acting workspace
     });
@@ -239,13 +240,14 @@ describe("assertSessionPolicyValid", () => {
 
   it("fences an ORG-scope session policy to the org's own connections", async () => {
     state.connections = [{ provider: "dropbox", metadata: {} }];
-    await assertSessionPolicyValid(
+    await assertAccessLimitValid(
       { scope: "organization", organizationId: "org-9" },
       [connTarget("c1")],
       { folders: ["/x"] },
       "allow",
     );
     expect(state.connectionWheres[0]).toEqual({
+      deletedAt: null,
       id: { in: ["c1"] },
       organizationId: "org-9",
       scope: "organization",
@@ -256,7 +258,7 @@ describe("assertSessionPolicyValid", () => {
   it("throws when the workspace's organization can't be resolved", async () => {
     state.workspaceOrg = null;
     await expect(
-      assertSessionPolicyValid(
+      assertAccessLimitValid(
         { scope: "workspace", workspaceId: "ghost" },
         [connTarget("c1")],
         { repositories: ["a/b"] },

@@ -3,22 +3,34 @@ CHANGELOG.md
 # Generated app-permission catalog the gateway embeds (derived from the TS catalog; drift-checked in packages/api/src/apps/app-permissions/catalog-json.test.ts)
 apps/gateway/crates/policy-engine/src/catalog.generated.json
 
+# The /v2 OpenAPI file, written by `pnpm --filter @onecli/api openapi:write`
+# and drift-checked byte for byte in scripts/openapi.test.mjs.
+packages/api/openapi/v2.json
+
+# The vault move's decided cases, written by the move test itself
+# (packages/api/src/testing/vault-move-cases.ts) and checked there on every run.
+packages/api/src/services/policy-translation/corpus/vault-move-cases.json
+
 # Nested worktree checkouts (Claude Code sessions) — each is its own repo view;
 # the repo-wide glob must never format-check another checkout's files.
 .claude/worktrees/
 
+# Skills installed by `npx skills add` and pinned in skills-lock.json (commit
+# and content hash). They stay byte for byte as published, so the pinned hash
+# keeps matching and `npx skills update` shows a clean diff. Never reformat them.
+.claude/skills/cli-for-agents/
+.claude/skills/cobra-viper/
+.claude/skills/go/
+.claude/skills/go-release/
+.claude/skills/golang-cli/
+.claude/skills/golang-error-handling/
+.claude/skills/golang-modernize/
+.claude/skills/golang-security/
+.claude/skills/golang-testing/
+
 # Conductor workspace scratch space (gitignored agent collaboration files) —
 # not repo content; the format gate must not fail on it.
 .context/
-
-# Cargo build output of another Rust workspace (gitignored at the root like
-# the gateway's; prettier does not read nested .gitignore files, so it is
-# named here too).
-apps/sandbox-home-device/target/
-apps/sandbox-home-device/target-*/
-
-# Generated gRPC client (buf + protoc-gen-es output, gitignored).
-packages/sandbox-home-device-proto/src/gen/
 
 # Agent instruction files may be symlinks, which prettier refuses by name.
 AGENTS.md

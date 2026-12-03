@@ -20,7 +20,7 @@
 //! connected, so they are recorded per organization on the connection's
 //! metadata (`githubOrgAccess.<org>`) and surfaced on the dashboard. A record
 //! is cleared by a reconnect (which replaces the metadata) or once the refused
-//! endpoint itself answers (see [`OrgAccessEntry::cleared_by`]). The agent
+//! endpoint itself answers (see `OrgAccessEntry::cleared_by`). The agent
 //! gets one actionable, non-retryable answer instead of GitHub's raw body
 //! (whose SSO link changes on every call and invites a retry loop).
 
@@ -642,10 +642,12 @@ mod tests {
             id: id.into(),
             provider: provider.into(),
             scope: "workspace".into(),
+            owner_org_id: "org_1".into(),
             credentials: None,
             label: None,
             metadata: Some(metadata),
-            session_policy: None,
+            access_limit: None,
+            ..Default::default()
         }
     }
 

@@ -14,14 +14,18 @@
  * dependencies, and they must be loud.
  */
 
+import { gatewayTarget } from "./binary.js";
+
 /** Everything the suite needs to stand up a gateway and talk to it. */
 export interface E2EConfig {
   /** Maintenance connection used to CREATE/DROP a database per test. */
   readonly adminDatabaseUrl: string;
   /** Name of the migrated, frozen database each test clones. */
   readonly templateDb: string;
-  readonly redisHost: string;
-  readonly redisPort: string;
+  /** Set for the private target, which runs the shared stores. The public
+   * target runs in memory and needs none. */
+  readonly sharedStoreHost: string | undefined;
+  readonly sharedStorePort: string;
 }
 
 const read = (name: string): string | undefined => {
@@ -34,8 +38,7 @@ const WHY: Readonly<Record<string, string>> = {
   E2E_ADMIN_DATABASE_URL:
     "the maintenance connection used to clone a database per test",
   E2E_TEMPLATE_DB: "the migrated template database each test clones",
-  E2E_REDIS_HOST:
-    "the enterprise lane runs the licensed Redis-backed stores (HA is licensed)",
+  E2E_SHARED_STORE_HOST: "the private target runs the gateway's shared stores",
 };
 
 const resolve = (): E2EConfig | null => {
@@ -43,12 +46,13 @@ const resolve = (): E2EConfig | null => {
   // non-null assertions — the compiler narrows these for us.
   const adminDatabaseUrl = read("E2E_ADMIN_DATABASE_URL");
   const templateDb = read("E2E_TEMPLATE_DB");
-  const redisHost = read("E2E_REDIS_HOST");
+  const sharedStoreHost = read("E2E_SHARED_STORE_HOST");
+  const needsSharedStore = gatewayTarget() === "private";
 
   const missing = Object.entries({
     E2E_ADMIN_DATABASE_URL: adminDatabaseUrl,
     E2E_TEMPLATE_DB: templateDb,
-    E2E_REDIS_HOST: redisHost,
+    ...(needsSharedStore ? { E2E_SHARED_STORE_HOST: sharedStoreHost } : {}),
   })
     .filter(([, value]) => value === undefined)
     .map(([name]) => name);
@@ -56,7 +60,7 @@ const resolve = (): E2EConfig | null => {
   if (
     adminDatabaseUrl === undefined ||
     templateDb === undefined ||
-    redisHost === undefined
+    missing.length > 0
   ) {
     const first = missing[0] ?? "E2E_ADMIN_DATABASE_URL";
     if (process.env.CI !== undefined) {
@@ -74,12 +78,23 @@ const resolve = (): E2EConfig | null => {
   return {
     adminDatabaseUrl,
     templateDb,
-    redisHost,
-    redisPort: read("E2E_REDIS_PORT") ?? "6379",
+    sharedStoreHost,
+    sharedStorePort: read("E2E_SHARED_STORE_PORT") ?? "6379",
   };
 };
 
 let cached: E2EConfig | null | undefined;
+
+/** The shared store's host, for a test that needs it (only the private
+ * target does). */
+export const requireSharedStoreHost = (config: E2EConfig): string => {
+  if (config.sharedStoreHost === undefined) {
+    throw new Error(
+      "E2E_SHARED_STORE_HOST is not set: this test needs the suite's shared store",
+    );
+  }
+  return config.sharedStoreHost;
+};
 
 /** Resolved config, or `null` when the suite should skip (never `null` in CI). */
 export const e2eConfig = (): E2EConfig | null => {

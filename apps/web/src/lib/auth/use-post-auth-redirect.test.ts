@@ -3,20 +3,13 @@ import { renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
- * The invitation arm of the post-auth sync — the one place a signup can
- * succeed while the join it was for does not. What is worth pinning: the
- * suppressed sync (`fromInvitation=1`) actually rides the request, a refusal
- * surfaces the server's own words instead of navigating into an org-less
- * account, and a FAULT (whose envelope nests the message in an object) still
- * surfaces a string — an object here crashes the signup screen.
- *
- * Two more arms sit beside it. A join link PARKED in `inviteCallbackUrl` (by
- * the /join page when someone was signed out, or signed in as the wrong
- * account and switched) has to resume after the sync — with the same
- * bootstrap suppression, or the resumed join would hand them a personal org
- * first. And a successful redeem has to land INSIDE the joined organization,
- * not on `/`, which resolves the default-org cookie and drops them back in
- * whatever org they were in before.
+ * The post-auth sync. What is worth pinning: a step the page brings (a
+ * purposed sign-up) picks the sync and owns the landing, and its sentence
+ * replaces the spinner when it cannot finish. A hand-off parked by another
+ * page (`@private/post-auth-handoff`, mocked here;
+ * `private/post-auth-handoff.test.ts` pins its slots) picks the sync and
+ * resumes after it. Everyone else lands on the first-run steps or their
+ * workspace.
  */
 
 const auth = {
@@ -45,12 +38,19 @@ const postAuthLanding = vi.fn();
 vi.mock("@/lib/auth/post-auth-landing", () => ({
   postAuthLanding: (...args: unknown[]) => postAuthLanding(...args),
 }));
-// The joined org's landing (its first agent). `landing.test.ts` pins the
-// lookup's own fallback to the org's home.
-const orgLanding = vi.fn();
-vi.mock("@/lib/dashboard/landing", () => ({
-  orgLanding: (...args: unknown[]) => orgLanding(...args),
+
+// The parked hand-off: none unless a test parks one.
+const clearHandoff = vi.fn();
+const takeParkedHandoff = vi.fn();
+vi.mock("@private/post-auth-handoff", () => ({
+  takeParkedHandoff: (...args: unknown[]) => takeParkedHandoff(...args),
 }));
+const parkJoin = (target: string) =>
+  takeParkedHandoff.mockReturnValue({
+    sessionUrl: "/v1/auth/session?handoff=join",
+    target,
+    clear: clearHandoff,
+  });
 
 import { usePostAuthRedirect } from "./use-post-auth-redirect";
 
@@ -68,11 +68,12 @@ beforeEach(() => {
   replace.mockReset();
   postAuthLanding
     .mockReset()
-    .mockImplementation(async (ws?: string) => `/w/${ws}/agents/first/chat`);
-  orgLanding
-    .mockReset()
-    .mockImplementation(async (org: string) => `/w/ws-of-${org}/agents/a/chat`);
+    .mockImplementation(
+      async (ws?: string) => `/w/${ws}/agents/first/connections`,
+    );
   assign.mockReset();
+  clearHandoff.mockReset();
+  takeParkedHandoff.mockReset().mockReturnValue(null);
   localStorage.clear();
   Object.defineProperty(window, "location", {
     value: { ...realLocation, assign },
@@ -90,109 +91,53 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("usePostAuthRedirect — the invitation arm", () => {
-  it("suppresses the personal-org bootstrap and surfaces a refusal's own words", async () => {
-    apiFetch.mockImplementation(async (url: string) =>
-      url.startsWith("/v1/auth/session")
-        ? response(true, 200, {})
-        : response(false, 400, {
-            error: "The invitation was sent to a different email address.",
-          }),
+describe("usePostAuthRedirect: a step from the page", () => {
+  it("runs the step's sync, then hands over to its afterSync", async () => {
+    const afterSync = vi.fn(async () => null);
+    apiFetch.mockResolvedValue(response(true, 200, { workspaceId: "ws-1" }));
+
+    renderHook(() =>
+      usePostAuthRedirect({ sessionUrl: "/v1/auth/session?step=1", afterSync }),
     );
 
-    const { result } = renderHook(() =>
-      usePostAuthRedirect({ invitationToken: "tok-1" }),
-    );
-
-    await waitFor(() => {
-      expect(result.current).toMatch(/different email address/i);
-    });
-    // The sync that ran was the SUPPRESSED one — without the marker this
-    // signup would have bootstrapped a personal org before the join.
-    expect(apiFetch).toHaveBeenCalledWith("/v1/auth/session?fromInvitation=1");
+    await waitFor(() => expect(afterSync).toHaveBeenCalledTimes(1));
+    expect(apiFetch.mock.calls).toEqual([["/v1/auth/session?step=1"]]);
+    // The step owns the landing: the plain one does not run.
     expect(replace).not.toHaveBeenCalled();
+    expect(postAuthLanding).not.toHaveBeenCalled();
   });
 
-  it("surfaces a string even when a fault nests the message in an object", async () => {
-    apiFetch.mockImplementation(async (url: string) =>
-      url.startsWith("/v1/auth/session")
-        ? response(true, 200, {})
-        : response(false, 500, {
-            error: { message: "Something broke.", type: "internal" },
-          }),
-    );
+  it("shows the step's sentence when it cannot finish", async () => {
+    apiFetch.mockResolvedValue(response(true, 200, {}));
 
     const { result } = renderHook(() =>
-      usePostAuthRedirect({ invitationToken: "tok-1" }),
+      usePostAuthRedirect({
+        sessionUrl: "/v1/auth/session?step=1",
+        afterSync: async () => "It did not go through.",
+      }),
     );
 
     await waitFor(() => {
-      expect(result.current).toBe("Something broke.");
+      expect(result.current).toBe("It did not go through.");
     });
-    expect(typeof result.current).toBe("string");
   });
 
-  it("falls back to its own sentence when the refusal body is unreadable", async () => {
-    apiFetch.mockImplementation(async (url: string) =>
-      url.startsWith("/v1/auth/session")
-        ? response(true, 200, {})
-        : ({
-            ok: false,
-            status: 502,
-            json: async () => {
-              throw new Error("not json");
-            },
-          } as unknown as Response),
-    );
+  it("does not run the step when the sync fails", async () => {
+    const afterSync = vi.fn(async () => null);
+    apiFetch.mockResolvedValue(response(false, 500, {}));
 
     const { result } = renderHook(() =>
-      usePostAuthRedirect({ invitationToken: "tok-1" }),
+      usePostAuthRedirect({ sessionUrl: "/v1/auth/session?step=1", afterSync }),
     );
 
-    await waitFor(() => {
-      expect(result.current).toMatch(/could not be redeemed/i);
-    });
-  });
-
-  it("lands inside the organization it just joined, not on the home redirect", async () => {
-    apiFetch.mockImplementation(async (url: string) =>
-      url.startsWith("/v1/auth/session")
-        ? response(true, 200, {})
-        : response(true, 200, {
-            organizationId: "org-joined",
-            organizationName: "Acme",
-          }),
-    );
-
-    renderHook(() => usePostAuthRedirect({ invitationToken: "tok-1" }));
-
-    await waitFor(() => {
-      expect(assign).toHaveBeenCalledWith("/w/ws-of-org-joined/agents/a/chat");
-    });
-    expect(orgLanding).toHaveBeenCalledWith("org-joined");
-    // A full navigation, not a router push: the server components below
-    // rendered for someone who was not a member yet.
-    expect(replace).not.toHaveBeenCalled();
-  });
-
-  it("falls back to / when the accept response carries no organization id", async () => {
-    apiFetch.mockImplementation(async (url: string) =>
-      url.startsWith("/v1/auth/session")
-        ? response(true, 200, {})
-        : response(true, 200, {}),
-    );
-
-    renderHook(() => usePostAuthRedirect({ invitationToken: "tok-1" }));
-
-    await waitFor(() => {
-      expect(assign).toHaveBeenCalledWith("/");
-    });
+    await waitFor(() => expect(result.current).toMatch(/did not finish/i));
+    expect(afterSync).not.toHaveBeenCalled();
   });
 });
 
-describe("usePostAuthRedirect — a parked join link", () => {
-  it("resumes the parked /join URL with a suppressed sync, and clears the slot", async () => {
-    localStorage.setItem("inviteCallbackUrl", "/join?token=tok-parked");
+describe("usePostAuthRedirect: a parked hand-off", () => {
+  it("runs the hand-off's sync, resumes it, and clears it once", async () => {
+    parkJoin("/join?token=tok-parked");
     apiFetch.mockResolvedValue(response(true, 200, { workspaceId: "ws-1" }));
 
     renderHook(() => usePostAuthRedirect());
@@ -200,23 +145,18 @@ describe("usePostAuthRedirect — a parked join link", () => {
     await waitFor(() => {
       expect(assign).toHaveBeenCalledWith("/join?token=tok-parked");
     });
-    // Joining someone else's org: the sync must NOT bootstrap a personal one.
     expect(apiFetch).toHaveBeenCalledTimes(1);
-    expect(apiFetch).toHaveBeenCalledWith("/v1/auth/session?fromInvitation=1");
-    // Consumed exactly once — a later plain sign-in must not replay it.
-    expect(localStorage.getItem("inviteCallbackUrl")).toBeNull();
-    // A full navigation: /join is a server component that has to see the
-    // NEW session, not anything rendered for the old one.
+    expect(apiFetch).toHaveBeenCalledWith("/v1/auth/session?handoff=join");
+    expect(clearHandoff).toHaveBeenCalledTimes(1);
     expect(replace).not.toHaveBeenCalled();
-    // Nothing was redeemed from here — the /join page owns that step.
     expect(apiFetch).not.toHaveBeenCalledWith(
-      "/v1/invitations/accept",
+      "/v2/invites/accept",
       expect.anything(),
     );
   });
 
-  it("keeps the slot when the sync fails, so the join survives a retry", async () => {
-    localStorage.setItem("inviteCallbackUrl", "/join?token=tok-parked");
+  it("keeps the hand-off when the sync fails, so it survives a retry", async () => {
+    parkJoin("/join?token=tok-parked");
     apiFetch.mockResolvedValue(response(false, 500, {}));
 
     const { result } = renderHook(() => usePostAuthRedirect());
@@ -225,38 +165,22 @@ describe("usePostAuthRedirect — a parked join link", () => {
       expect(result.current).toMatch(/did not finish/i);
     });
     expect(assign).not.toHaveBeenCalled();
-    expect(localStorage.getItem("inviteCallbackUrl")).toBe(
-      "/join?token=tok-parked",
-    );
+    expect(clearHandoff).not.toHaveBeenCalled();
   });
 
-  it("an invited signup's own token wins over a stale parked link", async () => {
-    // Both can coexist: someone parked a link, abandoned it, and later
-    // registered straight from a (possibly different) invitation email.
-    // The URL they are on is the intent; the slot is left for its own flow.
-    localStorage.setItem("inviteCallbackUrl", "/join?token=tok-stale");
-    apiFetch.mockImplementation(async (url: string) =>
-      url.startsWith("/v1/auth/session")
-        ? response(true, 200, {})
-        : response(true, 200, { organizationId: "org-fresh" }),
-    );
+  it("tells the hand-off when the page brought its own step", async () => {
+    apiFetch.mockResolvedValue(response(true, 200, {}));
 
-    renderHook(() => usePostAuthRedirect({ invitationToken: "tok-fresh" }));
-
-    await waitFor(() => {
-      expect(assign).toHaveBeenCalledWith("/w/ws-of-org-fresh/agents/a/chat");
-    });
-    expect(apiFetch).toHaveBeenCalledWith("/v1/auth/session?fromInvitation=1");
-    expect(apiFetch).toHaveBeenCalledWith(
-      "/v1/invitations/accept",
-      expect.objectContaining({
-        body: JSON.stringify({ token: "tok-fresh" }),
+    renderHook(() =>
+      usePostAuthRedirect({
+        sessionUrl: "/v1/auth/session?step=1",
+        afterSync: async () => null,
       }),
     );
-    expect(assign).not.toHaveBeenCalledWith("/join?token=tok-stale");
-    expect(localStorage.getItem("inviteCallbackUrl")).toBe(
-      "/join?token=tok-stale",
-    );
+
+    await waitFor(() => {
+      expect(takeParkedHandoff).toHaveBeenCalledWith({ ownJoin: true });
+    });
   });
 
   it("a plain sign-in with nothing parked lands straight on the workspace's first agent", async () => {
@@ -265,10 +189,105 @@ describe("usePostAuthRedirect — a parked join link", () => {
     renderHook(() => usePostAuthRedirect());
 
     await waitFor(() => {
-      expect(replace).toHaveBeenCalledWith("/w/ws-1/agents/first/chat");
+      expect(replace).toHaveBeenCalledWith("/w/ws-1/agents/first/connections");
     });
+    expect(takeParkedHandoff).toHaveBeenCalledWith({ ownJoin: false });
     expect(postAuthLanding).toHaveBeenCalledWith("ws-1");
     expect(apiFetch).toHaveBeenCalledWith("/v1/auth/session");
     expect(assign).not.toHaveBeenCalled();
+  });
+});
+
+describe("usePostAuthRedirect: a brand-new account", () => {
+  it("starts on the first-run steps of the vault the session just made", async () => {
+    apiFetch.mockResolvedValue(
+      response(true, 200, {
+        workspaceId: "ws-1",
+        organizationId: "org-1",
+        madeOwnOrganization: true,
+      }),
+    );
+
+    renderHook(() => usePostAuthRedirect());
+
+    await waitFor(() => {
+      expect(replace).toHaveBeenCalledWith("/o/org-1/onboarding?vault=ws-1");
+    });
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(postAuthLanding).not.toHaveBeenCalled();
+    expect(apiFetch).toHaveBeenCalledWith("/v1/auth/session");
+  });
+
+  it("lands where it always did when the session did not make the organization", async () => {
+    apiFetch.mockResolvedValue(
+      response(true, 200, {
+        workspaceId: "ws-1",
+        organizationId: "org-1",
+        madeOwnOrganization: false,
+      }),
+    );
+
+    renderHook(() => usePostAuthRedirect());
+
+    await waitFor(() => {
+      expect(replace).toHaveBeenCalledWith("/w/ws-1/agents/first/connections");
+    });
+    expect(replace).toHaveBeenCalledTimes(1);
+  });
+
+  it("a parked hand-off still wins over the first-run steps", async () => {
+    parkJoin("/join?token=tok-1");
+    apiFetch.mockResolvedValue(
+      response(true, 200, {
+        workspaceId: "ws-1",
+        organizationId: "org-1",
+        madeOwnOrganization: true,
+      }),
+    );
+
+    renderHook(() => usePostAuthRedirect());
+
+    await waitFor(() => {
+      expect(assign).toHaveBeenCalledWith("/join?token=tok-1");
+    });
+    expect(replace).not.toHaveBeenCalled();
+  });
+});
+
+describe("usePostAuthRedirect: a page that sent the person to sign in", () => {
+  it("returns to the parked page once, after the sync, and clears the slot", async () => {
+    localStorage.setItem("postAuthCallbackUrl", "/connect-agent");
+    apiFetch.mockResolvedValue(response(true, 200, { workspaceId: "ws-1" }));
+
+    renderHook(() => usePostAuthRedirect());
+
+    await waitFor(() => {
+      expect(replace).toHaveBeenCalledWith("/connect-agent");
+    });
+    expect(replace).toHaveBeenCalledTimes(1);
+    // The plain sync, so a new person still gets their organization.
+    expect(apiFetch.mock.calls).toEqual([["/v1/auth/session"]]);
+    expect(localStorage.getItem("postAuthCallbackUrl")).toBeNull();
+  });
+
+  it.each([
+    ["a protocol-relative host", "//evil.example"],
+    ["a backslash host", "/\\evil.example"],
+    ["another origin", "https://evil.example"],
+    ["a script", "javascript:alert(1)"],
+    ["a page with a query", "/connect-agent?code=KTRM-DQWX"],
+    ["a page that is not a return page", "/w/ws-1/agents"],
+  ])("ignores %s and clears it", async (_what, parked) => {
+    localStorage.setItem("postAuthCallbackUrl", parked);
+    apiFetch.mockResolvedValue(response(true, 200, { workspaceId: "ws-1" }));
+
+    renderHook(() => usePostAuthRedirect());
+
+    await waitFor(() => {
+      expect(replace).toHaveBeenCalledWith("/w/ws-1/agents/first/connections");
+    });
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(assign).not.toHaveBeenCalled();
+    expect(localStorage.getItem("postAuthCallbackUrl")).toBeNull();
   });
 });

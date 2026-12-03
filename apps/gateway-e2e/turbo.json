@@ -11,18 +11,15 @@
         "CI",
         "PATH",
         "GATEWAY_E2E_BIN",
+        "GATEWAY_E2E_PRIVATE_BIN",
+        "GATEWAY_E2E_TARGET",
         "GATEWAY_E2E_KEEP_DB",
         "GATEWAY_E2E_RUST_LOG",
         "E2E_ADMIN_DATABASE_URL",
         "E2E_TEMPLATE_DB",
-        "E2E_REDIS_HOST",
-        "E2E_REDIS_PORT",
-        "E2E_APPROVAL_EXPIRATION",
-        "AWS_ENDPOINT_URL_KMS",
-        "AWS_REGION",
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-        "KMS_KEY_ARN"
+        "E2E_SHARED_STORE_HOST",
+        "E2E_SHARED_STORE_PORT",
+        "E2E_APPROVAL_EXPIRATION"
       ]
     }
   }

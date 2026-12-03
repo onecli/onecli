@@ -30,7 +30,7 @@ import { logger } from "./logger";
  * TEMPORARY — delete this file (and its test) at sunset, then revert the
  * call sites, all greppable by this file's name:
  * - `app.ts`: the `installLegacyProjectCompat(app)` line
- * - `validations/policy.ts`: delete its local `legacyResourceScope` const
+ * - `validations/policy.ts`: delete its local `legacyStorageLevel` const
  *   (kept there, zod-only, because that schema reaches a client bundle) and
  *   restore the plain `z.enum(["organization", "workspace"])` on two fields
  * - `routes/auth-session.ts`: unwrap `withLegacyProjectId(...)`
@@ -72,8 +72,8 @@ const setLegacyResponseHeaders = (res: Response) => {
  * Bridge `X-Project-Id` / `?_project` into `x-workspace-id` when — and only
  * when — no canonical scope input is present. Reassigns `c.req.raw` (a header
  * clone of the same request, body preserved) so EVERY downstream reader sees
- * the bridged header: the auth middleware's own query bridge, the API-key and
- * session resolvers, and `invalidateGatewayCache(c.req.raw)`.
+ * the bridged header: the auth middleware's own query bridge and the API-key
+ * and session resolvers.
  */
 const legacyScopeMiddleware = createMiddleware<ApiEnv>(async (c, next) => {
   let surface: LegacySurface | null = null;

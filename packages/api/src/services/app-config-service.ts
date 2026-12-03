@@ -1,5 +1,7 @@
 import { db, Prisma } from "@onecli/db";
+import { randomUUID } from "node:crypto";
 import { getCrypto } from "../providers";
+import { scopedOwner } from "../lib/ciphertext-owners";
 import { logger } from "../lib/logger";
 import { ServiceError } from "./errors";
 import type { OAuthConfigField } from "../apps/types";
@@ -9,13 +11,13 @@ import {
   isOAuthClientGroupId,
   providersForConfigKey,
 } from "../apps/oauth/groups";
-import type { ResourceScope } from "./resource-scope";
+import type { TenantScope } from "./tenant-scope";
 import {
   scopeWhere,
   scopeCreate,
   appConfigKey,
   isOrgScope,
-} from "./resource-scope";
+} from "./tenant-scope";
 
 /*
  * Every public function here takes `provider` as either an app id or a vendor
@@ -37,7 +39,7 @@ const providerFilter = (key: string) => {
  * grouping (so the UI can still show, toggle, or remove it), else the group key.
  */
 const existingKeyFor = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   provider: string,
 ): Promise<string> => {
   const key = configKeyFor(provider);
@@ -55,7 +57,7 @@ const existingKeyFor = async (
 };
 
 const disconnectIfConnected = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   key: string,
   // When the caller already loaded the config row (delete/toggle fetch it for
   // their existence check), pass its id to skip re-resolving it for the sweep.
@@ -107,13 +109,14 @@ const disconnectIfConnected = async (
  * visible "reconnect". Only for vendor group keys at org scope.
  */
 const platformMintedConnectionIds = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   key: string,
 ): Promise<string[]> => {
   if (!isOrgScope(scope) || !isOAuthClientGroupId(key)) return [];
   const members = providersForConfigKey(key);
   const candidates = await db.appConnection.findMany({
     where: {
+      deletedAt: null,
       scope: "workspace",
       appConfigId: null,
       provider: { in: members },
@@ -141,7 +144,7 @@ const platformMintedConnectionIds = async (
     .map((c) => c.id);
 };
 
-export const getAppConfig = async (scope: ResourceScope, provider: string) => {
+export const getAppConfig = async (scope: TenantScope, provider: string) => {
   const key = await existingKeyFor(scope, provider);
   const config = await db.appConfig.findUnique({
     where: appConfigKey(scope, key),
@@ -164,7 +167,7 @@ export interface AppConfigCredentials {
 }
 
 export const getAppConfigCredentials = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   provider: string,
 ): Promise<AppConfigCredentials | null> => {
   const config = await db.appConfig.findUnique({
@@ -183,7 +186,10 @@ export const getAppConfigCredentials = async (
   let decrypted: Record<string, string>;
   try {
     decrypted = JSON.parse(
-      await getCrypto().decrypt(config.credentials),
+      await getCrypto().decrypt(
+        config.credentials,
+        await scopedOwner("appConfig", scope, config.id),
+      ),
     ) as Record<string, string>;
   } catch (err) {
     logger.warn(
@@ -208,7 +214,13 @@ export const getAppConfigCredentialsById = async (
 ): Promise<Record<string, string> | null> => {
   const config = await db.appConfig.findUnique({
     where: { id: appConfigId },
-    select: { settings: true, credentials: true, enabled: true },
+    select: {
+      settings: true,
+      credentials: true,
+      enabled: true,
+      organizationId: true,
+      workspaceId: true,
+    },
   });
 
   if (!config || !config.enabled) return null;
@@ -219,7 +231,10 @@ export const getAppConfigCredentialsById = async (
 
   try {
     const decrypted = JSON.parse(
-      await getCrypto().decrypt(config.credentials),
+      await getCrypto().decrypt(
+        config.credentials,
+        await scopedOwner("appConfig", config, appConfigId),
+      ),
     ) as Record<string, string>;
     return { ...settings, ...decrypted };
   } catch (err) {
@@ -240,13 +255,17 @@ export const getAppConfigCredentialsById = async (
  * fan-out).
  */
 export const countAppConfigDependents = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   provider: string,
 ): Promise<{ orgConnections: number; workspaceConnections: number }> => {
   const key = await existingKeyFor(scope, provider);
   const [orgConnections, row] = await Promise.all([
     db.appConnection.count({
-      where: { ...scopeWhere(scope), provider: providerFilter(key) },
+      where: {
+        deletedAt: null,
+        ...scopeWhere(scope),
+        provider: providerFilter(key),
+      },
     }),
     db.appConfig.findUnique({
       where: appConfigKey(scope, key),
@@ -257,7 +276,7 @@ export const countAppConfigDependents = async (
   const [linked, platformMinted] = await Promise.all([
     row
       ? db.appConnection.count({
-          where: { appConfigId: row.id, scope: "workspace" },
+          where: { deletedAt: null, appConfigId: row.id, scope: "workspace" },
         })
       : 0,
     // Platform-minted accounts a save/enable of this org vendor client would
@@ -270,7 +289,7 @@ export const countAppConfigDependents = async (
 };
 
 export const upsertAppConfig = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   provider: string,
   values: Record<string, string>,
   fieldDefinitions: OAuthConfigField[],
@@ -288,22 +307,42 @@ export const upsertAppConfig = async (
     }
   }
 
+  // The row this save lands on: the existing one, or a new id made here so
+  // the value is sealed for its own row (one write).
+  const target = await db.appConfig.findUnique({
+    where: appConfigKey(scope, key),
+    select: { id: true },
+  });
+  const rowId = target?.id ?? randomUUID();
+  const owner = await scopedOwner("appConfig", scope, rowId);
+
   let encryptedCredentials: string | undefined;
   if (Object.keys(secretFields).length > 0) {
     encryptedCredentials = await getCrypto().encrypt(
       JSON.stringify(secretFields),
+      owner,
     );
   } else {
     // An empty secret means "keep current": the secret of the row the form
     // showed, which for a grouped app may still be its pre-grouping per-app
     // row. That row is replaced by the group row below, so its secret must
-    // carry over or the saved client would have none.
+    // carry over or the saved client would have none. A value from another
+    // row is opened for that row and sealed again for this one, never copied.
     const existing = await db.appConfig.findUnique({
       where: appConfigKey(scope, await existingKeyFor(scope, provider)),
-      select: { credentials: true },
+      select: { id: true, credentials: true },
     });
     if (existing?.credentials) {
-      encryptedCredentials = existing.credentials;
+      encryptedCredentials =
+        existing.id === rowId
+          ? existing.credentials
+          : await getCrypto().encrypt(
+              await getCrypto().decrypt(
+                existing.credentials,
+                await scopedOwner("appConfig", scope, existing.id),
+              ),
+              owner,
+            );
     }
   }
 
@@ -313,6 +352,7 @@ export const upsertAppConfig = async (
   return db.appConfig.upsert({
     where: appConfigKey(scope, key),
     create: {
+      id: rowId,
       ...scopeCreate(scope),
       provider: key,
       enabled: true,
@@ -336,7 +376,7 @@ export const upsertAppConfig = async (
  * winning resolution (app-first) for that one app. Their connections were
  * already swept by `disconnectIfConnected`.
  */
-const removeLegacyMemberRows = async (scope: ResourceScope, key: string) => {
+const removeLegacyMemberRows = async (scope: TenantScope, key: string) => {
   const where = {
     ...scopeWhere(scope),
     provider: { in: providersForConfigKey(key) },
@@ -358,19 +398,26 @@ const removeLegacyMemberRows = async (scope: ResourceScope, key: string) => {
 };
 
 export const saveAppConfigWithoutDisconnect = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   provider: string,
   clientId: string,
   clientSecret: string,
 ) => {
   const key = configKeyFor(provider);
+  const target = await db.appConfig.findUnique({
+    where: appConfigKey(scope, key),
+    select: { id: true },
+  });
+  const rowId = target?.id ?? randomUUID();
   const encryptedCredentials = await getCrypto().encrypt(
     JSON.stringify({ clientSecret }),
+    await scopedOwner("appConfig", scope, rowId),
   );
 
   return db.appConfig.upsert({
     where: appConfigKey(scope, key),
     create: {
+      id: rowId,
       ...scopeCreate(scope),
       provider: key,
       enabled: true,
@@ -386,10 +433,7 @@ export const saveAppConfigWithoutDisconnect = async (
   });
 };
 
-export const deleteAppConfig = async (
-  scope: ResourceScope,
-  provider: string,
-) => {
+export const deleteAppConfig = async (scope: TenantScope, provider: string) => {
   const key = await existingKeyFor(scope, provider);
   const config = await db.appConfig.findUnique({
     where: appConfigKey(scope, key),
@@ -410,7 +454,7 @@ export const deleteAppConfig = async (
 };
 
 export const hasAppConfig = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   provider: string,
 ): Promise<boolean> => {
   const config = await db.appConfig.findUnique({
@@ -424,7 +468,7 @@ export const hasAppConfig = async (
 };
 
 export const listConfiguredProviders = async (
-  scope: ResourceScope,
+  scope: TenantScope,
 ): Promise<string[]> => {
   const configs = await db.appConfig.findMany({
     where: { ...scopeWhere(scope), enabled: true },
@@ -434,8 +478,41 @@ export const listConfiguredProviders = async (
   return expandConfigKeys(configs.map((c) => c.provider));
 };
 
+export interface AppConfigState {
+  enabled: boolean;
+  hasCredentials: boolean;
+}
+
+/**
+ * What one organization saved, for each of the named apps, in one read. An
+ * app's row is found as `existingKeyFor` finds it: its vendor group row when
+ * there is one, else a row saved under the app's own id, else nothing. Only
+ * whether a secret is stored leaves this function, never the stored text.
+ */
+export const listOrgAppConfigStates = async (
+  organizationId: string,
+  providers: string[],
+): Promise<Map<string, AppConfigState>> => {
+  const rows = await db.appConfig.findMany({
+    where: { organizationId, scope: "organization" },
+    select: { provider: true, enabled: true, credentials: true },
+  });
+  const byKey = new Map<string, AppConfigState>(
+    rows.map((row) => [
+      row.provider,
+      { enabled: row.enabled, hasCredentials: !!row.credentials },
+    ]),
+  );
+  const states = new Map<string, AppConfigState>();
+  for (const provider of providers) {
+    const state = byKey.get(configKeyFor(provider)) ?? byKey.get(provider);
+    if (state) states.set(provider, state);
+  }
+  return states;
+};
+
 export const toggleAppConfigEnabled = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   provider: string,
   enabled: boolean,
 ) => {

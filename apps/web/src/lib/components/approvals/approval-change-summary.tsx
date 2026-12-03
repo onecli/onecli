@@ -6,7 +6,7 @@ import type { PendingApproval } from "@/lib/api/approvals";
 import { ApprovalLink } from "./approval-link";
 
 /** Names listed per change before the rest read "+N more". A change past
- *  this names fewer records than it touches, so Approve all reveals first. */
+ *  this names fewer records than it touches, so Allow once reveals first. */
 export const NAMES_SHOWN = 25;
 
 /**

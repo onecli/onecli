@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { db, type Prisma } from "@onecli/db";
-import type { ResourceScope } from "./resource-scope";
+import type { TenantScope } from "./tenant-scope";
 import { ServiceError } from "./errors";
+import { POLICY_RULE_ORDER } from "../lib/policy-rule-order";
 import { policyScope, lockScope, type PolicyScopeBase } from "./policy-service";
 
 /**
@@ -68,7 +69,7 @@ const insertPriority = async (
   const rules = await tx.policyRuleV2.findMany({
     where: { ...base, ...where, isDefault: false },
     select: { priority: true, action: true },
-    orderBy: [{ priority: "asc" }, { id: "asc" }],
+    orderBy: POLICY_RULE_ORDER,
   });
   const firstLooser = rules.find((r) => r.action !== "block");
   if (firstLooser) return firstLooser.priority;
@@ -141,7 +142,7 @@ const listDraftRules = async (base: PolicyScopeBase) =>
 /** The scope this caller OWNS — where its writes land. A workspace caller carries
  * its organizationId too (for the inherited read below), so this can't use
  * `policyScope`, which resolves an org id first. */
-const ownScope = (scope: ResourceScope): PolicyScopeBase =>
+const ownScope = (scope: TenantScope): PolicyScopeBase =>
   scope.workspaceId
     ? { scope: "workspace" as const, workspaceId: scope.workspaceId }
     : policyScope(scope);
@@ -149,7 +150,7 @@ const ownScope = (scope: ResourceScope): PolicyScopeBase =>
 /** The org scope a WORKSPACE caller also sees, read-only: an org-level block
  * applies to every workspace under it, and the panel shows it locked. Null at org
  * scope (nothing above it) — mirrors the old `scopeWhere` OR. */
-const inheritedScope = (scope: ResourceScope): PolicyScopeBase | null =>
+const inheritedScope = (scope: TenantScope): PolicyScopeBase | null =>
   scope.workspaceId && scope.organizationId
     ? { scope: "organization" as const, organizationId: scope.organizationId }
     : null;
@@ -163,7 +164,7 @@ const hostPatternOf = (rule: {
  * a rule (enabled or not) is left exactly as the user left it.
  */
 export const initBlocklistDefaults = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   _provider: string,
   hosts: BlocklistHost[],
 ): Promise<void> => {
@@ -197,7 +198,7 @@ export const initBlocklistDefaults = async (
 };
 
 export const getBlocklistState = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   _provider: string,
   hosts: BlocklistHost[],
 ): Promise<BlocklistHostState[]> => {
@@ -249,7 +250,7 @@ const requireDraftRule = async (base: PolicyScopeBase, ruleId: string) => {
 };
 
 export const toggleBlocklistRule = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   ruleId: string,
   enabled: boolean,
 ): Promise<void> => {
@@ -276,7 +277,7 @@ export const toggleBlocklistRule = async (
 };
 
 export const activateBlocklistHost = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   provider: string,
   hostId: string,
   hosts: BlocklistHost[],
@@ -344,7 +345,7 @@ const deleteByLogicalIds = async (
 };
 
 export const removeBlocklistRule = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   ruleId: string,
 ): Promise<void> => {
   const base = ownScope(scope);
@@ -355,7 +356,7 @@ export const removeBlocklistRule = async (
 /** Clear an app's declared blocks — used when the app is disconnected. Hosts the
  * app doesn't declare are ordinary policy rules and are never touched here. */
 export const removeAllBlocklistRules = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   _provider: string,
   hosts: BlocklistHost[] = [],
 ): Promise<void> => {

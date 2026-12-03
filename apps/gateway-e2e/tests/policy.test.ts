@@ -118,6 +118,8 @@ describe("policy enforcement", () => {
     expect(first.status).toBe(200);
     expect(second.status).toBe(429);
     expect(second.header("retry-after")).toBeDefined();
+    expect(second.header("x-onecli-decision")).toBe("throttled");
+    expect(first.header("x-onecli-decision")).toBeUndefined();
     expect(second.json()).toMatchObject({ error: "rate_limited", limit: 1 });
     // Also proves Redis is genuinely wired: the counter lives there, and an
     // unreachable cache fails open rather than limiting.
@@ -531,8 +533,9 @@ describe("rule loading", () => {
     await cx.seed({
       // Declaration order is deliberately the REVERSE of priority order. The
       // fixture assigns ids by declaration index and the engine sorts by
-      // (priority, id), so if the priority key were ever dropped the id would
-      // decide — and the block, declared first, would win. Listing them in
+      // priority first (then the stable id, then the row id), so if the
+      // priority key were ever dropped an id would decide, and the block,
+      // declared first, would win. Listing them in
       // priority order would make all three orderings agree and the assertion
       // below would hold no matter which one was actually used.
       rules: [
@@ -642,35 +645,9 @@ describe("rule identities", () => {
       token: cx.ids.agentToken,
     });
 
-    // The user reaches the agent only via WorkspaceAccess inheritance, so this
+    // The user reaches the agent only through a group grant, so this
     // drives the connect-time principal-set resolution (`find_principal_set`)
     // against a real database — the only automated coverage of that SQL.
-    expect(res.status).toBe(403);
-  });
-
-  scenario("applies an org rule bound to an inherited group", async (cx) => {
-    const upstream = await cx.upstream();
-    await cx.seed({
-      rules: [
-        {
-          name: "group-block",
-          action: "block",
-          scope: "organization",
-          identities: ["group"],
-          targets: [{ hostPattern: "127.0.0.1" }],
-        },
-      ],
-    });
-    const gw = await cx.startGateway();
-
-    const res = await throughProxy(gw.origin, {
-      url: upstream.url("/anything"),
-      token: cx.ids.agentToken,
-    });
-
-    // The group reaches the agent via the CTE's granted-group arm
-    // (`direct_groups` → `all_groups`), the sibling of the inherited-user
-    // path above.
     expect(res.status).toBe(403);
   });
 

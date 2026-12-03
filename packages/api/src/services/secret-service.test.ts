@@ -12,7 +12,7 @@ const dbMock = vi.hoisted(() => ({
 
 vi.mock("@onecli/db", () => ({ db: dbMock, Prisma: { JsonNull: null } }));
 
-import { listSecrets } from "./secret-service";
+import { buildPreview, listSecrets } from "./secret-service";
 
 const anthropicKey = {
   id: "sec-1",
@@ -57,5 +57,24 @@ describe("listSecrets key-health degradation", () => {
     const rows = await listSecrets(SCOPE);
     expect(rows).toHaveLength(1);
     expect(rows[0]?.lastError).toBeNull();
+  });
+});
+
+// The last 4 only from 16 characters up, otherwise 8 dots whatever the
+// length, and never the first characters.
+describe("buildPreview", () => {
+  const DOTS = "\u2022".repeat(8);
+
+  it("shows 8 dots for anything under 16 characters", () => {
+    for (const value of ["", "a", "abcdefgh", "abcdefghijklmno"]) {
+      expect(buildPreview(value)).toBe(DOTS);
+    }
+  });
+
+  it("shows only the last 4 from 16 characters up", () => {
+    expect(buildPreview("abcdefghijklmnop")).toBe(`${DOTS}mnop`);
+    const long = `start-${"x".repeat(40)}-tail`;
+    expect(buildPreview(long)).toBe(`${DOTS}tail`);
+    expect(buildPreview(long)).not.toContain("star");
   });
 });

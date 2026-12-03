@@ -25,19 +25,39 @@
 //! opened by a CIDR or hostname entry — only by naming the exact IP.
 //!
 //! One set of destinations no allowlist opens: the gateway's OWN data stores
-//! (its Postgres and Redis, [`OwnStores`]). An operator who allows a private
+//! (its Postgres and Redis, `OwnStores`). An operator who allows a private
 //! range to reach an internal service would otherwise also hand every agent
 //! the gateway's database, which holds every tenant's encrypted credentials.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Duration;
 
 use tokio::net::TcpStream;
 use tracing::{info, warn};
 
 /// The environment variable operators set to allow internal destinations.
 pub const ALLOW_ENV: &str = "GATEWAY_ALLOW_PRIVATE_DESTINATIONS";
+
+/// How long the guard waits for the system resolver to answer one name.
+///
+/// The resolver call has no deadline of its own, so without this a slow
+/// resolver holds the agent's request for as long as the operating system
+/// takes. Five seconds is about twice the slowest healthy answer measured
+/// (2.7 s in 10,777 lookups on a loaded machine), and half the 10 s dial
+/// bound of the tunnel and database lanes, so on those lanes it is this
+/// limit that ends a stuck lookup and the client is told which it was.
+pub const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A name whose lookup never answers, for tests of [`LOOKUP_TIMEOUT`]. No
+/// packet leaves: the lookup is replaced before the resolver is asked.
+#[cfg(test)]
+pub(crate) const NEVER_ANSWERS: &str = "never-answers.test";
+
+/// A name whose lookup fails at once, replaced the same way.
+#[cfg(test)]
+pub(crate) const LOOKUP_FAILS: &str = "lookup-fails.test";
 
 /// Why an address is not public.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,9 +71,9 @@ pub enum Restricted {
 }
 
 /// The error the guard raises when it refuses a destination. Detected up the
-/// error chain with [`find_refusal`] so callers can answer with a clear 403
-/// that names the refused host.
-#[derive(Debug)]
+/// error chain with [`find_guard_refusal`] so callers can answer with a clear
+/// 403 that names the refused host.
+#[derive(Debug, Clone)]
 pub struct DestinationNotAllowed {
     pub host: String,
 }
@@ -70,15 +90,71 @@ impl fmt::Display for DestinationNotAllowed {
 
 impl std::error::Error for DestinationNotAllowed {}
 
-/// The guard refusal in `err` or its source chain, if any. `reqwest` wraps
-/// the resolver's error several layers deep, so the chain walk is what lets
-/// the forward path tell "refused" from "unreachable".
-pub fn find_refusal<'a>(
-    err: &'a (dyn std::error::Error + 'static),
-) -> Option<&'a DestinationNotAllowed> {
+/// The error the guard raises when the resolver did not answer for `host`
+/// within [`LOOKUP_TIMEOUT`]. Nothing was dialed.
+///
+/// A refusal, not a failed lookup: the answer that never came could have been
+/// a private address, so the request does not go on without it.
+#[derive(Debug, Clone)]
+pub struct LookupTimedOut {
+    pub host: String,
+}
+
+impl fmt::Display for LookupTimedOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the name lookup for {} did not answer within {} seconds",
+            self.host,
+            LOOKUP_TIMEOUT.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for LookupTimedOut {}
+
+/// Why the guard did not let a request go on. Each lane turns it into its own
+/// answer: a 403 for an address that is not allowed, a 504 for a lookup that
+/// ran out of time.
+#[derive(Debug, Clone)]
+pub enum GuardRefusal {
+    NotAllowed(DestinationNotAllowed),
+    LookupTimedOut(LookupTimedOut),
+}
+
+impl GuardRefusal {
+    /// The host the guard was asked about.
+    #[must_use]
+    pub fn host(&self) -> &str {
+        match self {
+            Self::NotAllowed(refusal) => &refusal.host,
+            Self::LookupTimedOut(timed_out) => &timed_out.host,
+        }
+    }
+
+    fn downcast(err: &(dyn std::error::Error + 'static)) -> Option<Self> {
+        if let Some(refusal) = err.downcast_ref::<DestinationNotAllowed>() {
+            return Some(Self::NotAllowed(refusal.clone()));
+        }
+        err.downcast_ref::<LookupTimedOut>()
+            .map(|timed_out| Self::LookupTimedOut(timed_out.clone()))
+    }
+}
+
+impl From<DestinationNotAllowed> for GuardRefusal {
+    fn from(refusal: DestinationNotAllowed) -> Self {
+        Self::NotAllowed(refusal)
+    }
+}
+
+/// The guard's refusal in `err` or its source chain, if any: an address that
+/// is not allowed, or a lookup that timed out. `reqwest` wraps the resolver's
+/// error several layers deep, so the chain walk is what lets a lane tell a
+/// refusal from a host that is merely unreachable.
+pub fn find_guard_refusal(err: &(dyn std::error::Error + 'static)) -> Option<GuardRefusal> {
     let mut cur = Some(err);
     while let Some(e) = cur {
-        if let Some(refusal) = e.downcast_ref::<DestinationNotAllowed>() {
+        if let Some(refusal) = GuardRefusal::downcast(e) {
             return Some(refusal);
         }
         cur = e.source();
@@ -86,10 +162,9 @@ pub fn find_refusal<'a>(
     None
 }
 
-/// [`find_refusal`] for an `anyhow` chain.
-pub fn find_refusal_anyhow(err: &anyhow::Error) -> Option<&DestinationNotAllowed> {
-    err.chain()
-        .find_map(|e| e.downcast_ref::<DestinationNotAllowed>())
+/// [`find_guard_refusal`] for an `anyhow` chain.
+pub fn find_guard_refusal_anyhow(err: &anyhow::Error) -> Option<GuardRefusal> {
+    err.chain().find_map(GuardRefusal::downcast)
 }
 
 // ── Classification ──────────────────────────────────────────────────────
@@ -416,24 +491,22 @@ fn is_own_store_port(port: u16) -> bool {
         .any(|own| own.port() == port)
 }
 
-/// The data stores a Postgres URL and a Redis host/port name. Pure so the
-/// composition root's environment reading stays the only env access.
+/// The data stores a Postgres URL and the shared store's URL name (its host,
+/// and its port, or 6379 when the URL gives none). Pure so the composition
+/// root's environment reading stays the only env access.
 #[must_use]
-pub fn own_stores_from(database_url: &str, redis: Option<(&str, u16)>) -> Vec<OwnStore> {
+pub fn own_stores_from(database_url: &str, shared_store_url: Option<&str>) -> Vec<OwnStore> {
     let mut stores = Vec::new();
-    if let Ok(url) = reqwest::Url::parse(database_url) {
+    for (raw, default_port) in [(Some(database_url), 5432), (shared_store_url, 6379)] {
+        let Some(url) = raw.and_then(|raw| reqwest::Url::parse(raw).ok()) else {
+            continue;
+        };
         if let Some(host) = url.host_str() {
             stores.push(OwnStore {
                 host: host.to_string(),
-                port: url.port().unwrap_or(5432),
+                port: url.port().unwrap_or(default_port),
             });
         }
-    }
-    if let Some((host, port)) = redis {
-        stores.push(OwnStore {
-            host: host.to_string(),
-            port,
-        });
     }
     stores
 }
@@ -530,7 +603,20 @@ fn env_proxy() -> &'static EnvProxy {
 
 /// Whether the process routes upstream traffic through an environment proxy.
 pub fn env_proxy_configured() -> bool {
+    #[cfg(test)]
+    if BEHIND_ENV_PROXY.with(std::cell::Cell::get) {
+        return true;
+    }
     env_proxy().configured()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lets one test run the forward path as if an environment proxy were
+    /// configured, without writing the process environment other tests read.
+    /// Per thread, and `#[tokio::test]` runs a test on one thread.
+    pub(crate) static BEHIND_ENV_PROXY: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 // ── Enforcement points ──────────────────────────────────────────────────
@@ -565,6 +651,10 @@ pub enum ResolveError {
     Refused(DestinationNotAllowed),
     /// The lookup itself failed (NXDOMAIN, resolver down…).
     Lookup(std::io::Error),
+    /// The resolver did not answer within [`LOOKUP_TIMEOUT`]. Never treated
+    /// as [`Self::Lookup`]: a failed lookup may be passed on for another hop
+    /// to report, a missing answer may not.
+    TimedOut(LookupTimedOut),
 }
 
 impl fmt::Display for ResolveError {
@@ -572,6 +662,7 @@ impl fmt::Display for ResolveError {
         match self {
             Self::Refused(refusal) => refusal.fmt(f),
             Self::Lookup(err) => write!(f, "resolving the upstream host: {err}"),
+            Self::TimedOut(timed_out) => timed_out.fmt(f),
         }
     }
 }
@@ -579,16 +670,56 @@ impl fmt::Display for ResolveError {
 impl std::error::Error for ResolveError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            // The refusal stays in the chain so `find_refusal` sees it from
-            // under reqwest's own wrapping.
+            // The refusal stays in the chain so `find_guard_refusal` sees it
+            // from under reqwest's own wrapping.
             Self::Refused(refusal) => Some(refusal),
             Self::Lookup(err) => Some(err),
+            // Kept in the chain for the same reason as the refusal.
+            Self::TimedOut(timed_out) => Some(timed_out),
+        }
+    }
+}
+
+/// Ask the system resolver for `host`, for at most [`LOOKUP_TIMEOUT`]. The one
+/// place the guard looks a name up, so the limit covers every lane.
+///
+/// When the limit runs out the caller stops waiting. The resolver call itself
+/// cannot be cancelled: its thread stays in the runtime's blocking pool until
+/// the operating system returns, and that pool's size is what bounds how many
+/// such calls can be stuck at once.
+async fn lookup(host: &str, port: u16) -> Result<Vec<SocketAddr>, ResolveError> {
+    let asked = async {
+        #[cfg(test)]
+        if host == NEVER_ANSWERS {
+            return std::future::pending().await;
+        }
+        #[cfg(test)]
+        if host == LOOKUP_FAILS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no such host",
+            ));
+        }
+        Ok(tokio::net::lookup_host((host, port)).await?.collect())
+    };
+    match tokio::time::timeout(LOOKUP_TIMEOUT, asked).await {
+        Ok(found) => found.map_err(ResolveError::Lookup),
+        Err(_elapsed) => {
+            warn!(
+                host = %host,
+                timeout_secs = LOOKUP_TIMEOUT.as_secs(),
+                "egress guard: the name lookup did not answer in time, request refused"
+            );
+            Err(ResolveError::TimedOut(LookupTimedOut {
+                host: host.to_string(),
+            }))
         }
     }
 }
 
 /// Resolve `host` and keep only addresses the policy permits. Refuses when
-/// nothing survives. The returned addresses are the ones to dial.
+/// nothing survives, and when the lookup does not answer in time
+/// ([`ResolveError::TimedOut`]). The returned addresses are the ones to dial.
 ///
 /// `port` is the port about to be dialed, which the own-store check needs.
 /// The HTTP resolver passes `0` (hyper picks the port after resolution), so
@@ -601,10 +732,7 @@ pub async fn resolve_checked(
     let bare = normalize_host(host);
     let resolved: Vec<SocketAddr> = match bare.parse::<IpAddr>() {
         Ok(ip) => vec![SocketAddr::new(ip, port)],
-        Err(_) => tokio::net::lookup_host((bare.as_str(), port))
-            .await
-            .map_err(ResolveError::Lookup)?
-            .collect(),
+        Err(_) => lookup(&bare, port).await?,
     };
     let permitted: Vec<SocketAddr> = resolved
         .iter()
@@ -630,44 +758,28 @@ fn admits(policy: &EgressPolicy, host: &str, addr: SocketAddr) -> bool {
 /// resolved and judged here before send. `authority` is the request's
 /// `host[:port]`; `default_port` is its scheme's. Every other request returns
 /// at the port check without a lookup.
-pub async fn check_own_store(
-    authority: &str,
-    default_port: u16,
-) -> Result<(), DestinationNotAllowed> {
+pub async fn check_own_store(authority: &str, default_port: u16) -> Result<(), GuardRefusal> {
     let (host, port) = split_authority(authority, default_port);
     if !is_own_store_port(port) {
         return Ok(());
     }
     match resolve_checked(policy(), host, port).await {
-        Err(ResolveError::Refused(refusal)) => Err(refusal),
+        Err(ResolveError::Refused(refusal)) => Err(GuardRefusal::NotAllowed(refusal)),
+        // No answer, so no proof the name is not an own data store.
+        Err(ResolveError::TimedOut(timed_out)) => Err(GuardRefusal::LookupTimedOut(timed_out)),
         // A name that does not resolve is the send's failure to report.
         Err(ResolveError::Lookup(_)) | Ok(_) => Ok(()),
     }
 }
 
-/// The host and port an authority names (`host`, `host:port`, `[v6]:port`).
-///
-/// Bracket-aware, unlike `strip_port`: `[::1]:443` is the IPv6 loopback on
-/// 443, not a host called `[`, and the guard can only refuse an address it is
-/// shown (`normalize_host` strips the brackets itself). `default_port` when
-/// none is named, or when the named one does not parse.
-#[must_use]
-pub fn split_authority(authority: &str, default_port: u16) -> (&str, u16) {
-    let (host, port) = match authority.rsplit_once(':') {
-        // `[v6]:port` or `host:port`. A bare `v6` has colons too but no
-        // brackets, and must not lose its last group to a port.
-        Some((host, port)) if host.ends_with(']') || !host.contains(':') => {
-            (host, port.parse().ok())
-        }
-        _ => (authority, None),
-    };
-    (host, port.unwrap_or(default_port))
-}
+/// The host and port an authority names. One bracket-aware parser, shared
+/// with `common::util::strip_port`.
+pub use common::util::split_authority;
 
 /// `reqwest` DNS resolver that applies the guard. Every name the upstream
 /// clients resolve passes through here, so hyper only ever dials a checked
 /// address. The one name it does not judge is the operator's own environment
-/// proxy (see [`EnvProxy`]).
+/// proxy (see `EnvProxy`).
 #[derive(Debug, Default, Clone)]
 pub struct GuardedResolver;
 
@@ -676,10 +788,7 @@ impl reqwest::dns::Resolve for GuardedResolver {
         let host = name.as_str().to_owned();
         Box::pin(async move {
             let addrs = if env_proxy().is_proxy_host(&host) {
-                tokio::net::lookup_host((host.as_str(), 0))
-                    .await
-                    .map_err(ResolveError::Lookup)?
-                    .collect()
+                lookup(&host, 0).await?
             } else {
                 resolve_checked(policy(), &host, 0).await?
             };
@@ -696,14 +805,19 @@ pub fn resolver() -> Arc<GuardedResolver> {
 /// Pre-send check of a named host for the environment-proxy case. Not pinned
 /// (the proxy re-resolves), so it narrows rather than closes the rebinding
 /// window — the price of an operator-chosen upstream proxy.
-pub async fn check_host_via_proxy(host: &str) -> Result<(), DestinationNotAllowed> {
+///
+/// This lookup is the only judgment the target gets on this path, so one that
+/// times out refuses the request. Letting it through would send a name the
+/// guard never saw the address of to the proxy.
+pub async fn check_host_via_proxy(host: &str) -> Result<(), GuardRefusal> {
     // IP literals (incl. every `[v6]` form) were already judged by `check_url`.
     if host.starts_with('[') {
         return Ok(());
     }
     let name = common::util::strip_port(host);
     match resolve_checked(policy(), name, 0).await {
-        Err(ResolveError::Refused(refusal)) => Err(refusal),
+        Err(ResolveError::Refused(refusal)) => Err(GuardRefusal::NotAllowed(refusal)),
+        Err(ResolveError::TimedOut(timed_out)) => Err(GuardRefusal::LookupTimedOut(timed_out)),
         // Resolution failures are the proxy's to report.
         Err(ResolveError::Lookup(_)) | Ok(_) => Ok(()),
     }
@@ -913,7 +1027,10 @@ mod tests {
             let err = resolve_checked(&strict(), host, 80).await.unwrap_err();
             assert!(matches!(err, ResolveError::Refused(_)), "{host}: {err}");
             // The refused host is the normalized name, usable in the 403 body.
-            assert!(find_refusal(&err).is_some(), "{host}: {err}");
+            assert!(
+                matches!(find_guard_refusal(&err), Some(GuardRefusal::NotAllowed(_))),
+                "{host}: {err}"
+            );
         }
         let (p, _) = EgressPolicy::parse("localhost");
         assert!(!resolve_checked(&p, "localhost", 80)
@@ -929,8 +1046,100 @@ mod tests {
             .build()
             .unwrap();
         let err = client.get("http://localhost:9/").send().await.unwrap_err();
-        let refusal = find_refusal(&err).unwrap_or_else(|| panic!("refusal lost in: {err:?}"));
-        assert_eq!(refusal.host, "localhost");
+        match find_guard_refusal(&err) {
+            Some(GuardRefusal::NotAllowed(refusal)) => assert_eq!(refusal.host, "localhost"),
+            other => panic!("refusal lost ({other:?}) in: {err:?}"),
+        }
+    }
+
+    // ── The lookup's time limit ──────────────────────────────────────────────
+    //
+    // `NEVER_ANSWERS` stands for a resolver that does not answer. The clock is
+    // paused, so the limit passes without a real wait, and a lookup with no
+    // limit shows as a test that never ends (the outer guard below fails it).
+
+    /// Fails the test, instead of hanging it, when `work` is not bounded.
+    async fn bounded<T>(work: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(LOOKUP_TIMEOUT * 4, work)
+            .await
+            .expect("the lookup has no time limit: it outlived four times LOOKUP_TIMEOUT")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_that_never_answers_ends_at_the_limit() {
+        let asked = tokio::time::Instant::now();
+        let err = bounded(resolve_checked(&strict(), NEVER_ANSWERS, 443))
+            .await
+            .unwrap_err();
+        assert_eq!(asked.elapsed(), LOOKUP_TIMEOUT);
+        match err {
+            ResolveError::TimedOut(timed_out) => assert_eq!(timed_out.host, NEVER_ANSWERS),
+            other => panic!("expected a timed-out lookup, got {other}"),
+        }
+    }
+
+    /// A v6 literal behind a proxy, bracketed or bare, never passes as a
+    /// name: the guard judges the address and refuses loopback and private.
+    #[tokio::test]
+    async fn behind_a_proxy_a_private_ipv6_literal_is_refused() {
+        let strict = EgressPolicy::default();
+        for authority in ["[::1]:443", "[fd00::5]", "::1", "fd00::5"] {
+            let host = common::util::strip_port(authority);
+            assert!(
+                matches!(
+                    resolve_checked(&strict, host, 0).await,
+                    Err(ResolveError::Refused(_))
+                ),
+                "{authority} -> {host}"
+            );
+            assert!(check_url(&strict, &format!("https://[{host}]/")).is_err());
+        }
+    }
+
+    /// The case the ruling is about: behind an environment proxy a FAILED
+    /// lookup passes, a timed-out one must not.
+    #[tokio::test(start_paused = true)]
+    async fn behind_a_proxy_a_timed_out_lookup_is_refused_and_a_failed_one_passes() {
+        let refused = bounded(check_host_via_proxy(NEVER_ANSWERS)).await;
+        match refused {
+            Err(GuardRefusal::LookupTimedOut(timed_out)) => {
+                assert_eq!(timed_out.host, NEVER_ANSWERS);
+            }
+            other => panic!("a timed-out lookup must refuse the request, got {other:?}"),
+        }
+        // A lookup that FAILS still passes: the proxy reports it.
+        assert!(check_host_via_proxy(LOOKUP_FAILS).await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_dial_path_reports_a_timed_out_lookup_as_its_own_refusal() {
+        let err = bounded(connect_tcp(NEVER_ANSWERS, 443)).await.unwrap_err();
+        match find_guard_refusal_anyhow(&err) {
+            Some(GuardRefusal::LookupTimedOut(timed_out)) => {
+                assert_eq!(timed_out.host, NEVER_ANSWERS);
+            }
+            other => panic!("expected a timed-out lookup in the chain, got {other:?}: {err:?}"),
+        }
+    }
+
+    /// The HTTP lane's resolver: the error must survive `reqwest`'s wrapping,
+    /// or the forward path would report an unreachable host.
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_lookup_survives_reqwest_error_wrapping() {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(StrictResolver))
+            .build()
+            .unwrap();
+        let err = bounded(client.get(format!("http://{NEVER_ANSWERS}:9/")).send())
+            .await
+            .unwrap_err();
+        match find_guard_refusal(&err) {
+            Some(GuardRefusal::LookupTimedOut(timed_out)) => {
+                assert_eq!(timed_out.host, NEVER_ANSWERS);
+            }
+            other => panic!("timed-out lookup lost ({other:?}) in: {err:?}"),
+        }
     }
 
     #[test]
@@ -948,9 +1157,8 @@ mod tests {
         assert_eq!(split_authority("10.0.0.5:80", 443), ("10.0.0.5", 80));
     }
 
-    /// The shape `strip_port` gets wrong: the guard must be shown `[::1]`,
-    /// not `[`, or a loopback dial becomes a lookup failure instead of a
-    /// refusal.
+    /// The guard must be shown `[::1]` whole, or a loopback dial becomes a
+    /// lookup failure instead of a refusal.
     #[test]
     fn authority_keeps_a_bracketed_ipv6_literal_whole() {
         assert_eq!(split_authority("[::1]:443", 80), ("[::1]", 443));
@@ -964,11 +1172,11 @@ mod tests {
     }
 
     #[test]
-    fn own_stores_come_from_the_database_url_and_redis() {
+    fn own_stores_come_from_the_database_url_and_the_shared_store() {
         assert_eq!(
             own_stores_from(
                 "postgresql://u:p%40ss@db.internal:6432/onecli",
-                Some(("redis", 6379))
+                Some("rediss://default:p%40ss@store.internal:6380")
             ),
             vec![
                 OwnStore {
@@ -976,12 +1184,26 @@ mod tests {
                     port: 6432
                 },
                 OwnStore {
-                    host: "redis".into(),
+                    host: "store.internal".into(),
+                    port: 6380
+                },
+            ]
+        );
+        // No port in a URL is that store's default.
+        assert_eq!(
+            own_stores_from("postgres://u@10.1.2.3/onecli", Some("redis://store")),
+            vec![
+                OwnStore {
+                    host: "10.1.2.3".into(),
+                    port: 5432
+                },
+                OwnStore {
+                    host: "store".into(),
                     port: 6379
                 },
             ]
         );
-        // No port in the URL is Postgres's default; no Redis is no entry.
+        // No shared store is no entry.
         assert_eq!(
             own_stores_from("postgres://u@10.1.2.3/onecli", None),
             vec![OwnStore {
@@ -1007,9 +1229,9 @@ mod tests {
         assert!(!stores.contains("10.0.0.6:5432".parse().unwrap()));
     }
 
-    /// The incident shape: an operator allows the private range the
-    /// gateway's database sits in. Everything else in the range opens; the
-    /// database itself never does, on any lane that dials with its port.
+    /// An operator allows the private range the gateway's database sits in.
+    /// Everything else in the range opens; the database itself never does,
+    /// on any lane that dials with its port.
     #[tokio::test]
     async fn the_allowlist_never_opens_an_own_store() {
         let (allow_all, _) = EgressPolicy::parse("127.0.0.0/8");

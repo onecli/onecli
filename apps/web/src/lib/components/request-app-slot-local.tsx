@@ -2,7 +2,7 @@ import { Plus } from "lucide-react";
 import type { RequestAppSlotProps } from "@/lib/components/request-app-slot";
 
 /**
- * Non-cloud "Request an app" slot — links to the OSS repo's issue form
+ * Non-cloud "Request an app" slot — links to the onecli/onecli issue form
  * pre-labeled `app request`. Cloud renders the in-app request dialog instead
  * (see the dispatcher in `@/lib/components/request-app-slot`); outside cloud
  * the Resend/Discord plumbing behind that dialog isn't configured, so a

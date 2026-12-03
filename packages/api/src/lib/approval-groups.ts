@@ -4,7 +4,7 @@
  * CLIENT-SAFE: pure data, no Node builtins, no I/O.
  *
  * A group is a DISPLAY choice only. Every approval in it is still its own
- * held request, decided on its own; "approve all" is N individual decisions
+ * held request, decided on its own; a card's "Allow once" is N individual decisions
  * over the exact ids the reviewer saw.
  *
  * Key, always within one agent and one app (the batch tag is the agent's
@@ -150,7 +150,7 @@ export const orderGroupRows = <A extends GroupableApproval>(
     return at(x.createdAt) - at(y.createdAt);
   });
 
-/** How long a tagged batch may go quiet before Approve all is offered over
+/** How long a tagged batch may go quiet before the allow buttons are offered over
  *  what arrived: long enough for a parallel send to land (well under a
  *  second when the agent sends the whole batch at once), short enough that
  *  a batch whose total was a miscount never blocks the reviewer. */
@@ -174,7 +174,7 @@ export interface BatchArrival {
 
 /**
  * Whether a card should wait for the rest of its batch before offering
- * Approve all, so a reviewer never approves a partial list believing it
+ * the allow buttons, so a reviewer never approves a partial list believing it
  * is the whole task. A count is the agent's claim: it can only ever make
  * the card wait (never approve anything), and only until the batch goes
  * quiet. `arrivedAt` are the arrival times of every request on the card.
@@ -203,12 +203,12 @@ export const batchArrival = (
 /**
  * What a card says about a tagged batch that isn't all here, the same on
  * every surface (plain text; a surface adds its own icon and how its
- * Approve all waits). Null when there is nothing to say.
+ * allow buttons wait). Null when there is nothing to say.
  *
  * Gone quiet with some missing does NOT mean they failed: an agent whose
  * harness runs one call at a time is blocked on THIS approval, so the rest
  * only leave after it is decided. The copy says that, and still says
- * Approve all covers only what is shown.
+ * an allow covers only what is shown.
  */
 export const batchArrivalNote = (arrival: BatchArrival): string | null => {
   if (arrival.arriving) {
@@ -219,7 +219,7 @@ export const batchArrivalNote = (arrival: BatchArrival): string | null => {
     arrival.missing === 1 ? "The other one" : `The other ${arrival.missing}`;
   return `${arrival.arrived} of ${arrival.total} here. ${rest} may only be sent after you decide ${
     arrival.arrived === 1 ? "this one" : "these"
-  }. Approve all covers the ${arrival.arrived} shown.`;
+  }. An allow covers the ${arrival.arrived} shown.`;
 };
 
 /** Most changes a summary lists before the card says "show each request":

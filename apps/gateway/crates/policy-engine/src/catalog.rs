@@ -200,6 +200,80 @@ pub(super) fn app_target_matches(
             .any(|tool| tool.hosts.iter().any(|h| host_matches(request_host, h)))
             || apps::provider_matches_host_and_path(provider, request_host, request_path);
     }
+    matched_tool(
+        provider,
+        tools,
+        request_host,
+        request_method,
+        request_path,
+        body,
+        conditions,
+        polarity,
+    )
+    .is_some()
+}
+
+/// Whether `tool_id` is the ONE catalog tool of `provider` (of all its tools,
+/// not a rule's list) that describes this request, and not one of several
+/// tools sharing a GraphQL endpoint. An "Always allow" click flips one tool
+/// for every future request it covers, so the tool must be the request's
+/// alone: when two tools describe it, or the operation lives in a body the
+/// card does not show (every Linear mutation is `POST /graphql`), flipping
+/// the listed one could allow more than the reviewer saw.
+pub(super) fn is_sole_tool(
+    provider: &str,
+    tool_id: &str,
+    request_host: &str,
+    request_method: &str,
+    request_path: &str,
+) -> bool {
+    let Some(provider_tools) = catalog().get(provider) else {
+        return false;
+    };
+    if provider_tools
+        .get(tool_id)
+        .is_none_or(|tool| tool.graphql_ops.is_some())
+    {
+        return false;
+    }
+    let mut hits = provider_tools.keys().filter(|id| {
+        matched_tool(
+            provider,
+            std::slice::from_ref(*id),
+            request_host,
+            request_method,
+            request_path,
+            ConditionBody::None,
+            &None,
+            PolicyAction::Allow,
+        )
+        .is_some()
+    });
+    hits.next().is_some_and(|id| id == tool_id) && hits.next().is_none()
+}
+
+/// Which of a tool-scoped app target's `tools` the request hits, in the
+/// target's listed order: the catalog tool a GRANT row's "needs approval" list
+/// names for this request, so the pending row can say which permission an
+/// "Always allow" click flips. The same fan-out as `app_target_matches`
+/// (hosts + mirrors, graphql discrimination, paths × methods); `None` for an
+/// empty tool list (the whole-app shape names no tool), an unknown provider,
+/// or a miss.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn matched_tool<'t>(
+    provider: &str,
+    tools: &'t [String],
+    request_host: &str,
+    request_method: &str,
+    request_path: &str,
+    body: ConditionBody<'_>,
+    conditions: &Option<serde_json::Value>,
+    polarity: PolicyAction,
+) -> Option<&'t String> {
+    let provider_tools = catalog().get(provider)?;
+    if tools.is_empty() {
+        return None;
+    }
     // The host is the app's per-tool catalog host OR an injection MIRROR of the
     // app (tool-independent → computed once): a path-scoped mirror (Gmail's
     // `www.googleapis.com/gmail/`), or — for a single-host-family app (all its
@@ -211,8 +285,8 @@ pub(super) fn app_target_matches(
     let host_via_mirror = apps::provider_matches_path_scoped(provider, request_host, request_path)
         || (single_host_family(provider_tools)
             && apps::provider_matches_host_and_path(provider, request_host, request_path));
-    tools.iter().any(|tool_id| {
-        let Some(tool) = provider_tools.get(tool_id) else {
+    tools.iter().find(|tool_id| {
+        let Some(tool) = provider_tools.get(tool_id.as_str()) else {
             return false;
         };
         let host_ok = tool.hosts.iter().any(|h| host_matches(request_host, h));
@@ -264,6 +338,48 @@ pub(super) fn app_target_matches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each Attio write shape is ONE tool's alone, so "Always allow" on it
+    /// flips exactly that permission. The assert (`PUT .../records`, which
+    /// can create) is never "Update record"; a PUT on a record id is.
+    #[test]
+    fn attio_write_shapes_each_name_one_sole_tool() {
+        let host = "api.attio.com";
+        let cases = [
+            (
+                "PUT",
+                "/v2/objects/people/records?matching_attribute=email_addresses",
+                "upsert_record",
+            ),
+            (
+                "PUT",
+                "/v2/objects/people/records/4f9c2d1e",
+                "update_record",
+            ),
+            (
+                "PATCH",
+                "/v2/objects/people/records/4f9c2d1e",
+                "update_record",
+            ),
+            ("POST", "/v2/objects/people/records", "create_record"),
+            ("PUT", "/v2/lists/deals/entries", "upsert_list_entry"),
+            ("PUT", "/v2/lists/deals/entries/7a1b", "update_list_entry"),
+            ("PATCH", "/v2/lists/deals/entries/7a1b", "update_list_entry"),
+        ];
+        for (method, path, tool) in cases {
+            assert!(
+                is_sole_tool("attio", tool, host, method, path),
+                "{method} {path} is {tool} alone"
+            );
+        }
+        assert!(!is_sole_tool(
+            "attio",
+            "update_record",
+            host,
+            "PUT",
+            "/v2/objects/people/records?matching_attribute=email_addresses"
+        ));
+    }
 
     #[test]
     fn zendesk_documented_endpoints_keep_method_host_and_depth_fences() {
@@ -625,7 +741,7 @@ mod tests {
     }
 
     // The app-target enforcement path — the primary path for app-permission rules,
-    // yet NEVER exercised by the step-4 shadow/corpus (which emit only network
+    // yet NEVER exercised by the shadow mode or the corpus (which emit only network
     // targets). These pin the equivalence the cutover's behavior-preservation
     // relies on: an app target matches EXACTLY the (host, path, method) fan-out the
     // shared catalog defines for its tools — no more, no less. Anchored on stable

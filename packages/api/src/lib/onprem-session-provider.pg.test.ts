@@ -1,13 +1,20 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-// This is the SELF-HOSTED identity layer, and cloud never builds it — the
-// api-server wires Cognito's session provider there instead. CI runs the
-// suite with NEXT_PUBLIC_EDITION=cloud job-wide and edition reads resolve at
-// module load, so pin it before any import evaluates or every assertion here
-// would silently read as "not signed in".
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+// This identity layer needs local sign-in. Install that answer before any
+// import or every assertion here would silently read as not signed in.
+await vi.hoisted(async () => {
+  (await import("../testing/build-capabilities")).installTestCapabilities(
+    false,
+  );
 });
+
+// This suite signs up several people to prove the identity library itself,
+// so it runs as a build with a team (an access check installed). One person
+// on a build without one is proven in one-person.pg.test.ts.
+vi.mock("./build-features", () => ({
+  buildFeaturesOn: () => true,
+  markBuildFeaturesOn: () => undefined,
+}));
 
 import { proofDatabaseUrl } from "../testing/pg-proof.js";
 
@@ -62,7 +69,6 @@ const cleanup = async () => {
     await db.agent.deleteMany({
       where: { workspace: { organizationId: { in: orgIds } } },
     });
-    await db.apiKey.deleteMany({ where: { userId: user.id } });
     await db.policyRuleV2.deleteMany({
       where: { workspace: { organizationId: { in: orgIds } } },
     });

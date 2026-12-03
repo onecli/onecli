@@ -366,33 +366,39 @@ describe("injection shapes", () => {
 /**
  * Org-scoped secrets are a tenancy boundary, not a convenience.
  *
- * Deleting the `scope = 'organization'` predicate from `db::find_secrets_by_org`
- * is a small change that compiles and breaks no other test.
+ * Dropping the vault fence (`db::within_vault`, or the shared ids passed to
+ * `db::find_org_secrets_by_ids`) is a small change that compiles and breaks
+ * no other test.
  */
 describe("secret scope", () => {
-  scenario("injects an organization-scoped secret", async (cx) => {
-    const upstream = await cx.upstream();
-    await cx.seed({
-      grantAll: true,
-      secrets: [
-        {
-          scope: "organization",
-          hostPattern: "127.0.0.1",
-          headerName: "x-test-key",
-          value: SECRET,
-        },
-      ],
-    });
-    const gw = await cx.startGateway();
+  // No organization-wide pool: an organization secret reaches an agent only
+  // when it is shared with the agent's vault.
+  scenario(
+    "never injects an organization secret not shared with the vault",
+    async (cx) => {
+      const upstream = await cx.upstream();
+      await cx.seed({
+        grantAll: true,
+        secrets: [
+          {
+            scope: "organization",
+            hostPattern: "127.0.0.1",
+            headerName: "x-test-key",
+            value: SECRET,
+          },
+        ],
+      });
+      const gw = await cx.startGateway();
 
-    await throughProxy(gw.origin, {
-      url: upstream.url("/v1/models"),
-      token: cx.ids.agentToken,
-    });
+      await throughProxy(gw.origin, {
+        url: upstream.url("/v1/models"),
+        token: cx.ids.agentToken,
+      });
 
-    const [seen] = await upstream.waitForRequests(1);
-    expect(seen?.header("x-test-key")).toBe(SECRET);
-  });
+      const [seen] = await upstream.waitForRequests(1);
+      expect(seen?.header("x-test-key")).toBeUndefined();
+    },
+  );
 
   scenario("lets the workspace secret win over the org one", async (cx) => {
     const upstream = await cx.upstream();

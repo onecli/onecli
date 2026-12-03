@@ -4,7 +4,18 @@ import { useId } from "react";
 import type { OAuthAccessLevels } from "@onecli/api/apps/types";
 import { RadioGroup, RadioGroupItem } from "@onecli/ui/components/radio-group";
 import { cn } from "@onecli/ui/lib/utils";
-import { selectableCard } from "@/lib/onboarding/_components/selectable";
+
+/** The selected / unselected card styles. The hover border applies only when
+ *  unselected, or `:hover` would outrank the brand outline. */
+const selectableCard = (isSelected: boolean): string =>
+  cn(
+    "border transition-all outline-none",
+    "focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]",
+    "active:scale-[0.98]",
+    isSelected
+      ? "border-brand bg-brand/5"
+      : "border-border bg-card hover:border-foreground/20",
+  );
 
 export interface AccessLevelSelectProps {
   levels: OAuthAccessLevels;

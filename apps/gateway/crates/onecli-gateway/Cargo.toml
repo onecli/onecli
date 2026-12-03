@@ -2,9 +2,7 @@
 name = "onecli-gateway"
 version = "0.1.0"
 edition = "2021"
-# The binary links the licensed `ee` crate in every build — see
-# /LICENSE-ENTERPRISE ("THE LICENSED PATHS") at the repository root.
-license = "Apache-2.0 AND LicenseRef-OneCLI-Enterprise"
+license = "Apache-2.0"
 publish = false
 
 [[bin]]
@@ -22,15 +20,16 @@ context = { path = "../context" }
 crypto = { path = "../crypto" }
 db = { path = "../db" }
 dbproxy = { path = "../dbproxy" }
-ee = { path = "../ee/ee" }
+external-source = { path = "../external-source" }
 proxy = { path = "../proxy" }
 server = { path = "../server" }
 shutdown = { path = "../shutdown" }
 telemetry = { path = "../telemetry" }
-vault = { path = "../vault" }
 
 # Error handling, CLI, async runtime, logging.
 anyhow = { workspace = true }
+# The SharedStores hook trait.
+async-trait = { workspace = true }
 clap = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -41,3 +40,12 @@ tracing-subscriber = { workspace = true }
 percent-encoding = { workspace = true }
 reqwest = { workspace = true }
 rustls = { workspace = true }
+
+# Turning core dumps off at start (`no_core_dumps`).
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+# The wiring tests encode their test key (already a workspace crate).
+base64 = { workspace = true }
+

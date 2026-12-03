@@ -52,7 +52,7 @@ pub async fn mitm(
     // Upstream TLS for the WebSocket leg, already resolved against the
     // operator's skip-verify configuration at CONNECT time.
     ws_connector: TlsConnector,
-    vault_injection_rules: Vec<InjectionRule>,
+    external_source_injection_rules: Vec<InjectionRule>,
     cache: Arc<dyn CacheStore>,
     proxy_ctx: Arc<ProxyContext>,
     approval_store: Arc<dyn ApprovalStore>,
@@ -74,7 +74,7 @@ pub async fn mitm(
     debug!(host = %hostname, "TLS handshake with client succeeded");
 
     let host_owned = host.to_string();
-    let vault_injection_rules = Arc::new(vault_injection_rules);
+    let external_source_injection_rules = Arc::new(external_source_injection_rules);
     let io = TokioIo::new(tls_stream);
 
     let conn = http1::Builder::new()
@@ -90,7 +90,7 @@ pub async fn mitm(
                 let ctx = Arc::clone(&proxy_ctx);
                 let approvals = Arc::clone(&approval_store);
                 let engine = Arc::clone(&policy_engine);
-                let vault_rules = Arc::clone(&vault_injection_rules);
+                let external_source_rules = Arc::clone(&external_source_injection_rules);
                 async move {
                     let is_ws = super::websocket::is_websocket_upgrade(&req);
                     let connection_id = connect::extract_connection_id(req.headers());
@@ -111,7 +111,7 @@ pub async fn mitm(
                         hostname,
                         &engine,
                         &*cache,
-                        &vault_rules,
+                        &external_source_rules,
                         connection_id.as_deref(),
                         request_path.as_deref(),
                     )
@@ -142,6 +142,10 @@ pub async fn mitm(
                                             &app_connections,
                                             &secret_choices,
                                         );
+                                        connect::mark_credential_unavailable(
+                                            &mut resp,
+                                            rules.credential_skipped,
+                                        );
                                         Ok(resp)
                                     }
                                     Err(e) => {
@@ -169,6 +173,10 @@ pub async fn mitm(
                                             &mut resp,
                                             &app_connections,
                                             &secret_choices,
+                                        );
+                                        connect::mark_credential_unavailable(
+                                            &mut resp,
+                                            rules.credential_skipped,
                                         );
                                         Ok(resp)
                                     }
@@ -229,10 +237,12 @@ pub async fn mitm(
     }
 }
 
-/// Pre-computed data for token endpoint interception responses.
+/// Pre-computed data for token endpoint interception responses. The token is
+/// a copy of an injection value, so it is a [`inject::Secret`] too: printed
+/// redacted and wiped on drop.
 #[derive(Debug)]
 pub struct InterceptToken {
-    pub access_token: String,
+    pub access_token: inject::Secret,
     pub expires_in: i64,
 }
 
@@ -248,8 +258,8 @@ struct FailedRequest {
 /// (DNS, connect, TLS, or an in-flight transport error).
 ///
 /// When the request went to a host none of the agent's granted host-gated
-/// connections is bound to, THAT is the explanation the agent needs — the
-/// #1137 shape is a placeholder hostname that does not resolve — so answer
+/// connections is bound to, THAT is the explanation the agent needs (often a
+/// placeholder hostname that does not resolve), so answer
 /// with the bound host(s), and record it in the activity feed like every
 /// other guidance answer. Otherwise, a failure to reach the upstream says so
 /// (`upstream_unreachable`); anything else keeps the generic 502.
@@ -301,6 +311,10 @@ pub struct ResolvedRules {
     /// The external vault that unreadable value comes from, when the fix is
     /// there (`ConnectResponse::credential_unavailable_vault`).
     pub credential_unavailable_vault: Option<crate::connect::UnavailableVault>,
+    /// Some granted secret for this host could not be produced, even if
+    /// another injected (`ConnectResponse::credential_skipped`): the response
+    /// carries `X-OneCLI-Credential: unavailable`.
+    pub credential_skipped: bool,
     /// Ready-to-use interception data when the resolved connection has a
     /// cached token that should be served instead of forwarding.
     pub intercept_token: Option<InterceptToken>,
@@ -318,12 +332,12 @@ pub struct ResolvedRules {
     pub body_transform: Option<apps::BodyTransform>,
     /// Per-agent resource policy (e.g. Dropbox folder allowlist) for the
     /// connection serving this host. Consumed by the cloud request guard to
-    /// enforce granular access; `None` in the common, unrestricted case.
-    pub session_policy: Option<serde_json::Value>,
+    /// enforce an access limit; `None` in the common, unrestricted case.
+    pub access_limit: Option<serde_json::Value>,
     /// Id of the app connection that won injection for this request; `None`
     /// when no connection serves it (secret/vault/uncredentialed traffic, the
     /// non-serving wipe, or a swallowed escalation). Same attribution law as
-    /// `session_policy`. `Target::Connection` policy decisions bind to it.
+    /// `access_limit`. `Target::Connection` policy decisions bind to it.
     pub winning_connection_id: Option<String>,
     /// Provider of that winning connection (`github-app`, not the `github`
     /// its shared host resolves to). Request logs are labelled with it, so
@@ -335,9 +349,6 @@ pub struct ResolvedRules {
     /// `github_org_access::record_for`). Advisory: it lets the hot path skip a
     /// write the database would also have skipped.
     pub github_org_access: Option<serde_json::Value>,
-    /// Cloud-only: spend budgets governing the effective credential for this host
-    /// (0/1 in practice).
-    pub budget_bindings: Vec<ee::budget::BudgetBinding>,
     /// The published new-model policy rules for this connection (from
     /// `ConnectResponse`), passed to the enforce seam. Empty when the
     /// engine is off, or before the org is backfilled.
@@ -345,14 +356,14 @@ pub struct ResolvedRules {
     /// The apps this connection's workspace may reach (from `ConnectResponse`), for
     /// the per-request availability pre-check. Unrestricted (all available) in
     /// OSS, when the org is "open", or when enforcement is off.
-    pub available_apps: db::AvailableApps,
+    pub reachable_apps: db::ReachableApps,
     /// Granted host-gated connections that refused THIS request because it
     /// went to a host other than their bound one (`AppConnectionResult::
     /// HostMismatch`), each annotated with that host. Set only when nothing
     /// else injected. Informational: the request still forwards; when it then
     /// fails in a way the mismatch explains (transport failure, an auth-class
     /// upstream response), the failure is answered with these choices instead
-    /// of a misleading generic error (#1137).
+    /// of a misleading generic error.
     pub host_mismatch: Option<Vec<crate::connect::ConnectionChoice>>,
 }
 
@@ -406,7 +417,7 @@ async fn resolve_rules(
     hostname: &str,
     engine: &PolicyEngine,
     cache: &dyn CacheStore,
-    vault_rules: &[InjectionRule],
+    external_source_rules: &[InjectionRule],
     connection_id: Option<&str>,
     request_path: Option<&str>,
 ) -> Result<ResolveResult, crate::connect::ConnectError> {
@@ -416,10 +427,16 @@ async fn resolve_rules(
     let organization_id = ctx.organization_id.as_deref().ok_or_else(|| {
         crate::connect::ConnectError::Internal("MITM session missing organization_id".to_string())
     })?;
+    let agent_id = ctx.agent_id.as_deref().ok_or_else(|| {
+        crate::connect::ConnectError::Internal("MITM session missing agent_id".to_string())
+    })?;
     let resp = connect::resolve_from_cache(
-        organization_id,
-        workspace_id,
-        &ctx.agent_token,
+        connect::CachedAgent {
+            organization_id,
+            workspace_id,
+            agent_id,
+            token: &ctx.agent_token,
+        },
         hostname,
         engine,
         cache,
@@ -459,10 +476,10 @@ async fn resolve_rules(
     let mut connection_label: Option<String> = None;
     let mut finalizer: Option<apps::RequestFinalizer> = None;
     let mut body_transform: Option<apps::BodyTransform> = None;
-    // Granular-access policy of the connection that wins injection (if any).
-    let mut session_policy: Option<serde_json::Value> = None;
+    // Access limit of the connection that wins injection (if any).
+    let mut access_limit: Option<serde_json::Value> = None;
     // Id of the connection that wins injection (if any) — rides with
-    // `session_policy` under the same attribution law.
+    // `access_limit` under the same attribution law.
     let mut winning_connection_id: Option<String> = None;
     let mut winning_provider: Option<String> = None;
     let mut host_mismatch: Option<Vec<crate::connect::ConnectionChoice>> = None;
@@ -471,7 +488,7 @@ async fn resolve_rules(
     // the secret rules. A shared host (e.g. www.googleapis.com) can carry
     // both an API-key secret (/youtube/*) and OAuth app connections
     // (/calendar/*, /drive/*); both rule sets are path-scoped and coexist —
-    // a secret must not preempt the apps (#428). When the secret rules
+    // a secret must not preempt the apps. When the secret rules
     // already serve this request's path, app-side escalations (ambiguity,
     // stale connection id, resolution errors) are best-effort no-ops rather
     // than failures of a request the secret alone satisfies.
@@ -497,7 +514,7 @@ async fn resolve_rules(
                 connection_label: cl,
                 finalizer: f,
                 body_transform: bt,
-                session_policy: sp,
+                access_limit: sp,
                 connection_id: cid,
                 pending,
             }) => {
@@ -508,7 +525,7 @@ async fn resolve_rules(
                 connection_label = cl;
                 finalizer = f;
                 body_transform = bt;
-                session_policy = sp;
+                access_limit = sp;
                 winning_provider = cid.is_some().then_some(provider);
                 winning_connection_id = cid;
             }
@@ -541,7 +558,7 @@ async fn resolve_rules(
             }
             Ok(AppConnectionResult::NoConnections) => {}
             // Nothing injects, exactly as `NoConnections`; the choices ride
-            // along so a downstream failure can be explained (#1137).
+            // along so a downstream failure can be explained.
             Ok(AppConnectionResult::HostMismatch { connections }) => {
                 host_mismatch = Some(connections);
             }
@@ -565,7 +582,10 @@ async fn resolve_rules(
             .find_map(|rule| {
                 rule.injections.iter().find_map(|inj| match inj {
                     inject::Injection::SetHeader { name, value } if name == "authorization" => {
-                        value.strip_prefix("Bearer ").map(|t| t.to_string())
+                        value
+                            .expose()
+                            .strip_prefix("Bearer ")
+                            .map(inject::Secret::new)
                     }
                     _ => None,
                 })
@@ -601,8 +621,11 @@ async fn resolve_rules(
     // connection awaiting its credential counts as "apps yielded rules": it
     // will inject once allowed, and adopting a vault credential alongside it
     // would apply two credentials to the same host.
-    if injection_rules.is_empty() && pending_injections.is_empty() && !vault_rules.is_empty() {
-        injection_rules = vault_rules.to_vec();
+    if injection_rules.is_empty()
+        && pending_injections.is_empty()
+        && !external_source_rules.is_empty()
+    {
+        injection_rules = external_source_rules.to_vec();
     }
 
     Ok(ResolveResult::Resolved {
@@ -610,24 +633,24 @@ async fn resolve_rules(
             injection_rules,
             pending_injections,
             policy_rules_v2: resp.policy_rules_v2,
-            available_apps: resp.available_apps,
+            reachable_apps: resp.reachable_apps,
             access_restricted: resp.access_restricted,
             credential_unavailable: resp.credential_unavailable,
             credential_unavailable_vault: resp.credential_unavailable_vault,
+            credential_skipped: resp.credential_skipped,
             intercept_token,
             plan: resp.plan,
             rewrite_host,
             connection_label,
             finalizer,
             body_transform,
-            session_policy,
+            access_limit,
             github_org_access: crate::github_org_access::record_for(
                 &resp.app_connections,
                 winning_connection_id.as_deref(),
             ),
             winning_connection_id,
             winning_provider,
-            budget_bindings: resp.budget_bindings,
             host_mismatch,
         }),
         app_connections: resp.app_connections,
@@ -639,6 +662,10 @@ async fn resolve_rules(
 mod tests {
     use super::*;
 
+    /// The agent's credential, and the connect cache subject it reads.
+    const TOKEN: &str = "oc_agent_aaaaaaaaaaaa_0000000000000000000000000000000000000000000";
+    const SUBJECT: &str = "cred.aaaaaaaaaaaa";
+
     use crate::connect::{seed_app_injection_cache, ConnectResponse};
     use inject::{apply_injections, Injection};
 
@@ -648,10 +675,11 @@ mod tests {
         ProxyContext {
             workspace_id: Some("p1".to_string()),
             organization_id: Some("o1".to_string()),
-            agent_id: None,
+            agent_id: Some("a1".to_string()),
             agent_name: None,
             agent_identifier: None,
-            agent_token: "tok".to_string(),
+            agent_token: TOKEN.to_string(),
+            vault_id: None,
         }
     }
 
@@ -660,10 +688,12 @@ mod tests {
             id: id.to_string(),
             provider: provider.to_string(),
             scope: "workspace".to_string(),
+            owner_org_id: "org_1".into(),
             credentials: None,
             label: None,
             metadata: None,
-            session_policy: None,
+            access_limit: None,
+            ..Default::default()
         }
     }
 
@@ -672,9 +702,11 @@ mod tests {
             path_pattern: pattern.to_string(),
             injections: vec![Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: value.to_string(),
+                value: value.to_string().into(),
             }],
             secret: None,
+            item: None,
+            allow_plain_http: false,
         }
     }
 
@@ -683,9 +715,11 @@ mod tests {
             path_pattern: pattern.to_string(),
             injections: vec![Injection::SetParam {
                 name: name.to_string(),
-                value: value.to_string(),
+                value: value.to_string().into(),
             }],
             secret: None,
+            item: None,
+            allow_plain_http: false,
         }
     }
 
@@ -702,12 +736,12 @@ mod tests {
             organization_id: Some("o1".to_string()),
             ..Default::default()
         };
-        let key = format!("connect:o1:p1:tok:{hostname}");
-        store.set(&key, &resp, 60).await;
+        let key = crate::connect::connect_cache_key("o1", "p1", SUBJECT, hostname);
+        crate::connect::seed_connect_cache(store.as_ref(), "o1", &key, TOKEN, &resp).await;
     }
 
     /// Seed the app-injection cache for a fixture connection (no
-    /// session_policy → no cache-key suffix), labeled "Conn".
+    /// access_limit → no cache-key suffix), labeled "Conn".
     async fn seed_app_injection(
         store: &Arc<dyn CacheStore>,
         conn_id: &str,
@@ -944,7 +978,7 @@ mod tests {
         assert_eq!(auth, None);
         assert!(path.contains("key=yt-key"));
         assert!(rules.connection_label.is_none());
-        assert!(rules.session_policy.is_none());
+        assert!(rules.access_limit.is_none());
         assert!(rules.winning_connection_id.is_none());
         assert!(rules.winning_provider.is_none());
     }
@@ -1079,6 +1113,8 @@ mod tests {
         };
         let token = rules.intercept_token.expect("intercept token");
         assert_eq!(token.access_token, "app-tok");
+        // Held as a Secret: a Debug of the rules shows no part of it.
+        assert!(!format!("{token:?}").contains("app-tok"), "{token:?}");
     }
 
     #[tokio::test]
@@ -1151,18 +1187,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn vault_fallback_when_no_secret_or_app_rules() {
+    async fn external_source_fallback_when_no_secret_or_app_rules() {
         let engine = PolicyEngine::test_stub();
         let store = cache::in_memory();
         seed_connect(&store, HOST, vec![], vec![]).await;
-        let vault_rules = vec![header_rule("*", "Basic vault-cred")];
+        let external_source_rules = vec![header_rule("*", "Basic vault-cred")];
 
         let res = resolve_rules(
             &ctx(),
             HOST,
             &engine,
             &*store,
-            &vault_rules,
+            &external_source_rules,
             None,
             Some("/anything"),
         )
@@ -1175,7 +1211,7 @@ mod tests {
         assert_eq!(auth.as_deref(), Some("Basic vault-cred"));
     }
 
-    // ── host mismatch (#1137) ─────────────────────────────────────────────
+    // ── host mismatch ─────────────────────────────────────────────────────
 
     use response::test_support::{body_json, TestBody};
 
@@ -1190,7 +1226,11 @@ mod tests {
         row.credentials = Some(
             engine
                 .crypto
-                .encrypt(&creds.to_string())
+                .encrypt(
+                    &creds.to_string(),
+                    // The row's own owner, as resolution opens it.
+                    &crypto::owners::APP_CONNECTION_CREDENTIALS.owner(&row.owner_org_id, id),
+                )
                 .await
                 .expect("encrypt"),
         );
@@ -1297,10 +1337,12 @@ mod tests {
             id: id.to_string(),
             provider: "salesforce".to_string(),
             scope: "workspace".to_string(),
+            owner_org_id: "org_1".into(),
             credentials: None,
             label: Some("jane@acme.com".to_string()),
             metadata: instance_host.map(|h| serde_json::json!({ "bound_host": h })),
-            session_policy: None,
+            access_limit: None,
+            ..Default::default()
         }
     }
 
@@ -1316,9 +1358,14 @@ mod tests {
             alias_connections,
             ..Default::default()
         };
-        store
-            .set(&format!("connect:o1:p1:tok:{host}"), &resp, 60)
-            .await;
+        crate::connect::seed_connect_cache(
+            store.as_ref(),
+            "o1",
+            &crate::connect::connect_cache_key("o1", "p1", SUBJECT, host),
+            TOKEN,
+            &resp,
+        )
+        .await;
         let res = resolve_rules(
             &ctx(),
             host,
@@ -1336,9 +1383,9 @@ mod tests {
         rules
     }
 
-    /// The prod incident: an agent with a connected Salesforce org calls
-    /// `login.salesforce.com`. Nothing may inject there, but the request must
-    /// carry the bound host so the failure is answered with it.
+    /// An agent with a connected Salesforce org calls `login.salesforce.com`.
+    /// Nothing may inject there, but the request must carry the bound host
+    /// so the failure is answered with it.
     #[tokio::test]
     async fn alias_host_records_the_bound_host_without_injecting() {
         let rules = resolve_alias(

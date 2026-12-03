@@ -23,12 +23,17 @@ import type {
 // strictness) and "org is un-overridable" (needs strictness to beat identity).
 // Splitting org/workspace and combining by strictest honors both.
 
+/** The `source` of an item permission rule. */
+const PERMISSION_SOURCE = "permission";
+
 const identityMatches = (rule: NewRule, request: PolicyRequest): boolean =>
   rule.identities.length === 0 ||
   rule.identities.some((i) => {
     switch (i.type) {
-      case "agent":
-        return i.id === request.agentId;
+      case "unresolved":
+        return false;
+      case "profile":
+        return request.profileId !== undefined && i.id === request.profileId;
       case "user":
         return (request.userIds ?? []).includes(i.id);
       case "group":
@@ -106,12 +111,20 @@ const targetMatches = (
       }
       return appTargetMatches(request, provider, target.tools, rule.conditions);
     }
-    case "secret":
+    case "secret": {
       // A secret gates its host (step 8): permit on allow / block on block, like an
       // `app` target. Matches when the request host matches ANY resolved host
       // pattern (host-only, mirroring the connect-time injection filter — permit ⟺
       // inject). Empty patterns = unresolved/deleted secret → never matches.
+      // An item permission rule governs its ITEM, not the host: it matches only
+      // when this request carries that secret. A level-scope target (no id,
+      // none is written) matches by host, failing closed. Mirrors evaluate.rs.
+      if (rule.source === PERMISSION_SOURCE && target.secretId !== undefined) {
+        if (!(request.injectedSecretIds ?? []).includes(target.secretId))
+          return false;
+      }
       return target.hostPatterns.some((h) => hostMatches(request.host, h));
+    }
   }
 };
 
@@ -131,23 +144,57 @@ interface LevelMatch {
   rule: NewRule;
 }
 
-/** First matching rule in priority order within one scope. */
-const firstMatch = (
+/** The item an item permission rule governs (its secret or connection
+ * target); a rule with neither is its own group. Mirrors `item_key`. */
+const itemKey = (rule: NewRule): string | NewRule => {
+  for (const t of rule.targets) {
+    if (t.kind === "secret" && t.secretId !== undefined) return t.secretId;
+    if (t.kind === "connection") return t.connectionId;
+  }
+  return rule;
+};
+
+/**
+ * One level's verdict, from two layers (mirrors `level_match`): the custom
+ * layer is first-match over every rule that is not an item permission; the
+ * item layer groups permission rules by item, first match inside an item (its
+ * tool rows before its switch), strictest across items (earliest on a tie).
+ * The stricter layer wins, the custom rule on a tie.
+ */
+const levelMatch = (
   rules: NewRule[],
   request: PolicyRequest,
 ): LevelMatch | null => {
-  // Stable sort by priority: equal-priority rules keep their loader order, which
-  // is `ORDER BY priority, id` — so first-match matches the gateway's
-  // `ORDER BY r.priority, r.id`. The row id isn't on the pure NewRule (it rides as
-  // sim metadata), so the (priority, id) order is established by the loaders, not
-  // re-derived here; JS Array.sort is stable, so ties are preserved.
-  const ordered = [...rules].sort((a, b) => a.priority - b.priority);
+  const ordered = inOrder(rules);
+  const customRule = ordered.find(
+    (r) => r.source !== PERMISSION_SOURCE && ruleMatches(r, request),
+  );
+  const custom: LevelMatch | null = customRule
+    ? { rank: strictnessRank(customRule), rule: customRule }
+    : null;
+  const decided = new Set<string | NewRule>();
+  let item: LevelMatch | null = null;
   for (const rule of ordered) {
-    if (ruleMatches(rule, request)) {
-      return { rank: strictnessRank(rule), rule };
-    }
+    if (rule.source !== PERMISSION_SOURCE) continue;
+    const key = itemKey(rule);
+    if (decided.has(key) || !ruleMatches(rule, request)) continue;
+    decided.add(key);
+    const rank = strictnessRank(rule);
+    if (item === null || rank < item.rank) item = { rank, rule };
   }
-  return null;
+  if (custom !== null && item !== null)
+    return item.rank < custom.rank ? item : custom;
+  return custom ?? item;
+};
+
+const inOrder = (rules: NewRule[]): NewRule[] => {
+  // Stable sort by priority: equal-priority rules keep their loader order,
+  // which is `POLICY_RULE_ORDER` (priority, stable id, row id), the same three
+  // keys as the gateway's `ORDER BY r.priority, r.logical_id, r.id`. Neither id
+  // is on the pure NewRule (they ride as sim metadata), so the loaders set the
+  // order of a tie, and it is not derived again here. JS Array.sort is stable,
+  // so ties are preserved.
+  return [...rules].sort((a, b) => a.priority - b.priority);
 };
 
 const toDecision = (rule: NewRule): Decision => {
@@ -193,8 +240,8 @@ export const evaluatePolicyOutcome = (
     (r) => !r.isDefault && r.scope === "workspace",
   );
 
-  const orgMatch = firstMatch(orgExplicit, request);
-  const workspaceMatch = firstMatch(workspaceExplicit, request);
+  const orgMatch = levelMatch(orgExplicit, request);
+  const workspaceMatch = levelMatch(workspaceExplicit, request);
 
   // A Default Rule Block is a HARD FLOOR at its level: the org default's Block
   // may not be opened by a workspace ALLOW (only an org allow rule or an org allow

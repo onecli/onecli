@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-// Focused unit tests for step-6 identity authz + plan-gate: the level restriction
+// Unit tests for identity authz and the rule-action gate: the level restriction
 // (workspace → agent/any; org → user/group/any), the org-scoped
 // ownership check (the IDOR guard), and the directory-identity plan token. Both
 // helpers are DB-light, so we mock @onecli/db with the workspace lookup + the

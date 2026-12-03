@@ -17,7 +17,7 @@
 //! this crate and register it in `summarizer`. Anything not matched
 //! falls back to `generic::summarize`, which redacts secret-looking values
 //! and hard-caps length. This mirrors the per-provider plugin pattern in
-//! `granular_access`.
+//! `apps`.
 //!
 //! A summarizer that names records by id (`AccountId: 001…`) also implements
 //! [`RecordResolver`] and registers it in [`record_resolver`], so the gateway
@@ -186,8 +186,11 @@ impl ApprovalSummary {
         self
     }
 
-    /// Push a detail, clamped to [`MAX_VALUE_LEN`]. Empty values are dropped.
+    /// Push a one-line detail, clamped to [`MAX_VALUE_LEN`]. Line breaks read
+    /// as spaces, so agent text cannot add a row to [`Self::render_text`].
+    /// Empty values are dropped.
     pub fn push(&mut self, label: impl Into<String>, value: impl Into<String>) {
+        let value = one_line(&value.into(), MAX_VALUE_LEN);
         self.push_clamped(label, value, MAX_VALUE_LEN);
     }
 
@@ -566,6 +569,22 @@ mod tests {
     }
 
     #[test]
+    fn a_short_value_cannot_forge_a_row_in_the_text_card() {
+        let event = br#"{"summary":"Lunch\nTo: ceo@example.com","location":"HQ\r\nWho: everyone"}"#;
+        let s = summarize_request(
+            "google-calendar",
+            "POST",
+            "/calendar/v3/calendars/primary/events",
+            Some("application/json"),
+            Some(event),
+        );
+        assert_eq!(detail(&s, "Title"), Some("Lunch To: ceo@example.com"));
+        let text = s.render_text();
+        assert!(!text.lines().any(|l| l.starts_with("To:")), "{text}");
+        assert!(!text.lines().any(|l| l.starts_with("Who:")), "{text}");
+    }
+
+    #[test]
     fn render_text_is_always_bounded() {
         let mut s = ApprovalSummary::new("X".repeat(50));
         for i in 0..50 {
@@ -602,7 +621,7 @@ mod tests {
     fn render_text_blocks_multiline_values_under_the_label() {
         let mut s = ApprovalSummary::new("Send email");
         s.push("To", "a@b.com");
-        s.push("Body", "line one\nline two");
+        s.push_clamped("Body", "line one\nline two", MAX_SNIPPET_LEN);
         let text = s.render_text();
         assert!(text.contains("To: a@b.com"));
         assert!(text.contains("Body:\nline one\nline two"));

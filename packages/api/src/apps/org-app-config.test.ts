@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "cloud";
+await vi.hoisted(async () => {
+  (await import("../testing/build-capabilities")).installTestCapabilities(true);
 });
 
 const store = vi.hoisted(() => ({

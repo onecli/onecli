@@ -1,11 +1,13 @@
 //! Shared server context: the state handed to every request handler and the
 //! per-tunnel proxy context.
 //!
-//! Lives outside the `gateway` server module so feature code (`ee/`) and the
+//! Lives outside the `gateway` server module so the build's hooks and the
 //! control-plane routes can name these types without depending on the server
 //! itself — the direction the crate DAG enforces.
 
 pub mod auth;
+pub mod credentials;
+pub mod hooks;
 pub mod refresh_gate;
 
 use std::pin::Pin;
@@ -20,7 +22,7 @@ use ca::CertificateAuthority;
 use cache::CacheStore;
 use crypto::CryptoService;
 use vault::keepersecurity::KeeperSecurityVaultProvider;
-use vault::onepassword::OnePasswordVaultProvider;
+use external_source::onepassword::OnePasswordSourceProvider;
 
 pub use refresh_gate::RefreshGate;
 
@@ -36,6 +38,11 @@ pub struct ProxyContext {
     /// The proxy credential this session authenticated with. Always present:
     /// both proxy handlers refuse untokened requests before building a context.
     pub agent_token: String,
+    /// The vault the agent draws from, when it is on its vault's
+    /// profile. `None` for an agent with no profile row: it may also draw
+    /// from the organization, so no one vault names its requests. For the
+    /// request log only: nothing decides access from it.
+    pub vault_id: Option<String>,
 }
 
 /// The agent a connect link names: its id, so the dashboard can switch the
@@ -79,9 +86,12 @@ pub struct GatewayState {
     pub policy_engine: Arc<PolicyEngine>,
     pub cache: Arc<dyn CacheStore>,
     /// Provider-agnostic vault service for credential fetching.
-    pub vault_service: Arc<vault::VaultService>,
+    pub external_source_service: Arc<external_source::ExternalSourceService>,
     /// Manual approval store for held requests.
     pub approval_store: Arc<dyn ApprovalStore>,
+    /// Tells every gateway process that a workspace's cache was flushed
+    /// (`cache::flush`). A single gateway has none.
+    pub flush_signal: Arc<dyn cache::flush::FlushSignal>,
 }
 
 /// Resolves CONNECT policy by querying the database directly via SQLx
@@ -90,7 +100,7 @@ pub struct PolicyEngine {
     pub pool: sqlx::PgPool,
     pub crypto: Arc<CryptoService>,
     /// Resolves `op://` references for secrets with `value_source = "onepassword"`.
-    /// The same `Arc` is also registered as a `VaultService` provider (where it
+    /// The same `Arc` is also registered as an `ExternalSourceService` provider (where it
     /// acts only as a connection holder — it never races on hostname).
     pub onepassword: Arc<OnePasswordVaultProvider>,
     /// Resolves `keeper://` references for secrets with `value_source = "keepersecurity"`.
@@ -98,6 +108,11 @@ pub struct PolicyEngine {
     /// Serializes OAuth refreshes of one connection across every instance
     /// sharing the database, on its own small pool (see [`RefreshGate`]).
     pub refresh_gate: Arc<RefreshGate>,
+    /// Checks hashed credentials: an agent's `oc_agent_` on the
+    /// proxy, a moved old key on the browser routes. Built once at start
+    /// from `CREDENTIAL_PEPPER_SECRET`. With no usable pepper it refuses
+    /// every hashed credential.
+    pub credentials: Arc<credentials::CredentialHasher>,
 }
 
 // ── Response stream aliases ─────────────────────────────────────────────
@@ -274,13 +289,13 @@ impl PolicyEngine {
     pub fn test_with_pool(pool: sqlx::PgPool, lock_wait: std::time::Duration) -> Self {
         use crypto::CryptoService;
         use vault::keepersecurity::KeeperSecurityVaultProvider;
-        use vault::onepassword::OnePasswordVaultProvider;
+        use external_source::onepassword::OnePasswordSourceProvider;
 
         let crypto = Arc::new(
             CryptoService::from_base64_key("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
                 .expect("test key"),
         );
-        let onepassword = Arc::new(OnePasswordVaultProvider::new(
+        let onepassword = Arc::new(OnePasswordSourceProvider::new(
             pool.clone(),
             Arc::clone(&crypto),
         ));
@@ -297,6 +312,8 @@ impl PolicyEngine {
             onepassword,
             keepersecurity,
             refresh_gate: Arc::new(RefreshGate::with_pool(refresh_pool, lock_wait)),
+            // No pepper: a test that checks hashed credentials sets its own.
+            credentials: Arc::new(credentials::CredentialHasher::disabled()),
         }
     }
 }

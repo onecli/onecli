@@ -1,14 +1,11 @@
 /**
- * Policy runtime edition helpers. Pure and dependency-free (reads only
- * `process.env` plus the pure edition parser), so it is safe to import from
- * routes, middleware, or a standalone startup entry.
+ * Policy phrasing helpers. Dependency-free beyond the build's answers, so it
+ * is safe to import from routes, middleware, or a standalone startup entry.
  */
-import { parseEdition } from "./edition";
+import { buildCapability } from "./build-capabilities";
 
-const runtimeEdition = () =>
-  parseEdition(process.env.EDITION ?? process.env.NEXT_PUBLIC_EDITION).edition;
-
-/** Whether this runtime is the onprem edition — used by the shared policy
- * service to phrase capability rejections as OneCLI Cloud pointers there
- * (byte-identical messages everywhere else). */
-export const isOnpremEdition = (): boolean => runtimeEdition() === "onprem";
+/** Whether a refusal of a feature this build lacks says where to find it.
+ * The shared policy service phrases capability rejections as OneCLI Cloud
+ * pointers there (byte-identical messages everywhere else). */
+export const rejectionsPointToCloud = (): boolean =>
+  buildCapability("rejectionsPointToCloud");

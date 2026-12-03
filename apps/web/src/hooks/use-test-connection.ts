@@ -2,9 +2,10 @@
 
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { testConnection } from "@/lib/api/connection-test";
-import { queryKeys } from "@/lib/api/keys";
+import { useQueryKeys } from "@/hooks/use-query-keys";
 
 export const useTestConnection = () => {
+  const queryKeys = useQueryKeys();
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: testConnection,

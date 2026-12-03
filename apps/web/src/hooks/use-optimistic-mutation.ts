@@ -23,7 +23,7 @@ import { writeErrorToast } from "@/lib/api/write-error-toast";
  */
 export interface OptimisticWrite<TData, TVariables> {
   /** Related writes that refresh the truth once, after the last settles
-   * ("grants", "crons"…). Also the mutation key, so a view can ask whether
+   * ("grants", "policy"…). Also the mutation key, so a view can ask whether
    * its family is writing (to pause a poll, or to mark a row as settling). */
   family: string;
   /** The item a write targets. Writes to one item run in click order, and
@@ -46,7 +46,7 @@ export interface OptimisticWrite<TData, TVariables> {
   /** The failure toast's title: what did NOT happen. */
   failure: (qc: QueryClient, variables: TVariables) => string;
   /** A side effect of success that must outlive the row that clicked: a
-   * remove's confirmation ("Schedule deleted"), said once the server agrees,
+   * remove's confirmation ("Rule deleted"), said once the server agrees,
    * since the row and its dialog are gone the moment it was clicked. */
   succeeded?: (data: TData, variables: TVariables) => void;
 }
@@ -115,8 +115,3 @@ export const useWriteSettling = (
     mutationKey: optimisticKey(family),
     predicate: (mutation) => matches(mutation.state.variables),
   }) > 0;
-
-/** Whether any write of `family` is in flight: pause a poll while it is, or
- * the poll repaints the pre-click state over the click. */
-export const useFamilyWriting = (family: string): boolean =>
-  useIsMutating({ mutationKey: optimisticKey(family) }) > 0;

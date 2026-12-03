@@ -1,8 +1,9 @@
 import { db, Prisma } from "@onecli/db";
-import { generateApiKey } from "./api-key-service";
 import { generateWorkspaceId, generateOrganizationId } from "../lib/ids";
 import { getNewOrgPolicySeeder } from "../providers";
+import { createVaultInTx } from "./access-profile-service";
 import { logger } from "../lib/logger";
+import { ServiceError } from "./errors";
 import { orgNameFromEmail } from "../lib/email-org-name";
 import {
   validateDisplayName,
@@ -63,6 +64,11 @@ export const activeMembershipWhere = {
  *
  * Used by `resolveUser()`, `resolveApiAuth()`, and the session route to map
  * an authenticated user to a workspace without creating anything.
+ *
+ * Both reads order by creation time, then by id. Two rows made in the same
+ * instant would otherwise come back in whichever order the database chose,
+ * and the gateway, which asks the same question in SQL, could pick the
+ * other one.
  */
 export const findUserDefaultWorkspace = async (
   userId: string,
@@ -71,7 +77,7 @@ export const findUserDefaultWorkspace = async (
   const membership = await client.organizationMember.findFirst({
     where: { userId, ...activeMembershipWhere },
     select: { organizationId: true },
-    orderBy: { createdAt: "asc" },
+    orderBy: [{ createdAt: "asc" }, { organizationId: "asc" }],
   });
   if (!membership) return null;
 
@@ -81,29 +87,14 @@ export const findUserDefaultWorkspace = async (
       createdByUserId: userId,
     },
     select: { id: true, organizationId: true },
-    orderBy: { createdAt: "asc" },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
   });
 };
-
-/**
- * The nested-write seeds every user-facing workspace is born with: one API key.
- * The single definition all provision sites spread into their `workspace.create`
- * data (bootstrap, workspace creation, membership provisioning) — the guarded
- * split-write variant for existing workspaces is `ensureWorkspaceSeeds` below.
- *
- * No agent is seeded: a workspace starts empty and the user creates the agents
- * they want. Seeding one handed out a token nobody asked for, and the flag
- * that marked it made it undeletable.
- */
-export const defaultWorkspaceSeed = (userId: string, userEmail: string) => ({
-  apiKeys: { create: { key: generateApiKey(), userId, userEmail } },
-});
 
 /** The naming derivations every org-bootstrap arm shares. */
 const bootstrapNames = (
   userId: string,
   userEmail: string,
-  ownerName: string | null | undefined,
   displayName?: string,
 ) => {
   const orgName = displayName || orgNameFromEmail(userEmail) || "Personal";
@@ -111,47 +102,73 @@ const bootstrapNames = (
   return {
     orgName,
     orgSlug: `${baseSlug}-${userId.slice(0, 8)}`,
-    workspaceName: workspaceNameForOwner(ownerName, userEmail),
   };
 };
 
 /**
- * The slug a user's workspace gets when it is born into an org WITH history
- * (member provisioning, the bootstrap repair arm): the userId suffix keeps the
- * per-org slug unique even when two same-named members join the same org.
+ * The name every personal vault is born with. Fixed: a personal vault is
+ * never renamed, so the word is the same for everyone and in every
+ * organization.
  */
-const userSuffixedSlug = (workspaceName: string, userId: string) =>
-  `${slugify(workspaceName) || "workspace"}-${userId.slice(0, 8)}`;
+export const PERSONAL_VAULT_NAME = "Personal";
 
 /**
- * The data block a user's own default workspace is born from — shared by the
- * fresh create (nested under the org), the repair arm, and member
- * provisioning, so the shapes can never drift.
+ * Makes `userId`'s personal vault in `organizationId`, in the caller's open
+ * transaction: the vault row names its person (`personal_user_id`), and the
+ * person's own sharing row comes with it, like every vault a person makes.
+ * Only that person and their agents use it. Admins do not reach it, it is
+ * never shared, renamed or deleted by hand, and it goes when the person
+ * leaves (`departingPersonalVaults`). The one maker of a person's own vault:
+ * a new organization's owner and every joining member get theirs here.
+ *
+ * One per person per organization: the unique key on
+ * (organization_id, personal_user_id) refuses a second with P2002, and the
+ * callers' transactions roll back whole on it.
+ *
+ * The vault itself is born with no key or agent. A fresh organization
+ * seeds a Test key after its bootstrap commits. A joining member's vault
+ * stays empty, and agents are made only when someone connects one.
+ *
+ * The slug is `personal-` and the start of the user id. A slug in the
+ * organization that already holds it (a vault someone named that way) gets
+ * six random characters on the end.
  */
-const ownerWorkspaceData = (
+export const createPersonalVaultInTx = async (
+  client: Prisma.TransactionClient,
+  organizationId: string,
   userId: string,
   userEmail: string,
-  workspaceName: string,
-  slug: string,
-) => ({
-  id: generateWorkspaceId(),
-  name: workspaceName,
-  slug,
-  createdByUserId: userId,
-  createdByUserEmail: userEmail,
-  ...defaultWorkspaceSeed(userId, userEmail),
-  // Creator's WorkspaceAccess binding (step 13), seeded owner (13c) with the
-  // workspace. Inert in OSS (nothing reads bindings without RBAC); load-bearing
-  // in cloud.
-  accessBindings: { create: { userId, role: "owner" } },
-});
+) => {
+  const ownSlug = `personal-${userId.slice(0, 8)}`;
+  const taken = await client.workspace.findUnique({
+    where: { organizationId_slug: { organizationId, slug: ownSlug } },
+    select: { id: true },
+  });
+  return createVaultInTx(client, organizationId, {
+    id: generateWorkspaceId(),
+    name: PERSONAL_VAULT_NAME,
+    slug: taken ? `${ownSlug}-${randomSlugTail()}` : ownSlug,
+    personalUserId: userId,
+    createdByUserId: userId,
+    createdByUserEmail: userEmail,
+    // The person's own owner row, written with the vault. The shared
+    // principal lookup reads it, so deny rules match the person on every
+    // build.
+    accessBindings: { create: { userId, role: "owner" } },
+  });
+};
 
 /**
- * The one statement that brings a user's organization into existence: org,
- * owner membership and default workspace as a single nested create, atomic by
- * Prisma's nested-write guarantee. A crash or a lost race can no longer leave
- * a membership without its workspace — the state that used to wedge every
- * subsequent session sync on the org-slug unique constraint.
+ * Brings a user's organization into existence: the org with its owner
+ * membership, then the owner's personal vault, in the caller's open
+ * transaction. Both callers pass one, so a crash or a lost race cannot leave
+ * a membership without its vault — the state that used to wedge every
+ * subsequent session sync on the org-slug unique constraint. The vault is its
+ * own write, not nested under the org, so that it goes through
+ * `createVaultInTx` like every other vault.
+ *
+ * A new organization starts with the owner's personal vault only. Vaults for
+ * others are made by hand.
  */
 const createOrgWithDefaultWorkspace = async (
   client: Prisma.TransactionClient,
@@ -160,34 +177,30 @@ const createOrgWithDefaultWorkspace = async (
     userEmail: string;
     orgName: string;
     orgSlug: string;
-    workspaceName: string;
   },
 ) => {
-  const { userId, userEmail, orgName, orgSlug, workspaceName } = args;
+  const { userId, userEmail, orgName, orgSlug } = args;
+  // Made here, not inline, because the vault's access profile names it.
+  const organizationId = generateOrganizationId();
   const org = await client.organization.create({
     data: {
-      id: generateOrganizationId(),
+      id: organizationId,
       name: orgName,
       slug: orgSlug,
       members: { create: { userId, userEmail, role: "owner" } },
-      workspaces: {
-        create: ownerWorkspaceData(
-          userId,
-          userEmail,
-          workspaceName,
-          // The org is brand new, so the bare slug cannot collide. The fallback
-          // only matters if the naming rules ever loosen past slugify's alphabet.
-          slugify(workspaceName) || "workspace",
-        ),
-      },
     },
-    select: {
-      id: true,
-      workspaces: { select: { id: true, organizationId: true } },
-    },
+    select: { id: true },
   });
-  // Just created with exactly one nested workspace.
-  return { workspace: org.workspaces[0]!, organization: { id: org.id } };
+  const vault = await createPersonalVaultInTx(
+    client,
+    org.id,
+    userId,
+    userEmail,
+  );
+  return {
+    workspace: { id: vault.id, organizationId: vault.organizationId },
+    organization: { id: org.id },
+  };
 };
 
 /**
@@ -202,29 +215,34 @@ const createOrgWithDefaultWorkspace = async (
  * `resolveAuthenticatedUser()`) go through `ensureUserOrganization` below,
  * which serializes concurrent syncs and converges instead of throwing.
  *
- * `displayName` names the ORGANIZATION only (the "New organization" flow
- * passes the user-typed org name here, not the person's name). The workspace
- * is named after the owner, whose display name is read from their user row —
- * always present by the time any caller runs.
+ * `displayName` names the ORGANIZATION (the "New organization" flow passes
+ * the user-typed org name here, not the person's name). The owner's vault is
+ * their personal vault, named "Personal".
  */
 export const bootstrapOrganization = async (
   userId: string,
   userEmail: string,
   displayName?: string,
 ) => {
-  const owner = await db.user.findUnique({
-    where: { id: userId },
-    select: { name: true },
-  });
-  const names = bootstrapNames(userId, userEmail, owner?.name, displayName);
+  const names = bootstrapNames(userId, userEmail, displayName);
 
-  const result = await createOrgWithDefaultWorkspace(db, {
-    userId,
-    userEmail,
-    ...names,
-  });
+  // One transaction: the organization, its vault and the build's "vault was
+  // made" step land together or not at all.
+  const result = await db.$transaction((tx) =>
+    createOrgWithDefaultWorkspace(tx, {
+      userId,
+      userEmail,
+      ...names,
+    }),
+  );
 
   await seedNewOrgPolicy(result.organization.id, result.workspace.id);
+  await seedNewOrgTestKey(
+    result.organization.id,
+    result.workspace.id,
+    userId,
+    userEmail,
+  );
   return result;
 };
 
@@ -243,6 +261,26 @@ const seedNewOrgPolicy = async (
     await getNewOrgPolicySeeder().seed(organizationId, workspaceId);
   } catch (err) {
     logger.warn({ err, organizationId }, "new-org policy seed failed");
+  }
+};
+
+/**
+ * A first key in a person's new organization, best effort like its policy
+ * seed. Lazy import keeps the secret/item graph out of the bootstrap's
+ * module-load path. Runs only after the bootstrap committed, never on a
+ * converge, a repair, or when a member joins an existing organization.
+ */
+const seedNewOrgTestKey = async (
+  organizationId: string,
+  workspaceId: string,
+  userId: string,
+  userEmail: string,
+): Promise<void> => {
+  try {
+    const { seedTestKey } = await import("./test-key-seed");
+    await seedTestKey(organizationId, workspaceId, userId, userEmail);
+  } catch (err) {
+    logger.warn({ err, organizationId }, "new-org test key seed failed");
   }
 };
 
@@ -289,11 +327,7 @@ export const ensureUserOrganization = async (
   userId: string,
   userEmail: string,
 ): Promise<EnsuredOrganization> => {
-  const owner = await db.user.findUnique({
-    where: { id: userId },
-    select: { name: true },
-  });
-  const names = bootstrapNames(userId, userEmail, owner?.name);
+  const names = bootstrapNames(userId, userEmail);
 
   let outcome: EnsuredOrganization & { seed: boolean };
   try {
@@ -326,21 +360,17 @@ export const ensureUserOrganization = async (
             where: { organizationId: membership.organizationId },
           });
           if (workspaces === 0) {
-            const workspace = await tx.workspace.create({
-              data: {
-                ...ownerWorkspaceData(
-                  userId,
-                  userEmail,
-                  names.workspaceName,
-                  // Unlike the fresh arm's brand-new org, this org has history.
-                  userSuffixedSlug(names.workspaceName, userId),
-                ),
-                organizationId: membership.organizationId,
-              },
-              select: { id: true, organizationId: true },
-            });
+            const vault = await createPersonalVaultInTx(
+              tx,
+              membership.organizationId,
+              userId,
+              userEmail,
+            );
             return {
-              workspace,
+              workspace: {
+                id: vault.id,
+                organizationId: vault.organizationId,
+              },
               organization: { id: membership.organizationId },
               // The crashed bootstrap never reached the seeder (it runs last),
               // so the repaired org still needs its policy seed.
@@ -363,7 +393,7 @@ export const ensureUserOrganization = async (
     );
   } catch (err) {
     // A unique-constraint loss can still happen against writers that don't
-    // take the lock (EE createOrganization, invitation accept, JIT, claim).
+    // take the lock (the membership writers a build adds).
     // The transaction is already aborted, so recovery must happen out here:
     // if the user now has a default workspace, that IS the converged answer.
     if (
@@ -388,6 +418,14 @@ export const ensureUserOrganization = async (
       outcome.workspace.id,
     );
   }
+  if (outcome.created) {
+    await seedNewOrgTestKey(
+      outcome.workspace.organizationId,
+      outcome.workspace.id,
+      userId,
+      userEmail,
+    );
+  }
   return {
     workspace: outcome.workspace,
     organization: outcome.organization,
@@ -404,70 +442,81 @@ export const validateOrgName = (raw: string): string => {
 };
 
 /**
- * Ensure a workspace has an API key for the given user. Idempotent — skips
- * creation if one already exists. No agent is seeded (see
- * `defaultWorkspaceSeed`).
+ * Six random characters for the end of a slug. The one way a slug is made
+ * unique when its plain form may be taken: a workspace a person creates by
+ * hand always gets them, a joining member's only when their slug is taken.
  */
-export const ensureWorkspaceSeeds = async (
-  workspaceId: string,
-  userId: string,
-  userEmail: string,
-) => {
-  // `kind: "user"`: a service key (a channel presence's approvals key) must not
-  // count as the user's personal key, or seeding would skip minting the real
-  // one and the user would be left without a usable key when the service key is
-  // later revoked.
-  const hasKey = await db.apiKey.findFirst({
-    where: { userId, workspaceId, kind: "user" },
-    select: { id: true },
-  });
-  if (!hasKey) {
-    await db.apiKey.create({
-      data: { key: generateApiKey(), userId, userEmail, workspaceId },
-    });
-  }
-};
+export const randomSlugTail = () => Math.random().toString(36).slice(2, 8);
 
 /**
- * The transactional ops that make a user an org member with their own
- * default workspace (+ API key). Shared by invitation accept
- * and SSO JIT joins — run inside one db.$transaction so a member row can
- * never exist without its workspace.
+ * Makes a user an org member with their own personal vault. Shared by every
+ * path a build adds that places a person in an existing organization.
+ * `client` MUST be an open transaction: a member row can never exist without
+ * its vault, and the slug check in `createPersonalVaultInTx` has to read in
+ * the transaction that inserts.
+ *
+ * A person who was a member before and was removed lost their personal vault
+ * with the removal (`departingPersonalVaults`), so a rejoin makes a new,
+ * empty one. Nothing of the old one is handed back.
+ *
+ * Order matters: the member row goes in first. Two joins of one person to
+ * one organization meet on its key, so the second waits and then fails
+ * there, before it reads any slug; the first commits whole.
  */
-export const memberProvisionOps = (
+export const provisionMemberWithWorkspace = async (
   organizationId: string,
   userId: string,
   userEmail: string,
   role: string,
-  ownerName: string | null,
-) => {
-  const workspaceName = workspaceNameForOwner(ownerName, userEmail);
-  return [
-    db.organizationMember.create({
-      data: {
-        organizationId,
-        userId,
-        userEmail,
-        role,
-      },
-    }),
-    db.workspace.create({
-      data: {
-        ...ownerWorkspaceData(
-          userId,
-          userEmail,
-          workspaceName,
-          userSuffixedSlug(workspaceName, userId),
-        ),
-        organizationId,
-      },
-    }),
-  ] as const;
+  client: Prisma.TransactionClient,
+): Promise<void> => {
+  await client.organizationMember.create({
+    data: {
+      organizationId,
+      userId,
+      userEmail,
+      role,
+    },
+  });
+  await createPersonalVaultInTx(client, organizationId, userId, userEmail);
 };
 
 /**
- * The roles a member may be given, whether by invitation or by a later role
+ * The roles a member may be given, whether on joining or by a later role
  * change. `owner` is deliberately absent: it is conferred by creating the
  * organization, never assigned.
  */
 export const ASSIGNABLE_MEMBER_ROLES = new Set(["admin", "member"]);
+
+/**
+ * Renames an organization, for its owner only. The `/v2/org` route asks
+ * for the owner role on the organization of the call, and this checks the
+ * stored membership again: the default access check (no private code) reads
+ * every active member as an owner, and the old rename refused anyone whose
+ * row did not say owner. The id is the auth context's, never input.
+ */
+export const renameOrganization = async (
+  organizationId: string,
+  userId: string,
+  name: string,
+) => {
+  const membership = await db.organizationMember.findUnique({
+    where: { organizationId_userId: { organizationId, userId } },
+    select: { role: true, status: true },
+  });
+  if (
+    !membership ||
+    membership.status === "suspended" ||
+    membership.role !== "owner"
+  ) {
+    throw new ServiceError(
+      "FORBIDDEN",
+      "Only the organization's owner can rename it.",
+    );
+  }
+  return db.organization.update({
+    where: { id: organizationId },
+    data: { name: validateOrgName(name) },
+    select: { id: true, name: true, slug: true },
+  });
+};

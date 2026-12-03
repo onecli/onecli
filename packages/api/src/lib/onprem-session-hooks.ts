@@ -20,16 +20,14 @@ import type { SessionHooks } from "../routes/auth-session";
  * (`legacy-adoption.ts`) — and because that happens BEFORE the identity is
  * resolved, the bootstrap below then finds an organization already there and
  * correctly declines to create a second one.
+ *
+ * In this build one person uses the instance, so every sync bootstraps. A
+ * build with a way to join someone else's organization wraps this policy
+ * with its own exception.
  */
 export const onpremSessionHooks: Partial<SessionHooks> = {
   beforeIdentitySync: async (session) => {
     await adoptLegacyInstall(session.id);
   },
-  // ...with one exception: someone arriving through an invitation is joining
-  // an existing organization, not starting their own. Bootstrapping first
-  // would hand them a personal org they never asked for and then drop them
-  // into somebody else's — two organizations for one signup. The marker is
-  // the same one cloud has always used.
-  shouldBootstrapOrg: (request) =>
-    !new URL(request.url).searchParams.get("fromInvitation"),
+  shouldBootstrapOrg: () => true,
 };

@@ -14,9 +14,7 @@ dist
 **/dist
 cdk.out
 apps/gateway/target
-apps/sandbox-home-device/target
-apps/sandbox-home-device/target-linux
-apps/sandbox-home-device/target-linux-stable
+apps/gateway/private/target
 **/.turbo
 
 # Local data (prevent leaking local PGlite, CA certs, secrets)
@@ -43,9 +41,12 @@ assets
 docs
 plans
 test
-cloud-scripts
-packages/infra
+**/infra
 .github
+
+# Private code. No image built with this file carries it.
+**/private
+**/(private)
 
 # Misc
 coverage

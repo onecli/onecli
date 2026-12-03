@@ -1,13 +1,13 @@
 import { Hono } from "hono";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ApiEnv } from "../types";
 import type { AuthContext } from "../providers/types";
-import { initEntitlementForTests } from "../lib/entitlements";
-import { assertEntitled } from "../lib/entitlements-guard";
+import { buildFeaturesOn } from "../lib/build-features";
 import { registerGitHubAppShareRoutes } from "../routes/github-app-share";
 
 // External services and authentication are stubbed. Route registration and
-// the entitlement guard remain real so an added route license gate fails.
+// the build-features flag remain real, so an added feature gate on a route
+// fails here.
 vi.mock("../middleware/auth", () => ({
   requireWorkspaceId: (auth: AuthContext) => {
     if (!auth.workspaceId) throw new Error("Workspace required");
@@ -47,15 +47,13 @@ vi.mock("../services/audit-service", () => ({
   AUDIT_SOURCE: { API: "api" },
 }));
 
-afterEach(() => initEntitlementForTests(null));
-
 describe("connection repository management stays free", () => {
   it.each(["workspace", "organization"] as const)(
-    "serves reads, edits and refreshes to an unlicensed flat-team member at %s scope",
+    "serves reads, edits and refreshes to a flat-team member at %s scope, in a build with no added features",
     async (level) => {
-      initEntitlementForTests(false);
-      // Positive control: licensed resource policies really are locked here.
-      expect(() => assertEntitled("granular_access")).toThrow();
+      // Control: no access checker was installed, so this is the state of a
+      // build without the added features.
+      expect(buildFeaturesOn()).toBe(false);
       const app = new Hono<ApiEnv>();
       registerGitHubAppShareRoutes(
         app,

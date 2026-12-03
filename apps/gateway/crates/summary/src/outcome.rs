@@ -261,13 +261,22 @@ fn first_error_message(json: &Value) -> Option<String> {
     Some(short(&text))
 }
 
-/// One line, token-shaped words masked, clamped. An upstream error can echo
+/// One line, secret-named values and token-shaped words masked, clamped. An upstream error can echo
 /// what it was sent (a bad key in "invalid api key sk-…"); a long unbroken
 /// run of key characters is never readable prose, so it never reaches a card.
 fn short(text: &str) -> String {
+    // Name-based masking per word: `access_token=abc` in an echoed URL or a
+    // bare `password=x` is short and punctuated, not token-shaped. Per word,
+    // so prose around a pair never reads as part of its key or value.
     let one_line = text
         .split_whitespace()
-        .map(|w| if looks_like_token(w) { "***" } else { w })
+        .map(|w| {
+            if looks_like_token(w) {
+                "***".to_string()
+            } else {
+                super::redact::mask_secrets(w).0
+            }
+        })
         .collect::<Vec<_>>()
         .join(" ");
     super::clamp(&one_line, MAX_ERROR_LEN)
@@ -519,5 +528,17 @@ mod tests {
     fn an_unreadable_error_still_names_its_status() {
         let r = request_result(true, 500, None).unwrap();
         assert_eq!((r.ok, r.error.as_deref()), (false, Some("HTTP 500")));
+    }
+
+    #[test]
+    fn an_echoed_url_credential_never_reaches_the_card() {
+        // A short or punctuated secret in a query string is not token-shaped,
+        // so only masking by parameter name keeps it off the card.
+        let body = br#"{"error":{"message":"bad redirect https://cb.example/x?access_token=s3cr3t&state=1 and password=hunter2"}}"#;
+        let r = request_result(false, 400, Some(body)).unwrap();
+        let error = r.error.unwrap();
+        assert!(!error.contains("s3cr3t"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
+        assert!(error.contains("bad redirect"), "{error}");
     }
 }

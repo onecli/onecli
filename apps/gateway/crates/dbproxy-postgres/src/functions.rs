@@ -2,9 +2,9 @@
 //!
 //! A statement is only a read when every function it calls is known to read
 //! and nothing else. The lists are deliberately closed: a function missing
-//! from [`PURE`] is not an error, it makes the statement a write, which the
-//! policy then judges. The other lists go the other way: [`ADMIN`] functions
-//! act on the server itself and [`RUNS_SQL`] ones run SQL handed to them as
+//! from `PURE` is not an error, it makes the statement a write, which the
+//! policy then judges. The other lists go the other way: `ADMIN` functions
+//! act on the server itself and `RUNS_SQL` ones run SQL handed to them as
 //! text, so both count as schema changes; the server-file and `dblink`
 //! functions leave the session the gateway governs, so they never run.
 

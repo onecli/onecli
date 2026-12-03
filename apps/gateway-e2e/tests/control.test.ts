@@ -229,28 +229,8 @@ const GMAIL_BLOCKED = {
 };
 
 describe("app availability", () => {
-  scenario("blocks a provider the org has not made available", async (cx) => {
-    await cx.seed({ ...GMAIL_BLOCKED, appAvailabilityMode: "restricted" });
-    const gw = await cx.startGateway();
-
-    const res = await throughProxy(gw.origin, {
-      url: GMAIL_URL,
-      token: cx.ids.agentToken,
-    });
-
-    expect(res.status).toBe(403);
-    expect(res.header("x-should-retry")).toBe("false");
-    // Availability is checked ahead of policy, so it wins over the block rule
-    // — which also pins that ordering.
-    expect(res.json()).toMatchObject({
-      error: "app_unavailable",
-      provider: "gmail",
-      host: "gmail.googleapis.com",
-    });
-  });
-
   scenario("leaves the gate inert when the org is open", async (cx) => {
-    await cx.seed({ ...GMAIL_BLOCKED, appAvailabilityMode: "open" });
+    await cx.seed({ ...GMAIL_BLOCKED, reachableApps: "all" });
     const gw = await cx.startGateway();
 
     const res = await throughProxy(gw.origin, {

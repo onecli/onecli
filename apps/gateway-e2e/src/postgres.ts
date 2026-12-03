@@ -135,6 +135,12 @@ export interface PsqlOptions {
   /** Feed the commands to psql as a script on stdin (meta-commands such as
    *  `\bind` run only there) instead of one `-c` each. */
   readonly script?: boolean;
+  /** The name to dial the gateway by, mapped to this host in the client
+   *  container (for `sslmode=verify-full` against a certificate's name). */
+  readonly host?: string;
+  /** A file on this host to mount read-only in the client, at the same
+   *  path (a root certificate for `sslrootcert`). */
+  readonly mount?: string;
 }
 
 /**
@@ -162,6 +168,7 @@ export const psql = async (
       ...(script ? [] : commands.flatMap((command) => ["-c", command])),
     ],
     script ? `${commands.join("\n")}\n` : "",
+    options,
   );
 };
 
@@ -176,7 +183,7 @@ export const psqlShell = async (
   token: string,
   command: string,
 ): Promise<PsqlResult> =>
-  inClient(clientEnv(port, user, token, {}), ["sh", "-c", command], "");
+  inClient(clientEnv(port, user, token, {}), ["sh", "-c", command], "", {});
 
 /** The environment that points libpq at the gateway on this host. */
 const clientEnv = (
@@ -187,7 +194,7 @@ const clientEnv = (
 ): { PGPASSWORD: string; CONNINFO: string } => ({
   PGPASSWORD: token,
   CONNINFO: [
-    "host=host.docker.internal",
+    `host=${options.host ?? "host.docker.internal"}`,
     `port=${String(port)}`,
     `user=${user}`,
     `dbname=${options.database ?? "postgres"}`,
@@ -201,6 +208,7 @@ const inClient = async (
   env: Readonly<Record<string, string>>,
   argv: ReadonlyArray<string>,
   stdin: string,
+  options: Pick<PsqlOptions, "host" | "mount">,
 ): Promise<PsqlResult> => {
   const child = run(
     "docker",
@@ -209,6 +217,12 @@ const inClient = async (
       "--rm",
       "-i",
       "--add-host=host.docker.internal:host-gateway",
+      ...(options.host === undefined
+        ? []
+        : [`--add-host=${options.host}:host-gateway`]),
+      ...(options.mount === undefined
+        ? []
+        : ["-v", `${options.mount}:${options.mount}:ro`]),
       ...Object.entries(env).flatMap(([name, value]) => [
         "-e",
         `${name}=${value}`,

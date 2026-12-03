@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect } from "vitest";
 
+import { credentialFor } from "../src/agent-credential.js";
 import { e2eConfig } from "../src/env.js";
 import { errorOf, message, openWireSession } from "../src/pg-wire.js";
 import {
@@ -443,7 +444,7 @@ describe("postgres front door", () => {
       const otherAgent = await psql(
         gw.port,
         user,
-        `${cx.ids.agentToken}-other`,
+        await credentialFor(cx, cx.ids.otherAgent),
         ["SELECT 1"],
       );
       expect(otherAgent.stderr).toContain(

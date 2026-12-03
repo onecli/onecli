@@ -11,22 +11,19 @@ import { fileURLToPath } from "node:url";
 
 import { EnvFile, resolveEnv } from "../lib/env-file.mjs";
 import { portBusy, portOwner } from "../lib/ports.mjs";
-import { reapSandboxes } from "../lib/sandbox-reap.mjs";
 import { composeProjectOwner } from "../lib/upgrade.mjs";
 import { showBanner } from "./banner.mjs";
 import {
-  agentImageRef,
   buildImages,
   composeArgs,
   healthWait,
-  isPullableRef,
   openBrowser,
-  pullAgentImage,
   pullImages,
   upStack,
 } from "./compose.mjs";
 import { dockerUp, projectConfigFiles, projectContainers } from "./detect.mjs";
 import { SetupError } from "./errors.mjs";
+import { hostForUrl, localProbeHost } from "./hosts.mjs";
 import {
   externalUrlProblem,
   provisionEnv,
@@ -52,11 +49,6 @@ const resolvedPorts = (env) => {
     appPort: r.ONECLI_APP_PORT || "10254",
     gatewayPort: r.ONECLI_GATEWAY_PORT || "10255",
     apiPort: r.ONECLI_API_PORT || "10256",
-    postgresPort: r.POSTGRES_PORT || "5432",
-    // Published only when the runner profile is on (the ssh-terminator
-    // service rides it), but checked unconditionally — the default is fixed
-    // and a squatter here fails the same way as any other published port.
-    sshPort: r.ONECLI_SSH_PORT || "10257",
   };
 };
 
@@ -66,19 +58,16 @@ const resolvedPorts = (env) => {
  * only runs when the project has no live containers.
  */
 const ensurePortsFree = async (env, opts) => {
-  const { bind, appPort, gatewayPort, apiPort, postgresPort, sshPort } =
-    resolvedPorts(env);
+  const { bind, appPort, gatewayPort, apiPort } = resolvedPorts(env);
   const watched = [
     [appPort, "dashboard"],
     [gatewayPort, "gateway"],
     [apiPort, "api"],
-    [postgresPort, "postgres"],
-    [sshPort, "ssh"],
   ];
   for (;;) {
     const conflicts = [];
     for (const [port, who] of watched)
-      if (await portBusy(Number(port), bind === "0.0.0.0" ? "127.0.0.1" : bind))
+      if (await portBusy(Number(port), localProbeHost(bind)))
         conflicts.push([port, who]);
     if (!conflicts.length) return;
 
@@ -90,7 +79,7 @@ const ensurePortsFree = async (env, opts) => {
       .join(", ");
     if (opts.yes)
       throw new SetupError(`Ports in use: ${named}.`, [
-        "Stop what holds them, or pick other ports in docker/.env (ONECLI_APP_PORT, ONECLI_GATEWAY_PORT, ONECLI_API_PORT, POSTGRES_PORT)",
+        "Stop what holds them, or pick other ports in docker/.env (ONECLI_APP_PORT, ONECLI_GATEWAY_PORT, ONECLI_API_PORT)",
       ]);
     const action = await askSelect({
       message: `Ports in use: ${named}`,
@@ -106,7 +95,7 @@ const ensurePortsFree = async (env, opts) => {
     });
     if (action === "abort")
       throw new SetupError(`Ports in use: ${named}.`, [
-        "Set ONECLI_APP_PORT / ONECLI_GATEWAY_PORT / ONECLI_API_PORT / POSTGRES_PORT in docker/.env, then re-run pnpm run setup",
+        "Set ONECLI_APP_PORT / ONECLI_GATEWAY_PORT / ONECLI_API_PORT in docker/.env, then re-run pnpm run setup",
       ]);
   }
 };
@@ -152,7 +141,7 @@ export const runWizard = async (opts) => {
             {
               value: "upgrade",
               label: "Upgrade",
-              hint: "pull the newest images and restart running agents onto them",
+              hint: "pull the newest images and restart the stack onto them",
             },
             {
               value: "review",
@@ -289,7 +278,7 @@ export const runWizard = async (opts) => {
   }
 
   // ── provision docker/.env ──
-  const { profiles } = await provisionEnv(env, {
+  await provisionEnv(env, {
     ...opts,
     externalUrl,
     bind: bindChoice,
@@ -322,38 +311,10 @@ export const runWizard = async (opts) => {
       ]);
     mode = "source";
   }
-  // The agent sandbox image is not a compose service, so the pull above could
-  // not have fetched it. This runs on EVERY compose-mode setup, not only an
-  // upgrade: `pullImages` already moves the six services forward, and leaving
-  // the agent image behind is exactly the drift being fixed here. Source mode
-  // skips it, because buildImages below rebuilds it from this checkout.
-  if (mode === "compose" && profiles.includes("runner")) {
-    const ref = agentImageRef(env, process.env);
-    if (!isPullableRef(ref)) {
-      // Not necessarily "built locally": a two-segment ref like myorg/agent:1
-      // is a real Docker Hub reference we refuse on purpose, since pulling it
-      // could replace a locally built image from a namespace we do not own.
-      log.step(
-        `Agent sandbox image ${ref} names no registry host, so it is not pulled`,
-      );
-    } else if (!pullAgentImage(ref)) {
-      log.warn(
-        `Could not pull ${ref}. OneCLI will still start, but hosted agents keep using the agent image already on this host.`,
-      );
-    }
-  }
   if (mode === "source") {
-    // However source mode was reached — chosen up front or as the
-    // pull-failure fallback — the runner must use the locally built agent
-    // tag: the compose default points at the very registry that may have
-    // just failed to pull.
-    if (!env.has("RUNNER_AGENT_IMAGE"))
-      env.upsert("RUNNER_AGENT_IMAGE", "onecli-agent:dev", {
-        comment: "Built from this checkout by pnpm run setup (source mode).",
-      });
     env.upsert("ONECLI_SETUP_MODE", "source");
     env.save();
-    buildImages(mode, { includeAgent: profiles.includes("runner") });
+    buildImages(mode);
   }
 
   // ── up + health ──
@@ -361,29 +322,6 @@ export const runWizard = async (opts) => {
   upStack(mode);
   const { bind, appPort, gatewayPort, apiPort } = resolvedPorts(env);
   await healthWait({ bind, apiPort, appPort, mode });
-
-  // Move running agents onto the image we just pulled. Sandboxes are runner
-  // created containers with no compose labels, so `up` never replaces them:
-  // without this they keep running the old agent image indefinitely. Only on
-  // an explicit upgrade, because it interrupts whatever an agent is doing.
-  let reaped = { stopped: 0, kept: false };
-  if (upgrading && profiles.includes("runner")) {
-    const resolved = resolveEnv(env, process.env);
-    reaped = reapSandboxes({
-      token: resolved.RUNNER_TOKEN,
-      // Shell value or docker/.env line, same as install.sh reads it, so the
-      // documented escape hatch behaves identically at both doors.
-      keep: Boolean(resolved.ONECLI_KEEP_SANDBOXES),
-    });
-    if (reaped.kept)
-      log.step(
-        "Left running agent sandboxes alone (ONECLI_KEEP_SANDBOXES is set)",
-      );
-    else if (reaped.stopped)
-      log.step(
-        `Restarted ${reaped.stopped} agent sandbox(es) onto the new image`,
-      );
-  }
 
   // Display the ADVERTISED addresses (what the resolver serves the browser),
   // not the publish plane — the two are decoupled now. The browser open
@@ -396,7 +334,7 @@ export const runWizard = async (opts) => {
   const localUrl =
     bind === "0.0.0.0" || bind === "127.0.0.1"
       ? `http://localhost:${appPort}`
-      : `http://${bind}:${appPort}`;
+      : `http://${hostForUrl(localProbeHost(bind))}:${appPort}`;
   note(
     [
       `Dashboard  ${advertised.external}`,

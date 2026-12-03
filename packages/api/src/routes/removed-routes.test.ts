@@ -1,6 +1,11 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import type { Hono } from "hono";
 import type { ApiEnv } from "../types";
+import { allowColdImport } from "../testing/cold-import";
+import { oldKeyToken } from "../testing/old-key";
+
+// `beforeAll` loads the whole app.
+allowColdImport();
 
 // The paths step 10 removed must answer 410 Gone with a pointer, not the
 // router's generic 404 — `/v1` is a versioned public surface and `onecli rules`
@@ -9,62 +14,72 @@ import type { ApiEnv } from "../types";
 // (`/agents`, `/connections`), so a too-greedy pattern would turn a working
 // endpoint into a 410. Every removed path below is paired with a live sibling.
 //
-// Authenticated with an org key + X-Workspace-Id (pinned oss, where CAPS.rbac is
-// off so no role resolver is needed), because the live routers' auth middleware
-// runs before a shim on the same base path — an anonymous caller gets 401,
+// Authenticated with an org key + X-Workspace-Id (where the
+// default access check reads an active member as the owner), because the
+// live routers' auth middleware runs before a shim on the same base path — an
+// anonymous caller gets 401,
 // which is correct but would not exercise the shims.
 
 const ORG = "org-1";
 const WORKSPACE = "proj-1";
-const ORG_KEY = "oc_org_test-key";
+const ORG_KEY = oldKeyToken("43", "organization");
 
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+await vi.hoisted(async () => {
+  const { installTestCapabilities } =
+    await import("../testing/build-capabilities");
+  installTestCapabilities(false);
   process.env.SECRET_ENCRYPTION_KEY = "test-secret";
   process.env.OAUTH_STATE_SECRET = "test-secret";
+  // A key is found by its hash, and a hash needs the pepper. A test
+  // value, in parts so the file holds no key-shaped literal.
+  process.env.CREDENTIAL_PEPPER_SECRET = [
+    "unit-credential-pepper",
+    "0123456789abcdef",
+  ].join("-");
 });
 
-vi.mock("@onecli/db", () => ({
-  db: {
-    apiKey: {
-      findUnique: async ({ where }: { where: { key?: string } }) =>
-        where.key === ORG_KEY
-          ? { userId: "user-1", organizationId: ORG, scope: "organization" }
-          : null,
-      findFirst: async () => null,
-      findMany: async () => [],
+vi.mock("@onecli/db", async () => {
+  const { mockedOldKeys } = await import("../testing/old-key-mock");
+  return {
+    db: {
+      managingKey: mockedOldKeys([
+        {
+          key: ORG_KEY,
+          userId: "user-1",
+          organizationId: ORG,
+          workspaceId: null,
+        },
+      ]),
+      user: {
+        findUnique: async ({ select }: { select?: Record<string, unknown> }) =>
+          select?.organizationMemberships
+            ? { organizationMemberships: [{ organizationId: ORG }] }
+            : { id: "user-1", email: "admin@example.com" },
+      },
+      organizationMember: {
+        findFirst: async () => ({ organizationId: ORG }),
+        findUnique: async () => ({ organizationId: ORG, role: "admin" }),
+      },
+      workspace: {
+        findFirst: async ({ where }: { where?: { id?: string } }) =>
+          where?.id
+            ? where.id === WORKSPACE
+              ? { id: where.id, organizationId: ORG, createdByUserId: "user-1" }
+              : null
+            : { id: WORKSPACE, organizationId: ORG },
+        findUnique: async () => ({ organizationId: ORG }),
+      },
+      agent: { findMany: async () => [], findFirst: async () => null },
+      appConnection: { findMany: async () => [], findFirst: async () => null },
+      secret: { findMany: async () => [] },
+      policyRuleV2: {
+        findMany: async () => [],
+        aggregate: async () => ({ _max: { generation: null } }),
+      },
+      auditLog: { create: async () => ({}) },
     },
-    user: {
-      findUnique: async ({ select }: { select?: Record<string, unknown> }) =>
-        select?.organizationMemberships
-          ? { organizationMemberships: [{ organizationId: ORG }] }
-          : { id: "user-1", email: "admin@example.com" },
-    },
-    organizationMember: {
-      findFirst: async () => ({ organizationId: ORG }),
-      findUnique: async () => ({ organizationId: ORG, role: "admin" }),
-    },
-    workspace: {
-      findFirst: async ({ where }: { where?: { id?: string } }) =>
-        where?.id
-          ? where.id === WORKSPACE
-            ? { id: where.id, organizationId: ORG, createdByUserId: "user-1" }
-            : null
-          : { id: WORKSPACE, organizationId: ORG },
-      findUnique: async () => ({ organizationId: ORG }),
-    },
-    agent: { findMany: async () => [], findFirst: async () => null },
-    // The live /v1/agents sibling walks listAgents' last-seen probe.
-    requestLog: { groupBy: async () => [] },
-    appConnection: { findMany: async () => [], findFirst: async () => null },
-    secret: { findMany: async () => [] },
-    policyRuleV2: {
-      findMany: async () => [],
-      aggregate: async () => ({ _max: { generation: null } }),
-    },
-    auditLog: { create: async () => ({}) },
-  },
-}));
+  };
+});
 
 let app: Hono<ApiEnv>;
 
@@ -111,6 +126,12 @@ describe("removed old-model endpoints answer 410, not 404", () => {
     ["PATCH", "/v1/policy/default"],
     ["POST", "/v1/policy/publish"],
     ["GET", "/v1/policy/last-publish"],
+    // 3.0: the 2.x agent list and create, and the call that handed out an
+    // old agent token.
+    ["GET", "/v1/agents"],
+    ["POST", "/v1/agents"],
+    ["GET", "/v1/container-config"],
+    ["GET", "/v1/container-config?agent=old-timer"],
   ])("%s %s → 410", async (method, path) => {
     expect(await status(method, path)).toBe(410);
   });
@@ -138,6 +159,35 @@ describe("removed old-model endpoints answer 410, not 404", () => {
     ).text();
     expect(text).toContain("/grants/");
   });
+
+  // The workspace policy tombstones answer WITHOUT credentials (a tombstone
+  // needs none). A live router on the same `/v1/policy` base with a blanket
+  // `use("*", auth)` would 401 them first: auth there must sit per route.
+  it.each([
+    ["GET", "/v1/policy/rules"],
+    ["PATCH", "/v1/policy/default"],
+    ["POST", "/v1/policy/publish"],
+    ["GET", "/v1/container-config"],
+  ])("anonymous %s %s → 410, not 401", async (method, path) => {
+    expect((await app.request(path, { method })).status).toBe(410);
+  });
+
+  it("the 3.0 agent tombstones name what replaced them", async () => {
+    for (const [method, path, replacement] of [
+      ["GET", "/v1/agents", "GET /v2/agents"],
+      ["POST", "/v1/agents", "POST /v2/agents"],
+      ["GET", "/v1/container-config", "GET /v2/agents/me"],
+    ] as const) {
+      const text = await (
+        await app.request(path, { method, ...authed })
+      ).text();
+      expect({ path, text }).toEqual({
+        path,
+        text: expect.stringContaining("removed in OneCLI 3.0"),
+      });
+      expect(text).toContain(replacement);
+    }
+  });
 });
 
 describe("the shims stay scoped to the paths they replace", () => {
@@ -158,7 +208,6 @@ describe("the shims stay scoped to the paths they replace", () => {
 
   // The live siblings still answer — cheap regression cover for the mount.
   it.each([
-    ["/v1/agents", "the agents list"],
     ["/v1/agents/agent-1/effective-credentials", "the credential reflection"],
     ["/v1/connections", "the connections list"],
     // The reflection shares the /v1/policy base with the step-6 shim; if that

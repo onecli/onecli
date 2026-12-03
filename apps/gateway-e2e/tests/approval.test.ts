@@ -1,11 +1,6 @@
-import { connect as netConnect } from "node:net";
 import { describe, expect } from "vitest";
 
-import {
-  decideApproval,
-  waitForApproval,
-  waitForOrgApproval,
-} from "../src/control.js";
+import { decideApproval, waitForApproval } from "../src/control.js";
 import { startHeldRequest } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
 
@@ -24,38 +19,6 @@ const APPROVAL_WORLD = {
     },
   ],
 };
-
-/** Inject only into this scenario's decision key. Never stop or flush Redis. */
-const pushDecisionPayload = (
-  host: string,
-  port: string,
-  key: string,
-  payload: string,
-): Promise<void> =>
-  new Promise((resolve, reject) => {
-    const socket = netConnect({ host, port: Number(port) });
-    let reply = "";
-    socket.setTimeout(5_000, () =>
-      socket.destroy(new Error("Redis LPUSH timed out")),
-    );
-    socket.on("error", reject);
-    socket.on("close", () =>
-      reject(new Error("Redis closed before acknowledging LPUSH")),
-    );
-    socket.on("connect", () => {
-      const args = ["LPUSH", key, payload];
-      socket.write(
-        `*${String(args.length)}\r\n${args.map((arg) => `$${String(Buffer.byteLength(arg))}\r\n${arg}\r\n`).join("")}`,
-      );
-    });
-    socket.on("data", (chunk: Buffer) => {
-      reply += chunk.toString("utf8");
-      if (!reply.includes("\r\n")) return;
-      if (/^:\d+\r\n$/.test(reply)) resolve();
-      else reject(new Error("Redis did not acknowledge the scoped LPUSH"));
-      socket.end();
-    });
-  });
 
 describe("manual approval", () => {
   scenario("holds the request and surfaces it for review", async (cx) => {
@@ -164,51 +127,6 @@ describe("manual approval", () => {
     await upstream.waitForRequests(1);
   });
 
-  scenario(
-    "a released-SDK org watcher still decides via legacy projectId + X-Project-Id",
-    async (cx) => {
-      const upstream = await cx.upstream();
-      upstream.respond({
-        status: 200,
-        body: JSON.stringify({ delivered: true }),
-      });
-      await cx.seed({ ...APPROVAL_WORLD, withOrgApiKey: true });
-      const gw = await cx.startGateway();
-
-      const held = await startHeldRequest(
-        gw.origin,
-        {
-          method: "POST",
-          url: upstream.url("/v1/send"),
-          token: cx.ids.agentToken,
-          body: "{}",
-        },
-        HOLD_MS,
-      );
-
-      // The released SDK's exact shape: poll the ORG feed with a bare org key,
-      // read `projectId` from the row, echo it as X-Project-Id on the decision.
-      // Both halves of the rename compat (dual-emit + header alias) must hold
-      // together, or every org approval auto-denies at the timeout.
-      const row = await waitForOrgApproval(gw, cx.ids.orgApiKey);
-      expect(row.projectId).toBe(cx.ids.workspace);
-      expect(row.workspaceId).toBe(cx.ids.workspace);
-
-      const decision = await decideApproval(
-        gw,
-        cx.ids.orgApiKey,
-        row.id,
-        "approve",
-        { "x-project-id": cx.ids.workspace },
-      );
-      const res = await held.response;
-
-      expect(decision.status).toBe(200);
-      expect(res.status).toBe(200);
-      await upstream.waitForRequests(1);
-    },
-  );
-
   scenario("forwards a body larger than the peek window intact", async (cx) => {
     const upstream = await cx.upstream();
     await cx.seed(APPROVAL_WORLD);
@@ -269,59 +187,6 @@ describe("manual approval", () => {
     });
     expect(upstream.requests()).toHaveLength(0);
   });
-
-  scenario(
-    "fails closed on a malformed Redis decision and allows a fresh approval",
-    async (cx) => {
-      const upstream = await cx.upstream();
-      await cx.seed(APPROVAL_WORLD);
-      const gw = await cx.startGateway();
-      const request = {
-        method: "POST",
-        url: upstream.url("/v1/send"),
-        token: cx.ids.agentToken,
-        body: JSON.stringify({ text: "Review me" }),
-      };
-      const held = await startHeldRequest(gw.origin, request, HOLD_MS);
-      const original = await waitForApproval(gw, cx.ids.apiKey);
-      const sentinel = "invalid-decision-must-not-be-logged";
-      await pushDecisionPayload(
-        cx.config.redisHost,
-        cx.config.redisPort,
-        `approval:decision:${cx.ids.org}:${cx.ids.workspace}:${original.id}`,
-        JSON.stringify({ decision: "invalid", sensitive: sentinel }),
-      );
-      const failed = await held.response;
-      expect(failed.status).toBe(502);
-      expect(failed.header("x-should-retry")).toBe("false");
-      expect(failed.json()).toMatchObject({
-        error: "approval_store_unavailable",
-        approval_id: original.id,
-        message: expect.stringContaining("request was not forwarded"),
-      });
-      expect(failed.json()).not.toHaveProperty("reason");
-      expect(failed.body).not.toContain(sentinel);
-      expect(gw.logs()).not.toContain(sentinel);
-      expect(upstream.requests()).toHaveLength(0);
-      expect(
-        (await decideApproval(gw, cx.ids.apiKey, original.id, "approve"))
-          .status,
-      ).toBe(404);
-
-      // A new user-directed request is a new hold, not a replay of this decision.
-      const again = await startHeldRequest(gw.origin, request, HOLD_MS);
-      const fresh = await waitForApproval(gw, cx.ids.apiKey);
-      expect(fresh.id).not.toBe(original.id);
-      expect(upstream.requests()).toHaveLength(0);
-      expect(
-        (await decideApproval(gw, cx.ids.apiKey, fresh.id, "approve")).status,
-      ).toBe(200);
-      expect((await again.response).status).toBe(200);
-      const seen = await upstream.waitForRequests(1);
-      expect(seen).toHaveLength(1);
-      expect(seen[0]?.body).toBe(request.body);
-    },
-  );
 
   for (const revised of [false, true]) {
     scenario(

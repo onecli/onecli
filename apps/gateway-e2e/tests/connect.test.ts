@@ -69,6 +69,7 @@ describe("CONNECT interception", () => {
     });
 
     expect(res.status).toBe(403);
+    expect(res.header("x-onecli-decision")).toBe("blocked");
     expect(res.json()).toMatchObject({ error: "blocked_by_policy" });
     // Enforcement happens after TLS termination but before the upstream leg.
     expect(upstream.requests()).toHaveLength(0);

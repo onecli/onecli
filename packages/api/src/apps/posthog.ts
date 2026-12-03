@@ -72,7 +72,7 @@ export const posthog: AppDefinition = {
         // A key lives in one region, so the other always answers 401.
         if (res?.status === 401) rejected++;
         // 403 = valid key without the user:read scope. Keep it.
-        if (res?.status === 403) return { region, name: "API Key" };
+        if (res?.status === 403) return { region };
       }
       if (rejected === Object.keys(REGION_HOSTS).length) {
         throw new Error(

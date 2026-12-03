@@ -1,6 +1,3 @@
-import { defaultAgentSection } from "@/lib/agents/agent-sections";
-import { agentPagePath, workspacePath } from "@/lib/navigation";
-
 /**
  * The workspace's agent order for navigation: OLDEST first. One rule for
  * every place that must agree on "the first agent": the sidebar's agent list
@@ -19,20 +16,3 @@ export const sortAgentsOldestFirst = <
       // Same-instant ties break on id, so the order is total and stable.
       a.id.localeCompare(b.id),
   );
-
-/**
- * Where a bare workspace URL lands: the first agent's first section (Chat for
- * hosted, Connections for BYO), or the agents page when there is none yet
- * — its empty state is where the first agent gets created.
- */
-export const workspaceLandingPath = (
-  workspaceId: string,
-  firstAgent: { id: string; kind: string } | null,
-): string => {
-  if (!firstAgent) return workspacePath(workspaceId, "agents");
-  return agentPagePath(
-    workspaceId,
-    firstAgent.id,
-    defaultAgentSection(firstAgent.kind),
-  );
-};

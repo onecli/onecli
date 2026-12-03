@@ -117,7 +117,6 @@ export const pagerduty: AppDefinition = {
       }
 
       const fallback: Record<string, unknown> = {
-        name: "API Key",
         tags: [regionTag],
       };
       if (!res?.ok) return fallback;

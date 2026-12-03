@@ -1,6 +1,6 @@
 import { createSign } from "crypto";
 import { pkceChallenge, pkceVerifier } from "./oauth/pkce";
-import { IS_CLOUD } from "../lib/env";
+import { buildCapability } from "../lib/build-capabilities";
 import type { OAuthStatePayload } from "../lib/oauth-state";
 import type {
   AppDefinition,
@@ -56,7 +56,7 @@ export const signGitHubAppJwt = (appId: string, privateKey: string): string => {
   return `${unsigned}.${signature}`;
 };
 
-export const GITHUB_API_HEADERS = {
+const GITHUB_API_HEADERS = {
   Accept: "application/vnd.github+json",
   "X-GitHub-Api-Version": "2022-11-28",
 } as const;
@@ -220,18 +220,6 @@ const platformUserAuth = (appId: string) => {
 type PlatformUserAuth = NonNullable<ReturnType<typeof platformUserAuth>>;
 
 /**
- * Whether connecting through app `appId` proves the user can access the
- * installation it names. A customer's own (BYOC) app reaches only that
- * customer's installations, so yes. The platform app (one key for every
- * customer) proves it only through its OAuth client: without
- * GITHUB_APP_CLIENT_ID/_SECRET a setup redirect's `installation_id` is
- * unproven, and anything that hands out access by it must refuse.
- */
-export const githubInstallsAreProven = (appId: string | undefined): boolean =>
-  !!appId &&
-  (appId !== process.env.GITHUB_APP_ID || platformUserAuth(appId) !== null);
-
-/**
  * Both legs complete only in the browser the state was issued to: it must
  * carry the `oauth_state` cookie (set by `/authorize`, then by leg 1), and a
  * state in the query must equal it (the route falls back to the cookie when
@@ -272,7 +260,11 @@ const resolveInstallation = ({
   }
   const appId = appCredentials.appId!;
   const auth = platformUserAuth(appId);
-  if (!auth && IS_CLOUD && appId === process.env.GITHUB_APP_ID) {
+  if (
+    !auth &&
+    buildCapability("platformAppNeedsUserAuth") &&
+    appId === process.env.GITHUB_APP_ID
+  ) {
     throw new Error(PLATFORM_APP_UNAVAILABLE);
   }
   return { installationId, secondLeg, auth };

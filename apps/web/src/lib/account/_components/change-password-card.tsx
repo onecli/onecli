@@ -42,7 +42,7 @@ export const ChangePasswordCard = ({
         <CardHeader>
           <CardTitle>Password</CardTitle>
           <CardDescription>
-            This account signs in with Google, so there is no password to
+            You sign in through a sign-in provider, so there is no password to
             change.
           </CardDescription>
         </CardHeader>
@@ -76,7 +76,7 @@ export const ChangePasswordCard = ({
       <CardHeader>
         <CardTitle>Password</CardTitle>
         <CardDescription>
-          Changing it signs out every other session, everywhere.
+          Changing it signs out every other session.
         </CardDescription>
       </CardHeader>
       <CardContent>

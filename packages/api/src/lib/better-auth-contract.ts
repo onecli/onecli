@@ -43,12 +43,38 @@ export const SESSION_COOKIE_NAMES = [
 /**
  * Marks an `externalAuthId` this deployment's own identity layer minted.
  *
- * Every identity source is distinguishable by its prefix — Cognito writes a
- * provider subject, the retired local mode wrote a fixed literal — so a row's
- * origin can be told from the value alone. The upgrade path relies on that to
- * refuse to touch a user it did not create.
+ * Every identity source is distinguishable by its prefix: the hosted sign-in
+ * writes a provider subject and the retired local mode wrote a fixed literal,
+ * so a row's origin can be told from the value alone. The upgrade path
+ * relies on that to refuse to touch a user it did not create.
  */
 export const BETTER_AUTH_ID_PREFIX = "ba:";
+
+/**
+ * The three library routes that hand a provider's sign-in tokens to a caller,
+ * or use the stored ones. They are turned off: the product never calls the
+ * provider as the user, so nothing may read these tokens back.
+ *
+ * Paths are relative to [`BETTER_AUTH_BASE_PATH`], as the library compares
+ * them.
+ */
+export const PROVIDER_TOKEN_PATHS = [
+  "/get-access-token",
+  "/refresh-token",
+  "/account-info",
+] as const;
+
+/**
+ * What every write of an account row carries for the provider's tokens:
+ * nothing. Merged over the row by the account hooks, on create and on
+ * update, so a token is never stored and a row written before this is
+ * cleared the next time the library touches it.
+ */
+export const NO_PROVIDER_TOKENS = {
+  accessToken: null,
+  refreshToken: null,
+  idToken: null,
+} as const;
 
 /**
  * Read our `externalAuthId` off a better-auth user.

@@ -1,7 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { LLM_HOST_FRAGMENTS } from "../lib/llm-hosts";
-import { initRoleResolver } from "../providers";
+import {
+  initAccessCheck,
+  ownerOfOwnOrganization,
+  roleOf,
+} from "../providers/access-check";
+import { fixedAccessCheck } from "../testing/fixed-access-check";
 import { activityPageSchema } from "../validations/request-logs";
 import {
   buildActivityWhere,
@@ -20,6 +25,8 @@ vi.mock("@onecli/db", () => ({
   Prisma: {},
   db: {
     requestLog: { findMany: async () => dbState.logs },
+    // The default access check's membership read: an active member.
+    organizationMember: { findFirst: async () => ({ userId: "u1" }) },
     agent: { findMany: async () => [] },
     user: { findMany: async () => [] },
   },
@@ -242,7 +249,7 @@ describe("getRequestLogs — org matched-rule redaction", () => {
   });
 
   it("REDACTS the org rule's name + logical id for a non-admin viewer", async () => {
-    initRoleResolver({ getUserRole: async () => "member" });
+    initAccessCheck(fixedAccessCheck("member"));
 
     const page = await getRequestLogs(
       WORKSPACE_ID,
@@ -272,7 +279,7 @@ describe("getRequestLogs — org matched-rule redaction", () => {
   });
 
   it("scrubs blocked_by_rule too when an ORG rule blocked (v2 carries the same name there)", async () => {
-    initRoleResolver({ getUserRole: async () => "member" });
+    initAccessCheck(fixedAccessCheck("member"));
     dbState.logs = [
       logRow({
         status: 403,
@@ -312,7 +319,7 @@ describe("getRequestLogs — org matched-rule redaction", () => {
   });
 
   it("shows the full org rule to org admins", async () => {
-    initRoleResolver({ getUserRole: async () => "admin" });
+    initAccessCheck(fixedAccessCheck("admin"));
 
     const page = await getRequestLogs(
       WORKSPACE_ID,
@@ -327,8 +334,27 @@ describe("getRequestLogs — org matched-rule redaction", () => {
     expect(page.logs[0]?.matchedRuleLogicalId).toBe("org-l1");
   });
 
+  it("REDACTS for every member under the default access check, though it reads them as owner", async () => {
+    // A build with no check of its own. The default says "owner" for an
+    // active member, and that must not show the organization's rules.
+    initAccessCheck(ownerOfOwnOrganization);
+    await expect(roleOf("u1", "org-1")).resolves.toBe("owner");
+
+    const page = await getRequestLogs(
+      WORKSPACE_ID,
+      {},
+      { userId: "u1", organizationId: "org-1" },
+    );
+
+    const serialized = JSON.stringify(page);
+    expect(serialized).not.toContain(ORG_BAIT);
+    expect(serialized).not.toContain("org-l1");
+    // Control: the workspace rule of the same page is still named.
+    expect(serialized).toContain("Workspace rule");
+  });
+
   it("fails SAFE to redaction with no viewer or a null role", async () => {
-    initRoleResolver({ getUserRole: async () => null });
+    initAccessCheck(fixedAccessCheck(null));
 
     const noViewer = await getRequestLogs(WORKSPACE_ID, {});
     expect(JSON.stringify(noViewer)).not.toContain(ORG_BAIT);

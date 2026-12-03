@@ -6,14 +6,24 @@ import {
 } from "../services/audit-service";
 import type { ExistingIdentity } from "../routes/auth-session";
 import type { SessionUser } from "../providers/types";
-import { findSsoOrgForIdentity } from "../ee/sso/sso-trust";
+import type { EmailVouch } from "../hooks";
 
 // Re-exported for consumers outside the package, which import this module via
 // the exported "@onecli/api/lib/*" path.
 export { IDENTITY_CONFLICT_ERROR } from "../routes/auth-session";
 
+let emailVouch: EmailVouch | null = null;
+
 /**
- * Cloud identity-linking policy: a session may re-point an existing user's
+ * The build's extra proof of a session's email (`ApiHooks.emailVouch`),
+ * installed by `ensureEditionDefaults`. `null` (the default): no extra proof.
+ */
+export const initEmailVouch = (vouch: EmailVouch | null): void => {
+  emailVouch = vouch;
+};
+
+/**
+ * Identity-linking policy: a session may re-point an existing user's
  * `externalAuthId` only when it PROVED ownership of the email —
  *   1. a verified email claim (native email-OTP),
  *   2. a Google-federated session (Google is itself the email verifier; the
@@ -21,9 +31,7 @@ export { IDENTITY_CONFLICT_ERROR } from "../routes/auth-session";
  *      federated profiles only pick the attribute up at their next
  *      INTERACTIVE sign-in, so Google sessions can carry a false claim
  *      indefinitely), or
- *   3. an enterprise-SSO session whose provider's org has VERIFIED the
- *      email's domain (DNS TXT proof, sso-trust.ts) — the org owns the
- *      domain, so its IdP may assert emails on it.
+ *   3. the build's extra proof (`ApiHooks.emailVouch`), when it has one.
  *
  * Everything else is rejected. Both outcomes are audited (the sub values are
  * identifiers, kept for forensics): this is the guard that turns "any IdP
@@ -36,11 +44,8 @@ export const resolveIdentityConflict = async (
   const emailProven =
     session.emailVerified === true ||
     session.federatedProvider === "Google" ||
-    // Cheapest arms first — the SSO arm costs DB lookups.
-    (await findSsoOrgForIdentity(
-      session.identityProviders ?? [],
-      session.email,
-    )) !== null;
+    // Cheapest arms first: the build's proof may cost DB lookups.
+    (emailVouch !== null && (await emailVouch(session)));
   const decision: "link" | "reject" = emailProven ? "link" : "reject";
 
   await recordAuditEvent({
