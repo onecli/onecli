@@ -29,13 +29,14 @@ const KINDS: SourceFailure[] = [
 const PLANTED = "ops_planted-service-account-token-0123456789";
 
 describe("the names and fields", () => {
-  it("names both password managers, each with an icon of the dashboard's own", () => {
+  it("names every password manager, each with an icon of the dashboard's own", () => {
     expect(SOURCE_NAMES).toEqual({
       bitwarden: "Bitwarden",
       onepassword: "1Password",
+      keepersecurity: "Keeper Security",
     });
     for (const provider of SOURCE_PROVIDERS) {
-      expect(SOURCE_ICONS[provider]).toMatch(/^\/icons\/[a-z]+\.svg$/);
+      expect(SOURCE_ICONS[provider]).toMatch(/^\/icons\/[a-z-]+\.(svg|png)$/);
       expect(SOURCE_FIELDS[provider].guide).toMatch(/^https:\/\//);
     }
   });

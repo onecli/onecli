@@ -4,10 +4,27 @@ import { useId, useState } from "react";
 import { ExternalLink } from "lucide-react";
 import { Button } from "@onecli/ui/components/button";
 import { Label } from "@onecli/ui/components/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@onecli/ui/components/select";
 import { SecretInput } from "@/components/secret-input";
 import { usePairSource } from "@/hooks/use-sources";
-import type { PairInput, SourceProvider } from "@/lib/api/gateway-sources";
-import { SOURCE_FIELDS, SOURCE_NAMES, pairProblem } from "./source-words";
+import {
+  KEEPER_METHODS,
+  type KeeperMethod,
+  type PairInput,
+  type SourceProvider,
+} from "@/lib/api/gateway-sources";
+import {
+  KEEPER_METHOD_WORDS,
+  SOURCE_FIELDS,
+  SOURCE_NAMES,
+  pairProblem,
+} from "./source-words";
 
 export interface ConnectSourceFormProps {
   vaultId: string;
@@ -17,10 +34,20 @@ export interface ConnectSourceFormProps {
   onCancel: () => void;
 }
 
-const inputOf = (provider: SourceProvider, typed: string): PairInput =>
-  provider === "bitwarden"
-    ? { provider, pairingCode: typed }
-    : { provider, token: typed };
+const inputOf = (
+  provider: SourceProvider,
+  typed: string,
+  method: KeeperMethod,
+): PairInput => {
+  switch (provider) {
+    case "bitwarden":
+      return { provider, pairingCode: typed };
+    case "keepersecurity":
+      return { provider, method, value: typed };
+    default:
+      return { provider, token: typed };
+  }
+};
 
 /**
  * The field a password manager is paired with, and its button. What is
@@ -36,8 +63,13 @@ export const ConnectSourceForm = ({
 }: ConnectSourceFormProps) => {
   const id = useId();
   const [typed, setTyped] = useState("");
+  const [method, setMethod] = useState<KeeperMethod>("one_time_token");
   const pair = usePairSource(vaultId);
-  const field = SOURCE_FIELDS[provider];
+  const isKeeper = provider === "keepersecurity";
+  // Keeper's field follows the method picked; the guide link stays its own.
+  const field = isKeeper
+    ? { ...SOURCE_FIELDS[provider], ...KEEPER_METHOD_WORDS[method] }
+    : SOURCE_FIELDS[provider];
   const name = SOURCE_NAMES[provider];
   const problem = pair.isError ? pairProblem(provider, pair.error) : null;
 
@@ -46,7 +78,7 @@ export const ConnectSourceForm = ({
   const connect = () => {
     if (pair.isPending || !typed.trim()) return;
     pair
-      .mutateAsync(inputOf(provider, typed))
+      .mutateAsync(inputOf(provider, typed, method))
       .then(() => {
         setTyped("");
         pair.reset();
@@ -64,6 +96,32 @@ export const ConnectSourceForm = ({
         connect();
       }}
     >
+      {isKeeper ? (
+        <div className="grid gap-2">
+          <Label htmlFor={`${id}-method`}>Configuration method</Label>
+          <Select
+            value={method}
+            onValueChange={(next) => {
+              setMethod(next as KeeperMethod);
+              // A token is not a config: what was typed for one is dropped.
+              setTyped("");
+              pair.reset();
+            }}
+            disabled={pair.isPending}
+          >
+            <SelectTrigger id={`${id}-method`} className="w-full">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {KEEPER_METHODS.map((m) => (
+                <SelectItem key={m} value={m}>
+                  {KEEPER_METHOD_WORDS[m].option}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+      ) : null}
       <div className="grid gap-2">
         <Label htmlFor={`${id}-field`}>{field.label}</Label>
         <SecretInput

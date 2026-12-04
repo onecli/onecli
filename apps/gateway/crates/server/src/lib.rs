@@ -408,6 +408,15 @@ impl GatewayServer {
                 "/v1/vault/onepassword/items/{vaultId}/{itemId}/fields",
                 axum::routing::get(external_source_api::external_source_op_fields),
             )
+            // Keeper value picker (browse records → fields)
+            .route(
+                "/v1/vault/keepersecurity/records",
+                axum::routing::get(external_source_api::external_source_keepersecurity_records),
+            )
+            .route(
+                "/v1/vault/keepersecurity/records/{recordUid}/fields",
+                axum::routing::get(external_source_api::external_source_keepersecurity_fields),
+            )
             .route(
                 "/v1/cache/invalidate",
                 axum::routing::post(invalidate_cache),
@@ -445,6 +454,14 @@ impl GatewayServer {
             .route(
                 "/api/vault/onepassword/items/{vaultId}/{itemId}/fields",
                 axum::routing::get(external_source_api::external_source_op_fields),
+            )
+            .route(
+                "/api/vault/keepersecurity/records",
+                axum::routing::get(external_source_api::external_source_keepersecurity_records),
+            )
+            .route(
+                "/api/vault/keepersecurity/records/{recordUid}/fields",
+                axum::routing::get(external_source_api::external_source_keepersecurity_fields),
             )
             .route(
                 "/api/cache/invalidate",
@@ -1984,6 +2001,7 @@ async fn serve_proxied(
         reachable_apps: resolved.reachable_apps,
         access_restricted: resolved.access_restricted,
         credential_unavailable: resolved.credential_unavailable,
+        credential_unavailable_vault: resolved.credential_unavailable_vault,
         credential_skipped: resolved.credential_skipped,
         intercept_token: None,
         plan: resolved.plan,

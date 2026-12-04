@@ -25,9 +25,10 @@ export const CIPHERTEXT_COLUMNS = {
 export type CiphertextColumn = keyof typeof CIPHERTEXT_COLUMNS;
 
 /**
- * The two sealed fields inside `external_sources.connection_data` (JSON).
+ * The sealed fields inside `external_sources.connection_data` (JSON).
  * Only the gateway seals and opens them. The names are a twin of the Rust
- * constants `EXTERNAL_SOURCE_ONEPASSWORD_TOKEN` and
+ * constants `EXTERNAL_SOURCE_ONEPASSWORD_TOKEN`,
+ * `EXTERNAL_SOURCE_KEEPERSECURITY_CONFIG` and
  * `EXTERNAL_SOURCE_BITWARDEN_PAIRING`, FROZEN like the names above, and
  * `ciphertext-owners.test.ts` reads the Rust file to prove they match.
  * `table` is that frozen name, not the live table: the table was called
@@ -37,6 +38,10 @@ export const EXTERNAL_SOURCE_CELLS = {
   onepasswordToken: {
     table: "vault_connections",
     column: "connectionData.encrypted_service_account_token",
+  },
+  keepersecurityConfig: {
+    table: "vault_connections",
+    column: "connectionData.encrypted_ksm_config",
   },
   bitwardenPairing: {
     table: "vault_connections",

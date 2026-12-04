@@ -1876,10 +1876,11 @@
             "type": "array"
           },
           "source": {
-            "description": "inline: a value kept here. onepassword: a 1Password reference, read when used.",
+            "description": "inline: a value kept here. onepassword: a 1Password reference, read when used. keepersecurity: a Keeper Secrets Manager reference, read when used.",
             "enum": [
               "inline",
-              "onepassword"
+              "onepassword",
+              "keepersecurity"
             ],
             "type": "string"
           },

@@ -1201,6 +1201,12 @@ export const replaceItemValue = async (
       "This key reads its value from 1Password. Change it there.",
     );
   }
+  if (owner.valueSource === "keepersecurity") {
+    throw new ServiceError(
+      "UNPROCESSABLE",
+      "This key reads its value from Keeper. Change it there.",
+    );
+  }
   // updateSecret checks a path value only beside a new injection config.
   // Fixed words: the value is never quoted back.
   if (

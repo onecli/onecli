@@ -308,6 +308,9 @@ pub struct ResolvedRules {
     /// A granted secret for this host could not be read
     /// (`ConnectResponse::credential_unavailable`).
     pub credential_unavailable: Option<crate::connect::SecretKind>,
+    /// The external vault that unreadable value comes from, when the fix is
+    /// there (`ConnectResponse::credential_unavailable_vault`).
+    pub credential_unavailable_vault: Option<crate::connect::UnavailableVault>,
     /// Some granted secret for this host could not be produced, even if
     /// another injected (`ConnectResponse::credential_skipped`): the response
     /// carries `X-OneCLI-Credential: unavailable`.
@@ -633,6 +636,7 @@ async fn resolve_rules(
             reachable_apps: resp.reachable_apps,
             access_restricted: resp.access_restricted,
             credential_unavailable: resp.credential_unavailable,
+            credential_unavailable_vault: resp.credential_unavailable_vault,
             credential_skipped: resp.credential_skipped,
             intercept_token,
             plan: resp.plan,
