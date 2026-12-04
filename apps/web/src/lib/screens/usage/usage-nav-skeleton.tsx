@@ -13,7 +13,10 @@ const PAGES = [
  * and marker, inert (the filters it carries are the page's to read).
  */
 export const UsageNavSkeleton = ({ current }: UsageNavSkeletonProps) => (
-  <div aria-hidden="true" className="flex w-fit justify-start gap-4 border-b">
+  <div
+    aria-hidden="true"
+    className="flex w-fit shrink-0 justify-start gap-4 border-b"
+  >
     {PAGES.map(({ page, label }) => (
       <span
         key={page}

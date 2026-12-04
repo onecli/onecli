@@ -65,6 +65,7 @@ describe("the choice of every vault", () => {
     createdAt: "2026-11-01T10:00:00.000Z",
     members: [],
     memberCount: 0,
+    logoUrl: null,
     lastUsedAt: null,
   });
 

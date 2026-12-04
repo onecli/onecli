@@ -18,8 +18,15 @@ packages/api/src/services/policy-translation/corpus/vault-move-cases.json
 # Skills installed by `npx skills add` and pinned in skills-lock.json (commit
 # and content hash). They stay byte for byte as published, so the pinned hash
 # keeps matching and `npx skills update` shows a clean diff. Never reformat them.
+.claude/skills/api-and-interface-design/
+.claude/skills/api-idempotency-retry/
+.claude/skills/async-python-patterns/
+.claude/skills/auditing-python-security/
 .claude/skills/cli-for-agents/
 .claude/skills/cobra-viper/
+.claude/skills/codebase-design/
+.claude/skills/designing-python-apis/
+.claude/skills/gha-security-review/
 .claude/skills/go/
 .claude/skills/go-release/
 .claude/skills/golang-cli/
@@ -27,6 +34,15 @@ packages/api/src/services/policy-translation/corpus/vault-move-cases.json
 .claude/skills/golang-modernize/
 .claude/skills/golang-security/
 .claude/skills/golang-testing/
+.claude/skills/modern-python/
+.claude/skills/packaging-python-libraries/
+.claude/skills/pydantic/
+.claude/skills/python-pro/
+.claude/skills/python-type-safety/
+.claude/skills/sharp-edges/
+.claude/skills/testing-python-libraries/
+.claude/skills/typescript-publish-types/
+.claude/skills/vitest/
 
 # Conductor workspace scratch space (gitignored agent collaboration files) —
 # not repo content; the format gate must not fail on it.

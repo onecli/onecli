@@ -268,13 +268,14 @@ URL people open OneCLI at. Every other address derives from it by one rule:
 - **`http://…` means ports mode.** The api and gateway are advertised on the
   same host, on their own ports (`10256` / `10255` by default).
 - **`https://…` means proxy mode.** One origin; your reverse proxy terminates
-  TLS and routes `/v1`, `/v2` and `/auth` to the api (`:10256`) and
-  `/gw/*` (prefix-stripped) to the gateway (`:10255`); everything else goes
-  to the dashboard (`:10254`). One exception: the dashboard's sign-in pages
-  also live under `/auth`, so those page paths go to the dashboard (by path
-  only; the dashboard forwards the one form submit on them to the api
-  itself). See [Reverse proxy](#reverse-proxy-proxy-mode) for configs that
-  handle it.
+  TLS and routes `/v1`, `/v2`, `/auth` and the api's two agent files
+  (`/auth.md`, `/.well-known/oauth-protected-resource`) to the api
+  (`:10256`) and `/gw/*` (prefix-stripped) to the gateway (`:10255`);
+  everything else goes to the dashboard (`:10254`). One exception: the
+  dashboard's sign-in pages also live under `/auth`, so those page paths go
+  to the dashboard (by path only; the dashboard forwards the one form submit
+  on them to the api itself). See [Reverse proxy](#reverse-proxy-proxy-mode)
+  for configs that handle it.
 
 The cookie `Secure` flag, OAuth redirect URIs, the CLI's api-host, install
 snippets, emails, Slack buttons, and the links the gateway hands agents all
@@ -337,6 +338,12 @@ the dashboard itself, server-side over `API_INTERNAL_URL` (compose sets it;
 unset, the dashboard uses the public api origin). Routing all of `/auth` to
 the api returns 404 for the sign-in pages.
 
+The api also serves two files at the root for agents: `/auth.md`, which
+tells an agent how to get its own credential (the sign-in pages link it),
+and `/.well-known/oauth-protected-resource`, which every 401 from the api
+points to. Send those two exact paths to the api too, or they reach the
+dashboard and answer 404.
+
 Caddy:
 
 ```caddy
@@ -346,6 +353,12 @@ onecli.example.com {
     }
     handle @dashboard_auth {
         reverse_proxy 127.0.0.1:10254
+    }
+    @api_files {
+        path /auth.md /.well-known/oauth-protected-resource
+    }
+    handle @api_files {
+        reverse_proxy 127.0.0.1:10256
     }
     handle /v1/* {
         reverse_proxy 127.0.0.1:10256
@@ -396,6 +409,8 @@ server {
     location /v1/ { proxy_pass http://127.0.0.1:10256; proxy_buffering off; }
     location /v2/ { proxy_pass http://127.0.0.1:10256; proxy_buffering off; }
     location /auth/ { proxy_pass http://127.0.0.1:10256; }
+    location = /auth.md { proxy_pass http://127.0.0.1:10256; }
+    location = /.well-known/oauth-protected-resource { proxy_pass http://127.0.0.1:10256; }
     location /gw/ { proxy_pass http://127.0.0.1:10255/; proxy_buffering off; }
     location / { proxy_pass http://127.0.0.1:10254; }
 }

@@ -19,8 +19,9 @@ export const ROLE_ORDER: Record<OrgRole, number> = {
 export type AuthScope = "workspace" | "organization" | "session";
 
 /**
- * What a managing key may do. `manage`: every call a signed-in person can
- * make, except answering an approval. `approve`: answering an approval only.
+ * What a managing key may do. `manage`: every call that takes a key, except
+ * listing and answering approvals. `approve`: listing and answering
+ * approvals only. A session-only call (`keys: false`) refuses every key.
  */
 export const KEY_PERMISSIONS = ["manage", "approve"] as const;
 export type KeyPermission = (typeof KEY_PERMISSIONS)[number];

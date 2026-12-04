@@ -7,3 +7,7 @@ export const AGENT_TAB_WORDS: Record<AgentTab, string> = {
   permissions: "Permissions",
   activity: "Activity",
 };
+
+/** Beside the bar on Permissions, and in its loading skeleton: on a
+ *  phone it takes a line of its own, so the skeleton keeps that line. */
+export const PERMISSIONS_HINT = "Open an item to change what it allows";

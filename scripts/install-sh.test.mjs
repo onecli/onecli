@@ -200,10 +200,15 @@ test("wildcard and loopback-family binds never freeze a canonical URL", () => {
   }
 });
 
-test("--print-resolved never displays a wildcard bind as the address", () => {
-  const r = run(["--print-resolved"], { ONECLI_BIND_HOST: "0.0.0.0" });
-  assert.match(r.stdout, /^external=http:\/\/localhost:10254$/m);
-  rmSync(r.home, { recursive: true, force: true });
+test("--print-resolved never displays a bind as the address", () => {
+  // The stack never reads a URL from the bind, so the success block does not
+  // either: a LAN or wildcard bind alone shows the localhost default.
+  for (const bind of ["0.0.0.0", "172.17.0.1"]) {
+    const r = run(["--print-resolved"], { ONECLI_BIND_HOST: bind });
+    assert.match(r.stdout, /^external=http:\/\/localhost:10254$/m, bind);
+    assert.match(r.stdout, /^gateway=http:\/\/localhost:10255$/m, bind);
+    rmSync(r.home, { recursive: true, force: true });
+  }
 });
 
 test("--print-compose-url routes pre-2.0 to legacy and everything else to split", () => {
@@ -293,7 +298,11 @@ test("an IPv6 bind writes and shows bracketed URLs", () => {
   );
   rmSync(r.home, { recursive: true, force: true });
 
-  const shown = run(["--print-resolved"], { ONECLI_BIND_HOST: "2001:db8::20" });
+  // The URL install writes for that bind shows bracketed everywhere.
+  const shown = run(["--print-resolved"], {
+    ONECLI_BIND_HOST: "2001:db8::20",
+    ONECLI_EXTERNAL_URL: "http://[2001:db8::20]:10254",
+  });
   assert.match(shown.stdout, /^external=http:\/\/\[2001:db8::20\]:10254$/m);
   assert.match(shown.stdout, /^api=http:\/\/\[2001:db8::20\]:10256$/m);
   assert.match(shown.stdout, /^gateway=http:\/\/\[2001:db8::20\]:10255$/m);

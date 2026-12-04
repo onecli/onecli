@@ -13,6 +13,7 @@ import {
   SelectValue,
 } from "@onecli/ui/components/select";
 import type { KeyPermission } from "@/lib/api/v2-keys";
+import { CheckboxRow } from "@/lib/components/checkbox-row";
 import { RequestIdLine } from "@/lib/components/request-id-line";
 import {
   KEY_EXPIRY_OPTIONS,
@@ -22,7 +23,6 @@ import {
   type KeyExpiryChoice,
   type KeyProblem,
 } from "./key-words";
-import { PermissionRow } from "./permission-row";
 
 /** What the person has typed and picked in "New API key". */
 export interface NewKeyDraft {
@@ -98,7 +98,7 @@ export const NewKeyForm = ({
         {KEY_PERMISSION_WORDS.map((words) => {
           const checked = draft.permissions.includes(words.value);
           return (
-            <PermissionRow
+            <CheckboxRow
               key={words.value}
               label={words.label}
               line={words.line}

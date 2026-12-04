@@ -105,6 +105,7 @@ const vault = (id: string, name: string, agentCount = 2): Vault => ({
   createdAt: "2026-11-01T10:00:00.000Z",
   members: [],
   memberCount: 0,
+  logoUrl: null,
 });
 const ENGINEERING = vault("v1", "Engineering");
 const STAGING = vault("v2", "Staging");
@@ -1375,7 +1376,7 @@ describe("an item: agents using it", () => {
     id,
     name,
     vaultId: "v1",
-    vault: { id: "v1", name: "Engineering", personal: false },
+    vault: { id: "v1", name: "Engineering", personal: false, logoUrl: null },
     runtime: null,
     provider: null,
     kind: null,

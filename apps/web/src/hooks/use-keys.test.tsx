@@ -238,6 +238,7 @@ describe("useRevokeApiKey", () => {
     const { client, wrapper } = setup();
     client.setQueryData(k().apiKeys.list(), { seeded: 1 });
     client.setQueryData(k().vaults.list("", null), { seeded: 1 });
+    client.setQueryData(k().agents.list(null, "", null), { seeded: 1 });
     const { result } = renderHook(() => useRevokeApiKey(), { wrapper });
     await act(async () => {
       await result.current.mutateAsync("k1");
@@ -245,6 +246,10 @@ describe("useRevokeApiKey", () => {
     expect(api.revoke.mock.calls).toEqual([["k1"]]);
     expect(toast.success).toHaveBeenCalledWith("Key revoked");
     expect(client.getQueryState(k().apiKeys.list())?.isInvalidated).toBe(true);
+    // An agent names the person's live key it was made with.
+    expect(
+      client.getQueryState(k().agents.list(null, "", null))?.isInvalidated,
+    ).toBe(true);
     expect(client.getQueryState(k().vaults.list("", null))?.isInvalidated).toBe(
       false,
     );
@@ -252,7 +257,7 @@ describe("useRevokeApiKey", () => {
   });
 
   it("on a refusal: no toast, nothing stale, the gateway not told", async () => {
-    api.revoke.mockRejectedValue(refusal(404));
+    api.revoke.mockRejectedValue(refusal(403));
     const { client, wrapper } = setup();
     client.setQueryData(k().apiKeys.list(), { seeded: 1 });
     const { result } = renderHook(() => useRevokeApiKey(), { wrapper });
@@ -264,6 +269,25 @@ describe("useRevokeApiKey", () => {
     expect(toast.error).not.toHaveBeenCalled();
     expect(client.getQueryState(k().apiKeys.list())?.isInvalidated).toBe(false);
     expect(gateway.invalidateGatewayCache).not.toHaveBeenCalled();
+  });
+
+  it("on a 404, revoked elsewhere since: asks the key and agent lists again, with no toast", async () => {
+    api.revoke.mockRejectedValue(refusal(404));
+    const { client, wrapper } = setup();
+    client.setQueryData(k().apiKeys.yourAgent(), { seeded: 1 });
+    client.setQueryData(k().agents.list(null, "", null), { seeded: 1 });
+    const { result } = renderHook(() => useRevokeApiKey(), { wrapper });
+    await act(async () => {
+      await result.current.mutateAsync("k1").catch(() => undefined);
+    });
+    expect(toast.success).not.toHaveBeenCalled();
+    // "Your agent" no longer shows the key as signed in.
+    expect(client.getQueryState(k().apiKeys.yourAgent())?.isInvalidated).toBe(
+      true,
+    );
+    expect(
+      client.getQueryState(k().agents.list(null, "", null))?.isInvalidated,
+    ).toBe(true);
   });
 });
 

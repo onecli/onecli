@@ -9,6 +9,7 @@ import {
   resultWords,
   shortId,
   statusTone,
+  steppedIn,
   timeSpanFrom,
   waitedFor,
 } from "./activity-words";
@@ -66,6 +67,14 @@ describe("activity words", () => {
     expect(resultWords("rate_limited")).toBe("Rate limited");
     expect(resultWords("approval")).toBe("Asked for approval");
     expect(resultWords(null)).toBe("Not recorded");
+  });
+
+  it("says the gateway stepped in only when it blocked, held or rate limited", () => {
+    expect(steppedIn("blocked")).toBe(true);
+    expect(steppedIn("approval")).toBe(true);
+    expect(steppedIn("rate_limited")).toBe(true);
+    expect(steppedIn("allowed")).toBe(false);
+    expect(steppedIn(null)).toBe(false);
   });
 
   it("writes the request without a query string, as the route gives it", () => {

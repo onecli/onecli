@@ -87,7 +87,7 @@ export const approvalDecisionBodySchema = z
   .object({
     decision: z.enum(["approve", "deny", "always_allow"]).openapi({
       description:
-        "approve: let this request through. deny: refuse it. always_allow: let it through and stop asking for this tool on this item.",
+        "approve: let this request through. deny: refuse it. always_allow: let it through and stop asking for this tool on this item (admins and the owner only).",
     }),
     vault: vaultId("The vault the request waits on: its vaultId in the list."),
   })
@@ -148,8 +148,15 @@ export const decideApprovalRoute = v2Route({
     403: errorJson(
       "You cannot use this vault, or you may not always allow a request.",
     ),
-    404: errorJson("No such vault, or no such request waiting on it."),
-    410: errorJson("The request was already answered, or its time ran out."),
+    404: errorJson(
+      "No such vault, or no such request waiting on it: it never existed, waits on another vault, or was already answered or ran out.",
+    ),
+    410: errorJson(
+      "The request was answered, or ran out, while this call was on its way.",
+    ),
+    422: errorJson(
+      "Not valid, or always_allow is not offered for this request: it has no single item, it reaches another person, or the permission changed since it was held. Approve it once instead.",
+    ),
     503: UNAVAILABLE,
   },
 });

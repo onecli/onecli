@@ -7,7 +7,7 @@ import { TotalsStrip } from "./totals-strip";
 
 /**
  * The overview while it loads, drawn from the page's own pieces: the
- * title, your agent's line or the sign-in card in the shape this browser
+ * title, the signed-in line or the sign-in card in the shape this browser
  * saw last, the totals strip with its four cells, and the requests card at
  * the chart's height. So the page lands without a jump, at every width.
  */

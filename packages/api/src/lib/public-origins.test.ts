@@ -142,7 +142,6 @@ describe("resolvePublicOrigins — derivation", () => {
       appUrl: "   ",
       apiUrl: "",
       gatewayApiUrl: " ",
-      bindHost: "",
       agentProxyAddress: "",
       gatewayBaseUrl: "  ",
     });
@@ -197,46 +196,6 @@ describe("resolvePublicOrigins — ONECLI_EXTERNAL_URL validation", () => {
         OriginConfigError,
       );
     }
-  });
-});
-
-describe("resolvePublicOrigins — legacy bind seed", () => {
-  it("seeds the external URL from a non-loopback bind host, warned", () => {
-    const r = resolvePublicOrigins({ bindHost: "172.17.0.1" });
-    expect(r.external).toBe("http://172.17.0.1:10254");
-    expect(r.externalConfigured).toBe(true);
-    expect(r.sources.external).toEqual({
-      source: "legacy-bind",
-      envVar: "ONECLI_BIND_HOST",
-    });
-    expect(
-      r.warnings.some((w) =>
-        w.includes("ONECLI_EXTERNAL_URL=http://172.17.0.1:10254"),
-      ),
-    ).toBe(true);
-  });
-
-  it("respects a custom app port in the seeded URL", () => {
-    const r = resolvePublicOrigins({ bindHost: "10.0.0.5", appPort: "24812" });
-    expect(r.external).toBe("http://10.0.0.5:24812");
-    expect(r.api).toBe("http://10.0.0.5:10256");
-  });
-
-  it("never seeds from loopback or wildcard binds", () => {
-    for (const bindHost of ["127.0.0.1", "localhost", "::1", "0.0.0.0", "::"]) {
-      const r = resolvePublicOrigins({ bindHost });
-      expect(r.external).toBe("http://localhost:10254");
-      expect(r.externalConfigured).toBe(false);
-    }
-  });
-
-  it("loses to any configured URL head", () => {
-    const r = resolvePublicOrigins({
-      bindHost: "172.17.0.1",
-      appUrl: "http://real.example:10254",
-    });
-    expect(r.external).toBe("http://real.example:10254");
-    expect(r.warnings).toEqual([]);
   });
 });
 
@@ -497,16 +456,26 @@ describe("env wrapper and facades", () => {
     expect(configuredAppUrl()).toBeUndefined();
   });
 
-  it("configuredAppUrl answers for each head, legacy bind seed included", () => {
+  it("configuredAppUrl answers for each head", () => {
     clearAll();
     process.env.ONECLI_EXTERNAL_URL = "http://a.example:10254";
     expect(configuredAppUrl()).toBe("http://a.example:10254");
     clearAll();
     process.env.APP_URL = "http://b.example:10254";
     expect(configuredAppUrl()).toBe("http://b.example:10254");
+  });
+
+  // The bind address is where ports publish, never an address to advertise:
+  // a LAN bind alone leaves every origin on its default, with no warning.
+  it("never makes a URL from ONECLI_BIND_HOST", () => {
     clearAll();
     process.env.ONECLI_BIND_HOST = "172.17.0.1";
-    expect(configuredAppUrl()).toBe("http://172.17.0.1:10254");
+    expect(configuredAppUrl()).toBeUndefined();
+    const r = resolveOriginsFromEnv();
+    expect(r.external).toBe("http://localhost:10254");
+    expect(r.api).toBe("http://localhost:10256");
+    expect(r.gateway).toBe("http://localhost:10255");
+    expect(r.warnings).toEqual([]);
   });
 
   // An APP_URL that is present but blank must not shadow a real

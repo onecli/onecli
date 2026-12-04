@@ -1,3 +1,4 @@
+import { LOGO_NOT_RASTER, LOGO_TOO_LARGE } from "@onecli/api/lib/raster-image";
 import { V2ApiError } from "@/lib/api/v2-client";
 
 /**
@@ -21,7 +22,12 @@ export const vaultNameProblem = (name: string): string | null => {
   return null;
 };
 
-export type VaultWrite = "create" | "rename" | "delete";
+export type VaultWrite =
+  | "create"
+  | "rename"
+  | "delete"
+  | "set-image"
+  | "remove-image";
 
 export interface VaultWriteProblem {
   message: string;
@@ -33,6 +39,8 @@ const FAILED: Record<VaultWrite, string> = {
   create: "Could not create the vault. Nothing changed. Try again.",
   rename: "Could not rename the vault. Nothing changed. Try again.",
   delete: "Could not delete the vault. Nothing changed. Try again.",
+  "set-image": "Could not change the image. Nothing changed. Try again.",
+  "remove-image": "Could not remove the image. Nothing changed. Try again.",
 };
 
 /**
@@ -67,7 +75,14 @@ export const vaultWriteProblem = (
         );
       break;
     case 422:
-      if (write !== "delete")
+      // The image the browser could not check: too big, or not an image.
+      if (write === "set-image")
+        return known(
+          error.details.some((detail) => detail.issue === "too_large")
+            ? LOGO_TOO_LARGE
+            : LOGO_NOT_RASTER,
+        );
+      if (write === "create" || write === "rename")
         return known(`That name cannot be used. Use ${VAULT_NAME_HINT}`);
       break;
   }

@@ -19,9 +19,12 @@ import {
   personal,
   pick,
   remove,
+  removeLogo,
   rename,
+  setLogo,
   type Vault,
 } from "@/lib/api/v2-vaults";
+import { preloadImage } from "@/lib/preload-image";
 import { retryUnlessRefused } from "@/lib/screens/refusals";
 
 interface UseVaultsOptions {
@@ -113,10 +116,11 @@ export const useVaultPicker = (
 };
 
 /**
- * The three writes show their own refusals in the dialog that made them
- * (the person is looking at it), so none of them toasts an error. The
- * server drops a deleted vault's keys from the gateway itself: the screen
- * calls `/v2` only.
+ * Each write shows its own refusal where it was made (the dialog the person
+ * is looking at, or the image's toast), so none of them toasts an error
+ * here. The agents are read again too: each one's answer carries its
+ * vault's name and image. The server drops a deleted vault's keys from the
+ * gateway itself: the screen calls `/v2` only.
  */
 const useVaultWrite = <TInput, TResult>(
   write: (input: TInput) => Promise<TResult>,
@@ -134,6 +138,10 @@ const useVaultWrite = <TInput, TResult>(
     onSuccess: async (result) => {
       toast.success(done);
       remember?.(result, queryClient, queryKeys);
+      // Not waited on: an agents list loading never holds up the write.
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.v2.agents.root(),
+      });
       await queryClient.invalidateQueries({
         queryKey: queryKeys.v2.vaults.root(),
       });
@@ -165,3 +173,41 @@ export const useRenameVault = () =>
 
 export const useDeleteVault = () =>
   useVaultWrite<string, void>(remove, "Vault deleted");
+
+/** A vault's new image (or none), kept as its page's answer at once: the
+ *  page draws it before the lists read it again. */
+const rememberLogo = (
+  { id, logoUrl }: Pick<Vault, "id" | "logoUrl">,
+  queryClient: QueryClient,
+  queryKeys: QueryKeys,
+) =>
+  queryClient.setQueryData<Vault>(queryKeys.v2.vaults.detail(id), (vault) =>
+    vault ? { ...vault, logoUrl } : vault,
+  );
+
+/**
+ * A vault's image (`PUT /v2/vaults/{id}/logo`). It settles once the new
+ * image is in the browser's cache, so the tile swaps to it with no blank
+ * frame. A refusal is the caller's to show.
+ */
+export const useSetVaultLogo = () =>
+  useVaultWrite<{ id: string; file: File }, Pick<Vault, "id" | "logoUrl">>(
+    async ({ id, file }) => {
+      const { logoUrl } = await setLogo(id, file);
+      await preloadImage(logoUrl);
+      return { id, logoUrl };
+    },
+    "Image updated",
+    rememberLogo,
+  );
+
+/** Back to the lock or initials (`DELETE /v2/vaults/{id}/logo`). */
+export const useRemoveVaultLogo = () =>
+  useVaultWrite<string, Pick<Vault, "id" | "logoUrl">>(
+    async (id) => {
+      await removeLogo(id);
+      return { id, logoUrl: null };
+    },
+    "Image removed",
+    rememberLogo,
+  );

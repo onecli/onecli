@@ -232,6 +232,26 @@ describe.skipIf(!PROOF_URL)(
       }
     });
 
+    it("a key with no injectionConfig, or a null one, is 422 validation_failed and nothing is written", async () => {
+      const before = await db.secret.count({ where: { workspaceId: VAULT } });
+      const { kind, name, value, hostPattern } = apiKey;
+      const noInjection = { kind, name, value, hostPattern };
+      for (const body of [noInjection, { ...apiKey, injectionConfig: null }]) {
+        const res = await call("POST", `/vaults/${VAULT}/items`, body);
+        expect(res.status).toBe(422);
+        expect(JSON.parse(res.text)).toMatchObject({
+          error: {
+            code: "validation_failed",
+            details: [expect.objectContaining({ field: "injectionConfig" })],
+          },
+        });
+        expect(res.text).not.toContain(PLANTED);
+      }
+      expect(await db.secret.count({ where: { workspaceId: VAULT } })).toBe(
+        before,
+      );
+    });
+
     it("a new key is sealed for the row it is stored in", async () => {
       // The item write builds the row before its transaction. The id the
       // value is sealed for must be the id the row is inserted with, in

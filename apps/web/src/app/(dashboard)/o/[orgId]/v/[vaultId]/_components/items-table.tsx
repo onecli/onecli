@@ -17,6 +17,7 @@ import { useApps } from "@/hooks/use-apps";
 import type { Item } from "@/lib/api/v2-items";
 import { itemPath } from "@/lib/navigation";
 import { ItemName } from "@/lib/screens/items/item-name";
+import { ItemNameSkeleton } from "@/lib/screens/items/item-name-skeleton";
 import { sortedItems, unusedFlag } from "@/lib/screens/items/item-words";
 import { ManagePermissionsSheet } from "@/lib/screens/items/manage-permissions-sheet";
 import { WorksOnChip } from "@/lib/screens/items/works-on-chip";
@@ -40,7 +41,8 @@ const SKELETON_ROWS = [0, 1, 2, 3];
  * returns, in kind order: apps, then LLM keys, then API keys, each by
  * name. On a narrow screen the service gives way, and the name and
  * Manage stay. An app's row shows the app's mark and name, read from
- * the catalogue: the item carries only the app's id.
+ * the catalogue: the item carries only the app's id. The rows wait for
+ * its first read, so an app never shows a key before its mark.
  */
 export const ItemsTable = ({
   orgId,
@@ -63,7 +65,12 @@ export const ItemsTable = ({
     event.preventDefault();
     opener.current.focus();
   };
-  const rows = useMemo(() => (items ? sortedItems(items) : undefined), [items]);
+  const sorted = useMemo(
+    () => (items ? sortedItems(items) : undefined),
+    [items],
+  );
+  // A failed catalogue read is not pending: the rows show, with a key.
+  const rows = hasApp && apps.isPending ? undefined : sorted;
 
   return (
     // No dimming while a new answer loads: faded text would drop under AA.
@@ -88,13 +95,7 @@ export const ItemsTable = ({
                 // service chip, Manage.
                 <TableRow key={row} aria-hidden="true">
                   <TableCell>
-                    <div className="flex items-center gap-3">
-                      <Skeleton className="hidden size-8 shrink-0 rounded-md sm:block" />
-                      <div className="flex flex-col gap-1.5">
-                        <Skeleton className="h-4 w-36" />
-                        <Skeleton className="h-3 w-16" />
-                      </div>
-                    </div>
+                    <ItemNameSkeleton />
                   </TableCell>
                   <TableCell className="hidden md:table-cell">
                     <Skeleton className="h-5 w-32 rounded-none" />

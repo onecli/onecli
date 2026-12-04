@@ -11,8 +11,10 @@ import {
   TableHeader,
   TableRow,
 } from "@onecli/ui/components/table";
+import { cn } from "@onecli/ui/lib/utils";
 import { useVaultAgents } from "@/hooks/use-connected-agents";
 import type { Item } from "@/lib/api/v2-items";
+import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
 import { connectedAgentPath, vaultPath } from "@/lib/navigation";
 import { AgentName } from "@/lib/screens/agents/agent-name";
 import { AgentNameSkeleton } from "@/lib/screens/agents/agent-name-skeleton";
@@ -144,7 +146,10 @@ export const ItemAgents = ({ orgId, item, now }: ItemAgentsProps) => {
       {more ? (
         <Link
           href={agentsTab}
-          className="text-brand-ink focus-visible:ring-ring self-start rounded-sm text-sm font-medium outline-none hover:underline focus-visible:ring-2"
+          className={cn(
+            TEXT_LINK_CLASS,
+            "text-brand-ink self-start text-sm font-medium",
+          )}
         >
           See every agent in the vault
         </Link>

@@ -48,6 +48,10 @@ export const vaultSchema = z
       description:
         "Whether the vault is your personal vault: only you and your agents use it. It cannot be renamed, deleted or shared, and it goes when you leave the organization. Nobody sees another person's personal vault.",
     }),
+    logoUrl: z.string().nullable().openapi({
+      description:
+        "The URL of the vault's image, drawn in place of its lock or initials. It needs no credential, and changes on every upload. null: it has none.",
+    }),
     agentCount: z.number().int(),
     itemCount: z.number().int(),
     lastUsedAt: z.string().nullable().openapi({
@@ -71,6 +75,7 @@ const toWire = (vault: VaultView): z.infer<typeof vaultSchema> => ({
   name: vault.name,
   slug: vault.slug,
   personal: vault.personal,
+  logoUrl: vault.logoUrl,
   agentCount: vault.agentCount,
   itemCount: vault.itemCount,
   lastUsedAt: vault.lastUsedAt?.toISOString() ?? null,
@@ -133,7 +138,9 @@ export const vaultNameBodySchema = z
       .trim()
       .min(2)
       .max(50)
-      .regex(/[a-z0-9]/i, "Use at least one letter or number."),
+      // Both cases by hand: an OpenAPI pattern cannot carry a flag
+      // (see `pattern-flags.ts`).
+      .regex(/[a-zA-Z0-9]/, "Use at least one letter or number."),
   })
   .openapi("VaultName");
 

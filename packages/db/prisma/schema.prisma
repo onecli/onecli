@@ -91,6 +91,20 @@ model OrganizationLogo {
   @@map("organization_logos")
 }
 
+// A vault's image, drawn in place of its tile's lock or initials. Kept and
+// served as the organization's logo (`logo-store.ts`): its bytes in a table of
+// their own, read through a public GET fenced by `key`, rotated on every upload.
+model VaultLogo {
+  vaultId   String    @id @map("vault_id")
+  data      Bytes
+  mime      String
+  key       String
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  vault     Workspace @relation(fields: [vaultId], references: [id], onDelete: Cascade)
+
+  @@map("vault_logos")
+}
+
 // ── AWS Marketplace billing (plans/aws-marketplace-listing.md) ────────────
 
 // Cloud-only (inert in OSS): links an Organization to an AWS Marketplace
@@ -300,8 +314,8 @@ model ManagingKey {
   permissions       String[]
   // "dashboard" | "api" | "cli_login" | "migrated"
   createdVia        String    @map("created_via")
-  // For a `cli_login` key: which agent signed in (claude, codex, ...), so
-  // the dashboard can say "Dana's Claude". A label only. Null: unknown.
+  // For a `cli_login` key: which agent signed in (claude, codex, ...), as
+  // the CLI said. A label only, shown by the API. Null: unknown.
   agentKind         String?   @map("agent_kind")
   // The one workspace a moved old `oc_` key reached. Null otherwise.
   legacyWorkspaceId String?   @map("legacy_workspace_id")
@@ -463,6 +477,7 @@ model Workspace {
   itemVaultLinks     ItemVaultLink[]
   connectTokens      ConnectToken[]       @relation("VaultConnectTokens")
   demoSandboxes      DemoSandbox[]        @relation("VaultDemoSandboxes")
+  logo               VaultLogo?
 
   @@unique([organizationId, slug])
   // The target of the vault link's composite key.

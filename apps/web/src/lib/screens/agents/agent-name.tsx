@@ -1,5 +1,7 @@
 import Link from "next/link";
+import { cn } from "@onecli/ui/lib/utils";
 import type { ConnectedAgent } from "@/lib/api/v2-agents";
+import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
 import { AgentTile } from "./agent-tile";
 import { kindLabel } from "./agent-words";
 
@@ -38,7 +40,10 @@ export const AgentName = ({ agent, href, children }: AgentNameProps) => {
       <div className="flex min-w-0 flex-col gap-0.5 whitespace-normal">
         <Link
           href={href}
-          className="focus-visible:ring-ring line-clamp-2 min-w-0 rounded-sm text-sm font-medium break-words outline-none hover:underline focus-visible:ring-2"
+          className={cn(
+            TEXT_LINK_CLASS,
+            "line-clamp-2 min-w-0 text-sm font-medium break-words",
+          )}
           title={agent.name}
         >
           {agent.name}

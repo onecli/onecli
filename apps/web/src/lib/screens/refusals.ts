@@ -9,6 +9,10 @@ import { V2ApiError } from "@/lib/api/v2-client";
 export const isNotYours = (error: unknown): boolean =>
   error instanceof V2ApiError && (error.status === 403 || error.status === 404);
 
+/** A 404: no such thing for the person, or no longer. */
+export const isNotFound = (error: unknown): boolean =>
+  error instanceof V2ApiError && error.status === 404;
+
 /** The request id of a failed call, to quote when asking for help. */
 export const requestIdOf = (error: unknown): string | null =>
   error instanceof V2ApiError ? error.requestId : null;

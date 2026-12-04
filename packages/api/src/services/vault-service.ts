@@ -2,6 +2,7 @@ import { db, Prisma } from "@onecli/db";
 import type { AuthContext } from "../providers/types";
 import { ServiceError } from "./errors";
 import { requireWorkspaceManagement } from "./workspace-management-guard";
+import { vaultLogoUrlOrNull } from "./vault-logo-service";
 import { visibleWorkspacesWhere } from "./authorization-service";
 import { teamHooksIfWired } from "../providers/hooks/team-hooks";
 import type {
@@ -53,6 +54,9 @@ export interface VaultView {
    * vault the caller sees with `true` is always their own.
    */
   personal: boolean;
+  /** The vault's image, null when it has none (its lock or initials are
+   *  drawn). */
+  logoUrl: string | null;
   agentCount: number;
   itemCount: number;
   /** The newest gateway request on the vault, or use of one of its items
@@ -82,6 +86,7 @@ const vaultSelect = {
   slug: true,
   personalUserId: true,
   createdAt: true,
+  logo: { select: { key: true } },
   _count: { select: { agents: true } },
 } satisfies Prisma.WorkspaceSelect;
 
@@ -228,6 +233,7 @@ const toView = (
   name: shownVaultName(row),
   slug: row.slug,
   personal: row.personalUserId !== null,
+  logoUrl: vaultLogoUrlOrNull(row.id, row.logo),
   agentCount: row._count.agents,
   itemCount: items.get(row.id)?.count ?? 0,
   lastUsedAt: items.get(row.id)?.lastUsedAt ?? null,
@@ -453,6 +459,24 @@ export const renameVault = async (
 };
 
 /**
+ * Who may change a vault's image: anyone who may manage it, as renaming,
+ * and on a personal vault its own person. Nobody manages a personal vault,
+ * but its person is the only one who can use it, so they may dress it.
+ */
+export const assertVaultLogoAccess = async (
+  caller: VaultCaller,
+  vaultId: string,
+): Promise<void> => {
+  await assertVaultAccess(caller, vaultId);
+  const row = await db.workspace.findFirst({
+    where: { id: vaultId, organizationId: caller.organizationId },
+    select: { personalUserId: true },
+  });
+  if (row?.personalUserId === caller.userId) return;
+  await requireWorkspaceManagement(caller, vaultId);
+};
+
+/**
  * Deletes a vault the caller may manage, through `deleteOrgWorkspace`: its
  * agents, items, rules and access record go, and its keys are flushed from
  * the gateway. The organization's last vault cannot go.
@@ -480,6 +504,19 @@ export interface AgentCreatedBy {
   person: string | null;
   /** The key's name: for `key`, and for `connect` when a key made the token. */
   keyName: string | null;
+  /**
+   * For `key`, when that key is the caller's own. While it is `live` its
+   * holder can connect the agent again, until the caller revokes it.
+   * `login`: `onecli login` made it, and `agentKind` is the agent that
+   * signed in with it. null otherwise, so nobody learns another person's
+   * key id.
+   */
+  yourKey: {
+    id: string;
+    login: boolean;
+    agentKind: string | null;
+    live: boolean;
+  } | null;
 }
 
 /** The vault an agent is on, as the caller sees it. */
@@ -490,6 +527,8 @@ export interface AgentVaultView {
   /** The caller's own personal vault. Nobody can use another person's,
    * so no agent of one is ever read. */
   personal: boolean;
+  /** As `VaultView.logoUrl`. */
+  logoUrl: string | null;
 }
 
 export interface VaultAgentView {
@@ -524,7 +563,13 @@ const agentSelect = {
   // The agent's vault, for its name. No read below answers before the
   // caller is checked for that vault, so naming it tells nothing new.
   workspace: {
-    select: { id: true, name: true, slug: true, personalUserId: true },
+    select: {
+      id: true,
+      name: true,
+      slug: true,
+      personalUserId: true,
+      logo: { select: { key: true } },
+    },
   },
   // The agent's credentials, oldest first: the first says who made the
   // agent, the one not turned off is live. Never a hash.
@@ -550,12 +595,14 @@ const isCreatedVia = (value: string): value is AgentCreatedBy["via"] =>
  * Who made each agent, from its first credential. Three reads at most,
  * each fenced by the organization in its own `where`: the connect tokens,
  * the keys and the members the credentials name. A token, key or person
- * of another organization is not found, and reads as not known.
+ * of another organization is not found, and reads as not known. A key is
+ * the caller's own (`yourKey`) only when it is their user's.
  */
 const createdByOf = async (
-  organizationId: string,
+  caller: Pick<VaultCaller, "organizationId" | "userId">,
   rows: AgentRow[],
 ): Promise<Map<string, AgentCreatedBy>> => {
+  const { organizationId } = caller;
   const made = new Map<string, AgentCreatedBy>();
   const first = rows.flatMap((row) => {
     const credential = row.credentials[0];
@@ -599,9 +646,31 @@ const createdByOf = async (
       ? []
       : await db.managingKey.findMany({
           where: { organizationId, id: { in: keyIds } },
-          select: { id: true, name: true, userId: true },
+          select: {
+            id: true,
+            name: true,
+            userId: true,
+            createdVia: true,
+            agentKind: true,
+            revokedAt: true,
+            expiresAt: true,
+          },
         });
   const keyById = new Map(keys.map((k) => [k.id, k]));
+  const now = new Date();
+  const yourKeyOf = (
+    key: (typeof keys)[number] | undefined,
+  ): AgentCreatedBy["yourKey"] =>
+    key && key.userId === caller.userId
+      ? {
+          id: key.id,
+          login: key.createdVia === "cli_login",
+          agentKind: key.agentKind,
+          live:
+            key.revokedAt === null &&
+            (key.expiresAt === null || key.expiresAt > now),
+        }
+      : null;
 
   const userIds = [
     ...new Set([
@@ -638,6 +707,8 @@ const createdByOf = async (
         via,
         person: person(token?.createdByUserId),
         keyName: key?.name ?? null,
+        // An agent made with a token never held the key.
+        yourKey: null,
       });
     } else if (via === "key") {
       const key = keyById.get(by);
@@ -645,9 +716,15 @@ const createdByOf = async (
         via,
         person: person(key?.userId),
         keyName: key?.name ?? null,
+        yourKey: yourKeyOf(key),
       });
     } else {
-      made.set(agentId, { via, person: person(by), keyName: null });
+      made.set(agentId, {
+        via,
+        person: person(by),
+        keyName: null,
+        yourKey: null,
+      });
     }
   }
   return made;
@@ -759,6 +836,7 @@ const toAgentView = (
       id: row.workspace.id,
       name: shownVaultName(row.workspace),
       personal: row.workspace.personalUserId !== null,
+      logoUrl: vaultLogoUrlOrNull(row.workspace.id, row.workspace.logo),
     },
     runtime: row.runtime,
     provider: row.provider,
@@ -842,7 +920,7 @@ export const listVaultAgents = async (
   }
   const [seen, made] = await Promise.all([
     lastSeenOf(rows),
-    createdByOf(caller.organizationId, rows),
+    createdByOf(caller, rows),
   ]);
   return rows.map((row) => toAgentView(row, seen, made));
 };
@@ -868,7 +946,7 @@ export const getVaultAgent = async (
   // who can use its vault.
   const [seen, made] = await Promise.all([
     lastSeenOf([row]),
-    createdByOf(caller.organizationId, [row]),
+    createdByOf(caller, [row]),
   ]);
   return toAgentView(row, seen, made);
 };

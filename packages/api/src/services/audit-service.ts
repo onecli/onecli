@@ -262,6 +262,36 @@ export const writeServiceAuditRowOrThrow = (
   serviceActor: string,
 ): Promise<void> => writeRowOrThrow(client, params, serviceActor);
 
+/**
+ * The member a service row's user columns name: `userId` while they are an
+ * active member of the organization, else its earliest active owner. Fails
+ * closed (`FORBIDDEN`) when there is neither, so nothing is written or done
+ * without a row to show for it.
+ */
+export const serviceAuditMember = async (
+  tx: Prisma.TransactionClient,
+  organizationId: string,
+  userId: string | null,
+): Promise<{ userId: string; userEmail: string }> => {
+  const active = { organizationId, status: { not: "suspended" } };
+  const select = { userId: true, userEmail: true } as const;
+  const named = userId
+    ? await tx.organizationMember.findFirst({
+        where: { ...active, userId },
+        select,
+      })
+    : null;
+  const member =
+    named ??
+    (await tx.organizationMember.findFirst({
+      where: { ...active, role: "owner" },
+      orderBy: [{ createdAt: "asc" }, { userId: "asc" }],
+      select,
+    }));
+  if (!member) throw new ServiceError("FORBIDDEN", "Not allowed.");
+  return member;
+};
+
 const logAuditEvent = async (
   params: AuditEventParams,
   failClosed = false,

@@ -9,7 +9,9 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@onecli/ui/components/tooltip";
+import { cn } from "@onecli/ui/lib/utils";
 import { useYourAgent } from "@/hooks/use-keys";
+import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
 import { NewAgentPromptDialog } from "@/lib/screens/agents/new-agent-prompt-dialog";
 import type { PickedVault } from "@/lib/screens/items/vault-picker";
 import { ConnectAgentButtonSkeleton } from "./connect-agent-button-skeleton";
@@ -58,9 +60,12 @@ export const ConnectAgentButton = ({
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <Link
           href={signInHref}
-          className="text-muted-foreground hover:text-foreground focus-visible:ring-ring rounded-sm text-[13px] underline-offset-4 outline-none hover:underline focus-visible:ring-2"
+          className={cn(
+            TEXT_LINK_CLASS,
+            "text-muted-foreground hover:text-foreground text-[13px] underline-offset-4",
+          )}
         >
-          Sign in your agent first
+          Sign in first
         </Link>
         {button}
       </div>
@@ -77,7 +82,7 @@ export const ConnectAgentButton = ({
           {button}
         </span>
       </TooltipTrigger>
-      <TooltipContent>Sign in your agent first</TooltipContent>
+      <TooltipContent>Sign in first</TooltipContent>
     </Tooltip>
   );
 };

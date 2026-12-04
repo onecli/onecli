@@ -15,8 +15,9 @@ import {
   VaultPicker,
   type PickedVault,
 } from "@/lib/screens/items/vault-picker";
+import { CopyFailedNote } from "@/lib/screens/onboarding/copy-failed-note";
 import { PromptBox } from "@/lib/screens/onboarding/prompt-box";
-import { PASTE_INTO_YOUR_AGENT } from "@/lib/screens/your-agent/sign-in-card-layout";
+import { PROMPT_BOX_LABEL } from "@/lib/screens/your-agent/sign-in-card-layout";
 import { useApiScope } from "@/providers/api-scope-provider";
 import { AgentArrivalStatus } from "./agent-arrival-status";
 import { AgentHostToggle } from "./agent-host-toggle";
@@ -124,7 +125,7 @@ export const NewAgentPrompt = ({
         </div>
         <div className="flex flex-col gap-2">
           <PromptBox
-            label={PASTE_INTO_YOUR_AGENT}
+            label={PROMPT_BOX_LABEL}
             action={
               <Button
                 size="sm"
@@ -160,11 +161,7 @@ export const NewAgentPrompt = ({
               </p>
             )}
           </PromptBox>
-          {copyFailed ? (
-            <p role="alert" className="text-destructive text-sm">
-              Could not copy. Select the prompt and copy it by hand.
-            </p>
-          ) : null}
+          {copyFailed ? <CopyFailedNote /> : null}
           <AgentArrivalStatus arrival={arrival} />
         </div>
       </div>

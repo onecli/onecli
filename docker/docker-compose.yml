@@ -103,8 +103,9 @@ services:
       # THE canonical public URL — the address people open OneCLI at. Every
       # other origin derives from it (http means ports mode: api/gateway on
       # the same host's ports; https means proxy mode: one origin, a reverse
-      # proxy routes /v1, /v2, /auth and /gw, with the dashboard's own
-      # /auth pages carved out; configs in docs/self-hosting.md). install.sh
+      # proxy routes /v1, /v2, /auth, the api's /auth.md and
+      # /.well-known/oauth-protected-resource, and /gw, with the dashboard's
+      # own /auth pages carved out; configs in docs/self-hosting.md). install.sh
       # and the setup wizard write it into the `.env` beside this file; unset
       # means localhost.
       ONECLI_EXTERNAL_URL: ${ONECLI_EXTERNAL_URL:-}
@@ -121,11 +122,10 @@ services:
       # CIDRs). Unset: a proxy on this host, while the port above is bound
       # to loopback. `none`: no proxy. A list replaces the default.
       ONECLI_TRUSTED_PROXIES: ${ONECLI_TRUSTED_PROXIES:-}
-      # Publish-plane facts the in-container derivation needs: the (warned,
-      # one-release) legacy bind seed and the ports-mode port numbers.
-      # LEGACY(next-major): the ONECLI_BIND_HOST rows here and on the web
-      # and gateway services exist only to feed that seed
-      # (ledger: packages/api/src/lib/public-origins.ts).
+      # Publish-plane facts: the ports-mode port numbers the in-container
+      # derivation needs, and the bind address, which only says whether the
+      # api port is published on loopback (the default for trusted proxies,
+      # lib/client-address.ts). Neither ever makes a URL.
       ONECLI_BIND_HOST: ${ONECLI_BIND_HOST:-}
       ONECLI_APP_PORT: ${ONECLI_APP_PORT:-10254}
       ONECLI_API_PORT: ${ONECLI_API_PORT:-10256}
@@ -197,7 +197,6 @@ services:
       API_URL: ${API_URL:-}
       GATEWAY_API_URL: ${GATEWAY_API_URL:-}
       ONECLI_TRUSTED_ORIGINS: ${ONECLI_TRUSTED_ORIGINS:-}
-      ONECLI_BIND_HOST: ${ONECLI_BIND_HOST:-}
       ONECLI_APP_PORT: ${ONECLI_APP_PORT:-10254}
       ONECLI_API_PORT: ${ONECLI_API_PORT:-10256}
       ONECLI_GATEWAY_PORT: ${ONECLI_GATEWAY_PORT:-10255}
@@ -251,12 +250,9 @@ services:
       # The public URL users reach OneCLI on. The gateway needs it to build the
       # links it puts in agent-facing responses — it answers proxy calls, so it
       # has no browser request to derive an address from. Its Rust chain head
-      # mirrors the resolver: ONECLI_EXTERNAL_URL, the APP_URL alias, then the
-      # warned legacy bind seed.
+      # mirrors the resolver: ONECLI_EXTERNAL_URL, then the APP_URL alias.
       ONECLI_EXTERNAL_URL: ${ONECLI_EXTERNAL_URL:-}
       APP_URL: ${APP_URL:-}
-      ONECLI_BIND_HOST: ${ONECLI_BIND_HOST:-}
-      ONECLI_APP_PORT: ${ONECLI_APP_PORT:-10254}
       # Where the gateway reaches the api service (internal vault calls — never
       # the public API_URL, which can name a real external host).
       INTERNAL_API_URL: http://api:10256

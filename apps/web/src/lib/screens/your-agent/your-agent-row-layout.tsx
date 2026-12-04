@@ -1,16 +1,14 @@
-import { Badge } from "@onecli/ui/components/badge";
+import { Skeleton } from "@onecli/ui/components/skeleton";
 import { cn } from "@onecli/ui/lib/utils";
-import type { YourAgentPlace } from "./sign-in-card-layout";
+import { YourAgentTile } from "./your-agent-tile";
 
 export interface YourAgentRowLayoutProps extends Omit<
-  React.ComponentProps<"div">,
+  React.ComponentProps<"section">,
   "title"
 > {
-  place: YourAgentPlace;
-  /** The agent's tile, or its placeholder. */
-  tile: React.ReactNode;
-  /** "Tomer's Claude", or its placeholder. */
-  name: React.ReactNode;
+  /** "<first name> is connected". Null while it loads: a bar of its
+   *  line's height in its place. */
+  name: string | null;
   /** On the right: Connect an agent (Overview) or the day it signed in
    *  (Agents), or a placeholder. On a phone it takes its own full-width
    *  row under the words. */
@@ -18,43 +16,37 @@ export interface YourAgentRowLayoutProps extends Omit<
 }
 
 /**
- * The person's signed-in agent on one line: its tile, its name with the
- * Acts as you tag, what it can do, and the aside. The row and its
- * placeholder share it, so the line keeps its height when it fills in. On
- * Overview it is its own region; on Agents the page's "Your agent"
- * section already names it.
+ * The person's sign-in on one line, its own "Your agent" region on
+ * Overview and Agents alike: the terminal tile, who is connected, what
+ * their agent can do, and the aside. The row and its placeholder share it,
+ * with the same tile and words, so the line keeps its height when it fills
+ * in. This is the one place that draws the name's placeholder.
  */
 export const YourAgentRowLayout = ({
-  place,
-  tile,
   name,
   aside,
   className,
   ...props
-}: YourAgentRowLayoutProps) => {
-  const Row = place === "overview" ? "section" : "div";
-  return (
-    <Row
-      aria-label={place === "overview" ? "Your agent" : undefined}
-      className={cn(
-        "bg-card flex flex-wrap items-center gap-3 rounded-lg border px-4 py-3 sm:pr-3",
-        className,
-      )}
-      {...props}
-    >
-      {tile}
-      <div className="min-w-0 flex-1">
-        <div className="flex min-w-0 items-center gap-2 text-sm font-medium">
-          <div className="min-w-0 truncate">{name}</div>
-          <Badge variant="secondary">Acts as you</Badge>
-        </div>
-        <p className="text-muted-foreground text-[13px]">
-          It adds items, sets permissions and connects agents to vaults.
-        </p>
+}: YourAgentRowLayoutProps) => (
+  <section
+    aria-label="Your agent"
+    className={cn(
+      "bg-card flex flex-wrap items-center gap-3 rounded-lg border px-4 py-3 sm:pr-3",
+      className,
+    )}
+    {...props}
+  >
+    <YourAgentTile />
+    <div className="min-w-0 flex-1">
+      <div className="min-w-0 truncate text-sm font-medium">
+        {name ?? <Skeleton className="my-0.5 h-4 w-28" />}
       </div>
-      <div className="flex shrink-0 items-center max-sm:basis-full max-sm:*:w-full">
-        {aside}
-      </div>
-    </Row>
-  );
-};
+      <p className="text-muted-foreground text-[13px] text-pretty">
+        Your agent adds items, sets permissions and connects agents to vaults.
+      </p>
+    </div>
+    <div className="flex shrink-0 items-center max-sm:basis-full max-sm:*:w-full">
+      {aside}
+    </div>
+  </section>
+);

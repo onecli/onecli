@@ -3,12 +3,15 @@ import type {
   vaultMemberSchema,
   vaultSchema,
 } from "@onecli/api/lib/openapi/vaults";
+import type { VaultLogo } from "@onecli/api/lib/openapi/vault-logo";
+import { apiUpload } from "@/lib/api-fetch";
 import {
   v2Delete,
   v2Get,
   v2Page,
   v2Patch,
   v2Post,
+  v2Refusal,
   type V2Page,
 } from "./v2-client";
 
@@ -90,3 +93,22 @@ export const rename = (id: string, name: string): Promise<Vault> =>
 
 export const remove = (id: string): Promise<void> =>
   v2Delete(`/vaults/${encodeURIComponent(id)}`);
+
+/**
+ * `PUT /v2/vaults/{id}/logo`: the image itself as the body (the repo sends
+ * no multipart). The API tells the format by its bytes; the Content-Type
+ * sent here is the file's own and only advisory.
+ */
+export const setLogo = async (id: string, file: Blob): Promise<VaultLogo> => {
+  const res = await apiUpload(
+    `/v2/vaults/${encodeURIComponent(id)}/logo`,
+    file,
+    { contentType: file.type },
+  );
+  if (!res.ok) throw await v2Refusal(res);
+  return res.json();
+};
+
+/** `DELETE /v2/vaults/{id}/logo`: back to the lock or initials. */
+export const removeLogo = (id: string): Promise<void> =>
+  v2Delete(`/vaults/${encodeURIComponent(id)}/logo`);

@@ -57,6 +57,7 @@ const renderScreen = (
     <OnpremLoginContent
       googleConfigured={false}
       emailConfigured={false}
+      authMdUrl="https://onecli.example.test/auth.md"
       {...props}
     />,
   );
@@ -131,6 +132,19 @@ describe("self-hosted sign-in screen", () => {
     renderScreen();
     const link = screen.getByRole("link", { name: "Create an account" });
     expect(link.getAttribute("href")).toBe("/auth/signup");
+  });
+
+  it("points an agent to this install's own auth.md, when it has one", () => {
+    renderScreen();
+    expect(screen.getByText(/Are you an AI agent\?/)).toBeTruthy();
+    expect(
+      screen.getByRole("link", { name: "auth.md" }).getAttribute("href"),
+    ).toBe("https://onecli.example.test/auth.md");
+
+    // An install whose API address does not read has no page to point to.
+    cleanup();
+    renderScreen({ authMdUrl: null });
+    expect(screen.queryByText(/Are you an AI agent\?/)).toBeNull();
   });
 
   it("keeps the form up while the session is still being checked", () => {

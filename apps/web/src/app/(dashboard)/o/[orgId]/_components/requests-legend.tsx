@@ -1,5 +1,7 @@
 import Link from "next/link";
+import { cn } from "@onecli/ui/lib/utils";
 import type { Usage } from "@/lib/api/v2-usage";
+import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
 import { formatCount } from "./format-count";
 import { RESULT_SERIES } from "./stacked-requests";
 
@@ -44,7 +46,7 @@ export const RequestsLegend = ({ byDay, resultHref }: RequestsLegendProps) => (
           {href ? (
             <Link
               href={href}
-              className="focus-visible:ring-ring flex items-center gap-1.5 rounded-sm outline-none hover:underline focus-visible:ring-2"
+              className={cn(TEXT_LINK_CLASS, "flex items-center gap-1.5")}
             >
               {inner}
             </Link>

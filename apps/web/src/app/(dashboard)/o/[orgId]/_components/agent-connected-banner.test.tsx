@@ -19,8 +19,13 @@ const { NEW_AGENTS_READ } = await import("@/hooks/use-connected-agents");
 
 const HOUR = 60 * 60 * 1_000;
 
-const ENGINEERING = { id: "v1", name: "Engineering", personal: false };
-const PERSONAL = { id: "v2", name: "Personal", personal: true };
+const ENGINEERING = {
+  id: "v1",
+  name: "Engineering",
+  personal: false,
+  logoUrl: null,
+};
+const PERSONAL = { id: "v2", name: "Personal", personal: true, logoUrl: null };
 
 const agent = (
   n: number,

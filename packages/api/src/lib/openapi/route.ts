@@ -8,7 +8,7 @@ import { logger } from "../logger";
 import { BUSY_MESSAGE, isTransactionTimeout } from "../transaction-timeout";
 import { auth, personAuth } from "../../middleware/auth";
 import type { AuthOptions } from "../../middleware/auth";
-import type { OrgRole } from "../../providers/types";
+import type { KeyPermission, OrgRole } from "../../providers/types";
 import { apiKeyBearer } from "../../middleware/auth/api-key";
 import { authenticateConnectToken } from "../../services/connect-token-auth";
 import { authenticateAgentCredential } from "../../services/agent-auth";
@@ -80,6 +80,55 @@ const SECURITY_FOR: Record<V2Auth, RouteConfig["security"]> = {
   person: [{ personSession: [] }],
   connect: [{ connectBearer: [] }, { userBearer: [] }],
   none: [],
+};
+
+/** A credential a route takes, as `x-onecli-access` names it. */
+export type V2Credential = "connect_token" | "key" | "session" | "agent";
+
+/**
+ * Who may call one route, written into the OpenAPI file as the operation's
+ * `x-onecli-access`, so the reference says it without anyone writing it by
+ * hand. It is read from the same `auth`, `role` and `authOptions` that pick
+ * the middleware, so it cannot say anything the route does not do.
+ *
+ * It is the route's own minimum. A handler may refuse more on its own (for
+ * example, always allowing a held request needs an admin): the route's
+ * description says so.
+ */
+export type V2Access = {
+  /** The credentials it takes. Empty: none is needed. */
+  credentials: V2Credential[];
+  /**
+   * The least standing in the organization a person needs, with a key or
+   * a session. Left out where standing is not asked: an agent, no
+   * credential, or a person who may belong to no organization.
+   */
+  role?: OrgRole;
+  /** What a managing key must carry. Only where a key is taken. */
+  keyPermission?: KeyPermission;
+};
+
+/** The `x-onecli-access` of a route, from the same inputs as its middleware. */
+const accessFor = (
+  mode: V2Auth,
+  role: OrgRole,
+  options?: V2AuthOptions,
+): V2Access => {
+  if (mode === "none") return { credentials: [] };
+  if (mode === "agent") return { credentials: ["agent"] };
+  if (mode === "person") return { credentials: ["session"] };
+  const keys = options?.keys !== false;
+  return {
+    credentials: [
+      ...(mode === "connect" ? ["connect_token" as const] : []),
+      ...(keys ? ["key" as const] : []),
+      "session",
+    ],
+    // A session that names no organization is answered as the person
+    // alone, with no standing asked (`requireOrganization: false`).
+    ...(options?.requireOrganization === false ? {} : { role }),
+    ...(keys ? { keyPermission: options?.permission ?? "manage" } : {}),
+  };
 };
 
 const statusToCode = (status: number): ErrorCode =>
@@ -368,10 +417,12 @@ export const v2Route = <P extends string, R extends V2RouteInput<P>>(
     role ?? DEFAULT_V2_ROLE,
     authOptions,
   );
+  const access = accessFor(authMode, role ?? DEFAULT_V2_ROLE, authOptions);
   if (rest.method !== "post") {
     return marked(
       createRoute({
         ...rest,
+        "x-onecli-access": access,
         security: SECURITY_FOR[authMode],
         middleware,
         responses: { ...sharedErrors(authMode), ...responses },
@@ -383,6 +434,7 @@ export const v2Route = <P extends string, R extends V2RouteInput<P>>(
   return marked(
     createRoute({
       ...rest,
+      "x-onecli-access": access,
       parameters: [...(rest.parameters ?? []), idempotencyParameter(keyMode)],
       security: SECURITY_FOR[authMode],
       middleware: [...middleware, idempotency(rest.method, rest.path, keyMode)],

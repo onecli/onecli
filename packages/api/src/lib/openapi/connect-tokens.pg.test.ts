@@ -304,6 +304,7 @@ describe.skipIf(!PROOF_URL)("/v2 connect tokens (real PostgreSQL)", () => {
         via: "connect",
         person: `${USER}@example.com`,
         keyName: null,
+        yourKey: null,
       },
     });
     const audits = JSON.stringify(
@@ -579,15 +580,19 @@ describe.skipIf(!PROOF_URL)("/v2 connect tokens (real PostgreSQL)", () => {
     };
     const mine = await read(keyA.token);
     expect(mine.map((r) => r.name).sort()).toEqual(["a", "a-by-token"]);
+    // The key is the caller's own and live: its id is told, to revoke it.
     expect(mine.find((r) => r.name === "a")?.createdBy).toEqual({
       via: "key",
       person: `${USER}@example.com`,
       keyName: "manager A",
+      yourKey: { id: keyA.key.id, login: false, agentKind: null, live: true },
     });
+    // Made with the key's token: that agent never held the key.
     expect(mine.find((r) => r.name === "a-by-token")?.createdBy).toEqual({
       via: "connect",
       person: `${USER}@example.com`,
       keyName: "manager A",
+      yourKey: null,
     });
     expect((await read(keyB.token)).map((r) => r.name)).toEqual(["b"]);
     expect((await read()).map((r) => r.name).sort()).toEqual([
@@ -599,6 +604,59 @@ describe.skipIf(!PROOF_URL)("/v2 connect tokens (real PostgreSQL)", () => {
     ]);
     await db.user.update({ where: { id: USER }, data: { name: "The person" } });
     expect((await read(keyA.token))[0]?.createdBy?.person).toBe("The person");
+
+    // Another person's key: its name is told, never its id.
+    await db.managingKey.update({
+      where: { id: keyB.key.id },
+      data: { userId: OTHER },
+    });
+    // Read as the signed-in person, every agent: "b" is no longer theirs.
+    const yourKeyOf = async (name: string) => {
+      const res = await call("GET", "/agents");
+      expect(res.status, res.text).toBe(200);
+      const data: unknown[] = JSON.parse(res.text).data;
+      const row = data
+        .map((r) => agentSchema.parse(r))
+        .find((r) => r.name === name);
+      expect(row?.createdBy?.via).toBe("key");
+      return row?.createdBy?.yourKey;
+    };
+    expect(await yourKeyOf("b")).toBeNull();
+    const mineA = {
+      id: keyA.key.id,
+      login: false,
+      agentKind: null,
+      live: true,
+    };
+    expect(await yourKeyOf("a")).toEqual(mineA);
+    // A login key says so, with the agent that signed in with it, and one
+    // that has stopped says that too.
+    await db.managingKey.update({
+      where: { id: keyA.key.id },
+      data: {
+        createdVia: "cli_login",
+        agentKind: "claude",
+        expiresAt: new Date(Date.now() - 1000),
+      },
+    });
+    const loginA = { ...mineA, login: true, agentKind: "claude" };
+    expect(await yourKeyOf("a")).toEqual({ ...loginA, live: false });
+    await db.managingKey.update({
+      where: { id: keyA.key.id },
+      data: { expiresAt: null },
+    });
+    expect(await yourKeyOf("a")).toEqual(loginA);
+    await db.managingKey.update({
+      where: { id: keyA.key.id },
+      data: { revokedAt: new Date() },
+    });
+    expect(await yourKeyOf("a")).toEqual({ ...loginA, live: false });
+    // Stopped or not, another person's key is still never told.
+    await db.managingKey.update({
+      where: { id: keyB.key.id },
+      data: { revokedAt: new Date() },
+    });
+    expect(await yourKeyOf("b")).toBeNull();
   });
 
   it("mine with an old key answers for that key only, never for another person's old key", async () => {

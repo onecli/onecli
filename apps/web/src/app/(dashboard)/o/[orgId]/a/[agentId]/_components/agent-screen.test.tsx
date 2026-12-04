@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useSyncExternalStore } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { ConnectedAgent } from "@/lib/api/v2-agents";
+import type { App } from "@/lib/api/v2-apps";
 import type { Item } from "@/lib/api/v2-items";
 import type { V2Page } from "@/lib/api/v2-client";
 import type { Vault } from "@/lib/api/v2-vaults";
@@ -62,6 +63,13 @@ vi.mock("@/lib/api/v2-items", async (original) => ({
   ...(await original<typeof import("@/lib/api/v2-items")>()),
   list: itemsApi.list,
 }));
+const appsApi = vi.hoisted(() => ({
+  list: vi.fn<() => Promise<V2Page<App>>>(),
+}));
+vi.mock("@/lib/api/v2-apps", async (original) => ({
+  ...(await original<typeof import("@/lib/api/v2-apps")>()),
+  list: appsApi.list,
+}));
 // The Activity tab's log has its own suite; here it only says what it got.
 vi.mock("@/lib/screens/activity/activity-log", () => ({
   ActivityLog: (props: {
@@ -99,11 +107,16 @@ const AGENT: ConnectedAgent = {
   id: "a1",
   name: "qa-7f3a",
   vaultId: "v1",
-  vault: { id: "v1", name: "Engineering", personal: false },
+  vault: { id: "v1", name: "Engineering", personal: false, logoUrl: null },
   runtime: "linux",
   provider: "boat",
   kind: null,
-  createdBy: { via: "key", person: "Jonathan", keyName: "Manager" },
+  createdBy: {
+    via: "key",
+    person: "Jane",
+    keyName: "Manager",
+    yourKey: null,
+  },
   lastSeenAt: null,
   createdAt: "2026-11-20T10:00:00.000Z",
   expiresAt: null,
@@ -129,6 +142,28 @@ const item = (over: Partial<Item>): Item => ({
   purgeAt: null,
   ...over,
 });
+
+const app = (id: string, name: string): App => ({
+  id,
+  name,
+  description: `${name}.`,
+  icon: `/icons/${id}.svg`,
+  darkIcon: `/icons/${id}-light.svg`,
+  connection: "oauth",
+  database: false,
+  setup: "ready",
+  available: true,
+});
+
+/** The row of the item named `name` on the Permissions list. */
+const rowFor = (name: string) => {
+  const row = screen
+    .getByRole("list", { name: "What this agent may use" })
+    .querySelector(`a span[title="${name}"]`)
+    ?.closest("a");
+  if (!(row instanceof HTMLElement)) throw new Error(`no row for ${name}`);
+  return row;
+};
 
 const refusal = (status: number) =>
   new V2ApiError({
@@ -161,6 +196,7 @@ afterEach(() => {
     ...Object.values(api),
     ...Object.values(vaultsApi),
     ...Object.values(itemsApi),
+    ...Object.values(appsApi),
   ])
     fn.mockReset();
   nav.replace.mockClear();
@@ -250,11 +286,15 @@ describe("the agent page", () => {
     expect(screen.queryByText(/template/i)).toBeNull();
   });
 
-  it("Permissions lists the vault's items read only, each linking to its page", async () => {
+  it("Permissions lists the vault's items read only, in the vault's order, each drawn as on the vault and linking to its page", async () => {
     api.get.mockResolvedValue(AGENT);
+    appsApi.list.mockResolvedValue({
+      data: [app("github", "GitHub"), app("linear", "Linear")],
+      nextCursor: null,
+    });
     itemsApi.list.mockResolvedValue({
+      // The API's order, newest first. The list shows the vault's.
       data: [
-        item({}),
         item({
           id: "i2",
           kind: "api_key",
@@ -262,6 +302,19 @@ describe("the agent page", () => {
           service: null,
           permissionSummary: { item: "ask", allow: 0, ask: 0, never: 0 },
         }),
+        item({
+          id: "i3",
+          kind: "llm_key",
+          name: "Claude",
+          service: "anthropic",
+        }),
+        item({
+          id: "i4",
+          name: "alex.kim@example.com",
+          service: "linear",
+          state: "reauth_required",
+        }),
+        item({ name: "alexkim-dev" }),
       ],
       nextCursor: null,
     });
@@ -269,15 +322,39 @@ describe("the agent page", () => {
     const list = await screen.findByRole("list", {
       name: "What this agent may use",
     });
-    await waitFor(() =>
-      expect(within(list).getAllByRole("link")).toHaveLength(2),
-    );
-    const [github, stripe] = within(list).getAllByRole("link");
-    expect(github).toHaveAttribute("href", "/o/o1/i/i1");
+    // Apps (by app), then LLM keys, then API keys: the vault's order.
+    expect(
+      within(list)
+        .getAllByRole("link")
+        .map((row) => row.getAttribute("href")),
+    ).toEqual(["/o/o1/i/i1", "/o/o1/i/i4", "/o/o1/i/i3", "/o/o1/i/i2"]);
+
+    // An app: its mark and its name from the catalogue, not "Connected app".
+    const github = rowFor("alexkim-dev");
     expect(github).toHaveTextContent("GitHub");
+    expect(github).not.toHaveTextContent("Connected app");
     expect(github).toHaveTextContent("Manage");
-    expect(stripe).toHaveAttribute("href", "/o/o1/i/i2");
-    expect(stripe).toHaveTextContent("Stripe test key");
+    expect(github.querySelector("img")).toHaveAttribute(
+      "src",
+      expect.stringContaining("github.svg"),
+    );
+    // An app agents cannot use right now says so, as on the vault.
+    const linear = rowFor("alex.kim@example.com");
+    expect(linear).toHaveTextContent("Linear");
+    expect(linear).toHaveTextContent("Sign in again");
+    expect(github).not.toHaveTextContent("Sign in again");
+    // An LLM key: its provider's mark. An API key: a key, no picture.
+    const claude = rowFor("Claude");
+    expect(claude).toHaveTextContent("LLM key");
+    expect(claude.querySelector("img")).toHaveAttribute(
+      "src",
+      expect.stringContaining("anthropic.svg"),
+    );
+    const stripe = rowFor("Stripe test key");
+    expect(stripe).toHaveTextContent("API key");
+    expect(stripe.querySelector("img")).toBeNull();
+    expect(stripe).toHaveTextContent("Needs approval");
+
     expect(itemsApi.list).toHaveBeenCalledWith("v1", null);
     // Read only: nothing on this page changes a permission.
     expect(within(list).queryByRole("button")).toBeNull();
@@ -287,6 +364,59 @@ describe("the agent page", () => {
     expect(
       screen.getByText(/Changes apply to every agent on this vault/),
     ).toBeInTheDocument();
+  });
+
+  it("Permissions waits for the apps catalogue, so an app never shows a key before its mark", async () => {
+    api.get.mockResolvedValue(AGENT);
+    itemsApi.list.mockResolvedValue({ data: [item({})], nextCursor: null });
+    let answer: (page: V2Page<App>) => void = () => {};
+    appsApi.list.mockReturnValue(
+      new Promise<V2Page<App>>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    show();
+    await waitFor(() => expect(appsApi.list).toHaveBeenCalled());
+    expect(
+      screen.getByText("Loading what this agent may use"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("list", { name: "What this agent may use" }),
+    ).toBeNull();
+    answer({ data: [app("github", "GitHub")], nextCursor: null });
+    await screen.findByRole("list", { name: "What this agent may use" });
+    expect(rowFor("GitHub").querySelector("img")).toHaveAttribute(
+      "src",
+      expect.stringContaining("github.svg"),
+    );
+    expect(screen.queryByText("Loading what this agent may use")).toBeNull();
+  });
+
+  it("Permissions still lists an app when the catalogue cannot be read, with a key and its kind", async () => {
+    api.get.mockResolvedValue(AGENT);
+    itemsApi.list.mockResolvedValue({ data: [item({})], nextCursor: null });
+    appsApi.list.mockRejectedValue(refusal(500));
+    show();
+    await screen.findByRole(
+      "list",
+      { name: "What this agent may use" },
+      { timeout: 3000 },
+    );
+    const github = rowFor("GitHub");
+    expect(github).toHaveTextContent("Connected app");
+    expect(github.querySelector("img")).toBeNull();
+  });
+
+  it("Permissions does not ask for the apps while no row is an app", async () => {
+    api.get.mockResolvedValue(AGENT);
+    itemsApi.list.mockResolvedValue({
+      data: [item({ kind: "api_key", name: "Stripe test key", service: null })],
+      nextCursor: null,
+    });
+    show();
+    await screen.findByRole("list", { name: "What this agent may use" });
+    expect(rowFor("Stripe test key")).toBeInTheDocument();
+    expect(appsApi.list).not.toHaveBeenCalled();
   });
 
   it("Permissions has an empty state and a failure with Try again", async () => {

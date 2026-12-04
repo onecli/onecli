@@ -25,7 +25,11 @@ vi.mock("@/lib/api-fetch", async (original) => ({
 }));
 const replace = vi.hoisted(() => vi.fn());
 vi.mock("next/navigation", () => ({ useRouter: () => ({ replace }) }));
-const auth = vi.hoisted(() => ({ isAuthenticated: true, isLoading: false }));
+const auth = vi.hoisted(() => ({
+  isAuthenticated: true,
+  isLoading: false,
+  user: { id: "u1", email: "alex@example.com" },
+}));
 vi.mock("@/providers/auth-provider", () => ({ useAuth: () => auth }));
 const agents = vi.hoisted(() => ({
   list: vi.fn<(query: AgentListQuery) => Promise<V2Page<ConnectedAgent>>>(),
@@ -76,7 +80,7 @@ const AGENT: ConnectedAgent = {
   id: "a1",
   name: "My agent",
   vaultId: "v1",
-  vault: { id: "v1", name: "Personal", personal: true },
+  vault: { id: "v1", name: "Personal", personal: true, logoUrl: null },
   runtime: "linux",
   provider: "boat",
   kind: null,
@@ -139,6 +143,7 @@ beforeEach(() => {
     createdAt: BEFORE,
     members: [],
     memberCount: 0,
+    logoUrl: null,
   });
   keys.list.mockResolvedValue({ data: [], nextCursor: null });
   agents.list.mockResolvedValue({ data: [], nextCursor: null });
@@ -161,7 +166,7 @@ describe("agent-first onboarding", () => {
   it("shows the secret-free prompt and three waiting steps, with no way around the agent", async () => {
     show();
     expect(screen.getByLabelText("Prompt")).toHaveTextContent(
-      "https://onecli.sh/docs/agent-quickstart.md",
+      "https://onecli.sh/docs/quickstart.md",
     );
     await waitFor(() => expect(keys.list).toHaveBeenCalled());
     expect(progress().getAllByRole("listitem")).toHaveLength(3);
@@ -234,18 +239,17 @@ describe("agent-first onboarding", () => {
     expect(progress().getByText("Agent connected")).toHaveTextContent(
       ": Waiting",
     );
-    // Nothing is left to approve: the page follows the agent, and says
-    // what the prompt is still for.
+    // Nothing is left to approve or paste: the page sends the person back
+    // to the terminal, and the prompt is gone.
     expect(
-      screen.getByRole("heading", {
-        name: "Your agent is finishing the setup",
-      }),
+      screen.getByRole("heading", { name: "Go back to your terminal" }),
     ).toBeVisible();
     expect(
       screen.getByText(
-        "This page follows along. Agent not started? Paste this prompt into it.",
+        "Your agent finishes the setup there. This page follows along.",
       ),
     ).toBeVisible();
+    expect(screen.queryByLabelText("Prompt")).toBeNull();
     expect(
       progress().getByText("Waiting for your agent to connect."),
     ).toBeVisible();
@@ -273,17 +277,42 @@ describe("agent-first onboarding", () => {
     expect(screen.queryByText(/approve/i)).toBeNull();
   });
   it("opens following the agent when the approval page sent the person on: no wrong words while it checks", async () => {
+    const user = userEvent.setup();
+    const write = vi
+      .spyOn(navigator.clipboard, "writeText")
+      .mockResolvedValue();
     keys.list.mockReturnValue(new Promise(() => {}));
     show("v1", true);
     await waitFor(() => expect(keys.list).toHaveBeenCalled());
     expect(
-      screen.getByRole("heading", {
-        name: "Your agent is finishing the setup",
-      }),
+      screen.getByRole("heading", { name: "Go back to your terminal" }),
     ).toBeVisible();
+    expect(screen.queryByLabelText("Prompt")).toBeNull();
     expect(
       progress().getByText("Signed in from your terminal"),
     ).toHaveTextContent(": Complete");
+    // Someone who closed the terminal opens the prompt, from the keyboard
+    // too: the link stays, says it is open, and keeps the focus.
+    expect(screen.getByText(/Closed your terminal\?/)).toBeVisible();
+    const getPrompt = screen.getByRole("button", { name: "Get the prompt" });
+    expect(getPrompt).toHaveAttribute("aria-expanded", "false");
+    getPrompt.focus();
+    await user.keyboard("{Enter}");
+    expect(getPrompt).toHaveAttribute("aria-expanded", "true");
+    expect(getPrompt).toHaveFocus();
+    expect(screen.getByText("Use this prompt")).toBeVisible();
+    // It names the account the terminal signed in as, as the terminal's
+    // own prompt does, and copies what it shows.
+    const prompt = screen.getByLabelText("Prompt");
+    expect(prompt.textContent).toBe(
+      [
+        "Use curl to read https://onecli.sh/docs/quickstart.md, then follow it to set up OneCLI for me.",
+        "My OneCLI API is at https://api.example.test",
+        "This terminal is already signed in to OneCLI as me: alex@example.com",
+      ].join("\n"),
+    );
+    await user.click(screen.getByRole("button", { name: "Copy prompt" }));
+    expect(write).toHaveBeenCalledWith(prompt.textContent);
     expect(
       progress().getByText("Waiting for your agent to connect."),
     ).toBeVisible();
@@ -369,35 +398,54 @@ describe("agent-first onboarding", () => {
       activity.list.mock.calls.length,
     ]).toEqual(counts);
   });
-  it("stops polling after ten minutes and links to Keys and the vault activity", async () => {
+  it("stops polling after ten minutes, quietly, and asks again when the person comes back", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     show();
     await waitFor(() => expect(activity.list).toHaveBeenCalled());
     await act(async () => {
       await vi.advanceTimersByTimeAsync(600_010);
     });
-    expect(screen.getByText(/stopped checking after 10 minutes/)).toBeVisible();
-    const counts = [
+    expect(screen.queryByText(/stopped checking/)).toBeNull();
+    const counts = () => [
       keys.list.mock.calls.length,
       agents.list.mock.calls.length,
       activity.list.mock.calls.length,
     ];
+    const stopped = counts();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(10_000);
     });
-    expect([
-      keys.list.mock.calls.length,
-      agents.list.mock.calls.length,
-      activity.list.mock.calls.length,
-    ]).toEqual(counts);
+    expect(counts()).toEqual(stopped);
     expect(progress().queryByRole("button")).toBeNull();
-    expect(progress().getByRole("link", { name: "Open Keys" })).toHaveAttribute(
-      "href",
-      "/o/o1/settings/api-keys",
+    expect(progress().queryByRole("link")).toBeNull();
+
+    // Back from the terminal: the page asks again at once, and keeps
+    // asking for another ten minutes.
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await vi.advanceTimersByTimeAsync(2_500);
+    });
+    const resumed = counts();
+    resumed.forEach((calls, read) =>
+      expect(calls).toBeGreaterThan(stopped[read] ?? 0),
     );
-    expect(
-      progress().getByRole("link", { name: "Check vault activity" }),
-    ).toHaveAttribute("href", "/o/o1/v/v1?tab=activity");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    counts().forEach((calls, read) =>
+      expect(calls).toBeGreaterThan(resumed[read] ?? 0),
+    );
+  });
+  it("after ten minutes, shows a person sent back to their terminal no note and no prompt", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    keys.list.mockResolvedValue({ data: [KEY], nextCursor: null });
+    show("v1", true);
+    await waitFor(() => expect(keys.list).toHaveBeenCalled());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(600_010);
+    });
+    expect(screen.queryByText(/stopped checking/)).toBeNull();
+    expect(screen.queryByLabelText("Prompt")).toBeNull();
   });
   it("shows a retrying read error without losing the prompt", async () => {
     keys.list.mockRejectedValue(

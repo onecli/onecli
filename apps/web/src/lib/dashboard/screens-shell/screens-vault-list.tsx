@@ -123,6 +123,7 @@ export const ScreensVaultList = ({ orgId, id }: ScreensVaultListProps) => {
                   <VaultTile
                     name={vault.name}
                     personal={vault.personal}
+                    logoUrl={vault.logoUrl}
                     size="sm"
                   />
                   <span>{vault.name}</span>

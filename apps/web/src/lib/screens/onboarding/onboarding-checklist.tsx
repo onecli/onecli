@@ -5,7 +5,7 @@ import { Check, LoaderCircle, Plus } from "lucide-react";
 import { Button } from "@onecli/ui/components/button";
 import { cn } from "@onecli/ui/lib/utils";
 import type { ActivityRow } from "@/lib/api/v2-activity";
-import { screenPath, vaultPath } from "@/lib/navigation";
+import { vaultPath } from "@/lib/navigation";
 
 export interface OnboardingChecklistProps {
   orgId: string;
@@ -133,27 +133,6 @@ export const OnboardingChecklist = ({
               See the call in Activity
             </Link>
           </div>
-        </div>
-      ) : timedOut ? (
-        <div className="text-muted-foreground flex flex-col gap-2 text-xs">
-          <p>
-            We stopped checking after 10 minutes. The prompt still works: reload
-            this page to check again.
-          </p>
-          <p className="flex flex-wrap items-center gap-x-4 gap-y-1">
-            <Link
-              className={LEAVING_LINK}
-              href={screenPath(orgId, "settings/api-keys")}
-            >
-              Open Keys
-            </Link>
-            <Link
-              className={LEAVING_LINK}
-              href={vaultPath(orgId, vaultId, "activity")}
-            >
-              Check vault activity
-            </Link>
-          </p>
         </div>
       ) : isError ? (
         <p role="status" className="text-muted-foreground text-xs">

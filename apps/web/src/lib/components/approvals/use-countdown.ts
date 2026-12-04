@@ -1,22 +1,11 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useNow } from "@/hooks/use-now";
 
 /** Whole seconds from `now` until an RFC 3339 timestamp, clamped at 0. */
 export const secondsUntil = (iso: string, now: number): number => {
   const ms = new Date(iso).getTime();
   return Number.isNaN(ms) ? 0 : Math.max(0, Math.round((ms - now) / 1000));
-};
-
-/** The current time (ms epoch), re-read every second: for render logic that
- *  depends on the clock, which must not call `Date.now()` while rendering. */
-export const useNow = (): number => {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const id = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, []);
-  return now;
 };
 
 /** Seconds remaining until `expiresAt` (RFC 3339), clamped at 0, ticking every

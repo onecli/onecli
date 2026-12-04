@@ -241,3 +241,74 @@ test("positive control: a config without /v2 fails the route check", () => {
     "nginx does not route /v2/ to the api",
   ]);
 });
+
+// ── the api's files at the root, for agents ──────────────────────────────
+// The api serves files at its root for an agent with no credential
+// (routes/agent-discovery.ts): auth.md, which the sign-in pages link, and
+// the protected resource metadata every 401 names. They sit outside every
+// mount above, so in proxy mode they reach the dashboard (a 404) unless
+// both configs send each exact path to the api.
+
+const DISCOVERY_ROUTES = read("packages/api/src/routes/agent-discovery.ts");
+const DISCOVERY_LIB = read("packages/api/src/lib/agent-auth-discovery.ts");
+
+const apiRootFiles = () =>
+  [...DISCOVERY_ROUTES.matchAll(/app\.get\(\s*(\w+)/g)].map(([, name]) => {
+    const path = DISCOVERY_LIB.match(
+      new RegExp(`export const ${name} =\\s*"([^"]+)"`),
+    )?.[1];
+    assert.ok(
+      path,
+      `${name} is not a path constant in agent-auth-discovery.ts`,
+    );
+    return path;
+  });
+
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+
+// The root files a pair of configs fails to send to the api, as messages.
+const unroutedRootFiles = (caddy, nginx, files) => {
+  const matcher = caddy.match(/@api_files\s*\{([\s\S]*?)\n\s*\}/);
+  const paths =
+    matcher?.[1]
+      .match(/^\s*path\s+(.+)$/m)?.[1]
+      .trim()
+      .split(/\s+/) ?? [];
+  const upstream = Number(
+    caddy.match(
+      /handle @api_files\s*\{\s*reverse_proxy\s+127\.0\.0\.1:(\d+)/,
+    )?.[1],
+  );
+  const missing = [];
+  for (const file of files) {
+    if (!paths.includes(file) || upstream !== API)
+      missing.push(`Caddy does not route ${file} to the api`);
+    const nginxRoute = new RegExp(
+      `location = ${escapeRe(file)} \\{ proxy_pass http://127\\.0\\.0\\.1:${API};`,
+    );
+    if (!nginxRoute.test(nginx))
+      missing.push(`nginx does not route ${file} to the api`);
+  }
+  return missing;
+};
+
+test("both configs route the api's root files for agents to the api", () => {
+  const files = apiRootFiles();
+  // Positive control: the route file still declares both.
+  for (const expected of ["/auth.md", "/.well-known/oauth-protected-resource"])
+    assert.ok(files.includes(expected), `expected the ${expected} file`);
+  assert.deepEqual(unroutedRootFiles(CADDY, NGINX, files), []);
+});
+
+test("positive control: a config without /auth.md fails the root-file check", () => {
+  const caddy = CADDY.replace(" /auth.md ", " ");
+  const nginx = NGINX.replace(/\n\s*location = \/auth\.md \{[^\n]*\}/, "");
+  assert.notEqual(caddy, CADDY);
+  assert.notEqual(nginx, NGINX);
+  assert.deepEqual(unroutedRootFiles(caddy, NGINX, apiRootFiles()), [
+    "Caddy does not route /auth.md to the api",
+  ]);
+  assert.deepEqual(unroutedRootFiles(CADDY, nginx, apiRootFiles()), [
+    "nginx does not route /auth.md to the api",
+  ]);
+});

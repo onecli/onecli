@@ -24,7 +24,7 @@ import {
   usePollUntilFound,
 } from "./use-connected-agents";
 import { useRememberedSignIn } from "./use-remembered-sign-in";
-import { retryUnlessRefused } from "@/lib/screens/refusals";
+import { isNotFound, retryUnlessRefused } from "@/lib/screens/refusals";
 import { useApiScope } from "@/providers/api-scope-provider";
 
 /** The cursor of the first page. A function, so its type stays the
@@ -124,19 +124,34 @@ export const useCreateApiKey = () => {
 /**
  * Turns a key off for good (`DELETE /v2/keys/{id}`). The API refuses the
  * key from its next call on. The gateway is not told: it never reads these
- * keys, so it holds nothing of them to drop.
+ * keys, so it holds nothing of them to drop. Agents name the person's live
+ * keys (`createdBy.yourKey`), so they are marked stale too, and asked
+ * again where they show next. A 404 means the key was revoked elsewhere
+ * since it was read: the same answers are stale, so they are asked again
+ * too.
  */
 export const useRevokeApiKey = () => {
   const queryKeys = useQueryKeys();
   const queryClient = useQueryClient();
+  const keysChanged = () =>
+    Promise.all([
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.v2.apiKeys.root(),
+      }),
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.v2.agents.root(),
+        refetchType: "none",
+      }),
+    ]);
   return useMutation({
     // Only the id: the library also hands a mutation its own context.
     mutationFn: (id: string) => revoke(id),
     onSuccess: async () => {
       toast.success("Key revoked");
-      await queryClient.invalidateQueries({
-        queryKey: queryKeys.v2.apiKeys.root(),
-      });
+      await keysChanged();
+    },
+    onError: async (error) => {
+      if (isNotFound(error)) await keysChanged();
     },
   });
 };

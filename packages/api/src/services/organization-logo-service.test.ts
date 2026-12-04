@@ -10,12 +10,12 @@ const db = vi.hoisted(() => ({
 vi.mock("@onecli/db", () => ({ db }));
 
 import {
-  MAX_ORG_LOGO_BYTES,
   clearOrganizationLogo,
   getOrganizationLogoByKey,
   organizationLogoUrlOrNull,
   setOrganizationLogo,
 } from "./organization-logo-service";
+import { MAX_LOGO_BYTES } from "../lib/raster-image";
 import { initSelfUrl } from "../providers/self-url";
 import { ServiceError } from "./errors";
 
@@ -90,7 +90,7 @@ describe("setOrganizationLogo", () => {
   });
 
   it("refuses more than 1 MB", async () => {
-    const huge = Buffer.concat([PNG, Buffer.alloc(MAX_ORG_LOGO_BYTES)]);
+    const huge = Buffer.concat([PNG, Buffer.alloc(MAX_LOGO_BYTES)]);
     await expect(setOrganizationLogo("o1", huge)).rejects.toThrow(
       /at most 1 MB/,
     );
