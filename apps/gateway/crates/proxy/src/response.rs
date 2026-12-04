@@ -480,12 +480,29 @@ pub fn credential_unavailable<S>(
         let (provider, display_name) =
             apps::guidance_provider_for(hostname, path).unwrap_or((hostname, hostname));
         let (page, noun) = secret_page(kind, agent_id);
-        let manage_url = scoped_url(dashboard_url(), &page, workspace_id);
+        let (message, manage_url) = match vault {
+            Some(UnavailableVault::KeeperSecurity) => {
+                // The vault's page: Keeper's connection is under its
+                // "External sources" panel, which has no address of its own.
+                let url = scoped_url(dashboard_url(), "", workspace_id);
+                (
+                    format!("This agent has a {display_name} {noun} in OneCLI whose value comes from Keeper, but Keeper did not return it, so the request was sent without it. OneCLI could not get it from Keeper: its access may have expired or been revoked, the record may no longer be shared with its Secrets Manager application, or Keeper may be unreachable. Ask the user to check the Keeper connection under External sources: {url}"),
+                    url,
+                )
+            }
+            None => {
+                let url = scoped_url(dashboard_url(), &page, workspace_id);
+                (
+                    format!("This agent has a {display_name} {noun} in OneCLI, but its stored value could not be read, so the request was sent without it. Ask the user to re-enter the {noun}: {url}"),
+                    url,
+                )
+            }
+        };
         with_no_retry(json_error(
             status,
             serde_json::json!({
                 "error": ERROR_CREDENTIAL_UNAVAILABLE,
-                "message": format!("This agent has a {display_name} {noun} in OneCLI, but its stored value could not be read, so the request was sent without it. Ask the user to re-enter the {noun}: {manage_url}"),
+                "message": message,
                 "provider": provider,
                 "manage_url": manage_url,
             }),
@@ -1756,10 +1773,7 @@ mod tests {
         assert_eq!(json["error"], ERROR_CREDENTIAL_UNAVAILABLE);
         assert_eq!(
             json["manage_url"].as_str().unwrap(),
-            format!(
-                "{}/w/ws1/connections/vaults/keepersecurity",
-                dashboard_url()
-            )
+            format!("{}/w/ws1", dashboard_url())
         );
         let message = json["message"].as_str().unwrap();
         assert!(message.contains("Keeper"), "{message}");

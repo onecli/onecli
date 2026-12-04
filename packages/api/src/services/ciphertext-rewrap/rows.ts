@@ -73,6 +73,15 @@ export const SHARED_CELLS = {
     // only until that reload is known to be safe.
     countOnly: true,
   },
+  keepersecurityConfig: {
+    owner: EXTERNAL_SOURCE_CELLS.keepersecurityConfig,
+    liveTable: "external_sources",
+    liveColumn: "connection_data",
+    jsonField: "encrypted_ksm_config",
+    ownedThrough: "workspace",
+    // As with 1Password: a rewrite makes the gateway reload the session.
+    countOnly: true,
+  },
   bitwardenPairing: {
     owner: EXTERNAL_SOURCE_CELLS.bitwardenPairing,
     liveTable: "external_sources",

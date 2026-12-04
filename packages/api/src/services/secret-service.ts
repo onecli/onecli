@@ -447,7 +447,7 @@ export const buildSecretCreate = async (
     if (input.type === "anthropic") hostPattern = "api.anthropic.com";
     if (input.type === "openai") hostPattern = "api.openai.com";
 
-    const keepersecuritySecret = await db.secret.create({
+    return {
       data: {
         name,
         type: input.type,
@@ -463,25 +463,8 @@ export const buildSecretCreate = async (
         ),
         ...scopeCreate(scope),
       },
-      select: {
-        id: true,
-        name: true,
-        type: true,
-        valueSource: true,
-        keepersecurityRef: true,
-        hostPattern: true,
-        pathPattern: true,
-        createdAt: true,
-      },
-    });
-
-    return {
-      ...keepersecuritySecret,
-      attachedAgents: await attachNewLlmKey(
-        scope,
-        keepersecuritySecret,
-        userId,
-      ),
+      preview: null,
+      plaintext: null,
     };
   }
 
@@ -525,6 +508,7 @@ const createdSecretSelect = {
   type: true,
   valueSource: true,
   opRef: true,
+  keepersecurityRef: true,
   hostPattern: true,
   pathPattern: true,
   createdAt: true,
@@ -651,6 +635,8 @@ export const updateSecret = async (
     data.encryptedValue = null;
     data.keepersecurityRef = input.keepersecurityRef;
     data.opRef = null;
+    data.rotatedAt = new Date();
+    newValue = { plaintext: null };
     if (secret.type === "anthropic") data.hostPattern = "api.anthropic.com";
     if (secret.type === "openai") data.hostPattern = "api.openai.com";
     data.metadata = buildKeeperSecurityMetadata(
@@ -736,6 +722,7 @@ export const updateSecret = async (
       select: {
         valueSource: true,
         opRef: true,
+        keepersecurityRef: true,
         hostPattern: true,
         pathPattern: true,
         injectionConfig: true,

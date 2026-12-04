@@ -17,17 +17,17 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use dashmap::DashMap;
-use db::VaultGeneration;
+use db::ExternalSourceGeneration;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tracing::{info, warn};
 
 use super::keepersecurity_api::{self, KeeperSecurityError, KeeperSecurityHealth};
 use super::{
-    check_session, PairResult, ProviderStatus, SessionCheck, VaultCredential, VaultError,
-    VaultProvider,
+    check_session, ExternalSourceCredential, ExternalSourceError, ExternalSourceProvider,
+    PairResult, ProviderStatus, SessionCheck,
 };
-use crypto::CryptoService;
+use crypto::{owners, CryptoService};
 
 const PROVIDER: &str = "keepersecurity";
 const RESOLVE_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -124,10 +124,10 @@ struct CachedRef {
 }
 
 struct KeeperSecuritySession {
-    decrypted_config: String,
+    decrypted_config: crypto::Secret,
     /// The row generation this session was loaded at: the session is valid
     /// only while the row still carries it.
-    generation: VaultGeneration,
+    generation: ExternalSourceGeneration,
     ref_cache: DashMap<String, CachedRef>,
     last_used: Mutex<Instant>,
     last_error: Mutex<Option<String>>,
@@ -155,7 +155,7 @@ struct ResolveError {
 }
 
 impl KeeperSecuritySession {
-    fn new(decrypted_config: String, generation: VaultGeneration) -> Self {
+    fn new(decrypted_config: crypto::Secret, generation: ExternalSourceGeneration) -> Self {
         Self {
             decrypted_config,
             generation,
@@ -253,7 +253,7 @@ impl KeeperSecuritySession {
     }
 }
 
-pub struct KeeperSecurityVaultProvider {
+pub struct KeeperSecuritySourceProvider {
     pool: PgPool,
     crypto: Arc<CryptoService>,
     sessions: Arc<DashMap<String, Arc<KeeperSecuritySession>>>,
@@ -261,7 +261,7 @@ pub struct KeeperSecurityVaultProvider {
 
 // ── Constructor with idle-session eviction ──────────────────────────────
 
-impl KeeperSecurityVaultProvider {
+impl KeeperSecuritySourceProvider {
     pub fn new(pool: PgPool, crypto: Arc<CryptoService>) -> Self {
         let sessions: Arc<DashMap<String, Arc<KeeperSecuritySession>>> = Arc::new(DashMap::new());
 
@@ -306,7 +306,7 @@ impl KeeperSecurityVaultProvider {
     async fn load_session(
         &self,
         workspace_id: &str,
-    ) -> Result<Option<Arc<KeeperSecuritySession>>, VaultError> {
+    ) -> Result<Option<Arc<KeeperSecuritySession>>, ExternalSourceError> {
         // Clone out of the map so no shard lock is held across the await.
         let cached = self
             .sessions
@@ -317,7 +317,7 @@ impl KeeperSecurityVaultProvider {
                 .await
                 .map_err(|e| {
                     warn!(workspace_id, error = %e, "keepersecurity: session check failed");
-                    VaultError::Internal("failed to verify vault connection".into())
+                    ExternalSourceError::Internal("failed to verify vault connection".into())
                 })?;
             match check {
                 SessionCheck::Current => {
@@ -342,29 +342,33 @@ impl KeeperSecurityVaultProvider {
             }
         }
 
-        let row = match db::find_vault_connection(&self.pool, workspace_id, PROVIDER).await {
+        let row = match db::find_external_source(&self.pool, workspace_id, PROVIDER).await {
             Ok(Some(row)) => row,
             Ok(None) => return Ok(None),
             Err(e) => {
-                return Err(VaultError::Internal(format!(
+                return Err(ExternalSourceError::Internal(format!(
                     "failed to load vault connection: {e}"
                 )))
             }
         };
 
         let connection_data = row.connection_data.ok_or_else(|| {
-            VaultError::Internal("vault connection has no connection_data".into())
+            ExternalSourceError::Internal("vault connection has no connection_data".into())
         })?;
-        let config: KeeperSecurityConfig = serde_json::from_value(connection_data)
-            .map_err(|e| VaultError::Internal(format!("malformed connection_data: {e}")))?;
+        let config: KeeperSecurityConfig =
+            serde_json::from_value(connection_data).map_err(|e| {
+                ExternalSourceError::Internal(format!("malformed connection_data: {e}"))
+            })?;
 
+        let owner =
+            owners::EXTERNAL_SOURCE_KEEPERSECURITY_CONFIG.owner(&row.organization_id, &row.id);
         let ksm_config = self
             .crypto
-            .decrypt(&config.encrypted_ksm_config)
+            .decrypt(&config.encrypted_ksm_config, &owner)
             .await
             .map_err(|e| {
                 warn!(workspace_id, "failed to decrypt KSM config: {e}");
-                VaultError::Internal("token decryption failed; re-pair to fix".into())
+                ExternalSourceError::Internal("token decryption failed; re-pair to fix".into())
             })?;
 
         let session = Arc::new(KeeperSecuritySession::new(ksm_config, row.generation));
@@ -393,16 +397,15 @@ impl KeeperSecurityVaultProvider {
         &self,
         workspace_id: &str,
         keepersecurity_ref: &str,
-    ) -> Result<String, VaultError> {
-        let session = self
-            .load_session(workspace_id)
-            .await?
-            .ok_or_else(|| VaultError::NotFound("keepersecurity is not connected".into()))?;
+    ) -> Result<String, ExternalSourceError> {
+        let session = self.load_session(workspace_id).await?.ok_or_else(|| {
+            ExternalSourceError::NotFound("keepersecurity is not connected".into())
+        })?;
 
         if let Some(cached) = session.ref_cache.get(keepersecurity_ref) {
             if cached.expires_at > Instant::now() {
                 return cached.value.clone().ok_or_else(|| {
-                    VaultError::BadRequest(format!("cannot resolve {keepersecurity_ref}"))
+                    ExternalSourceError::BadRequest(format!("cannot resolve {keepersecurity_ref}"))
                 });
             }
             drop(cached);
@@ -411,16 +414,18 @@ impl KeeperSecurityVaultProvider {
 
         if session.in_error_cooldown() {
             if session.is_access_denied() {
-                return Err(VaultError::Forbidden(
+                return Err(ExternalSourceError::Forbidden(
                     "keepersecurity refused the Secrets Manager application (cooldown)".into(),
                 ));
             }
-            return Err(VaultError::Internal(
+            return Err(ExternalSourceError::Internal(
                 "keepersecurity temporarily unavailable (cooldown)".into(),
             ));
         }
 
-        match keepersecurity_api::resolve(&session.decrypted_config, keepersecurity_ref).await {
+        match keepersecurity_api::resolve(session.decrypted_config.expose(), keepersecurity_ref)
+            .await
+        {
             Ok(value) if !value.is_empty() => {
                 session.mark_reachable();
                 {
@@ -445,20 +450,20 @@ impl KeeperSecurityVaultProvider {
                 let msg = format!("{keepersecurity_ref} resolved to an empty value");
                 self.cache_negative(&session, keepersecurity_ref);
                 record_resolve_error(&session, keepersecurity_ref, &msg);
-                Err(VaultError::BadRequest(msg))
+                Err(ExternalSourceError::BadRequest(msg))
             }
             Err(KeeperSecurityError::NotFound(msg)) | Err(KeeperSecurityError::BadRequest(msg)) => {
                 self.cache_negative(&session, keepersecurity_ref);
                 record_resolve_error(&session, keepersecurity_ref, &msg);
-                Err(VaultError::BadRequest(msg))
+                Err(ExternalSourceError::BadRequest(msg))
             }
             Err(e @ KeeperSecurityError::AccessDenied(_)) => {
                 session.note_connection_failure(&e);
-                Err(VaultError::Forbidden(e.to_string()))
+                Err(ExternalSourceError::Forbidden(e.to_string()))
             }
             Err(e @ KeeperSecurityError::Transient(_)) => {
                 session.note_connection_failure(&e);
-                Err(VaultError::Internal(e.to_string()))
+                Err(ExternalSourceError::Internal(e.to_string()))
             }
         }
     }
@@ -477,9 +482,12 @@ impl KeeperSecurityVaultProvider {
     // The browser never sees the KSM config or field values — it gets only the
     // titles/labels/refs the Node service returns.
 
-    pub async fn list_records(&self, workspace_id: &str) -> Result<serde_json::Value, VaultError> {
+    pub async fn list_records(
+        &self,
+        workspace_id: &str,
+    ) -> Result<serde_json::Value, ExternalSourceError> {
         let session = self.picker_session(workspace_id).await?;
-        let result = keepersecurity_api::list_records(&session.decrypted_config).await;
+        let result = keepersecurity_api::list_records(session.decrypted_config.expose()).await;
         picker_outcome(&session, result)
     }
 
@@ -487,26 +495,27 @@ impl KeeperSecurityVaultProvider {
         &self,
         workspace_id: &str,
         record_uid: &str,
-    ) -> Result<serde_json::Value, VaultError> {
+    ) -> Result<serde_json::Value, ExternalSourceError> {
         let session = self.picker_session(workspace_id).await?;
-        let result = keepersecurity_api::list_fields(&session.decrypted_config, record_uid).await;
+        let result =
+            keepersecurity_api::list_fields(session.decrypted_config.expose(), record_uid).await;
         picker_outcome(&session, result)
     }
 
     async fn picker_session(
         &self,
         workspace_id: &str,
-    ) -> Result<Arc<KeeperSecuritySession>, VaultError> {
+    ) -> Result<Arc<KeeperSecuritySession>, ExternalSourceError> {
         self.load_session(workspace_id)
             .await?
-            .ok_or_else(|| VaultError::NotFound("keepersecurity is not connected".into()))
+            .ok_or_else(|| ExternalSourceError::NotFound("keepersecurity is not connected".into()))
     }
 }
 
-// ── VaultProvider implementation ─────────────────────────────────────────
+// ── ExternalSourceProvider implementation ─────────────────────────────────────────
 
 #[async_trait]
-impl VaultProvider for KeeperSecurityVaultProvider {
+impl ExternalSourceProvider for KeeperSecuritySourceProvider {
     fn provider_name(&self) -> &'static str {
         PROVIDER
     }
@@ -534,9 +543,15 @@ impl VaultProvider for KeeperSecurityVaultProvider {
             }
         };
 
+        let (org_id, row_id) = db::find_external_source_owner(&self.pool, workspace_id, PROVIDER)
+            .await?
+            .ok_or_else(|| anyhow!("workspace not found"))?;
         let encrypted = self
             .crypto
-            .encrypt(&ksm_config)
+            .encrypt(
+                &ksm_config,
+                &owners::EXTERNAL_SOURCE_KEEPERSECURITY_CONFIG.owner(&org_id, &row_id),
+            )
             .await
             .map_err(|e| anyhow!("encryption failed: {e}"))?;
 
@@ -544,8 +559,15 @@ impl VaultProvider for KeeperSecurityVaultProvider {
             encrypted_ksm_config: encrypted,
         };
         let cd = serde_json::to_value(&config)?;
-        db::upsert_vault_connection(&self.pool, workspace_id, PROVIDER, "paired", Some(&cd))
-            .await?;
+        db::upsert_external_source(
+            &self.pool,
+            &row_id,
+            workspace_id,
+            PROVIDER,
+            "paired",
+            Some(&cd),
+        )
+        .await?;
 
         // Drop this instance's copy now; every other instance retires its own
         // on its next use, when the row's new generation no longer matches.
@@ -564,7 +586,7 @@ impl VaultProvider for KeeperSecurityVaultProvider {
         &self,
         _workspace_id: &str,
         _hostname: &str,
-    ) -> Option<VaultCredential> {
+    ) -> Option<ExternalSourceCredential> {
         None
     }
 
@@ -625,7 +647,7 @@ async fn live_check(session: &KeeperSecuritySession) -> bool {
     {
         return true;
     }
-    match keepersecurity_api::validate(&session.decrypted_config).await {
+    match keepersecurity_api::validate(session.decrypted_config.expose()).await {
         Ok(health) => {
             session.mark_reachable();
             *session.health.lock().expect("session lock poisoned") = Some(health);
@@ -662,7 +684,7 @@ fn record_resolve_error(session: &KeeperSecuritySession, reference: &str, messag
 fn picker_outcome(
     session: &KeeperSecuritySession,
     result: Result<serde_json::Value, KeeperSecurityError>,
-) -> Result<serde_json::Value, VaultError> {
+) -> Result<serde_json::Value, ExternalSourceError> {
     match result {
         Ok(v) => {
             session.mark_reachable();
@@ -675,12 +697,12 @@ fn picker_outcome(
     }
 }
 
-fn keepersecurity_err_to_vault(e: KeeperSecurityError) -> VaultError {
+fn keepersecurity_err_to_vault(e: KeeperSecurityError) -> ExternalSourceError {
     match e {
-        KeeperSecurityError::NotFound(m) => VaultError::NotFound(m),
-        KeeperSecurityError::BadRequest(m) => VaultError::BadRequest(m),
-        KeeperSecurityError::AccessDenied(m) => VaultError::Forbidden(m),
-        KeeperSecurityError::Transient(m) => VaultError::Internal(m),
+        KeeperSecurityError::NotFound(m) => ExternalSourceError::NotFound(m),
+        KeeperSecurityError::BadRequest(m) => ExternalSourceError::BadRequest(m),
+        KeeperSecurityError::AccessDenied(m) => ExternalSourceError::Forbidden(m),
+        KeeperSecurityError::Transient(m) => ExternalSourceError::Internal(m),
     }
 }
 
@@ -811,7 +833,7 @@ mod tests {
     // ── Connection health (what `status` reports) ───────────────────────
 
     fn session() -> KeeperSecuritySession {
-        KeeperSecuritySession::new("cfg".into(), VaultGeneration(1))
+        KeeperSecuritySession::new(crypto::Secret::new("cfg"), ExternalSourceGeneration(1))
     }
 
     fn healthy(records: u64) -> KeeperSecurityHealth {
@@ -925,7 +947,7 @@ mod tests {
         let s = session();
         let err = picker_outcome(&s, Err(KeeperSecurityError::AccessDenied("denied".into())))
             .unwrap_err();
-        assert!(matches!(err, VaultError::Forbidden(m) if m == "denied"));
+        assert!(matches!(err, ExternalSourceError::Forbidden(m) if m == "denied"));
         assert!(s.is_access_denied());
     }
 
@@ -937,28 +959,33 @@ mod tests {
     // service) and assert on what instance B serves.
 
     use crate::test_support::{seed_workspace, test_crypto, test_pool};
-    use crate::VaultService;
+    use crate::ExternalSourceService;
 
     /// Write the connection row the way `pair` does, for `token`.
     async fn write_pairing(pool: &PgPool, crypto: &CryptoService, workspace_id: &str, token: &str) {
+        let (org_id, row_id) = db::find_external_source_owner(pool, workspace_id, PROVIDER)
+            .await
+            .expect("owner")
+            .expect("workspace");
+        let owner = owners::EXTERNAL_SOURCE_KEEPERSECURITY_CONFIG.owner(&org_id, &row_id);
         let config = KeeperSecurityConfig {
-            encrypted_ksm_config: crypto.encrypt(token).await.expect("encrypt"),
+            encrypted_ksm_config: crypto.encrypt(token, &owner).await.expect("encrypt"),
         };
         let cd = serde_json::to_value(&config).expect("serialize");
-        db::upsert_vault_connection(pool, workspace_id, PROVIDER, "paired", Some(&cd))
+        db::upsert_external_source(pool, &row_id, workspace_id, PROVIDER, "paired", Some(&cd))
             .await
             .expect("upsert");
     }
 
     async fn token_served(
-        provider: &KeeperSecurityVaultProvider,
+        provider: &KeeperSecuritySourceProvider,
         workspace_id: &str,
     ) -> Option<String> {
         provider
             .load_session(workspace_id)
             .await
             .expect("load session")
-            .map(|s| s.decrypted_config.clone())
+            .map(|s| s.decrypted_config.expose().to_string())
     }
 
     #[tokio::test]
@@ -968,7 +995,7 @@ mod tests {
         };
         let ws = seed_workspace(&pool, "vkp1").await;
         let crypto = test_crypto();
-        let b = KeeperSecurityVaultProvider::new(pool.clone(), Arc::clone(&crypto));
+        let b = KeeperSecuritySourceProvider::new(pool.clone(), Arc::clone(&crypto));
 
         write_pairing(&pool, &crypto, &ws, "token-one").await;
         assert_eq!(token_served(&b, &ws).await.as_deref(), Some("token-one"));
@@ -985,13 +1012,15 @@ mod tests {
         };
         let ws = seed_workspace(&pool, "vkp2").await;
         let crypto = test_crypto();
-        let a = Arc::new(KeeperSecurityVaultProvider::new(
+        let a = Arc::new(KeeperSecuritySourceProvider::new(
             pool.clone(),
             Arc::clone(&crypto),
         ));
-        let b = KeeperSecurityVaultProvider::new(pool.clone(), Arc::clone(&crypto));
-        let service_a =
-            VaultService::new(vec![Arc::clone(&a) as Arc<dyn VaultProvider>], pool.clone());
+        let b = KeeperSecuritySourceProvider::new(pool.clone(), Arc::clone(&crypto));
+        let service_a = ExternalSourceService::new(
+            vec![Arc::clone(&a) as Arc<dyn ExternalSourceProvider>],
+            pool.clone(),
+        );
 
         write_pairing(&pool, &crypto, &ws, "token-one").await;
         assert_eq!(token_served(&b, &ws).await.as_deref(), Some("token-one"));
@@ -1009,7 +1038,7 @@ mod tests {
         // And the resolve path refuses rather than reaching Keeper.
         assert!(matches!(
             b.resolve_ref(&ws, "keeper://v/i/f").await,
-            Err(VaultError::NotFound(_))
+            Err(ExternalSourceError::NotFound(_))
         ));
     }
 
@@ -1020,7 +1049,7 @@ mod tests {
         };
         let ws = seed_workspace(&pool, "vkp3").await;
         let crypto = test_crypto();
-        let b = KeeperSecurityVaultProvider::new(pool.clone(), Arc::clone(&crypto));
+        let b = KeeperSecuritySourceProvider::new(pool.clone(), Arc::clone(&crypto));
 
         write_pairing(&pool, &crypto, &ws, "token-one").await;
         let first = b.load_session(&ws).await.expect("load").expect("session");
@@ -1039,13 +1068,15 @@ mod tests {
         let ws_x = seed_workspace(&pool, "vkp5x").await;
         let ws_y = seed_workspace(&pool, "vkp5y").await;
         let crypto = test_crypto();
-        let a = Arc::new(KeeperSecurityVaultProvider::new(
+        let a = Arc::new(KeeperSecuritySourceProvider::new(
             pool.clone(),
             Arc::clone(&crypto),
         ));
-        let b = KeeperSecurityVaultProvider::new(pool.clone(), Arc::clone(&crypto));
-        let service_a =
-            VaultService::new(vec![Arc::clone(&a) as Arc<dyn VaultProvider>], pool.clone());
+        let b = KeeperSecuritySourceProvider::new(pool.clone(), Arc::clone(&crypto));
+        let service_a = ExternalSourceService::new(
+            vec![Arc::clone(&a) as Arc<dyn ExternalSourceProvider>],
+            pool.clone(),
+        );
 
         write_pairing(&pool, &crypto, &ws_x, "token-x").await;
         write_pairing(&pool, &crypto, &ws_y, "token-y").await;
@@ -1079,12 +1110,15 @@ mod tests {
         // B on its own pool, so closing it simulates B losing the database.
         let url = std::env::var("GATEWAY_TEST_DATABASE_URL").expect("url");
         let b_pool = db::create_pool(&url).await.expect("pool");
-        let b = KeeperSecurityVaultProvider::new(b_pool.clone(), Arc::clone(&crypto));
+        let b = KeeperSecuritySourceProvider::new(b_pool.clone(), Arc::clone(&crypto));
         assert_eq!(token_served(&b, &ws).await.as_deref(), Some("token-one"));
 
         b_pool.close().await;
         assert!(
-            matches!(b.load_session(&ws).await, Err(VaultError::Internal(_))),
+            matches!(
+                b.load_session(&ws).await,
+                Err(ExternalSourceError::Internal(_))
+            ),
             "an unverifiable session must not be served"
         );
         assert!(

@@ -176,10 +176,10 @@ pub async fn external_source_op_fields(
 // config and field values never leave the gateway / Node boundary.
 
 /// GET /v1/vault/keepersecurity/records
-pub async fn vault_keepersecurity_records(
+pub async fn external_source_keepersecurity_records(
     auth: AuthUser,
     State(state): State<GatewayState>,
-) -> Result<impl IntoResponse, VaultError> {
+) -> Result<impl IntoResponse, ExternalSourceError> {
     let records = state
         .policy_engine
         .keepersecurity
@@ -189,11 +189,11 @@ pub async fn vault_keepersecurity_records(
 }
 
 /// GET /v1/vault/keepersecurity/records/:recordUid/fields
-pub async fn vault_keepersecurity_fields(
+pub async fn external_source_keepersecurity_fields(
     auth: AuthUser,
     State(state): State<GatewayState>,
     Path(record_uid): Path<String>,
-) -> Result<impl IntoResponse, VaultError> {
+) -> Result<impl IntoResponse, ExternalSourceError> {
     let fields = state
         .policy_engine
         .keepersecurity

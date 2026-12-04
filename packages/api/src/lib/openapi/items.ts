@@ -144,9 +144,9 @@ export const itemVersionSchema = z
     }),
     current: z.boolean(),
     hosts: z.array(z.string()),
-    source: z.enum(["inline", "onepassword"]).openapi({
+    source: z.enum(["inline", "onepassword", "keepersecurity"]).openapi({
       description:
-        "inline: a value kept here. onepassword: a 1Password reference, read when used.",
+        "inline: a value kept here. onepassword: a 1Password reference, read when used. keepersecurity: a Keeper Secrets Manager reference, read when used.",
     }),
   })
   .openapi("ItemVersion");
@@ -626,9 +626,13 @@ export const putPermissionsRoute = v2Route({
   },
 });
 
-/** Where a version's value is: kept here, or a 1Password reference. */
-const sourceOf = (valueSource: string): "inline" | "onepassword" =>
-  valueSource === "onepassword" ? "onepassword" : "inline";
+/** Where a version's value is: kept here, or a 1Password or Keeper reference. */
+const sourceOf = (
+  valueSource: string,
+): "inline" | "onepassword" | "keepersecurity" =>
+  valueSource === "onepassword" || valueSource === "keepersecurity"
+    ? valueSource
+    : "inline";
 
 /** A key is audited as a secret, an app as its connection. */
 const auditServiceOf = (kind: ItemView["kind"]) =>

@@ -411,11 +411,11 @@ impl GatewayServer {
             // Keeper value picker (browse records → fields)
             .route(
                 "/v1/vault/keepersecurity/records",
-                axum::routing::get(vault_api::vault_keepersecurity_records),
+                axum::routing::get(external_source_api::external_source_keepersecurity_records),
             )
             .route(
                 "/v1/vault/keepersecurity/records/{recordUid}/fields",
-                axum::routing::get(vault_api::vault_keepersecurity_fields),
+                axum::routing::get(external_source_api::external_source_keepersecurity_fields),
             )
             .route(
                 "/v1/cache/invalidate",
@@ -454,6 +454,14 @@ impl GatewayServer {
             .route(
                 "/api/vault/onepassword/items/{vaultId}/{itemId}/fields",
                 axum::routing::get(external_source_api::external_source_op_fields),
+            )
+            .route(
+                "/api/vault/keepersecurity/records",
+                axum::routing::get(external_source_api::external_source_keepersecurity_records),
+            )
+            .route(
+                "/api/vault/keepersecurity/records/{recordUid}/fields",
+                axum::routing::get(external_source_api::external_source_keepersecurity_fields),
             )
             .route(
                 "/api/cache/invalidate",

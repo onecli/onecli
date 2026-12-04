@@ -1752,7 +1752,11 @@ impl PolicyEngineExt for PolicyEngine {
             rules.push(secret_injection_rule(secret, effective_value.expose()));
         }
 
-        Ok(SecretInjections { rules, unavailable })
+        Ok(SecretInjections {
+            rules,
+            unavailable,
+            unavailable_vault,
+        })
     }
     /// Produce a secret's plaintext value from its source — the encrypted column
     /// (inline) or a live 1Password / Keeper reference. Returns `None` (after logging) when
@@ -1801,7 +1805,7 @@ impl PolicyEngineExt for PolicyEngine {
                     .resolve_ref(workspace_id, keepersecurity_ref)
                     .await
                 {
-                    Ok(v) => Some(v),
+                    Ok(v) => Some(Secret::new(v)),
                     Err(e) => {
                         warn!(
                             host_pattern = %secret.host_pattern,
@@ -3409,6 +3413,7 @@ mod tests {
             agent_identifier: None,
             access_restricted: None,
             credential_unavailable: None,
+            credential_unavailable_vault: None,
             credential_skipped: false,
             plan: "pro".to_string(),
             policy_rules_v2: db::PolicyV2Rules::default(),
@@ -3459,6 +3464,7 @@ mod tests {
             agent_identifier: None,
             access_restricted: None,
             credential_unavailable: None,
+            credential_unavailable_vault: None,
             credential_skipped: false,
             plan: "pro".to_string(),
             policy_rules_v2: db::PolicyV2Rules::default(),

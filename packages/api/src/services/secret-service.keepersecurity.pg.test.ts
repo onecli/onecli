@@ -8,6 +8,7 @@ import {
   vi,
 } from "vitest";
 import { proofDatabaseUrl } from "../testing/pg-proof";
+import { CAN_SEAL } from "../testing/crypto-stand-in";
 
 // Pinned onprem: createSecret's auto-attach runs the self-host grant path (see
 // llm-direct-call.pg.test.ts for the same pin).
@@ -72,6 +73,7 @@ beforeAll(async () => {
   secrets = await import("./secret-service");
   const providers = await import("../providers");
   providers.initCrypto({
+    ...CAN_SEAL,
     encrypt: async (v: string) => {
       encrypted.push(v);
       return `enc:${v}`;

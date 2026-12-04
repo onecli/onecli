@@ -2659,6 +2659,7 @@ pub(crate) mod tests {
             reachable_apps: db::ReachableApps::default(),
             access_restricted: None,
             credential_unavailable: None,
+            credential_unavailable_vault: None,
             credential_skipped: false,
             intercept_token: None,
             plan: "free".to_string(),
