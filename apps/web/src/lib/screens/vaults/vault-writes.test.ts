@@ -61,7 +61,13 @@ describe("what a refused vault write says", () => {
         "This is the organization's last vault, so it cannot be deleted.",
       requestId: null,
     });
-    for (const write of ["create", "rename", "delete"] as const) {
+    for (const write of [
+      "create",
+      "rename",
+      "delete",
+      "set-image",
+      "remove-image",
+    ] as const) {
       expect(vaultWriteProblem(refusal(403), write).message).toBe(
         "You do not have permission to change this vault.",
       );
@@ -82,6 +88,30 @@ describe("what a refused vault write says", () => {
     expect(vaultWriteProblem(refusal(422), "create").message).toBe(
       `That name cannot be used. Use ${VAULT_NAME_HINT}`,
     );
+  });
+
+  it("says why an image the browser could not check was refused", () => {
+    const refusedImage = (issue: string) =>
+      new V2ApiError({
+        status: 422,
+        code: "validation_failed",
+        message: "from the api",
+        details: [{ field: "body", issue, message: "from the api" }],
+        requestId: "req-1",
+      });
+    expect(vaultWriteProblem(refusedImage("too_large"), "set-image")).toEqual({
+      message: "Use an image of at most 1 MB.",
+      requestId: null,
+    });
+    for (const issue of ["unsupported_format", "empty"]) {
+      expect(vaultWriteProblem(refusedImage(issue), "set-image").message).toBe(
+        "Use a PNG, JPEG, WebP, or GIF image.",
+      );
+    }
+    expect(vaultWriteProblem(refusal(500), "remove-image")).toEqual({
+      message: "Could not remove the image. Nothing changed. Try again.",
+      requestId: "req-1",
+    });
   });
 
   // The API still words some refusals for the old screens ("workspace",

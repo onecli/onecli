@@ -1,7 +1,9 @@
 import Link from "next/link";
+import { cn } from "@onecli/ui/lib/utils";
 import { appById } from "@/hooks/use-apps";
 import type { App } from "@/lib/api/v2-apps";
 import type { Item } from "@/lib/api/v2-items";
+import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
 import { ItemTags } from "./item-tags";
 import { ItemTile } from "./item-tile";
 import { KIND_WORDS } from "./item-words";
@@ -36,7 +38,10 @@ export const ItemName = ({ item, apps, href, children }: ItemNameProps) => {
           {href ? (
             <Link
               href={href}
-              className="focus-visible:ring-ring min-w-0 truncate rounded-sm text-sm font-medium outline-none hover:underline focus-visible:ring-2"
+              className={cn(
+                TEXT_LINK_CLASS,
+                "min-w-0 truncate text-sm font-medium",
+              )}
               title={item.name}
             >
               {item.name}

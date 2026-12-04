@@ -40,7 +40,7 @@ const PAGES = [
 export const UsageNav = ({ orgId, current, filters }: UsageNavProps) => (
   <SlidingNav
     label="Usage pages"
-    className="w-fit"
+    className="w-fit shrink-0"
     current={current}
     links={PAGES.map(({ page, label }) => ({
       key: page,

@@ -86,7 +86,7 @@ const notSignedIn = () =>
 
 vi.mock("@/lib/api/me", () => ({
   get: vi.fn(async () => ({
-    user: { id: "u1", name: "Tomer Levi", email: "t@x.test" },
+    user: { id: "u1", name: "Dana Cohen", email: "d@x.test" },
   })),
   update: vi.fn(),
 }));
@@ -97,7 +97,7 @@ const AGENT: ConnectedAgent = {
   id: "a1",
   name: "deploy-bot",
   vaultId: "v1",
-  vault: { id: "v1", name: "Engineering", personal: false },
+  vault: { id: "v1", name: "Engineering", personal: false, logoUrl: null },
   runtime: "docker",
   provider: null,
   kind: null,
@@ -174,7 +174,7 @@ describe("the Agents page", () => {
     api.list.mockResolvedValue({ data: [], nextCursor: null });
     show();
     expect(await screen.findByText("No agents yet")).toBeInTheDocument();
-    await screen.findByText("Acts as you");
+    await screen.findByText("Dana is connected");
     const buttons = screen.getAllByRole("button", { name: "Connect an agent" });
     expect(buttons).toHaveLength(2);
     await userEvent.click(buttons[1]!);
@@ -187,19 +187,19 @@ describe("the Agents page", () => {
     notSignedIn();
     api.list.mockResolvedValue({ data: [AGENT], nextCursor: null });
     show();
-    const yourAgent = screen.getByRole("region", { name: "Your agent" });
+    const card = await screen.findByRole("region", { name: "Sign in" });
     expect(
-      await within(yourAgent).findByRole("heading", {
-        level: 3,
-        name: "Sign in your agent",
-      }),
+      within(card).getByRole("heading", { level: 2, name: "Sign in" }),
     ).toBeVisible();
     // Its steps sit one level under its title.
+    expect(within(card).getAllByRole("heading", { level: 3 })).toHaveLength(3);
+    // No heading level is skipped: Agents, then Sign in and its steps,
+    // then Connected to vaults.
     expect(
-      within(yourAgent).getAllByRole("heading", { level: 4 }),
-    ).toHaveLength(3);
-    expect(within(yourAgent).getByRole("status")).toHaveTextContent(
-      "Waiting for your agent to sign in.",
+      screen.getAllByRole("heading").map((h) => Number(h.tagName.slice(1))),
+    ).toEqual([1, 2, 3, 3, 3, 2]);
+    expect(within(card).getByRole("status")).toHaveTextContent(
+      "Waiting for you to sign in.",
     );
     // The agents already connected stay in view.
     expect(
@@ -213,7 +213,7 @@ describe("the Agents page", () => {
     await userEvent.tab();
     expect(connect.parentElement).toHaveFocus();
     expect(
-      await screen.findByRole("tooltip", { name: "Sign in your agent first" }),
+      await screen.findByRole("tooltip", { name: "Sign in first" }),
     ).toBeInTheDocument();
   });
 
@@ -221,14 +221,12 @@ describe("the Agents page", () => {
     notSignedIn();
     api.list.mockResolvedValue({ data: [], nextCursor: null });
     show();
-    await screen.findByRole("heading", { name: "Sign in your agent" });
+    await screen.findByRole("heading", { name: "Sign in" });
     signedIn();
     expect(
-      await screen.findByText("Tomer's Claude", {}, { timeout: 4000 }),
+      await screen.findByText("Dana is connected", {}, { timeout: 4000 }),
     ).toBeVisible();
-    expect(
-      screen.queryByRole("heading", { name: "Sign in your agent" }),
-    ).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Sign in" })).toBeNull();
     expect(
       screen.getAllByRole("button", { name: "Connect an agent" })[0],
     ).toBeEnabled();
@@ -237,9 +235,11 @@ describe("the Agents page", () => {
   it("once signed in: Your agent, then the agents connected to vaults", async () => {
     api.list.mockResolvedValue({ data: [AGENT], nextCursor: null });
     show();
-    const row = screen.getByRole("region", { name: "Your agent" });
-    expect(await within(row).findByText("Acts as you")).toBeVisible();
-    await waitFor(() => expect(row).toHaveTextContent("Tomer's Claude"));
+    const row = await screen.findByRole("region", { name: "Your agent" });
+    expect(await within(row).findByText("Dana is connected")).toBeVisible();
+    expect(row).toHaveTextContent(
+      "Your agent adds items, sets permissions and connects agents to vaults.",
+    );
     expect(row).toHaveTextContent(/Signed in \d+ Nov 2026/);
     expect(
       screen.getByRole("heading", { name: "Connected to vaults" }),

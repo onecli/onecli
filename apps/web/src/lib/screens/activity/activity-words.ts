@@ -31,6 +31,15 @@ export const RESULT_WORDS: Record<ActivityResult, string> = {
 export const resultWords = (result: ActivityRow["result"]): string =>
   result === null ? "Not recorded" : RESULT_WORDS[result];
 
+/** A result where the gateway stepped in: blocked, held or rate limited. */
+export type SteppedInResult = Exclude<ActivityResult, "allowed">;
+
+/** Whether the gateway did more than pass the request. An allowed row, and
+ *  an older row with no result, did not. */
+export const steppedIn = (
+  result: ActivityRow["result"],
+): result is SteppedInResult => result !== null && result !== "allowed";
+
 /** The request, without its query string: "GET api.github.com/user". */
 export const requestWords = ({
   method,

@@ -1,11 +1,7 @@
 import { useId } from "react";
 
-/** The line under the page's title, on the page and its placeholder. */
-export const AGENTS_DESCRIPTION =
-  "Sign in one agent, and it runs OneCLI for you. Every other agent connects to a vault and can only use what is in it.";
-
-/** One of the page's two parts, Your agent and Connected to vaults: its
- *  heading, then what it holds. The page and its placeholder share it. */
+/** A titled part of the page, Connected to vaults: its heading, then what
+ *  it holds. The page and its placeholder share it. */
 export const AgentsSection = ({
   title,
   children,

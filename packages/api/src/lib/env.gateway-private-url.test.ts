@@ -56,12 +56,19 @@ describe("getGatewayPrivateUrl", () => {
       { GATEWAY_API_URL: "https://localhost.evil.example" },
       { GATEWAY_API_URL: "https://127.0.0.1.evil.example" },
       // Another address of this host is not this machine's loopback.
-      { ONECLI_BIND_HOST: "172.17.0.1" },
+      { ONECLI_EXTERNAL_URL: "http://172.17.0.1:10254" },
     ]) {
       for (const key of KEYS) delete process.env[key];
       Object.assign(process.env, set);
       expect(getGatewayPrivateUrl(), JSON.stringify(set)).toBeNull();
     }
+  });
+
+  it("never takes a gateway address from the bind host", () => {
+    // The bind is a listen address only: the gateway stays on this machine.
+    process.env.ONECLI_BIND_HOST = "172.17.0.1";
+    expect(getGatewayPrivateUrl()).toBe(gatewayHttpOrigin());
+    expect(new URL(getGatewayPrivateUrl() ?? "").hostname).toBe("localhost");
   });
 
   it("treats a blank internal address as not named", () => {

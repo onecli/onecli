@@ -81,6 +81,7 @@ const VAULT: Vault = {
   createdAt: "2026-11-01T10:00:00.000Z",
   members: [],
   memberCount: 0,
+  logoUrl: null,
 };
 
 const PAIRED: VaultSource = {
@@ -149,6 +150,8 @@ describe("a vault: its external sources", () => {
       screen.getAllByRole("menuitem").map((entry) => entry.textContent),
     ).toEqual([
       "Rename",
+      // After Rename, as the mock's vault menu has it.
+      "Change image",
       "External sources",
       "Recently deleted",
       "Delete vault",

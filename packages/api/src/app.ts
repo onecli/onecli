@@ -22,6 +22,10 @@ import { errorHandler, notFoundHandler } from "./middleware/error-handler";
 import { mountV2 } from "./lib/openapi/mount";
 import { API_V1_PREFIX, API_V2_PREFIX } from "./lib/api-surface";
 import { failureAudit } from "./middleware/failure-audit";
+import {
+  agentDiscoveryRoutes,
+  authDiscoveryHeaders,
+} from "./routes/agent-discovery";
 import { healthRoutes } from "./routes/health";
 import { instanceRoutes } from "./routes/instance";
 import { agentRoutes } from "./routes/agents";
@@ -135,6 +139,11 @@ export const createApiApp = (
   // Before every route, so it sees the finished response of both surfaces.
   root.use(`${API_V1_PREFIX}/*`, failureAudit);
   root.use(`${API_V2_PREFIX}/*`, failureAudit);
+  // Every 401 of both surfaces says where an agent gets a credential.
+  root.use(`${API_V1_PREFIX}/*`, authDiscoveryHeaders);
+  root.use(`${API_V2_PREFIX}/*`, authDiscoveryHeaders);
+  // `auth.md` and its RFC 9728 metadata, on the root beside both surfaces.
+  root.route("/", agentDiscoveryRoutes());
   const app = root.basePath(API_V1_PREFIX);
   app.onError(errorHandler);
   app.notFound(notFoundHandler);

@@ -50,7 +50,7 @@ interface Usage {
     byResult: { allowed: number; approval: number; blocked: number };
   }[];
   byVault: { vaultId: string; count: number }[];
-  byAgent: { agentId: string; count: number }[];
+  byAgent: { agentId: string; agentName: string | null; count: number }[];
   byResult: { result: string | null; count: number }[];
   byItem: { itemId: string; name: string; count: number }[];
   extra: Record<string, number>;
@@ -273,8 +273,8 @@ describe.skipIf(!PROOF_URL)("GET /v2/usage (real PostgreSQL)", () => {
         { vaultId: V2, count: 2 },
       ],
       byAgent: [
-        { agentId: A1, count: 4 },
-        { agentId: A2, count: 2 },
+        { agentId: A1, agentName: `bot-${A1}`, count: 4 },
+        { agentId: A2, agentName: `bot-${A2}`, count: 2 },
       ],
       byResult: [
         { result: null, count: 2 },
@@ -327,20 +327,33 @@ describe.skipIf(!PROOF_URL)("GET /v2/usage (real PostgreSQL)", () => {
     const other = await usage("?days=4", OTHER, OTHER_ORG);
     expect(other.total).toBe(2);
     expect(other.byVault).toEqual([{ vaultId: OV, count: 2 }]);
+    // This organization's agent, on the other one's log: counted there,
+    // and never named there.
     expect(other.byAgent).toEqual([
-      { agentId: A1, count: 1 },
-      { agentId: OA, count: 1 },
+      { agentId: A1, agentName: null, count: 1 },
+      { agentId: OA, agentName: `bot-${OA}`, count: 1 },
     ]);
+    expect(JSON.stringify(other)).not.toContain(`bot-${A1}`);
     const text = await (await get("?days=30")).text();
     expect(text).not.toContain(OV);
     expect(text).not.toContain(OA);
+  });
+
+  it("an agent removed since keeps its count, with no name", async () => {
+    await db.agent.delete({ where: { id: A2 } });
+    expect((await usage("?days=4")).byAgent).toEqual([
+      { agentId: A1, agentName: `bot-${A1}`, count: 4 },
+      { agentId: A2, agentName: null, count: 2 },
+    ]);
   });
 
   it("?vault= and ?agent= narrow inside the caller's vaults only", async () => {
     const vault = await usage(`?days=4&vault=${V2}`);
     expect(vault.total).toBe(2);
     expect(vault.byVault).toEqual([{ vaultId: V2, count: 2 }]);
-    expect(vault.byAgent).toEqual([{ agentId: A2, count: 2 }]);
+    expect(vault.byAgent).toEqual([
+      { agentId: A2, agentName: `bot-${A2}`, count: 2 },
+    ]);
     expect(vault.byDay.map((d) => d.count)).toEqual([1, 0, 1, 0]);
     expect(await usage(`?days=4&agent=${A2}`)).toEqual(vault);
     // Another organization's agent: zeros, with every day still there.

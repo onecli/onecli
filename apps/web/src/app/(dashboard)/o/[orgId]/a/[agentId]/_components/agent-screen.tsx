@@ -41,7 +41,12 @@ import { pushUrl } from "@/lib/shallow-url";
 import { DemoSandboxNote } from "@private/demo-sandbox-note";
 import { AgentPermissions } from "./agent-permissions";
 import { AgentScreenSkeleton } from "./agent-screen-skeleton";
-import { AGENT_TABS, AGENT_TAB_WORDS, type AgentTab } from "./agent-tab-words";
+import {
+  AGENT_TABS,
+  AGENT_TAB_WORDS,
+  PERMISSIONS_HINT,
+  type AgentTab,
+} from "./agent-tab-words";
 
 export interface AgentScreenProps {
   orgId: string;
@@ -214,7 +219,7 @@ export const AgentScreen = ({ orgId, agentId }: AgentScreenProps) => {
           </TabsList>
           {tab === "permissions" ? (
             <span className="text-muted-foreground text-sm">
-              Open an item to change what it allows
+              {PERMISSIONS_HINT}
             </span>
           ) : null}
         </div>

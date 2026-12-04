@@ -43,12 +43,13 @@ const PERSONAL: Vault = {
   createdAt: "2026-11-01T10:00:00.000Z",
   members: [],
   memberCount: 0,
+  logoUrl: null,
 };
 const agent = (over: Partial<ConnectedAgent>): ConnectedAgent => ({
   id: "a1",
   name: "agent",
   vaultId: "v1",
-  vault: { id: "v1", name: "Engineering", personal: false },
+  vault: { id: "v1", name: "Engineering", personal: false, logoUrl: null },
   runtime: "docker",
   provider: null,
   kind: null,
@@ -152,7 +153,7 @@ describe("Connect an agent", () => {
     expect(prompt()).toHaveTextContent(
       'Connect a new agent named "ci" to the "Engineering" vault. It runs in a Docker container.',
     );
-    expect(screen.getByText("Paste this into your agent")).toBeVisible();
+    expect(screen.getByText("Use this prompt")).toBeVisible();
   });
 
   it("names every place in words for a screen reader, with a mark beside each", () => {
@@ -241,21 +242,5 @@ describe("Connect an agent", () => {
     const { onOpenChange } = show();
     await userEvent.click(screen.getByRole("button", { name: "Done" }));
     expect(onOpenChange).toHaveBeenCalledWith(false);
-  });
-});
-
-describe("your agent's name", () => {
-  it("is your first name and the agent that signed in", async () => {
-    const { yourAgentName } = await import("./agent-prompt");
-    expect(yourAgentName({ name: "Tomer Levi" }, "claude")).toBe(
-      "Tomer's Claude",
-    );
-    expect(yourAgentName({ name: "Tomer Levi" }, "codex")).toBe(
-      "Tomer's Codex",
-    );
-    expect(yourAgentName({ name: null, email: "dana@acme.com" }, null)).toBe(
-      "dana's agent",
-    );
-    expect(yourAgentName(null, "claude")).toBe("Your agent");
   });
 });

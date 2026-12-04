@@ -29,6 +29,7 @@ import {
   toPage,
 } from "./cursor";
 import { errorJson, errorResponse, idParams } from "./errors";
+import { keySchema } from "./keys";
 import { v2Route } from "./route";
 import { VAULT_AUTH } from "./vaults";
 
@@ -70,6 +71,23 @@ export const agentCreatedBySchema = z
       description:
         "The API key's name: for key, and for connect when a key made the token. null otherwise.",
     }),
+    yourKey: z
+      .object({
+        id: z.string(),
+        login: z.boolean().openapi({
+          description: "true: the key was made by `onecli login`.",
+        }),
+        agentKind: keySchema.shape.agentKind,
+        live: z.boolean().openapi({
+          description:
+            "true: the key still works, not revoked and not expired. Its holder can connect the agent again until you revoke it (DELETE /v2/keys/{id}).",
+        }),
+      })
+      .nullable()
+      .openapi({
+        description:
+          "For key, when that key is your own. null otherwise, so another person's key id is never told.",
+      }),
   })
   .openapi("AgentCreatedBy");
 
@@ -81,6 +99,10 @@ export const agentVaultSchema = z
     personal: z.boolean().openapi({
       description:
         "Whether it is your personal vault. Nobody sees another person's.",
+    }),
+    logoUrl: z.string().nullable().openapi({
+      description:
+        "The URL of the vault's image, as the vault's own answer gives it. null: it has none.",
     }),
   })
   .openapi("AgentVault", {
@@ -172,7 +194,10 @@ export const agentNameSchema = z
   .trim()
   .min(1)
   .max(MAX_AGENT_NAME_LENGTH)
-  .regex(/^[^\p{Cc}]+$/u, "Use no control characters.");
+  // The control characters (Unicode Cc) spelled out, with no regex flag:
+  // an OpenAPI pattern cannot carry one (see `pattern-flags.ts`).
+  // eslint-disable-next-line no-control-regex -- refusing them is the point
+  .regex(/^[^\x00-\x1F\x7F-\x9F]+$/, "Use no control characters.");
 
 export const createAgentBodySchema = z
   .object({
@@ -248,6 +273,7 @@ const toWire = (agent: VaultAgentView): z.infer<typeof agentSchema> => ({
     id: agent.vault.id,
     name: agent.vault.name,
     personal: agent.vault.personal,
+    logoUrl: agent.vault.logoUrl,
   },
   runtime: agent.runtime,
   provider: agent.provider,

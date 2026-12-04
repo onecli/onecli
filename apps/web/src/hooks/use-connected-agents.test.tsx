@@ -60,7 +60,7 @@ const agent = (over: Partial<ConnectedAgent> = {}): ConnectedAgent => ({
   id: "a1",
   name: "qa-7f3a",
   vaultId: "v1",
-  vault: { id: "v1", name: "Engineering", personal: false },
+  vault: { id: "v1", name: "Engineering", personal: false, logoUrl: null },
   runtime: "docker",
   provider: null,
   kind: null,

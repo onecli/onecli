@@ -2,9 +2,6 @@ import { z } from "@hono/zod-openapi";
 import type { OpenAPIHono } from "@hono/zod-openapi";
 import type { ApiEnv } from "../../types";
 import {
-  MAX_ORG_LOGO_BYTES,
-  ORG_LOGO_TOO_LARGE,
-  checkOrganizationLogo,
   clearOrganizationLogo,
   getOrganizationLogoByKey,
   setOrganizationLogo,
@@ -15,10 +12,13 @@ import {
   AUDIT_SOURCE,
   withAuditTx,
 } from "../../services/audit-service";
-import { ServiceError } from "../../services/errors";
-import { RASTER_MIMES } from "../raster-image";
-import { readCappedBinaryBody } from "../request-body";
+import { MAX_LOGO_BYTES } from "../raster-image";
 import { errorJson } from "./errors";
+import {
+  logoImageContent,
+  logoImageResponse,
+  readLogoUpload,
+} from "./logo-routes";
 import { v2Route } from "./route";
 
 /**
@@ -30,13 +30,6 @@ import { v2Route } from "./route";
  * business changing how the organization looks.
  */
 const ORG_AUTH = { requireWorkspace: false, keys: false } as const;
-
-const imageSchema = z.string().openapi({ format: "binary" });
-
-/** What the upload may be. The bytes decide, never the Content-Type. */
-const imageContent = Object.fromEntries(
-  RASTER_MIMES.map((type) => [type, { schema: imageSchema }]),
-);
 
 export const orgLogoSchema = z
   .object({
@@ -56,9 +49,9 @@ export const setOrgLogoRoute = v2Route({
   role: "owner",
   authOptions: ORG_AUTH,
   summary: "Set the organization's logo",
-  description: `Sets the logo of the organization this call is scoped to, replacing the one it had. The body is the image itself: a PNG, JPEG, WebP or GIF of at most ${MAX_ORG_LOGO_BYTES / (1024 * 1024)} MB, told by its bytes. SVG is refused. Its owner only, signed in.`,
+  description: `Sets the logo of the organization this call is scoped to, replacing the one it had. The body is the image itself: a PNG, JPEG, WebP or GIF of at most ${MAX_LOGO_BYTES / (1024 * 1024)} MB, told by its bytes. SVG is refused. Its owner only, signed in.`,
   request: {
-    body: { required: true, content: imageContent },
+    body: { required: true, content: logoImageContent },
   },
   responses: {
     200: {
@@ -100,7 +93,7 @@ export const getOrgLogoRoute = v2Route({
     }),
   },
   responses: {
-    200: { description: "The image.", content: imageContent },
+    200: { description: "The image.", content: logoImageContent },
     404: errorJson("No such logo."),
   },
 });
@@ -108,23 +101,9 @@ export const getOrgLogoRoute = v2Route({
 export const registerOrgLogoRoutes = (app: OpenAPIHono<ApiEnv>) => {
   app.openapi(setOrgLogoRoute, async (c) => {
     const auth = c.get("auth");
-    // Read as bytes with the cap enforced mid-stream, then checked before
-    // the write: at most 1 MB, a raster image by its magic bytes.
-    const body = await readCappedBinaryBody(c.req.raw, MAX_ORG_LOGO_BYTES);
-    if (!body.ok) {
-      const message =
-        body.reason === "too_large"
-          ? ORG_LOGO_TOO_LARGE
-          : body.reason === "empty"
-            ? "Send the image as the request body."
-            : "The upload could not be read.";
-      throw new ServiceError("UNPROCESSABLE", message, [
-        { field: "body", issue: body.reason, message },
-      ]);
-    }
-    checkOrganizationLogo(body.bytes);
+    const bytes = await readLogoUpload(c.req.raw);
     const logo = await withAuditTx(
-      (tx) => setOrganizationLogo(auth.organizationId, body.bytes, tx),
+      (tx) => setOrganizationLogo(auth.organizationId, bytes, tx),
       () => ({
         organizationId: auth.organizationId,
         userId: auth.userId,
@@ -156,21 +135,11 @@ export const registerOrgLogoRoutes = (app: OpenAPIHono<ApiEnv>) => {
     return c.body(null, 204);
   });
 
-  // Served as an avatar is: the stored type, which the upload checked by
-  // its bytes (raster only), plus nosniff and a CSP that runs nothing, so
-  // the bytes can never execute on this origin.
   app.openapi(getOrgLogoRoute, async (c) => {
     const { organizationId, key } = c.req.valid("param");
-    const { bytes, mime } = await getOrganizationLogoByKey(organizationId, key);
-    return c.body(new Uint8Array(bytes), 200, {
-      "Content-Type": mime,
-      "Content-Length": String(bytes.byteLength),
-      "X-Content-Type-Options": "nosniff",
-      "Content-Security-Policy": "default-src 'none'; sandbox",
-      // A URL's image never changes (the key rotates with it), but a cache
-      // cannot be purged after a removal: the TTL bounds how long a removed
-      // logo can still be served from one.
-      "Cache-Control": "public, max-age=3600",
-    });
+    return logoImageResponse(
+      c,
+      await getOrganizationLogoByKey(organizationId, key),
+    );
   });
 };

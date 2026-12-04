@@ -3,6 +3,7 @@ import type { Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import type { ZodError } from "zod";
 import type { ServiceErrorCode } from "../../services/errors";
+import { authMdUrl } from "../agent-auth-discovery";
 
 /**
  * The one error shape of `/v2`. Every code has exactly one status. Add a new
@@ -84,6 +85,10 @@ export const errorBodySchema = z
       requestId: z.string().nullable().openapi({
         description: "The X-Request-Id of this call, to quote when asking.",
       }),
+      docUrl: z.string().optional().openapi({
+        description:
+          "A page that says what to do next. On a 401: how an agent gets a credential.",
+      }),
     }),
   })
   .openapi("Error");
@@ -110,14 +115,27 @@ export const idParams = (description: string) =>
 export const requestIdOf = (c: Context): string | null =>
   c.res.headers.get("X-Request-Id");
 
+/** The page an error code points to, when it has one. */
+const docUrlOf = (code: ErrorCode): string | null =>
+  code === "unauthenticated" ? authMdUrl() : null;
+
 export const errorBody = (
   c: Context,
   code: ErrorCode,
   message: string,
   details: ErrorDetail[] = [],
-): ErrorBody => ({
-  error: { code, message, details, requestId: requestIdOf(c) },
-});
+): ErrorBody => {
+  const docUrl = docUrlOf(code);
+  return {
+    error: {
+      code,
+      message,
+      details,
+      requestId: requestIdOf(c),
+      ...(docUrl === null ? {} : { docUrl }),
+    },
+  };
+};
 
 /** Answer `/v2`'s error shape with the code's own status. */
 export const errorResponse = (

@@ -21,7 +21,7 @@
 Put your API keys, LLM keys and connected apps in a vault, then connect an agent to it. The agent keeps calling GitHub, Stripe or OpenAI exactly as it does today, and the OneCLI gateway attaches the right key on the way out. The agent never gets the key itself, so there's nothing for it to print, log or leak.
 
 > [!NOTE]
-> **Are you an agent?** Run `onecli status` to check whether you're connected. If you aren't, run `onecli connect` and show your person the link it prints, or ask them for a vault's connect command.
+> **Are you an agent?** Run `onecli status` to check whether you're connected. If you aren't, run `onecli connect` and show your person the link and code it prints. They approve it, and you're connected.
 
 <p align="center">
   <a href="#the-problem">The problem</a> ·
@@ -87,18 +87,19 @@ Each thing is an item: a connected app, an API key or an LLM key. The value is e
 
 #### 2. Connect an agent
 
-Every vault has one connect command. Run it wherever the agent lives, in Docker or on any Linux machine.
+Paste this prompt into the coding agent you already use, such as Claude Code or Codex, then approve its sign-in in your browser:
 
 > [!TIP]
-> **The connect command.** Make it on the vault's page and copy it then, because it's shown once. On OneCLI Cloud it looks like this:
 >
-> ```bash
-> curl -fsSL https://api.onecli.sh/v1/install/connect | sh -s -- oc_connect_YOUR_VAULT_TOKEN
+> ```text
+> Use curl to read https://onecli.sh/docs/quickstart.md, then follow it to set up OneCLI for me.
 > ```
 >
-> A self-hosted install shows the same command with its own address. It needs `sh` and `curl`, nothing else. Lost it? Make a new one. Agents that are already connected stay connected.
+> Or run `curl -fsSL https://onecli.sh/start | sh` in a terminal. It installs the CLI, signs you in and offers to start a coding agent it finds, with the same prompt.
 
-The place you run it in becomes one named agent with its own credential. The agent shows up on the vault's page, and you can disconnect it whenever you like.
+That agent becomes your manager: it signs in as you and connects your other agents where they run. It never connects itself, so its own settings stay as they are. To connect another agent later, click **Connect an agent** on the vault's page and give the prompt it shows to your manager, or run `onecli connect` where the new agent runs and approve the link and code it prints. The new agent can run in an E2B or Daytona sandbox, in Docker, on a server of your own or on your own computer.
+
+Each place you connect becomes one named agent with its own credential. The agent shows up on the vault's page, and you can disconnect it whenever you like.
 
 #### 3. Leave the agent alone
 
@@ -114,7 +115,7 @@ It keeps making API calls the way it always did. The gateway looks up the vault'
   <img alt="Agents: Claude Code, Codex, Cursor, Hermes, OpenClaw and OpenCode. Apps and keys: GitHub, Gmail, GitLab, Linear, Notion, Stripe, Sentry, HubSpot, Google Drive, Jira, Salesforce, Postgres, OpenAI, Anthropic, Vercel, Datadog, Supabase, PostHog, Google Calendar and more." src="assets/works-with.png" width="100%">
 </p>
 
-- **Agents:** Claude Code, Codex, Cursor, Hermes, OpenClaw, OpenCode, or one you wrote yourself. If it runs in Docker or on Linux, it can connect. On Windows, use WSL.
+- **Agents:** Claude Code, Codex, Cursor, Hermes, OpenClaw, OpenCode, or one you wrote yourself. If it runs in a sandbox, in Docker, on a Linux server or on a Mac, it can connect. On Windows, use WSL.
 - **Connected apps:** GitHub, GitLab, Gmail, Google Drive, Google Calendar, Linear, Notion, Jira, Salesforce, HubSpot, Sentry, Datadog and more, about 75 apps in all. Most of them sign in with OAuth, so there's no key to copy. On a self-hosted install, those need your own OAuth app first, which you add in Settings.
 - **API keys and LLM keys:** Stripe, OpenAI, Anthropic, and anything else that takes a key. Postgres too.
 - **Password managers:** a vault can also fetch keys on demand from [Bitwarden or 1Password](docs/vault-integration.md), so they're never stored in OneCLI.
@@ -133,7 +134,7 @@ It keeps making API calls the way it always did. The gateway looks up the vault'
 
 A vault is a box of items with some agents plugged into it. What an agent can reach comes down to three rules:
 
-- **One agent, one vault.** An agent can use everything in its vault and nothing else. If you run a second vault's connect command in the same place, it refuses. To really move the agent, add `--replace`.
+- **One agent, one vault.** An agent can use everything in its vault and nothing else. If you connect a place that already holds an agent on another vault, it refuses. To really move the agent, connect again with `--replace`.
 - **One item, one vault.** Items aren't shared between vaults. When two vaults need the same key, put a copy in each.
 - **No per-agent rules.** Two agents on the same vault can do exactly the same things. If one of them should have less access, give it a smaller vault.
 
@@ -184,7 +185,7 @@ onecli request stripe
 
 `onecli exec` works on an agent that's already running. To make it permanent, `onecli attach` writes the OneCLI skill and proxy settings into the agent's own config, and they apply from its next start.
 
-The commands come from the [OneCLI CLI](https://github.com/onecli/onecli-cli): `curl -fsSL onecli.sh/cli/install | sh`. There's a [Node.js SDK](https://github.com/onecli/node-sdk) as well.
+The commands come from the [OneCLI CLI](https://github.com/onecli/onecli-cli): `curl -fsSL onecli.sh/cli/install | sh`. There are SDKs for [Node.js](https://github.com/onecli/node-sdk) and [Python](https://github.com/onecli/python-sdk) as well.
 
 <br>
 
@@ -217,7 +218,7 @@ pnpm install
 pnpm run setup
 ```
 
-Setup runs the stack in Docker and prints its address when it finishes: http://localhost:10254 on macOS and Windows, the Docker bridge address (usually http://172.17.0.1:10254) on Linux. Open it, create your account, add an item to a vault and connect an agent.
+Setup runs the stack in Docker and prints its address when it finishes: http://localhost:10254 on macOS and Windows, the Docker bridge address (usually http://172.17.0.1:10254) on Linux. Open it, create your account and paste the prompt the dashboard shows into your coding agent. It includes your install's address.
 
 </td>
 </tr>
@@ -264,7 +265,7 @@ A team needs more than that: other people, vaults they share, single sign-on. Th
 | Part                          | Built with | What it does                                                                                                          |
 | ----------------------------- | ---------- | --------------------------------------------------------------------------------------------------------------------- |
 | [Gateway](apps/gateway)       | Rust       | Sits between your agents and the internet. Checks every request against the vault's permissions and attaches the key. |
-| [API server](apps/api-server) | TypeScript | Vaults, items, agents, permissions and approvals, for the dashboard, the CLI and the SDK.                             |
+| [API server](apps/api-server) | TypeScript | Vaults, items, agents, permissions and approvals, for the dashboard, the CLI and the SDKs.                            |
 | [Dashboard](apps/web)         | Next.js    | Where you create vaults, add items, connect agents and answer approvals.                                              |
 
 <br>

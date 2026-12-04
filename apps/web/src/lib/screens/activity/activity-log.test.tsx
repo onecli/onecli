@@ -1,5 +1,11 @@
 // @vitest-environment jsdom
-import { render, screen, waitFor, within } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useSyncExternalStore } from "react";
@@ -215,7 +221,7 @@ describe("the request log", () => {
       "outline",
     );
     const request = within(table).getByTitle(
-      "GET api.github.com/repos/1 · 200 · 41 ms",
+      "GET api.github.com/repos/1 · 200 · 41ms",
     );
     expect(request).toHaveTextContent("api.github.com");
     expect(within(request).getByText("/repos/1")).toHaveClass("font-mono");
@@ -263,6 +269,9 @@ describe("the request log", () => {
     const { container } = show();
     await screen.findByRole("table");
     expect(container.textContent).not.toContain("LEAK");
+    // Nor do its details.
+    await userEvent.click(screen.getByText("41ms"));
+    expect(await screen.findByRole("dialog")).not.toHaveTextContent("LEAK");
   });
 
   it("says No requests yet when the log is empty", async () => {
@@ -411,6 +420,165 @@ describe("the request log", () => {
   });
 });
 
+/** The value beside a term in the open details. */
+const fact = (dialog: HTMLElement, term: string): HTMLElement => {
+  const value = within(dialog).getByText(term, {
+    selector: "dt",
+  }).nextElementSibling;
+  if (!(value instanceof HTMLElement)) throw new Error(`No value for ${term}`);
+  return value;
+};
+
+describe("a request's details", () => {
+  it("opens from a click on its row: the request as the title, then what happened, by whom, where and when", async () => {
+    activityApi.list.mockResolvedValue(page([row(1)]));
+    show();
+    await screen.findByRole("table");
+    await waitFor(() =>
+      expect(screen.getAllByText("GitHub").length).toBeGreaterThan(0),
+    );
+    await userEvent.click(screen.getByText("41ms"));
+    const dialog = await screen.findByRole("dialog", {
+      name: "GET api.github.com",
+    });
+    expect(within(dialog).getByText("/repos/1")).toHaveClass("font-mono");
+    expect(fact(dialog, "Result")).toHaveTextContent("Allowed");
+    expect(fact(dialog, "Status")).toHaveTextContent("200");
+    expect(
+      within(dialog).getByRole("link", { name: "GitHub" }),
+    ).toHaveAttribute("href", "/o/o1/i/i1");
+    expect(fact(dialog, "Provider")).toHaveTextContent("GitHub");
+    expect(
+      within(dialog).getByRole("link", { name: "Prod bot" }),
+    ).toHaveAttribute("href", "/o/o1/a/a1");
+    await waitFor(() =>
+      expect(
+        within(dialog).getByRole("link", { name: "Engineering" }),
+      ).toHaveAttribute("href", "/o/o1/v/v1?tab=activity"),
+    );
+    expect(fact(dialog, "Latency")).toHaveTextContent("41ms");
+    // To the second, whatever the zone the test runs in: UTC is always one
+    // of its lines.
+    expect(fact(dialog, "Time")).toHaveTextContent("26 Nov 2026, 10:00:00 UTC");
+  });
+
+  it("says what the gateway did, leaves out a fact the row lacks, and never links a removed agent", async () => {
+    activityApi.list.mockResolvedValue(
+      page([
+        row(2, {
+          agentName: null,
+          agentId: "agent_0123456789",
+          host: "internal.example.com:443",
+          path: "",
+          provider: "",
+          status: 403,
+          result: "blocked",
+          itemIds: ["x1"],
+          items: [],
+        }),
+        row(3, { result: null, latencyMs: 77 }),
+      ]),
+    );
+    show();
+    await screen.findByRole("table");
+    await userEvent.click(screen.getByText("41ms"));
+    const blocked = await screen.findByRole("dialog", {
+      name: "GET internal.example.com",
+    });
+    expect(within(blocked).getByText("/")).toBeVisible();
+    expect(
+      within(fact(blocked, "Result")).getByText("Blocked"),
+    ).toHaveAttribute("data-variant", "never");
+    // No item it may name, and a provider that would only repeat the host.
+    expect(within(blocked).queryByText(/^Items?$/)).toBeNull();
+    expect(within(blocked).queryByText("Provider")).toBeNull();
+    expect(within(blocked).queryByText(/x1/)).toBeNull();
+    expect(fact(blocked, "Agent")).toHaveTextContent("Removed agent agent_01…");
+    expect(within(blocked).queryByRole("link", { name: /agent/i })).toBeNull();
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    await userEvent.click(screen.getByText("77ms"));
+    const older = await screen.findByRole("dialog");
+    expect(fact(older, "Result")).toHaveTextContent("Not recorded");
+  });
+
+  it("opens from the keyboard on the endpoint, and gives focus back to it on close", async () => {
+    activityApi.list.mockResolvedValue(
+      page([row(1, { latencyMs: 12 }), row(2)]),
+    );
+    show();
+    await screen.findByRole("table");
+    const endpoint = screen.getByRole("button", {
+      name: "Details of GET api.github.com/repos/2",
+    });
+    expect(endpoint).toHaveAttribute("aria-haspopup", "dialog");
+    endpoint.focus();
+    await userEvent.keyboard("{Enter}");
+    expect(
+      await screen.findByRole("dialog", { name: "GET api.github.com" }),
+    ).toHaveTextContent("/repos/2");
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(endpoint).toHaveFocus();
+
+    // A click elsewhere on the row hands focus back to its endpoint too.
+    await userEvent.click(screen.getByText("12ms"));
+    await screen.findByRole("dialog");
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(
+      screen.getByRole("button", {
+        name: "Details of GET api.github.com/repos/1",
+      }),
+    ).toHaveFocus();
+  });
+
+  it("keeps a click on the row's own link, and a text selection, from opening them", async () => {
+    activityApi.list.mockResolvedValue(page([row(1)]));
+    show();
+    const table = await screen.findByRole("table");
+    const agent = within(table).getByRole("link", { name: "Prod bot" });
+    // The link's own navigation is not under test here.
+    agent.addEventListener("click", (event) => event.preventDefault());
+    await userEvent.click(agent);
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // The click that ends a text selection is the selecting, not a pick.
+    const latency = within(table).getByText("41ms");
+    const range = document.createRange();
+    range.selectNodeContents(latency);
+    window.getSelection()?.removeAllRanges();
+    window.getSelection()?.addRange(range);
+    try {
+      fireEvent.click(latency);
+      expect(screen.queryByRole("dialog")).toBeNull();
+    } finally {
+      window.getSelection()?.removeAllRanges();
+    }
+  });
+
+  it("draws the log's own columns while the first page loads", async () => {
+    activityApi.list.mockReturnValue(new Promise(() => {}));
+    show("?tab=activity", "v1");
+    expect(await screen.findByText("Loading requests")).toBeInTheDocument();
+    const skeleton = screen.getByRole("table", { hidden: true });
+    expect(
+      within(skeleton)
+        .getAllByRole("columnheader", { hidden: true })
+        .map((cell) => cell.textContent),
+    ).toEqual([
+      "Time",
+      "Agent",
+      "Method",
+      "Endpoint",
+      "Provider",
+      "Status",
+      "Latency",
+    ]);
+  });
+});
+
 describe("a vault's Activity tab", () => {
   it("reads this vault's log only, with no Vault filter or column, and keeps ?tab=", async () => {
     activityApi.list.mockResolvedValue(page([row(1)]));
@@ -431,6 +599,13 @@ describe("a vault's Activity tab", () => {
       "Latency",
     ]);
     expect(screen.queryByRole("combobox", { name: "Vault" })).toBeNull();
+    // Its details leave out the vault too, and keep the agent.
+    await userEvent.click(within(table).getByText("41ms"));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).queryByText("Vault", { selector: "dt" })).toBeNull();
+    expect(fact(dialog, "Agent")).toHaveTextContent("Prod bot");
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await userEvent.click(screen.getByRole("combobox", { name: "Result" }));
     await userEvent.click(
       await screen.findByRole("option", { name: "Blocked" }),

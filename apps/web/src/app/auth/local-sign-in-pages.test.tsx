@@ -10,6 +10,7 @@ const state = vi.hoisted(() => ({
   redirects: [] as string[],
   email: true,
 }));
+const AUTH_MD_URL = vi.hoisted(() => "https://onecli.example.test/auth.md");
 
 vi.mock("next/navigation", () => ({
   redirect: (to: string) => {
@@ -38,6 +39,9 @@ vi.mock("@onecli/api/lib/logger", () => {
 vi.mock("@/lib/env", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/env")>()),
   GOOGLE_CLIENT_ID: "google-client",
+}));
+vi.mock("@onecli/api/lib/agent-auth-discovery", () => ({
+  authMdUrl: () => AUTH_MD_URL,
 }));
 vi.mock("./login/_components/login-content", () => ({
   LoginContent: () => null,
@@ -86,6 +90,8 @@ describe("local sign-in pages, local sign-in off", () => {
       localSignIn: false,
       googleConfigured: false,
       emailConfigured: false,
+      // The build's own sign-in links its own auth.md.
+      authMdUrl: null,
     });
   });
 });
@@ -105,6 +111,13 @@ describe("local sign-in pages, local sign-in on", () => {
       localSignIn: true,
       googleConfigured: true,
       emailConfigured: true,
+      authMdUrl: AUTH_MD_URL,
+    });
+  });
+
+  it("sign-up points an agent to this install's own auth.md", async () => {
+    expect(props(await SignupPage(noToken))).toMatchObject({
+      authMdUrl: AUTH_MD_URL,
     });
   });
 });

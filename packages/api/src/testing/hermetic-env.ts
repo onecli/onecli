@@ -127,8 +127,9 @@ export const AMBIENT_HAZARD_VARS: readonly string[] = [
   // Which peers' X-Forwarded-For counts (client-address.ts): an ambient
   // value would change which address a test is counted under.
   "ONECLI_TRUSTED_PROXIES",
-  // Publish plane, read only by the resolver's legacy bind seed and the
-  // ports-mode derivation (public-origins.ts).
+  // Publish plane: the bind address tells client-address.ts whether the api
+  // port is on loopback, and the ports number the resolver's ports-mode
+  // origins (public-origins.ts).
   "ONECLI_BIND_HOST",
   "ONECLI_APP_PORT",
   "ONECLI_API_PORT",

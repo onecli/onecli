@@ -3,6 +3,8 @@
 import { useRef } from "react";
 import {
   History,
+  ImageOff,
+  ImageUp,
   KeyRound,
   MoreHorizontal,
   Pencil,
@@ -24,6 +26,11 @@ export interface VaultRowMenuProps {
    *  not offer it: a personal vault is never renamed or deleted. */
   onRename?: (opener: HTMLElement | null) => void;
   onDelete?: (opener: HTMLElement | null) => void;
+  /** Given, the menu offers "Change image": it opens the file picker, so
+   *  no dialog gives the keyboard back. */
+  onChangeImage?: () => void;
+  /** Given, the menu offers "Remove image": the vault has one. */
+  onRemoveImage?: () => void;
   /** Given, the menu offers "External sources". Left out, it does not:
    *  a list of vaults has no panel to open. */
   onSources?: (opener: HTMLElement | null) => void;
@@ -51,11 +58,21 @@ export const VaultRowMenu = ({
   name,
   onRename,
   onDelete,
+  onChangeImage,
+  onRemoveImage,
   onSources,
   onRecentlyDeleted,
 }: VaultRowMenuProps) => {
   const button = useRef<HTMLButtonElement>(null);
-  if (!onRename && !onDelete && !onSources && !onRecentlyDeleted) return null;
+  if (
+    !onRename &&
+    !onDelete &&
+    !onChangeImage &&
+    !onRemoveImage &&
+    !onSources &&
+    !onRecentlyDeleted
+  )
+    return null;
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -73,6 +90,18 @@ export const VaultRowMenu = ({
           <DropdownMenuItem onSelect={() => onRename(button.current)}>
             <Pencil aria-hidden="true" />
             Rename
+          </DropdownMenuItem>
+        ) : null}
+        {onChangeImage ? (
+          <DropdownMenuItem onSelect={onChangeImage}>
+            <ImageUp aria-hidden="true" />
+            Change image
+          </DropdownMenuItem>
+        ) : null}
+        {onRemoveImage ? (
+          <DropdownMenuItem onSelect={onRemoveImage}>
+            <ImageOff aria-hidden="true" />
+            Remove image
           </DropdownMenuItem>
         ) : null}
         {onSources ? (

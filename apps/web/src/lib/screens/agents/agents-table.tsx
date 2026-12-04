@@ -15,6 +15,7 @@ import {
 import { cn } from "@onecli/ui/lib/utils";
 import { useVaultIntent } from "@/hooks/use-vault-intent";
 import type { ConnectedAgent } from "@/lib/api/v2-agents";
+import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
 import { connectedAgentPath, vaultPath } from "@/lib/navigation";
 import {
   createdByLabel,
@@ -58,9 +59,6 @@ const SHOWN_FROM = {
 } as const;
 
 const SKELETON_ROWS = [0, 1, 2, 3];
-
-const LINK =
-  "focus-visible:ring-ring rounded-sm outline-none hover:underline focus-visible:ring-2";
 
 /**
  * Agents, a row each. Its columns are what `GET /v2/agents` returns. On a
@@ -159,13 +157,17 @@ export const AgentsTable = ({
                     <TableCell className="hidden max-w-44 sm:table-cell">
                       <Link
                         href={vaultPath(orgId, agent.vault.id, "agents")}
-                        className={cn(LINK, "flex min-w-0 items-center gap-2")}
+                        className={cn(
+                          TEXT_LINK_CLASS,
+                          "flex min-w-0 items-center gap-2",
+                        )}
                         title={agent.vault.name}
                         {...intent(agent.vault.id)}
                       >
                         <VaultTile
                           name={agent.vault.name}
                           personal={agent.vault.personal}
+                          logoUrl={agent.vault.logoUrl}
                           size="sm"
                         />
                         <span className="truncate">{agent.vault.name}</span>

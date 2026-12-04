@@ -164,6 +164,7 @@ export const ItemScreen = ({ orgId, itemId }: ItemScreenProps) => {
         serviceName={serviceName}
         vaultName={vaultName}
         vaultPersonal={vault.data?.personal ?? false}
+        vaultLogoUrl={vault.data?.logoUrl ?? null}
         vaultHref={vaultHref}
         {...(it.kind === "app"
           ? {}

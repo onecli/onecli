@@ -10,9 +10,8 @@
  *
  * `APP_URL` / `NEXT_PUBLIC_APP_URL` are permanent read-aliases; `API_URL` /
  * `GATEWAY_API_URL` are advanced per-origin overrides (split-host installs and
- * managed deployments). Nothing on the publish plane (`ONECLI_BIND_HOST`,
- * ports) feeds a URL — except the warned legacy bind seed kept for one release
- * so compose-pull upgraders keep their pre-refactor behavior.
+ * managed deployments). Nothing on the publish plane (`ONECLI_BIND_HOST`)
+ * feeds a URL: the ports only number the derived origins.
  *
  * Design rules this module must not break:
  *
@@ -87,7 +86,6 @@ export interface PublicOriginsEnvBag {
   nextPublicApiUrl?: string;
   gatewayApiUrl?: string;
   nextPublicGatewayApiUrl?: string;
-  bindHost?: string;
   appPort?: string;
   apiPort?: string;
   gatewayPort?: string;
@@ -99,12 +97,7 @@ export interface PublicOriginsEnvBag {
 
 export type OriginsMode = "ports" | "proxy";
 
-export type OriginSource =
-  | "set"
-  | "alias"
-  | "legacy-bind"
-  | "derived"
-  | "default";
+export type OriginSource = "set" | "alias" | "derived" | "default";
 
 export interface ResolvedOriginSource {
   source: OriginSource;
@@ -138,7 +131,7 @@ export interface ResolvedPublicOrigins {
    */
   agentGateway: { scheme: AgentProxyScheme; address: string };
   /**
-   * Whether ANY head answered (canonical, alias, or legacy bind seed) — the
+   * Whether ANY head answered (canonical or alias) — the
    * configured-vs-defaulted seam `configuredAppUrl()` exposes. When false,
    * callers may fall back to the request's own origin.
    */
@@ -181,28 +174,20 @@ const stripTrailingSlashes = (value: string) => value.replace(/\/+$/, "");
 const parseOrigin = (origin: string) =>
   /^(https?):\/\/(\[[^\]]+\]|[^:/]+)(?::(\d{1,5}))?$/.exec(origin);
 
-const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 const WILDCARD_HOSTS = new Set(["0.0.0.0", "::", "[::]"]);
 
 /*
  * ── Legacy compatibility ledger ─────────────────────────────────────────
  * Two classes of old-name support exist. Every class-(A) site carries the
- * grep-able marker "LEGACY(next-major)"; scripts/legacy-marker.test.mjs
- * enforces that the marker appears in exactly the ledgered files, so the
- * next-major cleanup is one grep away and cannot silently grow.
+ * grep-able marker that scripts/legacy-marker.test.mjs defines (LEGACY, then
+ * next-major in brackets); the test enforces that the marker appears in
+ * exactly the ledgered files, so the next-major cleanup is one grep away
+ * and cannot silently grow.
  *
- * (A) DELETE AT THE NEXT MAJOR:
- *   - legacyBindSeed() below (the TS resolver's warned bind seed)
- *   - apps/gateway/crates/context/src/lib.rs — seedable_bind_host + the
- *     LegacyBind arm and its main.rs warning
- *   - scripts/install.sh — bind_seeds_url + the display-derivation branch
- *   - docker/docker-compose.yml — the ONECLI_BIND_HOST environment rows
- *     (they exist only to feed the seed; the `ports:` publish lines stay)
- *   - apps/web/next.config.js — the API_DOMAIN/GATEWAY_API_DOMAIN build
- *     fallback, plus turbo.json's "API_DOMAIN"/"GATEWAY_API_DOMAIN" rows
- *     (JSON, no marker possible — listed here instead)
- *   - the hosted deployment's duplicate legacy GATEWAY_BASE_URL row
- *     (droppable once the resolver image is deployed everywhere)
+ * (A) DELETE AT THE NEXT MAJOR: none today. The 3.x line removed the last
+ *     set (the ONECLI_BIND_HOST URL seed, the API_DOMAIN build fallback,
+ *     and the hosted duplicate GATEWAY_BASE_URL row). A new shim joins
+ *     here and in the test's list, with its marker at every site.
  *
  * (B) PERMANENT ALIASES — never delete (each costs one chain head, and
  *     removing them breaks existing deployments and field .env files):
@@ -212,35 +197,6 @@ const WILDCARD_HOSTS = new Set(["0.0.0.0", "::", "[::]"]);
  *     and routes/migrate-nanoclaw.ts's `ONECLI_URL=` file format (frozen
  *     field contract).
  */
-
-/**
- * LEGACY(next-major): the warned bind seed. A non-loopback, non-wildcard
- * ONECLI_BIND_HOST used to seed the compose URL defaults; preserving it for
- * one release keeps compose-pull upgraders on their pre-refactor addresses.
- * Deleting this function (and the ledgered siblings above) is the whole
- * next-major cleanup on the TS side.
- */
-const legacyBindSeed = (
-  bindHost: string | undefined,
-  appPort: number,
-): { url: string; warning: string } | undefined => {
-  const bind = firstConfigured(bindHost);
-  if (!bind || LOOPBACK_HOSTS.has(bind) || WILDCARD_HOSTS.has(bind)) {
-    return undefined;
-  }
-  const url = `http://${hostForUrl(bind)}:${appPort}`;
-  return {
-    url,
-    warning:
-      `ONECLI_BIND_HOST=${bind} is seeding the public URL (deprecated, ` +
-      "removed next major). Pin it: add " +
-      `ONECLI_EXTERNAL_URL=${url} to the .env beside docker-compose.yml.`,
-  };
-};
-
-/** Bracket a bare IPv6 literal so it can carry a port. */
-const hostForUrl = (host: string) =>
-  host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
 
 /**
  * Strict validation for the NEW names only. Legacy `APP_URL`-family values
@@ -352,16 +308,9 @@ export const resolvePublicOrigins = (
     external = stripTrailingSlashes(alias);
     externalSource = { source: "alias", envVar: aliasVar };
   } else {
-    const seeded = legacyBindSeed(env.bindHost, appPort);
-    if (seeded) {
-      external = seeded.url;
-      externalSource = { source: "legacy-bind", envVar: "ONECLI_BIND_HOST" };
-      warnings.push(seeded.warning);
-    } else {
-      external = `http://localhost:${appPort}`;
-      externalSource = { source: "default" };
-      externalConfigured = false;
-    }
+    external = `http://localhost:${appPort}`;
+    externalSource = { source: "default" };
+    externalConfigured = false;
   }
 
   const mode: OriginsMode = external.startsWith("https://") ? "proxy" : "ports";
@@ -369,15 +318,13 @@ export const resolvePublicOrigins = (
 
   // ── api / gateway ─────────────────────────────────────────────────────
   //
-  // Derivation from `external` applies only to the CANONICAL var (whose
-  // documented contract is "http means ports, https means a proxy") and the
-  // legacy bind seed (which replaced a compose default that seeded all three
-  // URLs). A bare legacy `APP_URL` never feeds the api/gateway origins: its
+  // Derivation from `external` applies only to the CANONICAL var, whose
+  // documented contract is "http means ports, https means a proxy". A bare
+  // legacy `APP_URL` never feeds the api/gateway origins: its
   // frozen contract names the dashboard only — in a split deployment that
   // host serves no `/v1`, and existing installs rely on the header-origin
   // fallback that a derived answer would silently disable.
-  const deriveFromExternal =
-    externalSource.source === "set" || externalSource.source === "legacy-bind";
+  const deriveFromExternal = externalSource.source === "set";
 
   // One rule for both service origins: override wins verbatim, else derive
   // from the external URL per mode, else the localhost default.
@@ -604,8 +551,6 @@ const sourceTag = ({ source, envVar }: ResolvedOriginSource) => {
       return `(set: ${envVar})`;
     case "alias":
       return `(alias: ${envVar})`;
-    case "legacy-bind":
-      return "(legacy bind seed)";
     case "derived":
       return "(derived)";
     case "default":
@@ -639,7 +584,6 @@ const readEnvBag = (): PublicOriginsEnvBag => ({
   nextPublicApiUrl: process.env.NEXT_PUBLIC_API_URL,
   gatewayApiUrl: process.env.GATEWAY_API_URL,
   nextPublicGatewayApiUrl: process.env.NEXT_PUBLIC_GATEWAY_API_URL,
-  bindHost: process.env.ONECLI_BIND_HOST,
   appPort: process.env.ONECLI_APP_PORT,
   apiPort: process.env.ONECLI_API_PORT,
   gatewayPort: process.env.ONECLI_GATEWAY_PORT,
@@ -679,9 +623,7 @@ export const agentGatewayFromEnv = (): {
  * they configured none.
  *
  * `undefined` is the whole point: it is what lets a call site say "…and if
- * nothing was configured, use the request origin instead". The legacy bind
- * seed counts as configured — it replaced a compose-seeded `APP_URL` that was
- * configured too.
+ * nothing was configured, use the request origin instead".
  */
 export const configuredAppUrl = (): string | undefined => {
   const resolved = resolveOriginsFromEnv();

@@ -1,7 +1,7 @@
 "use client";
 
 import type { Named, Usage } from "@/lib/api/v2-usage";
-import { resultWords } from "@/lib/screens/activity/activity-words";
+import { agentWords, resultWords } from "@/lib/screens/activity/activity-words";
 import {
   activityHref,
   usageSpan,
@@ -24,7 +24,6 @@ export interface UsageBodyProps {
   /** The counts are the last filter's, and new ones are loading. */
   stale: boolean;
   vaults: Named[] | undefined;
-  agents: Named[] | undefined;
 }
 
 type Result = Usage["byResult"][number]["result"];
@@ -62,7 +61,6 @@ export const UsageBody = ({
   scope,
   stale,
   vaults,
-  agents,
 }: UsageBodyProps) => {
   const span = usageSpan(usage.byDay);
   const log = (filters: ActivityLinkFilters) =>
@@ -103,9 +101,11 @@ export const UsageBody = ({
           title="By agent"
           total={usage.total}
           empty="No agent has made a request."
-          rows={usage.byAgent.map(({ agentId, count }) => ({
+          rows={usage.byAgent.map(({ agentId, agentName, count }) => ({
             key: agentId,
-            label: nameOf(agents, agentId),
+            // The Activity log's words, and quieter, as there.
+            label: agentWords({ agentId, agentName }),
+            quiet: agentName === null,
             count,
             href: log({ agent: agentId }),
           }))}

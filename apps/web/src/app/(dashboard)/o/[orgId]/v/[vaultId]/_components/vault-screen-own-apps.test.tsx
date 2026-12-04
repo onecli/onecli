@@ -83,6 +83,7 @@ const VAULT: Vault = {
   createdAt: "2026-11-01T10:00:00.000Z",
   members: [],
   memberCount: 0,
+  logoUrl: null,
 };
 
 const app = (id: string, name: string, over: Partial<App> = {}): App => ({

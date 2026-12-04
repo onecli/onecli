@@ -234,6 +234,28 @@ describe("self-hosted sign-up screen", () => {
     expect(screen.queryByRole("link", { name: "Log in" })).toBeNull();
   });
 
+  it("points an agent to this install's own auth.md, except on a purposed screen", () => {
+    const authMdUrl = "https://onecli.example.test/auth.md";
+    renderScreen({ authMdUrl });
+    expect(
+      screen.getByRole("link", { name: "auth.md" }).getAttribute("href"),
+    ).toBe(authMdUrl);
+
+    // The first account too: an agent setting an install up for its person
+    // lands here first.
+    cleanup();
+    renderScreen({ authMdUrl, firstAccount: true });
+    expect(screen.getByRole("link", { name: "auth.md" })).toBeTruthy();
+
+    cleanup();
+    renderScreen({ authMdUrl, purpose: { title: "Finish setting up" } });
+    expect(screen.queryByText(/Are you an AI agent\?/)).toBeNull();
+
+    cleanup();
+    renderScreen();
+    expect(screen.queryByText(/Are you an AI agent\?/)).toBeNull();
+  });
+
   it("a purpose that asks for it sends a Google signup back to this URL", async () => {
     window.history.replaceState(null, "", "/auth/signup?x=1");
     try {

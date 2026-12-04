@@ -1,30 +1,33 @@
 "use client";
 
+import { useRef, useState } from "react";
 import Link from "next/link";
-import { Badge } from "@onecli/ui/components/badge";
-import { Skeleton } from "@onecli/ui/components/skeleton";
 import {
   Table,
   TableBody,
   TableCell,
-  TableHead,
-  TableHeader,
   TableRow,
 } from "@onecli/ui/components/table";
-import { formatRelative } from "@onecli/api/lib/format";
 import { appById, useApps } from "@/hooks/use-apps";
 import type { ActivityRow } from "@/lib/api/v2-activity";
-import { AppMark } from "@/lib/components/app-mark";
+import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
 import { connectedAgentPath, vaultPath } from "@/lib/navigation";
+import { ActivityDetailDialog } from "./activity-detail-dialog";
+import { ActivityTableHeader } from "./activity-table-header";
+import { ActivityTableSkeleton } from "./activity-table-skeleton";
 import {
   agentWords,
   bareHost,
   providerWords,
-  RESULT_WORDS,
   requestWords,
   shortId,
-  statusTone,
+  steppedIn,
 } from "./activity-words";
+import { MethodBadge } from "./method-badge";
+import { OutcomeBadge } from "./outcome-badge";
+import { ProviderName } from "./provider-name";
+import { StatusCode } from "./status-code";
+import { TimeCell } from "./time-cell";
 
 export interface ActivityTableProps {
   orgId: string;
@@ -40,34 +43,24 @@ export interface ActivityTableProps {
   showAgent?: boolean;
 }
 
-const SKELETON_ROWS = [0, 1, 2, 3, 4];
+/** The button in each row that opens its details. */
+const DETAILS_BUTTON = "button[aria-haspopup=dialog]";
 
-const LINK =
-  "focus-visible:ring-ring rounded-sm outline-none hover:underline focus-visible:ring-2";
-
-/** The colour of a status number: 2xx quiet, 4xx plain, 5xx red. */
-const STATUS_CLASS = {
-  ok: "text-muted-foreground",
-  client: "text-foreground",
-  server: "text-destructive",
-  other: "text-muted-foreground",
-} as const;
-
-/** The badge for a request the gateway did not simply pass: blocked by a
- *  rule, held for approval, or rate limited. An allowed or older row has
- *  none. */
-const OUTCOME_BADGE = {
-  blocked: "never",
-  approval: "ask",
-  rate_limited: "ask",
-} as const;
+/** A click anywhere on a row opens its details, except on one of its own
+ *  links or buttons, and except the click that ends a text selection (a
+ *  path being copied). */
+const opensDetails = (event: React.MouseEvent): boolean =>
+  !(event.target instanceof Element && event.target.closest("a,button")) &&
+  (window.getSelection()?.isCollapsed ?? true);
 
 /**
- * The request log, as the old one read: Time ("2h ago"), Agent, Method
- * (an outlined mono badge), Endpoint (host, then path in mono), Provider
- * (the app's icon and name), Status (the HTTP number, with the outcome
- * when the gateway blocked, held or rate limited the request) and Latency. The
- * route answers no header value and no body, and this draws none.
+ * The request log, as the old one read: Time ("2h ago", the exact time on
+ * hover), Agent, Method (an outlined mono badge), Endpoint (host, then path
+ * in mono), Provider (the app's icon and name), Status (the HTTP number,
+ * with the outcome when the gateway blocked, held or rate limited the
+ * request) and Latency. A row opens its details: the endpoint is the
+ * button, for the keyboard, and a click anywhere else on the row does the
+ * same. The route answers no header value and no body, and this draws none.
  */
 export const ActivityTable = ({
   orgId,
@@ -78,148 +71,157 @@ export const ActivityTable = ({
   showAgent = true,
 }: ActivityTableProps) => {
   const apps = useApps();
-  const columns = 6 + (showVault ? 1 : 0) + (showAgent ? 1 : 0);
+  // The request whose details are shown. It stays when they close, so the
+  // dialog fades out with its content.
+  const [details, setDetails] = useState<{
+    row: ActivityRow;
+    open: boolean;
+  } | null>(null);
+  // The row's details button: the keyboard goes back to it on close, even
+  // when a click elsewhere on the row (or Safari's click on a button,
+  // which does not focus it) opened them.
+  const opener = useRef<HTMLElement | null>(null);
+  const openDetails = (row: ActivityRow, from: HTMLElement | null) => {
+    opener.current = from;
+    setDetails({ row, open: true });
+  };
+  const returnFocus = (event: Event) => {
+    if (!opener.current?.isConnected) return;
+    event.preventDefault();
+    opener.current.focus();
+  };
+
+  if (rows === undefined)
+    return (
+      <div aria-busy="true">
+        <ActivityTableSkeleton showVault={showVault} showAgent={showAgent} />
+        <span className="sr-only">Loading requests</span>
+      </div>
+    );
+
   return (
     <div
       className="bg-card overflow-hidden rounded-lg border"
-      aria-busy={rows === undefined || stale}
+      aria-busy={stale}
     >
       <Table>
-        <TableHeader>
-          <TableRow className="hover:bg-transparent">
-            <TableHead className="w-24">Time</TableHead>
-            {showAgent ? <TableHead className="w-56">Agent</TableHead> : null}
-            {showVault ? (
-              <TableHead className="hidden w-36 xl:table-cell">Vault</TableHead>
-            ) : null}
-            <TableHead className="w-20">Method</TableHead>
-            <TableHead className="w-72">Endpoint</TableHead>
-            {/* The slack lives here, after the endpoint, never between them. */}
-            <TableHead>Provider</TableHead>
-            <TableHead className="w-20">Status</TableHead>
-            <TableHead className="w-24 text-right">Latency</TableHead>
-          </TableRow>
-        </TableHeader>
+        <ActivityTableHeader showVault={showVault} showAgent={showAgent} />
         <TableBody>
-          {rows === undefined
-            ? SKELETON_ROWS.map((row) => (
-                <TableRow key={row}>
-                  <TableCell colSpan={columns}>
-                    <Skeleton className="h-5 w-full" />
-                  </TableCell>
-                </TableRow>
-              ))
-            : rows.map((row) => {
-                const app = appById(apps.data, row.provider);
-                const provider = providerWords(row, app);
-                return (
-                  <TableRow key={row.id}>
-                    <TableCell className="whitespace-nowrap">
-                      <time
-                        dateTime={row.createdAt}
-                        title={new Date(row.createdAt).toLocaleString()}
-                        className="text-muted-foreground text-xs tabular-nums"
-                      >
-                        {formatRelative(row.createdAt)}
-                      </time>
-                    </TableCell>
-                    {showAgent ? (
-                      <TableCell className="w-40 max-w-40 truncate text-sm">
-                        {row.agentName === null ? (
-                          <span
-                            className="text-muted-foreground font-mono text-xs"
-                            title={agentWords(row)}
-                          >
-                            {agentWords(row)}
-                          </span>
-                        ) : (
-                          <Link
-                            href={connectedAgentPath(orgId, row.agentId)}
-                            className={LINK}
-                            title={row.agentName}
-                          >
-                            {row.agentName}
-                          </Link>
-                        )}
-                      </TableCell>
-                    ) : null}
-                    {showVault ? (
-                      <TableCell className="hidden w-36 max-w-36 truncate text-sm xl:table-cell">
-                        <Link
-                          href={vaultPath(orgId, row.vaultId, "activity")}
-                          className={LINK}
-                        >
-                          {vaultNames.get(row.vaultId) ?? shortId(row.vaultId)}
-                        </Link>
-                      </TableCell>
-                    ) : null}
-                    <TableCell>
-                      <Badge
-                        variant="outline"
-                        className="font-mono text-xs font-semibold"
-                      >
-                        {row.method}
-                      </Badge>
-                    </TableCell>
-                    <TableCell>
-                      <div
-                        className="min-w-0"
-                        title={`${requestWords(row)} · ${row.status} · ${row.latencyMs} ms`}
-                      >
-                        <div className="truncate text-base font-medium">
-                          {bareHost(row.host)}
-                        </div>
-                        <div className="text-muted-foreground truncate font-mono text-xs">
-                          {row.path || "/"}
-                        </div>
-                      </div>
-                    </TableCell>
-                    <TableCell className="w-48 min-w-48">
+          {rows.map((row) => {
+            const host = bareHost(row.host);
+            return (
+              <TableRow
+                key={row.id}
+                className="cursor-pointer"
+                onClick={(event) => {
+                  if (opensDetails(event))
+                    openDetails(
+                      row,
+                      event.currentTarget.querySelector(DETAILS_BUTTON),
+                    );
+                }}
+              >
+                <TableCell className="whitespace-nowrap">
+                  <TimeCell iso={row.createdAt} />
+                </TableCell>
+                {showAgent ? (
+                  <TableCell className="max-w-36 truncate text-sm">
+                    {row.agentName === null ? (
                       <span
-                        className="flex min-w-0 items-center gap-1.5"
-                        title={provider.name}
+                        className="text-muted-foreground font-mono text-xs"
+                        title={agentWords(row)}
                       >
-                        {provider.icon ? (
-                          <span aria-hidden="true" className="flex shrink-0">
-                            <AppMark
-                              icon={provider.icon}
-                              darkIcon={provider.darkIcon}
-                              size={14}
-                            />
-                          </span>
-                        ) : null}
-                        <span className="truncate text-sm">
-                          {provider.name}
-                        </span>
+                        {agentWords(row)}
                       </span>
-                    </TableCell>
-                    <TableCell className="whitespace-nowrap">
-                      <span className="flex items-center gap-1.5">
-                        <span
-                          className={`font-mono text-xs font-medium tabular-nums ${STATUS_CLASS[statusTone(row.status)]}`}
-                        >
-                          {row.status}
-                        </span>
-                        {row.result && row.result !== "allowed" ? (
-                          <Badge variant={OUTCOME_BADGE[row.result]}>
-                            {RESULT_WORDS[row.result]}
-                          </Badge>
-                        ) : null}
-                      </span>
-                    </TableCell>
-                    <TableCell className="text-right">
-                      <span className="text-muted-foreground font-mono text-xs tabular-nums">
-                        {row.latencyMs}ms
-                      </span>
-                    </TableCell>
-                  </TableRow>
-                );
-              })}
+                    ) : (
+                      <Link
+                        href={connectedAgentPath(orgId, row.agentId)}
+                        className={TEXT_LINK_CLASS}
+                        title={row.agentName}
+                      >
+                        {row.agentName}
+                      </Link>
+                    )}
+                  </TableCell>
+                ) : null}
+                {showVault ? (
+                  <TableCell className="hidden max-w-28 truncate text-sm xl:table-cell">
+                    <Link
+                      href={vaultPath(orgId, row.vaultId, "activity")}
+                      className={TEXT_LINK_CLASS}
+                    >
+                      {vaultNames.get(row.vaultId) ?? shortId(row.vaultId)}
+                    </Link>
+                  </TableCell>
+                ) : null}
+                <TableCell>
+                  <MethodBadge method={row.method} />
+                </TableCell>
+                {/* No width of its own (the header gives it the slack), so a
+                    long host or path is cut short here. */}
+                <TableCell className="max-w-0">
+                  <button
+                    type="button"
+                    aria-haspopup="dialog"
+                    aria-label={`Details of ${row.method} ${host}${row.path || "/"}`}
+                    title={`${requestWords(row)} · ${row.status} · ${row.latencyMs}ms`}
+                    className="focus-visible:ring-ring block w-full min-w-0 cursor-pointer rounded-sm text-left outline-none focus-visible:ring-2"
+                    onClick={(event) => openDetails(row, event.currentTarget)}
+                  >
+                    <span
+                      className="block truncate text-base font-medium"
+                      translate="no"
+                    >
+                      {host}
+                    </span>
+                    <span
+                      className="text-muted-foreground block truncate font-mono text-xs"
+                      translate="no"
+                    >
+                      {row.path || "/"}
+                    </span>
+                  </button>
+                </TableCell>
+                <TableCell className="max-w-40">
+                  <ProviderName
+                    provider={providerWords(
+                      row,
+                      appById(apps.data, row.provider),
+                    )}
+                  />
+                </TableCell>
+                <TableCell className="whitespace-nowrap">
+                  <span className="flex items-center gap-1.5">
+                    <StatusCode status={row.status} />
+                    {steppedIn(row.result) ? (
+                      <OutcomeBadge result={row.result} />
+                    ) : null}
+                  </span>
+                </TableCell>
+                <TableCell className="text-right">
+                  <span className="text-muted-foreground font-mono text-xs tabular-nums">
+                    {row.latencyMs}ms
+                  </span>
+                </TableCell>
+              </TableRow>
+            );
+          })}
         </TableBody>
       </Table>
-      {rows === undefined ? (
-        <span className="sr-only">Loading requests</span>
-      ) : null}
+      <ActivityDetailDialog
+        orgId={orgId}
+        row={details?.row ?? null}
+        open={details?.open ?? false}
+        onOpenChange={(open) =>
+          setDetails((shown) => (shown ? { ...shown, open } : null))
+        }
+        onCloseAutoFocus={returnFocus}
+        vaultName={
+          details ? (vaultNames.get(details.row.vaultId) ?? null) : null
+        }
+        showVault={showVault}
+        showAgent={showAgent}
+      />
     </div>
   );
 };

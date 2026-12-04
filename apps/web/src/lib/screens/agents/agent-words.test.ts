@@ -32,16 +32,36 @@ describe("agent words", () => {
 
   it("labels how a person created the agent, without confusing provider and identity", () => {
     expect(
-      createdByLabel({ via: "key", person: "Jonathan", keyName: "Manager" }),
-    ).toBe("Jonathan, with an API key");
+      createdByLabel({
+        via: "key",
+        person: "Jane",
+        keyName: "Manager",
+        yourKey: null,
+      }),
+    ).toBe("Jane, with an API key");
     expect(
-      createdByLabel({ via: "connect", person: "Jonathan", keyName: null }),
-    ).toBe("Jonathan, with a connect command");
+      createdByLabel({
+        via: "connect",
+        person: "Jane",
+        keyName: null,
+        yourKey: null,
+      }),
+    ).toBe("Jane, with a connect command");
     expect(
-      createdByLabel({ via: "signup", person: "Jonathan", keyName: null }),
-    ).toBe("Jonathan, approved in the browser");
+      createdByLabel({
+        via: "signup",
+        person: "Jane",
+        keyName: null,
+        yourKey: null,
+      }),
+    ).toBe("Jane, approved in the browser");
     expect(
-      createdByLabel({ via: "session", person: null, keyName: null }),
+      createdByLabel({
+        via: "session",
+        person: null,
+        keyName: null,
+        yourKey: null,
+      }),
     ).toBe("In the dashboard");
     expect(createdByLabel(null)).toBe("Not known");
   });

@@ -358,8 +358,13 @@ describe.skipIf(!PROOF_URL)(
         .parse((await (await get("/agents")).json()).data);
       expect(page.every((a) => a.vault.id === a.vaultId)).toBe(true);
       expect(Object.fromEntries(page.map((a) => [a.id, a.vault]))).toEqual({
-        [AGENT]: { id: VAULT, name: VAULT, personal: true },
-        [SLUG_AGENT]: { id: SLUG_VAULT, name: "by-its-slug", personal: false },
+        [AGENT]: { id: VAULT, name: VAULT, personal: true, logoUrl: null },
+        [SLUG_AGENT]: {
+          id: SLUG_VAULT,
+          name: "by-its-slug",
+          personal: false,
+          logoUrl: null,
+        },
       });
 
       // One agent's own read names its vault the same way.
@@ -370,6 +375,7 @@ describe.skipIf(!PROOF_URL)(
         id: SLUG_VAULT,
         name: "by-its-slug",
         personal: false,
+        logoUrl: null,
       });
 
       // The other organization sees its own agent only, on its own vault.

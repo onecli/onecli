@@ -20,7 +20,7 @@ Credentials never hit disk or the database. Bitwarden is a fallback: the vault's
 ## Prerequisites
 
 - OneCLI running, hosted or self-hosted
-- An agent connected to the vault (its connect command, on the vault's page)
+- An agent connected to the vault (**Connect an agent**, on the vault's page)
 - [Bitwarden Agent Access CLI](https://github.com/bitwarden/agent-access/releases) (`aac`) installed
 - A Bitwarden account with credentials stored as login items (the password field is used for injection)
 

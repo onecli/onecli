@@ -13,6 +13,7 @@ const vault = (id: string, personal = false): Vault => ({
   createdAt: "2026-11-01T10:00:00.000Z",
   members: [],
   memberCount: 0,
+  logoUrl: null,
 });
 
 /** `n` shared vaults, v1 to vn, oldest first as the API lists them. */

@@ -63,15 +63,15 @@ const pathRegexInjectionSchema = z
   })
   .strict();
 
-export const injectionConfigSchema = z
-  .union([
-    headerInjectionSchema,
-    paramInjectionSchema,
-    pathTemplateInjectionSchema,
-    pathRegexInjectionSchema,
-  ])
-  .nullable()
-  .optional();
+/** How the gateway puts a key into a call: exactly one of the four forms. */
+export const injectionFormsSchema = z.union([
+  headerInjectionSchema,
+  paramInjectionSchema,
+  pathTemplateInjectionSchema,
+  pathRegexInjectionSchema,
+]);
+
+export const injectionConfigSchema = injectionFormsSchema.nullable().optional();
 
 export type HeaderInjectionConfig = z.infer<typeof headerInjectionSchema>;
 export type ParamInjectionConfig = z.infer<typeof paramInjectionSchema>;

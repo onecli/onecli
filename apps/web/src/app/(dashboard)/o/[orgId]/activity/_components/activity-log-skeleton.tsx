@@ -1,10 +1,11 @@
 import { Skeleton } from "@onecli/ui/components/skeleton";
-import { TableSkeleton } from "@/lib/screens/skeletons/table-skeleton";
+import { ActivityTableSkeleton } from "@/lib/screens/activity/activity-table-skeleton";
 import { UsageNavSkeleton } from "@/lib/screens/usage/usage-nav-skeleton";
 
 /**
  * Usage's Activity log while it loads, under the page's title: Dashboard
- * | Activity with the four filters, then the requests.
+ * | Activity with the four filters, then the requests, drawn as the log
+ * draws its own first load.
  */
 export const ActivityLogSkeleton = () => (
   <div aria-busy="true" className="flex flex-col gap-4">
@@ -18,6 +19,6 @@ export const ActivityLogSkeleton = () => (
         <Skeleton className="h-9 w-40 rounded-md" />
       </div>
     </div>
-    <TableSkeleton rows={8} />
+    <ActivityTableSkeleton />
   </div>
 );

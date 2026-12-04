@@ -2,21 +2,18 @@
 
 import { WaitingForAgent } from "@/lib/screens/agents/waiting-for-agent";
 import { ConnectStep } from "@/lib/screens/onboarding/connect-step";
-import {
-  PASTE_INTO_YOUR_AGENT,
-  SignInCardLayout,
-  type YourAgentPlace,
-} from "./sign-in-card-layout";
+import { CopyPromptIcon } from "./copy-prompt-icon";
+import { PROMPT_BOX_LABEL, SignInCardLayout } from "./sign-in-card-layout";
 
-/** Sign in your agent: the prompt to paste, the three steps, and the wait
- *  for the sign-in, which the page's own check ends. */
-export const SignInCard = ({ place }: { place: YourAgentPlace }) => (
+/** Sign in, while it waits for the person's agent: the prompt to copy, and
+ *  a status line that turns into the agent's line once it signs in. */
+export const SignInCard = () => (
   <SignInCardLayout
-    place={place}
-    prompt={<ConnectStep label={PASTE_INTO_YOUR_AGENT} />}
+    prompt={<ConnectStep label={PROMPT_BOX_LABEL} />}
+    copyAction={<CopyPromptIcon />}
     footer={
       <p role="status" className="flex items-center gap-2 text-[13px]">
-        <WaitingForAgent>Waiting for your agent to sign in.</WaitingForAgent>
+        <WaitingForAgent>Waiting for you to sign in.</WaitingForAgent>
       </p>
     }
   />

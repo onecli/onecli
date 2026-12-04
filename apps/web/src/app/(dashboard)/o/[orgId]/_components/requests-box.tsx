@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useUsage } from "@/hooks/use-v2-activity";
+import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
 import { screenPath } from "@/lib/navigation";
 import { activityHref, usageSpan } from "@/lib/screens/activity/log-href";
 import { requestIdOf } from "@/lib/screens/refusals";
@@ -38,10 +39,7 @@ export const RequestsBox = ({ orgId }: RequestsBoxProps) => {
       title="Requests"
       aside={
         usage.data && usage.data.total > 0 ? (
-          <Link
-            href={screenPath(orgId, "usage")}
-            className="focus-visible:ring-ring rounded-sm outline-none hover:underline focus-visible:ring-2"
-          >
+          <Link href={screenPath(orgId, "usage")} className={TEXT_LINK_CLASS}>
             Last {OVERVIEW_DAYS} days
           </Link>
         ) : (

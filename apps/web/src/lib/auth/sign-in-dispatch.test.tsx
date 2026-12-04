@@ -25,7 +25,11 @@ vi.mock("next/dynamic", () => ({
 import { AuthProviderImpl } from "./auth-provider";
 import { LoginContent } from "./login-content";
 
-const loginProps = { googleConfigured: false, emailConfigured: false };
+const loginProps = {
+  googleConfigured: false,
+  emailConfigured: false,
+  authMdUrl: null,
+};
 
 afterEach(cleanup);
 

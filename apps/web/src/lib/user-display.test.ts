@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { getInitials } from "./user-display";
+import { firstName, getInitials } from "./user-display";
 
 describe("getInitials", () => {
   it("takes the first letters of two words, else two of one word", () => {
@@ -17,5 +17,24 @@ describe("getInitials", () => {
   it("falls back to ?", () => {
     expect(getInitials(null, null)).toBe("?");
     expect(getInitials("", "")).toBe("?");
+  });
+});
+
+describe("firstName", () => {
+  it("is the first word of the name, else of the email's local part", () => {
+    expect(firstName("Dana Cohen", "d@x.test")).toBe("Dana");
+    expect(firstName("  Avi  ", "a@x.test")).toBe("Avi");
+    expect(firstName(null, "sam@acme.example")).toBe("sam");
+    expect(firstName("   ", "sam@acme.example")).toBe("sam");
+  });
+
+  it("reads a name that is an email as the email", () => {
+    expect(firstName("sam@acme.example", null)).toBe("sam");
+  });
+
+  it("is null with neither", () => {
+    expect(firstName(null, null)).toBeNull();
+    expect(firstName("", "")).toBeNull();
+    expect(firstName(undefined, undefined)).toBeNull();
   });
 });
