@@ -82,7 +82,7 @@ To use this with Anthropic, store your API key as the password in a Bitwarden lo
 
 Setup: in the vault's **...** menu choose **External sources**, click **Connect** on **1Password** and paste a Service Account token. Keys that reference 1Password items are created through the API: `POST /v1/secrets` with `valueSource: "onepassword"` and an `opRef`, for the vault named in `X-Workspace-Id`. The gateway lists the token's vaults, items and fields at `GET /v1/vault/onepassword/{vaults,items,fields}`.
 
-## [Keeper Security](https://docs.keeper.io/keeperpam/secrets-manager/integrations/onecli-external-vault)
+## [Keeper Security](https://docs.keeper.io/keeperpam/secrets-manager/integrations/onecli-external-source)
 
 Keeper Security connects with a [Secrets Manager](https://docs.keeper.io/keeperpam/secrets-manager/overview) application instead of app pairing, and it is not a hostname-matched fallback: it supplies values for keys you explicitly point at it. A key with a `keeper://<record-uid>/field/<name>` reference ([Keeper notation](https://docs.keeper.io/en/keeperpam/secrets-manager/about/keeper-notation)) is resolved through the Keeper Secrets Manager SDK at request time, so the value never sits in the OneCLI database. Only the connection's configuration is stored, encrypted, per vault.
 

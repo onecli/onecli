@@ -43,7 +43,7 @@ export const SOURCE_FIELDS: Record<
     placeholder: "US:...",
     help: "Create a Secrets Manager application in Keeper and share the folders to use with it.",
     guide:
-      "https://docs.keeper.io/keeperpam/secrets-manager/integrations/onecli-external-vault",
+      "https://docs.keeper.io/keeperpam/secrets-manager/integrations/onecli-external-source",
   },
 };
 
