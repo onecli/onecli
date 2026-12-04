@@ -1489,6 +1489,17 @@ async fn forward_request_metered(
     // Real OAuth exchanges are exempt (see `is_real_oauth_exchange`): their
     // 401s are the provider talking to the client, not a missing credential.
     //
+    // Also exempt: browser page navigations (GET requests accepting HTML) to
+    // unknown hosts. The gateway is for API credentials, not for gating access
+    // to public web pages. If a browser loads a page and gets 401/403, forward
+    // the response verbatim instead of returning credential_not_found.
+    let is_browser_page_navigation = method == Method::GET
+        && headers
+            .get("accept")
+            .and_then(|v| v.to_str().ok())
+            .map(|accept| accept.contains("text/html"))
+            .unwrap_or(false);
+
     // A 404 counts too when it means "wrong host" rather than "no such
     // resource" (see `wrong_host_not_found`).
     let wrong_host_404 = status == StatusCode::NOT_FOUND
@@ -1517,6 +1528,7 @@ async fn forward_request_metered(
     if injection_count == 0
         && !is_real_oauth_exchange
         && (status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN || wrong_host_404)
+        && !is_browser_page_navigation
     {
         // A Bearer challenge with a URL realm is a container registry /
         // OAuth2 token exchange the client resolves ITSELF (the anonymous
@@ -1545,7 +1557,8 @@ async fn forward_request_metered(
     // Buffer the body and check for auth-related keywords before deciding.
     // Real OAuth exchanges are exempt here too: a 400 `invalid_grant` from a
     // token endpoint must reach the client verbatim.
-    if injection_count == 0 && !is_real_oauth_exchange && status == StatusCode::BAD_REQUEST {
+    // Also exempt: browser page navigations (see is_browser_page_navigation above).
+    if injection_count == 0 && !is_real_oauth_exchange && status == StatusCode::BAD_REQUEST && !is_browser_page_navigation {
         let body_bytes = upstream_resp
             .bytes()
             .await
