@@ -152,10 +152,6 @@ pub enum DashboardUrlSource {
     Canonical,
     /// The legacy `APP_URL` alias (kept working, forever).
     Alias,
-    /// Seeded from a non-loopback `ONECLI_BIND_HOST` — the pre-refactor
-    /// compose behavior, preserved for one release and warned. Deleted next
-    /// major.
-    LegacyBind,
     /// Nothing configured: [`DASHBOARD_URL_FALLBACK`].
     Fallback,
 }
@@ -167,34 +163,12 @@ pub struct ResolvedDashboardUrl {
     pub alias_conflict: Option<String>,
 }
 
-/// LEGACY(next-major): a bind host that used to seed the compose URL
-/// defaults: non-blank, non-loopback, non-wildcard. Everything else never
-/// seeded anything. Delete with the ledger in
-/// packages/api/src/lib/public-origins.ts.
-fn seedable_bind_host(raw: Option<&str>) -> Option<&str> {
-    let trimmed = raw?.trim();
-    const NEVER_SEEDS: [&str; 7] = [
-        "",
-        "127.0.0.1",
-        "::1",
-        "[::1]",
-        "localhost",
-        "0.0.0.0",
-        "::",
-    ];
-    (!NEVER_SEEDS.contains(&trimmed) && trimmed != "[::]").then_some(trimmed)
-}
-
 /// The pure mirror of the Node resolver's chain head:
-/// `ONECLI_EXTERNAL_URL ?? APP_URL ?? legacy-bind-seed ?? fallback`.
+/// `ONECLI_EXTERNAL_URL ?? APP_URL ?? fallback`. The bind address never
+/// makes a URL.
 /// Env-free so it is table-testable ([`dashboard_url`] caches in a `OnceLock`
 /// and cannot be re-evaluated under a different environment).
-fn resolve_dashboard_url(
-    external: Option<&str>,
-    app_url: Option<&str>,
-    bind_host: Option<&str>,
-    app_port: Option<&str>,
-) -> ResolvedDashboardUrl {
+fn resolve_dashboard_url(external: Option<&str>, app_url: Option<&str>) -> ResolvedDashboardUrl {
     let alias = normalize_app_url(app_url);
     if let Some(url) = normalize_app_url(external) {
         let alias_conflict = alias.filter(|a| *a != url);
@@ -208,23 +182,6 @@ fn resolve_dashboard_url(
         return ResolvedDashboardUrl {
             url,
             source: DashboardUrlSource::Alias,
-            alias_conflict: None,
-        };
-    }
-    if let Some(bind) = seedable_bind_host(bind_host) {
-        let port = app_port
-            .map(str::trim)
-            .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
-            .unwrap_or("10254");
-        // Bracket a bare IPv6 literal so it can carry the port.
-        let host = if bind.contains(':') && !bind.starts_with('[') {
-            format!("[{bind}]")
-        } else {
-            bind.to_string()
-        };
-        return ResolvedDashboardUrl {
-            url: format!("http://{host}:{port}"),
-            source: DashboardUrlSource::LegacyBind,
             alias_conflict: None,
         };
     }
@@ -243,8 +200,6 @@ pub fn resolved_dashboard() -> &'static ResolvedDashboardUrl {
         resolve_dashboard_url(
             std::env::var("ONECLI_EXTERNAL_URL").ok().as_deref(),
             std::env::var("APP_URL").ok().as_deref(),
-            std::env::var("ONECLI_BIND_HOST").ok().as_deref(),
-            std::env::var("ONECLI_APP_PORT").ok().as_deref(),
         )
     })
 }
@@ -345,25 +300,10 @@ mod tests {
     }
 
     #[test]
-    fn resolve_dashboard_url_brackets_a_bare_ipv6_bind() {
-        let r = resolve_dashboard_url(None, None, Some("fd00::7"), None);
-        assert_eq!(r.url, "http://[fd00::7]:10254");
-    }
-
-    #[test]
     fn resolve_dashboard_url_keeps_the_alias_working() {
-        let r = resolve_dashboard_url(None, Some("http://172.17.0.1:10254"), None, None);
+        let r = resolve_dashboard_url(None, Some("http://172.17.0.1:10254"));
         assert_eq!(r.url, "http://172.17.0.1:10254");
         assert_eq!(r.source, DashboardUrlSource::Alias);
-    }
-
-    #[test]
-    fn resolve_dashboard_url_never_seeds_from_loopback_or_wildcard_binds() {
-        for bind in ["127.0.0.1", "localhost", "::1", "0.0.0.0", "::", " ", ""] {
-            let r = resolve_dashboard_url(None, None, Some(bind), None);
-            assert_eq!(r.url, DASHBOARD_URL_FALLBACK, "bind {bind:?} must not seed");
-            assert_eq!(r.source, DashboardUrlSource::Fallback);
-        }
     }
 
     #[test]
@@ -371,8 +311,6 @@ mod tests {
         let r = resolve_dashboard_url(
             Some("http://canonical.example:10254"),
             Some("http://alias.example:10254"),
-            None,
-            None,
         );
         assert_eq!(r.url, "http://canonical.example:10254");
         assert_eq!(r.source, DashboardUrlSource::Canonical);
@@ -387,27 +325,14 @@ mod tests {
         let r = resolve_dashboard_url(
             Some("http://same.example:10254"),
             Some("http://same.example:10254/"),
-            None,
-            None,
         );
         assert_eq!(r.source, DashboardUrlSource::Canonical);
         assert_eq!(r.alias_conflict, None);
     }
 
     #[test]
-    fn resolve_dashboard_url_seeds_from_a_non_loopback_bind() {
-        let r = resolve_dashboard_url(None, None, Some("10.0.0.5"), Some("24812"));
-        assert_eq!(r.url, "http://10.0.0.5:24812");
-        assert_eq!(r.source, DashboardUrlSource::LegacyBind);
-
-        // Default port when the port var is absent or malformed.
-        let r = resolve_dashboard_url(None, None, Some("172.17.0.1"), Some("nope"));
-        assert_eq!(r.url, "http://172.17.0.1:10254");
-    }
-
-    #[test]
     fn resolve_dashboard_url_treats_blank_heads_as_unset() {
-        let r = resolve_dashboard_url(Some("  "), Some(""), None, None);
+        let r = resolve_dashboard_url(Some("  "), Some(""));
         assert_eq!(r.url, DASHBOARD_URL_FALLBACK);
         assert_eq!(r.source, DashboardUrlSource::Fallback);
     }

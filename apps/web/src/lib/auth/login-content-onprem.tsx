@@ -9,6 +9,7 @@ import { useAuth } from "@/providers/auth-provider";
 import { AuthScreen } from "@/lib/auth/_components/auth-screen";
 import { AuthDivider } from "@/lib/auth/_components/auth-divider";
 import { AuthFormError } from "@/lib/auth/_components/auth-form-error";
+import { AgentAuthLink } from "@/lib/auth/_components/agent-auth-link";
 import { GoogleButton } from "@/lib/auth/_components/google-button";
 import { redirectErrorMessage } from "@/lib/auth/auth-errors";
 import { usePostAuthRedirect } from "@/lib/auth/use-post-auth-redirect";
@@ -23,12 +24,18 @@ export interface OnpremLoginContentProps {
    * without a provider the link would promise a message nobody can receive.
    */
   emailConfigured: boolean;
+  /**
+   * Where this install serves `auth.md`, for an agent that reached the
+   * screen. Null when the install's API address cannot be read.
+   */
+  authMdUrl: string | null;
 }
 
 /** The self-hosted sign-in screen: email and password, plus Google if wired. */
 export const OnpremLoginContent = ({
   googleConfigured,
   emailConfigured,
+  authMdUrl,
 }: OnpremLoginContentProps) => {
   const { isAuthenticated, signIn, signInWithPassword } = useAuth();
   const searchParams = useSearchParams();
@@ -143,6 +150,8 @@ export const OnpremLoginContent = ({
           Create an account
         </a>
       </p>
+
+      <AgentAuthLink href={authMdUrl} className="mt-4" />
 
       <AuthFormError
         message={

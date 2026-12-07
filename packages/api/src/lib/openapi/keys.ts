@@ -38,7 +38,7 @@ const KEY_AUTH = { requireWorkspace: false } as const;
 
 const permissionSchema = z.enum(KEY_PERMISSIONS).openapi({
   description:
-    "manage: every call a signed-in person can make, except answering an approval. approve: answering an approval only.",
+    "manage: every call that takes a key, except listing and answering approvals. approve: listing and answering approvals only. A call that takes a signed-in session only refuses every key.",
 });
 
 export const keySchema = z

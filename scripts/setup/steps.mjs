@@ -77,22 +77,18 @@ export const externalUrlProblem = (raw) => {
 
 /**
  * The addresses the stack will advertise, for the wizard's success note —
- * the same chain the in-container resolver runs: canonical, the legacy
- * APP_URL alias (which never derives the other origins), then the bind seed.
+ * the same chain the in-container resolver runs: canonical, then the legacy
+ * APP_URL alias (which never derives the other origins), else localhost. The
+ * bind never makes a URL: the wizard writes a reachable bind into the file as
+ * ONECLI_EXTERNAL_URL (provisionEnv), which this then reads.
  */
 export const resolveDisplayUrls = (envFile) => {
   const appPort = envFile.get("ONECLI_APP_PORT") ?? "10254";
   const apiPort = envFile.get("ONECLI_API_PORT") ?? "10256";
   const gatewayPort = envFile.get("ONECLI_GATEWAY_PORT") ?? "10255";
-  const bind = envFile.get("ONECLI_BIND_HOST");
   const canonical = envFile.get("ONECLI_EXTERNAL_URL");
   const alias = envFile.get("APP_URL");
-  const external =
-    canonical ??
-    alias ??
-    (bind && !LOOPBACK_HOSTS.has(bind) && !WILDCARD_HOSTS.has(bind)
-      ? `http://${hostForUrl(bind)}:${appPort}`
-      : `http://localhost:${appPort}`);
+  const external = canonical ?? alias ?? `http://localhost:${appPort}`;
   if (!canonical && alias)
     return {
       external,

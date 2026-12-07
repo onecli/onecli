@@ -1,7 +1,7 @@
 /**
  * The raster formats an uploaded picture (an agent's avatar, an
- * organization's logo) may be, told apart by their MAGIC BYTES, never by the
- * client's Content-Type.
+ * organization's or a vault's logo) may be, told apart by their MAGIC BYTES,
+ * never by the client's Content-Type.
  *
  * SVG is deliberately not one of them: a stored SVG is a script container,
  * and even served with nosniff the risk buys nothing a small picture needs.
@@ -17,6 +17,16 @@ export type RasterMime = (typeof RASTER_MIMES)[number];
 
 /** The formats, as a person reads them in a refusal. */
 export const RASTER_FORMATS = "PNG, JPEG, WebP, or GIF";
+
+/** The most a logo (an organization's, a vault's) may weigh. Plain values,
+ *  so the dashboard refuses the same files before it sends them. */
+export const MAX_LOGO_BYTES = 1024 * 1024; // 1 MB
+
+/** What a refused logo says about its size. */
+export const LOGO_TOO_LARGE = `Use an image of at most ${MAX_LOGO_BYTES / (1024 * 1024)} MB.`;
+
+/** What a refused logo says about its format. */
+export const LOGO_NOT_RASTER = `Use a ${RASTER_FORMATS} image.`;
 
 /** The format the bytes are, or null when they are none of the four. */
 export const sniffRasterMime = (bytes: Buffer): RasterMime | null => {

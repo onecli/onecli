@@ -120,7 +120,6 @@ export const UsageScreen = ({ orgId }: UsageScreenProps) => {
           scope={{ vault, agent }}
           stale={usage.isPlaceholderData}
           vaults={vaults.data}
-          agents={agents.data}
         />
       )}
     </div>

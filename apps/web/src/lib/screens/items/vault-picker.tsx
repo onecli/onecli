@@ -26,8 +26,10 @@ import {
   vaultSecondLine,
 } from "@/lib/screens/vaults/shared-names";
 
-/** A picked vault: what its field shows, the lock of a personal one too. */
-export type PickedVault = Pick<Vault, "id" | "name" | "personal">;
+/** A picked vault: what its field shows, the lock of a personal one too,
+ *  and its image when the vault came from a read that has it. */
+export type PickedVault = Pick<Vault, "id" | "name" | "personal"> &
+  Partial<Pick<Vault, "logoUrl">>;
 
 export interface VaultPickerProps {
   /** The id of the label that names the field ("To"). */
@@ -119,7 +121,12 @@ export const VaultPicker = ({
           )}
         >
           {value ? (
-            <VaultTile name={value.name} personal={value.personal} size="sm" />
+            <VaultTile
+              name={value.name}
+              personal={value.personal}
+              logoUrl={value.logoUrl}
+              size="sm"
+            />
           ) : null}
           <span
             className={cn(

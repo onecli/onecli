@@ -18,6 +18,14 @@ export const useAuth = () => {
   return context;
 };
 
+/**
+ * The signed-in person's id, or null outside a sign-in (a page drawn on its
+ * own, as in a test). For what this browser keeps per person and never
+ * for access: the API decides who the caller is.
+ */
+export const useSignedInUserId = (): string | null =>
+  useContext(AuthContext)?.user?.id ?? null;
+
 export const AuthProvider = ({
   children,
   localSignIn,

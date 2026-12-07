@@ -22,6 +22,7 @@ import { registerAgentSignupRoutes } from "./agent-signups";
 import { registerAuditRoutes } from "./audit";
 import { registerOrgRoutes } from "./org";
 import { registerOrgLogoRoutes } from "./org-logo";
+import { registerVaultLogoRoutes } from "./vault-logo";
 
 export const healthBodySchema = z
   .object({
@@ -82,6 +83,7 @@ export const createV2App = (options?: V2AppOptions) => {
   registerAuditRoutes(app);
   registerOrgRoutes(app);
   registerOrgLogoRoutes(app);
+  registerVaultLogoRoutes(app);
 
   app.openapi(healthRoute, (c) =>
     c.json(

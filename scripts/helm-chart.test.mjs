@@ -265,7 +265,8 @@ const SINGLE_ORIGIN =
   "the chart serves one origin (externalUrl); split-host overrides go through extraEnv";
 const PORTS_MODE =
   "ports-mode publish facts; the chart is proxy mode (https externalUrl) only";
-const LEGACY_SEED = "the deprecated ONECLI_BIND_HOST seed, compose-only";
+const PUBLISH_ADDRESS =
+  "compose's publish address, read only to tell whether the api port is on loopback (trusted-proxy default); the chart publishes no host ports";
 const TLS_FILES =
   "the chart cannot serve TLS on the agent port yet (it mounts no files into the gateway): terminate TLS in front of the gateway";
 const ROTATION_ONLY =
@@ -278,7 +279,7 @@ const INTENTIONAL_GAPS = {
     API_URL: SINGLE_ORIGIN,
     GATEWAY_API_URL: SINGLE_ORIGIN,
     BETTER_AUTH_COOKIE_DOMAIN: SINGLE_ORIGIN,
-    ONECLI_BIND_HOST: LEGACY_SEED,
+    ONECLI_BIND_HOST: PUBLISH_ADDRESS,
     ONECLI_APP_PORT: PORTS_MODE,
     ONECLI_API_PORT: PORTS_MODE,
     ONECLI_GATEWAY_PORT: PORTS_MODE,
@@ -290,7 +291,6 @@ const INTENTIONAL_GAPS = {
     API_URL: SINGLE_ORIGIN,
     GATEWAY_API_URL: SINGLE_ORIGIN,
     BETTER_AUTH_COOKIE_DOMAIN: SINGLE_ORIGIN,
-    ONECLI_BIND_HOST: LEGACY_SEED,
     ONECLI_APP_PORT: PORTS_MODE,
     ONECLI_API_PORT: PORTS_MODE,
     ONECLI_GATEWAY_PORT: PORTS_MODE,
@@ -298,8 +298,6 @@ const INTENTIONAL_GAPS = {
   },
   gateway: {
     APP_URL: SINGLE_ORIGIN,
-    ONECLI_BIND_HOST: LEGACY_SEED,
-    ONECLI_APP_PORT: PORTS_MODE,
     CREDENTIAL_PEPPER_SECRET_OLD: ROTATION_ONLY,
     SECRET_ENCRYPTION_KEYS_OLD: KEY_ROTATION_ONLY,
     GATEWAY_TLS_CERT_FILE: TLS_FILES,

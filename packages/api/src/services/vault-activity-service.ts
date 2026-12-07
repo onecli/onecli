@@ -127,6 +127,24 @@ const activitySelect = {
 } satisfies Prisma.RequestLogSelect;
 
 /**
+ * The names of the agents the log rows name, read only on the vaults the
+ * rows were fenced to. An agent removed since, or one on a vault the
+ * caller cannot use, has no name here.
+ */
+const agentNamesIn = async (
+  vaultIds: readonly string[],
+  agentIds: Iterable<string>,
+): Promise<Map<string, string>> => {
+  const ids = [...new Set(agentIds)];
+  if (ids.length === 0) return new Map();
+  const agents = await db.agent.findMany({
+    where: { id: { in: ids }, workspaceId: { in: [...vaultIds] } },
+    select: { id: true, name: true },
+  });
+  return new Map(agents.map((agent) => [agent.id, agent.name]));
+};
+
+/**
  * One page of the request log, newest first. Asks for one row more than
  * the page, as `pageArgs` sets it, so the caller knows whether more exist.
  */
@@ -143,15 +161,10 @@ export const listActivity = async (
     take: page.take,
     select: activitySelect,
   });
-  // Names only of agents on the same vaults the rows were fenced to.
-  const agents = await db.agent.findMany({
-    where: {
-      id: { in: [...new Set(rows.map((row) => row.agentId))] },
-      workspaceId: { in: vaultIds },
-    },
-    select: { id: true, name: true },
-  });
-  const nameOf = new Map(agents.map((agent) => [agent.id, agent.name]));
+  const nameOf = await agentNamesIn(
+    vaultIds,
+    rows.map((row) => row.agentId),
+  );
   const itemNames = await itemNamesIn(
     caller.organizationId,
     vaultIds,
@@ -193,7 +206,8 @@ export interface UsageView {
   /** One entry per day counted, oldest first, a day with none included. */
   byDay: UsageDay[];
   byVault: { vaultId: string; count: number }[];
-  byAgent: { agentId: string; count: number }[];
+  /** `agentName` is `null` when the agent is gone, as on a log row. */
+  byAgent: { agentId: string; agentName: string | null; count: number }[];
   byResult: { result: ActivityResult | null; count: number }[];
   /** Today's most used items, at most `USAGE_TOP_ITEMS`. */
   byItem: UsageItem[];
@@ -410,13 +424,21 @@ export const readUsage = async (
     vaultId: row.workspaceId,
     count: row._count._all,
   }));
+  const agentNameOf = await agentNamesIn(
+    vaultIds,
+    perAgent.map((row) => row.agentId),
+  );
   return {
     days,
     total: byVault.reduce((sum, row) => sum + row.count, 0),
     byDay: dates.map((date) => dayOf.get(date) ?? emptyDay(date)),
     byVault: byCountThenName(byVault, (row) => row.vaultId),
     byAgent: byCountThenName(
-      perAgent.map((row) => ({ agentId: row.agentId, count: row._count._all })),
+      perAgent.map((row) => ({
+        agentId: row.agentId,
+        agentName: agentNameOf.get(row.agentId) ?? null,
+        count: row._count._all,
+      })),
       (row) => row.agentId,
     ),
     byResult: byCountThenName(

@@ -3,6 +3,7 @@ import { redirect } from "next/navigation";
 import { registrationState } from "@onecli/api/lib/registration";
 import { logger } from "@onecli/api/lib/logger";
 import { buildCapability } from "@onecli/api/lib/build-capabilities";
+import { authMdUrl } from "@onecli/api/lib/agent-auth-discovery";
 import { GOOGLE_CLIENT_ID } from "@/lib/env";
 import { tokenSignUpPage } from "@private/sharing-server";
 import { SignupContent } from "./_components/signup-content";
@@ -56,6 +57,7 @@ export default async function SignupPage({
       googleConfigured={Boolean(GOOGLE_CLIENT_ID)}
       firstAccount={state.firstAccount}
       adoptsExistingInstall={state.adoptsExistingInstall}
+      authMdUrl={authMdUrl()}
     />
   );
 }

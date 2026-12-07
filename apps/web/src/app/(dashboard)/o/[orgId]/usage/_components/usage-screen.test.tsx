@@ -67,6 +67,9 @@ const days = (counts: number[]): Usage["byDay"] =>
     byResult: { allowed: 0, approval: 0, blocked: 0 },
   }));
 
+/** A made-up id of an agent removed since. */
+const GONE = "4f7c2a9e-0b1d-4c3e-8a5f-6d7e8f9a0b1c";
+
 /** The 30 UTC days BUSY counts (1 to 30 Nov), as the log's range. */
 const SPAN =
   "time=range&from=2026-11-01T00%3A00%3A00.000Z&to=2026-11-30T23%3A59%3A59.999Z";
@@ -91,8 +94,8 @@ const BUSY: Usage = {
     { vaultId: "vault_not_in_page", count: 20 },
   ],
   byAgent: [
-    { agentId: "a1", count: 90 },
-    { agentId: "a2", count: 30 },
+    { agentId: "a1", agentName: "Prod bot", count: 90 },
+    { agentId: "a2", agentName: "Docs bot", count: 30 },
   ],
   byResult: [
     { result: "allowed", count: 90 },
@@ -189,6 +192,7 @@ describe("Usage", () => {
     ).toHaveAttribute("href", `/o/o1/v/v1?tab=activity&${SPAN}`);
     expect(listOf("By vault").getByText("vault_no…")).toBeVisible();
     expect(listOf("By agent").getByText("Prod bot")).toBeVisible();
+    expect(listOf("By agent").queryByText(/Removed agent/)).toBeNull();
     expect(
       listOf("By result").getByRole("link", { name: "Blocked" }),
     ).toHaveAttribute("href", `/o/o1/activity?result=blocked&${SPAN}`);
@@ -350,6 +354,54 @@ describe("Usage", () => {
     await userEvent.click(screen.getByRole("button", { name: /try again/i }));
     expect(
       await screen.findByText("No requests in the last 30 days."),
+    ).toBeVisible();
+  });
+
+  it("names an agent removed since as the Activity log does, and links to its requests", async () => {
+    usageApi.summary.mockResolvedValue({
+      ...BUSY,
+      byAgent: [
+        { agentId: "a1", agentName: "Prod bot", count: 90 },
+        { agentId: GONE, agentName: null, count: 30 },
+      ],
+    });
+    show();
+    await screen.findByRole("heading", { name: "By agent" });
+    const gone = await listOf("By agent").findByRole("link", {
+      name: "Removed agent 4f7c2a9e…",
+    });
+    expect(gone).toHaveAttribute("title", "Removed agent 4f7c2a9e…");
+    // Its requests are still in the log, under its id.
+    expect(gone.getAttribute("href")).toContain(`agent=${GONE}`);
+    // Quieter, as in the log.
+    expect(gone).toHaveClass("text-muted-foreground");
+    expect(
+      listOf("By agent").getByRole("link", { name: "Prod bot" }),
+    ).not.toHaveClass("text-muted-foreground");
+  });
+
+  it("shows an agent filtered on that is not in the names by its short id", async () => {
+    usageApi.summary.mockResolvedValue(BUSY);
+    show(`?agent=${GONE}`);
+    await waitFor(() =>
+      expect(screen.getByRole("combobox", { name: "Agent" })).toHaveTextContent(
+        "4f7c2a9e…",
+      ),
+    );
+  });
+
+  it("names every agent from the counts, before and without the names list", async () => {
+    // The names list holds the first page of agents only, and is still on
+    // its way: the counts name their agents themselves.
+    usageApi.agentNames.mockReturnValue(new Promise(() => undefined));
+    usageApi.summary.mockResolvedValue({
+      ...BUSY,
+      byAgent: [{ agentId: "a250", agentName: "Agent 250", count: 3 }],
+    });
+    show();
+    await screen.findByRole("heading", { name: "By agent" });
+    expect(
+      listOf("By agent").getByRole("link", { name: "Agent 250" }),
     ).toBeVisible();
   });
 });

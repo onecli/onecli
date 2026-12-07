@@ -39,7 +39,15 @@ export const usageSchema = z
           "One entry per day, oldest first, today last. A day with no request is there with 0.",
       }),
     byVault: z.array(z.object({ vaultId: z.string(), count })),
-    byAgent: z.array(z.object({ agentId: z.string(), count })),
+    byAgent: z.array(
+      z.object({
+        agentId: z.string(),
+        agentName: z.string().nullable().openapi({
+          description: "null: the agent was removed since.",
+        }),
+        count,
+      }),
+    ),
     byResult: z.array(
       z.object({
         result: z.enum(ACTIVITY_RESULTS).nullable().openapi({

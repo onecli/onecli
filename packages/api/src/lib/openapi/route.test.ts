@@ -102,6 +102,64 @@ describe("v2Route", () => {
       "Not accepted on this call",
     );
   });
+
+  it("writes who may call it into x-onecli-access, from what its middleware checks", () => {
+    const get = { method: "get", path: "/a", responses: {} } as const;
+    const post = { method: "post", path: "/a", responses: {} } as const;
+    const access = (route: object) => Reflect.get(route, "x-onecli-access");
+    expect(access(v2Route({ ...get, auth: "user" }))).toEqual({
+      credentials: ["key", "session"],
+      role: "member",
+      keyPermission: "manage",
+    });
+    expect(
+      access(
+        v2Route({
+          ...post,
+          auth: "user",
+          role: "owner",
+          authOptions: { keys: false },
+        }),
+      ),
+    ).toEqual({ credentials: ["session"], role: "owner" });
+    expect(
+      access(
+        v2Route({
+          ...get,
+          auth: "user",
+          role: "admin",
+          authOptions: { permission: "approve" },
+        }),
+      ),
+    ).toEqual({
+      credentials: ["key", "session"],
+      role: "admin",
+      keyPermission: "approve",
+    });
+    expect(
+      access(
+        v2Route({
+          ...get,
+          auth: "user",
+          authOptions: { requireOrganization: false },
+        }),
+      ),
+    ).toEqual({ credentials: ["key", "session"], keyPermission: "manage" });
+    expect(access(v2Route({ ...post, auth: "connect" }))).toEqual({
+      credentials: ["connect_token", "key", "session"],
+      role: "member",
+      keyPermission: "manage",
+    });
+    expect(access(v2Route({ ...get, auth: "agent" }))).toEqual({
+      credentials: ["agent"],
+    });
+    expect(access(v2Route({ ...post, auth: "person" }))).toEqual({
+      credentials: ["session"],
+    });
+    expect(access(v2Route({ ...get, auth: "none" }))).toEqual({
+      credentials: [],
+    });
+  });
 });
 
 describe("/v2 errors", () => {

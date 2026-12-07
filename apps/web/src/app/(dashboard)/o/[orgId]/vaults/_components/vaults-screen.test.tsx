@@ -70,6 +70,7 @@ const vault = (n: number, over: Partial<Vault> = {}): Vault => ({
   createdAt: "2026-11-01T10:00:00.000Z",
   members: [],
   memberCount: 0,
+  logoUrl: null,
   ...over,
 });
 
@@ -130,6 +131,12 @@ describe("the vaults screen: reading", () => {
     api.list.mockResolvedValue(page([vault(1), vault(2)]));
     show("?view=list");
     expect(screen.getByText("Loading vaults")).toBeInTheDocument();
+    // The skeleton has the rows' shape: a cell for each column, so the
+    // answer fills the table in place.
+    const skeletonRow = screen.getAllByRole("row", { hidden: true })[1];
+    expect(
+      within(skeletonRow as HTMLElement).getAllByRole("cell", { hidden: true }),
+    ).toHaveLength(5);
     expect(
       await screen.findByRole("link", { name: "Vault 1" }),
     ).toHaveAttribute("href", "/o/o1/v/v1");
@@ -140,7 +147,7 @@ describe("the vaults screen: reading", () => {
     const cells = within(screen.getAllByRole("row")[2] as HTMLElement)
       .getAllByRole("cell")
       .map((td) => td.textContent);
-    expect(cells.slice(0, 3)).toEqual(["Vault 2", "3", "2"]);
+    expect(cells.slice(0, 3)).toEqual(["V2Vault 2", "3", "2"]);
     expect(api.list).toHaveBeenCalledWith({ q: "", cursor: null }, undefined);
     // One page of vaults: nothing to page through.
     expect(screen.queryByRole("navigation")).toBeNull();
@@ -178,9 +185,9 @@ describe("the vaults screen: reading", () => {
     const firstCell = (row: HTMLElement) =>
       within(row).getAllByRole("cell")[0]?.textContent;
     expect(rows.map(firstCell)).toEqual([
-      "Engineeringengineering",
-      " engineering engineering-2",
-      "Staging",
+      "EnEngineeringengineering",
+      "En engineering engineering-2",
+      "StStaging",
     ]);
     // The link's name stays the vault's name alone.
     expect(screen.getByRole("link", { name: "Engineering" })).toHaveAttribute(
@@ -216,6 +223,49 @@ describe("the vaults screen: reading", () => {
     expect(shared).toHaveTextContent("En");
     expect(personal).toHaveClass("bg-brand");
     expect(personal).not.toHaveClass("bg-vault-shared");
+  });
+
+  it("draws a vault's image in its tile, in the grid and the list, and its initials while it loads", async () => {
+    const LOGO = "https://api.example.com/v2/vault-logos/v1/k1";
+    api.list.mockResolvedValue(
+      page([vault(1, { name: "Engineering", logoUrl: LOGO }), vault(2)]),
+    );
+    // jsdom loads no image: the tile shows the initials, as a slow image
+    // or a broken one does.
+    for (const search of ["", "?view=list"]) {
+      const { unmount } = show(search);
+      const holder = (
+        await screen.findByRole("link", { name: "Engineering" })
+      ).closest("li, tr");
+      expect(holder?.querySelector('[data-kind="shared"]')).toHaveTextContent(
+        "En",
+      );
+      unmount();
+    }
+    // Loaded, the image takes the tile's place.
+    vi.stubGlobal(
+      "Image",
+      class extends EventTarget {
+        src = "";
+        complete = true;
+        naturalWidth = 1;
+        referrerPolicy = "";
+        crossOrigin: string | null = null;
+      },
+    );
+    show("?view=list");
+    const row = (
+      await screen.findByRole("link", { name: "Engineering" })
+    ).closest("tr");
+    expect(row?.querySelector("img")).toHaveAttribute("src", LOGO);
+    expect(row?.querySelector("img")).toHaveAttribute("alt", "");
+    expect(
+      screen
+        .getByRole("link", { name: "Vault 2" })
+        .closest("tr")
+        ?.querySelector("img"),
+    ).toBeNull();
+    vi.unstubAllGlobals();
   });
 
   it("stacks a card's members as initials, four at most, then +N", async () => {

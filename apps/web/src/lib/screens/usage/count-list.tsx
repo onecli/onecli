@@ -4,6 +4,7 @@ import Link from "next/link";
 import { Badge } from "@onecli/ui/components/badge";
 import { cn } from "@onecli/ui/lib/utils";
 import type { Named } from "@/lib/api/v2-usage";
+import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
 import { shortId } from "@/lib/screens/activity/activity-words";
 
 /** The bar's colour: the brand by default, a result's colour by result. */
@@ -23,6 +24,8 @@ export interface CountRow {
   count: number;
   href?: string;
   tone?: CountTone;
+  /** Drawn quieter: what the row names is gone (a removed agent). */
+  quiet?: boolean;
 }
 
 export interface CountListProps {
@@ -71,35 +74,50 @@ export const CountList = ({
         <p className="text-muted-foreground text-sm">{empty}</p>
       ) : (
         <ul className="flex flex-col gap-3">
-          {sorted.map(({ key, label, count, href, tone = "primary" }) => (
-            <li
-              key={key}
-              className="grid grid-cols-[minmax(0,8rem)_1fr_auto] items-center gap-3 text-sm sm:grid-cols-[minmax(0,10rem)_1fr_3.5rem]"
-            >
-              {href ? (
-                <Link
-                  href={href}
-                  className="focus-visible:ring-ring min-w-0 truncate rounded-sm outline-none hover:underline focus-visible:ring-2"
-                  title={label}
-                >
-                  {label}
-                </Link>
-              ) : (
-                <span className="min-w-0 truncate" title={label}>
-                  {label}
+          {sorted.map(
+            ({ key, label, count, href, tone = "primary", quiet }) => (
+              // A name gets the same room on a phone: "Removed agent
+              // 4f7c2a9e…" keeps the start of its id, and the bars still
+              // line up.
+              <li
+                key={key}
+                className="grid grid-cols-[minmax(0,10rem)_1fr_auto] items-center gap-3 text-sm sm:grid-cols-[minmax(0,10rem)_1fr_3.5rem]"
+              >
+                {href ? (
+                  <Link
+                    href={href}
+                    className={cn(
+                      TEXT_LINK_CLASS,
+                      "min-w-0 truncate",
+                      quiet && "text-muted-foreground",
+                    )}
+                    title={label}
+                  >
+                    {label}
+                  </Link>
+                ) : (
+                  <span
+                    className={cn(
+                      "min-w-0 truncate",
+                      quiet && "text-muted-foreground",
+                    )}
+                    title={label}
+                  >
+                    {label}
+                  </span>
+                )}
+                <div className="bg-muted h-1 rounded-none" aria-hidden="true">
+                  <div
+                    className={cn("h-full rounded-none", TONE[tone])}
+                    style={{ width: `${(count / top) * 100}%` }}
+                  />
+                </div>
+                <span className="text-right font-medium tabular-nums">
+                  {count.toLocaleString()}
                 </span>
-              )}
-              <div className="bg-muted h-1 rounded-none" aria-hidden="true">
-                <div
-                  className={cn("h-full rounded-none", TONE[tone])}
-                  style={{ width: `${(count / top) * 100}%` }}
-                />
-              </div>
-              <span className="text-right font-medium tabular-nums">
-                {count.toLocaleString()}
-              </span>
-            </li>
-          ))}
+              </li>
+            ),
+          )}
         </ul>
       )}
     </section>

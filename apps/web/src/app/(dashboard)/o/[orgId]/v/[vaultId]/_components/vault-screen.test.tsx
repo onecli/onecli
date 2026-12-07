@@ -3,7 +3,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useSyncExternalStore } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { V2Page } from "@/lib/api/v2-client";
 import type { AgentListQuery, ConnectedAgent } from "@/lib/api/v2-agents";
 import type { App } from "@/lib/api/v2-apps";
@@ -54,8 +54,13 @@ const vaultsApi = vi.hoisted(() => ({
   get: vi.fn<(id: string) => Promise<Vault>>(),
   rename: vi.fn<(id: string, name: string) => Promise<Vault>>(),
   remove: vi.fn<(id: string) => Promise<void>>(),
+  setLogo: vi.fn<(id: string, file: Blob) => Promise<{ logoUrl: string }>>(),
+  removeLogo: vi.fn<(id: string) => Promise<void>>(),
 }));
 vi.mock("@/lib/api/v2-vaults", () => vaultsApi);
+
+// jsdom loads no image: a new one counts as in the cache at once.
+vi.mock("@/lib/preload-image", () => ({ preloadImage: async () => {} }));
 
 const itemsApi = vi.hoisted(() => ({
   list: vi.fn<
@@ -131,6 +136,7 @@ vi.mock("@private/vault-shared-items", () => ({
 
 const { VaultScreen } = await import("./vault-screen");
 const { V2ApiError } = await import("@/lib/api/v2-client");
+const { toast } = await import("sonner");
 
 const VAULT: Vault = {
   id: "v1",
@@ -143,6 +149,7 @@ const VAULT: Vault = {
   createdAt: "2026-11-01T10:00:00.000Z",
   members: [],
   memberCount: 0,
+  logoUrl: null,
 };
 
 const item = (n: number, over: Partial<Item> = {}): Item => ({
@@ -380,6 +387,44 @@ describe("a vault: reading", () => {
     show();
     await screen.findByRole("link", { name: "Item 1" });
     expect(appsApi.list).not.toHaveBeenCalled();
+  });
+
+  it("keeps the rows' skeleton until the apps catalogue is in, so an app never shows a key before its mark", async () => {
+    vaultsApi.get.mockResolvedValue(VAULT);
+    itemsApi.list.mockResolvedValue(
+      page([item(2, { name: "GitHub", kind: "app", service: "github" })]),
+    );
+    let answer: (apps: V2Page<App>) => void = () => {};
+    appsApi.list.mockReturnValue(
+      new Promise<V2Page<App>>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    show();
+    await waitFor(() => expect(appsApi.list).toHaveBeenCalled());
+    expect(screen.getByText("Loading items")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "GitHub" })).toBeNull();
+    answer({
+      data: [
+        {
+          id: "github",
+          name: "GitHub",
+          description: "Code.",
+          icon: "/icons/github.svg",
+          darkIcon: null,
+          connection: "oauth",
+          database: false,
+          setup: "ready",
+          available: true,
+        },
+      ],
+      nextCursor: null,
+    });
+    const link = await screen.findByRole("link", { name: "GitHub" });
+    expect(link.closest("tr")?.querySelector("img")).toHaveAttribute(
+      "src",
+      expect.stringContaining("github.svg"),
+    );
   });
 
   describe("Manage", () => {
@@ -683,7 +728,12 @@ describe("a vault: tabs in the URL", () => {
           id: "a1",
           name: "deploy-bot",
           vaultId: "v1",
-          vault: { id: "v1", name: "Engineering", personal: false },
+          vault: {
+            id: "v1",
+            name: "Engineering",
+            personal: false,
+            logoUrl: null,
+          },
           runtime: "docker",
           provider: null,
           kind: null,
@@ -933,6 +983,165 @@ describe("a vault: its menu", () => {
       "You do not have permission to change this vault.",
     );
     expect(nav.replace).not.toHaveBeenCalled();
+  });
+});
+
+describe("a vault: its image", () => {
+  const LOGO = "https://api.example.com/v2/vault-logos/v1/k1";
+  const PREVIEW = "blob:picked";
+
+  /** jsdom loads no image: this one reports every picture as loaded, so
+   *  the tile draws its `<img>` instead of the initials. */
+  class LoadedImage extends EventTarget {
+    src = "";
+    complete = true;
+    naturalWidth = 1;
+    referrerPolicy = "";
+    crossOrigin: string | null = null;
+  }
+
+  const png = () => new File(["png"], "logo.png", { type: "image/png" });
+  const tileButton = () =>
+    screen.findByRole("button", { name: "Change vault image" });
+  const tileImage = async () =>
+    (await tileButton()).querySelector("img")?.getAttribute("src") ?? null;
+  const fileInput = () => {
+    const input =
+      document.querySelector<HTMLInputElement>('input[type="file"]');
+    if (!input) throw new Error("no file input");
+    return input;
+  };
+
+  beforeEach(() => {
+    vi.stubGlobal("Image", LoadedImage);
+    URL.createObjectURL = vi.fn(() => PREVIEW);
+    URL.revokeObjectURL = vi.fn();
+    itemsApi.list.mockResolvedValue(page([]));
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.mocked(toast.success).mockClear();
+    vi.mocked(toast.error).mockClear();
+  });
+
+  it("the tile changes it: the picked file shows at once with a spinner, then the stored image", async () => {
+    vaultsApi.get.mockResolvedValue(VAULT);
+    let land: (value: { logoUrl: string }) => void = () => {};
+    vaultsApi.setLogo.mockReturnValue(
+      new Promise((resolve) => {
+        land = resolve;
+      }),
+    );
+    show();
+    const button = await tileButton();
+    // The vault's initials until it has an image.
+    expect(button).toHaveTextContent("En");
+    expect(fileInput()).toHaveAttribute(
+      "accept",
+      "image/png,image/jpeg,image/webp,image/gif",
+    );
+    // The picker sits beside the button, never inside it.
+    expect(button.contains(fileInput())).toBe(false);
+
+    const file = png();
+    await userEvent.upload(fileInput(), file);
+    expect(vaultsApi.setLogo).toHaveBeenCalledWith("v1", file);
+    // On the pick: the file itself, and the button says it is working.
+    expect(await tileImage()).toBe(PREVIEW);
+    expect(button).toHaveAttribute("aria-busy", "true");
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    // A second pick waits for the first.
+    const pickerClick = vi.spyOn(fileInput(), "click");
+    await userEvent.click(button);
+    expect(pickerClick).not.toHaveBeenCalled();
+
+    vaultsApi.get.mockResolvedValue({ ...VAULT, logoUrl: LOGO });
+    land({ logoUrl: LOGO });
+    await waitFor(async () => expect(await tileImage()).toBe(LOGO));
+    expect(button).toHaveAttribute("aria-busy", "false");
+    expect(toast.success).toHaveBeenCalledWith("Image updated");
+    // The preview's object URL is let go.
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith(PREVIEW);
+  });
+
+  it("refuses a file the API would refuse, before sending it", async () => {
+    vaultsApi.get.mockResolvedValue(VAULT);
+    show();
+    await tileButton();
+    await userEvent.upload(
+      fileInput(),
+      new File(["<svg/>"], "logo.svg", { type: "image/svg+xml" }),
+      // The picker's own filter is not a check: a person can pick any file.
+      { applyAccept: false },
+    );
+    expect(toast.error).toHaveBeenCalledWith(
+      "Use a PNG, JPEG, WebP, or GIF image.",
+    );
+    await userEvent.upload(
+      fileInput(),
+      new File([new Uint8Array(1024 * 1024 + 1)], "big.png", {
+        type: "image/png",
+      }),
+    );
+    expect(toast.error).toHaveBeenCalledWith("Use an image of at most 1 MB.");
+    expect(vaultsApi.setLogo).not.toHaveBeenCalled();
+  });
+
+  it("a refused upload says why in words, and the tile goes back to what it was", async () => {
+    vaultsApi.get.mockResolvedValue(VAULT);
+    vaultsApi.setLogo.mockRejectedValue(refusal(403));
+    show();
+    await tileButton();
+    await userEvent.upload(fileInput(), png());
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "You do not have permission to change this vault.",
+        { description: undefined },
+      ),
+    );
+    expect(await tileImage()).toBeNull();
+    expect(await tileButton()).toHaveAttribute("aria-disabled", "false");
+  });
+
+  it("the menu changes it, and removes one the vault has", async () => {
+    vaultsApi.get.mockResolvedValue({ ...VAULT, logoUrl: LOGO });
+    vaultsApi.removeLogo.mockResolvedValue(undefined);
+    show();
+    expect(await tileImage()).toBe(LOGO);
+    const pickerClick = vi.spyOn(fileInput(), "click");
+    const menu = await screen.findByRole("button", {
+      name: "More actions for Engineering",
+    });
+    await userEvent.click(menu);
+    await userEvent.click(
+      await screen.findByRole("menuitem", { name: "Change image" }),
+    );
+    expect(pickerClick).toHaveBeenCalled();
+
+    vaultsApi.get.mockResolvedValue(VAULT);
+    await userEvent.click(menu);
+    await userEvent.click(
+      await screen.findByRole("menuitem", { name: "Remove image" }),
+    );
+    expect(vaultsApi.removeLogo).toHaveBeenCalledWith("v1");
+    // Back to the initials at once.
+    await waitFor(async () => expect(await tileImage()).toBeNull());
+    expect(await tileButton()).toHaveTextContent("En");
+    expect(toast.success).toHaveBeenCalledWith("Image removed");
+  });
+
+  it("offers no Remove image to a vault without one, and Change image on a personal vault too", async () => {
+    vaultsApi.get.mockResolvedValue({ ...VAULT, personal: true });
+    show();
+    await userEvent.click(
+      await screen.findByRole("button", {
+        name: "More actions for Engineering",
+      }),
+    );
+    expect(
+      await screen.findByRole("menuitem", { name: "Change image" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Remove image" })).toBeNull();
   });
 });
 

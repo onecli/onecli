@@ -211,7 +211,7 @@
             ]
           },
           "decision": {
-            "description": "allowed: it would be sent with your item. blocked: a rule or a usage limit refuses it. needs_approval: a person must approve it first. no_item: nothing of yours serves it, so it would be sent with no credential. destination_refused: the gateway does not send there.",
+            "description": "allowed: it would be sent with your item. blocked: it would be refused, by a rule, by no rule allowing it, by a usage limit, because the app is not available to your vault or your connection may not reach it, or because it is plain http and would carry a credential. reason says which. needs_approval: a person must approve it first. no_item: nothing of yours serves it, so it would be sent with no credential. destination_refused: the gateway does not send there.",
             "enum": [
               "allowed",
               "blocked",
@@ -283,7 +283,7 @@
           "url": {
             "description": "The full address of the call you plan.",
             "maxLength": 8192,
-            "pattern": "^https?:\\/\\/[^\\s/?#]+/i",
+            "pattern": "^[hH][tT][tT][pP][sS]?:\\/\\/[^\\s/?#]+",
             "type": "string"
           }
         },
@@ -337,12 +337,47 @@
               "signup"
             ],
             "type": "string"
+          },
+          "yourKey": {
+            "description": "For key, when that key is your own. null otherwise, so another person's key id is never told.",
+            "properties": {
+              "agentKind": {
+                "description": "For a key `onecli login` made: which agent signed in (claude, codex, ...), as the CLI said. A label only. null: unknown.",
+                "example": "claude",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "live": {
+                "description": "true: the key still works, not revoked and not expired. Its holder can connect the agent again until you revoke it (DELETE /v2/keys/{id}).",
+                "type": "boolean"
+              },
+              "login": {
+                "description": "true: the key was made by `onecli login`.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "login",
+              "agentKind",
+              "live"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
           }
         },
         "required": [
           "via",
           "person",
-          "keyName"
+          "keyName",
+          "yourKey"
         ],
         "type": [
           "object",
@@ -543,6 +578,13 @@
           "id": {
             "type": "string"
           },
+          "logoUrl": {
+            "description": "The URL of the vault's image, as the vault's own answer gives it. null: it has none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
           },
@@ -554,7 +596,8 @@
         "required": [
           "id",
           "name",
-          "personal"
+          "personal",
+          "logoUrl"
         ],
         "type": "object"
       },
@@ -771,7 +814,7 @@
       "ApprovalDecision": {
         "properties": {
           "decision": {
-            "description": "approve: let this request through. deny: refuse it. always_allow: let it through and stop asking for this tool on this item.",
+            "description": "approve: let this request through. deny: refuse it. always_allow: let it through and stop asking for this tool on this item (admins and the owner only).",
             "enum": [
               "approve",
               "deny",
@@ -1052,7 +1095,7 @@
             "description": "The machine's host name. With no name, the agent is named after it (with 4 hex characters added when that name is taken on the vault).",
             "maxLength": 64,
             "minLength": 1,
-            "pattern": "^[^\\p{Cc}]+$/u",
+            "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
             "type": "string"
           },
           "kind": {
@@ -1065,7 +1108,7 @@
             "description": "1 to 64 characters. Unset: the server names the agent after host, or from the runtime and 4 hex characters. With a one-use connect token that fixes a name, the token's is used.",
             "maxLength": 64,
             "minLength": 1,
-            "pattern": "^[^\\p{Cc}]+$/u",
+            "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
             "type": "string"
           },
           "provider": {
@@ -1121,7 +1164,7 @@
             ],
             "description": "Default: manage only.",
             "items": {
-              "description": "manage: every call a signed-in person can make, except answering an approval. approve: answering an approval only.",
+              "description": "manage: every call that takes a key, except listing and answering approvals. approve: listing and answering approvals only. A call that takes a signed-in session only refuses every key.",
               "enum": [
                 "manage",
                 "approve"
@@ -1151,7 +1194,7 @@
             "description": "The name the agent gets, 1 to 64 characters. It wins over a name the connecting place sends. Unset: that place names the agent.",
             "maxLength": 64,
             "minLength": 1,
-            "pattern": "^[^\\p{Cc}]+$/u",
+            "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
             "type": "string"
           },
           "provider": {
@@ -1340,6 +1383,10 @@
                 },
                 "type": "array"
               },
+              "docUrl": {
+                "description": "A page that says what to do next. On a 401: how an agent gets a credential.",
+                "type": "string"
+              },
               "message": {
                 "type": "string"
               },
@@ -1524,6 +1571,8 @@
             "additionalProperties": false,
             "properties": {
               "hostPattern": {
+                "description": "The host the gateway sends the key to, for example `api.example.com`, or a wildcard such as `*.example.com`. Never a URL, a path, or a wildcard over a public suffix such as `*.com`.",
+                "example": "api.example.com",
                 "maxLength": 1000,
                 "minLength": 1,
                 "type": "string"
@@ -1592,11 +1641,13 @@
                       "pathReplacement"
                     ],
                     "type": "object"
-                  },
-                  {
-                    "type": "null"
                   }
-                ]
+                ],
+                "description": "Where the gateway puts the key in a call. Exactly one form:\n\n- `headerName`, with an optional `valueFormat`: a header. `valueFormat` is the header's value with `{value}` where the key goes (`{value}` when left out). For a bearer token: `{\"headerName\": \"Authorization\", \"valueFormat\": \"Bearer {value}\"}`.\n- `paramName`, with an optional `paramFormat`: a query parameter, formatted the same way.\n- `pathTemplate`: the URL path. It starts with `/` and holds `{value}` once, for example `/bot{value}`. The agent sends any filler in that place.\n- `pathRegex` and `pathReplacement`: the path rewritten by a regular expression. `pathReplacement` uses `$1` for a capture and `{value}` for the key.",
+                "example": {
+                  "headerName": "Authorization",
+                  "valueFormat": "Bearer {value}"
+                }
               },
               "kind": {
                 "enum": [
@@ -1610,6 +1661,7 @@
                 "type": "string"
               },
               "pathPattern": {
+                "description": "Only calls whose path matches, for example `/v1/*` (that path and everything under it). Left out: every path on the host.",
                 "maxLength": 1000,
                 "type": "string"
               },
@@ -1624,7 +1676,8 @@
               "kind",
               "name",
               "value",
-              "hostPattern"
+              "hostPattern",
+              "injectionConfig"
             ],
             "type": "object"
           },
@@ -2032,7 +2085,7 @@
           },
           "permissions": {
             "items": {
-              "description": "manage: every call a signed-in person can make, except answering an approval. approve: answering an approval only.",
+              "description": "manage: every call that takes a key, except listing and answering approvals. approve: listing and answering approvals only. A call that takes a signed-in session only refuses every key.",
               "enum": [
                 "manage",
                 "approve"
@@ -3328,7 +3381,7 @@
             "description": "The new name. 1 to 64 characters.",
             "maxLength": 64,
             "minLength": 1,
-            "pattern": "^[^\\p{Cc}]+$/u",
+            "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
             "type": "string"
           }
         },
@@ -3407,7 +3460,7 @@
             "description": "1 to 64 characters. Unset: the server picks one from the runtime and 4 hex characters.",
             "maxLength": 64,
             "minLength": 1,
-            "pattern": "^[^\\p{Cc}]+$/u",
+            "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
             "type": "string"
           },
           "runtime": {
@@ -3512,12 +3565,20 @@
                 "agentId": {
                   "type": "string"
                 },
+                "agentName": {
+                  "description": "null: the agent was removed since.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "count": {
                   "type": "integer"
                 }
               },
               "required": [
                 "agentId",
+                "agentName",
                 "count"
               ],
               "type": "object"
@@ -3684,6 +3745,13 @@
               "null"
             ]
           },
+          "logoUrl": {
+            "description": "The URL of the vault's image, drawn in place of its lock or initials. It needs no credential, and changes on every upload. null: it has none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "memberCount": {
             "description": "How many people can use the vault, counting past the 5 listed.",
             "type": "integer"
@@ -3714,12 +3782,25 @@
           "name",
           "slug",
           "personal",
+          "logoUrl",
           "agentCount",
           "itemCount",
           "lastUsedAt",
           "createdAt",
           "members",
           "memberCount"
+        ],
+        "type": "object"
+      },
+      "VaultLogo": {
+        "properties": {
+          "logoUrl": {
+            "description": "The image's URL, which needs no credential. It changes on every upload.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "logoUrl"
         ],
         "type": "object"
       },
@@ -3756,7 +3837,7 @@
           "name": {
             "maxLength": 50,
             "minLength": 2,
-            "pattern": "[a-z0-9]/i",
+            "pattern": "[a-zA-Z0-9]",
             "type": "string"
           }
         },
@@ -4000,7 +4081,15 @@
             "userBearer": []
           }
         ],
-        "summary": "List activity"
+        "summary": "List activity",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       }
     },
     "/v2/agent-signups": {
@@ -4092,7 +4181,10 @@
           }
         },
         "security": [],
-        "summary": "Start an agent sign-up"
+        "summary": "Start an agent sign-up",
+        "x-onecli-access": {
+          "credentials": []
+        }
       }
     },
     "/v2/agent-signups/verify": {
@@ -4208,7 +4300,13 @@
             "userBearer": []
           }
         ],
-        "summary": "Look up an agent sign-up by its code"
+        "summary": "Look up an agent sign-up by its code",
+        "x-onecli-access": {
+          "credentials": [
+            "session"
+          ],
+          "role": "member"
+        }
       }
     },
     "/v2/agent-signups/{id}/approve": {
@@ -4356,7 +4454,13 @@
             "userBearer": []
           }
         ],
-        "summary": "Approve an agent sign-up"
+        "summary": "Approve an agent sign-up",
+        "x-onecli-access": {
+          "credentials": [
+            "session"
+          ],
+          "role": "member"
+        }
       }
     },
     "/v2/agent-signups/{id}/deny": {
@@ -4484,7 +4588,13 @@
             "userBearer": []
           }
         ],
-        "summary": "Deny an agent sign-up"
+        "summary": "Deny an agent sign-up",
+        "x-onecli-access": {
+          "credentials": [
+            "session"
+          ],
+          "role": "member"
+        }
       }
     },
     "/v2/agent-signups/{id}/token": {
@@ -4578,7 +4688,10 @@
           }
         },
         "security": [],
-        "summary": "Poll an agent sign-up"
+        "summary": "Poll an agent sign-up",
+        "x-onecli-access": {
+          "credentials": []
+        }
       }
     },
     "/v2/agents": {
@@ -4756,7 +4869,15 @@
             "userBearer": []
           }
         ],
-        "summary": "List agents"
+        "summary": "List agents",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       },
       "post": {
         "description": "Connects one new agent to a vault and returns its credential once. Called with a connect token of the vault (the vault is the token's), or by a person with a key that has manage and a vaultId. A one-use connect token connects one agent and then stops: a second call with it is 401, as for a token that expired or was turned off. A place that already holds an agent's credential sends it in OneCLI-Agent-Credential: one place holds one agent, on one vault.",
@@ -4903,7 +5024,16 @@
             "userBearer": []
           }
         ],
-        "summary": "Connect an agent"
+        "summary": "Connect an agent",
+        "x-onecli-access": {
+          "credentials": [
+            "connect_token",
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       }
     },
     "/v2/agents/me": {
@@ -4986,7 +5116,12 @@
             "agentBearer": []
           }
         ],
-        "summary": "Read who you are, as an agent"
+        "summary": "Read who you are, as an agent",
+        "x-onecli-access": {
+          "credentials": [
+            "agent"
+          ]
+        }
       }
     },
     "/v2/agents/me/check": {
@@ -5102,7 +5237,12 @@
             "agentBearer": []
           }
         ],
-        "summary": "Ask what would happen to a call, as an agent"
+        "summary": "Ask what would happen to a call, as an agent",
+        "x-onecli-access": {
+          "credentials": [
+            "agent"
+          ]
+        }
       }
     },
     "/v2/agents/me/items": {
@@ -5221,7 +5361,12 @@
             "agentBearer": []
           }
         ],
-        "summary": "List what you can use, as an agent"
+        "summary": "List what you can use, as an agent",
+        "x-onecli-access": {
+          "credentials": [
+            "agent"
+          ]
+        }
       }
     },
     "/v2/agents/{id}": {
@@ -5311,7 +5456,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Disconnect an agent"
+        "summary": "Disconnect an agent",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       },
       "get": {
         "description": "One agent on a vault you can use.",
@@ -5406,7 +5559,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Read an agent"
+        "summary": "Read an agent",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       },
       "patch": {
         "description": "Renames an agent on a vault you can use. Nothing else about the agent changes.",
@@ -5521,7 +5682,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Rename an agent"
+        "summary": "Rename an agent",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       }
     },
     "/v2/approvals": {
@@ -5663,7 +5832,15 @@
             "userBearer": []
           }
         ],
-        "summary": "List waiting requests"
+        "summary": "List waiting requests",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "approve",
+          "role": "member"
+        }
       }
     },
     "/v2/approvals/{id}": {
@@ -5742,7 +5919,7 @@
                 }
               }
             },
-            "description": "No such vault, or no such request waiting on it."
+            "description": "No such vault, or no such request waiting on it: it never existed, waits on another vault, or was already answered or ran out."
           },
           "410": {
             "content": {
@@ -5752,7 +5929,7 @@
                 }
               }
             },
-            "description": "The request was already answered, or its time ran out."
+            "description": "The request was answered, or ran out, while this call was on its way."
           },
           "422": {
             "content": {
@@ -5762,7 +5939,7 @@
                 }
               }
             },
-            "description": "Validation failed."
+            "description": "Not valid, or always_allow is not offered for this request: it has no single item, it reaches another person, or the permission changed since it was held. Approve it once instead."
           },
           "500": {
             "content": {
@@ -5790,7 +5967,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Answer a waiting request"
+        "summary": "Answer a waiting request",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "approve",
+          "role": "member"
+        }
       }
     },
     "/v2/apps": {
@@ -5906,7 +6091,15 @@
             "userBearer": []
           }
         ],
-        "summary": "List the apps that can be connected"
+        "summary": "List the apps that can be connected",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       }
     },
     "/v2/audit": {
@@ -6079,7 +6272,13 @@
             "userBearer": []
           }
         ],
-        "summary": "Read the audit log"
+        "summary": "Read the audit log",
+        "x-onecli-access": {
+          "credentials": [
+            "session"
+          ],
+          "role": "member"
+        }
       }
     },
     "/v2/counts": {
@@ -6152,7 +6351,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Read counts"
+        "summary": "Read counts",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       }
     },
     "/v2/health": {
@@ -6201,7 +6408,10 @@
           }
         },
         "security": [],
-        "summary": "Health check"
+        "summary": "Health check",
+        "x-onecli-access": {
+          "credentials": []
+        }
       }
     },
     "/v2/items/{id}": {
@@ -6315,7 +6525,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Delete an item"
+        "summary": "Delete an item",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       },
       "get": {
         "description": "One app or key in a vault you can use, with how a key is sent and who added it. Never its value.",
@@ -6410,7 +6628,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Read an item"
+        "summary": "Read an item",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       },
       "patch": {
         "description": "Renames an item, moves a key to another vault you can use, turns it on or off for agents, or turns plain http on or off for it. A move resets the key's permissions to the default on the new vault.",
@@ -6536,7 +6762,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Rename, move, turn off, or set plain http for an item"
+        "summary": "Rename, move, turn off, or set plain http for an item",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       }
     },
     "/v2/items/{id}/permissions": {
@@ -6633,7 +6867,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Read what agents may do with an item"
+        "summary": "Read what agents may do with an item",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       },
       "put": {
         "description": "Replaces the item's permissions on its vault: the item's own level, and a level for any tool that differs. item null with no tools clears them.",
@@ -6748,7 +6990,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Set what agents may do with an item"
+        "summary": "Set what agents may do with an item",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       }
     },
     "/v2/items/{id}/restore": {
@@ -6866,7 +7116,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Restore a deleted item"
+        "summary": "Restore a deleted item",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       }
     },
     "/v2/items/{id}/value": {
@@ -7004,7 +7262,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Replace a key's value"
+        "summary": "Replace a key's value",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       }
     },
     "/v2/items/{id}/versions": {
@@ -7112,7 +7378,15 @@
             "userBearer": []
           }
         ],
-        "summary": "List a key's versions"
+        "summary": "List a key's versions",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       }
     },
     "/v2/items/{id}/versions/{version}/restore": {
@@ -7237,7 +7511,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Put an earlier version back"
+        "summary": "Put an earlier version back",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       }
     },
     "/v2/keys": {
@@ -7356,7 +7638,15 @@
             "userBearer": []
           }
         ],
-        "summary": "List your keys"
+        "summary": "List your keys",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       },
       "post": {
         "description": "Makes a managing key and returns it once. Needs a signed-in session that confirmed it's you in the last 10 minutes (403 with reauthentication_required otherwise). A key can never make a key.",
@@ -7470,7 +7760,13 @@
             "userBearer": []
           }
         ],
-        "summary": "Make a key"
+        "summary": "Make a key",
+        "x-onecli-access": {
+          "credentials": [
+            "session"
+          ],
+          "role": "member"
+        }
       }
     },
     "/v2/keys/{id}": {
@@ -7558,7 +7854,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Revoke one of your keys"
+        "summary": "Revoke one of your keys",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       },
       "get": {
         "description": "One of your own live keys. Never the key itself.",
@@ -7651,7 +7955,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Read one of your keys"
+        "summary": "Read one of your keys",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       }
     },
     "/v2/me": {
@@ -7734,7 +8046,14 @@
             "userBearer": []
           }
         ],
-        "summary": "Read who you are"
+        "summary": "Read who you are",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage"
+        }
       },
       "patch": {
         "description": "Sets the name teammates and agents see for you. A signed-in session only.",
@@ -7815,7 +8134,12 @@
             "personSession": []
           }
         ],
-        "summary": "Change your name"
+        "summary": "Change your name",
+        "x-onecli-access": {
+          "credentials": [
+            "session"
+          ]
+        }
       }
     },
     "/v2/org": {
@@ -7881,7 +8205,13 @@
             "userBearer": []
           }
         ],
-        "summary": "Delete the organization"
+        "summary": "Delete the organization",
+        "x-onecli-access": {
+          "credentials": [
+            "session"
+          ],
+          "role": "owner"
+        }
       },
       "patch": {
         "description": "Renames the organization this call is scoped to. Its owner only, signed in. The slug stays.",
@@ -7962,7 +8292,13 @@
             "userBearer": []
           }
         ],
-        "summary": "Rename the organization"
+        "summary": "Rename the organization",
+        "x-onecli-access": {
+          "credentials": [
+            "session"
+          ],
+          "role": "owner"
+        }
       }
     },
     "/v2/org/apps": {
@@ -8054,7 +8390,15 @@
             "userBearer": []
           }
         ],
-        "summary": "List the apps that take an OAuth app of the organization's own"
+        "summary": "List the apps that take an OAuth app of the organization's own",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "admin"
+        }
       }
     },
     "/v2/org/apps/{provider}": {
@@ -8144,7 +8488,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Remove the organization's own app"
+        "summary": "Remove the organization's own app",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "admin"
+        }
       },
       "get": {
         "description": "The settings the organization saved for one app, and whether a secret is stored. Never the secret.",
@@ -8239,7 +8591,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Read the organization's own app"
+        "summary": "Read the organization's own app",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "admin"
+        }
       },
       "put": {
         "description": "Saves the organization's settings for one app and turns them on. The accounts connected with the settings before are disconnected. The secret is stored and never answered.",
@@ -8344,7 +8704,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Save the organization's own app"
+        "summary": "Save the organization's own app",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "admin"
+        }
       }
     },
     "/v2/org/logo": {
@@ -8410,7 +8778,13 @@
             "userBearer": []
           }
         ],
-        "summary": "Remove the organization's logo"
+        "summary": "Remove the organization's logo",
+        "x-onecli-access": {
+          "credentials": [
+            "session"
+          ],
+          "role": "owner"
+        }
       },
       "put": {
         "description": "Sets the logo of the organization this call is scoped to, replacing the one it had. The body is the image itself: a PNG, JPEG, WebP or GIF of at most 1 MB, told by its bytes. SVG is refused. Its owner only, signed in.",
@@ -8510,7 +8884,13 @@
             "userBearer": []
           }
         ],
-        "summary": "Set the organization's logo"
+        "summary": "Set the organization's logo",
+        "x-onecli-access": {
+          "credentials": [
+            "session"
+          ],
+          "role": "owner"
+        }
       }
     },
     "/v2/org/rules": {
@@ -8599,7 +8979,15 @@
             "userBearer": []
           }
         ],
-        "summary": "List the organization's rules"
+        "summary": "List the organization's rules",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "admin"
+        }
       },
       "post": {
         "description": "Makes a rule for every vault of the organization. It is enforced when the call returns, and is read after the rules already there.",
@@ -8703,7 +9091,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Make an organization rule"
+        "summary": "Make an organization rule",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "admin"
+        }
       }
     },
     "/v2/org/rules/{id}": {
@@ -8793,7 +9189,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Remove an organization rule"
+        "summary": "Remove an organization rule",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "admin"
+        }
       },
       "get": {
         "parameters": [
@@ -8887,7 +9291,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Read an organization rule"
+        "summary": "Read an organization rule",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "admin"
+        }
       },
       "patch": {
         "description": "Changes the fields sent and leaves the rest. The change is enforced when the call returns.",
@@ -8992,7 +9404,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Change an organization rule"
+        "summary": "Change an organization rule",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "admin"
+        }
       }
     },
     "/v2/organization-logos/{organizationId}/{key}": {
@@ -9088,7 +9508,10 @@
           }
         },
         "security": [],
-        "summary": "Read an organization's logo"
+        "summary": "Read an organization's logo",
+        "x-onecli-access": {
+          "credentials": []
+        }
       }
     },
     "/v2/organizations": {
@@ -9194,7 +9617,12 @@
             "personSession": []
           }
         ],
-        "summary": "Make an organization"
+        "summary": "Make an organization",
+        "x-onecli-access": {
+          "credentials": [
+            "session"
+          ]
+        }
       }
     },
     "/v2/session/confirmation": {
@@ -9293,7 +9721,13 @@
             "userBearer": []
           }
         ],
-        "summary": "Confirm it's you"
+        "summary": "Confirm it's you",
+        "x-onecli-access": {
+          "credentials": [
+            "session"
+          ],
+          "role": "member"
+        }
       }
     },
     "/v2/skill": {
@@ -9342,7 +9776,10 @@
           }
         },
         "security": [],
-        "summary": "The OneCLI skill for agents"
+        "summary": "The OneCLI skill for agents",
+        "x-onecli-access": {
+          "credentials": []
+        }
       }
     },
     "/v2/usage": {
@@ -9467,7 +9904,114 @@
             "userBearer": []
           }
         ],
-        "summary": "Read usage"
+        "summary": "Read usage",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
+      }
+    },
+    "/v2/vault-logos/{vaultId}/{key}": {
+      "get": {
+        "description": "The image, for an `<img>`. Needs no credential: the random key in the path, which changes on every upload, is what fences it. Take the URL from the vault's `logoUrl`.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "vaultId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "image/gif": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "image/jpeg": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "image/png": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "image/webp": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The image."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Bad request."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such image."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Validation failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unexpected error."
+          }
+        },
+        "security": [],
+        "summary": "Read a vault's image",
+        "x-onecli-access": {
+          "credentials": []
+        }
       }
     },
     "/v2/vaults": {
@@ -9612,7 +10156,15 @@
             "userBearer": []
           }
         ],
-        "summary": "List vaults"
+        "summary": "List vaults",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       },
       "post": {
         "description": "Makes a vault in this organization. You can use it at once, and no one else can until it is shared.",
@@ -9716,7 +10268,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Make a vault"
+        "summary": "Make a vault",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       }
     },
     "/v2/vaults/{id}": {
@@ -9806,7 +10366,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Delete a vault"
+        "summary": "Delete a vault",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       },
       "get": {
         "description": "One vault you can use.",
@@ -9901,7 +10469,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Read a vault"
+        "summary": "Read a vault",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       },
       "patch": {
         "description": "Renames a vault you can use. Two vaults may have the same name. Their slugs always differ: when the name's slug is taken, the vault's slug gets a random tail.",
@@ -10016,7 +10592,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Rename a vault"
+        "summary": "Rename a vault",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       }
     },
     "/v2/vaults/{id}/connect-token": {
@@ -10106,7 +10690,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Turn a vault's connect token off"
+        "summary": "Turn a vault's connect token off",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       },
       "get": {
         "description": "Whether the vault's connect command works, when its token was made and when it last connected an agent. Never the token itself.",
@@ -10201,7 +10793,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Read a vault's connect token"
+        "summary": "Read a vault's connect token",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       },
       "post": {
         "description": "Makes the vault's connect token and returns it once. A token made earlier stops at once. Agents already connected stay connected.",
@@ -10327,7 +10927,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Make a vault's connect token"
+        "summary": "Make a vault's connect token",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       }
     },
     "/v2/vaults/{id}/connect-tokens": {
@@ -10468,7 +11076,15 @@
             "userBearer": []
           }
         ],
-        "summary": "List a vault's one-use connect tokens"
+        "summary": "List a vault's one-use connect tokens",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       },
       "post": {
         "description": "Makes a connect token that connects one agent to this vault and then stops, and returns it once. It also stops by itself after expiresInMinutes. The vault's standing connect token is not changed. Give the token to the place the new agent runs in: the agent's own access is made there.",
@@ -10604,7 +11220,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Make a one-use connect token"
+        "summary": "Make a one-use connect token",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       }
     },
     "/v2/vaults/{id}/connect-tokens/{tokenId}": {
@@ -10706,7 +11330,15 @@
             "userBearer": []
           }
         ],
-        "summary": "Turn a one-use connect token off"
+        "summary": "Turn a one-use connect token off",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       }
     },
     "/v2/vaults/{id}/items": {
@@ -10861,7 +11493,15 @@
             "userBearer": []
           }
         ],
-        "summary": "List a vault's items"
+        "summary": "List a vault's items",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       },
       "post": {
         "description": "Adds an API key or an LLM key. Agents on the vault may use it at once (allow). The answer never carries the value.",
@@ -10987,7 +11627,241 @@
             "userBearer": []
           }
         ],
-        "summary": "Add a key to a vault"
+        "summary": "Add a key to a vault",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
+      }
+    },
+    "/v2/vaults/{id}/logo": {
+      "delete": {
+        "description": "Removes a vault's image, so its lock or initials are drawn again: on a vault you may manage, or on your personal vault. Signed in only. Answers 204 whether or not it had one.",
+        "parameters": [
+          {
+            "description": "The vault's id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "The vault's id.",
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Bad request."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not signed in."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "You cannot change this vault."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such vault in this organization."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Validation failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unexpected error."
+          }
+        },
+        "security": [
+          {
+            "userBearer": []
+          }
+        ],
+        "summary": "Remove a vault's image",
+        "x-onecli-access": {
+          "credentials": [
+            "session"
+          ],
+          "role": "member"
+        }
+      },
+      "put": {
+        "description": "Sets the image drawn for a vault, replacing the one it had: on a vault you may manage, or on your personal vault. The body is the image itself: a PNG, JPEG, WebP or GIF of at most 1 MB, told by its bytes. SVG is refused. Signed in only.",
+        "parameters": [
+          {
+            "description": "The vault's id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "The vault's id.",
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "image/gif": {
+              "schema": {
+                "format": "binary",
+                "type": "string"
+              }
+            },
+            "image/jpeg": {
+              "schema": {
+                "format": "binary",
+                "type": "string"
+              }
+            },
+            "image/png": {
+              "schema": {
+                "format": "binary",
+                "type": "string"
+              }
+            },
+            "image/webp": {
+              "schema": {
+                "format": "binary",
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VaultLogo"
+                }
+              }
+            },
+            "description": "The new image."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Bad request."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not signed in."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "You cannot change this vault."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such vault in this organization."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Validation failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unexpected error."
+          }
+        },
+        "security": [
+          {
+            "userBearer": []
+          }
+        ],
+        "summary": "Set a vault's image",
+        "x-onecli-access": {
+          "credentials": [
+            "session"
+          ],
+          "role": "member"
+        }
       }
     },
     "/v2/vaults/{id}/sources": {
@@ -11128,7 +12002,15 @@
             "userBearer": []
           }
         ],
-        "summary": "List a vault's sources"
+        "summary": "List a vault's sources",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "session"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
       }
     }
   },

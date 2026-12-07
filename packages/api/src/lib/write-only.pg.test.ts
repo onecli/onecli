@@ -142,6 +142,7 @@ const PARAMS_FOR: Record<string, Record<string, string>> = {
     organizationId: ORG,
     key: IMAGE_KEY,
   },
+  "/v2/vault-logos/:vaultId/:key": { vaultId: WS, key: IMAGE_KEY },
   "/v1/org/apps/github-app/connections/:connectionId/repositories": {
     connectionId: CONN_ORG,
   },
@@ -346,6 +347,14 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
         organizationId: ORG,
         // What every real vault has: without it a /v2 item write is refused.
         accessProfile: vaultAccessProfileCreate(ORG),
+        // Its image, so the public image read answers a row.
+        logo: {
+          create: {
+            data: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+            mime: "image/png",
+            key: IMAGE_KEY,
+          },
+        },
       },
     });
     await db.agent.create({

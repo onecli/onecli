@@ -16,6 +16,7 @@ import { bulkTitle } from "@onecli/api/lib/record-change";
 import { Button } from "@onecli/ui/components/button";
 import { cn } from "@onecli/ui/lib/utils";
 import { useDecideApprovals } from "@/hooks/use-approvals";
+import { useNow } from "@/hooks/use-now";
 import type {
   ApprovalDecisionInput,
   GroupedOutcome,
@@ -29,7 +30,7 @@ import { ApprovalDetailsDialog } from "./approval-details-dialog";
 import { shareOneRecord, subjectRow } from "./approval-rows";
 import { ApprovalTitle } from "./approval-title";
 import { GroupedApprovalRow, groupRowFields } from "./grouped-approval-row";
-import { formatCountdown, secondsUntil, useNow } from "./use-countdown";
+import { formatCountdown, secondsUntil } from "./use-countdown";
 
 /** Rows shown before "Show all" on a long batch. A batch of up to
  *  `OPEN_ROWS` shows every row at once, so allowing is one click: a

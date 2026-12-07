@@ -270,12 +270,25 @@ test("an IPv6 loopback or wildcard bind keeps the compose default for agents", a
   }
 });
 
-test("resolveDisplayUrls brackets an IPv6 bind", async () => {
-  const { dir, env } = makeEnv(["ONECLI_BIND_HOST=2001:db8::20"]);
+test("resolveDisplayUrls brackets an IPv6 URL, and never shows a bind", async () => {
+  const { dir, env } = makeEnv([
+    "ONECLI_BIND_HOST=2001:db8::20",
+    "ONECLI_EXTERNAL_URL=http://[2001:db8::20]:10254",
+  ]);
   const urls = resolveDisplayUrls(env);
   assert.equal(urls.external, "http://[2001:db8::20]:10254");
   assert.equal(urls.api, "http://[2001:db8::20]:10256");
   rmSync(dir, { recursive: true, force: true });
+
+  // A bind alone is where ports publish, not an address: the running stack
+  // advertises localhost, so the success note does too.
+  const bare = makeEnv(["ONECLI_BIND_HOST=172.17.0.1"]);
+  assert.deepEqual(resolveDisplayUrls(bare.env), {
+    external: "http://localhost:10254",
+    api: "http://localhost:10256",
+    gateway: "http://localhost:10255",
+  });
+  rmSync(bare.dir, { recursive: true, force: true });
 });
 
 // An upgrade of a 2.x install on an IPv6 bind: its file has the bind and

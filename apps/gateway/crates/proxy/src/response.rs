@@ -1342,10 +1342,6 @@ mod tests {
         }
     }
 
-    // The chain head, table-tested env-free (the pure mirror of the Node
-    // resolver): canonical beats alias, alias keeps working, a non-loopback
-    // bind seeds (warned via source), loopback and wildcard binds never do.
-
     #[test]
     fn proxy_auth_required_has_correct_status_and_header() {
         let resp = proxy_auth_required();

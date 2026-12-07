@@ -116,7 +116,12 @@ export const agentCheckBodySchema = z
     url: z
       .string()
       .max(8192)
-      .regex(/^https?:\/\/[^\s/?#]+/i, "Use a full http or https address.")
+      // Case-insensitive by hand: an OpenAPI pattern cannot carry a flag
+      // (see `pattern-flags.ts`).
+      .regex(
+        /^[hH][tT][tT][pP][sS]?:\/\/[^\s/?#]+/,
+        "Use a full http or https address.",
+      )
       .openapi({ description: "The full address of the call you plan." }),
   })
   .openapi("AgentCheckRequest");
@@ -125,7 +130,7 @@ export const agentCheckSchema = z
   .object({
     decision: z.enum(CHECK_DECISIONS).openapi({
       description:
-        "allowed: it would be sent with your item. blocked: a rule or a usage limit refuses it. needs_approval: a person must approve it first. no_item: nothing of yours serves it, so it would be sent with no credential. destination_refused: the gateway does not send there.",
+        "allowed: it would be sent with your item. blocked: it would be refused, by a rule, by no rule allowing it, by a usage limit, because the app is not available to your vault or your connection may not reach it, or because it is plain http and would carry a credential. reason says which. needs_approval: a person must approve it first. no_item: nothing of yours serves it, so it would be sent with no credential. destination_refused: the gateway does not send there.",
     }),
     item: z.object({ id: z.string() }).nullable().openapi({
       description:

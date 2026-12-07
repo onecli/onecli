@@ -4,24 +4,18 @@ import { ScreenSkeleton } from "@/lib/screens/skeletons/screen-skeleton";
 import { TableSkeleton } from "@/lib/screens/skeletons/table-skeleton";
 import { ConnectAgentButtonSkeleton } from "@/lib/screens/your-agent/connect-agent-button-skeleton";
 import { YourAgentSkeleton } from "@/lib/screens/your-agent/your-agent-skeleton";
-import { AGENTS_DESCRIPTION, AgentsSection } from "./agents-section";
+import { AgentsSection } from "./agents-section";
 
 /**
- * Agents while the page loads, shaped like `AgentsScreen`: its real title,
- * line and section headings (they never change), Connect an agent, your
- * agent's line or the sign-in card as this browser saw it last, then the
- * search, the Vault filter and the list.
+ * Agents while the page loads, shaped like `AgentsScreen`: its real title
+ * and section heading (they never change), Connect an agent, the signed-in
+ * line or the sign-in card as this browser saw it last, then the search,
+ * the Vault filter and the list.
  */
 export const AgentsScreenSkeleton = () => (
   <ScreenSkeleton label="Loading agents">
-    <PageHeader
-      title="Agents"
-      description={AGENTS_DESCRIPTION}
-      action={<ConnectAgentButtonSkeleton />}
-    />
-    <AgentsSection title="Your agent">
-      <YourAgentSkeleton place="agents" />
-    </AgentsSection>
+    <PageHeader title="Agents" action={<ConnectAgentButtonSkeleton />} />
+    <YourAgentSkeleton place="agents" />
     <AgentsSection title="Connected to vaults">
       <div className="flex flex-col gap-4">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center">

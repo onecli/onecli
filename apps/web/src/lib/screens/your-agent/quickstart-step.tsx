@@ -6,16 +6,14 @@ export interface QuickstartStepProps extends Omit<
 > {
   step: number;
   title: string;
-  /** One level under the card's own title. */
-  level: "h3" | "h4";
 }
 
 /** One numbered step of the sign-in card: its number in a small box, its
- *  title beside it, and an optional line underneath the title. */
+ *  title beside it (one level under the card's h2), and a line or an
+ *  action underneath the title. */
 export const QuickstartStep = ({
   step,
   title,
-  level: Title,
   className,
   children,
   ...props
@@ -30,7 +28,7 @@ export const QuickstartStep = ({
     >
       {step}
     </span>
-    <Title className="text-sm leading-5 font-medium">{title}</Title>
+    <h3 className="text-sm leading-5 font-medium">{title}</h3>
     {children ? <div className="col-start-2 pt-px">{children}</div> : null}
   </li>
 );

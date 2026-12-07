@@ -1,37 +1,33 @@
 "use client";
 
-import { Skeleton } from "@onecli/ui/components/skeleton";
 import { useMe } from "@/hooks/use-me";
-import { AgentTile } from "@/lib/screens/agents/agent-tile";
-import { yourAgentName } from "@/lib/screens/agents/agent-prompt";
-import type { YourAgentPlace } from "./sign-in-card-layout";
+import { firstName } from "@/lib/user-display";
 import { YourAgentRowLayout } from "./your-agent-row-layout";
 
 export interface YourAgentRowProps {
-  place: YourAgentPlace;
-  /** Which agent signed in (claude, codex, ...). null: unknown. */
-  kind: string | null;
   /** On the right: Connect an agent, or the day it signed in. */
   aside: React.ReactNode;
 }
 
 /**
- * The person's signed-in agent: "Tomer's Claude", Acts as you, and what
- * it can do. The name waits for the person's own name rather than
- * showing "Your agent" first and then changing.
+ * The person's sign-in: a terminal tile, "<first name> is connected", and
+ * what their agent can do. Only the person's own `onecli login` key in this
+ * organization draws it (`useYourAgent`), so the name is always the
+ * signed-in person's. It waits for that name rather than showing a
+ * stand-in first and then changing. With no name to read: "You are
+ * connected".
  */
-export const YourAgentRow = ({ place, kind, aside }: YourAgentRowProps) => {
+export const YourAgentRow = ({ aside }: YourAgentRowProps) => {
   const me = useMe();
+  const first = firstName(me.data?.user.name, me.data?.user.email);
   return (
     <YourAgentRowLayout
-      place={place}
-      tile={<AgentTile kind={kind} />}
       name={
-        me.isPending ? (
-          <Skeleton className="my-0.5 h-4 w-28" />
-        ) : (
-          yourAgentName(me.data?.user, kind)
-        )
+        me.isPending
+          ? null
+          : first
+            ? `${first} is connected`
+            : "You are connected"
       }
       aside={aside}
     />

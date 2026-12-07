@@ -56,8 +56,13 @@ vi.mock("@/lib/api/v2-items", async (original) => ({
 const { AgentList } = await import("./agent-list");
 const { V2ApiError } = await import("@/lib/api/v2-client");
 
-const ENGINEERING = { id: "v1", name: "Engineering", personal: false };
-const MINE = { id: "v2", name: "Personal", personal: true };
+const ENGINEERING = {
+  id: "v1",
+  name: "Engineering",
+  personal: false,
+  logoUrl: null,
+};
+const MINE = { id: "v2", name: "Personal", personal: true, logoUrl: null };
 
 const agent = (
   n: number,
@@ -86,6 +91,7 @@ const vault = (picked: typeof ENGINEERING): Vault => ({
   createdAt: "2026-11-01T10:00:00.000Z",
   members: [],
   memberCount: 0,
+  logoUrl: null,
   lastUsedAt: null,
 });
 

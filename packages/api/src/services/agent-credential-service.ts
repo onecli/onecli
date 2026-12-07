@@ -8,6 +8,7 @@ import {
   AUDIT_SERVICES,
   AUDIT_SOURCE,
   AUDIT_STATUS,
+  serviceAuditMember,
   writeAuditRowOrThrow,
   writeServiceAuditRowOrThrow,
 } from "./audit-service";
@@ -248,32 +249,12 @@ export const assertAgentNameFreeInTx = async (
  * Exported for its own test: the audit writer refuses a suspended member
  * too, and each of the two must hold alone.
  */
-export const auditMemberFor = async (
+export const auditMemberFor = (
   tx: Prisma.TransactionClient,
   token: ConnectTokenPrincipal,
-): Promise<{ userId: string; userEmail: string }> => {
-  const active = {
-    organizationId: token.organizationId,
-    status: { not: "suspended" },
-  };
-  const select = { userId: true, userEmail: true } as const;
-  const maker = token.createdByUserId
-    ? await tx.organizationMember.findFirst({
-        where: { ...active, userId: token.createdByUserId },
-        select,
-      })
-    : null;
-  const member =
-    maker ??
-    (await tx.organizationMember.findFirst({
-      where: { ...active, role: "owner" },
-      orderBy: [{ createdAt: "asc" }, { userId: "asc" }],
-      select,
-    }));
+): Promise<{ userId: string; userEmail: string }> =>
   // Fail closed: no one to record it against, so nothing is made.
-  if (!member) throw new ServiceError("FORBIDDEN", "Not allowed.");
-  return member;
-};
+  serviceAuditMember(tx, token.organizationId, token.createdByUserId);
 
 /**
  * Makes the agent, its link to the vault's access record, its credential

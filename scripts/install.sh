@@ -158,12 +158,14 @@ strip_trailing_slashes() {
   printf '%s' "$1" | sed 's:/*$::'
 }
 
-# LEGACY(next-major): whether a bind host may seed the canonical URL —
-# non-blank, non-loopback, non-wildcard, the SAME rule as the resolver, the
-# wizard, and the gateway mirror (ledger: packages/api/src/lib/public-origins.ts). A loopback bind means the localhost defaults are already right; a
-# wildcard is a listen address that must never become an advertised one (the
-# resolver rejects it at boot, so freezing it would crash-loop the stack).
-bind_seeds_url() {
+# Whether a bind host names an address people and agents can reach: non-blank,
+# non-loopback, non-wildcard (the same rule as the setup wizard). Install
+# writes such a bind into the .env as ONECLI_EXTERNAL_URL and the agents'
+# gateway address. The running stack never reads a URL from the bind. A
+# loopback bind means the localhost defaults are already right; a wildcard is
+# a listen address that must never become an advertised one (the resolver
+# rejects it at boot, so writing it would crash-loop the stack).
+bind_is_reachable() {
   case "$1" in
     "" | 127.0.0.1 | ::1 | "[::1]" | localhost | 0.0.0.0 | :: | "[::]") return 1 ;;
   esac
@@ -256,7 +258,7 @@ provision_external_url() {
   if [ -n "${APP_URL:-}" ]; then
     return 0
   fi
-  if bind_seeds_url "$ONECLI_BIND_HOST"; then
+  if bind_is_reachable "$ONECLI_BIND_HOST"; then
     _url="http://$(url_host "$ONECLI_BIND_HOST"):${ONECLI_APP_PORT:-10254}"
     # Defense in depth: an exotic bind value that would not survive the
     # resolver's boot validation gets the hint instead of a frozen line the
@@ -285,7 +287,7 @@ provision_agent_proxy_address() {
   if [ -n "$(env_or_file ONECLI_AGENT_PROXY_ADDRESS)" ] || [ -n "$(env_or_file GATEWAY_BASE_URL)" ]; then
     return 0
   fi
-  bind_seeds_url "$ONECLI_BIND_HOST" || return 0
+  bind_is_reachable "$ONECLI_BIND_HOST" || return 0
   _agent_host="$ONECLI_BIND_HOST"
   case "$ONECLI_BIND_HOST" in
     *:*)
@@ -313,17 +315,14 @@ resolve_display_urls() {
     _class="alias"
   fi
   if [ -z "$RESOLVED_EXTERNAL" ]; then
-    if bind_seeds_url "$ONECLI_BIND_HOST"; then
-      RESOLVED_EXTERNAL="http://$(url_host "$ONECLI_BIND_HOST"):${ONECLI_APP_PORT:-10254}"
-    else
-      RESOLVED_EXTERNAL="http://localhost:${ONECLI_APP_PORT:-10254}"
-    fi
+    RESOLVED_EXTERNAL="http://localhost:${ONECLI_APP_PORT:-10254}"
     _class="derived"
   fi
   RESOLVED_EXTERNAL=$(strip_trailing_slashes "$RESOLVED_EXTERNAL")
   # A bare legacy APP_URL never derives the other origins (frozen contract);
-  # canonical and detected addresses do: https means one proxied origin with
-  # the gateway under /gw, http means same host on the service ports.
+  # the canonical URL and the localhost default do: https means one proxied
+  # origin with the gateway under /gw, http means same host on the service
+  # ports.
   if [ "$_class" = "alias" ]; then
     RESOLVED_API="http://localhost:${ONECLI_API_PORT:-10256}"
     RESOLVED_GATEWAY="http://localhost:${ONECLI_GATEWAY_PORT:-10255}"

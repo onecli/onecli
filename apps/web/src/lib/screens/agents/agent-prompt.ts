@@ -1,5 +1,3 @@
-import { kindLabel } from "./agent-words";
-
 /** Where the new agent runs, in the order the dialog offers them. */
 export const AGENT_HOSTS = [
   "boat",
@@ -83,23 +81,4 @@ export const buildAgentPrompt = ({
 }): string => {
   const named = cleanName(name);
   return `Connect a new agent${named ? ` named "${named}"` : ""} to the "${cleanName(vault)}" vault. It runs ${AGENT_HOST_WORDS[host].where}.`;
-};
-
-/** The short word for an agent in a name: "Tomer's Claude", not "Tomer's
- *  Claude Code". Others use their own label. */
-const SHORT_KIND: Record<string, string> = { claude: "Claude" };
-
-/**
- * Your signed-in agent's name: "Tomer's Claude", from your first name (or
- * the part of your email before the @) and the agent it is. Unknown kind:
- * "Tomer's agent".
- */
-export const yourAgentName = (
-  person: { name?: string | null; email?: string | null } | null | undefined,
-  kind?: string | null,
-): string => {
-  const first =
-    person?.name?.trim().split(/\s+/)[0] || person?.email?.split("@")[0] || "";
-  const what = kind ? (SHORT_KIND[kind] ?? kindLabel(kind)) : "agent";
-  return first ? `${first}'s ${what}` : "Your agent";
 };

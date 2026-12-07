@@ -39,6 +39,9 @@ vi.mock("@onecli/api/lib/registration", () => ({
 vi.mock("@onecli/api/lib/logger", () => ({
   logger: { error: vi.fn() },
 }));
+vi.mock("@onecli/api/lib/agent-auth-discovery", () => ({
+  authMdUrl: () => "https://onecli.example.test/auth.md",
+}));
 vi.mock("./_components/signup-content", () => ({
   SignupContent: (props: Record<string, unknown>) => {
     state.rendered.push(props);
@@ -66,6 +69,7 @@ describe("sign-up, open-source build", () => {
     // Exactly the ordinary sign-up's props: nothing from the token rides in.
     expect(Object.keys(propsOf(page)).sort()).toEqual([
       "adoptsExistingInstall",
+      "authMdUrl",
       "firstAccount",
       "googleConfigured",
     ]);
@@ -73,6 +77,7 @@ describe("sign-up, open-source build", () => {
       googleConfigured: false,
       firstAccount: false,
       adoptsExistingInstall: false,
+      authMdUrl: "https://onecli.example.test/auth.md",
     });
     expect(tokenSignUpPage).toHaveBeenCalledWith("tok-1", false);
     expect(state.redirects).toEqual([]);
@@ -84,6 +89,7 @@ describe("sign-up, open-source build", () => {
       googleConfigured: false,
       firstAccount: false,
       adoptsExistingInstall: false,
+      authMdUrl: "https://onecli.example.test/auth.md",
     });
     expect(tokenSignUpPage).not.toHaveBeenCalled();
   });

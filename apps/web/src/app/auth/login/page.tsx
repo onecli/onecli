@@ -4,6 +4,7 @@ import { registrationState } from "@onecli/api/lib/registration";
 import { isEmailConfigured } from "@onecli/api/services/email-service";
 import { logger } from "@onecli/api/lib/logger";
 import { buildCapability } from "@onecli/api/lib/build-capabilities";
+import { authMdUrl } from "@onecli/api/lib/agent-auth-discovery";
 import { GOOGLE_CLIENT_ID } from "@/lib/env";
 import { LoginContent } from "./_components/login-content";
 
@@ -52,6 +53,10 @@ export default async function LoginPage() {
       // No mail provider means a reset link can never arrive, so the offer is
       // hidden rather than made and silently broken.
       emailConfigured={local && isEmailConfigured()}
+      // This install's own auth.md, for an agent that reached the form: the
+      // hosted one would send it to another service. A build with its own
+      // sign-in links its own.
+      authMdUrl={local ? authMdUrl() : null}
     />
   );
 }

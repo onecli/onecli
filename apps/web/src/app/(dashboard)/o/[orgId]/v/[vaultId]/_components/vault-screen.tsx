@@ -26,7 +26,8 @@ import { SourcesSheet } from "@/lib/screens/sources/sources-sheet";
 import { DeleteVaultDialog } from "@/lib/screens/vaults/delete-vault-dialog";
 import { RenameVaultDialog } from "@/lib/screens/vaults/rename-vault-dialog";
 import { VaultRowMenu } from "@/lib/screens/vaults/vault-row-menu";
-import { VaultTile } from "@/lib/screens/vaults/vault-tile";
+import { EditableVaultTile } from "@/lib/screens/vaults/editable-vault-tile";
+import { useVaultImage } from "@/lib/screens/vaults/use-vault-image";
 import { ActivityLog } from "@/lib/screens/activity/activity-log";
 import { agentSearchFrom } from "@/lib/screens/agents/agent-list";
 import { VaultPeople } from "@private/vault-people";
@@ -55,6 +56,8 @@ export const VaultScreen = ({ orgId, vaultId }: VaultScreenProps) => {
   const tab = vaultTabFrom(params.get("tab"));
   const cursor = params.get("cursor") || null;
   const vault = useVault(vaultId);
+  // The head's tile and its menu change the same image.
+  const image = useVaultImage(vaultId);
 
   const [renameOpen, setRenameOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -90,7 +93,7 @@ export const VaultScreen = ({ orgId, vaultId }: VaultScreenProps) => {
       />
     );
 
-  const { name, itemCount, agentCount, personal } = vault.data;
+  const { name, itemCount, agentCount, personal, logoUrl } = vault.data;
   // The count beside a tab, from the vault's own answer, as the mock has
   // it. The other tabs have none to show.
   const tabCount: Partial<Record<VaultTab, number>> = {
@@ -110,7 +113,12 @@ export const VaultScreen = ({ orgId, vaultId }: VaultScreenProps) => {
         <div className="flex items-start justify-between gap-4">
           <div className="flex min-w-0 flex-col gap-1">
             <div className="flex min-w-0 items-center gap-3">
-              <VaultTile name={name} personal={personal} />
+              <EditableVaultTile
+                name={name}
+                personal={personal}
+                logoUrl={logoUrl}
+                image={image}
+              />
               <h1 className="min-w-0 text-xl font-semibold tracking-tight break-words">
                 {name}
               </h1>
@@ -145,6 +153,9 @@ export const VaultScreen = ({ orgId, vaultId }: VaultScreenProps) => {
                       setDeleteOpen(true);
                     }
               }
+              // Its person dresses a personal vault too.
+              onChangeImage={image.choose}
+              onRemoveImage={logoUrl ? image.remove : undefined}
               onSources={(from) => {
                 opener.current = from;
                 setSourcesOpen(true);
@@ -201,7 +212,7 @@ export const VaultScreen = ({ orgId, vaultId }: VaultScreenProps) => {
         <TabsContent value="agents" className="panel-enter">
           <VaultAgents
             orgId={orgId}
-            vault={{ id: vaultId, name, personal }}
+            vault={{ id: vaultId, name, personal, logoUrl }}
             q={agentSearchFrom(params.get("q"))}
             cursor={cursor}
           />
@@ -215,7 +226,7 @@ export const VaultScreen = ({ orgId, vaultId }: VaultScreenProps) => {
       </Tabs>
 
       <AddItemDialog
-        vault={{ id: vaultId, name, personal }}
+        vault={{ id: vaultId, name, personal, logoUrl }}
         open={addOpen}
         onOpenChange={setAddOpen}
         onCloseAutoFocus={returnFocus}

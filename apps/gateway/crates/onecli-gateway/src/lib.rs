@@ -173,7 +173,7 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
     // the web app it has no incoming browser request to derive its own address
     // from. The configured external URL is the only thing that can tell it.
     // Say so once, loudly, rather than emitting links that look real and go
-    // nowhere. All three warnings derive from the cached resolution, so they
+    // nowhere. Both warnings derive from the cached resolution, so they
     // describe the value actually in use.
     {
         use context::DashboardUrlSource;
@@ -186,13 +186,6 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
                  anyone reaching OneCLI on a different address. Set \
                  ONECLI_EXTERNAL_URL (the legacy APP_URL alias also works) to \
                  the URL users browse to."
-            ),
-            DashboardUrlSource::LegacyBind => warn!(
-                url = resolved.url.as_str(),
-                "ONECLI_BIND_HOST is seeding the dashboard URL (deprecated, \
-                 removed next major). Pin it: add ONECLI_EXTERNAL_URL={} to \
-                 the .env beside docker-compose.yml.",
-                resolved.url
             ),
             DashboardUrlSource::Canonical => {
                 if let Some(alias) = resolved.alias_conflict.as_deref() {

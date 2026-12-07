@@ -9,6 +9,9 @@ import {
 } from "@onecli/api/lib/public-origins";
 import { forwardToApi } from "@onecli/api/lib/request-log";
 import { requestBodyLimit } from "@onecli/api/lib/request-body";
+import { API_V1_PREFIX } from "@onecli/api/lib/api-surface";
+import { errorBody } from "@onecli/api/lib/openapi/errors";
+import { notFoundHandler } from "@onecli/api/middleware/error-handler";
 import { LEGACY_PROJECT_HEADER } from "@onecli/api/lib/legacy-project-compat";
 import {
   BETTER_AUTH_BASE_PATH,
@@ -26,6 +29,12 @@ import { peerAddressOf } from "./peer-address";
 import { peerAddressMiddleware } from "@onecli/api/lib/auth-peer-address";
 
 const appUrl = appOrigin();
+
+/** The docs index an agent reads first. */
+const DOCS_INDEX = "https://onecli.sh/docs/llms.txt";
+
+const isV1Path = (path: string): boolean =>
+  path === API_V1_PREFIX || path.startsWith(`${API_V1_PREFIX}/`);
 
 // The api-server is the only API server in every edition. Every provider
 // (crypto, org OAuth, the build's hooks and routes) resolves inside
@@ -109,16 +118,25 @@ export const createServerApp = (): Hono => {
     );
   }
 
+  // `/v1` keeps its own 404 shape. Anything else outside both surfaces (the
+  // bare root, a typo) answers in the `/v2` shape, pointing to the docs
+  // index an agent starts from. `/v2` answers its own 404s (`mountV2`).
   app.notFound((c) =>
-    c.json(
-      {
-        error: {
-          message: `Unrecognized request URL (${c.req.method}: ${c.req.path}). Please see https://onecli.sh/docs/api-reference for available endpoints.`,
-          type: "invalid_request_error",
-        },
-      },
-      404,
-    ),
+    isV1Path(c.req.path)
+      ? notFoundHandler(c)
+      : c.json(
+          {
+            error: {
+              ...errorBody(
+                c,
+                "not_found",
+                `No route for ${c.req.method} ${c.req.path}. Start at ${DOCS_INDEX}.`,
+              ).error,
+              docUrl: DOCS_INDEX,
+            },
+          },
+          404,
+        ),
   );
 
   // Backwards-compatible: /api/* → /v1/*

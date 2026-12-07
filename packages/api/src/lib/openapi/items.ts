@@ -31,7 +31,7 @@ import {
 } from "../../services/audit-service";
 import {
   hostPatternSchema,
-  injectionConfigSchema,
+  injectionFormsSchema,
 } from "../../validations/secret";
 import type { ItemView } from "../../services/item-service";
 import {
@@ -310,15 +310,42 @@ const keyFields = {
   }),
 };
 
+/**
+ * Where an API key goes in a call. Required: the API refuses a key with no
+ * place to put it (the service checks it again).
+ *
+ * `.meta()`, not `.openapi()`: the schema comes from `validations/secret`,
+ * which the dashboard shares and which builds on plain `zod`, so the
+ * `.openapi()` method may not be on it. The OpenAPI file reads `.meta()` too.
+ */
+const injectionField = injectionFormsSchema.meta({
+  description: [
+    "Where the gateway puts the key in a call. Exactly one form:",
+    "",
+    '- `headerName`, with an optional `valueFormat`: a header. `valueFormat` is the header\'s value with `{value}` where the key goes (`{value}` when left out). For a bearer token: `{"headerName": "Authorization", "valueFormat": "Bearer {value}"}`.',
+    "- `paramName`, with an optional `paramFormat`: a query parameter, formatted the same way.",
+    "- `pathTemplate`: the URL path. It starts with `/` and holds `{value}` once, for example `/bot{value}`. The agent sends any filler in that place.",
+    "- `pathRegex` and `pathReplacement`: the path rewritten by a regular expression. `pathReplacement` uses `$1` for a capture and `{value}` for the key.",
+  ].join("\n"),
+  example: { headerName: "Authorization", valueFormat: "Bearer {value}" },
+});
+
 export const createItemBodySchema = z
   .discriminatedUnion("kind", [
     z
       .object({
         kind: z.literal("api_key"),
         ...keyFields,
-        hostPattern: hostPatternSchema,
-        pathPattern: z.string().max(1000).optional(),
-        injectionConfig: injectionConfigSchema,
+        hostPattern: hostPatternSchema.meta({
+          description:
+            "The host the gateway sends the key to, for example `api.example.com`, or a wildcard such as `*.example.com`. Never a URL, a path, or a wildcard over a public suffix such as `*.com`.",
+          example: "api.example.com",
+        }),
+        pathPattern: z.string().max(1000).optional().openapi({
+          description:
+            "Only calls whose path matches, for example `/v1/*` (that path and everything under it). Left out: every path on the host.",
+        }),
+        injectionConfig: injectionField,
       })
       .strict(),
     z

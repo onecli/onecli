@@ -13,6 +13,7 @@ import {
   RESULT_WORDS,
   TIME_SPANS,
   TIME_SPAN_ORDER,
+  shortId,
   timeSpanFrom,
   type TimeSpan,
 } from "./activity-words";
@@ -41,10 +42,10 @@ export interface ActivityFiltersProps {
 const isResult = (value: string): value is ActivityResult =>
   ACTIVITY_RESULTS.some((result) => result === value);
 
-/** A picked id that is not in the first page still shows, by its id. */
+/** A picked id that is not in the first page still shows, by its short id. */
 export const withPicked = (list: Named[], picked: string | null): Named[] =>
   picked && !list.some(({ id }) => id === picked)
-    ? [...list, { id: picked, name: picked }]
+    ? [...list, { id: picked, name: shortId(picked) }]
     : list;
 
 /** Vault, agent, result and time, for the request log. */

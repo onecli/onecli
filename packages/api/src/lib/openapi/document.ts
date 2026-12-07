@@ -2,6 +2,7 @@ import { OpenAPIHono } from "@hono/zod-openapi";
 import type { ApiEnv } from "../../types";
 import { sortKeys } from "../sort-keys";
 import { createV2App } from "./app";
+import { flaggedPatterns } from "./pattern-flags";
 
 /**
  * The shared `/v2` app as the OpenAPI file sees it: only the shared routes,
@@ -17,12 +18,16 @@ const publicV2 = () => {
 export const documentTextOf = (
   app: OpenAPIHono<ApiEnv>,
   info: { title: string; version: string; description: string },
-): string =>
-  `${JSON.stringify(
-    sortKeys(app.getOpenAPI31Document({ openapi: "3.1.0", info })),
-    null,
-    2,
-  )}\n`;
+): string => {
+  const doc = app.getOpenAPI31Document({ openapi: "3.1.0", info });
+  const flagged = flaggedPatterns(doc);
+  if (flagged.length > 0) {
+    throw new Error(
+      `A regex flag cannot go into an OpenAPI pattern. Spell the regex out with no flag:\n${flagged.join("\n")}`,
+    );
+  }
+  return `${JSON.stringify(sortKeys(doc), null, 2)}\n`;
+};
 
 /** The OpenAPI 3.1 file, as the exact text written to `openapi/v2.json`. */
 export const openApiDocumentText = (): string =>

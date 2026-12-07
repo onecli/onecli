@@ -80,7 +80,7 @@ describe("a vault's Agents tab", () => {
       expect(connect).toBeDisabled();
     expect(
       within(block).getByRole("link", {
-        name: "Sign in your agent first",
+        name: "Sign in first",
       }),
     ).toHaveAttribute("href", "/o/o1/agents");
   });
@@ -95,6 +95,6 @@ describe("a vault's Agents tab", () => {
     expect(
       screen.getByText("connect dialog on Engineering"),
     ).toBeInTheDocument();
-    expect(screen.queryByText("Sign in your agent first")).toBeNull();
+    expect(screen.queryByText("Sign in first")).toBeNull();
   });
 });
