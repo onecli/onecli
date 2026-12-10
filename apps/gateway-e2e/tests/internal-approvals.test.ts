@@ -1,11 +1,11 @@
 import { describe, expect, vi } from "vitest";
 
-import { recordFetch } from "../src/api.js";
+import { DOOR_SECRET, recordFetch } from "../src/api.js";
 import { waitForApproval } from "../src/control.js";
 import type { GatewayHandle } from "../src/gateway.js";
 import { startHeldRequest } from "../src/proxy.js";
 import { scenario, type Cx } from "../src/scenario.js";
-import { SESSION_ENV, addSignedInPerson } from "../src/session.js";
+import { SIGN_IN_ENV, addSignedInPerson } from "../src/person.js";
 
 /**
  * The gateway's door for the api, for held approvals
@@ -22,12 +22,9 @@ import { SESSION_ENV, addSignedInPerson } from "../src/session.js";
  * Hermetic: the upstream is a local stub.
  */
 
-// Built here, 40 characters (the gateway's floor is 32), so no key-shaped
-// literal sits in the file.
-const INTERNAL_SECRET = "e2e-door".repeat(5);
-const SECRET_HEADER = { "x-gateway-secret": INTERNAL_SECRET };
+const SECRET_HEADER = { "x-gateway-secret": DOOR_SECRET };
 const WITH_DOOR = {
-  env: { GATEWAY_INTERNAL_SECRET: INTERNAL_SECRET, ...SESSION_ENV },
+  env: { GATEWAY_INTERNAL_SECRET: DOOR_SECRET, ...SIGN_IN_ENV },
 };
 
 /** The owner's key (to watch the held call) and a rule that holds it. */
@@ -98,7 +95,7 @@ const idsOf = (answer: Answer): string[] => {
   );
 };
 
-/** The owner's agent makes a call that is held. */
+/** The owner's session makes a call that is held. */
 const holdOneCall = async (cx: Cx, gw: GatewayHandle) => {
   const upstream = await cx.upstream();
   upstream.respond({ status: 200, body: JSON.stringify({ sent: true }) });
@@ -107,7 +104,7 @@ const holdOneCall = async (cx: Cx, gw: GatewayHandle) => {
     {
       method: "POST",
       url: upstream.url("/v1/send"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       body: "{}",
     },
     300,
@@ -124,7 +121,7 @@ const expectStillHeld = async (
   upstream: { requests(): readonly unknown[] },
 ) => {
   const list = await pending(gw.origin, {
-    workspaceId: cx.ids.workspace,
+    workspaceId: cx.ids.vault,
     userId: cx.ids.user,
   });
   expect(list.status).toBe(200);
@@ -158,7 +155,7 @@ const decidedLog = (cx: Cx, approvalId: string, decision: string) =>
 const REFUSED = {
   error: {
     code: "FORBIDDEN",
-    message: "This person may not act on this workspace.",
+    message: "This person may not act on this vault.",
     details: [],
   },
 };
@@ -199,14 +196,14 @@ describe("the gateway's door for the api: held approvals", () => {
       const member = await addSignedInPerson(cx, "m", { member: true });
       const stranger = await addSignedInPerson(cx, "x");
       const as = (userId: string) => ({
-        workspaceId: cx.ids.workspace,
+        workspaceId: cx.ids.vault,
         userId,
       });
 
       await withApiClient(
         {
           GATEWAY_INTERNAL_URL: gw.origin,
-          GATEWAY_INTERNAL_SECRET: INTERNAL_SECRET,
+          GATEWAY_INTERNAL_SECRET: DOOR_SECRET,
         },
         async (client) => {
           // A person with no key at all reads what waits.
@@ -218,7 +215,7 @@ describe("the gateway's door for the api: held approvals", () => {
           // A person of no organization is refused, and decides nothing.
           await expect(
             client.listPendingApprovalsAtGateway(as(stranger.id)),
-          ).rejects.toThrow("HTTP 403");
+          ).rejects.toThrow("gateway refused the person for this vault");
           expect(
             await client.decideApprovalAtGateway({
               ...as(stranger.id),
@@ -260,7 +257,7 @@ describe("the gateway's door for the api: held approvals", () => {
       const gw = await cx.startGateway(WITH_DOOR);
       const { upstream, approval } = await holdOneCall(cx, gw);
       const actor = {
-        workspaceId: cx.ids.workspace,
+        workspaceId: cx.ids.vault,
         userId: cx.ids.user,
       };
       await withApiClient(
@@ -290,7 +287,7 @@ describe("the gateway's door for the api: held approvals", () => {
     const gw = await cx.startGateway(WITH_DOOR);
     const { upstream, held, approval } = await holdOneCall(cx, gw);
     const actor = {
-      workspaceId: cx.ids.workspace,
+      workspaceId: cx.ids.vault,
       userId: cx.ids.user,
     };
     // The api knows the gateway's address and holds no secret: there is
@@ -326,7 +323,7 @@ describe("the gateway's door for the api: held approvals", () => {
     await withApiClient(
       {
         GATEWAY_INTERNAL_URL: gw.origin,
-        GATEWAY_INTERNAL_SECRET: INTERNAL_SECRET,
+        GATEWAY_INTERNAL_SECRET: DOOR_SECRET,
       },
       async (client) => {
         const rows = await client.listPendingApprovalsAtGateway(actor);
@@ -350,7 +347,7 @@ describe("the gateway's door for the api: held approvals", () => {
       await cx.seed(HELD_WORLD);
       const gw = await cx.startGateway(WITH_DOOR);
       const { upstream, held, approval } = await holdOneCall(cx, gw);
-      const names = { workspaceId: cx.ids.workspace, userId: cx.ids.user };
+      const names = { workspaceId: cx.ids.vault, userId: cx.ids.user };
 
       // The same rows the person's own key reads.
       const keyed = await answerOf(
@@ -387,7 +384,7 @@ describe("the gateway's door for the api: held approvals", () => {
       // No key and no secret in the gateway's log.
       const logs = gw.logs();
       expect(logs).toContain('"auth_method":"internal"');
-      expect(logs).not.toContain(INTERNAL_SECRET);
+      expect(logs).not.toContain(DOOR_SECRET);
       expect(logs).not.toContain(cx.ids.apiKey);
     },
   );
@@ -398,7 +395,7 @@ describe("the gateway's door for the api: held approvals", () => {
     const { upstream, held, approval } = await holdOneCall(cx, gw);
 
     const decided = await decide(gw.origin, approval.id, {
-      workspaceId: cx.ids.workspace,
+      workspaceId: cx.ids.vault,
       userId: cx.ids.user,
       decision: "deny",
     });
@@ -416,22 +413,22 @@ describe("the gateway's door for the api: held approvals", () => {
     const gw = await cx.startGateway(WITH_DOOR);
     const person = await addSignedInPerson(cx, "s", { member: true });
     const { upstream, held, approval } = await holdOneCall(cx, gw);
-    const names = { workspaceId: cx.ids.workspace, userId: cx.ids.user };
+    const names = { workspaceId: cx.ids.vault, userId: cx.ids.user };
 
     const refused: Record<string, Record<string, string>> = {
       "no credential": {},
-      "a wrong secret": { "x-gateway-secret": `${INTERNAL_SECRET}x` },
+      "a wrong secret": { "x-gateway-secret": `${DOOR_SECRET}x` },
       "a prefix of the secret": {
-        "x-gateway-secret": INTERNAL_SECRET.slice(0, -1),
+        "x-gateway-secret": DOOR_SECRET.slice(0, -1),
       },
       "an empty secret": { "x-gateway-secret": "" },
-      "the secret as a bearer": { authorization: `Bearer ${INTERNAL_SECRET}` },
+      "the secret as a bearer": { authorization: `Bearer ${DOOR_SECRET}` },
       // The owner's own key decides on the keyed route. It is not the api.
       "the person's own key": { authorization: `Bearer ${cx.ids.apiKey}` },
-      "an agent token": { authorization: `Bearer ${cx.ids.agentToken}` },
-      "a session": {
+      "a session token": { authorization: `Bearer ${cx.ids.sessionToken}` },
+      "a signed-in person": {
         cookie: person.cookie,
-        "x-workspace-id": cx.ids.workspace,
+        "x-workspace-id": cx.ids.vault,
       },
     };
     for (const [who, headers] of Object.entries(refused)) {
@@ -466,7 +463,7 @@ describe("the gateway's door for the api: held approvals", () => {
 
     const logs = gw.logs();
     expect(logs).toContain("internal auth: refused");
-    expect(logs).not.toContain(INTERNAL_SECRET);
+    expect(logs).not.toContain(DOOR_SECRET);
 
     // The secret opens it, and the held call goes through.
     const decided = await decide(gw.origin, approval.id, {
@@ -488,21 +485,21 @@ describe("the gateway's door for the api: held approvals", () => {
       // A second member, accepted while they are one.
       const member = await addSignedInPerson(cx, "m", { member: true });
       const stranger = await addSignedInPerson(cx, "x");
-      const asMember = { workspaceId: cx.ids.workspace, userId: member.id };
+      const asMember = { workspaceId: cx.ids.vault, userId: member.id };
       const accepted = await pending(gw.origin, asMember);
       expect(accepted.status).toBe(200);
       expect(idsOf(accepted)).toEqual([approval.id]);
 
       // Another organization, its workspace, and a member of it.
       const otherOrg = `${cx.ids.org}-other`;
-      const otherWorkspace = `${cx.ids.workspace}-other`;
+      const otherVault = `${cx.ids.vault}-other`;
       await prisma.organization.create({
         data: { id: otherOrg, name: otherOrg, slug: otherOrg },
       });
       await prisma.workspace.create({
         data: {
-          id: otherWorkspace,
-          name: otherWorkspace,
+          id: otherVault,
+          name: otherVault,
           organizationId: otherOrg,
         },
       });
@@ -548,31 +545,31 @@ describe("the gateway's door for the api: held approvals", () => {
       await expectRefused("a removed member", asMember);
 
       await expectRefused("a person who was never a member", {
-        workspaceId: cx.ids.workspace,
+        workspaceId: cx.ids.vault,
         userId: stranger.id,
       });
       await expectRefused("a person who does not exist", {
-        workspaceId: cx.ids.workspace,
+        workspaceId: cx.ids.vault,
         userId: `${cx.ids.user}-nobody`,
       });
       // The owner here is no member there, and the member there is none here.
       await expectRefused("another organization's workspace", {
-        workspaceId: otherWorkspace,
+        workspaceId: otherVault,
         userId: cx.ids.user,
       });
       await expectRefused("another organization's member", {
-        workspaceId: cx.ids.workspace,
+        workspaceId: cx.ids.vault,
         userId: outsider.id,
       });
       await expectRefused("a workspace that does not exist", {
-        workspaceId: `${cx.ids.workspace}-none`,
+        workspaceId: `${cx.ids.vault}-none`,
         userId: cx.ids.user,
       });
 
       // A member of the other organization may read their own workspace, and
       // cannot decide this one's approval by naming theirs: not found, the
       // answer an id that never existed gets.
-      const theirs = { workspaceId: otherWorkspace, userId: outsider.id };
+      const theirs = { workspaceId: otherVault, userId: outsider.id };
       const ownList = await pending(gw.origin, theirs);
       expect(ownList.status).toBe(200);
       expect(idsOf(ownList)).toEqual([]);
@@ -592,7 +589,7 @@ describe("the gateway's door for the api: held approvals", () => {
       // A second workspace of this organization, which the owner may use.
       // The held call is not listed under it and cannot be decided through
       // it: an approval belongs to one workspace, not to the organization.
-      const sibling = `${cx.ids.workspace}-sibling`;
+      const sibling = `${cx.ids.vault}-sibling`;
       await prisma.workspace.create({
         data: { id: sibling, name: sibling, organizationId: cx.ids.org },
       });
@@ -610,7 +607,7 @@ describe("the gateway's door for the api: held approvals", () => {
       // Nothing above let the call through.
       await expectStillHeld(cx, gw, approval.id, upstream);
       const done = await decide(gw.origin, approval.id, {
-        workspaceId: cx.ids.workspace,
+        workspaceId: cx.ids.vault,
         userId: cx.ids.user,
         decision: "deny",
       });
@@ -624,19 +621,19 @@ describe("the gateway's door for the api: held approvals", () => {
     await cx.seed(HELD_WORLD);
     const gw = await cx.startGateway(WITH_DOOR);
     const { upstream, held, approval } = await holdOneCall(cx, gw);
-    const names = { workspaceId: cx.ids.workspace, userId: cx.ids.user };
+    const names = { workspaceId: cx.ids.vault, userId: cx.ids.user };
     const long = "w".repeat(201);
 
     const badBodies: Record<string, unknown> = {
       "not json": "{",
       "nothing named": {},
-      "no person": { workspaceId: cx.ids.workspace, decision: "approve" },
+      "no person": { workspaceId: cx.ids.vault, decision: "approve" },
       "no workspace": { userId: cx.ids.user, decision: "approve" },
       "no decision": names,
       "a decision that is neither": { ...names, decision: "allow" },
       "an extra field": { ...names, decision: "approve", force: true },
       "a misnamed field": {
-        workspace_id: cx.ids.workspace,
+        workspace_id: cx.ids.vault,
         userId: cx.ids.user,
         decision: "approve",
       },
@@ -670,7 +667,7 @@ describe("the gateway's door for the api: held approvals", () => {
 
     const badQueries: Record<string, Record<string, string>> = {
       "nothing named": {},
-      "no person": { workspaceId: cx.ids.workspace },
+      "no person": { workspaceId: cx.ids.vault },
       "no workspace": { userId: cx.ids.user },
       "an extra field": { ...names, organizationId: cx.ids.org },
       "a blank person": { ...names, userId: " " },

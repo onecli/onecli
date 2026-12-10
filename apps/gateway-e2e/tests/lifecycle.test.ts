@@ -92,7 +92,7 @@ describe("lifecycle", () => {
       const res = await throughProxy(gw.origin, {
         method: "POST",
         url: "http://auth.openai.com/oauth/token",
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           refresh_token: "onecli-managed",

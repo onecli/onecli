@@ -2,7 +2,7 @@ import { Button } from "@onecli/ui/components/button";
 import { MoveFields, type MoveFieldsProps } from "./move-fields";
 
 export interface MoveDialogFrameProps extends MoveFieldsProps {
-  item: string;
+  service: string;
   /** The org has one vault: nothing to move to. */
   noOtherVault?: boolean;
 }
@@ -10,16 +10,16 @@ export interface MoveDialogFrameProps extends MoveFieldsProps {
 /** The move confirm drawn in place, for the gallery's state cells. The
  *  same card the AlertDialog shows, without the portal and the backdrop. */
 export const MoveDialogFrame = ({
-  item,
+  service,
   noOtherVault = false,
   ...fields
 }: MoveDialogFrameProps) => (
   <div className="bg-card grid w-full max-w-lg gap-4 rounded-xl border p-6 shadow-lg">
     <div className="grid gap-1.5">
-      <h3 className="text-lg font-semibold">Move &ldquo;{item}&rdquo;?</h3>
+      <h3 className="text-lg font-semibold">Move &ldquo;{service}&rdquo;?</h3>
       <p className="text-muted-foreground text-sm">
-        Agents on the vault it leaves lose it. Agents on the new vault can use
-        it from their next request.
+        Agent sessions on the vault it leaves lose it. Agent sessions on the new
+        vault can use it from their next request.
       </p>
     </div>
     {noOtherVault ? (

@@ -1,9 +1,8 @@
+import { getAppPermissionDefinition } from "@onecli/api/apps/app-permissions";
 import { describe, expect } from "vitest";
 
-import { defaultConnectionGrant } from "@onecli/api/services/grants-compile";
-
 import { decideApproval, waitForApproval } from "../src/control.js";
-import { compiledGrantStack } from "../src/fixtures.js";
+import { chooseTools } from "../src/fixtures.js";
 import { startForwardProxy } from "../src/forward-proxy.js";
 import { throughMitm } from "../src/mitm.js";
 import { startHeldRequest, throughProxy } from "../src/proxy.js";
@@ -18,7 +17,7 @@ import { scenario, type Cx } from "../src/scenario.js";
  *   every Twilio product host, and never to Twilio's console or web hosts.
  * - Credentials are per region: an IE1 connection's HTTPS request to the US
  *   host is sent to the same product's IE1 host.
- * - Under the default grant, reading the Account resource (which Twilio
+ * - With reads allowed and writes asking, reading the Account resource (which Twilio
  *   answers with the Auth Token) and approving a verification without its
  *   code are both held for a human, never allowed with the read tools.
  */
@@ -29,7 +28,7 @@ const BASIC = `Basic ${Buffer.from(PAIR).toString("base64")}`;
 
 const seed = (cx: Cx, region: string) =>
   cx.seed({
-    grantAll: true,
+    permitAll: true,
     appConnections: [
       {
         provider: "twilio",
@@ -54,7 +53,7 @@ describe("twilio", () => {
       const send = (url: string) =>
         throughProxy(gw.origin, {
           url,
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           timeoutMs: 30_000,
         });
 
@@ -90,7 +89,7 @@ describe("twilio", () => {
       await throughMitm(gw.origin, {
         authority: "messaging.twilio.com:443",
         path: "/v1/Services",
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         caPath: gw.caPath,
       }).catch(() => undefined);
       const targets = proxy.connects();
@@ -101,14 +100,20 @@ describe("twilio", () => {
     }
   });
 
-  // The REAL default grant (what a new connection gets): read tools allowed,
-  // writes and everything unlisted held. Every held request is DENIED, so
+  // Read tools allowed, write tools and everything unlisted asking. Every held request is DENIED, so
   // nothing egresses.
   scenario(
-    "the default grant holds account reads and code-less approvals",
+    "reads allowed and writes asking: account reads and code-less approvals are held",
     async (cx) => {
-      const grant = defaultConnectionGrant("twilio");
-      if (grant.access !== "custom") throw new Error("expected a custom grant");
+      const groups = getAppPermissionDefinition("twilio")?.groups ?? [];
+      const toolsOf = (category: "read" | "write") =>
+        groups
+          .filter((group) => group.category === category)
+          .flatMap((group) => group.tools.map((tool) => tool.id));
+      const ask = toolsOf("write");
+      // A tool listed as both a read and a write asks.
+      const allow = toolsOf("read").filter((tool) => !ask.includes(tool));
+      expect(allow.length).toBeGreaterThan(0);
       await cx.seed({
         withApiKey: true,
         appConnections: [
@@ -118,10 +123,11 @@ describe("twilio", () => {
             credentials: { access_token: PAIR, region: "us1" },
           },
         ],
-        rules: compiledGrantStack("twilio", grant.allow, {
-          ask: grant.ask,
-          otherReads: grant.otherReads,
-          otherWrites: grant.otherWrites,
+        ...chooseTools("twilio", {
+          allow,
+          ask,
+          otherReads: "ask",
+          otherWrites: "ask",
         }),
       });
       const gw = await cx.startGateway();
@@ -144,7 +150,7 @@ describe("twilio", () => {
           {
             method: c.body === undefined ? "GET" : "POST",
             url: c.url,
-            token: cx.ids.agentToken,
+            token: cx.ids.sessionToken,
             headers: { "content-type": "application/x-www-form-urlencoded" },
             body: c.body,
           },

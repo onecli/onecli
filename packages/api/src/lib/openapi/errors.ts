@@ -13,6 +13,10 @@ export const ERROR_STATUS = {
   bad_request: 400,
   validation_failed: 422,
   unauthenticated: 401,
+  // An agent session's own token, its id and secret right, that does not
+  // work: over for good, or paused until its starter can use the vault.
+  session_over: 401,
+  session_paused: 401,
   forbidden: 403,
   not_found: 404,
   conflict: 409,
@@ -20,7 +24,7 @@ export const ERROR_STATUS = {
   idempotency_conflict: 422,
   precondition_required: 428,
   rate_limited: 429,
-  // The four answers of a sign-up poll that is not done yet or never will
+  // The four answers of an agent session request's poll that is not done yet or never will
   // be, with the names and the status RFC 8628 gives them.
   authorization_pending: 400,
   slow_down: 400,
@@ -36,6 +40,8 @@ const ERROR_CODE_LIST = [
   "bad_request",
   "validation_failed",
   "unauthenticated",
+  "session_over",
+  "session_paused",
   "forbidden",
   "not_found",
   "conflict",
@@ -58,6 +64,7 @@ export const ERROR_CODES: readonly ErrorCode[] = ERROR_CODE_LIST;
 export const SERVICE_ERROR_CODES = {
   NOT_FOUND: "not_found",
   BAD_REQUEST: "bad_request",
+  UNAUTHENTICATED: "unauthenticated",
   UNPROCESSABLE: "validation_failed",
   CONFLICT: "conflict",
   FORBIDDEN: "forbidden",
@@ -87,7 +94,7 @@ export const errorBodySchema = z
       }),
       docUrl: z.string().optional().openapi({
         description:
-          "A page that says what to do next. On a 401: how an agent gets a credential.",
+          "A page that says what to do next. On a 401: how an agent gets an agent session.",
       }),
     }),
   })

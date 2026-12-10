@@ -12,9 +12,9 @@ import type {
 } from "@onecli/api/apps/types";
 import { Button } from "@onecli/ui/components/button";
 import { managedShortcut } from "@private/guide-links";
-import { API_ORIGIN, getAuthToken, getWorkspaceId } from "@/lib/api-fetch";
+import { API_ORIGIN, getAuthToken } from "@/lib/api-fetch";
 import { SetupGuideLink } from "@/lib/components/setup-guide-link";
-import { orgAppPath, workspacePath } from "@/lib/navigation";
+import { orgAppPath, shortVaultPath } from "@/lib/navigation";
 import { AccessLevelSelect } from "./access-level-select";
 import { ConnectLayout } from "./connect-layout";
 import { ConnectSuccess } from "./connect-success";
@@ -50,12 +50,8 @@ interface ConnectFlowProps {
    * Distinct from `connectionId`, which means "re-authenticate this existing
    * connection". */
   connectedId?: string;
-  agentName?: string;
-  /** The agent the connect started from: the created (or re-added) account
-   * is switched on for it. Rides /authorize (OAuth) or the connect body. */
-  agentId?: string;
   preContent?: ReactNode;
-  workspaceId?: string;
+  vaultId?: string;
   orgId?: string;
   /** The organization whose settings hold this app's OAuth app: where
    * "Configure credentials" goes when no window opened this page. */
@@ -73,10 +69,8 @@ export const ConnectFlow = ({
   errorMessage,
   connectionId,
   connectedId,
-  agentName,
-  agentId,
   preContent,
-  workspaceId: explicitWorkspaceId,
+  vaultId: explicitVaultId,
   orgId,
   settingsOrgId,
   missingPermissions = [],
@@ -119,28 +113,17 @@ export const ConnectFlow = ({
     setState("redirecting");
     const params = new URLSearchParams();
     if (connectionId) params.set("connectionId", connectionId);
-    if (agentName) params.set("agent_name", agentName);
-    if (agentId) params.set("agent_id", agentId);
     if (accessLevel) params.set("access_level", accessLevel);
 
     const token = await getAuthToken();
     if (token) params.set("_token", token);
-    const workspaceId = explicitWorkspaceId || getWorkspaceId();
-    if (workspaceId) params.set("_workspace", workspaceId);
+    if (explicitVaultId) params.set("_workspace", explicitVaultId);
     if (orgId) params.set("_org", orgId);
 
     const qs = params.toString();
     const authorizeUrl = `${API_ORIGIN}/v1/apps/${app.id}/authorize${qs ? `?${qs}` : ""}`;
     window.location.href = authorizeUrl;
-  }, [
-    app.id,
-    connectionId,
-    agentName,
-    agentId,
-    accessLevel,
-    explicitWorkspaceId,
-    orgId,
-  ]);
+  }, [app.id, connectionId, accessLevel, explicitVaultId, orgId]);
 
   // Countdown timer for auto-redirect
   useEffect(() => {
@@ -173,11 +156,10 @@ export const ConnectFlow = ({
           appName={app.name}
           appIcon={app.icon}
           provider={app.id}
-          agentName={agentName}
           connectedId={connectedId ?? createdConnectionId}
           missingPermissions={missingPermissions}
           returnTo={
-            explicitWorkspaceId ? workspacePath(explicitWorkspaceId) : undefined
+            explicitVaultId ? shortVaultPath(explicitVaultId) : undefined
           }
           onRetry={() => {
             redirectedRef.current = false;
@@ -198,9 +180,8 @@ export const ConnectFlow = ({
         method="api_key"
         connectionId={connectionId}
         preContent={preContent}
-        workspaceId={explicitWorkspaceId}
+        vaultId={explicitVaultId}
         orgId={orgId}
-        agentId={agentId}
         onBack={() => setMode("oauth")}
         onSuccess={(connection) => {
           setCreatedConnectionId(connection?.id);
@@ -228,9 +209,8 @@ export const ConnectFlow = ({
         fileImport={app.fileImport}
         connectionId={connectionId}
         preContent={preContent}
-        workspaceId={explicitWorkspaceId}
+        vaultId={explicitVaultId}
         orgId={orgId}
-        agentId={agentId}
         onSuccess={(connection) => {
           setCreatedConnectionId(connection?.id);
           setState("success");

@@ -1,6 +1,6 @@
 /**
  * The one `/app-connect/<provider>` OAuth popup opener every connect surface
- * shares (connections tabs, app detail, an agent's Apps section) — the
+ * shares (connections tabs, app detail, a service's Reconnect): the
  * geometry, feature string, and window naming stay identical so popups
  * dedupe against each other instead of stacking.
  *
@@ -11,28 +11,14 @@
  * with `useAppMessages`.
  */
 
-import type { AppDefinition } from "@onecli/api/apps/types";
-
 export interface ConnectPopupOptions {
-  /** Shown on the popup's success screen ("Go back to <agent>…"). */
-  agentName?: string;
-  /** The agent this connect starts from: a created (or re-added) account is
-   * switched on for it, and only for it. Omitted = a workspace connect, which
-   * switches it on for no agent. */
-  agentId?: string;
   /** Re-authenticate this existing connection instead of creating one. */
   connectionId?: string;
-  workspaceId?: string;
+  vaultId?: string;
   orgId?: string;
   /** Popup height — credentials-import forms need the taller 820. */
   height?: number;
 }
-
-/** Credentials-import forms need the taller popup. */
-export const connectPopupHeight = (
-  app: Pick<AppDefinition, "connectionMethod">,
-): number | undefined =>
-  app.connectionMethod.type === "credentials_import" ? 820 : undefined;
 
 /** GitHub's install and settings pages are desktop layouts (~1024px wide):
  * every popup that lands on them uses this, so none are cut off. Still
@@ -70,10 +56,8 @@ export const openConnectPopup = (
   options?: ConnectPopupOptions,
 ): WindowProxy | null => {
   const params = new URLSearchParams();
-  if (options?.agentName) params.set("agent_name", options.agentName);
-  if (options?.agentId) params.set("agent_id", options.agentId);
   if (options?.connectionId) params.set("connectionId", options.connectionId);
-  if (options?.workspaceId) params.set("workspaceId", options.workspaceId);
+  if (options?.vaultId) params.set("vaultId", options.vaultId);
   if (options?.orgId) params.set("orgId", options.orgId);
   const qs = params.toString();
   // The GitHub App's install / Configure pages are desktop layouts. (The

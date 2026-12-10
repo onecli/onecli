@@ -14,7 +14,7 @@ import { describe, expect, it } from "vitest";
 
 /**
  * The old Settings modal, its banner headers and the old dashboard shell are
- * gone: its last page has a 3.0 page of its own in Settings. This reads every
+ * gone: its last page has a page of its own in Settings. This reads every
  * source file the web app has, tests included, and pins each leftover at zero,
  * so none comes back by a stale merge. Each matcher has a planted-fault control.
  */

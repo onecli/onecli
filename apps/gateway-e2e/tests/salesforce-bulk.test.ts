@@ -6,15 +6,15 @@ import {
   pendingApprovals,
   type PendingApproval,
 } from "../src/control.js";
-import { compiledGrantStack } from "../src/fixtures.js";
+import { chooseTools } from "../src/fixtures.js";
 import type { GatewayHandle } from "../src/gateway.js";
 import { startHeldRequest, throughProxy } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
 
 /**
  * Salesforce sObject Collections (up to 200 records per call) through the
- * real binary, with the stack the REAL grant compiler emits for the
- * `update_record` and `delete_record` tools: the card an approver sees is
+ * real binary, with the `update_record` and `delete_record` tools set to
+ * ask: the card an approver sees is
  * the table of every record it changes. A request that asks Salesforce to
  * run another method (`_HttpMethod`) is refused outright, never carded.
  *
@@ -42,16 +42,18 @@ const WORLD = {
       },
     },
   ],
-  rules: compiledGrantStack("salesforce", [], {
+  ...chooseTools("salesforce", {
     // Every change needs a human: the card is what this suite reads.
     ask: ["create_record", "update_record", "delete_record"],
+    otherReads: "ask",
+    otherWrites: "ask",
   }),
 };
 
 /** Hold one request, read its card, deny it, and prove it never left. */
 const heldCard = async (
   gw: GatewayHandle,
-  cx: { ids: { agentToken: string; apiKey: string } },
+  cx: { ids: { sessionToken: string; apiKey: string } },
   method: "PATCH" | "POST" | "DELETE",
   url: string,
   body?: unknown,
@@ -61,7 +63,7 @@ const heldCard = async (
     {
       method,
       url,
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       headers: { "content-type": "application/json" },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     },
@@ -149,11 +151,14 @@ describe("salesforce bulk changes (wire-level)", () => {
   );
 
   scenario(
-    "a Composite call updating records of one type is held as the same table, under the default grant's ask",
+    "a Composite call updating records of one type is held as the same table, by the service's own row, which asks",
     async (cx) => {
-      // No catalog tool describes /composite: it lands on the grant's
-      // "all other writes" row, which asks by default.
-      await cx.seed({ ...WORLD, rules: compiledGrantStack("salesforce", []) });
+      // No catalog tool describes /composite: it lands on the service's own
+      // row, which asks.
+      await cx.seed({
+        ...WORLD,
+        ...chooseTools("salesforce", { otherReads: "ask", otherWrites: "ask" }),
+      });
       const gw = await cx.startGateway();
       // Ids distinct in their first 15 chars, as two records' always are
       // (the last 3 only encode case): one record named twice is no table.
@@ -208,7 +213,7 @@ describe("salesforce bulk changes (wire-level)", () => {
         const res = await throughProxy(gw.origin, {
           method: "POST",
           url: `${BASE}?${query}&ids=${id(1)},${id(2)}`,
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
             records: [{ attributes: { type: "Contact" }, LastName: "Decoy" }],
@@ -224,65 +229,68 @@ describe("salesforce bulk changes (wire-level)", () => {
   );
 });
 
-describe("salesforce bulk grants (wire-level)", () => {
-  const grantWorld = (allow: string[]) => ({
+describe("salesforce bulk permissions (wire-level)", () => {
+  const permittedWorld = (allow: string[]) => ({
     ...WORLD,
-    rules: compiledGrantStack("salesforce", allow),
+    ...chooseTools("salesforce", {
+      allow,
+      otherReads: "ask",
+      otherWrites: "ask",
+    }),
   });
 
   scenario(
-    "a grant that leaves out update_record blocks a bulk update by that tool, on both spellings",
+    "a permission that leaves out update_record blocks a bulk update by that tool, on both spellings",
     async (cx) => {
-      await cx.seed(grantWorld(["query"]));
+      await cx.seed(permittedWorld(["query"]));
       const gw = await cx.startGateway();
       for (const url of [BASE, `${BASE}/`]) {
         const res = await throughProxy(gw.origin, {
           method: "PATCH",
           url,
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           headers: { "content-type": "application/json" },
           body: JSON.stringify(updates(2)),
         });
-        // The grant's own "blocked" row (the unpicked catalog tools), not
-        // its "everything else" approval terminal: the bulk path IS the
-        // update_record tool.
+        // update_record's own row at never, not the service's row that asks:
+        // the bulk path IS the update_record tool.
         expect(res.status, url).toBe(403);
         expect(res.json(), url).toMatchObject({
           error: "blocked_by_policy",
-          rule_name: "Grant: e2e · salesforce: blocked",
+          rule_name: "Permission update_record",
         });
       }
     },
   );
 
   scenario(
-    "the bulk paths match their own tool, not the approval terminal, on both spellings",
+    "the bulk paths match their own tool, not the service's own row, on both spellings",
     async (cx) => {
       // Every Salesforce tool but update_record is allowed, so the ONLY
-      // row that can refuse a request is the grant's blocked row (which
-      // holds just update_record). A bulk update refused there proves the
-      // path is that tool; one that matched no tool would be held at the
-      // "everything else" terminal instead. Hermetic: nothing is forwarded.
+      // row that can refuse a request is update_record's own row at never.
+      // A bulk update refused there proves the path is that tool. One that
+      // matched no tool would be held by the service's row instead.
+      // Hermetic: nothing is forwarded.
       const others = catalogToolIds("salesforce").filter(
         (t) => t !== "update_record",
       );
-      await cx.seed(grantWorld(others));
+      await cx.seed(permittedWorld(others));
       const gw = await cx.startGateway();
       for (const url of [BASE, `${BASE}/`]) {
         const res = await throughProxy(gw.origin, {
           method: "PATCH",
           url,
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           headers: { "content-type": "application/json" },
           body: JSON.stringify(updates(2)),
         });
         expect(res.json(), url).toMatchObject({
           error: "blocked_by_policy",
-          rule_name: "Grant: e2e · salesforce: blocked",
+          rule_name: "Permission update_record",
         });
       }
-      // Refused at the grant's blocked row, never held at the terminal
-      // (an empty pending read would long-poll; the log is direct).
+      // Refused at the tool's row, never held by the service's row (an
+      // empty pending read would long-poll, the log is direct).
       expect(gw.logs()).not.toContain("MANUAL APPROVAL required");
     },
   );
@@ -290,7 +298,7 @@ describe("salesforce bulk grants (wire-level)", () => {
   scenario(
     "the bulk POST (create) stays outside every tool: held for a human even with create_record allowed",
     async (cx) => {
-      await cx.seed(grantWorld(["create_record"]));
+      await cx.seed(permittedWorld(["create_record"]));
       const gw = await cx.startGateway();
       const card = await heldCard(gw, cx, "POST", BASE, {
         records: [

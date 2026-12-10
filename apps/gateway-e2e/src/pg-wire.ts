@@ -5,10 +5,10 @@ import { connect as tlsConnect, type TLSSocket } from "node:tls";
  * A minimal PostgreSQL wire client, for the front door scenarios `psql`
  * cannot drive: hand-built extended-protocol batches (`Parse` / `Bind` /
  * `Execute` with names a driver would never pick), and a session that stays
- * open while the test changes the agent's grants underneath it.
+ * open while the test changes the session's list underneath it.
  *
  * It speaks to the gateway only: TLS by `SSLRequest`, a startup packet, the
- * agent token as the cleartext password the gateway asks for. Every server
+ * session token as the cleartext password the gateway asks for. Every server
  * message is returned in arrival order, so a test asserts on exactly what
  * the gateway put on the wire.
  */
@@ -66,6 +66,8 @@ export const message = {
   execute: (portal: string): Buffer =>
     frame("E", Buffer.concat([cstring(portal), Buffer.alloc(4)])),
   flush: (): Buffer => frame("H", Buffer.alloc(0)),
+  /** One `CopyData` of a `COPY ... FROM STDIN`, in its text format. */
+  copyData: (text: string): Buffer => frame("d", Buffer.from(text, "utf8")),
   sync: (): Buffer => frame("S", Buffer.alloc(0)),
 } as const;
 
@@ -150,6 +152,14 @@ export interface WireSession {
   untilReady(): Promise<BatchResult>;
   /** The server's next message, whatever it is (a FATAL, say). */
   next(): Promise<ServerMessage>;
+  /** Stop reading what the gateway sends, down at the TCP socket under
+   * the TLS: it stays in the kernel's buffers, and once they are full the
+   * gateway cannot send more. */
+  pause(): void;
+  /** Read again. */
+  resume(): void;
+  /** Bytes sent with `send` that the gateway has not taken yet. */
+  unsent(): number;
   close(): void;
 }
 
@@ -248,6 +258,15 @@ export const openWireSession = async (
     send,
     untilReady,
     next: () => reader.next(),
+    pause: () => {
+      tls.pause();
+      tcp.pause();
+    },
+    resume: () => {
+      tcp.resume();
+      tls.resume();
+    },
+    unsent: () => tls.writableLength + tcp.writableLength,
     close: () => {
       tls.end(frame("X", Buffer.alloc(0)));
     },

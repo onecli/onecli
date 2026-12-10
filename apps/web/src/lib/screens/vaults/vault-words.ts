@@ -1,14 +1,14 @@
-import { agoOf } from "@/lib/screens/agents/agent-words";
+import { agoOf } from "@/lib/screens/sessions/session-words";
 
 const count = (n: number, one: string, many: string): string =>
   `${n.toLocaleString()} ${n === 1 ? one : many}`;
 
-/** "5 items · 2 agents". */
+/** "5 services · 2 sessions". */
 export const vaultCounts = (vault: {
-  itemCount: number;
-  agentCount: number;
+  serviceCount: number;
+  sessionCount: number;
 }): string =>
-  `${count(vault.itemCount, "item", "items")} · ${count(vault.agentCount, "agent", "agents")}`;
+  `${count(vault.serviceCount, "service", "services")} · ${count(vault.sessionCount, "session", "sessions")}`;
 
 /** "Used 2 minutes ago", or "Not used yet". */
 export const vaultUsedWords = (

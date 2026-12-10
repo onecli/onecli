@@ -66,7 +66,7 @@ export const PermissionBlock = () => (
         error="Could not save. Your changes are still here. Try again."
       />
     </StateCell>
-    <StateCell state="item switched off" wide>
+    <StateCell state="service switched off" wide>
       <WhatAgentsMayDo vault="Engineering" enabled={false} />
     </StateCell>
     <StateCell state="read-only" wide>

@@ -3,7 +3,6 @@ import * as requestPolicy from "@/private-fallback/request-policy";
 import * as browserAuth from "@/private-fallback/browser-auth";
 import * as requestApp from "@/private-fallback/request-app";
 import * as guideLinks from "@/private-fallback/guide-links";
-import * as scopeEditorSeam from "@/private-fallback/scope-editor";
 
 // The public build's answers are exactly today's self-host behaviour: no
 // nonce CSP, the local sign-in pages (setup errors reported, form posts
@@ -28,9 +27,5 @@ describe("public stand-ins: today's self-host behaviour", () => {
   it("guide links: the self-hosted section, and the managed shortcut", () => {
     expect(guideLinks.selfHostedGuides()).toBe(true);
     expect(guideLinks.managedShortcut()).toBe(true);
-  });
-
-  it("scope editor: not offered, the locked hint shows", () => {
-    expect(scopeEditorSeam.scopeEditor()).toBe(false);
   });
 });

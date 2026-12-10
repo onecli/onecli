@@ -24,8 +24,6 @@ const LIMITS = "VAULT_POLICY_TX_OPTIONS";
 
 /** File → how many of its audited writes pass the vault policy limits. */
 const LONG = {
-  // PUT and DELETE of a connection grant, PUT and DELETE of a secret grant.
-  "packages/api/src/routes/grants.ts": 4,
   // The click, on the vault's record.
   "packages/api/src/services/always-allow-service.ts": 1,
 };

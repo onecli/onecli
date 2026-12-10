@@ -8,7 +8,7 @@
 //!   (`sslnegotiation=direct`, libpq 17+);
 //! - `GSSENCRequest`, answered `N` so the client falls back to TLS;
 //! - a `CancelRequest`, handled by [`crate::cancel`] and closed;
-//! - a plain `StartupMessage`, which is refused: the agent's token must
+//! - a plain `StartupMessage`, which is refused: the session's token must
 //!   never cross the network in the clear.
 //!
 //! Inside TLS the startup packet names the connection (`user`) and database;

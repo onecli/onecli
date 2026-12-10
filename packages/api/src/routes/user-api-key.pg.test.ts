@@ -42,9 +42,24 @@ const KEY = oldKeyToken("9b");
 const OTHER_KEY = oldKeyToken("9c");
 const ORG_KEY = oldKeyToken("d4", "organization");
 
-let hasMovedKey: typeof import("../services/moved-key.js").hasMovedKey;
+let refuseOldKeyRoute: typeof import("../services/moved-key.js").refuseOldKeyRoute;
 let KEY_MOVED_MESSAGE: string;
 let KEY_ROUTE_GONE_MESSAGE: string;
+
+/**
+ * Whether the old key routes tell this person that their key of this
+ * workspace still works: the service's own answer, as the routes give it.
+ */
+const hasMovedKey = async (
+  userId: string,
+  workspaceId: string,
+): Promise<boolean> => {
+  const message = await refuseOldKeyRoute(userId, workspaceId).catch(
+    (err: unknown) => (err instanceof Error ? err.message : String(err)),
+  );
+  expect([KEY_MOVED_MESSAGE, KEY_ROUTE_GONE_MESSAGE]).toContain(message);
+  return message === KEY_MOVED_MESSAGE;
+};
 
 const auth = (key: string) => ({ authorization: `Bearer ${key}` });
 
@@ -102,7 +117,7 @@ describe.skipIf(!PROOF_URL)(
       );
       process.env.CREDENTIAL_PEPPER_SECRET = `${"pg-proof-pepper-".repeat(2)}keys`;
       ({ db } = await import("@onecli/db"));
-      ({ hasMovedKey, KEY_MOVED_MESSAGE, KEY_ROUTE_GONE_MESSAGE } =
+      ({ refuseOldKeyRoute, KEY_MOVED_MESSAGE, KEY_ROUTE_GONE_MESSAGE } =
         await import("../services/moved-key.js"));
       const { createApiApp } = await import("../app.js");
       app = createApiApp({ getSession: async () => null });
@@ -111,9 +126,6 @@ describe.skipIf(!PROOF_URL)(
     beforeEach(async () => {
       await db.auditLog.deleteMany({
         where: { userId: { in: [USER, OTHER_USER] } },
-      });
-      await db.agent.deleteMany({
-        where: { workspaceId: { in: [WS, OTHER_WS] } },
       });
       await db.managingKey.deleteMany({
         where: { userId: { in: [USER, OTHER_USER] } },
@@ -161,18 +173,25 @@ describe.skipIf(!PROOF_URL)(
           workspaceId: ws,
         });
       }
-      // Two agents in the caller's workspace, one in the other tenant's.
-      for (const [id, ws] of [
-        [`${P}a1`, WS],
-        [`${P}a2`, WS],
-        [`${P}b1`, OTHER_WS],
+      // Two live agent sessions in the caller's workspace and one that
+      // ended, and a live one in the other tenant's. They go with their
+      // workspace when it is deleted.
+      for (const [id, org, ws, endedAt] of [
+        [`${P}a1`, ORG, WS, null],
+        [`${P}a2`, ORG, WS, null],
+        [`${P}a3`, ORG, WS, new Date()],
+        [`${P}b1`, OTHER_ORG, OTHER_WS, null],
       ] as const) {
-        await db.agent.create({
+        await db.agentSession.create({
           data: {
             id,
+            organizationId: org,
+            vaultId: ws,
             name: id,
-            identifier: id,
-            workspaceId: ws,
+            tokenId: `${id}-token`,
+            secretHash: `${id}-hash`,
+            startedVia: "dashboard",
+            endedAt,
           },
         });
       }
@@ -196,12 +215,12 @@ describe.skipIf(!PROOF_URL)(
       expect(res.status).toBe(200);
       const body = (await res.json()) as Record<string, unknown>;
       expect(Object.keys(body).sort()).toEqual([
-        "agents",
         "apps",
         "llms",
         "secrets",
+        "sessions",
       ]);
-      expect(body.agents).toBe(2);
+      expect(body.sessions).toBe(2);
     });
 
     it("regenerate answers 410 and writes nothing", async () => {

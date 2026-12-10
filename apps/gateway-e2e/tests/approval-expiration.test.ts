@@ -31,7 +31,7 @@ describe.skipIf(process.env.E2E_APPROVAL_EXPIRATION !== "1")(
           const request = {
             method: "POST",
             url: upstream.url("/v1/send"),
-            token: cx.ids.agentToken,
+            token: cx.ids.sessionToken,
             body: JSON.stringify({ text: "Review me" }),
             timeoutMs: 210_000,
           };

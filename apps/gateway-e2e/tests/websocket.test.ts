@@ -51,7 +51,7 @@ describe("websocket policy", () => {
     const res = await websocketUpgrade(gw.origin, {
       authority: WS_HOST,
       path: `${WS_PATH}?_HttpMethod=DELETE`,
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       caPath: gw.caPath,
     });
 
@@ -78,7 +78,7 @@ describe("websocket policy", () => {
     const res = await websocketUpgrade(gw.origin, {
       authority: WS_HOST,
       path: WS_PATH,
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       caPath: gw.caPath,
     });
 
@@ -96,10 +96,10 @@ describe("websocket policy", () => {
 
   scenario("refuses an upgrade under the Default Rule", async (cx) => {
     await cx.seed({
-      // The grant injects the credential; the default must be ORG scope since
-      // step 7 — the grant is a workspace ALLOW, and only the org floor
+      // The permission injects the credential; the default must be ORG scope
+      // the permission is a workspace ALLOW, and only the org floor
       // survives it (a workspace default would lose first-match and dial out).
-      grantAll: true,
+      permitAll: true,
       secrets: [
         {
           hostPattern: "ws.example.invalid",
@@ -121,7 +121,7 @@ describe("websocket policy", () => {
     const res = await websocketUpgrade(gw.origin, {
       authority: WS_HOST,
       path: WS_PATH,
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       caPath: gw.caPath,
     });
 
@@ -150,7 +150,7 @@ describe("websocket policy", () => {
       websocketUpgrade(gw.origin, {
         authority: upstream.authority,
         path: WS_PATH,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         caPath: gw.caPath,
       });
 
@@ -189,7 +189,7 @@ describe("websocket policy", () => {
       const res = await websocketUpgrade(gw.origin, {
         authority: WS_HOST,
         path: WS_PATH,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         caPath: gw.caPath,
       });
 
@@ -217,7 +217,7 @@ describe("websocket policy", () => {
         {
           method: "POST",
           url: upstream.url("/v1/send"),
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           body: "{}",
         },
         300,
@@ -245,7 +245,7 @@ describe("websocket routing", () => {
         websocketUpgrade(gw.origin, {
           authority: upstream.authority,
           path: "/v1/models",
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           caPath: gw.caPath,
           withUpgradeHeaders,
         });
@@ -286,7 +286,7 @@ describe("websocket routing", () => {
 
       const res = await throughProxy(gw.origin, {
         url: upstream.url("/ws"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         headers: { upgrade: "websocket", connection: "Upgrade" },
       });
 
@@ -319,7 +319,7 @@ describe("websocket upstream TLS", () => {
         websocketUpgrade(gw.origin, {
           authority: upstream.authority,
           path: WS_PATH,
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           caPath: gw.caPath,
         });
 
@@ -346,19 +346,27 @@ describe("websocket sessions", () => {
     upstream.respondUpgrade({
       headers: { "set-cookie": "upstream=secret", "x-upstream": "private" },
     });
-    await cx.seed();
+    // One key, so the service id header has a service to name: a header
+    // that names nothing is refused, and this scene is about what is
+    // forwarded.
+    await cx.seed({
+      permitAll: true,
+      secrets: [
+        { hostPattern: "127.0.0.1", headerName: "x-test-key", value: SECRET },
+      ],
+    });
     const gw = await cx.startGateway();
 
     const ws = await openWebSocket(gw.origin, {
       authority: upstream.authority,
       path: WS_PATH,
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       caPath: gw.caPath,
       headers: {
         "x-custom-header": "kept",
         authorization: "Bearer client-supplied",
         te: "trailers",
-        "x-onecli-connection-id": "bogus",
+        "x-onecli-service-id": `${cx.ids.vault}-sec-0`,
       },
     });
 
@@ -380,7 +388,7 @@ describe("websocket sessions", () => {
     // Hop-by-hop, and the gateway's internal routing header: neither belongs
     // upstream.
     expect(seen?.header("te")).toBeUndefined();
-    expect(seen?.header("x-onecli-connection-id")).toBeUndefined();
+    expect(seen?.header("x-onecli-service-id")).toBeUndefined();
     // The gateway sets Host itself, so the client's copy must be dropped —
     // and only counting the raw list can tell that apart from Node collapsing
     // a duplicate.
@@ -400,7 +408,7 @@ describe("websocket sessions", () => {
     const ws = await openWebSocket(gw.origin, {
       authority: upstream.authority,
       path: WS_PATH,
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       caPath: gw.caPath,
     });
     expect(ws.status).toBe(101);
@@ -432,7 +440,7 @@ describe("websocket sessions", () => {
   scenario("injects credentials into the handshake", async (cx) => {
     const upstream = await cx.upstreamWs();
     await cx.seed({
-      grantAll: true,
+      permitAll: true,
       secrets: [
         { hostPattern: "127.0.0.1", headerName: "x-test-key", value: SECRET },
         {
@@ -454,7 +462,7 @@ describe("websocket sessions", () => {
     const ws = await openWebSocket(gw.origin, {
       authority: upstream.authority,
       path: "/botPLACEHOLDER/stream",
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       caPath: gw.caPath,
     });
 
@@ -493,7 +501,7 @@ describe("websocket sessions", () => {
       const res = await websocketUpgrade(gw.origin, {
         authority: upstream.authority,
         path: WS_PATH,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         caPath: gw.caPath,
       });
 

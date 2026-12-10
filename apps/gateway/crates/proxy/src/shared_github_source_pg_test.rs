@@ -53,7 +53,7 @@ async fn connection(
     .unwrap();
 }
 
-/// The vault-only fence: for an agent on its vault's
+/// The vault fence: for a session on its vault's
 /// profile, a source in the SAME vault lends its key.
 #[tokio::test]
 async fn shared_github_source_pg_in_vault_lends_from_the_same_vault() {
@@ -81,7 +81,7 @@ async fn shared_github_source_pg_in_vault_lends_from_the_same_vault() {
     reset_prefix(&pool, &p).await;
 }
 
-/// The vault-only fence: another vault's source and an
+/// The vault fence: another vault's source and an
 /// organization-level source lend nothing.
 #[tokio::test]
 async fn shared_github_source_pg_in_vault_refuses_another_vault_and_the_org() {

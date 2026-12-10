@@ -57,8 +57,10 @@ const QUERY_METHODS = ["POST", "GET"];
 
 export const awsPermissions: AppPermissionDefinition = {
   provider: "aws",
-  // The credential injects across the whole `*.amazonaws.com` zone, so a
-  // customization must stay a hard boundary (see `unlisted`).
+  // The credential injects across the whole `*.amazonaws.com` zone, far
+  // beyond the tools below. The mark says so and enforces nothing: a
+  // request outside the tools gets the service's own level, which starts
+  // at Always allow (see `unlisted`).
   unlisted: "block",
   groups: [
     {

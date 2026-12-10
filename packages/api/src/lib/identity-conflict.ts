@@ -1,6 +1,6 @@
 import {
   AUDIT_ACTIONS,
-  AUDIT_SERVICES,
+  AUDIT_RESOURCES,
   AUDIT_STATUS,
   recordAuditEvent,
 } from "../services/audit-service";
@@ -52,7 +52,7 @@ export const resolveIdentityConflict = async (
     userId: existing.id,
     userEmail: existing.email,
     action: AUDIT_ACTIONS.UPDATE,
-    service: AUDIT_SERVICES.AUTH,
+    resource: AUDIT_RESOURCES.AUTH,
     status: decision === "link" ? AUDIT_STATUS.SUCCESS : AUDIT_STATUS.FAILURE,
     metadata: {
       decision,

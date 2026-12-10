@@ -23,7 +23,7 @@ import {
  */
 
 /** `Basic base64("<user>:<token>")` with an explicit username. */
-export const proxyAuthHeaderAs = (user: string, token: string): string =>
+const proxyAuthHeaderAs = (user: string, token: string): string =>
   `Basic ${Buffer.from(`${user}:${token}`).toString("base64")}`;
 
 const HEAD_END = "\r\n\r\n";

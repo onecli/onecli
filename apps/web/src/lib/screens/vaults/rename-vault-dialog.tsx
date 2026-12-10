@@ -67,7 +67,7 @@ export const RenameVaultDialog = ({
         <DialogHeader>
           <DialogTitle>Rename vault</DialogTitle>
           <DialogDescription>
-            Agents and items in this vault stay as they are.
+            Agents and services in this vault stay as they are.
           </DialogDescription>
         </DialogHeader>
         <NameForm

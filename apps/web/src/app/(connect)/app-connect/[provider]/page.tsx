@@ -16,10 +16,8 @@ interface Props {
     /** The freshly-created connection (the callback's success redirect) —
      * distinct from `connectionId`, which means "re-authenticate". */
     connected?: string;
-    agent_name?: string;
-    /** The agent the connect started from (its page, its connect link): the API switches the new account on for it. */
-    agent_id?: string;
-    workspaceId?: string;
+    /** The vault the connect is for. */
+    vaultId?: string;
     orgId?: string;
     /** The organization whose settings hold this app's OAuth app, for a
      * full-page connect (an agent's link). Only ever a link target: it does
@@ -47,9 +45,7 @@ export default async function ConnectPage({ params, searchParams }: Props) {
     message,
     connectionId,
     connected,
-    agent_name,
-    agent_id,
-    workspaceId,
+    vaultId,
     orgId,
     settingsOrg,
     missing,
@@ -132,9 +128,7 @@ export default async function ConnectPage({ params, searchParams }: Props) {
       errorMessage={message}
       connectionId={connectionId}
       connectedId={connected}
-      agentName={agent_name}
-      agentId={agent_id}
-      workspaceId={workspaceId}
+      vaultId={vaultId}
       orgId={orgId}
       settingsOrgId={settingsOrg ?? orgId}
       missingPermissions={missingPermissions}

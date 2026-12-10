@@ -2,9 +2,9 @@
 //! balancer has already decrypted (a TLS listener in front, with the
 //! public certificate), sent on in plain with a PROXY v2 header.
 //!
-//! A connection accepted here counts as encrypted: an agent credential is
+//! A connection accepted here counts as encrypted: a session token is
 //! taken, as inside the gateway's own TLS. With the setting on, the main
-//! port is the plain path only, so it refuses an agent credential with
+//! port is the plain path only, so it refuses a session token with
 //! `use_tls`, as it does when the gateway holds the pair itself. An older
 //! token is not refused there.
 //!

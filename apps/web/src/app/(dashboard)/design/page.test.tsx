@@ -25,7 +25,8 @@ vi.mock("next-themes", () => ({
 }));
 
 const { default: DesignPage, metadata } = await import("./page");
-const { GALLERY_SECTIONS } = await import("./_components/design-gallery");
+const { DesignGallery, GALLERY_SECTIONS } =
+  await import("./_components/design-gallery");
 
 // cmdk scrolls the selected row into view; jsdom has no layout to scroll.
 if (!Element.prototype.scrollIntoView) {
@@ -62,6 +63,9 @@ describe("design gallery", () => {
     const fetchSpy = vi.fn();
     vi.stubGlobal("fetch", fetchSpy);
     render(DesignPage());
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Design gallery" }),
+    ).toBeInTheDocument();
     for (const section of GALLERY_SECTIONS) {
       expect(
         screen.getByRole("heading", { level: 2, name: section.name }),
@@ -70,13 +74,13 @@ describe("design gallery", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   }, 30_000);
 
-  it("renders in development with no flag", () => {
+  // The answer is the gallery, not the not-found page. It is not drawn a
+  // second time here: drawing every block is the case above, 2 to 4 s of
+  // it on a busy machine, and this case is about the flag alone.
+  it("is the gallery in development with no flag", () => {
     vi.stubEnv("NODE_ENV", "development");
     vi.stubEnv("DESIGN_GALLERY", "");
-    render(DesignPage());
-    expect(
-      screen.getByRole("heading", { level: 1, name: "Design gallery" }),
-    ).toBeInTheDocument();
+    expect(DesignPage().type).toBe(DesignGallery);
   });
 
   it("asks search engines not to index it", () => {

@@ -33,7 +33,10 @@ export const clientAddress = (c: Context): string =>
 
 const connectionAddress = (c: Context): string => {
   const peer = c.req.header(PEER_ADDRESS_HEADER)?.trim();
-  if (!peer) return "unknown";
+  if (!peer) {
+    warnUnknownOnce();
+    return "unknown";
+  }
   if (!isTrustedProxy(peer)) {
     if (c.req.header("x-forwarded-for")) warnUntrustedOnce(peer);
     return peer;
@@ -139,6 +142,23 @@ const warnUntrustedOnce = (peer: string) => {
   logger.warn(
     { peer, setting: "ONECLI_TRUSTED_PROXIES" },
     "X-Forwarded-For came from a peer that is not a trusted proxy, so it was ignored and callers are counted by connection. If a reverse proxy sits in front of the api at this address, add it to ONECLI_TRUSTED_PROXIES.",
+  );
+};
+
+let warnedUnknown = false;
+
+/**
+ * No address at all: the server in front set no peer header. Every such
+ * caller is then counted as one, which is the safe way round (a limit for
+ * an address becomes a limit for everybody) and looks, from outside, like
+ * agents refused for no reason. Said once, so an operator can see why.
+ */
+const warnUnknownOnce = () => {
+  if (warnedUnknown) return;
+  warnedUnknown = true;
+  logger.warn(
+    { header: PEER_ADDRESS_HEADER },
+    "A call reached the api with no caller address (the peer header is not set), so callers with no address are counted together as one: the limits that count by address (60 agent session requests an hour) are then shared by all of them. The api-server sets this header itself. If another server runs this api, it must set it from the connection.",
   );
 };
 

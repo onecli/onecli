@@ -22,12 +22,6 @@ import {
   listConnectionsByProvider,
 } from "../services/connection-service";
 import { connectGitHubInstallation } from "../services/github-installation-connect-service";
-import {
-  recordAuditEvent,
-  AUDIT_ACTIONS,
-  AUDIT_SERVICES,
-  AUDIT_SOURCE,
-} from "../services/audit-service";
 import { getApiCallbackOrigin, getAppOrigin } from "../lib/request-origin";
 import { flushGatewayCache } from "../lib/gateway-invalidate";
 import { initBlocklistDefaults } from "../services/app-blocklist-service";
@@ -229,7 +223,7 @@ export const tryHandleOrgCallback = async (
   const redirectPath = signedRedirectPath(state, provider);
 
   // Every outcome but a continuation ends this browser's flow: the state
-  // cookie goes with it (as on the workspace callback), so a later stateless
+  // cookie goes with it (as on the vault's callback), so a later stateless
   // GitHub redirect can't pick up a finished flow's state.
   const finish = (location: string) =>
     new Response(null, {
@@ -344,7 +338,17 @@ export const tryHandleOrgCallback = async (
             credentials,
             options: { scopes, metadata, appConfigId: resolved.appConfigId },
             reconnectId,
-            allowPromotion: true,
+            // The admin whose role was checked above. A vault's installation
+            // moves up only with one, and the service audits the move in
+            // its own transaction.
+            ...(initiatingUserId
+              ? {
+                  promotedBy: {
+                    userId: initiatingUserId,
+                    userEmail: githubActor?.email ?? "",
+                  },
+                }
+              : {}),
           })
         : null;
     if (githubResult?.status === "updated") {
@@ -367,7 +371,7 @@ export const tryHandleOrgCallback = async (
             appConfigId: resolved.appConfigId,
           });
     // Only a brand-new connection rides the success redirect, as on the
-    // workspace callback: one that existed keeps everything it had.
+    // vault's callback: one that existed keeps everything it had.
     const created = githubResult
       ? githubResult.status === "created"
       : !reconnectId;
@@ -376,32 +380,18 @@ export const tryHandleOrgCallback = async (
       await initBlocklistDefaults({ organizationId }, provider, app.blocklist);
     }
 
-    // An org connection serves every workspace in the org — flush them all, not
-    // just the workspace the dance started from.
+    // An organization's connection reaches every vault that has it, and that
+    // can be any of them: flush the whole organization, not just the vault
+    // the dance started from.
     flushGatewayCache({ organizationId });
-
-    if (githubResult?.promoted && initiatingUserId) {
-      await recordAuditEvent({
-        organizationId,
-        userId: initiatingUserId,
-        userEmail: githubActor?.email ?? "",
-        action: AUDIT_ACTIONS.UPDATE,
-        service: AUDIT_SERVICES.APP_CONNECTION,
-        source: AUDIT_SOURCE.API,
-        metadata: {
-          connectionId: connection.id,
-          provider,
-          change: "promoted_to_organization",
-        },
-      });
-    }
 
     const successParams = new URLSearchParams({ status: "success" });
     // `connected` (not `connectionId`, which asks the window to
     // re-authenticate): the window tells the dashboard what was added.
     if (created) successParams.set("connected", connection.id);
-    // Same partial-grant warning as the workspace callback: the popup offers
-    // to re-authenticate this org connection.
+    // The same partial-grant warning as the vault's callback: the connect
+    // page (a popup, or a tab of its own) offers to re-authenticate this
+    // organization's connection.
     setPartialGrantParams(successParams, provider, scopes, {
       connectionId: connection.id,
       scope: { orgId: organizationId },
@@ -447,7 +437,7 @@ export const orgConnect = async (
   let connection: { id: string };
   // The freshly-CREATED connection (never a reconnect or a re-added
   // account): the connect window hands it to the dashboard, which takes the
-  // new shared item on to its vaults.
+  // new shared service on to its vaults.
   let created: { id: string; label: string | null } | null = null;
 
   if (connectionId) {
@@ -500,8 +490,8 @@ export const orgConnect = async (
       fields.clientId,
       fields.clientSecret,
     );
-    // Imported alongside its own org config — record that provenance so config
-    // removal/refresh can find it (matches the workspace credentials-import path).
+    // Imported alongside its own organization config: record that so config
+    // removal and refresh can find it (as the vault's credentials import does).
     await linkConnectionToAppConfig(
       { organizationId },
       connection.id,
@@ -509,8 +499,9 @@ export const orgConnect = async (
     );
   }
 
-  // An org connection serves every workspace in the org — flush them all, not
-  // just the workspace the request was scoped to.
+  // An organization's connection reaches every vault that has it, and that
+  // can be any of them: flush the whole organization, not just the vault
+  // the request came from.
   flushGatewayCache({ organizationId });
 
   return Response.json({

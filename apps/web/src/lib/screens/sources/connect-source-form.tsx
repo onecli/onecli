@@ -103,7 +103,7 @@ export const ConnectSourceForm = ({
           loading={pair.isPending}
           disabled={!typed.trim()}
         >
-          {pair.isPending ? "Connecting..." : `Connect ${name}`}
+          {pair.isPending ? "Connecting…" : `Connect ${name}`}
         </Button>
         <Button
           type="button"

@@ -15,8 +15,9 @@ import { orgNameFromEmail } from "../lib/email-org-name";
  *    org slug → a 500 on first registration);
  *  - the crashed-bootstrap partial state (owner membership whose org has zero
  *    workspaces) is repaired in place — pre-fix it wedged every session sync;
- *  - any other membership-without-workspace shape falls through to a fresh
- *    personal org (today's behavior, no new grants inside admin-managed orgs);
+ *  - any other active membership (a person who joined an organization)
+ *    gets their organization and no vault: nothing is made, and never a
+ *    second organization of their own;
  *  - a slug collision against a writer that does NOT take the lock still
  *    rethrows when there is nothing to converge on (the EE duplicate-name 409
  *    depends on P2002 escaping).
@@ -97,6 +98,12 @@ const reset = async () => {
     await db.user.deleteMany({ where: { id: { in: userIds } } });
 };
 
+/** The vault a bootstrap made. A bootstrap that made none fails the test. */
+const vaultIdOf = (made: { workspace: { id: string } | null }): string => {
+  if (!made.workspace) throw new Error("the bootstrap made no vault");
+  return made.workspace.id;
+};
+
 describe.skipIf(!PROOF_URL)(
   "ensureUserOrganization over real PostgreSQL",
   () => {
@@ -128,14 +135,14 @@ describe.skipIf(!PROOF_URL)(
       expect(membership?.role).toBe("owner");
       expect(membership?.organizationId).toBe(result.organization.id);
       const workspace = await db.workspace.findUniqueOrThrow({
-        where: { id: result.workspace.id },
+        where: { id: vaultIdOf(result) },
       });
       expect(workspace.organizationId).toBe(result.organization.id);
       expect(workspace.createdByUserId).toBe(user.id);
-      // The owner's personal vault: theirs alone.
-      expect(workspace.name).toBe("Personal");
-      expect(workspace.personalUserId).toBe(user.id);
-      expect(workspace.slug).toBe(`personal-${user.id.slice(0, 8)}`);
+      // An ordinary vault, named after its person. Nothing marks it as
+      // theirs alone.
+      expect(workspace.name).toBe(`${user.id}'s vault`);
+      expect(workspace.slug).toBe(`${user.id}-s-vault`);
       expect(
         await db.workspace.count({
           where: { organizationId: result.organization.id },
@@ -160,7 +167,7 @@ describe.skipIf(!PROOF_URL)(
       const second = await svc.ensureUserOrganization(user.id, user.email);
 
       expect(second.created).toBe(false);
-      expect(second.workspace.id).toBe(first.workspace.id);
+      expect(second.workspace?.id).toBe(first.workspace?.id);
       expect(
         await db.organizationMember.count({ where: { userId: user.id } }),
       ).toBe(1);
@@ -174,7 +181,7 @@ describe.skipIf(!PROOF_URL)(
         svc.ensureUserOrganization(user.id, user.email),
       ]);
 
-      expect(a.workspace.id).toBe(b.workspace.id);
+      expect(a.workspace?.id).toBe(b.workspace?.id);
       expect([a.created, b.created].sort()).toEqual([false, true]);
       expect(
         await db.organizationMember.count({ where: { userId: user.id } }),
@@ -239,7 +246,7 @@ describe.skipIf(!PROOF_URL)(
       const converged = await loser;
 
       expect(converged.created).toBe(false);
-      expect(converged.workspace.id).toBe(winnerWorkspaceId);
+      expect(converged.workspace?.id).toBe(winnerWorkspaceId);
       expect(
         await db.organizationMember.count({ where: { userId: user.id } }),
       ).toBe(1);
@@ -263,15 +270,12 @@ describe.skipIf(!PROOF_URL)(
       expect(result.created).toBe(false);
       expect(result.organization.id).toBe(`${P}repair-org`);
       const workspace = await db.workspace.findUniqueOrThrow({
-        where: { id: result.workspace.id },
+        where: { id: vaultIdOf(result) },
       });
       expect(workspace.organizationId).toBe(`${P}repair-org`);
-      // Repair lands in an org with history — the slug carries the userId
-      // suffix so it can never collide.
-      expect(workspace.slug).toContain(user.id.slice(0, 8));
-      // It is the owner's personal vault, as a fresh bootstrap's is.
-      expect(workspace.name).toBe("Personal");
-      expect(workspace.personalUserId).toBe(user.id);
+      // It is the same ordinary vault a fresh bootstrap makes.
+      expect(workspace.name).toBe(`${user.id}'s vault`);
+      expect(workspace.slug).toBe(`${user.id}-s-vault`);
       // The repaired workspace is born with no key too.
       expect(await db.managingKey.count({ where: { userId: user.id } })).toBe(
         0,
@@ -282,7 +286,7 @@ describe.skipIf(!PROOF_URL)(
       ).toBe(1);
     });
 
-    it("does NOT repair inside an org that still has other workspaces — fresh org instead", async () => {
+    it("makes nothing for an owner whose org has other workspaces: their org, no vault, no second org", async () => {
       const user = await makeUser("owner-other-ws");
       await db.organization.create({
         data: {
@@ -305,9 +309,13 @@ describe.skipIf(!PROOF_URL)(
 
       const result = await svc.ensureUserOrganization(user.id, user.email);
 
-      expect(result.created).toBe(true);
-      expect(result.organization.id).not.toBe(`${P}other-ws-org`);
-      // The admin-managed org gained nothing.
+      expect(result.created).toBe(false);
+      expect(result.organization.id).toBe(`${P}other-ws-org`);
+      expect(result.workspace).toBeNull();
+      expect(
+        await db.organizationMember.count({ where: { userId: user.id } }),
+      ).toBe(1);
+      // The org gained nothing.
       expect(
         await db.workspace.count({
           where: { organizationId: `${P}other-ws-org` },
@@ -315,7 +323,7 @@ describe.skipIf(!PROOF_URL)(
       ).toBe(1);
     });
 
-    it("does NOT repair for a non-owner membership — fresh org instead", async () => {
+    it("makes nothing for a person who joined an organization: no vault, and no organization of their own", async () => {
       const user = await makeUser("member");
       await db.organization.create({
         data: {
@@ -330,8 +338,17 @@ describe.skipIf(!PROOF_URL)(
 
       const result = await svc.ensureUserOrganization(user.id, user.email);
 
-      expect(result.created).toBe(true);
-      expect(result.organization.id).not.toBe(`${P}member-org`);
+      // Joining makes no vault. A second organization for someone who
+      // already has one is never made.
+      expect(result.created).toBe(false);
+      expect(result.organization.id).toBe(`${P}member-org`);
+      expect(result.workspace).toBeNull();
+      expect(
+        await db.organizationMember.count({ where: { userId: user.id } }),
+      ).toBe(1);
+      expect(
+        await db.workspace.count({ where: { createdByUserId: user.id } }),
+      ).toBe(0);
       expect(
         await db.workspace.count({
           where: { organizationId: `${P}member-org` },

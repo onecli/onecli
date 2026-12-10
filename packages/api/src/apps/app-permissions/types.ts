@@ -158,33 +158,29 @@ export interface AppPermissionDefinition {
   provider: string;
   groups: AppToolGroup[];
   /**
-   * What a CUSTOMIZED grant does with requests this catalog does not describe.
-   * Absent (the norm): they NEED APPROVAL (the grant compiler's terminal
-   * whole-app row is allow + requireApproval). `"block"`: that terminal is a
-   * block instead, so the catalog itself is the boundary. Reserved for
-   * providers whose credential reaches far beyond the catalog (AWS injects
-   * across every `*.amazonaws.com` service), where "custom = S3 read" must not
-   * become "and IAM too, one click away".
+   * Marks a catalog whose credential reaches far beyond the tools it lists
+   * (AWS injects across every `*.amazonaws.com` service). It is a mark and
+   * nothing more: no code refuses or changes a permission because of it.
+   * What a request outside the tools gets is the service's own level in the
+   * vault's permission rows, which starts at Always allow like every app's
+   * (`appDefaultWrite`) and which a person can set to any level. `/v1`
+   * serves the mark in the app summary.
    */
   unlisted?: "block";
   /**
-   * The tools above are every request this app can make (a database front
-   * door judges each statement as exactly one of them), so there is nothing
-   * "not listed" to decide and the dialog hides that section. Requires
-   * `unlisted: "block"`: whatever the rows store, the catalog is the boundary.
+   * Marks a catalog whose tools are every request the app can make (a
+   * database front door judges each statement as exactly one of them), so
+   * the service's own level never decides a request there. A mark only:
+   * nothing reads it to hide or refuse anything. `/v1` serves it.
    */
   exhaustive?: true;
   /**
-   * What a NEW attach's "Other reads" catch-all defaults to. Absent (the
-   * norm): Needs approval, because a GET is no safe read on every API: some
-   * answer with a credential (Twilio's Account resource, Cloudflare's tunnel
-   * token, Datadog's API keys) and some run code or change state (Salesforce's
-   * `executeAnonymous`). `"allow"`: Always allow, set only on a catalog whose
-   * provider API was checked against its docs and has no such GET the
-   * connection's credential reaches outside the read tools. Opt-in on
-   * purpose, so a new catalog starts held until someone checks it.
-   * `catalog-unlisted-reads.test.ts` pins the per-app evidence. A default
-   * only: the user can still change it in Manage permissions.
+   * Marks a catalog whose provider API was checked against its docs and has
+   * no GET, outside its read tools, that answers with a credential, runs
+   * code or changes state (Twilio's Account resource, Cloudflare's tunnel
+   * token and Salesforce's `executeAnonymous` are why the others are not
+   * marked). `catalog-unlisted-reads.test.ts` holds the evidence per app.
+   * A mark only: no default is read from it. `/v1` serves it.
    */
   unlistedReads?: "allow";
 }
@@ -212,15 +208,12 @@ export interface AppToolGroupSummary {
 export interface AppPermissionDefinitionSummary {
   provider: string;
   groups: AppToolGroupSummary[];
-  /** `AppPermissionDefinition.unlisted`: a policy posture, not endpoint
-   * mapping, so it is client-safe. Lets the dialog say what a customization
-   * does with requests outside the list. */
+  /** `AppPermissionDefinition.unlisted`: a mark, not endpoint mapping, so
+   * it is client-safe. */
   unlisted?: "block";
-  /** `AppPermissionDefinition.exhaustive`: client-safe, hides the
-   *  "Not listed above" rows. */
+  /** `AppPermissionDefinition.exhaustive`: a mark, client-safe. */
   exhaustive?: true;
-  /** `AppPermissionDefinition.unlistedReads`: a default posture, client-safe,
-   * so the switch-on placeholder matches what the server writes. */
+  /** `AppPermissionDefinition.unlistedReads`: a mark, client-safe. */
   unlistedReads?: "allow";
 }
 
@@ -248,16 +241,3 @@ export const toAppPermissionDefinitionSummary = (
   ...(def.exhaustive ? { exhaustive: def.exhaustive } : {}),
   ...(def.unlistedReads ? { unlistedReads: def.unlistedReads } : {}),
 });
-
-/**
- * What a NEW attach's "Other reads" catch-all defaults to: Always allow only
- * for a catalog checked safe (`unlistedReads: "allow"`), otherwise Needs
- * approval. One rule for both sides: the server's `defaultConnectionGrant`
- * reads it off the full definition and the web placeholder off the public
- * summary, which carries the same field. (A catalog with `unlisted:
- * "block"` must not opt in, since Always allow is invalid there;
- * `catalog-unlisted-reads.test.ts` enforces it.)
- */
-export const defaultOtherReads = (
-  catalog: Pick<AppPermissionDefinitionSummary, "unlistedReads"> | undefined,
-): "allow" | "ask" => (catalog?.unlistedReads === "allow" ? "allow" : "ask");

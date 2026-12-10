@@ -1,7 +1,7 @@
 import { isScreensPath } from "@/lib/navigation";
 
 /**
- * Whether the session belongs to no org: no workspace of its own, and (on
+ * Whether the session belongs to no org: no vault of its own, and (on
  * cloud, which reports it) no membership either. Such a viewer goes to org
  * creation, except on the account's addresses, which stay theirs.
  */
@@ -16,8 +16,8 @@ export const getDashboardRedirect = (
     return "/create-org";
   }
 
-  // The 3.0 screens (`/o/<id>`) name their organization like `/org/<id>`
-  // does, so a member with no workspace stays on them too.
+  // The screens (`/o/<id>`) name their organization like `/org/<id>`
+  // does, so a member with no vault stays on them too.
   const isOrgPage =
     pathname.startsWith("/org/") ||
     pathname === "/org" ||
@@ -29,8 +29,8 @@ export const getDashboardRedirect = (
     !pathname.startsWith("/account") &&
     !isOrgPage
   ) {
-    // Send straight to the org index, which server-redirects to the validated
-    // /org/<defaultOrgId>/workspaces. Returning "/" instead would bounce through
+    // Send straight to the org index, which forwards to the validated
+    // default organization. Returning "/" instead would bounce through
     // the home page's client resolver and cause a visible double redirect.
     return "/org";
   }

@@ -1,17 +1,18 @@
 //! The bounds every database session runs under, whatever the engine.
 //!
-//! Each one caps something a single agent could otherwise use to exhaust a
-//! gateway instance that many tenants share: open sessions, memory per
+//! Each one caps something a single agent session could otherwise use to
+//! exhaust a gateway instance that many tenants share: open database
+//! sessions, memory per
 //! message, parser time and stack per statement, and sessions left idle.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Sessions one agent may hold open on one gateway instance. Generous for a
+/// Database sessions one agent session may hold open on one gateway instance. Generous for a
 /// connection pool, small enough that one runaway agent cannot hold every
 /// upstream connection the instance can make.
-pub const MAX_SESSIONS_PER_AGENT: usize = 20;
+pub const MAX_CONNECTIONS_PER_SESSION: usize = 20;
 
 /// A session with nothing in flight and no client message for this long is
 /// closed, so an abandoned client does not pin a database connection.
@@ -66,7 +67,7 @@ pub fn enable_keepalive(stream: &tokio::net::TcpStream) {
     }
 }
 
-/// Why a session slot was refused.
+/// Why a connection slot was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TooManySessions {
     pub limit: usize,
@@ -76,7 +77,7 @@ impl std::fmt::Display for TooManySessions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "this agent already has {} database sessions open through this OneCLI gateway; close some and retry",
+            "this agent session already has {} database connections open through this OneCLI gateway; close some and retry",
             self.limit
         )
     }
@@ -84,57 +85,57 @@ impl std::fmt::Display for TooManySessions {
 
 impl std::error::Error for TooManySessions {}
 
-/// Open sessions per agent on this instance.
+/// Open database connections per agent session on this instance.
 #[derive(Debug, Default, Clone)]
 pub struct SessionSlots {
     open: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 impl SessionSlots {
-    /// Claim a slot for `agent_id`, released when the returned guard drops.
-    pub fn claim(&self, agent_id: &str) -> Result<SessionSlot, TooManySessions> {
-        self.claim_with_limit(agent_id, MAX_SESSIONS_PER_AGENT)
+    /// Claim a slot for `session_id`, released when the returned guard drops.
+    pub fn claim(&self, session_id: &str) -> Result<SessionSlot, TooManySessions> {
+        self.claim_with_limit(session_id, MAX_CONNECTIONS_PER_SESSION)
     }
 
     fn claim_with_limit(
         &self,
-        agent_id: &str,
+        session_id: &str,
         limit: usize,
     ) -> Result<SessionSlot, TooManySessions> {
         let mut open = self
             .open
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let count = open.entry(agent_id.to_string()).or_default();
+        let count = open.entry(session_id.to_string()).or_default();
         if *count >= limit {
             return Err(TooManySessions { limit });
         }
         *count += 1;
         Ok(SessionSlot {
             slots: self.clone(),
-            agent_id: agent_id.to_string(),
+            session_id: session_id.to_string(),
         })
     }
 
-    fn release(&self, agent_id: &str) {
+    fn release(&self, session_id: &str) {
         let mut open = self
             .open
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(count) = open.get_mut(agent_id) {
+        if let Some(count) = open.get_mut(session_id) {
             *count -= 1;
             if *count == 0 {
-                open.remove(agent_id);
+                open.remove(session_id);
             }
         }
     }
 
     #[cfg(test)]
-    fn open_for(&self, agent_id: &str) -> usize {
+    fn open_for(&self, session_id: &str) -> usize {
         self.open
             .lock()
             .unwrap()
-            .get(agent_id)
+            .get(session_id)
             .copied()
             .unwrap_or(0)
     }
@@ -144,12 +145,12 @@ impl SessionSlots {
 #[derive(Debug)]
 pub struct SessionSlot {
     slots: SessionSlots,
-    agent_id: String,
+    session_id: String,
 }
 
 impl Drop for SessionSlot {
     fn drop(&mut self) {
-        self.slots.release(&self.agent_id);
+        self.slots.release(&self.session_id);
     }
 }
 
@@ -158,7 +159,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slots_cap_each_agent_and_free_on_drop() {
+    fn slots_cap_each_session_and_free_on_drop() {
         let slots = SessionSlots::default();
         let a1 = slots.claim_with_limit("a", 2).unwrap();
         let _a2 = slots.claim_with_limit("a", 2).unwrap();
@@ -166,14 +167,14 @@ mod tests {
             slots.claim_with_limit("a", 2).unwrap_err(),
             TooManySessions { limit: 2 }
         );
-        // Another agent has its own budget.
+        // Another session has its own budget.
         let _b = slots.claim_with_limit("b", 2).unwrap();
         drop(a1);
         assert!(slots.claim_with_limit("a", 2).is_ok());
     }
 
     #[test]
-    fn an_agent_with_no_sessions_leaves_no_entry() {
+    fn a_session_with_nothing_open_leaves_no_entry() {
         let slots = SessionSlots::default();
         drop(slots.claim("a").unwrap());
         assert_eq!(slots.open_for("a"), 0);

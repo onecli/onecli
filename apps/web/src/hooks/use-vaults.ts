@@ -7,16 +7,15 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import { toast } from "sonner";
+import { forgetStored } from "@/hooks/use-local-storage";
 import { useQueryKeys } from "@/hooks/use-query-keys";
 import { keepPreviousWithin } from "@/lib/api/keep-previous";
 import type { QueryKeys } from "@/lib/api/keys";
 import { rowFromCachedLists } from "@/lib/api/row-from-cached-lists";
-import type { V2Page } from "@/lib/api/v2-client";
 import {
   create,
   get,
   list,
-  personal,
   pick,
   remove,
   removeLogo,
@@ -24,8 +23,10 @@ import {
   setLogo,
   type Vault,
 } from "@/lib/api/v2-vaults";
+import { lastVaultKey } from "@/lib/last-vault";
 import { preloadImage } from "@/lib/preload-image";
 import { retryUnlessRefused } from "@/lib/screens/refusals";
+import { useApiScope } from "@/providers/api-scope-provider";
 
 interface UseVaultsOptions {
   /** False holds the read back (the sidebar, until the URL's organization
@@ -75,29 +76,6 @@ export const useVault = (
   });
 };
 
-/** The one row of a page asked with `limit=1`, or null. */
-const firstRow = (page: V2Page<Vault>): Vault | null => page.data[0] ?? null;
-
-/**
- * The person's own personal vault (`GET /v2/vaults?personal=true`), or
- * null where they have none. The list hands vaults oldest first and a
- * member's personal vault is made when they join, so in a large
- * organization it can sit past the list's first page: the sidebar reads it
- * on its own then, to keep it first.
- */
-export const usePersonalVault = ({
-  enabled = true,
-  orgId,
-}: UseVaultsOptions = {}) => {
-  const queryKeys = useQueryKeys();
-  return useQuery({
-    queryKey: queryKeys.v2.vaults.personal(orgId),
-    queryFn: () => personal(orgId),
-    select: firstRow,
-    enabled,
-  });
-};
-
 /**
  * The first vaults whose name contains `q`, for a vault picker. The last
  * answer stays while the next search loads, so the list does not blink.
@@ -118,8 +96,8 @@ export const useVaultPicker = (
 /**
  * Each write shows its own refusal where it was made (the dialog the person
  * is looking at, or the image's toast), so none of them toasts an error
- * here. The agents are read again too: each one's answer carries its
- * vault's name and image. The server drops a deleted vault's keys from the
+ * here. The agent sessions are read again too: each one's answer carries
+ * its vault's name and image. The server drops a deleted vault's keys from the
  * gateway itself: the screen calls `/v2` only.
  */
 const useVaultWrite = <TInput, TResult>(
@@ -138,9 +116,9 @@ const useVaultWrite = <TInput, TResult>(
     onSuccess: async (result) => {
       toast.success(done);
       remember?.(result, queryClient, queryKeys);
-      // Not waited on: an agents list loading never holds up the write.
+      // Not waited on: a sessions list loading never holds up the write.
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.v2.agents.root(),
+        queryKey: queryKeys.v2.agentSessions.root(),
       });
       await queryClient.invalidateQueries({
         queryKey: queryKeys.v2.vaults.root(),
@@ -171,8 +149,28 @@ export const useRenameVault = () =>
     "Vault renamed",
   );
 
-export const useDeleteVault = () =>
-  useVaultWrite<string, void>(remove, "Vault deleted");
+/** Deletes a vault. This browser also forgets it as the vault last opened
+ *  in the organization, so nothing links to a page that is gone. */
+export const useDeleteVault = () => {
+  const { organizationId } = useApiScope();
+  return useVaultWrite<string, string>(
+    async (id) => {
+      await remove(id);
+      return id;
+    },
+    "Vault deleted",
+    (id, queryClient, queryKeys) => {
+      if (organizationId) forgetStored(lastVaultKey(organizationId), id);
+      // What waited on the vault is gone with it: the bell's two reads.
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.v2.accessRequests.root(),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.v2.approvals.root(),
+      });
+    },
+  );
+};
 
 /** A vault's new image (or none), kept as its page's answer at once: the
  *  page draws it before the lists read it again. */

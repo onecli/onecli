@@ -8,7 +8,7 @@
 //! The shape is what the derived impls wrote before `Secret` (`action` tag,
 //! snake case, `secret` left out when absent).
 
-use common::item_ref::ItemRef;
+use common::service_ref::ServiceRef;
 use inject::secret_choice::SecretRef;
 use inject::{Injection, InjectionRule, Secret};
 use serde::{Deserialize, Serialize};
@@ -85,7 +85,7 @@ struct RuleOut<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     secret: Option<&'a SecretRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    item: Option<&'a ItemRef>,
+    service: Option<&'a ServiceRef>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     allow_plain_http: bool,
 }
@@ -97,7 +97,7 @@ struct RuleIn {
     #[serde(default)]
     secret: Option<SecretRef>,
     #[serde(default)]
-    item: Option<ItemRef>,
+    service: Option<ServiceRef>,
     /// Absent on an entry sealed before the field existed: reads as off,
     /// which refuses.
     #[serde(default)]
@@ -167,7 +167,7 @@ pub(super) fn to_json(rules: &[InjectionRule]) -> serde_json::Result<String> {
             path_pattern: &rule.path_pattern,
             injections: rule.injections.iter().map(to_wire).collect(),
             secret: rule.secret.as_ref(),
-            item: rule.item.as_ref(),
+            service: rule.service.as_ref(),
             allow_plain_http: rule.allow_plain_http,
         })
         .collect();
@@ -183,7 +183,7 @@ pub(super) fn from_json(json: &str) -> serde_json::Result<Vec<InjectionRule>> {
             path_pattern: rule.path_pattern,
             injections: rule.injections.into_iter().map(from_wire).collect(),
             secret: rule.secret,
-            item: rule.item,
+            service: rule.service,
             allow_plain_http: rule.allow_plain_http,
         })
         .collect())
@@ -200,24 +200,24 @@ mod tests {
         let rules = from_json(old).expect("parse");
         assert_eq!(rules[0].injections.len(), 2);
         assert!(rules[0].secret.is_none());
-        assert!(rules[0].item.is_none());
+        assert!(rules[0].service.is_none());
         assert_eq!(to_json(&rules).expect("write"), old);
     }
 
     #[test]
-    fn an_item_ref_survives_the_round_trip() {
+    fn a_service_ref_survives_the_round_trip() {
         let rules = vec![InjectionRule {
             path_pattern: "*".into(),
             injections: vec![Injection::RemoveHeader {
                 name: "x-api-key".into(),
             }],
             secret: None,
-            item: Some(ItemRef::app_connection("conn_1")),
+            service: Some(ServiceRef::app_connection("conn_1")),
             allow_plain_http: false,
         }];
         let json = to_json(&rules).expect("write");
         assert!(
-            json.contains(r#""item":{"id":"conn_1","kind":"app_connection"}"#),
+            json.contains(r#""service":{"id":"conn_1","kind":"app_connection"}"#),
             "{json}"
         );
         assert_eq!(from_json(&json).expect("parse"), rules);

@@ -27,6 +27,21 @@ const ws = `${prefix}-ws`;
 const ws2 = `${prefix}-ws2`;
 const foreignWs = `${prefix}-foreign-ws`;
 const scope = { workspaceId: ws };
+/** An admin of the organization: who the callback names when it moves a vault's installation up. */
+const admin = {
+  userId: `${prefix}-admin`,
+  userEmail: `${prefix}-admin@x.test`,
+};
+/** The audit rows of a move up, as the audit list would read them. */
+const promotions = async () =>
+  (
+    await db.auditLog.findMany({
+      where: { organizationId: org },
+      select: { userId: true, action: true, resource: true, metadata: true },
+    })
+  ).filter((row) =>
+    JSON.stringify(row.metadata).includes("promoted_to_organization"),
+  );
 const privateKey = generateKeyPairSync("rsa", { modulusLength: 2048 })
   .privateKey.export({ type: "pkcs1", format: "pem" })
   .toString();
@@ -53,6 +68,18 @@ const rows = () =>
 const seed = (target = scope, grant = credentials) =>
   connections.createConnection(target, "github-app", grant, options);
 
+/**
+ * A build that records that the vault keeps a connection moved up from it.
+ * The real recorder writes the private build's link row and is proved on
+ * real rows in `private/hooks/service-link-hooks.pg.test.ts`. The cases
+ * that use this one ask only how the move itself behaves: that it is
+ * atomic, and that it waits its turn.
+ */
+const aBuildThatKeepsTheVault = async () => {
+  const hooks = await import("../providers/hooks/service-link-hooks");
+  hooks.initServiceLinkHooks({ vaultServiceMovedUp: async () => true });
+};
+
 beforeAll(async () => {
   if (!url) return;
   process.env.DATABASE_URL = url;
@@ -69,6 +96,27 @@ beforeAll(async () => {
     data: [org, foreignOrg].map((id) => ({ id, name: id, slug: id })),
     skipDuplicates: true,
   });
+  await db.user.createMany({
+    data: [
+      {
+        id: admin.userId,
+        email: admin.userEmail,
+        externalAuthId: admin.userId,
+      },
+    ],
+    skipDuplicates: true,
+  });
+  await db.organizationMember.createMany({
+    data: [
+      {
+        organizationId: org,
+        userId: admin.userId,
+        userEmail: admin.userEmail,
+        role: "owner",
+      },
+    ],
+    skipDuplicates: true,
+  });
   await db.workspace.createMany({
     data: [
       { id: ws, name: ws, organizationId: org },
@@ -81,6 +129,10 @@ beforeAll(async () => {
 afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  (await import("../providers/hooks/service-link-hooks")).initServiceLinkHooks(
+    null,
+  );
+  if (url) await db.auditLog.deleteMany({ where: { organizationId: org } });
   if (url)
     await db.appConnection.deleteMany({
       where: {
@@ -96,9 +148,11 @@ afterAll(async () => {
   await db.workspace.deleteMany({
     where: { id: { in: [ws, ws2, foreignWs] } },
   });
+  await db.organizationMember.deleteMany({ where: { organizationId: org } });
   await db.organization.deleteMany({
     where: { id: { in: [org, foreignOrg] } },
   });
+  await db.user.deleteMany({ where: { id: admin.userId } });
   await db.$disconnect();
 });
 
@@ -154,7 +208,58 @@ describe.skipIf(!url)(
       expect(await rows()).toEqual(before);
     });
 
+    it("refuses to move a vault's installation up where the build shares nothing, naming the vault", async () => {
+      // An organization's service reaches a vault only through the build's
+      // links. With none, a moved connection could never be used again.
+      await seed();
+      const before = await rows();
+      await expect(
+        service.connectGitHubInstallation({
+          ...input(),
+          scope: { organizationId: org },
+          promotedBy: admin,
+        }),
+      ).rejects.toMatchObject({
+        code: "CONFLICT",
+        message: `This GitHub account is already connected in the vault "${ws}". Use it there, or disconnect it there before you connect it for the organization.`,
+      });
+      expect(await rows()).toEqual(before);
+      expect(await promotions()).toEqual([]);
+    });
+
+    it("tells the build which vault the connection came from, and who moved it", async () => {
+      const original = await seed();
+      const hooks = await import("../providers/hooks/service-link-hooks");
+      const told: unknown[] = [];
+      hooks.initServiceLinkHooks({
+        vaultServiceMovedUp: async (tx, moved) => {
+          // In the mover's transaction, after the row moved.
+          const row = await tx.appConnection.findUniqueOrThrow({
+            where: { id: moved.connectionId },
+            select: { scope: true },
+          });
+          told.push({ ...moved, scopeSeen: row.scope });
+          return true;
+        },
+      });
+      await service.connectGitHubInstallation({
+        ...input(),
+        scope: { organizationId: org },
+        promotedBy: admin,
+      });
+      expect(told).toEqual([
+        {
+          organizationId: org,
+          vaultId: ws,
+          connectionId: original.id,
+          userId: admin.userId,
+          scopeSeen: "organization",
+        },
+      ]);
+    });
+
     it("promotes and reconnects atomically only for an authorized organization caller", async () => {
+      await aBuildThatKeepsTheVault();
       const original = await seed();
       const before = await rows();
       const request = { ...input(), scope: { organizationId: org } };
@@ -164,11 +269,10 @@ describe.skipIf(!url)(
       expect(await rows()).toEqual(before);
       const result = await service.connectGitHubInstallation({
         ...request,
-        allowPromotion: true,
+        promotedBy: admin,
       });
       expect(result).toEqual({
         status: "reconnected",
-        promoted: true,
         connection: expect.objectContaining({ id: original.id }),
       });
       expect(await rows()).toMatchObject([
@@ -179,9 +283,46 @@ describe.skipIf(!url)(
           scope: "organization",
         },
       ]);
+      // One audit row, written with the move: who, what, and from where.
+      expect(await promotions()).toEqual([
+        {
+          userId: admin.userId,
+          action: "update",
+          resource: "app-connection",
+          metadata: {
+            serviceId: original.id,
+            provider: "github-app",
+            change: "promoted_to_organization",
+            fromVaultId: ws,
+          },
+        },
+      ]);
+      // The row names its service by one key, the one every other row on
+      // this resource uses.
+      expect((await promotions())[0]?.metadata).not.toHaveProperty(
+        "connectionId",
+      );
+    });
+
+    it("moves nothing when the audit row cannot be written", async () => {
+      await aBuildThatKeepsTheVault();
+      await seed();
+      const before = await rows();
+      // A person who is no member of the organization: the audit refuses
+      // their row, and the move goes back with it.
+      await expect(
+        service.connectGitHubInstallation({
+          ...input(),
+          scope: { organizationId: org },
+          promotedBy: { userId: `${prefix}-stranger`, userEmail: "s@x.test" },
+        }),
+      ).rejects.toThrow();
+      expect(await rows()).toEqual(before);
+      expect(await promotions()).toEqual([]);
     });
 
     it("rolls back a promotion if reconnect persistence fails", async () => {
+      await aBuildThatKeepsTheVault();
       await seed();
       const before = await rows();
       vi.spyOn(crypto, "encrypt").mockRejectedValueOnce(
@@ -191,10 +332,11 @@ describe.skipIf(!url)(
         service.connectGitHubInstallation({
           ...input(),
           scope: { organizationId: org },
-          allowPromotion: true,
+          promotedBy: admin,
         }),
       ).rejects.toThrow("encryption unavailable");
       expect(await rows()).toEqual(before);
+      expect(await promotions()).toEqual([]);
     });
 
     it.each(["app_id", "installation_id"] as const)(
@@ -297,6 +439,7 @@ describe.skipIf(!url)(
     });
 
     it("serializes a concurrent org connect behind workspace creation then promotes the sole row", async () => {
+      await aBuildThatKeepsTheVault();
       const entered = deferred();
       const hold = deferred();
       const first = service.connectGitHubInstallation({
@@ -310,7 +453,7 @@ describe.skipIf(!url)(
       const second = service.connectGitHubInstallation({
         ...input(),
         scope: { organizationId: org },
-        allowPromotion: true,
+        promotedBy: admin,
       });
       try {
         await waitForLockWaiters(db, { queryLike: "%pg_advisory_xact_lock%" });

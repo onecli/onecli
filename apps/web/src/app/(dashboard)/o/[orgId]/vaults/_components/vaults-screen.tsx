@@ -8,6 +8,7 @@ import { PageHeader } from "@dashboard/page-header";
 import { useDebouncedSearch } from "@/hooks/use-debounced-search";
 import { useVaults } from "@/hooks/use-vaults";
 import { V2ApiError } from "@/lib/api/v2-client";
+import { isDeadCursor } from "@/lib/screens/refusals";
 import { VAULTS_PAGE_SIZE, type Vault } from "@/lib/api/v2-vaults";
 import { vaultPath, vaultsPath } from "@/lib/navigation";
 import { ListPager } from "@/lib/screens/list-pager";
@@ -88,10 +89,7 @@ export const VaultsScreen = ({ orgId }: VaultsScreenProps) => {
   const rows = vaults.data?.data;
   const nextCursor = vaults.data?.nextCursor ?? null;
   // A cursor the API no longer takes (400) is a dead link, not a failure.
-  const deadLink =
-    cursor !== null &&
-    vaults.error instanceof V2ApiError &&
-    vaults.error.status === 400;
+  const deadLink = isDeadCursor(cursor, vaults.error);
   const emptyKind =
     deadLink || (rows?.length === 0 && cursor !== null)
       ? "gone-page"

@@ -1,10 +1,16 @@
 import type { AuthContext } from "./providers";
 import type { SessionUserContext } from "./middleware/auth/session";
-import type { ConnectTokenPrincipal } from "./services/connect-token-auth";
-import type { AgentPrincipal } from "./services/agent-auth";
+import type { AgentSessionPrincipal } from "./services/agent-session-auth";
+import type { IdentityPrincipal } from "./services/identity-auth";
 
 export type ApiEnv = {
   Variables: {
+    /**
+     * The person or key that called. Unset when an agent session or an
+     * identity called (see `agentSession`, `identity`): the type says it is
+     * always there, so a handler on an `agentSessionOrUser` or a
+     * `userOrIdentity` route must ask for the other caller first.
+     */
     auth: AuthContext;
     /** Set by `sessionAuth()` — the person only, no tenancy. */
     sessionUser: SessionUserContext;
@@ -20,16 +26,18 @@ export type ApiEnv = {
      */
     auditCaller: AuthContext;
     /**
-     * Set on a `/v2` route with `auth: "connect"` when the caller sent a
-     * vault's connect token. `auth` is then unset: a connect token is never
-     * a person.
-     */
-    connectToken?: ConnectTokenPrincipal;
-    /**
-     * Set on a `/v2` route with `auth: "agent"`: the agent whose own
-     * credential the caller sent. `auth` is then unset: an agent is never a
+     * Set on a `/v2` route with `auth: "agentSession"`, and on one with
+     * `agentSessionOrUser` when a session called: the agent session whose
+     * own token the caller sent. `auth` is then unset: a session is never a
      * person.
      */
-    agent: AgentPrincipal;
+    agentSession: AgentSessionPrincipal;
+    /**
+     * Set on a `/v2` route with `auth: "identity"`, and on one with
+     * `userOrIdentity` when an identity called: the identity whose auth key
+     * the caller sent. `auth` is then unset: an identity is never a person.
+     * Unset when a person called.
+     */
+    identity?: IdentityPrincipal;
   };
 };

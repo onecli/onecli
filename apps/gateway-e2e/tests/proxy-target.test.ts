@@ -20,7 +20,7 @@ const USERINFO = `${SCOPED_HOST}:443`;
 
 const seedScopedSecret = (cx: Cx) =>
   cx.seed({
-    grantAll: true,
+    permitAll: true,
     secrets: [
       { hostPattern: SCOPED_HOST, headerName: "x-probe-key", value: SECRET },
     ],
@@ -55,7 +55,7 @@ describe("proxy target", () => {
 
       const res = await throughProxy(gw.origin, {
         url: `http://${SCOPED_HOST}:80@${upstream.authority}/v1/x`,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
 
       await expectRefusedQuietly(res.status, res.body, gw);
@@ -71,7 +71,7 @@ describe("proxy target", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/v1/x"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     expect(res.status).toBe(200);
@@ -112,7 +112,7 @@ describe("proxy target", () => {
       const result = await connectTunnel(gw.origin, {
         authority: `${USERINFO}@${upstream.authority}`,
         user: "x",
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
       if (result.kind === "open") {
         result.tunnel.close();
@@ -134,7 +134,7 @@ describe("proxy target", () => {
     const result = await connectTunnel(gw.origin, {
       authority: upstream.authority,
       user: "x",
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
     if (result.kind !== "open") {
       throw new Error(
@@ -174,7 +174,7 @@ describe("proxy target", () => {
       const result = await connectTunnel(gw.origin, {
         authority: `${USERINFO}@${upstream.authority}`,
         user: "open",
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
       if (result.kind === "open") {
         result.tunnel.close();
@@ -203,7 +203,7 @@ describe("proxy target", () => {
       const result = await connectTunnel(gw.origin, {
         authority: upstream.authority,
         user: "open",
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
       if (result.kind === "open") {
         result.tunnel.close();
@@ -228,7 +228,7 @@ describe("proxy target", () => {
       websocketUpgrade(gw.origin, {
         authority: `${USERINFO}@${upstream.authority}`,
         path: "/ws",
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         caPath: gw.caPath,
       }),
     ).rejects.toThrow(/400/);

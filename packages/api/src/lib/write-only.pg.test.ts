@@ -8,11 +8,11 @@
  * reads for the OpenAPI check, never a hand list) and fails if a value, or
  * any slice of 8 or more characters of it, appears in an answer.
  *
- * Every GET is called five ways: a signed-in session on the workspace, the
- * same session on the organization, the gateway's shared secret, the
- * seeded agent's token, and the own credential of an agent connected to the
- * seeded vault. Path parameters are filled per route with the seeded
- * id that route names, so a detail route reads a real row. A `/v2` item is a
+ * Every GET is called four ways: a signed-in session on the workspace, the
+ * same session on the organization, the gateway's shared secret, and the
+ * token of an agent session started on the seeded vault. Path parameters
+ * are filled per route with the seeded
+ * id that route names, so a detail route reads a real row. A `/v2` service is a
  * key or an app and the walk fills one id per path, so the test's last loop
  * reads the app as well and scans those answers too.
  *
@@ -21,22 +21,19 @@
  * compared exactly: a new route the walk cannot reach fails the test, and so
  * does a listed route that starts answering.
  *
- * Some stored credentials are not secrets a person typed, and some GETs
- * still return them: an agent's old
- * token, and the new key of a terminal sign-in (once). Each is seeded with
+ * Some stored credentials are not secrets a person typed, and one GET
+ * still returns one: the new key of a terminal sign-in (once). Each is seeded with
  * known text, and `RETURNS_A_CREDENTIAL` pins exactly which GETs return which
  * one, with the reason and what removes it. Any other route returning one
  * fails. A managing key's token is seeded too: no GET may return it. So is
- * a vault's connect token, made through its own route: the GET beside that
- * route reads the token's state and must never return the token. So is an
- * agent's own credential, made by connecting one: no GET may return it.
+ * an agent session's token, made by starting one: no GET may return it.
  *
  * Creates and updates: the plan asks for GETs. One test covers only
  * the seven writes that take a stored value from the caller (a secret or an
  * app's client secret, in both scopes, and a key added to a vault on `/v2`):
  * none echoes what it was sent. Every
  * other POST, PUT and PATCH is not checked here. Three POSTs return a new
- * credential once by design (`/v1/agents/:agentId/regenerate-token`,
+ * credential once by design (`/v2/agent-sessions`,
  * `/v1/user/api-key/regenerate`, `/v2/keys`).
  */
 import { createHash } from "node:crypto";
@@ -53,7 +50,7 @@ const P = "wo-proof-";
 const ORG = `${P}org`;
 const WS = `${P}ws`;
 const USER = `${P}user`;
-const AGENT = `${P}agent`;
+const SEEDED_SESSION = `${P}agent-session`;
 const SECRET_WS = `${P}secret-ws`;
 const SECRET_ORG = `${P}secret-org`;
 const CONN = `${P}conn`;
@@ -88,7 +85,7 @@ const SENT = {
   updatedOrgSecret: known("updorg"),
   configSecret: known("newcfg"),
   orgConfigSecret: known("newocf"),
-  createdItem: known("newitm"),
+  createdService: known("newitm"),
   orgAppSecret: known("newoap"),
 };
 const GATEWAY_SECRET = known("gwsecret");
@@ -97,6 +94,9 @@ const CLI_CODE = `${P}cli-code`;
 const HELD_REQUEST = `${P}held-request`;
 const CLI_SESSION = `${P}cli-session`;
 const CLI_TOKEN = known("clihand");
+/** The computer's auth key, handed off beside the API key. */
+const CLI_AUTH_TOKEN = known("cliauth");
+const CLI_COMPUTER = `${P}cli-computer`;
 
 /** Every 8-character slice of a value (8 is the shortest the rule bans). */
 const slicesOf = (value: string) =>
@@ -112,8 +112,6 @@ export const leakIn = (body: string, slices: readonly string[] = SLICES) =>
 
 /** A path parameter's stand-in: the seeded id it names. */
 const PARAMS: Record<string, string> = {
-  agentId: AGENT,
-  agent: AGENT,
   secretId: SECRET_WS,
   connectionId: CONN,
   workspaceId: WS,
@@ -127,16 +125,18 @@ const PARAMS: Record<string, string> = {
 const PARAMS_FOR: Record<string, Record<string, string>> = {
   "/v1/credential-stubs/:agent": { agent: "codex" },
   "/v1/org/policy/rules/:id": { id: RULE_ORG },
-  // On /v2 a vault is the seeded workspace and an item is a row in it.
+  // On /v2 a vault is the seeded workspace and a service is a row in it.
   "/v2/vaults/:id": { id: WS },
-  "/v2/vaults/:id/items": { id: WS },
+  "/v2/vaults/:id/services": { id: WS },
   "/v2/vaults/:id/sources": { id: WS },
-  "/v2/vaults/:id/connect-token": { id: WS },
-  "/v2/vaults/:id/connect-tokens": { id: WS },
-  "/v2/items/:id": { id: SECRET_WS },
-  "/v2/items/:id/permissions": { id: SECRET_WS },
-  "/v2/items/:id/versions": { id: SECRET_WS },
-  "/v2/agents/:id": { id: AGENT },
+  "/v2/services/:id": { id: SECRET_WS },
+  "/v2/services/:id/permissions": { id: SECRET_WS },
+  "/v2/services/:id/versions": { id: SECRET_WS },
+  "/v2/agent-sessions/:id": { id: SEEDED_SESSION },
+  "/v2/access-requests/:id": { id: SEEDED_SESSION },
+  "/v2/vaults/:id/identities": { id: WS },
+  "/v2/identities/:id": { id: CLI_COMPUTER },
+  "/v2/identities/:id/auth-keys": { id: CLI_COMPUTER },
   "/v2/org/rules/:id": { id: RULE_ORG },
   "/v2/organization-logos/:organizationId/:key": {
     organizationId: ORG,
@@ -150,7 +150,6 @@ const PARAMS_FOR: Record<string, Record<string, string>> = {
 
 /** A query a route needs before it reads anything. */
 const QUERY_FOR: Record<string, string> = {
-  "/v1/container-config": `?agent=${AGENT}`,
   "/v1/auth/cli/poll": `?code=${CLI_CODE}`,
   "/v1/policy/effective-app-permissions": "?provider=github",
   "/v1/org/policy/effective-app-permissions": "?provider=github",
@@ -171,8 +170,6 @@ const fill = (path: string, extra: Record<string, string> = {}) =>
  * does not prove their success path holds no stored value.
  */
 const NOT_REACHED: Record<string, string> = {
-  "/v1/agents":
-    "Always answers 410: the list went with the agent tokens; GET /v2/agents replaces it.",
   "/v1/user/api-key":
     "Always answers 410: no key is stored in plain, so there is none to show.",
   "/v1/apps/:provider/authorize":
@@ -201,9 +198,9 @@ const RETURNS_A_CREDENTIAL: Record<
   { returns: string[]; reason: string; removedBy: string }
 > = {
   "/v1/auth/cli/poll": {
-    returns: ["cliHandOff"],
+    returns: ["cliAuthHandOff", "cliHandOff"],
     reason:
-      "A terminal sign-in collects its new key here, once, with the code it holds. The stored copy is cleared by that read.",
+      "A terminal sign-in collects its new keys here, once, with the code it holds. The stored copy is cleared by that read.",
     removedBy: "Nothing: the install scripts still sign in through it.",
   },
 };
@@ -222,12 +219,13 @@ let db: Db;
 let app: Hono<ApiEnv>;
 let managingKeyId = "";
 let managingKeyToken = "";
+let authKeyToken = "";
 
 const cleanup = async () => {
   await db.auditLog.deleteMany({ where: { userId: USER } });
   await db.cliAuthSession.deleteMany({ where: { code: CLI_CODE } });
+  await db.identity.deleteMany({ where: { id: CLI_COMPUTER } });
   await db.managingKey.deleteMany({ where: { userId: USER } });
-  await db.connectToken.deleteMany({ where: { organizationId: ORG } });
   await db.policyRuleV2.deleteMany({ where: { organizationId: ORG } });
   await db.appConnection.deleteMany({
     where: { OR: [{ workspaceId: WS }, { organizationId: ORG }] },
@@ -240,10 +238,8 @@ const cleanup = async () => {
   });
   await db.requestLog.deleteMany({ where: { workspaceId: WS } });
   await db.vaultConnection.deleteMany({ where: { workspaceId: WS } });
-  // The seeded agent, and the one the walk connects to the vault.
-  await db.agent.deleteMany({
-    where: { OR: [{ id: AGENT }, { workspaceId: WS }] },
-  });
+  // Deleting the vault deletes its agent sessions, the seeded one and the
+  // one the walk starts.
   await db.workspace.deleteMany({ where: { id: WS } });
   await db.organizationMember.deleteMany({ where: { organizationId: ORG } });
   await db.organization.deleteMany({ where: { id: ORG } });
@@ -291,7 +287,7 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
           appFilter: { getAvailableProviders: async () => null },
           sessionThrottle: async (_c, next) => next(),
           resourceHooks: {
-            beforeCreateAgent: async () => {},
+            beforeStartAgentSession: async () => {},
             beforeCreateSecret: async () => {},
             beforeCreateWorkspace: async () => {},
             workspaceLimit: async () => ({
@@ -345,7 +341,7 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
         id: WS,
         name: WS,
         organizationId: ORG,
-        // What every real vault has: without it a /v2 item write is refused.
+        // What every real vault has: without it a /v2 service write is refused.
         accessProfile: vaultAccessProfileCreate(ORG),
         // Its image, so the public image read answers a row.
         logo: {
@@ -357,26 +353,26 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
         },
       },
     });
-    await db.agent.create({
+    // An agent session on the vault, so the request in the log names a
+    // real one. Its token parts are random: nothing reads them here.
+    await db.agentSession.create({
       data: {
-        id: AGENT,
-        workspaceId: WS,
-        name: AGENT,
-        identifier: AGENT,
-        // The first bytes of a PNG: enough for the public image read.
-        imageData: Buffer.from([
-          0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-        ]),
-        imageMime: "image/png",
-        imageKey: IMAGE_KEY,
+        id: SEEDED_SESSION,
+        organizationId: ORG,
+        vaultId: WS,
+        name: SEEDED_SESSION,
+        tokenId: `${P}token-id`,
+        secretHash: createHash("sha256").update(SEEDED_SESSION).digest("hex"),
+        startedByUserId: USER,
+        startedVia: "dashboard",
       },
     });
     // One request in the log, so the log read answers a row, not an empty
-    // page. Its item ids are the seeded rows.
+    // page. Its service ids are the seeded rows.
     await db.requestLog.create({
       data: {
         workspaceId: WS,
-        agentId: AGENT,
+        agentSessionId: SEEDED_SESSION,
         method: "GET",
         host: "api.example.com",
         path: "/things",
@@ -385,7 +381,7 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
         latencyMs: 12,
         injectionCount: 1,
         decision: "allowed",
-        itemIds: [SECRET_WS, CONN],
+        serviceIds: [SECRET_WS, CONN],
       },
     });
     // One paired password manager. Its pairing data is the planted value,
@@ -420,7 +416,29 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
     });
     managingKeyId = made.key.id;
     managingKeyToken = made.token;
-    // A sign-in from the CLI that was confirmed and not yet collected.
+    // A sign-in from the CLI that was confirmed and not yet collected:
+    // the person's computer, its auth key, and both keys sealed together.
+    await db.identity.create({
+      data: {
+        id: CLI_COMPUTER,
+        organizationId: ORG,
+        userId: USER,
+        name: "Computer",
+      },
+    });
+    // A real auth key, so the walk also calls as the computer.
+    const { createAuthKeyInTx } =
+      await import("../services/auth-key-service.js");
+    const authKey = await db.$transaction((tx) =>
+      createAuthKeyInTx(tx, {
+        identity: { id: CLI_COMPUTER, organizationId: ORG },
+        name: "onecli login on a terminal",
+        expiresAt: new Date(Date.now() + 600_000),
+        createdByUserId: USER,
+        createdByKeyId: null,
+      }),
+    );
+    authKeyToken = authKey.token;
     await db.cliAuthSession.create({
       data: {
         // The id is set here so the copy is sealed for its own row.
@@ -428,10 +446,11 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
         code: CLI_CODE,
         status: "confirmed",
         keyCiphertext: await crypto.encrypt(
-          CLI_TOKEN,
+          JSON.stringify({ apiKey: CLI_TOKEN, authKey: CLI_AUTH_TOKEN }),
           ciphertextOwner("cliAuthSession", ORG, CLI_SESSION),
         ),
         managingKeyId,
+        identityAuthKeyId: authKey.key.id,
         expiresAt: new Date(Date.now() + 600_000),
       },
     });
@@ -549,6 +568,7 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
       ...SENT,
       apiKey: API_KEY,
       cliHandOff: CLI_TOKEN,
+      cliAuthHandOff: CLI_AUTH_TOKEN,
       gatewaySecret: GATEWAY_SECRET,
     };
     const owner = new Map<string, string>();
@@ -656,15 +676,20 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
     expect(orgApp.text).toContain("wo-proof-org-client");
 
     // The /v2 write that takes a value: a key added to a vault.
-    const item = await send("POST", `/v2/vaults/${WS}/items`, asOrganization, {
-      kind: "api_key",
-      name: "wo made item",
-      value: SENT.createdItem,
-      hostPattern: "api.example.com",
-      injectionConfig: { headerName: "x-wo-proof" },
-    });
-    expect(item.status, item.text).toBe(201);
-    const itemId = idOf.parse(JSON.parse(item.text)).id;
+    const service = await send(
+      "POST",
+      `/v2/vaults/${WS}/services`,
+      asOrganization,
+      {
+        kind: "api_key",
+        name: "wo made service",
+        value: SENT.createdService,
+        hostPattern: "api.example.com",
+        injectionConfig: { headerName: "x-wo-proof" },
+      },
+    );
+    expect(service.status, service.text).toBe(201);
+    const serviceId = idOf.parse(JSON.parse(service.text)).id;
 
     // The writes landed: the rows hold what was sent, encrypted.
     // Each opens for its own row, in the organization the row itself names.
@@ -680,16 +705,16 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
         await scopedOwner("secret", stored, madeId),
       ),
     ).toBe(SENT.updatedSecret);
-    const storedItem = await db.secret.findUniqueOrThrow({
-      where: { id: itemId },
+    const storedService = await db.secret.findUniqueOrThrow({
+      where: { id: serviceId },
       select: { encryptedValue: true, organizationId: true, workspaceId: true },
     });
     expect(
       await getCrypto().decrypt(
-        storedItem.encryptedValue ?? "",
-        await scopedOwner("secret", storedItem, itemId),
+        storedService.encryptedValue ?? "",
+        await scopedOwner("secret", storedService, serviceId),
       ),
-    ).toBe(SENT.createdItem);
+    ).toBe(SENT.createdService);
   }, 60_000);
 
   it("walks every mounted GET: each is reached, and none holds a value", async () => {
@@ -728,71 +753,59 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
                 bodyPreview: VALUES.workspaceSecret,
                 rawBody: { text: VALUES.orgSecret, truncated: false },
                 summary: { action: "Make a thing", details: [] },
-                agent: { id: AGENT, name: AGENT },
+                session: { id: SEEDED_SESSION, name: SEEDED_SESSION },
               },
             ],
           }),
         );
       });
 
-    // A live connect token for the seeded vault, made as a person makes
-    // one. Its create answer is the one place the token may appear.
-    const madeToken = await app.request(`/v2/vaults/${WS}/connect-token`, {
-      method: "POST",
-      headers: asOrganization,
-    });
-    expect(madeToken.status).toBe(201);
-    const { connectToken } = z
-      .object({ connectToken: z.string().startsWith("oc_connect_") })
-      .parse(await madeToken.json());
-    // Its secret part, after the prefix and the id that is safe to log.
-    const connectTokenSecret = connectToken.split("_").at(-1) ?? "";
-    expect(connectTokenSecret.length).toBeGreaterThanOrEqual(32);
-
-    // A live one-use token too: its list returns the row, never the value.
-    const madeOneUse = await app.request(`/v2/vaults/${WS}/connect-tokens`, {
+    // An agent session on the seeded vault with every service of it. Its
+    // start answer is the one place its token may appear.
+    const startedSession = await app.request("/v2/agent-sessions", {
       method: "POST",
       headers: { ...asOrganization, "content-type": "application/json" },
-      body: JSON.stringify({ name: "next walker" }),
+      body: JSON.stringify({ vaultId: WS, services: "all", name: "walker" }),
     });
-    expect(madeOneUse.status).toBe(201);
-    const { connectToken: oneUseToken } = z
-      .object({ connectToken: z.string().startsWith("oc_connect_") })
-      .parse(await madeOneUse.json());
-    const oneUseSecret = oneUseToken.split("_").at(-1) ?? "";
-    expect(oneUseSecret.length).toBeGreaterThanOrEqual(32);
+    expect(startedSession.status).toBe(201);
+    const { id: sessionId, token: sessionToken } = z
+      .object({ id: z.string(), token: z.string().startsWith("oc_agent_") })
+      .parse(await startedSession.json());
+    // Its secret part, after the prefix and the id that is safe to log.
+    const sessionTokenSecret = sessionToken.split("_").at(-1) ?? "";
+    expect(sessionTokenSecret.length).toBeGreaterThanOrEqual(32);
+    const asSession = { authorization: `Bearer ${sessionToken}` };
 
-    // An agent connected to the seeded vault, as that token connects one.
-    // Its create answer is the one place its credential may appear.
-    const madeAgent = await app.request("/v2/agents", {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${connectToken}`,
-        "content-type": "application/json",
+    // What that session asked for: a request that names a stored key, so
+    // its answers join the key's row.
+    const { id: accessRequestId } = await db.accessRequest.create({
+      data: {
+        organizationId: ORG,
+        vaultId: WS,
+        sessionId,
+        kind: "service",
+        secretId: SECRET_WS,
+        reason: "walker",
+        expiresAt: new Date(Date.now() + 60 * 60 * 1000),
       },
-      body: JSON.stringify({ name: "walker" }),
+      select: { id: true },
     });
-    expect(madeAgent.status).toBe(201);
-    const { credential: agentCredential } = z
-      .object({ credential: z.string().startsWith("oc_agent_") })
-      .parse(await madeAgent.json());
-    const agentCredentialSecret = agentCredential.split("_").at(-1) ?? "";
-    expect(agentCredentialSecret.length).toBeGreaterThanOrEqual(32);
-    const asAgent = { authorization: `Bearer ${agentCredential}` };
 
     const callers: Record<string, string>[] = [
       asWorkspace,
       asOrganization,
       { "x-gateway-secret": GATEWAY_SECRET },
-      asAgent,
+      asSession,
+      { authorization: `Bearer ${authKeyToken}` },
     ];
     const credentials: Record<string, string[]> = {
       apiKey: slicesOf(API_KEY),
       managingKey: slicesOf(managingKeyToken),
-      connectToken: slicesOf(connectTokenSecret),
-      oneUseConnectToken: slicesOf(oneUseSecret),
-      agentCredential: slicesOf(agentCredentialSecret),
+      agentSessionToken: slicesOf(sessionTokenSecret),
       cliHandOff: slicesOf(CLI_TOKEN),
+      cliAuthHandOff: slicesOf(CLI_AUTH_TOKEN),
+      // Its secret part, as the session token's above.
+      authKey: slicesOf(authKeyToken.split("_").at(-1) ?? ""),
     };
 
     const leaks: string[] = [];
@@ -801,13 +814,23 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
     const returned = new Map<string, Set<string>>();
     for (const path of [...paths].sort()) {
       const url =
-        fill(path, path === "/v2/keys/:id" ? { id: managingKeyId } : {}) +
-        (QUERY_FOR[path] ?? "");
+        fill(
+          path,
+          path === "/v2/keys/:id"
+            ? { id: managingKeyId }
+            : path === "/v2/agent-sessions/:id"
+              ? { id: sessionId }
+              : path === "/v2/access-requests/:id"
+                ? { id: accessRequestId }
+                : {},
+        ) + (QUERY_FOR[path] ?? "");
       const statuses: number[] = [];
       for (const headers of callers) {
         const res = await app.request(url, { headers });
         statuses.push(res.status);
-        if (res.status >= 500) failed.push(`${path} (${res.status})`);
+        if (res.status >= 500) {
+          failed.push(`${path} (${res.status})`);
+        }
         // The answer's headers count too (a redirect's Location).
         const body = [await res.text(), ...res.headers.values()].join("\n");
         const leak = leakIn(body);
@@ -843,27 +866,25 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
     for (const [path, headers, id] of [
       ["/v1/secrets", asWorkspace, SECRET_WS],
       ["/v1/org/secrets", asOrganization, SECRET_ORG],
-      [`/v1/agents/${AGENT}`, asWorkspace, AGENT],
-      [`/v1/connections/${CONN}/grants`, asWorkspace, CONN],
       [`/v1/org/policy/rules/${RULE_ORG}`, asOrganization, RULE_ORG],
       [`/v2/keys/${managingKeyId}`, asOrganization, managingKeyId],
       [`/v2/vaults/${WS}`, asOrganization, WS],
-      [`/v2/vaults/${WS}/items`, asOrganization, SECRET_WS],
-      [`/v2/vaults/${WS}/items`, asOrganization, CONN],
+      [`/v2/vaults/${WS}/services`, asOrganization, SECRET_WS],
+      [`/v2/vaults/${WS}/services`, asOrganization, CONN],
       [`/v2/vaults/${WS}/sources`, asOrganization, SOURCE],
       // The seeded organization settings, by their client id.
       ["/v2/org/apps/github", asOrganization, "wo-proof-org-client"],
       ["/v2/org/rules", asOrganization, RULE_ORG],
       [`/v2/org/rules/${RULE_ORG}`, asOrganization, RULE_ORG],
-      // This answer has no id in it: the token made above shows as on.
-      [`/v2/vaults/${WS}/connect-token`, asOrganization, '"enabled":true'],
-      [`/v2/items/${SECRET_WS}`, asOrganization, SECRET_WS],
-      // The walk fills one id per path. An item is a key or an app, so the
+      [`/v2/services/${SECRET_WS}`, asOrganization, SECRET_WS],
+      // The walk fills one id per path. A service is a key or an app, so the
       // app is read here, and every answer of this loop is scanned as well.
-      [`/v2/items/${CONN}`, asOrganization, CONN],
+      [`/v2/services/${CONN}`, asOrganization, CONN],
       // This answer has no id in it: a GitHub tool name shows the app was read.
-      [`/v2/items/${CONN}/permissions`, asOrganization, "list_repos"],
-      [`/v2/agents/${AGENT}`, asOrganization, AGENT],
+      [`/v2/services/${CONN}/permissions`, asOrganization, "list_repos"],
+      // The seeded session, read as the walk does not: it reads the one it
+      // started.
+      [`/v2/agent-sessions/${SEEDED_SESSION}`, asOrganization, SEEDED_SESSION],
       // The seeded request, by the path it asked for.
       ["/v2/activity", asOrganization, "/things"],
       [`/v2/activity?vault=${WS}`, asOrganization, "/things"],
@@ -872,18 +893,19 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
       // The held request the stand-in gateway answers.
       ["/v2/approvals", asOrganization, HELD_REQUEST],
       [`/v2/approvals?vault=${WS}`, asOrganization, HELD_REQUEST],
-      // An agent's own reads really carry its vault and that vault's rows.
-      ["/v2/agents/me", asAgent, WS],
-      ["/v2/agents/me/items", asAgent, SECRET_WS],
-      ["/v2/agents/me/items", asAgent, CONN],
+      // A session's own reads carry its vault and the rows it was given.
+      ["/v2/agent-sessions/me", asSession, WS],
+      ["/v2/agent-sessions/me/services", asSession, SECRET_WS],
+      ["/v2/agent-sessions/me/services", asSession, CONN],
+      [`/v2/agent-sessions/${sessionId}`, asOrganization, SECRET_WS],
+      ["/v2/agent-sessions", asOrganization, sessionId],
     ] satisfies [string, Record<string, string>, string][]) {
       const res = await app.request(path, { headers });
       expect(res.status, path).toBe(200);
       const body = [await res.text(), ...res.headers.values()].join("\n");
       expect(body, path).toContain(id);
       expect(leakIn(body), path).toBeNull();
-      expect(leakIn(body, slicesOf(connectTokenSecret)), path).toBeNull();
-      expect(leakIn(body, slicesOf(agentCredentialSecret)), path).toBeNull();
+      expect(leakIn(body, slicesOf(sessionTokenSecret)), path).toBeNull();
     }
     expect(gateway).toHaveBeenCalled();
     gateway.mockRestore();

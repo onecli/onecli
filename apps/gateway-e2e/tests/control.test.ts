@@ -1,6 +1,6 @@
 import { describe, expect } from "vitest";
 
-import { addSecret, grantSecret } from "../src/fixtures.js";
+import { addSecret, permitSecret } from "../src/fixtures.js";
 import { throughProxy } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
 
@@ -23,25 +23,25 @@ describe("cache invalidation", () => {
     // 1. Populate the cache with a resolution that has no credential in it.
     const cold = await throughProxy(gw.origin, {
       url: upstream.url("/v1/models"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
     expect(cold.status).toBe(200);
     expect((await upstream.waitForRequests(1))[0]?.header("x-test-key")).toBe(
       undefined,
     );
 
-    // 2. Add the credential AND its grant (step 7: nothing injects without
-    //    one — this is the pair a production attach writes). The cache entry
+    // 2. Add the credential, its permission and its place on the session's
+    //    list (nothing injects without them). The cache entry
     //    has a 60s TTL, so the gateway must still serve the stale resolution.
     await addSecret(cx.db.prisma, cx.ids, {
       hostPattern: "127.0.0.1",
       headerName: "x-test-key",
       value: SECRET,
     });
-    await grantSecret(cx.db.prisma, cx.ids);
+    await permitSecret(cx.db.prisma, cx.ids);
     await throughProxy(gw.origin, {
       url: upstream.url("/v1/models"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
     expect((await upstream.waitForRequests(2))[1]?.header("x-test-key")).toBe(
       undefined,
@@ -57,7 +57,7 @@ describe("cache invalidation", () => {
 
     await throughProxy(gw.origin, {
       url: upstream.url("/v1/models"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     // Step 2 is what makes step 3 meaningful: without it a gateway that never
@@ -156,7 +156,7 @@ describe("control-plane routes", () => {
       headers: {
         authorization: `Bearer ${cx.ids.orgApiKey}`,
         "content-type": "application/json",
-        "x-project-id": cx.ids.workspace,
+        "x-project-id": cx.ids.vault,
       },
     });
     expect(legacy.status).toBe(200);
@@ -168,7 +168,7 @@ describe("control-plane routes", () => {
       headers: {
         authorization: `Bearer ${cx.ids.orgApiKey}`,
         "content-type": "application/json",
-        "x-workspace-id": cx.ids.workspace,
+        "x-workspace-id": cx.ids.vault,
         "x-project-id": "ws-that-does-not-exist",
       },
     });
@@ -235,7 +235,7 @@ describe("app availability", () => {
 
     const res = await throughProxy(gw.origin, {
       url: GMAIL_URL,
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     // The negative control: same request, same rule, `open` instead of

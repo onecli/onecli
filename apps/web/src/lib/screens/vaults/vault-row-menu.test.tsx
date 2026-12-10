@@ -5,8 +5,8 @@ import { describe, expect, it, vi } from "vitest";
 import { VaultRowMenu } from "./vault-row-menu";
 
 // A vault's menu holds only the actions it is given. With none there is no
-// menu, and "Recently deleted" alone is still a menu: a personal vault keeps
-// its deleted items even though it cannot be renamed or deleted.
+// menu, and "Recently deleted" alone is still a menu: a vault's Services
+// offer it with no rename or delete beside it.
 describe("VaultRowMenu", () => {
   it("is nothing with no action", () => {
     const { container } = render(<VaultRowMenu name="Ops" />);
@@ -15,11 +15,9 @@ describe("VaultRowMenu", () => {
 
   it("is a menu with Recently deleted as its only item, which opens the dialog from the menu's button", async () => {
     const onRecentlyDeleted = vi.fn();
-    render(
-      <VaultRowMenu name="Personal" onRecentlyDeleted={onRecentlyDeleted} />,
-    );
+    render(<VaultRowMenu name="Ops" onRecentlyDeleted={onRecentlyDeleted} />);
     const button = screen.getByRole("button", {
-      name: "More actions for Personal",
+      name: "More actions for Ops",
     });
     await userEvent.click(button);
     const items = await screen.findAllByRole("menuitem");

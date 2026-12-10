@@ -59,7 +59,8 @@ pub(crate) struct OAuthRefresh<'a> {
 }
 
 /// What a refresh attempt produced, as far as the request is concerned.
-#[derive(Debug, PartialEq)]
+/// `Debug` is written by hand below: it never prints the access token.
+#[derive(PartialEq)]
 pub(crate) enum RefreshOutcome {
     /// A usable access token: freshly minted here, or already refreshed by
     /// another holder of the lock.
@@ -72,11 +73,26 @@ pub(crate) enum RefreshOutcome {
     Revoked,
     /// The provider refused this credential's refresh token (now, or on an
     /// earlier attempt that flagged the row). Only the user reconnecting can
-    /// fix it, so the request is answered with `connection_needs_reconnect`.
+    /// fix it, so the request is answered with `service_needs_reconnect`.
     NeedsReconnect,
     /// The refresh could not run or did not succeed. The caller keeps the
     /// token it came in with, exactly as before serialization existed.
     Unavailable,
+}
+
+impl std::fmt::Debug for RefreshOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Token { expires_at, .. } => f
+                .debug_struct("Token")
+                .field("access_token", &"[redacted]")
+                .field("expires_at", expires_at)
+                .finish(),
+            Self::Revoked => f.write_str("Revoked"),
+            Self::NeedsReconnect => f.write_str("NeedsReconnect"),
+            Self::Unavailable => f.write_str("Unavailable"),
+        }
+    }
 }
 
 /// Seconds since the Unix epoch.
@@ -424,6 +440,22 @@ mod tests {
         .expect("the queue wait must be bounded");
         assert_eq!(outcome, RefreshOutcome::Unavailable);
         drop(held);
+    }
+
+    /// An outcome that is printed, in a log line or a failed assertion,
+    /// shows that it holds a token and never the token.
+    #[test]
+    fn a_printed_outcome_never_shows_its_access_token() {
+        let outcome = RefreshOutcome::Token {
+            access_token: "ya29.the-apps-access-token".to_string(),
+            expires_at: Some(1_800_000_000),
+        };
+        for printed in [format!("{outcome:?}"), format!("{outcome:#?}")] {
+            assert!(!printed.contains("ya29"), "{printed}");
+            assert!(printed.contains("[redacted]"), "{printed}");
+            assert!(printed.contains("1800000000"), "{printed}");
+        }
+        assert_eq!(format!("{:?}", RefreshOutcome::Revoked), "Revoked");
     }
 
     #[test]

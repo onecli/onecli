@@ -2,7 +2,6 @@
 
 import type { LucideIcon } from "lucide-react";
 import { cn } from "@onecli/ui/lib/utils";
-import { NavIconExtras } from "./nav-icon-extras";
 import type { NavIconHover } from "./use-nav-icon-loop";
 
 export interface LoopIconProps {
@@ -17,7 +16,5 @@ export const LoopIcon = ({ icon: Icon, hover, className }: LoopIconProps) => (
     ref={hover?.svgRef}
     aria-hidden="true"
     className={cn("overflow-visible", className)}
-  >
-    {hover && <NavIconExtras loop={hover.loop} />}
-  </Icon>
+  />
 );

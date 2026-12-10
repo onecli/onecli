@@ -5,36 +5,38 @@ import { buildCapability } from "../lib/build-capabilities";
 import { getSelfUrl } from "../providers";
 
 /**
- * `GET /v1/install/connect`: the script a person pipes into `sh` to connect
- * the place it runs in, as one agent, to one vault.
+ * `GET /v1/install/connect`: the script that sets up a place which already
+ * holds an agent session's token. It is the script form of
+ * `onecli connect --from-env`, for a sandbox with no CLI in it.
  *
  * The script needs `sh` and `curl` and nothing else. It is the same for
- * every caller and holds no secret: the connect token is an argument the
- * person adds on their own command line, it is sent to the api once, and it
- * is never written to disk. What the script writes is `agent.env`, mode
- * 0600, with the agent's credential under its own name
- * (`ONECLI_AGENT_CREDENTIAL`, which the CLI and the SDK read) and inside
- * the proxy URL.
+ * every caller and holds no secret. It takes no arguments: the token is
+ * read from `ONECLI_AGENT_TOKEN` in its environment, never from the command
+ * line, and anything not shaped `oc_agent_...` is refused. What the script
+ * writes is `agent.env`, mode 0600, with the token under its own name
+ * (`ONECLI_AGENT_TOKEN`, which the CLI and the SDK read) and inside the
+ * proxy URL.
  *
  * Trust is two files beside agent.env, as the CLI writes them
- * (internal/agentenv): `gateway-ca.pem`, the gateway's CA alone, for
+ * (internal/sessionenv): `gateway-ca.pem`, the gateway's CA alone, for
  * NODE_EXTRA_CA_CERTS (which adds to Node's roots); and `ca-bundle.pem`,
  * the system roots then the gateway's CA, for every setting that REPLACES
  * a trust store (SSL_CERT_FILE, CURL_CA_BUNDLE, REQUESTS_CA_BUNDLE,
- * GIT_SSL_CAINFO, PGSSLROOTCERT). Over an `https://` proxy the client checks
+ * GIT_SSL_CAINFO, PGSSLROOTCERT, AWS_CA_BUNDLE, DENO_CERT: the names the
+ * SDKs' session env writes, one list for the three clients). Over an `https://` proxy the client checks
  * the gateway's own certificate (a public one on hosted) on the proxy hop,
  * and the agent may call hosts past the proxy too, so the CA alone is not
- * enough. With no system roots the script stops before the trade.
+ * enough. With no system roots the script stops before anything is written.
  *
  * `agent.env` is sourced by a shell, so every value put in it is checked
- * against a strict set of characters first, here for what is baked in and
- * in the script for what the api answers.
+ * against a strict set of characters first: here for what is baked in, and
+ * in the script for the token and the folder.
  */
 
 export interface ConnectScriptInput {
   /** The api's own origin, as this deployment is reached. */
   apiUrl: string;
-  /** Where an agent reaches the gateway. Used when no trade is made. */
+  /** Where an agent reaches the gateway. */
   gateway: AgentGateway;
   /**
    * Where the system's root certificates may be, tried in order. Tests
@@ -49,7 +51,7 @@ export interface ConnectScriptInput {
   apiSkipsGateway: boolean;
 }
 
-/** The same places, in the same order, as the CLI (agentenv.SystemCAPaths). */
+/** The same places, in the same order, as the CLI (sessionenv). */
 export const SYSTEM_ROOTS = [
   "/etc/ssl/cert.pem", // macOS, Alpine
   "/etc/ssl/certs/ca-certificates.crt", // Debian, Ubuntu, Arch
@@ -91,68 +93,30 @@ export const buildConnectScript = (input: ConnectScriptInput): string => {
 # leaves agent.env exactly as it was.`;
   const anyHost = input.apiSkipsGateway ? "\n  *) ADD_API_HOST=true ;;" : "";
   return `#!/bin/sh
-# OneCLI: connect this place, as one agent, to one vault.
-#   sh -s -- <connect token> [--name <name>] [--replace]
-#   sh -s -- --credential <agent credential>
-# Needs sh and curl. Writes agent.env (mode 0600). The connect token is
-# sent once and never written to disk.
+# OneCLI: set up this place for the agent session whose token it holds.
+#   ONECLI_AGENT_TOKEN=<the session's token> sh
+# Takes no arguments. Needs sh and curl. Writes agent.env (mode 0600).
+# ONECLI_AGENT_SESSION_ID and ONECLI_VAULT_ID, when both are set, are written
+# into it too.
 # ONECLI_HOME names the folder for agent.env. ONECLI_PROFILE names the file
 # that gets the one line which reads it in a new shell.
 set -eu
 
 ONECLI_API_HOST='${apiUrl}'
-DEFAULT_ADDRESS='${input.gateway.address}'
-DEFAULT_SCHEME='${input.gateway.scheme}'
+ADDRESS='${input.gateway.address}'
+SCHEME='${input.gateway.scheme}'
 
 say() { printf '%s\\n' "$*"; }
 fail() { printf '%s\\n' "onecli: $*" >&2; exit 1; }
 
-usage() {
-  say "Usage:"
-  say "  sh -s -- <connect token> [--name <name>] [--replace]"
-  say "  sh -s -- --credential <agent credential>"
-}
-
-TOKEN=""
-NAME=""
-REPLACE=false
-CREDENTIAL=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --name)
-      [ "$#" -ge 2 ] || fail "--name needs a value."
-      NAME="$2"
-      shift 2
-      ;;
-    --replace)
-      REPLACE=true
-      shift
-      ;;
-    --credential)
-      [ "$#" -ge 2 ] || fail "--credential needs a value."
-      CREDENTIAL="$2"
-      shift 2
-      ;;
-    -h | --help)
-      usage
-      exit 0
-      ;;
-    oc_connect_*)
-      [ -z "$TOKEN" ] || fail "Give one connect token."
-      TOKEN="$1"
-      shift
-      ;;
-    *)
-      # The argument is not printed: it may be a mistyped token.
-      usage >&2
-      fail "An argument was not understood."
-      ;;
-  esac
-done
+# No argument is printed back: one may be a token given the wrong way.
+[ "$#" -eq 0 ] ||
+  fail "This script takes no arguments. Put the session's token in ONECLI_AGENT_TOKEN."
 
 command -v curl >/dev/null 2>&1 || fail "curl is needed and was not found."
 
-# Only letters, digits and underscores: these go into a header and a file.
+# Only letters, digits and underscores: the token goes into a file a shell
+# reads.
 plain() {
   case "$1" in
     "" | *[!A-Za-z0-9_]*) return 1 ;;
@@ -160,35 +124,36 @@ plain() {
   return 0
 }
 
-if [ -n "$TOKEN" ] && [ -n "$CREDENTIAL" ]; then
-  fail "Give a connect token or --credential, not both."
-fi
-if [ -z "$TOKEN" ] && [ -z "$CREDENTIAL" ]; then
-  usage >&2
-  fail "A connect token is needed. Copy the command from the vault's page."
-fi
-if [ -n "$TOKEN" ]; then
-  plain "$TOKEN" || fail "That is not a connect token."
-fi
-if [ -n "$CREDENTIAL" ]; then
-  case "$CREDENTIAL" in
-    oc_agent_*) ;;
-    *) fail "That is not an agent credential." ;;
-  esac
-  plain "$CREDENTIAL" || fail "That is not an agent credential."
-fi
-case "$NAME" in
-  *[[:cntrl:]]* | *\\"* | *\\\\*)
-    fail "The name cannot hold a quote, a backslash or a control character."
-    ;;
+# The token comes from the environment, never from the command line.
+TOKEN=\${ONECLI_AGENT_TOKEN:-}
+[ -n "$TOKEN" ] ||
+  fail "ONECLI_AGENT_TOKEN is not set. Put the agent session's token in it and run again."
+case "$TOKEN" in
+  oc_agent_*) ;;
+  *) fail "ONECLI_AGENT_TOKEN does not hold an agent session's token." ;;
 esac
+plain "$TOKEN" || fail "ONECLI_AGENT_TOKEN does not hold an agent session's token."
 
-# This machine's name, for the agent's own name when --name is not given.
-# Only a plain host name is sent; anything else is left to the server.
-HOST=$(hostname 2>/dev/null | cut -c1-64)
-case "$HOST" in
-  *[!A-Za-z0-9._-]*) HOST="" ;;
-esac
+# The session's id and its vault's id, when the caller has them: the CLI and
+# the SDKs write both, and "onecli disconnect" names the session by its id.
+# Both or neither, and only plain ids: they go into a file a shell reads.
+# Nothing here checks that they are this token's. A shell that read another
+# session's agent.env hands on that session's ids, and disconnect's answer
+# then names the wrong session. Nothing acts on either id.
+plain_id() {
+  case "$1" in
+    "" | *[!A-Za-z0-9_-]*) return 1 ;;
+  esac
+  [ "\${#1}" -le 64 ]
+}
+SESSION_ID=\${ONECLI_AGENT_SESSION_ID:-}
+VAULT_ID=\${ONECLI_VAULT_ID:-}
+if [ -n "$SESSION_ID" ] || [ -n "$VAULT_ID" ]; then
+  [ -n "$SESSION_ID" ] && [ -n "$VAULT_ID" ] ||
+    fail "ONECLI_AGENT_SESSION_ID and ONECLI_VAULT_ID go together. Set both, or neither."
+  plain_id "$SESSION_ID" || fail "ONECLI_AGENT_SESSION_ID does not hold an id."
+  plain_id "$VAULT_ID" || fail "ONECLI_VAULT_ID does not hold an id."
+fi
 
 # Where the state lives.
 ONECLI_HOME=\${ONECLI_HOME:-}
@@ -212,8 +177,8 @@ ENV_FILE="$DIR/agent.env"
 CA_FILE="$DIR/gateway-ca.pem"
 BUNDLE_FILE="$DIR/ca-bundle.pem"
 
-# A shell that read agent.env trusts the files written here. The calls
-# below go straight to the api, past the gateway, so they must not be held
+# A shell that read agent.env trusts the files written here. The call
+# below goes straight to the api, past the gateway, so it must not be held
 # to them. A bundle of the person's own is left as it is.
 if [ "\${CURL_CA_BUNDLE:-}" = "$CA_FILE" ]; then unset CURL_CA_BUNDLE; fi
 if [ "\${SSL_CERT_FILE:-}" = "$CA_FILE" ]; then unset SSL_CERT_FILE; fi
@@ -222,7 +187,7 @@ if [ "\${SSL_CERT_FILE:-}" = "$BUNDLE_FILE" ]; then unset SSL_CERT_FILE; fi
 
 # The system's root certificates: the first of the CLI's places that holds
 # a certificate. Never SSL_CERT_FILE: in a shell that read agent.env that
-# is the bundle written here. None found: stop before anything is made.
+# is the bundle written here. None found: stop before anything is written.
 ROOTS=""
 for f in ${systemRoots.map((path) => `'${path}'`).join(" ")}; do
   if [ -f "$f" ] && grep -q '^-----BEGIN CERTIFICATE-----' "$f" 2>/dev/null; then
@@ -233,12 +198,9 @@ done
 [ -n "$ROOTS" ] ||
   fail "No system root certificates were found (looked in ${systemRoots.join(", ")}). Install ca-certificates and run again."
 
-# What runs here. ONECLI_RUNTIME=docker|linux|macos|windows overrides the guess.
-RUNTIME=linux
-case "$(uname -s 2>/dev/null)" in
-  Darwin) RUNTIME=macos ;;
-  MINGW* | MSYS* | CYGWIN*) RUNTIME=windows ;;
-esac
+# Whether this is a container. ONECLI_RUNTIME=docker|linux|macos|windows
+# overrides the guess.
+RUNTIME=other
 if [ -f /.dockerenv ] || grep -qE 'docker|containerd|kubepods' /proc/1/cgroup 2>/dev/null; then
   RUNTIME=docker
 fi
@@ -263,7 +225,7 @@ if [ "$RUNTIME" = docker ]; then
   esac
 fi
 
-# The agent's own calls to a self-hosted api go straight to it, not through
+# The session's own calls to a self-hosted api go straight to it, not through
 ${namedHosts}
 NO_PROXY_LIST="localhost,127.0.0.1"
 case "$ONECLI_API_HOST" in
@@ -292,13 +254,6 @@ if [ "$ADD_API_HOST" = true ]; then
   NO_PROXY_LIST="$NO_PROXY_LIST,$API_HOST_ONLY"
 fi
 
-# The credential this place already holds, if any.
-HELD=""
-if [ -f "$ENV_FILE" ]; then
-  HELD=$(sed -n -E "s|^export HTTPS_PROXY='https?://x:(oc_agent_[A-Za-z0-9_]+)@.*$|\\\\1|p" "$ENV_FILE" | head -n 1)
-  plain "$HELD" || HELD=""
-fi
-
 umask 077
 mkdir -p "$DIR"
 # Others must not be able to swap a file in here: the bundle is trusted by
@@ -314,11 +269,11 @@ fi
 
 # The two files below are written under a fixed name first. Whatever sits at
 # that name is removed, and from here a new file is only ever made, never
-# written through: a link planted there cannot carry the credential away.
+# written through: a link planted there cannot carry the token away.
 rm -f "$CA_FILE.new" "$BUNDLE_FILE.new" "$ENV_FILE.new"
 set -C
 
-# The gateway's certificate first: with none, nothing is made.
+# The gateway's certificate first: with none, nothing is written.
 curl --noproxy '*' -fsS "$ONECLI_API_HOST/v1/gateway/ca" >"$CA_FILE.new" ||
   fail "Could not fetch the gateway's certificate from $ONECLI_API_HOST."
 if ! head -n 1 "$CA_FILE.new" | grep -q '^-----BEGIN CERTIFICATE-----'; then
@@ -333,120 +288,24 @@ chmod 644 "$BUNDLE_FILE.new"
 mv "$CA_FILE.new" "$CA_FILE"
 mv "$BUNDLE_FILE.new" "$BUNDLE_FILE"
 
-AGENT_ID=""
-VAULT_ID=""
-AGENT_NAME=""
-ADDRESS="$DEFAULT_ADDRESS"
-SCHEME="$DEFAULT_SCHEME"
-
-if [ -n "$TOKEN" ]; then
-  BODY="{\\"runtime\\":\\"$RUNTIME\\",\\"replace\\":$REPLACE"
-  if [ -n "$NAME" ]; then
-    BODY="$BODY,\\"name\\":\\"$NAME\\""
-  elif [ -n "$HOST" ]; then
-    BODY="$BODY,\\"host\\":\\"$HOST\\""
-  fi
-  BODY="$BODY}"
-
-  # The token and the held credential reach curl on its standard input,
-  # never on its command line and never in a file.
-  ANSWER=$(
-    {
-      printf 'header = "Authorization: Bearer %s"\\n' "$TOKEN"
-      if [ -n "$HELD" ]; then
-        printf 'header = "OneCLI-Agent-Credential: %s"\\n' "$HELD"
-      fi
-    } | curl --noproxy '*' -sS -K - -X POST \\
-      -H 'Content-Type: application/json' \\
-      --data "$BODY" \\
-      -w '\\n%{http_code}' \\
-      "$ONECLI_API_HOST/v2/agents"
-  ) || fail "Could not reach $ONECLI_API_HOST."
-  # Forget the connect token: it is not needed again.
-  TOKEN=""
-  unset TOKEN
-
-  STATUS=$(printf '%s\\n' "$ANSWER" | tail -n 1)
-  JSON=$(printf '%s\\n' "$ANSWER" | sed '$d')
-
-  # One string field of the answer, with control characters removed.
-  field() {
-    printf '%s' "$JSON" | grep -o "\\"$1\\":\\"[^\\"]*\\"" | head -n 1 |
-      cut -d'"' -f4 | tr -d '\\000-\\037\\177'
-  }
-  last_message() {
-    printf '%s' "$JSON" | grep -o '"message":"[^"]*"' | tail -n 1 |
-      cut -d'"' -f4 | tr -d '\\000-\\037\\177'
-  }
-
-  case "$STATUS" in
-    200)
-      say "Already connected to vault $(field vaultId) as $(field name)."
-      say "Nothing was changed. To use it in this shell: . $ENV_FILE"
-      exit 0
-      ;;
-    201) ;;
-    401)
-      fail "The connect token was not accepted. Copy a new command from the vault's page."
-      ;;
-    409)
-      if [ "$(field issue)" = "agent_on_other_vault" ]; then
-        WHERE=$(last_message | sed -E 's/^This agent is connected to (.*)\\. Send replace.*$/\\1/')
-        [ -n "$WHERE" ] || WHERE="another vault"
-        fail "This agent is connected to $WHERE. Run again with --replace to move it to this vault."
-      fi
-      fail "$(last_message)"
-      ;;
-    *)
-      MESSAGE=$(last_message)
-      [ -n "$MESSAGE" ] || MESSAGE="The server answered $STATUS."
-      fail "$MESSAGE"
-      ;;
-  esac
-
-  CREDENTIAL=$(field credential)
-  AGENT_ID=$(field id)
-  VAULT_ID=$(field vaultId)
-  AGENT_NAME=$(field name)
-  ADDRESS=$(field address)
-  SCHEME=$(field scheme)
-  JSON=""
-  ANSWER=""
-fi
-
-# agent.env is read by a shell. Nothing goes in that is not plainly safe.
-case "$CREDENTIAL" in
-  oc_agent_*) ;;
-  *) fail "The server's answer had no agent credential. Nothing was written." ;;
-esac
-plain "$CREDENTIAL" || fail "The server's answer was not safe to write. Nothing was written."
-case "$SCHEME" in
-  http | https) ;;
-  *) fail "The server's answer was not safe to write. Nothing was written." ;;
-esac
-case "$ADDRESS" in
-  "" | *[!A-Za-z0-9.:-]*) fail "The server's answer was not safe to write. Nothing was written." ;;
-esac
 if [ "$VIA_HOST" = true ]; then
   case "$ADDRESS" in
     127.0.0.1:* | localhost:*) ADDRESS="host.docker.internal:\${ADDRESS#*:}" ;;
   esac
 fi
-case "$AGENT_ID$VAULT_ID" in
-  *[!A-Za-z0-9_-]*) fail "The server's answer was not safe to write. Nothing was written." ;;
-esac
 
-PROXY="$SCHEME://x:$CREDENTIAL@$ADDRESS"
+PROXY="$SCHEME://x:$TOKEN@$ADDRESS"
 {
-  say "# Written by the OneCLI connect script. Holds this agent's credential."
-  if [ -n "$AGENT_ID" ]; then
-    say "export ONECLI_AGENT_ID='$AGENT_ID'"
+  say "# Written by the OneCLI connect script. Holds this agent session's token."
+  if [ -n "$SESSION_ID" ]; then
+    say "export ONECLI_AGENT_SESSION_ID='$SESSION_ID'"
     say "export ONECLI_VAULT_ID='$VAULT_ID'"
   fi
-  # The name the CLI and the SDK read the credential from.
-  say "export ONECLI_AGENT_CREDENTIAL='$CREDENTIAL'"
-  # The api that minted it. The CLI and the SDK default to the hosted one,
-  # so without this an agent of any other install calls the wrong server.
+  # The name the CLI and the SDK read the token from.
+  say "export ONECLI_AGENT_TOKEN='$TOKEN'"
+  # The api the session is on. The CLI and the SDK default to the hosted
+  # one, so without this a session of any other install calls the wrong
+  # server.
   say "export ONECLI_API_HOST='$ONECLI_API_HOST'"
   say "export HTTPS_PROXY='$PROXY'"
   say "export HTTP_PROXY='$PROXY'"
@@ -461,10 +320,12 @@ PROXY="$SCHEME://x:$CREDENTIAL@$ADDRESS"
   say "export REQUESTS_CA_BUNDLE='$BUNDLE_FILE'"
   say "export GIT_SSL_CAINFO='$BUNDLE_FILE'"
   say "export PGSSLROOTCERT='$BUNDLE_FILE'"
+  say "export AWS_CA_BUNDLE='$BUNDLE_FILE'"
+  say "export DENO_CERT='$BUNDLE_FILE'"
 } >"$ENV_FILE.new"
 chmod 600 "$ENV_FILE.new"
 mv "$ENV_FILE.new" "$ENV_FILE"
-CREDENTIAL=""
+TOKEN=""
 PROXY=""
 
 # One line that reads the file in every new shell.
@@ -481,11 +342,7 @@ if ! grep -qsF "$LINE" "$PROFILE"; then
   ( umask 022; say "$LINE" >>"$PROFILE" )
 fi
 
-if [ -n "$AGENT_NAME" ]; then
-  say "Connected as $AGENT_NAME to vault $VAULT_ID."
-else
-  say "Wrote $ENV_FILE for the agent credential you gave."
-fi
+say "Wrote $ENV_FILE for the agent session's token."
 say "Open a new shell, or run: . $ENV_FILE"
 `;
 };

@@ -27,38 +27,28 @@ pub use refresh_gate::RefreshGate;
 
 /// Context for a proxied request, resolved at CONNECT time.
 /// Wrapped in `Arc` and shared across all requests within a MITM session.
-#[derive(Debug)]
 pub struct ProxyContext {
+    /// The session's vault.
     pub workspace_id: Option<String>,
     pub organization_id: Option<String>,
-    pub agent_id: Option<String>,
-    pub agent_name: Option<String>,
-    pub agent_identifier: Option<String>,
+    pub session_id: Option<String>,
+    pub session_name: Option<String>,
     /// The proxy credential this session authenticated with. Always present:
     /// both proxy handlers refuse untokened requests before building a context.
-    pub agent_token: String,
-    /// The vault the agent draws from, when it is on its vault's
-    /// profile. `None` for an agent with no profile row: it may also draw
-    /// from the organization, so no one vault names its requests. For the
-    /// request log only: nothing decides access from it.
-    pub vault_id: Option<String>,
+    pub session_token: String,
 }
 
-/// The agent a connect link names: its id, so the dashboard can switch the
-/// new account on for it, and its name, to say who asked. Named fields, never
-/// an `(id, name)` pair two `&str`s could silently swap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ConnectingAgent<'a> {
-    pub id: &'a str,
-    pub name: &'a str,
-}
-
-impl ProxyContext {
-    /// The session's agent as a connect link names it: both id and name, or
-    /// none, so a link carrying only one is never minted.
-    pub fn connecting_agent(&self) -> Option<ConnectingAgent<'_>> {
-        let (id, name) = self.agent_id.as_deref().zip(self.agent_name.as_deref())?;
-        Some(ConnectingAgent { id, name })
+/// Never prints the token, so a context one `?` away from a log line keeps
+/// it out, as the session's and the key's rows do.
+impl std::fmt::Debug for ProxyContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyContext")
+            .field("workspace_id", &self.workspace_id)
+            .field("organization_id", &self.organization_id)
+            .field("session_id", &self.session_id)
+            .field("session_name", &self.session_name)
+            .field("session_token", &"<redacted>")
+            .finish()
     }
 }
 
@@ -116,7 +106,39 @@ pub struct PolicyEngine {
 
 /// The streamed upstream response body, as the forward path re-frames it.
 pub type BodyStream =
-    Pin<Box<dyn futures_util::Stream<Item = Result<Frame<Bytes>, reqwest::Error>> + Send>>;
+    Pin<Box<dyn futures_util::Stream<Item = Result<Frame<Bytes>, BodyError>> + Send>>;
+
+/// Why a streamed body ended before its end. Its text reaches the log
+/// only: the client sees a broken transfer.
+#[derive(Debug)]
+pub enum BodyError {
+    /// The upstream's own failure.
+    Upstream(reqwest::Error),
+    /// The gateway cut it: its agent session ended or ran out.
+    SessionOver,
+    /// The gateway cut it: what started its agent session cannot use the
+    /// vault now.
+    SessionPaused,
+}
+
+impl std::fmt::Display for BodyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Upstream(error) => error.fmt(f),
+            Self::SessionOver => f.write_str("the agent session is over; the response was cut"),
+            Self::SessionPaused => f.write_str("the agent session is paused; the response was cut"),
+        }
+    }
+}
+
+impl std::error::Error for BodyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Upstream(error) => Some(error),
+            Self::SessionOver | Self::SessionPaused => None,
+        }
+    }
+}
 
 /// A forwarded response body: a buffered gateway-authored payload or the
 /// upstream stream.
@@ -211,10 +233,13 @@ pub fn dashboard_url() -> &'static str {
     &resolved_dashboard().url
 }
 
-pub fn scoped_url(base: &str, path: &str, workspace_id: Option<&str>) -> String {
-    match workspace_id {
-        Some(pid) => format!("{base}/w/{pid}{path}"),
-        None => format!("{base}{path}"),
+/// The short dashboard link for a vault: `/v/<vault id>` with `query`
+/// (`"?add=github"`, or empty). The dashboard finds the organization and
+/// forwards. Without a vault it is the dashboard itself.
+pub fn vault_link(base: &str, vault_id: Option<&str>, query: &str) -> String {
+    match vault_id {
+        Some(id) => format!("{base}/v/{id}{query}"),
+        None => base.to_string(),
     }
 }
 
@@ -267,6 +292,23 @@ impl PolicyEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_proxy_context_never_prints_its_token() {
+        let ctx = super::ProxyContext {
+            workspace_id: Some("v1".into()),
+            organization_id: Some("o1".into()),
+            session_id: Some("s1".into()),
+            session_name: None,
+            session_token: "oc_agent_aaaaaaaaaaaa_the-secret-part".into(),
+        };
+        let shown = format!("{ctx:?}");
+        assert!(!shown.contains("the-secret-part"), "{shown}");
+        assert!(
+            shown.contains("<redacted>") && shown.contains("s1"),
+            "{shown}"
+        );
+    }
 
     #[test]
     fn normalize_app_url_treats_blank_as_unset() {

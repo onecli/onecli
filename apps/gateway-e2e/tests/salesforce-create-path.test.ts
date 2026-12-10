@@ -6,9 +6,9 @@ import { scenario } from "../src/scenario.js";
 /**
  * Salesforce accepts a create at `/sobjects/<Object>/` AND `/sobjects/<Object>`.
  * The catalog's create tool is written with a trailing slash (it pins depth,
- * so a create grant never reaches a record id), and the matcher used to take
+ * so a create permission never reaches a record id), and the matcher used to take
  * that slash literally: every slashless create missed the tool and fell to
- * the grant's catch-all. Prod, 2026-09-29: an agent's `POST
+ * the permission's catch-all. Prod, 2026-09-29: an agent's `POST
  * /services/data/v59.0/sobjects/Contact` was refused 15 times in a row.
  *
  * Hermetic like `graphql-discrimination.test.ts`: every assertion is a refusal
@@ -69,7 +69,7 @@ describe("salesforce create: both URL spellings reach the create tool (wire-leve
         "/services/data/v59.0/sobjects/Contact",
       ]) {
         expect(
-          await post(gw.origin, cx.ids.agentToken, path),
+          await post(gw.origin, cx.ids.sessionToken, path),
           path,
         ).toMatchObject({
           error: "blocked_by_policy",
@@ -86,14 +86,14 @@ describe("salesforce create: both URL spellings reach the create tool (wire-leve
       const gw = await cx.startGateway();
 
       // POST to a record path is the `_HttpMethod` override shape: a create
-      // grant must never cover it, with or without a trailing slash.
+      // permission must never cover it, with or without a trailing slash.
       for (const path of [
         "/services/data/v59.0/sobjects/Contact/003000000000001",
         "/services/data/v59.0/sobjects/Contact/003000000000001/",
         "/services/data/v59.0/sobjects",
       ]) {
         expect(
-          await post(gw.origin, cx.ids.agentToken, path),
+          await post(gw.origin, cx.ids.sessionToken, path),
           path,
         ).toMatchObject({
           error: "blocked_by_policy",

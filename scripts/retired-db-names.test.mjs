@@ -6,8 +6,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // Migration `20261201134500_rename_tables_v3` gave seven tables and sixteen
-// columns new names, `20261201185042_drop_api_keys` removed a table, and
-// `20261202115614_drop_old_agent_token` removed two columns of `agents`.
+// columns new names, and `20261201185042_drop_api_keys` removed a table.
 // Raw SQL is a string, so the compiler does not notice a statement that
 // still says an old name: it fails when it runs. This fails first, on:
 //
@@ -15,13 +14,22 @@ import { fileURLToPath } from "node:url";
 //  - a retired or dropped table name after a SQL keyword, anywhere in the
 //    source;
 //  - a retired column name on a line that reads as SQL (it holds an upper
-//    case SQL keyword);
-//  - a dropped `agents` column on a line of SQL that names `agents`, on the
-//    line or just above it. Both names are common elsewhere (an OAuth
-//    `access_token`, a rule's `is_default`), so only `agents` counts.
+//    case SQL keyword).
 //
 // A comment line is skipped, and so is a name in single quotes (in SQL that
 // is a value, as in a catalog lookup, not a column).
+//
+// Migration `20261207194257_services_agent_sessions` did the same again:
+// it renamed four tables and twelve columns (eight names, `agent_id` on
+// five tables), dropped five tables (`agents` among them) and three
+// columns. Its names are checked the same way, with one left out:
+// `audit_logs.service` became `resource`, and "service" is a word of every
+// other line, so that one column is not looked for.
+//
+// `20261202115614_drop_old_agent_token` removed two columns of `agents`,
+// and this file once looked for them on lines of SQL that name `agents`.
+// The table itself is gone now, and any SQL that names it fails the check
+// above, so that half was taken out.
 //
 // The names are read from the migrations themselves. Its limit: a
 // retired column on a line of SQL with no keyword of its own (one column of
@@ -32,7 +40,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const MIGRATIONS = "packages/db/prisma/migrations/";
 const RENAME = `${MIGRATIONS}20261201134500_rename_tables_v3/migration.sql`;
 const DROP = `${MIGRATIONS}20261201185042_drop_api_keys/migration.sql`;
-const DROP_AGENT_COLUMNS = `${MIGRATIONS}20261202115614_drop_old_agent_token/migration.sql`;
+const SERVICES = `${MIGRATIONS}20261207194257_services_agent_sessions/migration.sql`;
 const SCHEMA = "packages/db/prisma/schema.prisma";
 
 const SOURCE = /\.(?:[cm]?[jt]sx?|rs|sql|sh|ya?ml)$/;
@@ -42,10 +50,6 @@ const ON_PURPOSE = new Map([
   [
     "scripts/retired-db-names.test.mjs",
     "this file: the examples its own checks are tried on",
-  ],
-  [
-    "packages/api/src/testing/shipped-migration.test.ts",
-    "examples of older SQL, for the helper that reads it under today's names",
   ],
   [
     "packages/api/src/services/vault-create-scan.test.ts",
@@ -64,10 +68,6 @@ const NAMES_A_DROPPED_TABLE = new Map([
     "this file: the examples its own checks are tried on",
   ],
   [
-    "packages/api/src/testing/shipped-migration.test.ts",
-    "examples of older SQL, for the helper that reads it under today's names",
-  ],
-  [
     "packages/api/src/testing/old-api-keys-table.ts",
     "the table as it was, for the proofs that build it again",
   ],
@@ -75,22 +75,36 @@ const NAMES_A_DROPPED_TABLE = new Map([
     "packages/api/src/services/drop-api-keys-migration.pg.test.ts",
     "the proof of the migration that drops the table",
   ],
-  [
-    "packages/api/src/private/services/remove-user-provisioning-migration.pg.test.ts",
-    "the proof of a migration that deletes rows of the table",
-  ],
 ]);
 
-/** Files that name a dropped `agents` column as SQL on purpose. */
-const NAMES_A_DROPPED_AGENT_COLUMN = new Map([
+/**
+ * Files that say a name the services migration retired, as SQL or in words
+ * that read like it, each with its reason.
+ */
+const NAMES_A_SERVICES_RETIRED_NAME = new Map([
   [
     "scripts/retired-db-names.test.mjs",
     "this file: the examples its own checks are tried on",
   ],
   [
     "packages/api/src/services/drop-old-agent-token-migration.pg.test.ts",
-    "the proof of the migration that drops the columns",
+    "the proof of an older migration, which builds the agents table again",
   ],
+  [
+    "packages/api/src/services/profiles-for-skipped-vaults-migration.pg.test.ts",
+    "the proof of the migration just before it, run on the tables as they were",
+  ],
+]);
+
+/**
+ * A file outside this list says so itself, in a comment with its reason:
+ * `retired-db-names: on purpose`. For a file this list cannot name.
+ */
+const SAYS_ON_PURPOSE = /retired-db-names: on purpose\b/;
+
+/** A retired column too common a word to look for, with its reason. */
+const TOO_COMMON = new Map([
+  ["service", "audit_logs.service became resource: the word is everywhere"],
 ]);
 
 /**
@@ -125,11 +139,16 @@ const readRenames = (sql) => ({
   ],
 });
 
-/** The columns a migration drops from `agents`, in its order. */
-const readAgentColumnDrops = (sql) =>
-  [...sql.matchAll(/^ALTER TABLE "agents"([^;]*);$/gm)].flatMap((m) =>
-    [...m[1].matchAll(new RegExp(`DROP COLUMN ${NAME}`, "g"))].map((c) => c[1]),
-  );
+/** Every column a migration drops with a statement of its own. */
+const readColumnDrops = (sql) => [
+  ...new Set(
+    [
+      ...sql.matchAll(
+        new RegExp(`^ALTER TABLE ${NAME} DROP COLUMN ${NAME};$`, "gm"),
+      ),
+    ].map((m) => m[2]),
+  ),
+];
 
 const TABLE_KEYWORD = "FROM|JOIN|INTO|UPDATE|TABLE|ON|REFERENCES|USING";
 const SQL_KEYWORD =
@@ -154,29 +173,6 @@ const droppedIn = (text, tables) => {
         ? [`${i + 1}: ${line.trim().slice(0, 110)}`]
         : [],
     );
-};
-
-/**
- * The lines of `text` that say one of `columns` as SQL near a SQL keyword
- * naming `agents`, on the line or just above it, as `line: text`.
- */
-const droppedAgentColumnIn = (text, columns) => {
-  const agents = tableAfterKeyword(["agents"]);
-  const column = new RegExp(
-    `(?<![a-z_0-9'])(?:${columns.join("|")})(?![a-z_0-9'])`,
-  );
-  const lines = text.split("\n");
-  const found = [];
-  lines.forEach((line, i) => {
-    if (COMMENT_LINE.test(line)) return;
-    if (!SQL_KEYWORD.test(line) || !column.test(line)) return;
-    const near = lines
-      .slice(Math.max(0, i - LINES_ABOVE), i + 1)
-      .filter((l) => !COMMENT_LINE.test(l))
-      .join("\n");
-    if (agents.test(near)) found.push(`${i + 1}: ${line.trim().slice(0, 110)}`);
-  });
-  return found;
 };
 
 /** The lines of `text` that say a retired name as SQL, as `line: text`. */
@@ -210,9 +206,119 @@ const tracked = () =>
 
 const renames = readRenames(readFileSync(join(ROOT, RENAME), "utf8"));
 const dropped = readDrops(readFileSync(join(ROOT, DROP), "utf8"));
-const droppedAgentColumns = readAgentColumnDrops(
-  readFileSync(join(ROOT, DROP_AGENT_COLUMNS), "utf8"),
-);
+
+const servicesSql = readFileSync(join(ROOT, SERVICES), "utf8");
+const servicesRenames = readRenames(servicesSql);
+const servicesDroppedTables = readDrops(servicesSql);
+const servicesDroppedColumns = readColumnDrops(servicesSql);
+/** Every table and column the services migration retired, one way or another. */
+const servicesRetired = {
+  tables: [...servicesRenames.tables, ...servicesDroppedTables],
+  columns: [...servicesRenames.columns, ...servicesDroppedColumns].filter(
+    (column) => !TOO_COMMON.has(column),
+  ),
+};
+
+test("the services migration's retired names are read", () => {
+  assert.deepEqual(servicesRenames.tables, [
+    "agent_signups",
+    "signup_throttles",
+    "item_versions",
+    "item_vault_links",
+  ]);
+  assert.deepEqual(servicesDroppedTables, [
+    "access_profile_agents",
+    "agent_credentials",
+    "connect_tokens",
+    "agents",
+    "data_move_origins",
+  ]);
+  assert.deepEqual([...servicesRenames.columns].sort(), [
+    "agent_id",
+    "agent_name",
+    "item_id",
+    "item_ids",
+    "item_scope",
+    "max_agents_override",
+    "service",
+    "service_actor",
+  ]);
+  assert.deepEqual(servicesDroppedColumns, [
+    "agent_id",
+    "personal_user_id",
+    "credential_id",
+  ]);
+  assert.ok(!servicesRetired.columns.includes("service"));
+});
+
+test("the Prisma schema maps nothing to a name the services migration retired", () => {
+  const schema = readFileSync(join(ROOT, SCHEMA), "utf8");
+  const offenders = [];
+  let model = "";
+  schema.split("\n").forEach((line, i) => {
+    const opened = /^model\s+(\w+)\s*\{/.exec(line);
+    if (opened) model = opened[1];
+    const table = /@@map\("([a-z_0-9]+)"\)/.exec(line)?.[1];
+    if (table && servicesRetired.tables.includes(table))
+      offenders.push(`${i + 1}: model ${model} is mapped to ${table}`);
+    const column = /@map\("([a-z_0-9]+)"\)/.exec(line)?.[1];
+    if (column && servicesRetired.columns.includes(column))
+      offenders.push(`${i + 1}: ${model} maps a field to ${column}`);
+  });
+  assert.deepEqual(offenders, [], offenders.join("\n"));
+});
+
+test("no SQL in the source says a name the services migration retired", () => {
+  const offenders = tracked()
+    .filter(
+      (file) =>
+        SOURCE.test(file) &&
+        !file.startsWith(MIGRATIONS) &&
+        !NAMES_A_SERVICES_RETIRED_NAME.has(file),
+    )
+    .flatMap((file) => {
+      const text = readFileSync(join(ROOT, file), "utf8");
+      if (SAYS_ON_PURPOSE.test(text)) return [];
+      return retiredIn(text, servicesRetired).map((hit) => `${file}:${hit}`);
+    });
+  assert.deepEqual(
+    offenders,
+    [],
+    `SQL that names a table or column retired by ${SERVICES}:\n${offenders.join("\n")}`,
+  );
+});
+
+test("the check sees a name the services migration retired, and leaves the rest alone", () => {
+  const hits = (text) => retiredIn(text, servicesRetired).length;
+  // A renamed or dropped table after a keyword.
+  assert.equal(hits("SELECT id FROM agents WHERE id = $1"), 1);
+  assert.equal(hits('DELETE FROM "agent_credentials" WHERE id = $1'), 1);
+  assert.equal(hits("insert into agent_signups (id) values ($1)"), 1);
+  assert.equal(hits("LEFT JOIN item_vault_links l ON l.vault_id = v.id"), 1);
+  assert.equal(hits("UPDATE signup_throttles SET count = count + 1"), 1);
+  // A renamed or dropped column on a line of SQL.
+  assert.equal(hits("WHERE r.agent_id = $1 AND r.vault_id = $2"), 1);
+  assert.equal(hits("SELECT item_ids FROM request_logs"), 1);
+  assert.equal(hits("WHERE l.item_scope = 'all_vaults'"), 1);
+  assert.equal(hits("UPDATE organizations SET max_agents_override = 5"), 1);
+  assert.equal(hits("SELECT service_actor FROM audit_logs"), 1);
+  assert.equal(hits("WHERE v.personal_user_id IS NOT NULL"), 1);
+  // Today's names.
+  assert.equal(hits("SELECT id FROM agent_sessions WHERE id = $1"), 0);
+  assert.equal(hits("SELECT service_ids FROM request_logs"), 0);
+  assert.equal(hits("WHERE r.agent_session_id = $1 AND r.vault_id = $2"), 0);
+  assert.equal(hits("WHERE l.service_scope = 'all_vaults'"), 0);
+  assert.equal(
+    hits("UPDATE organizations SET max_live_sessions_override = 5"),
+    0,
+  );
+  // The one column left out, said here so the choice is seen.
+  assert.equal(hits("SELECT service FROM audit_logs"), 0);
+  // The same words in code, as a value, and in a comment.
+  assert.equal(hits("const agent_id = row.agent_id;"), 0);
+  assert.equal(hits("AND column_name IN ('agent_id', 'item_ids')"), 0);
+  assert.equal(hits("-- SELECT id FROM agents"), 0);
+});
 
 test("the migration's renames are read", () => {
   assert.equal(renames.tables.length, 7);
@@ -223,10 +329,6 @@ test("the migration's renames are read", () => {
 
 test("the dropped table is read", () => {
   assert.deepEqual(dropped, ["api_keys"]);
-});
-
-test("the dropped agents columns are read", () => {
-  assert.deepEqual(droppedAgentColumns, ["access_token", "is_default"]);
 });
 
 test("the Prisma schema maps nothing to a retired name", () => {
@@ -242,8 +344,6 @@ test("the Prisma schema maps nothing to a retired name", () => {
     if (table && dropped.includes(table))
       offenders.push(`${i + 1}: model ${model} is mapped to dropped ${table}`);
     const column = /@map\("([a-z_0-9]+)"\)/.exec(line)?.[1];
-    if (column && model === "Agent" && droppedAgentColumns.includes(column))
-      offenders.push(`${i + 1}: Agent maps a field to dropped ${column}`);
     if (!column || !renames.columns.includes(column)) return;
     offenders.push(`${i + 1}: ${model} maps a field to ${column}`);
   });
@@ -267,27 +367,6 @@ test("no SQL in the source names a dropped table", () => {
     offenders,
     [],
     `SQL that names a table dropped by ${DROP}:\n${offenders.join("\n")}`,
-  );
-});
-
-test("no SQL in the source says a dropped agents column", () => {
-  const offenders = tracked()
-    .filter(
-      (file) =>
-        SOURCE.test(file) &&
-        !file.startsWith(MIGRATIONS) &&
-        !NAMES_A_DROPPED_AGENT_COLUMN.has(file),
-    )
-    .flatMap((file) =>
-      droppedAgentColumnIn(
-        readFileSync(join(ROOT, file), "utf8"),
-        droppedAgentColumns,
-      ).map((hit) => `${file}:${hit}`),
-    );
-  assert.deepEqual(
-    offenders,
-    [],
-    `SQL that names a column dropped by ${DROP_AGENT_COLUMNS}:\n${offenders.join("\n")}`,
   );
 });
 
@@ -362,27 +441,6 @@ test("the check sees a dropped table, and leaves the rest alone", () => {
   assert.equal(hits("-- DELETE FROM api_keys"), 0);
 });
 
-test("the check sees a dropped agents column, and leaves the rest alone", () => {
-  const hits = (text) => droppedAgentColumnIn(text, droppedAgentColumns).length;
-  // On the line, or just above it, with or without an alias.
-  assert.equal(hits("SELECT id FROM agents WHERE access_token = $1"), 1);
-  assert.equal(hits('UPDATE "agents" SET "is_default" = false'), 1);
-  assert.equal(
-    hits("SELECT a.id FROM agents a\n  WHERE a.access_token IS NOT NULL"),
-    1,
-  );
-  // The same names on other tables, in code, as a value, and in comments.
-  assert.equal(hits("SELECT access_token FROM accounts WHERE id = $1"), 0);
-  assert.equal(hits("SELECT id FROM policy_rules WHERE is_default"), 0);
-  assert.equal(hits('  credentials: { access_token: "e2e" },'), 0);
-  assert.equal(hits("AND column_name IN ('access_token', 'is_default')"), 0);
-  assert.equal(hits("-- SELECT access_token FROM agents"), 0);
-  assert.equal(
-    hits("// FROM agents, once\nSELECT access_token FROM accounts"),
-    0,
-  );
-});
-
 test("every file listed as on purpose still needs its entry", () => {
   // A file can be missing from a copy of the repo, and that is fine. A
   // listed file that is here must still need its entry, or the entry is
@@ -405,20 +463,18 @@ test("every file listed as on purpose still needs its entry", () => {
     [],
     `no dropped table left in: ${staleDropped.join(", ")}`,
   );
-  const staleColumns = [...NAMES_A_DROPPED_AGENT_COLUMN.keys()].filter(
+  const staleServices = [...NAMES_A_SERVICES_RETIRED_NAME.keys()].filter(
     (file) => {
       if (!existsSync(join(ROOT, file))) return false;
       return (
-        droppedAgentColumnIn(
-          readFileSync(join(ROOT, file), "utf8"),
-          droppedAgentColumns,
-        ).length === 0
+        retiredIn(readFileSync(join(ROOT, file), "utf8"), servicesRetired)
+          .length === 0
       );
     },
   );
   assert.deepEqual(
-    staleColumns,
+    staleServices,
     [],
-    `no dropped agents column left in: ${staleColumns.join(", ")}`,
+    `no name the services migration retired left in: ${staleServices.join(", ")}`,
   );
 });

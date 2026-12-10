@@ -4,7 +4,10 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/providers/auth-provider";
 import { apiFetch } from "@/lib/api-fetch";
-import { postAuthLanding } from "@/lib/auth/post-auth-landing";
+import {
+  postAuthLanding,
+  type SessionVault,
+} from "@/lib/auth/post-auth-landing";
 import { takeParkedReturn } from "@/lib/auth/post-auth-return";
 import { takeParkedHandoff } from "@private/post-auth-handoff";
 import {
@@ -88,12 +91,9 @@ export const usePostAuthRedirect = (step?: PostAuthStep): string | null => {
           // A brand-new account starts on the first-run steps. Everyone
           // else lands where they always did. A parked join link never
           // reaches here, so it keeps its own landing.
-          const data = (await res.json()) as SessionLanding & {
-            workspaceId?: string;
-          };
+          const data = (await res.json()) as SessionLanding & SessionVault;
           router.replace(
-            onboardingLanding(data) ??
-              (await postAuthLanding(data.workspaceId)),
+            onboardingLanding(data) ?? (await postAuthLanding(data)),
           );
           return;
         }

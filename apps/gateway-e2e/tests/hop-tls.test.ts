@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { ProxyAgent, request } from "undici";
 import { afterAll, beforeAll, describe, expect } from "vitest";
 
-import { PEPPER, agentCredential } from "../src/agent-credential.js";
+import { PEPPER } from "../src/session.js";
 import { e2eConfig } from "../src/env.js";
 import {
   psql,
@@ -68,11 +68,11 @@ const database = () => ({
       targets: [{ kind: "connection" as const, connectionIndex: 0 }],
     },
   ],
-  grantAll: true,
+  permitAll: true,
 });
 
 const INJECT = {
-  grantAll: true,
+  permitAll: true,
   secrets: [
     { hostPattern: "127.0.0.1", headerName: "x-test-key", value: SECRET },
   ],
@@ -157,11 +157,11 @@ const withPepper = (env: Record<string, string>) => ({ ...env, ...PEPPER });
 
 describe("the plain port with a public certificate set", () => {
   scenario(
-    "an agent credential over plain gets the 407 with a body that says use https://, over TLS it works",
+    "a session's token over plain gets the 407 with a body that says use https://, over TLS it works",
     async (cx) => {
       const upstream = await cx.upstream();
       await cx.seed(INJECT);
-      const token = await agentCredential(cx);
+      const token = cx.ids.sessionToken;
       const gw = await cx.startGateway({ env: withPepper(tlsEnv(pair)) });
 
       const plain = await throughProxy(gw.origin, {
@@ -194,25 +194,25 @@ describe("the plain port with a public certificate set", () => {
     },
   );
 
-  scenario("an old aoc_ token over plain is refused", async (cx) => {
+  scenario("a token of an unknown prefix over plain is refused", async (cx) => {
     const upstream = await cx.upstream();
     await cx.seed(INJECT);
     const gw = await cx.startGateway({ env: withPepper(tlsEnv(pair)) });
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/v1/models"),
-      token: `aoc_${cx.ids.nonce}`,
+      token: `tok_${cx.ids.nonce}`,
     });
     expect(res.status).toBe(407);
     expect(upstream.requests()).toHaveLength(0);
   });
 
   scenario(
-    "with no certificate set, an agent credential over plain works",
+    "with no certificate set, a session's token over plain works",
     async (cx) => {
       const upstream = await cx.upstream();
       await cx.seed(INJECT);
-      const token = await agentCredential(cx);
+      const token = cx.ids.sessionToken;
       const gw = await cx.startGateway({ env: withPepper({}) });
 
       const res = await throughProxy(gw.origin, {
@@ -232,7 +232,7 @@ describe("the plain port with a public certificate set", () => {
 
       const res = await throughProxy(gw.origin, {
         url: upstream.url("/v1/models"),
-        token: "aoc_not_a_real_token",
+        token: "tok_not_a_real_token",
       });
       expect(res.status).toBe(407);
       expect(res.body).toBe("");
@@ -250,7 +250,7 @@ describe("TLS hop on the gateway port", () => {
 
       const res = await curlThroughHop(
         gw.port,
-        cx.ids.agentToken,
+        cx.ids.sessionToken,
         upstream.url("/v1/models"),
       );
 
@@ -258,7 +258,7 @@ describe("TLS hop on the gateway port", () => {
       expect(res.code).toBe(200);
       const [seen] = await upstream.waitForRequests(1);
       expect(seen?.header("x-test-key")).toBe(SECRET);
-      expect(JSON.stringify(seen?.headers)).not.toContain(cx.ids.agentToken);
+      expect(JSON.stringify(seen?.headers)).not.toContain(cx.ids.sessionToken);
     },
   );
 
@@ -271,7 +271,7 @@ describe("TLS hop on the gateway port", () => {
 
       const agent = new ProxyAgent({
         uri: `https://${pair.name}:${String(gw.port)}`,
-        token: proxyAuthHeader(cx.ids.agentToken),
+        token: proxyAuthHeader(cx.ids.sessionToken),
         proxyTls: {
           ca: readFileSync(pair.caPath, "utf8"),
           // undici dials the name; the test resolves it to the gateway.
@@ -342,7 +342,7 @@ describe("TLS hop on the gateway port", () => {
       const upstream = await cx.upstream();
       const res = await throughProxy(gw.origin, {
         url: upstream.url("/v1/models"),
-        token: "aoc_not_a_real_token",
+        token: "tok_not_a_real_token",
       });
       expect(res.status).toBe(407);
     },
@@ -355,10 +355,10 @@ describe("TLS hop on the gateway port", () => {
       await cx.seed(INJECT);
       const gw = await cx.startGateway({ env: withPepper(tlsEnv(pair)) });
 
-      // The agent credential is told to use TLS, and nothing is sent.
+      // The session's token is told to use TLS, and nothing is sent.
       const res = await throughProxy(gw.origin, {
         url: upstream.url("/v1/models"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
       expect(res.status).toBe(407);
       expect(upstream.requests()).toHaveLength(0);
@@ -410,12 +410,12 @@ describe("TLS hop on the gateway port", () => {
     async (cx) => {
       await cx.seed(database());
       const gw = await cx.startGateway({ env: tlsEnv(pair) });
-      const user = `${cx.ids.workspace}-conn-0`;
+      const user = `${cx.ids.vault}-conn-0`;
 
       const verified = await psql(
         gw.port,
         user,
-        cx.ids.agentToken,
+        cx.ids.sessionToken,
         ["SELECT 'verified'"],
         {
           host: pair.name,
@@ -430,7 +430,7 @@ describe("TLS hop on the gateway port", () => {
       const viaRequest = await psql(
         gw.port,
         user,
-        cx.ids.agentToken,
+        cx.ids.sessionToken,
         ["SELECT 'request'"],
         {
           host: pair.name,
@@ -445,7 +445,7 @@ describe("TLS hop on the gateway port", () => {
       const before = await psql(
         gw.port,
         user,
-        cx.ids.agentToken,
+        cx.ids.sessionToken,
         ["SELECT 'before'"],
         { sslmode: "require sslnegotiation=direct" },
       );

@@ -21,10 +21,10 @@ import { scenario } from "../src/scenario.js";
 const GMAIL_HOST = "gmail.googleapis.com";
 
 const AMBIGUOUS_WORLD = {
-  // Grants put both accounts + the secret in the injection pool (step 7:
-  // nothing is eligible without one); the block rules below sit at spec
-  // priorities and keep first-match over the tail-band grant allows.
-  grantAll: true,
+  // Permissions put both accounts + the secret in the injection pool
+  // (nothing is eligible without one); the block rules below sit at spec
+  // priorities and keep first-match over the tail-band permission allows.
+  permitAll: true,
   appConnections: [{ provider: "gmail" }, { provider: "gmail" }],
   secrets: [
     {
@@ -45,6 +45,28 @@ const AMBIGUOUS_WORLD = {
   ],
 };
 
+/**
+ * Two accounts of one app, with a block on ONLY the first and a backstop
+ * block on the host: which rule answers says which account served the
+ * call, and nothing ever reaches the real provider.
+ */
+const PER_ACCOUNT_WORLD = {
+  permitAll: true,
+  appConnections: [{ provider: "gmail" }, { provider: "gmail" }],
+  rules: [
+    {
+      name: "block-work-gmail",
+      action: "block" as const,
+      targets: [{ kind: "connection" as const, connectionIndex: 0 }],
+    },
+    {
+      name: "backstop-block-gmail",
+      action: "block" as const,
+      targets: [{ hostPattern: GMAIL_HOST }],
+    },
+  ],
+};
+
 describe("app connection resolution", () => {
   scenario("swallows ambiguity when a secret serves the path", async (cx) => {
     await cx.seed(AMBIGUOUS_WORLD);
@@ -52,7 +74,7 @@ describe("app connection resolution", () => {
 
     const res = await throughProxy(gw.origin, {
       url: `http://${GMAIL_HOST}/gmail/v1/users/me`,
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     // `/gmail/*` covers this path, so the two ambiguous connections stop being
@@ -65,16 +87,16 @@ describe("app connection resolution", () => {
     });
 
     // Forwarded (non-escalation) responses advertise the account choices via
-    // `x-onecli-connections` — including this policy 403, which is produced by
+    // `x-onecli-services`, including this policy 403, which is produced by
     // the forward path. The 409s below deliberately do NOT carry it (they
     // return before the header-injection point); the self-describing body is
     // their discovery surface.
-    const advertised = res.header("x-onecli-connections");
+    const advertised = res.header("x-onecli-services");
     expect(advertised).toBeTruthy();
     const choices = JSON.parse(advertised ?? "[]") as Array<{ id: string }>;
     expect(choices.map((c) => c.id).sort()).toEqual([
-      `${cx.ids.workspace}-conn-0`,
-      `${cx.ids.workspace}-conn-1`,
+      `${cx.ids.vault}-conn-0`,
+      `${cx.ids.vault}-conn-1`,
     ]);
   });
 
@@ -84,7 +106,7 @@ describe("app connection resolution", () => {
 
     const res = await throughProxy(gw.origin, {
       url: `http://${GMAIL_HOST}/other/v1/thing`,
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     // Same world, one path segment different. Here no secret rule serves the
@@ -97,20 +119,20 @@ describe("app connection resolution", () => {
       error: string;
       header: string;
       example: string;
-      connections: Array<{ id: string; provider: string }>;
+      services: Array<{ id: string; provider: string }>;
     };
     expect(body).toMatchObject({
-      error: "multiple_connections",
-      header: "x-onecli-connection-id",
+      error: "multiple_services",
+      header: "x-onecli-service-id",
     });
     // The body is the protocol's whole discovery surface (no CLI/SDK helper
     // exists): it must carry every valid choice and a copy-pasteable example.
-    expect(body.connections.map((c) => c.id).sort()).toEqual([
-      `${cx.ids.workspace}-conn-0`,
-      `${cx.ids.workspace}-conn-1`,
+    expect(body.services.map((c) => c.id).sort()).toEqual([
+      `${cx.ids.vault}-conn-0`,
+      `${cx.ids.vault}-conn-1`,
     ]);
-    expect(body.connections.every((c) => c.provider === "gmail")).toBe(true);
-    expect(body.example).toContain("x-onecli-connection-id");
+    expect(body.services.every((c) => c.provider === "gmail")).toBe(true);
+    expect(body.example).toContain("x-onecli-service-id");
   });
 
   scenario("rejects an unknown connection id", async (cx) => {
@@ -119,14 +141,14 @@ describe("app connection resolution", () => {
 
     const res = await throughProxy(gw.origin, {
       url: `http://${GMAIL_HOST}/other/v1/thing`,
-      token: cx.ids.agentToken,
-      headers: { "x-onecli-connection-id": "no-such-connection" },
+      token: cx.ids.sessionToken,
+      headers: { "x-onecli-service-id": "no-such-connection" },
     });
 
     // An explicit override that names nothing is an error rather than a silent
     // fallback to the ambiguous set.
     expect(res.status).toBe(404);
-    expect(res.json()).toMatchObject({ error: "connection_not_found" });
+    expect(res.json()).toMatchObject({ error: "service_not_found" });
   });
 
   scenario("binds decisions to the winning connection", async (cx) => {
@@ -137,33 +159,18 @@ describe("app connection resolution", () => {
     // to the backstop, decided purely by which account the header picks — two
     // different rule_names prove per-account matching without leaving the
     // machine.
-    await cx.seed({
-      grantAll: true,
-      appConnections: [{ provider: "gmail" }, { provider: "gmail" }],
-      rules: [
-        {
-          name: "block-work-gmail",
-          action: "block" as const,
-          targets: [{ kind: "connection" as const, connectionIndex: 0 }],
-        },
-        {
-          name: "backstop-block-gmail",
-          action: "block" as const,
-          targets: [{ hostPattern: GMAIL_HOST }],
-        },
-      ],
-    });
+    await cx.seed(PER_ACCOUNT_WORLD);
     const gw = await cx.startGateway();
 
     const send = (connectionId: string) =>
       throughProxy(gw.origin, {
         url: `http://${GMAIL_HOST}/gmail/v1/users/me/messages`,
-        token: cx.ids.agentToken,
-        headers: { "x-onecli-connection-id": connectionId },
+        token: cx.ids.sessionToken,
+        headers: { "x-onecli-service-id": connectionId },
       });
 
     // Via connection 0 the per-connection block decides…
-    const viaWork = await send(`${cx.ids.workspace}-conn-0`);
+    const viaWork = await send(`${cx.ids.vault}-conn-0`);
     expect(viaWork.status).toBe(403);
     expect(viaWork.json()).toMatchObject({
       error: "blocked_by_policy",
@@ -171,16 +178,66 @@ describe("app connection resolution", () => {
     });
 
     // …via the same-provider sibling it does NOT bind — the backstop decides.
-    const viaPersonal = await send(`${cx.ids.workspace}-conn-1`);
-    expect(viaPersonal.status).toBe(403);
-    expect(viaPersonal.json()).toMatchObject({
+    const viaSibling = await send(`${cx.ids.vault}-conn-1`);
+    expect(viaSibling.status).toBe(403);
+    expect(viaSibling.json()).toMatchObject({
       error: "blocked_by_policy",
       rule_name: "backstop-block-gmail",
     });
   });
 
+  /**
+   * The same differential with no header at all: the proxy username
+   * (`service-<id>`) picks the account, for a tool that can set a proxy
+   * but not a header. Through the tunnel, as such a tool sends it.
+   */
+  scenario("the proxy username picks the account", async (cx) => {
+    await cx.seed(PER_ACCOUNT_WORLD);
+    const gw = await cx.startGateway();
+
+    const send = (connectionId: string) =>
+      throughMitm(gw.origin, {
+        authority: `${GMAIL_HOST}:443`,
+        path: "/gmail/v1/users/me/messages",
+        token: cx.ids.sessionToken,
+        user: `service-${connectionId}`,
+        caPath: gw.caPath,
+      });
+
+    const viaWork = await send(`${cx.ids.vault}-conn-0`);
+    expect(viaWork.status).toBe(403);
+    expect(viaWork.json()).toMatchObject({
+      rule_name: "block-work-gmail",
+    });
+
+    const viaSibling = await send(`${cx.ids.vault}-conn-1`);
+    expect(viaSibling.status).toBe(403);
+    expect(viaSibling.json()).toMatchObject({
+      rule_name: "backstop-block-gmail",
+    });
+  });
+
+  /**
+   * The header is an order for one request, so an id that names nothing is
+   * a 404. The username rides every request of a command, to every host it
+   * calls, so where it names nothing the call resolves as if unpinned.
+   */
+  scenario("ignores a proxy username naming no account here", async (cx) => {
+    await cx.seed(AMBIGUOUS_WORLD);
+    const gw = await cx.startGateway();
+
+    const res = await throughProxy(gw.origin, {
+      url: `http://${GMAIL_HOST}/other/v1/thing`,
+      token: cx.ids.sessionToken,
+      user: "service-no-such-connection",
+    });
+
+    expect(res.status).toBe(409);
+    expect(res.json()).toMatchObject({ error: "multiple_services" });
+  });
+
   scenario("records a host-gated mismatch with the bound host", async (cx) => {
-    // The #1137 shape through the real binary: a granted JFrog connection
+    // The #1137 shape through the real binary: a permitted JFrog connection
     // bound to one tenant host, a request to a sibling host under the same
     // gated suffix. The gate refuses injection BEFORE any socket is opened
     // (the token stays with acme), and what changed is that it now says so:
@@ -192,7 +249,7 @@ describe("app connection resolution", () => {
     // attempted — the resolution (where the gate runs) still happens first.
     const WRONG_HOST = "other-tenant.jfrog.io";
     await cx.seed({
-      grantAll: true,
+      permitAll: true,
       appConnections: [
         {
           provider: "jfrog-artifactory",
@@ -215,7 +272,7 @@ describe("app connection resolution", () => {
 
     const res = await throughProxy(gw.origin, {
       url: `http://${WRONG_HOST}/artifactory/api/npm/npm/lodash`,
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     // The block decides the response (the mismatch is a soft signal, never a
@@ -239,7 +296,7 @@ describe("app connection resolution", () => {
     expect(line).toContain('"provider":"jfrog-artifactory"');
   });
 
-  // The #1137 incident, replayed verbatim through the real binary: a granted
+  // The #1137 incident, replayed verbatim through the real binary: a permitted
   // Salesforce connection bound to one org, and the agent's request going to
   // the docs' placeholder hostname. `.my.salesforce.com` labels are per-tenant
   // and `your-domain` is nobody's, so the request ends at the name lookup, as
@@ -258,7 +315,7 @@ describe("app connection resolution", () => {
   // Both proxy paths, because the gateway has two: the CONNECT tunnel (what
   // the production agent used) and absolute-form HTTP.
   const SALESFORCE_1137 = {
-    grantAll: true,
+    permitAll: true,
     appConnections: [
       {
         provider: "salesforce",
@@ -290,14 +347,14 @@ describe("app connection resolution", () => {
       requested_host: string;
       provider: string;
       message: string;
-      connections: Array<{ label: string; host?: string }>;
+      services: Array<{ label: string; host?: string }>;
     };
-    expect(body.error).toBe("connection_host_mismatch");
+    expect(body.error).toBe("service_host_mismatch");
     expect(body.requested_host).toBe(PLACEHOLDER_HOST);
     expect(body.provider).toBe("salesforce");
-    expect(body.connections).toHaveLength(1);
-    expect(body.connections[0]?.host).toBe("acme.my.salesforce.com");
-    expect(body.connections[0]?.label).toBe("jane@acme.example");
+    expect(body.services).toHaveLength(1);
+    expect(body.services[0]?.host).toBe("acme.my.salesforce.com");
+    expect(body.services[0]?.label).toBe("jane@acme.example");
     // The fix must be a copy-paste: the same path on the bound host.
     expect(body.message).toContain(
       `https://acme.my.salesforce.com${INCIDENT_PATH}`,
@@ -313,7 +370,7 @@ describe("app connection resolution", () => {
     const res = await throughMitm(gw.origin, {
       authority: `${PLACEHOLDER_HOST}:443`,
       path: INCIDENT_PATH,
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       caPath: gw.caPath,
     });
 
@@ -326,14 +383,14 @@ describe("app connection resolution", () => {
 
     const res = await throughProxy(gw.origin, {
       url: `https://${PLACEHOLDER_HOST}${INCIDENT_PATH}`,
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     expectIncidentExplained(res);
   });
 
   // The Snowflake incident (2026-09-28), replayed through the real binary: a
-  // granted Snowflake connection bound to one account, and the agent calling
+  // permitted Snowflake connection bound to one account, and the agent calling
   // Snowflake's generic `api.snowflake.com` — which does not resolve. Before:
   // `502 resolution_failed`, and the agent told the user Snowflake was not
   // connected. After: a 421 naming the account host, read from the
@@ -343,7 +400,7 @@ describe("app connection resolution", () => {
     "answers Snowflake's generic API host with the bound account host",
     async (cx) => {
       await cx.seed({
-        grantAll: true,
+        permitAll: true,
         appConnections: [
           {
             provider: "snowflake",
@@ -361,7 +418,7 @@ describe("app connection resolution", () => {
       const res = await throughMitm(gw.origin, {
         authority: "api.snowflake.com:443",
         path: "/api/v2/statements",
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         caPath: gw.caPath,
       });
 
@@ -370,13 +427,11 @@ describe("app connection resolution", () => {
         error: string;
         provider: string;
         message: string;
-        connections: Array<{ host?: string }>;
+        services: Array<{ host?: string }>;
       };
-      expect(body.error).toBe("connection_host_mismatch");
+      expect(body.error).toBe("service_host_mismatch");
       expect(body.provider).toBe("snowflake");
-      expect(body.connections[0]?.host).toBe(
-        "acme-prod.snowflakecomputing.com",
-      );
+      expect(body.services[0]?.host).toBe("acme-prod.snowflakecomputing.com");
       expect(body.message).toContain(
         "https://acme-prod.snowflakecomputing.com/api/v2/statements",
       );
@@ -399,7 +454,7 @@ describe("app connection resolution", () => {
       });
       expect(rows[0]?.extraData).toMatchObject({
         decision: "needs_connection",
-        guidance_error: "connection_host_mismatch",
+        guidance_error: "service_host_mismatch",
       });
     },
   );

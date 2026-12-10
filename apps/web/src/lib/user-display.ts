@@ -30,13 +30,3 @@ export const getInitials = (
       : [...first].slice(0, 2).join("");
   return letters.toLocaleUpperCase() || "?";
 };
-
-/**
- * A person's first name, for a sentence about them: the first word of
- * their name, else of their email's local part. Null when there is
- * neither. "Dana Levi" is "Dana", "sam@acme.example" is "sam".
- */
-export const firstName = (
-  name: string | null | undefined,
-  email: string | null | undefined,
-): string | null => nameWords(name, email)[0] ?? null;

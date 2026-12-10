@@ -8,14 +8,21 @@ import type { TeamHooks } from "../providers/hooks/team-hooks";
 const state = vi.hoisted(() => ({
   membership: null as Record<string, unknown> | null,
   memberDeletes: [] as Record<string, unknown>[],
+  liveSessionVaults: [] as string[],
+  sessionEnds: [] as Record<string, unknown>[],
   workspaceAccessDeletes: [] as Record<string, unknown>[],
   groupMemberDeletes: [] as Record<string, unknown>[],
   membershipCount: 1,
   workspaceFindManyArgs: [] as Record<string, unknown>[],
-  personalWorkspaces: [] as { id: string }[],
+  soleWorkspaces: [] as { id: string }[],
   hashedKeyUpdates: [] as Record<string, unknown>[],
   hashedKeysTurnedOff: 0,
-  auditRows: [] as Record<string, unknown>[],
+  /** The leaver's live computers in the organization. */
+  computers: [] as { id: string; name: string }[],
+  computerRemovals: [] as Record<string, unknown>[],
+  authKeyRevokes: [] as Record<string, unknown>[],
+  /** The metadata of each audit row written, as it was bound. */
+  auditMetadata: [] as unknown[],
 }));
 
 const hooks = vi.hoisted(() => ({
@@ -33,7 +40,7 @@ vi.mock("../providers/hooks/team-hooks", () => ({
     }) satisfies TeamHooks,
 }));
 
-// removeMember deletes truly-personal workspaces via workspace-service.deleteWorkspace
+// removeMember deletes the leaver's sole workspaces via workspace-service.deleteWorkspace
 // — stub it so the real cascade (a callback $transaction) doesn't run, and so we
 // can assert exactly which workspaces were deleted.
 const workspaceService = vi.hoisted(() => ({
@@ -42,12 +49,56 @@ const workspaceService = vi.hoisted(() => ({
 
 vi.mock("./workspace-service", () => workspaceService);
 
-vi.mock("../lib/gateway-invalidate", () => ({
-  flushGatewayCache: vi.fn(),
-}));
+const gateway = vi.hoisted(() => ({ flushGatewayCache: vi.fn() }));
+vi.mock("../lib/gateway-invalidate", () => gateway);
 
-vi.mock("@onecli/db", () => ({
-  db: {
+vi.mock("@onecli/db", () => {
+  const db = {
+    // The removal's one transaction runs on the same stand-in.
+    $transaction: async (run: (tx: unknown) => Promise<unknown>) => run(db),
+    // The audit write is one statement for all the rows, whose metadata is
+    // bound as one list. Every row is written: the rows themselves are the
+    // pg test's to prove. The removal's lock is the other statement here.
+    $executeRaw: async (_sql: TemplateStringsArray, ...values: unknown[]) => {
+      const bound = values
+        .flat()
+        .filter(
+          (value): value is string =>
+            typeof value === "string" && value.startsWith("{"),
+        );
+      state.auditMetadata.push(...bound.map((value) => JSON.parse(value)));
+      return bound.length;
+    },
+    identity: {
+      updateManyAndReturn: async ({ where, data }: Record<string, unknown>) => {
+        state.computerRemovals.push({ where, data });
+        return state.computers.map((computer) => ({
+          ...computer,
+          organizationId: "org-1",
+          vaultId: null,
+          userId: "user-t",
+        }));
+      },
+    },
+    identityAuthKey: {
+      updateMany: async (args: Record<string, unknown>) => {
+        state.authKeyRevokes.push(args);
+        return { count: state.computers.length };
+      },
+    },
+    agentSession: {
+      // The one statement that ends them answers the sessions it ended.
+      updateManyAndReturn: async ({ where, data }: Record<string, unknown>) => {
+        state.sessionEnds.push({ where, data });
+        return state.liveSessionVaults.map((vaultId, at) => ({
+          id: `session-${at}`,
+          name: `session-${at}`,
+          organizationId: "org-1",
+          vaultId,
+          startedByKeyId: null,
+        }));
+      },
+    },
     organizationMember: {
       findUnique: async () => state.membership,
       delete: async (args: Record<string, unknown>) => {
@@ -59,12 +110,23 @@ vi.mock("@onecli/db", () => ({
     workspace: {
       findMany: async (args: Record<string, unknown>) => {
         state.workspaceFindManyArgs.push(args);
-        return state.personalWorkspaces;
+        return state.soleWorkspaces;
       },
     },
+    // Keys go off through the one write for it: it reads which keys the
+    // caller's `where` selects, then turns those off by id.
     managingKey: {
+      findMany: async (args: Record<string, unknown>) => {
+        state.hashedKeyUpdates.push({ where: args.where });
+        return Array.from({ length: state.hashedKeysTurnedOff }, (_, n) => ({
+          id: `key-${n}`,
+          organizationId: "org-1",
+        }));
+      },
+      // Recorded beside the `where` that chose the keys.
       updateMany: async (args: Record<string, unknown>) => {
-        state.hashedKeyUpdates.push(args);
+        const chosen = state.hashedKeyUpdates.at(-1);
+        if (chosen) chosen.data = args.data;
         return { count: state.hashedKeysTurnedOff };
       },
     },
@@ -80,28 +142,29 @@ vi.mock("@onecli/db", () => ({
         return { count: 0 };
       },
     },
-    auditLog: {
-      create: async (args: Record<string, unknown>) => {
-        state.auditRows.push(args);
-        return args;
-      },
-    },
-  },
-}));
+  };
+  return { db };
+});
 
 import { removeMember } from "./team-service";
 
 beforeEach(() => {
+  state.liveSessionVaults = [];
+  state.sessionEnds = [];
   state.membership = null;
   state.memberDeletes = [];
   state.workspaceAccessDeletes = [];
   state.groupMemberDeletes = [];
   state.membershipCount = 1;
   state.workspaceFindManyArgs = [];
-  state.personalWorkspaces = [];
+  state.soleWorkspaces = [];
   state.hashedKeyUpdates = [];
   state.hashedKeysTurnedOff = 0;
-  state.auditRows = [];
+  state.computers = [];
+  state.computerRemovals = [];
+  state.authKeyRevokes = [];
+  state.auditMetadata = [];
+  gateway.flushGatewayCache.mockClear();
   hooks.afterMemberRemoved.mockClear();
   workspaceService.deleteWorkspace.mockClear();
 });
@@ -153,6 +216,81 @@ describe("removeMember", () => {
     });
   });
 
+  it("ends the live agent sessions the leaver started in this organization", async () => {
+    state.membership = TARGET_MEMBERSHIP;
+    state.liveSessionVaults = ["vault-1"];
+    await removeMember("org-1", "user-t");
+    expect(state.sessionEnds).toEqual([
+      {
+        where: {
+          organizationId: "org-1",
+          startedByUserId: "user-t",
+          endedAt: null,
+        },
+        data: { endedAt: expect.any(Date) },
+      },
+    ]);
+    expect(state.memberDeletes).toHaveLength(1);
+  });
+
+  it("removes the leaver's computers in this organization with the member row, one audit row a computer", async () => {
+    state.membership = TARGET_MEMBERSHIP;
+    state.computers = [
+      { id: "computer-1", name: "Laptop" },
+      { id: "computer-2", name: "Desktop" },
+    ];
+    await removeMember("org-1", "user-t");
+    // Only computers, only theirs, only here, only live ones.
+    expect(state.computerRemovals).toEqual([
+      {
+        where: {
+          AND: [
+            { userId: "user-t", vaultId: null },
+            { organizationId: "org-1", deletedAt: null },
+          ],
+        },
+        data: { deletedAt: expect.any(Date) },
+      },
+    ]);
+    expect(state.authKeyRevokes).toEqual([
+      {
+        where: {
+          organizationId: "org-1",
+          identityId: { in: ["computer-1", "computer-2"] },
+          revokedAt: null,
+        },
+        data: { revokedAt: expect.any(Date) },
+      },
+    ]);
+    const row = (identityId: string, name: string) => ({
+      identityId,
+      name,
+      kind: "computer",
+      userId: "user-t",
+      by: "system",
+      reason: "member_removed",
+    });
+    expect(state.auditMetadata).toEqual(
+      expect.arrayContaining([
+        row("computer-1", "Laptop"),
+        row("computer-2", "Desktop"),
+      ]),
+    );
+    expect(state.memberDeletes).toHaveLength(1);
+    // A computer has no vault: its organization is told.
+    expect(gateway.flushGatewayCache).toHaveBeenCalledWith({
+      organizationId: "org-1",
+    });
+  });
+
+  it("a leaver with no computer writes no computer row and flushes no organization", async () => {
+    state.membership = TARGET_MEMBERSHIP;
+    await removeMember("org-1", "user-t");
+    expect(state.authKeyRevokes).toEqual([]);
+    expect(state.auditMetadata).toEqual([]);
+    expect(gateway.flushGatewayCache).not.toHaveBeenCalled();
+  });
+
   it("voluntary self-leave never signs the leaver out", async () => {
     state.membership = TARGET_MEMBERSHIP;
     await expect(
@@ -188,39 +326,34 @@ describe("removeMember", () => {
     });
   });
 
-  it("deletes only truly-personal workspaces (13b), stripping the leaver's other bindings", async () => {
-    // Since usage is bindings-only, the delete set is: the leaver's personal
-    // vault, always, and the ones created by the leaver that they STILL hold
+  it("deletes only the workspaces the leaver made and nobody else is on (13b), stripping the leaver's other bindings", async () => {
+    // Since usage is bindings-only, the delete set is the workspaces created
+    // by the leaver that they STILL hold
     // their own binding on (`some: { userId }`) and no one else holds one on
     // (`none` of another user's direct binding OR any group binding — group
     // rows have a null userId, caught by the groupId arm). The `some` arm is
     // what spares a workspace the leaver was removed from and an admin
-    // adopted (zero bindings) from being destroyed. `personal-1` is such a
-    // workspace.
+    // adopted (zero bindings) from being destroyed. `sole-1` is one the
+    // filter returns.
     state.membership = TARGET_MEMBERSHIP;
-    state.personalWorkspaces = [{ id: "personal-1" }];
+    state.soleWorkspaces = [{ id: "sole-1" }];
 
     await removeMember("org-1", "user-t");
 
     expect(state.workspaceFindManyArgs[0]).toMatchObject({
       where: {
         organizationId: "org-1",
-        OR: [
-          { personalUserId: "user-t" },
-          {
-            createdByUserId: "user-t",
-            accessBindings: {
-              some: { userId: "user-t" },
-              none: {
-                OR: [{ userId: { not: "user-t" } }, { groupId: { not: null } }],
-              },
-            },
+        createdByUserId: "user-t",
+        accessBindings: {
+          some: { userId: "user-t" },
+          none: {
+            OR: [{ userId: { not: "user-t" } }, { groupId: { not: null } }],
           },
-        ],
+        },
       },
     });
     expect(workspaceService.deleteWorkspace).toHaveBeenCalledTimes(1);
-    expect(workspaceService.deleteWorkspace).toHaveBeenCalledWith("personal-1");
+    expect(workspaceService.deleteWorkspace).toHaveBeenCalledWith("sole-1");
     // The leaver's own binding on the surviving (shared) workspaces is still
     // stripped by the org-scoped deleteMany.
     expect(state.workspaceAccessDeletes[0]).toMatchObject({
@@ -229,11 +362,11 @@ describe("removeMember", () => {
   });
 
   it("deletes nothing when the leaver's workspaces are all shared or admin-adopted", async () => {
-    // The filter returns no truly-personal workspaces, so shared workspaces — and a
-    // binding-less workspace an admin adopted (`some: { userId }` fails) — survive;
+    // The filter returns no workspaces, so shared workspaces, and a
+    // binding-less workspace an admin adopted (`some: { userId }` fails), survive;
     // only the leaver's own binding on them is stripped, above.
     state.membership = TARGET_MEMBERSHIP;
-    state.personalWorkspaces = [];
+    state.soleWorkspaces = [];
 
     await removeMember("org-1", "user-t");
 

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { everyCallInSpec } from "./spec-for-tests";
 
 const apiFetch = vi.hoisted(() =>
   vi.fn<(path: string, init?: RequestInit) => Promise<Response>>(),
@@ -26,6 +27,8 @@ const call = (n = 0) => ({
 });
 
 afterEach(() => {
+  // Every call a case made is one the spec has, under the spec's names.
+  everyCallInSpec(apiFetch.mock.calls);
   apiFetch.mockReset();
 });
 

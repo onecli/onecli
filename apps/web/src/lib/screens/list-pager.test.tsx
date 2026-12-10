@@ -10,7 +10,7 @@ afterEach(cleanup);
 const show = (props: Partial<React.ComponentProps<typeof ListPager>> = {}) =>
   render(
     <ListPager
-      noun="agents"
+      noun="sessions"
       range="1 to 50"
       previousHref={null}
       firstHref={null}
@@ -24,7 +24,7 @@ describe("ListPager", () => {
   it("draws a step with nowhere to go as a named, disabled button, not a link", () => {
     show();
     const pager = within(
-      screen.getByRole("navigation", { name: "Pages of agents" }),
+      screen.getByRole("navigation", { name: "Pages of sessions" }),
     );
     for (const name of ["Go to previous page", "Go to next page"]) {
       const off = pager.getByRole("button", { name });

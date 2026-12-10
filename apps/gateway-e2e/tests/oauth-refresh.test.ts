@@ -34,7 +34,7 @@ import { scenario } from "../src/scenario.js";
  * concurrent request spends the refresh token on its own.
  */
 const EXPIRED_GITLAB = {
-  grantAll: true,
+  permitAll: true,
   appConnections: [
     {
       provider: "gitlab",
@@ -76,7 +76,7 @@ describe("oauth refresh across instances", () => {
       `spends a rotating refresh token once across two gateways, ${lane.name}`,
       async (cx) => {
         await cx.seed(EXPIRED_GITLAB);
-        const connectionId = `${cx.ids.workspace}-conn-0`;
+        const connectionId = `${cx.ids.vault}-conn-0`;
 
         const proxy = await startForwardProxy({
           // Long enough that every request below is in flight at the same time
@@ -116,7 +116,7 @@ describe("oauth refresh across instances", () => {
             Array.from({ length: 6 }, (_, i) =>
               throughProxy(gateways[i % 2]?.origin ?? "", {
                 url: "http://gitlab.com/api/v4/user",
-                token: cx.ids.agentToken,
+                token: cx.ids.sessionToken,
                 timeoutMs: 30_000,
               }),
             ),
@@ -185,7 +185,7 @@ describe("oauth refresh across instances", () => {
         await expect(
           throughProxy(gw.origin, {
             url: "http://gitlab.com/api/v4/user",
-            token: cx.ids.agentToken,
+            token: cx.ids.sessionToken,
             timeoutMs: 1_000,
           }),
         ).rejects.toThrow(/timed out/);
@@ -224,18 +224,18 @@ describe("oauth refresh across instances", () => {
       // then disconnect it. The cached copy still says "connected".
       await throughProxy(gw.origin, {
         url: "http://gitlab.com/api/v4/user",
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         timeoutMs: 30_000,
       });
       const before = proxy.connects().length;
       await cx.db.prisma.appConnection.update({
-        where: { id: `${cx.ids.workspace}-conn-0` },
+        where: { id: `${cx.ids.vault}-conn-0` },
         data: { status: "disconnected" },
       });
 
       await throughProxy(gw.origin, {
         url: "http://gitlab.com/api/v4/user",
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         timeoutMs: 30_000,
       });
 

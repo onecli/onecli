@@ -1,6 +1,6 @@
 import { OrgBanners } from "@private/org-banners";
 import { SetDefaultOrgCookie } from "@/lib/dashboard/set-default-org-cookie";
-import { AgentConnectedBanner } from "./_components/agent-connected-banner";
+import { FeatureGateProvider } from "@/lib/feature-gate";
 import { OrgGate } from "./_components/org-gate";
 
 interface Props {
@@ -9,11 +9,11 @@ interface Props {
 }
 
 /**
- * The 3.0 screens of one organization. No database read here: `OrgGate`
+ * The screens of one organization. No database read here: `OrgGate`
  * asks `/v2/me`, and each screen reads `/v2` through its own hook. A member
  * sees the build's banners (a failed payment, credits running out) above
- * every screen, a build without them draws nothing there, and then the
- * agents they just connected.
+ * every screen, a build without them draws nothing there. The feature gate wraps every screen, so a
+ * control the organization's plan lacks shows its lock before anyone uses it.
  */
 export default async function ScreensLayout({ children, params }: Props) {
   const { orgId } = await params;
@@ -21,9 +21,10 @@ export default async function ScreensLayout({ children, params }: Props) {
     <>
       <SetDefaultOrgCookie orgId={orgId} />
       <OrgGate orgId={orgId}>
-        <OrgBanners />
-        <AgentConnectedBanner orgId={orgId} />
-        {children}
+        <FeatureGateProvider>
+          <OrgBanners />
+          {children}
+        </FeatureGateProvider>
       </OrgGate>
     </>
   );

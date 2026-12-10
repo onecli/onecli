@@ -46,7 +46,6 @@ vi.mock("@onecli/db", async () => {
         findFirst: async ({ where }: { where: { id: string } }) =>
           where.id === "p1" ? { id: "p1", organizationId: "org-1" } : null,
         // The access check asks whether a vault is one person's own.
-        findUnique: async () => ({ personalUserId: null }),
       },
     },
   };
@@ -62,12 +61,6 @@ const record =
 vi.mock("../services/policy-reflect/effective-tools", () => ({
   effectiveAppPermissions: record("app-permissions"),
 }));
-vi.mock("../services/policy-reflect/effective-credentials", () => ({
-  effectiveCredentials: record("credentials"),
-}));
-vi.mock("../services/policy-reflect/effective-agents", () => ({
-  effectiveAgents: record("agents"),
-}));
 
 const { createApiApp } = await import("../app");
 const { initAccessCheck, ownerOfOwnOrganization, roleOf } =
@@ -82,11 +75,7 @@ const AUTH = {
 };
 
 const readAll = async () => {
-  const paths = [
-    "/v1/policy/effective-app-permissions?provider=gmail",
-    "/v1/agents/agent-1/effective-credentials",
-    "/v1/connections/conn-1/effective-agents",
-  ];
+  const paths = ["/v1/policy/effective-app-permissions?provider=gmail"];
   for (const path of paths) {
     const res = await app.request(path, AUTH);
     expect(res.status, path).toBe(200);
@@ -107,8 +96,6 @@ describe("org-rule details in the policy reflections", () => {
     await expect(roleOf("user-1", "org-1")).resolves.toBe("owner");
     expect(await readAll()).toEqual([
       { route: "app-permissions", viewerSeesOrgRules: false },
-      { route: "credentials", viewerSeesOrgRules: false },
-      { route: "agents", viewerSeesOrgRules: false },
     ]);
   });
 
@@ -117,8 +104,6 @@ describe("org-rule details in the policy reflections", () => {
     state.role = "admin";
     expect(await readAll()).toEqual([
       { route: "app-permissions", viewerSeesOrgRules: true },
-      { route: "credentials", viewerSeesOrgRules: true },
-      { route: "agents", viewerSeesOrgRules: true },
     ]);
   });
 });

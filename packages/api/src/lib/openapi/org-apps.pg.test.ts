@@ -53,7 +53,7 @@ interface OrgApp {
   enabled: boolean;
   settings: Record<string, string>;
   hasClientSecret: boolean;
-  dependents: { orgConnections: number; workspaceConnections: number };
+  dependents: { orgConnections: number; vaultConnections: number };
 }
 
 interface OrgAppSummary {
@@ -144,7 +144,7 @@ const storedSecret = async (organizationId: string) => {
 
 const auditRows = (organizationId: string) =>
   db.auditLog.findMany({
-    where: { organizationId, service: "app-config" },
+    where: { organizationId, resource: "app-config" },
     select: { action: true, userId: true, source: true, metadata: true },
     orderBy: { createdAt: "asc" },
   });
@@ -281,7 +281,7 @@ describe.skipIf(!PROOF_URL)("/v2/org/apps/{provider} (real PostgreSQL)", () => {
       enabled: false,
       settings: {},
       hasClientSecret: false,
-      dependents: { orgConnections: 0, workspaceConnections: 0 },
+      dependents: { orgConnections: 0, vaultConnections: 0 },
     });
   });
 
@@ -296,7 +296,7 @@ describe.skipIf(!PROOF_URL)("/v2/org/apps/{provider} (real PostgreSQL)", () => {
       enabled: true,
       settings: { clientId: "our-client" },
       hasClientSecret: true,
-      dependents: { orgConnections: 0, workspaceConnections: 0 },
+      dependents: { orgConnections: 0, vaultConnections: 0 },
     });
     // The read after it holds the same, and no secret.
     const again = await call("GET", APP);
@@ -420,13 +420,14 @@ describe.skipIf(!PROOF_URL)("/v2/org/apps/{provider} (real PostgreSQL)", () => {
           scope: "organization",
           appConfigId: id,
           fields: ["clientId", "clientSecret"],
+          closedRequests: 0,
         },
       },
       {
         action: "delete",
         userId: OWNER,
         source: "api",
-        metadata: { provider: APP, scope: "organization" },
+        metadata: { provider: APP, scope: "organization", closedRequests: 0 },
       },
     ]);
     expect(JSON.stringify(rows)).not.toContain(FIRST);
@@ -486,7 +487,7 @@ describe.skipIf(!PROOF_URL)("/v2/org/apps/{provider} (real PostgreSQL)", () => {
     await seed();
     expect((await read()).dependents).toEqual({
       orgConnections: 1,
-      workspaceConnections: 1,
+      vaultConnections: 1,
     });
     await put({ clientId: "our-client", clientSecret: SECOND });
     expect(await left()).toEqual([`${P}conn-theirs`]);

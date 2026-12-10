@@ -90,7 +90,7 @@ export const TokenSection = () => (
                 {size.name} {size.value}
               </span>
               <span className={cn(size.className, "truncate")}>
-                Agents on Engineering may refund charges
+                Agent sessions on Engineering may refund charges
               </span>
             </div>
           ))}
@@ -98,9 +98,7 @@ export const TokenSection = () => (
             <span className="text-muted-foreground w-28 shrink-0 font-mono text-xs">
               font-mono
             </span>
-            <span className="truncate font-mono text-sm">
-              oc_connect_7f3a9e
-            </span>
+            <span className="truncate font-mono text-sm">oc_agent_7f3a9e</span>
           </div>
         </div>
       </div>

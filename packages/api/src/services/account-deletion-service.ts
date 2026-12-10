@@ -3,9 +3,10 @@ import { logger } from "../lib/logger";
 import { flushGatewayCache } from "../lib/gateway-invalidate";
 import type { SessionUserContext } from "../middleware/auth/session";
 import { releaseAuthoredRows } from "./account-deletion-rows";
+import { endSessionsOfUserInTx } from "./agent-session-end";
 import { ServiceError } from "./errors";
 import { dropPrincipalFromPolicyInTx } from "./policy-service";
-import { findDeletablePersonalWorkspaces, removeMember } from "./team-service";
+import { findDeletableWorkspaces, removeMember } from "./team-service";
 import { deleteOrganization } from "./organization-lifecycle";
 
 const log = logger.child({ component: "account-deletion" });
@@ -16,7 +17,7 @@ const log = logger.child({ component: "account-deletion" });
  *   - `delete`: the user is the only member, so the organization and every
  *     workspace in it go with the account.
  *   - `leave`: someone else is in the org, so the user just leaves it; only
- *     their truly-personal workspaces are deleted (the same set the leave-org
+ *     the workspaces they made and nobody else is on are deleted (the same set the leave-org
  *     dialog acknowledges).
  *   - `blocked`: the user is an owner and other members exist. Destroying a
  *     shared organization from a personal account page is not offered — they
@@ -80,13 +81,13 @@ export const planAccountDeletion = async (
       });
       continue;
     }
-    const personal = await findDeletablePersonalWorkspaces(org.id, userId);
+    const sole = await findDeletableWorkspaces(org.id, userId);
     impacts.push({
       organizationId: org.id,
       name: org.name,
       otherMemberCount,
       outcome: "leave",
-      workspaces: personal.map(({ id, name }) => ({ id, name })),
+      workspaces: sole.map(({ id, name }) => ({ id, name })),
     });
   }
   return impacts;
@@ -123,10 +124,12 @@ export const deleteAccount = async ({
 
   for (const impact of impacts.filter((i) => i.outcome === "leave")) {
     // Voluntary departure — never disable the leaver's own login (they are
-    // about to delete it themselves). No audit row: every row this user
-    // authored is deleted with the account below (the FK is RESTRICT), so one
-    // written here would not survive the request. The org's gateway cache is
-    // still flushed, exactly as `withAudit` would have done.
+    // about to delete it themselves). No audit row of theirs: every row this
+    // user authored is deleted with the account below (the FK is RESTRICT),
+    // so one written here would not survive the request. The system rows of
+    // their computers and of the sessions that end here name no person, and
+    // stay. The org's gateway cache is still flushed, exactly as `withAudit`
+    // would have done.
     await removeMember(impact.organizationId, userId, {
       revokeIdentity: false,
     });
@@ -161,15 +164,26 @@ export const deleteAccount = async ({
   // the user's policy identities, which is why the rules naming only this
   // user go first: left identity-less, they would apply to every user of the
   // orgs the user left above.
-  const policyOrgIds = await db.$transaction(async (tx) => {
-    await tx.onboardingSurvey.deleteMany({ where: { userId } });
-    await tx.auditLog.deleteMany({ where: { userId } });
-    const policyOrgIds = await dropPrincipalFromPolicyInTx(tx, {
-      kind: "user",
-      id: userId,
-    });
-    await tx.user.delete({ where: { id: userId } });
-    return policyOrgIds;
+  const { policyOrgIds, sessionVaultIds } = await db.$transaction(
+    async (tx) => {
+      // The agent sessions this person started end with the account.
+      const sessionVaultIds = await endSessionsOfUserInTx(
+        tx,
+        userId,
+        new Date(),
+      );
+      await tx.onboardingSurvey.deleteMany({ where: { userId } });
+      await tx.auditLog.deleteMany({ where: { userId } });
+      const policyOrgIds = await dropPrincipalFromPolicyInTx(tx, {
+        kind: "user",
+        id: userId,
+      });
+      await tx.user.delete({ where: { id: userId } });
+      return { policyOrgIds, sessionVaultIds };
+    },
+  );
+  sessionVaultIds.forEach((workspaceId) => {
+    flushGatewayCache({ workspaceId });
   });
   policyOrgIds.forEach((organizationId) => {
     flushGatewayCache({ organizationId });

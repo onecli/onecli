@@ -80,9 +80,9 @@ export const createServerApp = (): Hono => {
         // /v2 key changes: the version the person read.
         "If-Match",
       ],
-      // Readable by the dashboard: the id to quote, and whether an answer
-      // is a replay.
-      exposeHeaders: ["X-Request-Id", "Idempotent-Replayed"],
+      // Readable by the dashboard: the id to quote, whether an answer is
+      // a replay, and how long a refusal asks it to wait.
+      exposeHeaders: ["X-Request-Id", "Idempotent-Replayed", "Retry-After"],
       credentials: true,
     }),
   );
@@ -90,7 +90,7 @@ export const createServerApp = (): Hono => {
   app.use("*", requestLogger);
 
   // The caller's connection address in a header of ours, on every request,
-  // every client-sent copy dropped first. The sign-up limit (and the
+  // every client-sent copy dropped first. The request limit (and the
   // self-hosted sign-in's) counts a caller by it, so a caller cannot choose
   // the address it is counted under. `lib/client-address.ts` reads it.
   app.use("*", peerAddressMiddleware(peerAddressOf));

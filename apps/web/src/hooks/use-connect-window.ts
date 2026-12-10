@@ -36,7 +36,7 @@ export interface UseConnectWindowOptions<S extends string> {
 
 /**
  * The connect window (`/app-connect/<app>`) as a screen waits on it, for
- * Add item's connect step and Reconnect: whether it is open, why it
+ * Add service's connect step and Reconnect: whether it is open, why it
  * stopped, and a way to open it again. A window closed without a word, or
  * one that says the app needs setting up, ends the wait with a stop.
  */

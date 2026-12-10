@@ -52,7 +52,7 @@ export interface PendingApproval {
   /** The agent's batch tag (`X-OneCLI-Batch*`), when it sent one. */
   readonly batch?: { id: string; label?: string; total?: number };
   /** The tool "Always allow" would flip; null or absent when none. */
-  readonly grantTool?: { connectionId: string; toolId: string } | null;
+  readonly alwaysAllowTool?: { serviceId: string; toolId: string } | null;
   /** The logical id of the rule that held it. */
   readonly ruleId?: string | null;
 }
@@ -85,10 +85,18 @@ export const pendingApprovals = async (
 ): Promise<ReadonlyArray<PendingApproval>> =>
   fetchPending(gw, apiKey, "/v1/approvals/pending");
 
+/** The pending list as it is now: `wait=0`, so an empty list answers at
+ * once instead of being held for the 30 s long-poll. */
+export const pendingApprovalsNow = async (
+  gw: GatewayHandle,
+  apiKey: string,
+): Promise<ReadonlyArray<PendingApproval>> =>
+  fetchPending(gw, apiKey, "/v1/approvals/pending?wait=0");
+
 /** Flush the key's workspace from the gateway's cache, as the dashboard
  * does after a change. Throws unless the gateway answered 200, so a flush
  * that silently failed can never pass for one that worked. */
-export const flushWorkspaceCache = async (
+export const flushVaultCache = async (
   origin: string,
   apiKey: string,
 ): Promise<void> => {

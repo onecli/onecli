@@ -49,7 +49,7 @@ describe("graceful shutdown", () => {
 
     const held = await startHeldRequest(
       gw.origin,
-      { url: upstream.url("/v1/slow"), token: cx.ids.agentToken },
+      { url: upstream.url("/v1/slow"), token: cx.ids.sessionToken },
       100,
     );
     // The forward leg has reached the upstream and no response byte has been
@@ -84,7 +84,7 @@ describe("graceful shutdown", () => {
 
     const held = await startHeldRequest(
       gw.origin,
-      { url: upstream.url("/v1/never"), token: cx.ids.agentToken },
+      { url: upstream.url("/v1/never"), token: cx.ids.sessionToken },
       100,
     );
     await upstream.waitForRequests(1);
@@ -109,7 +109,7 @@ describe("graceful shutdown", () => {
     const ws = await openWebSocket(gw.origin, {
       authority: upstream.authority,
       path: "/ws/v1/stream",
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       caPath: gw.caPath,
     });
     expect(ws.status).toBe(101);

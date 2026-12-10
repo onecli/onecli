@@ -333,13 +333,16 @@ describe("oauth callback success redirect: partial grants", () => {
     );
   };
 
-  it("names what wasn't granted and the connection to retry, in its workspace", async () => {
+  // A reconnect makes no new connection, so this is the only place the
+  // address names the vault. "Try again" in the connect window authorizes
+  // with what the address carries, and the window reads `vaultId` only.
+  it("names what wasn't granted and the connection to retry, in its vault", async () => {
     captured.granted = ["read"];
     expect(await reconnectLanding()).toEqual({
       status: "success",
       missing: "write",
       connectionId: "conn-old",
-      workspaceId: "proj-1",
+      vaultId: "proj-1",
     });
   });
 

@@ -11,7 +11,7 @@ export interface UsageCountScope {
   organizationId: string;
   /** The vaults the caller can use, after `?vault=`. Never empty. */
   vaultIds: readonly string[];
-  agentId?: string;
+  sessionId?: string;
   /** The start of the first day counted, UTC. */
   since: Date;
 }

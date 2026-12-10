@@ -8,7 +8,7 @@ vi.mock("@/lib/gateway-auth", () => ({
   getGatewayFetchOptions: async () => ({
     headers: {
       Authorization: "Bearer acting-user",
-      "X-Workspace-Id": "ambient-workspace",
+      "X-Workspace-Id": "ambient-vault",
     },
     credentials: "include",
   }),
@@ -31,7 +31,7 @@ describe("stored connection test client", () => {
     fetchMock.mockImplementation(() => new Promise(() => {}));
     const request = testConnection({
       connectionId: "saved",
-      scope: { kind: "workspace", workspaceId: "w" },
+      scope: { kind: "vault", vaultId: "w" },
     });
     const rejected = expect(request).rejects.toThrow("timed out. Try again.");
     await vi.advanceTimersByTimeAsync(25_000);
@@ -47,19 +47,19 @@ describe("stored connection test client", () => {
     const rejected = expect(
       testConnection({
         connectionId: "saved",
-        scope: { kind: "workspace", workspaceId: "w" },
+        scope: { kind: "vault", vaultId: "w" },
       }),
     ).rejects.toThrow("timed out");
     await vi.advanceTimersByTimeAsync(25_000);
     await rejected;
     expect(vi.getTimerCount()).toBe(0);
   });
-  it("sends only the encoded stored ID with explicit workspace and acting-user auth", async () => {
+  it("sends only the encoded stored ID with explicit vault and acting-user auth", async () => {
     fetchMock.mockResolvedValue(success());
     await expect(
       testConnection({
         connectionId: "a/b",
-        scope: { kind: "workspace", workspaceId: "chosen" },
+        scope: { kind: "vault", vaultId: "chosen" },
       }),
     ).resolves.toEqual({ ok: true, superuser: false });
     const [url, options] = fetchMock.mock.calls[0]!;
@@ -72,7 +72,7 @@ describe("stored connection test client", () => {
     expect(headers.get("X-Workspace-Id")).toBe("chosen");
     expect(headers.has("X-Organization-Id")).toBe(false);
   });
-  it("org scope removes ambient workspace rather than testing a default workspace", async () => {
+  it("org scope removes the ambient vault rather than testing a default vault", async () => {
     fetchMock.mockResolvedValue(success());
     await testConnection({
       connectionId: "saved",
@@ -91,6 +91,32 @@ describe("stored connection test client", () => {
     ).rejects.toThrow("explicit connection scope");
     expect(fetchMock).not.toHaveBeenCalled();
   });
+  it.each([
+    ["an empty vault id", { kind: "vault", vaultId: "" }],
+    ["a blank vault id", { kind: "vault", vaultId: "  " }],
+    ["a missing vault id", { kind: "vault", vaultId: undefined }],
+    ["a blank organization id", { kind: "organization", organizationId: " " }],
+  ] as const)(
+    "fails closed before auth or fetch for %s",
+    async (_label, scope) => {
+      await expect(
+        testConnection({ connectionId: "saved", scope }),
+      ).rejects.toThrow("An explicit connection scope is required.");
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+  it.each([[""], ["   "]])(
+    "fails closed before auth or fetch for the connection id %j",
+    async (connectionId) => {
+      await expect(
+        testConnection({
+          connectionId,
+          scope: { kind: "vault", vaultId: "w" },
+        }),
+      ).rejects.toThrow("A saved connection is required.");
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
   it("decodes nested gateway errors", async () => {
     fetchMock.mockResolvedValue(
       new Response(
@@ -107,7 +133,7 @@ describe("stored connection test client", () => {
     await expect(
       testConnection({
         connectionId: "saved",
-        scope: { kind: "workspace", workspaceId: "w" },
+        scope: { kind: "vault", vaultId: "w" },
       }),
     ).rejects.toThrow("Database login refused");
   });
@@ -116,7 +142,7 @@ describe("stored connection test client", () => {
     await expect(
       testConnection({
         connectionId: "saved",
-        scope: { kind: "workspace", workspaceId: "w" },
+        scope: { kind: "vault", vaultId: "w" },
       }),
     ).rejects.toThrow("invalid connection test result");
   });

@@ -7,10 +7,6 @@ apps/gateway/crates/policy-engine/src/catalog.generated.json
 # and drift-checked byte for byte in scripts/openapi.test.mjs.
 packages/api/openapi/v2.json
 
-# The vault move's decided cases, written by the move test itself
-# (packages/api/src/testing/vault-move-cases.ts) and checked there on every run.
-packages/api/src/services/policy-translation/corpus/vault-move-cases.json
-
 # Nested worktree checkouts (Claude Code sessions) — each is its own repo view;
 # the repo-wide glob must never format-check another checkout's files.
 .claude/worktrees/

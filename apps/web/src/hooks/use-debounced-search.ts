@@ -46,13 +46,21 @@ export const useDebouncedSearch = ({
     [],
   );
 
+  // What is in force when the wait ends, not when the key was pressed: the
+  // screen may have moved on meanwhile (another half of a list, a search
+  // that already caught up), and an old `commit` would take it back.
+  const latest = useRef({ committed, commit });
+  useEffect(() => {
+    latest.current = { committed, commit };
+  });
+
   const change = (text: string) => {
     setTyped({ text, forCommitted: committed });
     if (timer.current) clearTimeout(timer.current);
     const next = normalize(text);
     timer.current = setTimeout(
       () => {
-        if (next !== committed) commit(next);
+        if (next !== latest.current.committed) latest.current.commit(next);
       },
       next === "" ? 0 : SEARCH_DELAY_MS,
     );

@@ -15,7 +15,7 @@ use approval::ApprovalStore;
 use cache::flush::FlushSignal;
 use cache::CacheStore;
 use context::auth::{RoleCheck, SessionValidator};
-use context::hooks::{AppAccess, ExtraRoutes, Identity, RequestScope, SharedItems, UsageMeter};
+use context::hooks::{AppAccess, ExtraRoutes, Identity, RequestScope, SharedServices, UsageMeter};
 use crypto::{CryptoService, EnvelopeCrypto, WriteFormat};
 
 /// The setting that names the shared store several gateway instances use:
@@ -66,7 +66,7 @@ pub struct Hooks {
     identity: Option<Box<dyn Identity>>,
     app_access: Option<Box<dyn AppAccess>>,
     usage_meter: Option<Box<dyn UsageMeter>>,
-    shared_items: Option<Box<dyn SharedItems>>,
+    shared_services: Option<Box<dyn SharedServices>>,
     startup_check: Option<StartupCheck>,
     analytics: Option<telemetry::Analytics>,
     default_workspace_fallback: Option<bool>,
@@ -177,12 +177,12 @@ impl Hooks {
         self
     }
 
-    /// The organization items shared with a vault
-    /// (`context::hooks::SharedItems`). Without one, none: a vault draws from
+    /// The organization services shared with a vault
+    /// (`context::hooks::SharedServices`). Without one, none: a vault draws from
     /// its own rows only.
     #[must_use]
-    pub fn with_shared_items(mut self, items: impl SharedItems + 'static) -> Self {
-        self.shared_items = Some(Box::new(items));
+    pub fn with_shared_services(mut self, services: impl SharedServices + 'static) -> Self {
+        self.shared_services = Some(Box::new(services));
         self
     }
 
@@ -314,8 +314,8 @@ impl Hooks {
         if let Some(hook) = self.usage_meter.take() {
             context::hooks::install_usage_meter(hook);
         }
-        if let Some(hook) = self.shared_items.take() {
-            context::hooks::install_shared_items(hook);
+        if let Some(hook) = self.shared_services.take() {
+            context::hooks::install_shared_services(hook);
         }
     }
 

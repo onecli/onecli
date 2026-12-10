@@ -5,8 +5,6 @@ import { auth, requireWorkspaceId } from "../middleware/auth";
 import { ServiceError } from "../services/errors";
 import { seesOrgRules } from "../providers/access-check";
 import { effectiveAppPermissions } from "../services/policy-reflect/effective-tools";
-import { effectiveCredentials } from "../services/policy-reflect/effective-credentials";
-import { effectiveAgents } from "../services/policy-reflect/effective-agents";
 
 // Whether org-rule details are shown is the access check's own answer, for
 // the organization of the caller's auth context. It is not derived from the
@@ -20,7 +18,7 @@ import { effectiveAgents } from "../services/policy-reflect/effective-agents";
 
 const effectiveAppPermissionsQuery = z.object({
   provider: z.string().trim().min(1).max(100),
-  agentId: z.string().trim().min(1).optional(),
+  asSession: z.enum(["true", "false"]).optional(),
   connectionId: z.string().trim().min(1).optional(),
 });
 
@@ -28,7 +26,7 @@ const effectiveAppPermissionsQuery = z.object({
 export const policyReflectRoutes = () => {
   const app = new Hono<ApiEnv>();
 
-  // GET /v1/policy/effective-app-permissions?provider=X[&agentId=Y]
+  // GET /v1/policy/effective-app-permissions?provider=X[&asSession=true]
   // [&connectionId=Z] — the per-tool effective-permissions reflection for the
   // App Permissions panel. `connectionId` reflects one specific account as the
   // winning injected connection. Any WORKSPACE MEMBER (it replaces a
@@ -38,7 +36,7 @@ export const policyReflectRoutes = () => {
     const workspaceId = requireWorkspaceId(authCtx);
     const parsed = effectiveAppPermissionsQuery.safeParse({
       provider: c.req.query("provider"),
-      agentId: c.req.query("agentId"),
+      asSession: c.req.query("asSession"),
       connectionId: c.req.query("connectionId"),
     });
     if (!parsed.success) {
@@ -53,62 +51,15 @@ export const policyReflectRoutes = () => {
       authCtx.organizationId,
     );
     return c.json(
-      await effectiveAppPermissions(parsed.data, {
-        scope: "workspace",
-        workspaceId,
-        organizationId: authCtx.organizationId,
-        viewerSeesOrgRules,
-      }),
-    );
-  });
-
-  return app;
-};
-
-/** Composes onto the shared /agents router: the injectable-credential
- * reflection the agent's Connections section reads. Any WORKSPACE MEMBER
- * (a member-visible surface: the member fence, not an admin gate). */
-export const agentReflectRoutes = () => {
-  const app = new Hono<ApiEnv>();
-
-  app.get("/:agentId/effective-credentials", auth(), async (c) => {
-    const authCtx = c.get("auth");
-    const workspaceId = requireWorkspaceId(authCtx);
-    const viewerSeesOrgRules = await seesOrgRules(
-      authCtx.userId,
-      authCtx.organizationId,
-    );
-    return c.json(
-      await effectiveCredentials(c.req.param("agentId"), {
-        workspaceId,
-        organizationId: authCtx.organizationId,
-        viewerSeesOrgRules,
-      }),
-    );
-  });
-
-  return app;
-};
-
-/** Composes onto the shared /connections router: the per-agent access
- * reflection for the connection "agent access" dialog. Any WORKSPACE
- * MEMBER (it replaces a member-visible dialog). */
-export const connectionReflectRoutes = () => {
-  const app = new Hono<ApiEnv>();
-
-  app.get("/:connectionId/effective-agents", auth(), async (c) => {
-    const authCtx = c.get("auth");
-    const workspaceId = requireWorkspaceId(authCtx);
-    const viewerSeesOrgRules = await seesOrgRules(
-      authCtx.userId,
-      authCtx.organizationId,
-    );
-    return c.json(
-      await effectiveAgents(c.req.param("connectionId"), {
-        workspaceId,
-        organizationId: authCtx.organizationId,
-        viewerSeesOrgRules,
-      }),
+      await effectiveAppPermissions(
+        { ...parsed.data, asSession: parsed.data.asSession === "true" },
+        {
+          scope: "workspace",
+          workspaceId,
+          organizationId: authCtx.organizationId,
+          viewerSeesOrgRules,
+        },
+      ),
     );
   });
 
@@ -124,7 +75,7 @@ export const orgPolicyReflectRoutes = () => {
   app.get("/effective-app-permissions", admin, async (c) => {
     const authCtx = c.get("auth");
     const parsed = effectiveAppPermissionsQuery
-      .omit({ agentId: true })
+      .omit({ asSession: true })
       .safeParse({ provider: c.req.query("provider") });
     if (!parsed.success) {
       throw new ServiceError(

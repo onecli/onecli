@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { db } from "@onecli/db";
+import { db, Prisma } from "@onecli/db";
 import {
   getSessionProvider,
   getSessionEnforcer,
@@ -9,7 +9,10 @@ import type { SessionUser } from "../providers/types";
 import { withLegacyProjectId } from "../lib/legacy-project-compat";
 import { logger } from "../lib/logger";
 import { findUsableDefaultWorkspace } from "../services/default-workspace";
-import { ensureUserOrganization } from "../services/organization-service";
+import {
+  ensureUserOrganization,
+  findUserFirstOrganizationId,
+} from "../services/organization-service";
 import { canUseVault } from "../providers/access-check";
 
 /** Extra attributes to spread into the user upsert (create + update). */
@@ -46,9 +49,11 @@ export interface SessionHooks {
   beforeIdentitySync(session: SessionUser): Promise<void>;
   /**
    * Fires once when the session upsert created a new user row — for every
-   * flow, not just organic signups. `context.bootstrappedOrg` says whether
-   * the default org bootstrap ran for this user; editions use it to tell
-   * organic signups apart from users the build places in an existing org.
+   * flow, not just organic signups. A first sign-in that lost the race to
+   * make the row (two tabs) did not make it and does not fire.
+   * `context.bootstrappedOrg` says whether the default org bootstrap ran
+   * for this user; editions use it to tell organic signups apart from users
+   * the build places in an existing org.
    */
   onUserCreated(
     user: { email: string; name: string | null },
@@ -58,7 +63,10 @@ export interface SessionHooks {
   /**
    * Whether a user with no organization should be given one now.
    *
-   * `context.isNewUser` says whether THIS request created the user row.
+   * `context.isNewUser` says whether the person had no user row when THIS
+   * request began: a first sign-in. Two first sign-ins at once (two tabs)
+   * both say true; the bootstrap is serialized per person, so only one of
+   * them makes the organization and the other lands in it.
    * Editions differ on whether that matters: where the identity layer creates
    * the row before this endpoint ever sees it, requiring it would mean a user
    * whose provisioning failed could never be repaired.
@@ -96,10 +104,16 @@ const defaultHooks: SessionHooks = {
   getSessionAttributes: () => ({}),
   beforeIdentitySync: async () => {},
   onUserCreated: () => {},
-  // Only a user this request created — the historical behavior, kept as the
-  // default so an edition that does not opt in is unaffected.
+  // Only a first sign-in: the historical behavior, kept as the default so
+  // an edition that does not opt in is unaffected.
   shouldBootstrapOrg: (_request, { isNewUser }) => isNewUser,
-  augmentSessionResponse: async () => ({}),
+  // A member with no vault of their own (they joined an organization, and
+  // nothing is shared with them yet) is still in an organization. The
+  // dashboard reads this to open that organization instead of asking them
+  // to make one. Suspended-only users read as org-less.
+  augmentSessionResponse: async (userId) => ({
+    hasOrg: (await findUserFirstOrganizationId(userId)) !== null,
+  }),
   resolveIdentityConflict: () => "link",
   ensureSessionMembership: async () => {},
 };
@@ -122,6 +136,86 @@ export type SessionSyncResult =
       bootstrappedOrg: boolean;
     };
 
+/** The user row a session's email already has, as the sync reads it. */
+const readUserRow = (email: string) =>
+  db.user.findUnique({
+    where: { email },
+    select: { id: true, email: true, externalAuthId: true, name: true },
+  });
+
+type UserRow = NonNullable<Awaited<ReturnType<typeof readUserRow>>>;
+
+/** A write that met another row on one of the user row's unique columns. */
+const isUniqueClash = (err: unknown): boolean =>
+  err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002";
+
+/**
+ * Decide on the row the session's email already has (if any), then write the
+ * session's identity to it, or make it. "conflict" when the edition refuses
+ * the identity.
+ */
+const writeUserRow = async (
+  user: SessionUser,
+  extra: SessionAttributes,
+  existing: UserRow | null,
+) => {
+  if (existing && existing.externalAuthId !== user.id) {
+    const decision = await _hooks.resolveIdentityConflict(existing, user);
+    if (decision === "reject") return "conflict" as const;
+  }
+
+  return db.user.upsert({
+    where: { email: user.email },
+    create: {
+      externalAuthId: user.id,
+      email: user.email,
+      name: user.name,
+      lastLoginAt: new Date(),
+      ...extra,
+    },
+    // The provider's name only fills a row that has none (one a directory
+    // made without a name). A name the person saved (`PATCH /v2/me`)
+    // survives every later sign-in.
+    update: {
+      externalAuthId: user.id,
+      ...(existing?.name ? {} : { name: user.name }),
+      lastLoginAt: new Date(),
+      ...extra,
+    },
+    select: { id: true, email: true, name: true },
+  });
+};
+
+/**
+ * The session's user row, read, decided on and written.
+ *
+ * A person's first sign-in from two tabs at once runs this twice side by
+ * side: both read no row and both insert. The insert that loses can meet the
+ * other's row on a unique column (P2002) instead of updating it. That request
+ * reads again and writes once more, now onto the row the other tab made,
+ * deciding on that row like any other. Nothing else is retried: a clash on a
+ * row this request already saw, or with no row under this email (the same
+ * identity under another email), is a real error.
+ *
+ * `firstSignIn`: the person had no row when this request began. `madeRow`:
+ * this request's write made it.
+ */
+const syncUserRow = async (user: SessionUser, extra: SessionAttributes) => {
+  const existing = await readUserRow(user.email);
+  try {
+    const dbUser = await writeUserRow(user, extra, existing);
+    if (dbUser === "conflict") return dbUser;
+    return { dbUser, firstSignIn: !existing, madeRow: !existing };
+  } catch (err) {
+    if (existing || !isUniqueClash(err)) throw err;
+    const madeByOther = await readUserRow(user.email);
+    if (!madeByOther) throw err;
+    const dbUser = await writeUserRow(user, extra, madeByOther);
+    if (dbUser === "conflict") return dbUser;
+    return { dbUser, firstSignIn: true, madeRow: false };
+  }
+};
+
 /**
  * The auth -> DB sync for this request's session: the user row, edition
  * membership and policy, and the person's own organization when they have
@@ -143,36 +237,9 @@ export const syncSessionIdentity = async (
 
   const extra = _hooks.getSessionAttributes(request);
 
-  const existingUser = await db.user.findUnique({
-    where: { email: user.email },
-    select: { id: true, email: true, externalAuthId: true, name: true },
-  });
-
-  if (existingUser && existingUser.externalAuthId !== user.id) {
-    const decision = await _hooks.resolveIdentityConflict(existingUser, user);
-    if (decision === "reject") return { kind: "conflict" };
-  }
-
-  const dbUser = await db.user.upsert({
-    where: { email: user.email },
-    create: {
-      externalAuthId: user.id,
-      email: user.email,
-      name: user.name,
-      lastLoginAt: new Date(),
-      ...extra,
-    },
-    // The provider's name only fills a row that has none (one a directory
-    // made without a name). A name the person saved (`PATCH /v2/me`)
-    // survives every later sign-in.
-    update: {
-      externalAuthId: user.id,
-      ...(existingUser?.name ? {} : { name: user.name }),
-      lastLoginAt: new Date(),
-      ...extra,
-    },
-    select: { id: true, email: true, name: true },
-  });
+  const synced = await syncUserRow(user, extra);
+  if (synced === "conflict") return { kind: "conflict" };
+  const { dbUser, firstSignIn, madeRow } = synced;
 
   // The build's membership hook runs before the default
   // workspace resolution so a just-created membership's workspace is what
@@ -201,22 +268,23 @@ export const syncSessionIdentity = async (
   let bootstrappedOrg = false;
   if (
     !defaultWorkspace &&
-    _hooks.shouldBootstrapOrg(request, { isNewUser: !existingUser })
+    _hooks.shouldBootstrapOrg(request, { isNewUser: firstSignIn })
   ) {
     const result = await ensureUserOrganization(dbUser.id, dbUser.email);
     // The bootstrap can hand back a workspace that already existed,
-    // found by its creator. That one is checked like any other.
+    // found by its creator. That one is checked like any other. It hands
+    // back none for a person who joined an organization and made no vault.
     defaultWorkspace =
-      result.created || (await canUseVault(dbUser.id, result.workspace))
+      result.workspace &&
+      (result.created || (await canUseVault(dbUser.id, result.workspace)))
         ? result.workspace
         : null;
     bootstrappedOrg = result.created;
   }
 
-  // No user row existed for this email before the upsert → it was created
-  // by this request. Fires outside the bootstrap branch so a signup that
-  // skipped the bootstrap reaches the hook too.
-  if (!existingUser) {
+  // This request's write made the user row. Fires outside the bootstrap
+  // branch so a signup that skipped the bootstrap reaches the hook too.
+  if (madeRow) {
     _hooks.onUserCreated({ email: dbUser.email, name: dbUser.name }, extra, {
       bootstrappedOrg,
     });

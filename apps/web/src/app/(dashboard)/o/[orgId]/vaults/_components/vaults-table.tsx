@@ -45,7 +45,7 @@ const SKELETON_ROWS = [0, 1, 2, 3];
 /**
  * The vaults list. Its columns are what `GET /v2/vaults` returns: a name,
  * two counts and the day it was made. On a narrow screen the day and the
- * agent count give way, and the name, the item count and the menu stay.
+ * agent count give way, and the name, the service count and the menu stay.
  */
 export const VaultsTable = ({
   orgId,
@@ -67,8 +67,10 @@ export const VaultsTable = ({
         <TableHeader>
           <TableRow>
             <TableHead>Vault</TableHead>
-            <TableHead className="w-24">Items</TableHead>
-            <TableHead className="hidden w-24 sm:table-cell">Agents</TableHead>
+            <TableHead className="w-24">Services</TableHead>
+            <TableHead className="hidden w-28 sm:table-cell">
+              Live sessions
+            </TableHead>
             <TableHead className="hidden w-40 md:table-cell">Created</TableHead>
             <TableHead className="w-12">
               <span className="sr-only">Actions</span>
@@ -111,7 +113,6 @@ export const VaultsTable = ({
                         {/* Gives way on a phone, as an agent's tile. */}
                         <VaultTile
                           name={vault.name}
-                          personal={vault.personal}
                           logoUrl={vault.logoUrl}
                           size="row"
                           className="hidden sm:flex"
@@ -137,10 +138,10 @@ export const VaultsTable = ({
                       </div>
                     </TableCell>
                     <TableCell className="tabular-nums">
-                      {vault.itemCount}
+                      {vault.serviceCount}
                     </TableCell>
                     <TableCell className="hidden tabular-nums sm:table-cell">
-                      {vault.agentCount}
+                      {vault.sessionCount}
                     </TableCell>
                     <TableCell className="text-muted-foreground hidden md:table-cell">
                       <time dateTime={vault.createdAt}>
@@ -150,16 +151,14 @@ export const VaultsTable = ({
                     <TableCell className="py-1 text-right">
                       <VaultRowMenu
                         name={vault.name}
-                        onRename={
-                          vault.personal
-                            ? undefined
-                            : (opener) => onRename(vault, opener)
-                        }
-                        onDelete={
-                          vault.personal
-                            ? undefined
-                            : (opener) => onDelete(vault, opener)
-                        }
+                        // Only who manages the vault is offered these. With neither,
+                        // there is no menu.
+                        {...(vault.canManage && {
+                          onRename: (opener: HTMLElement | null) =>
+                            onRename(vault, opener),
+                          onDelete: (opener: HTMLElement | null) =>
+                            onDelete(vault, opener),
+                        })}
                       />
                     </TableCell>
                   </TableRow>

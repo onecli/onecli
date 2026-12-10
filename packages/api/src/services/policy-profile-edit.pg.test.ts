@@ -40,7 +40,6 @@ const ORGS = [ORG, OTHER];
 const VAULT = `${P}vault`;
 const VAULT_OTHER = `${P}vault-other`;
 const VAULTS = [VAULT, VAULT_OTHER];
-const AGENT = `${P}agent`;
 const OWNER = `${P}owner`;
 const HOST = "api.ppe.example";
 
@@ -53,8 +52,6 @@ const reset = async () => {
       OR: [{ workspaceId: { in: VAULTS } }, { organizationId: { in: ORGS } }],
     },
   });
-  await db.agentProfile.deleteMany({ where: { organizationId: { in: ORGS } } });
-  await db.agent.deleteMany({ where: { workspaceId: { in: VAULTS } } });
   await db.workspace.deleteMany({ where: { id: { in: VAULTS } } });
   await db.accessProfile.deleteMany({
     where: { organizationId: { in: ORGS } },
@@ -82,22 +79,20 @@ const profileOf = async (vaultId: string) =>
   (await db.accessProfileVault.findFirstOrThrow({ where: { vaultId } }))
     .profileId;
 
-/** The draft rule's identities as `agent|user|group|profile` keys, sorted. */
+/** The draft rule's identities as `user|group|profile` keys, sorted. */
 const identitiesOf = async (ruleId: string) =>
   (
     await db.policyRuleIdentity.findMany({
       where: { ruleId },
-      select: { agentId: true, userId: true, groupId: true, profileId: true },
+      select: { userId: true, groupId: true, profileId: true },
     })
   )
     .map((i) =>
       i.profileId
         ? `profile:${i.profileId}`
-        : i.agentId
-          ? `agent:${i.agentId}`
-          : i.userId
-            ? `user:${i.userId}`
-            : `group:${i.groupId}`,
+        : i.userId
+          ? `user:${i.userId}`
+          : `group:${i.groupId}`,
     )
     .sort();
 
@@ -123,9 +118,8 @@ const publishedIdentitiesOf = async (
 };
 
 /**
- * A custom block rule, then its agent identity replaced by the vault's
- * profile identity on the draft and published, as the vault move leaves a
- * rule that named a moved agent.
+ * A custom block rule that names the vault's profile, on the draft and
+ * published.
  */
 const ruleOnProfile = async (
   scope: { workspaceId: string } | { organizationId: string },
@@ -217,14 +211,6 @@ describe.skipIf(!PROOF_URL)(
           },
         });
       }
-      await db.agent.create({
-        data: {
-          id: AGENT,
-          workspaceId: VAULT,
-          name: AGENT,
-          identifier: AGENT,
-        },
-      });
     });
 
     const CONFLICT = "CONFLICT: Edit this rule in its vault.";
@@ -232,7 +218,7 @@ describe.skipIf(!PROOF_URL)(
     it("refuses an edit that sends identities, and changes no row", async () => {
       const rule = await ruleOnProfile(WS_SCOPE);
       const before = await snapshot();
-      for (const identities of [[], [{ type: "agent" as const, id: AGENT }]]) {
+      for (const identities of [[], [{ type: "user" as const, id: OWNER }]]) {
         expect(
           await codeOf(
             policy.updatePolicyRule(WS_SCOPE, rule.id, { identities }, OWNER),
@@ -304,8 +290,9 @@ describe.skipIf(!PROOF_URL)(
     });
 
     it("a rule with no profile identity is edited as before", async () => {
+      // An organization rule: a vault rule can name no one.
       const created = await policy.createPolicyRule(
-        WS_SCOPE,
+        ORG_SCOPE,
         {
           name: "block everyone",
           action: "block",
@@ -315,17 +302,17 @@ describe.skipIf(!PROOF_URL)(
         OWNER,
       );
       const updated = await policy.updatePolicyRule(
-        WS_SCOPE,
+        ORG_SCOPE,
         created.id,
-        { identities: [{ type: "agent", id: AGENT }] },
+        { identities: [{ type: "user", id: OWNER }] },
         OWNER,
       );
-      expect(updated.identities).toEqual([{ type: "agent", id: AGENT }]);
-      expect(await identitiesOf(created.id)).toEqual([`agent:${AGENT}`]);
-      // The rule now names an agent and no vault: its identities can still
+      expect(updated.identities).toEqual([{ type: "user", id: OWNER }]);
+      expect(await identitiesOf(created.id)).toEqual([`user:${OWNER}`]);
+      // The rule now names a person and no vault: its identities can still
       // be replaced. Only a vault's identity stops the edit.
       const cleared = await policy.updatePolicyRule(
-        WS_SCOPE,
+        ORG_SCOPE,
         created.id,
         { identities: [] },
         OWNER,
@@ -384,9 +371,9 @@ describe.skipIf(!PROOF_URL)(
       const created = await policy.createPolicyRule(
         WS_SCOPE,
         {
-          name: "block one agent",
+          name: "block on the vault",
           action: "block",
-          identities: [{ type: "agent", id: AGENT }],
+          identities: [],
           targets: [{ kind: "network", hostPattern: HOST }],
         },
         OWNER,
@@ -394,8 +381,8 @@ describe.skipIf(!PROOF_URL)(
       const profileId = await profileOf(VAULT);
       const gate = deferred();
       const locked = deferred();
-      // The other writer: it holds the vault's scope lock and turns the
-      // agent identity into the profile's, as the vault move does.
+      // The other writer: it holds the vault's scope lock and gives the
+      // rule the vault's profile identity.
       const mover = db.$transaction(async (tx) => {
         await policy.lockScope(tx, {
           scope: "workspace",

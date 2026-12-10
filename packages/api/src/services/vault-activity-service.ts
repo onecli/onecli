@@ -1,7 +1,8 @@
 import { db, Prisma } from "@onecli/db";
 import { getApp } from "../apps/registry";
 import { getUsageExtraCounts } from "../providers/hooks/usage-extra-counts";
-import { itemNamesIn } from "./item-service";
+import { serviceNamesIn, sharedServiceIdsOfVaults } from "./service-service";
+import { sessionNamesIn } from "./agent-session-live";
 import {
   assertVaultAccess,
   usableVaultsWhere,
@@ -41,7 +42,7 @@ export const resultOf = (decision: string | null): ActivityResult | null =>
 
 export interface ActivityFilters {
   vaultId?: string;
-  agentId?: string;
+  sessionId?: string;
   result?: ActivityResult;
   /** Both ends inclusive. */
   from?: Date;
@@ -52,9 +53,9 @@ export interface ActivityView {
   id: string;
   createdAt: Date;
   vaultId: string;
-  agentId: string;
-  /** `null` when the agent is gone. */
-  agentName: string | null;
+  sessionId: string;
+  /** `null` when the session is gone. */
+  sessionName: string | null;
   method: string;
   host: string;
   path: string;
@@ -62,10 +63,10 @@ export interface ActivityView {
   status: number;
   latencyMs: number;
   result: ActivityResult | null;
-  itemIds: string[];
-  /** The names of the row's items the caller can use now, in `itemIds`
-   *  order. An item they cannot use, or a deleted one, is left out. */
-  items: { id: string; name: string }[];
+  serviceIds: string[];
+  /** The names of the row's services the caller can use now, in `serviceIds`
+   *  order. A service they cannot use, or a deleted one, is left out. */
+  services: { id: string; name: string }[];
 }
 
 /**
@@ -99,7 +100,7 @@ export const activityWhere = (
   filters: Omit<ActivityFilters, "vaultId">,
 ): Prisma.RequestLogWhereInput => ({
   workspaceId: { in: [...vaultIds] },
-  ...(filters.agentId ? { agentId: filters.agentId } : {}),
+  ...(filters.sessionId ? { agentSessionId: filters.sessionId } : {}),
   ...(filters.result ? { decision: filters.result } : {}),
   ...(filters.from || filters.to
     ? {
@@ -115,7 +116,7 @@ const activitySelect = {
   id: true,
   createdAt: true,
   workspaceId: true,
-  agentId: true,
+  agentSessionId: true,
   method: true,
   host: true,
   path: true,
@@ -123,26 +124,8 @@ const activitySelect = {
   status: true,
   latencyMs: true,
   decision: true,
-  itemIds: true,
+  serviceIds: true,
 } satisfies Prisma.RequestLogSelect;
-
-/**
- * The names of the agents the log rows name, read only on the vaults the
- * rows were fenced to. An agent removed since, or one on a vault the
- * caller cannot use, has no name here.
- */
-const agentNamesIn = async (
-  vaultIds: readonly string[],
-  agentIds: Iterable<string>,
-): Promise<Map<string, string>> => {
-  const ids = [...new Set(agentIds)];
-  if (ids.length === 0) return new Map();
-  const agents = await db.agent.findMany({
-    where: { id: { in: ids }, workspaceId: { in: [...vaultIds] } },
-    select: { id: true, name: true },
-  });
-  return new Map(agents.map((agent) => [agent.id, agent.name]));
-};
 
 /**
  * One page of the request log, newest first. Asks for one row more than
@@ -161,21 +144,22 @@ export const listActivity = async (
     take: page.take,
     select: activitySelect,
   });
-  const nameOf = await agentNamesIn(
-    vaultIds,
-    rows.map((row) => row.agentId),
-  );
-  const itemNames = await itemNamesIn(
+  const nameOf = await sessionNamesIn(
     caller.organizationId,
     vaultIds,
-    rows.flatMap((row) => row.itemIds),
+    rows.map((row) => row.agentSessionId),
+  );
+  const serviceNames = await serviceNamesIn(
+    caller.organizationId,
+    vaultIds,
+    rows.flatMap((row) => row.serviceIds),
   );
   return rows.map((row) => ({
     id: row.id,
     createdAt: row.createdAt,
     vaultId: row.workspaceId,
-    agentId: row.agentId,
-    agentName: nameOf.get(row.agentId) ?? null,
+    sessionId: row.agentSessionId,
+    sessionName: nameOf.get(row.agentSessionId) ?? null,
     method: row.method,
     host: row.host,
     path: row.path,
@@ -183,9 +167,9 @@ export const listActivity = async (
     status: row.status,
     latencyMs: row.latencyMs,
     result: resultOf(row.decision),
-    itemIds: row.itemIds,
-    items: row.itemIds.flatMap((id) => {
-      const name = itemNames.get(id);
+    serviceIds: row.serviceIds,
+    services: row.serviceIds.flatMap((id) => {
+      const name = serviceNames.get(id);
       return name === undefined ? [] : [{ id, name }];
     }),
   }));
@@ -197,7 +181,7 @@ export type UsageDays = (typeof USAGE_DAYS)[number];
 
 export interface UsageFilters {
   vaultId?: string;
-  agentId?: string;
+  sessionId?: string;
 }
 
 export interface UsageView {
@@ -206,11 +190,14 @@ export interface UsageView {
   /** One entry per day counted, oldest first, a day with none included. */
   byDay: UsageDay[];
   byVault: { vaultId: string; count: number }[];
-  /** `agentName` is `null` when the agent is gone, as on a log row. */
-  byAgent: { agentId: string; agentName: string | null; count: number }[];
+  /**
+   * The busiest sessions of the span, at most `USAGE_TOP_SESSIONS`, busiest
+   * first. `sessionName` is `null` when the session is gone, as on a log row.
+   */
+  bySession: { sessionId: string; sessionName: string | null; count: number }[];
   byResult: { result: ActivityResult | null; count: number }[];
-  /** Today's most used items, at most `USAGE_TOP_ITEMS`. */
-  byItem: UsageItem[];
+  /** Today's most used services, at most `USAGE_TOP_SERVICES`. */
+  byService: UsageService[];
   /** What the build adds. Empty when it adds nothing. */
   extra: Record<string, number>;
 }
@@ -232,14 +219,17 @@ export interface UsageDay {
   byResult: UsageDayResults;
 }
 
-export interface UsageItem {
-  itemId: string;
+export interface UsageService {
+  serviceId: string;
   name: string;
   count: number;
 }
 
-/** How many items `byItem` names. */
-export const USAGE_TOP_ITEMS = 5;
+/** How many services `byService` names. */
+export const USAGE_TOP_SERVICES = 5;
+
+/** How many sessions `bySession` names. */
+export const USAGE_TOP_SESSIONS = 50;
 
 const emptyDay = (date: string): UsageDay => ({
   date,
@@ -259,20 +249,30 @@ const dayBucket = (
 const dayStart = (date: string) => `${date}T00:00:00.000`;
 
 /**
- * Today's most used items: each request counts once for every item it
- * used. Only items the caller can use now are named: a live key or app
- * whose vault is one of `vaultIds`. A moved item counts only inside the
- * vault it is in now, and a deleted one drops out.
+ * Today's most used services: each request counts once for every service it
+ * used. Only services the caller can use now are named: a live key or app
+ * whose vault is one of `vaultIds`, or an organization service shared with
+ * one of them. A moved service counts only inside the vault it is in now, and
+ * a deleted one drops out.
  */
-const topItems = async (
+const topServices = async (
+  organizationId: string,
   vaultIds: readonly string[],
   today: string,
-  agentId: string | undefined,
-): Promise<UsageItem[]> => {
+  sessionId: string | undefined,
+): Promise<UsageService[]> => {
   const vaults = Prisma.join([...vaultIds]);
+  const linked = await sharedServiceIdsOfVaults(organizationId, vaultIds);
+  // The organization's row, in no vault, and one of the linked ids.
+  const sharedIn = (alias: Prisma.Sql, ids: string[]) =>
+    ids.length === 0
+      ? Prisma.sql`FALSE`
+      : Prisma.sql`(${alias}.scope = 'organization' AND ${alias}.vault_id IS NULL
+          AND ${alias}.organization_id = ${organizationId}
+          AND ${alias}.id IN (${Prisma.join(ids)}))`;
   const rows = await db.$queryRaw<
     {
-      item_id: string;
+      service_id: string;
       count: bigint;
       secret_name: string | null;
       app_label: string | null;
@@ -280,39 +280,41 @@ const topItems = async (
     }[]
   >(Prisma.sql`
     WITH used AS (
-      SELECT unnest(item_ids) AS item_id
+      SELECT unnest(service_ids) AS service_id
       FROM request_logs
       WHERE vault_id IN (${vaults})
         AND created_at >= ${dayStart(today)}::timestamp
-        ${agentId ? Prisma.sql`AND agent_id = ${agentId}` : Prisma.empty}
+        ${sessionId ? Prisma.sql`AND agent_session_id = ${sessionId}` : Prisma.empty}
     ),
     counted AS (
-      SELECT item_id, count(*) AS count FROM used GROUP BY item_id
+      SELECT service_id, count(*) AS count FROM used GROUP BY service_id
     )
-    SELECT c.item_id, c.count,
+    SELECT c.service_id, c.count,
            s.name AS secret_name, a.label AS app_label, a.provider AS app_provider
     FROM counted c
     LEFT JOIN secrets s
-      ON s.id = c.item_id AND s.deleted_at IS NULL AND s.scope = 'workspace'
-     AND s.vault_id IN (${vaults})
+      ON s.id = c.service_id AND s.deleted_at IS NULL
+     AND ((s.scope = 'workspace' AND s.vault_id IN (${vaults}))
+       OR ${sharedIn(Prisma.raw("s"), linked.secretIds)})
     LEFT JOIN app_connections a
-      ON a.id = c.item_id AND a.deleted_at IS NULL AND a.scope = 'workspace'
-     AND a.vault_id IN (${vaults})
+      ON a.id = c.service_id AND a.deleted_at IS NULL
+     AND ((a.scope = 'workspace' AND a.vault_id IN (${vaults}))
+       OR ${sharedIn(Prisma.raw("a"), linked.connectionIds)})
     WHERE s.id IS NOT NULL OR a.id IS NOT NULL
   `);
   return byCountThenName(
     rows.map((row) => ({
-      itemId: row.item_id,
+      serviceId: row.service_id,
       count: Number(row.count),
       name:
         row.secret_name ??
         row.app_label ??
         (row.app_provider
           ? (getApp(row.app_provider)?.name ?? row.app_provider)
-          : row.item_id),
+          : row.service_id),
     })),
     (row) => row.name,
-  ).slice(0, USAGE_TOP_ITEMS);
+  ).slice(0, USAGE_TOP_SERVICES);
 };
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -339,7 +341,7 @@ const byCountThenName = <T extends { count: number }>(
 
 /**
  * Counts of the request log over the last `days` days, today included, by
- * day, vault, agent and result. The same fence as the log read: the ids of
+ * day, vault, agent session and result. The same fence as the log read: the ids of
  * the vaults the caller can use are in every query here.
  */
 export const readUsage = async (
@@ -357,19 +359,19 @@ export const readUsage = async (
       total: 0,
       byDay: dates.map(emptyDay),
       byVault: [],
-      byAgent: [],
+      bySession: [],
       byResult: [],
-      byItem: [],
+      byService: [],
       extra: {},
     };
   }
   const where = activityWhere(vaultIds, {
-    agentId: filters.agentId,
+    sessionId: filters.sessionId,
     from: since,
   });
   // The last of `dates`: the same UTC day boundary as `byDay`.
   const today = dates.at(-1) ?? new Date(now).toISOString().slice(0, 10);
-  const [perDay, perVault, perAgent, perResult, byItem, extra] =
+  const [perDay, perVault, perSession, perResult, byService, extra] =
     await Promise.all([
       // Prisma cannot group by a day, so this one is SQL. Every value is
       // bound: the vault ids are the fenced ones, never text from the caller.
@@ -383,7 +385,7 @@ export const readUsage = async (
       FROM request_logs
       WHERE vault_id IN (${Prisma.join(vaultIds)})
         AND created_at >= ${since.toISOString().slice(0, 23)}::timestamp
-        ${filters.agentId ? Prisma.sql`AND agent_id = ${filters.agentId}` : Prisma.empty}
+        ${filters.sessionId ? Prisma.sql`AND agent_session_id = ${filters.sessionId}` : Prisma.empty}
       GROUP BY 1, 2
     `),
       db.requestLog.groupBy({
@@ -391,17 +393,29 @@ export const readUsage = async (
         where,
         _count: { _all: true },
       }),
-      db.requestLog.groupBy({ by: ["agentId"], where, _count: { _all: true } }),
+      // Cut and ordered in the database. Every `onecli run` and every
+      // sandbox is a session, so a busy organization has thousands in a
+      // span: the answer holds the busiest, ties by id so it is stable.
+      db.requestLog.groupBy({
+        by: ["agentSessionId"],
+        where,
+        orderBy: [
+          { _count: { agentSessionId: "desc" } },
+          { agentSessionId: "asc" },
+        ],
+        take: USAGE_TOP_SESSIONS,
+        _count: { _all: true },
+      }),
       db.requestLog.groupBy({
         by: ["decision"],
         where,
         _count: { _all: true },
       }),
-      topItems(vaultIds, today, filters.agentId),
+      topServices(caller.organizationId, vaultIds, today, filters.sessionId),
       getUsageExtraCounts()({
         organizationId: caller.organizationId,
         vaultIds,
-        agentId: filters.agentId,
+        sessionId: filters.sessionId,
         since,
       }),
     ]);
@@ -424,28 +438,27 @@ export const readUsage = async (
     vaultId: row.workspaceId,
     count: row._count._all,
   }));
-  const agentNameOf = await agentNamesIn(
+  const sessionNameOf = await sessionNamesIn(
+    caller.organizationId,
     vaultIds,
-    perAgent.map((row) => row.agentId),
+    perSession.map((row) => row.agentSessionId),
   );
   return {
     days,
     total: byVault.reduce((sum, row) => sum + row.count, 0),
     byDay: dates.map((date) => dayOf.get(date) ?? emptyDay(date)),
     byVault: byCountThenName(byVault, (row) => row.vaultId),
-    byAgent: byCountThenName(
-      perAgent.map((row) => ({
-        agentId: row.agentId,
-        agentName: agentNameOf.get(row.agentId) ?? null,
-        count: row._count._all,
-      })),
-      (row) => row.agentId,
-    ),
+    // In the database's order: busiest first, ties by id.
+    bySession: perSession.map((row) => ({
+      sessionId: row.agentSessionId,
+      sessionName: sessionNameOf.get(row.agentSessionId) ?? null,
+      count: row._count._all,
+    })),
     byResult: byCountThenName(
       [...results].map(([result, count]) => ({ result, count })),
       (row) => row.result ?? "",
     ),
-    byItem,
+    byService,
     extra,
   };
 };

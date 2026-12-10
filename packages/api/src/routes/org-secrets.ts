@@ -1,3 +1,4 @@
+import { noRequestsClosedYet } from "../services/access-request-expiry";
 import { Hono } from "hono";
 import type { ApiEnv } from "../types";
 import { auth } from "../middleware/auth";
@@ -13,7 +14,7 @@ import { createSecretSchema, updateSecretSchema } from "../validations/secret";
 import {
   withAudit,
   AUDIT_ACTIONS,
-  AUDIT_SERVICES,
+  AUDIT_RESOURCES,
   AUDIT_SOURCE,
 } from "../services/audit-service";
 
@@ -54,7 +55,7 @@ export const orgSecretRoutes = () => {
         userId: authCtx.userId,
         userEmail: authCtx.userEmail,
         action: AUDIT_ACTIONS.CREATE,
-        service: AUDIT_SERVICES.SECRET,
+        resource: AUDIT_RESOURCES.SECRET,
         source: AUDIT_SOURCE.API,
         metadata: {
           secretId: s.id,
@@ -94,7 +95,7 @@ export const orgSecretRoutes = () => {
         action: isRotation(parsed.data)
           ? AUDIT_ACTIONS.ROTATE
           : AUDIT_ACTIONS.UPDATE,
-        service: AUDIT_SERVICES.SECRET,
+        resource: AUDIT_RESOURCES.SECRET,
         source: AUDIT_SOURCE.API,
         metadata: {
           secretId,
@@ -112,16 +113,26 @@ export const orgSecretRoutes = () => {
   app.delete("/:secretId", admin, async (c) => {
     const authCtx = c.get("auth");
     const secretId = c.req.param("secretId");
+    const closed = noRequestsClosedYet();
     await withAudit(
-      () => deleteSecret({ organizationId: authCtx.organizationId }, secretId),
+      () =>
+        deleteSecret(
+          { organizationId: authCtx.organizationId },
+          secretId,
+          closed,
+        ),
       () => ({
         organizationId: authCtx.organizationId,
         userId: authCtx.userId,
         userEmail: authCtx.userEmail,
         action: AUDIT_ACTIONS.DELETE,
-        service: AUDIT_SERVICES.SECRET,
+        resource: AUDIT_RESOURCES.SECRET,
         source: AUDIT_SOURCE.API,
-        metadata: { secretId, scope: "organization" },
+        metadata: {
+          secretId,
+          scope: "organization",
+          closedRequests: closed.count,
+        },
       }),
     );
     return c.body(null, 204);

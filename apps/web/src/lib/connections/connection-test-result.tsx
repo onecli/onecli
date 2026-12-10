@@ -2,7 +2,7 @@ import { CircleCheck } from "lucide-react";
 import type { ConnectionTestResponse } from "@/lib/api/connection-test";
 import { ConnectionTestError } from "@/lib/api/connection-test-error";
 import { emphasizeOptions } from "./emphasize-option";
-import { SuperuserNotice } from "@/app/(dashboard)/w/[workspaceId]/connections/_components/superuser-notice";
+import { SuperuserNotice } from "./superuser-notice";
 
 /** PostgreSQL's own guide: `ssl = on` plus a certificate and key. A
  *  self-signed certificate is enough under Encrypt only. */

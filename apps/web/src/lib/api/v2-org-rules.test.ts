@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { everyCallInSpec } from "./spec-for-tests";
 
 const apiFetch = vi.hoisted(() =>
   vi.fn<(path: string, init?: RequestInit) => Promise<Response>>(),
@@ -6,7 +7,6 @@ const apiFetch = vi.hoisted(() =>
 vi.mock("@/lib/api-fetch", () => ({
   apiFetch,
   getOrganizationId: () => "org-1",
-  getWorkspaceId: () => null,
 }));
 
 const {
@@ -14,7 +14,6 @@ const {
   list,
   orgRuleKeys: orgRuleKeysFor,
   remove,
-  ruleVaults,
   update,
 } = await import("./v2-org-rules");
 const { V2ApiError } = await import("./v2-client");
@@ -60,6 +59,8 @@ const call = (n = 0) => {
 };
 
 afterEach(() => {
+  // Every call a case made is one the spec has, under the spec's names.
+  everyCallInSpec(apiFetch.mock.calls);
   apiFetch.mockReset();
 });
 
@@ -139,22 +140,5 @@ describe("/v2 organization rules client", () => {
     expect(orgRuleKeys.list().slice(0, orgRuleKeys.root().length)).toEqual([
       ...orgRuleKeys.root(),
     ]);
-    expect(
-      orgRuleKeys.ruleVaults().slice(0, orgRuleKeys.root().length),
-    ).toEqual([...orgRuleKeys.root()]);
-  });
-
-  it("asks for the vaults a rule may name without the personal vault, by name only", async () => {
-    apiFetch.mockResolvedValue(
-      json({
-        data: [{ id: "v1", name: "Prod", slug: "prod", personal: false }],
-        nextCursor: null,
-      }),
-    );
-    expect(await ruleVaults()).toEqual([{ id: "v1", name: "Prod" }]);
-    const url = new URL(call().path ?? "", "http://x");
-    expect(url.pathname).toBe("/v2/vaults");
-    expect(url.searchParams.get("personal")).toBe("false");
-    expect(url.searchParams.get("limit")).toBe("100");
   });
 });

@@ -11,6 +11,23 @@ const nav = vi.hoisted(() => ({
 vi.mock("next/navigation", () => ({
   usePathname: () => nav.pathname,
 }));
+// Which pages a plan feature decides, as a build with plans would say, and
+// the lock as the organization layout's gate would answer it. Made-up names:
+// this also runs in the open-source build, which has no plans of its own.
+vi.mock("@private/plans", () => ({
+  settingsPageFeatures: {
+    "settings/groups": ["feature-g"],
+    "settings/sign-in": ["feature-a", "feature-b"],
+  },
+}));
+const gate = vi.hoisted(() => ({ locked: [] as string[] }));
+vi.mock("@/lib/feature-gate", () => ({
+  useFeatureGate: () => ({
+    isLocked: (feature: string) => gate.locked.includes(feature),
+    guard: () => false,
+    words: { tab: "locked-word" },
+  }),
+}));
 
 import { SETTINGS_PAGES } from "./settings-pages";
 import { SettingsTabs, settingsTabFrom } from "./settings-tabs";
@@ -29,6 +46,7 @@ const TABS = join(
 afterEach(() => {
   cleanup();
   nav.pathname = "/o/o1/settings/general";
+  gate.locked = [];
 });
 
 describe("the settings pages", () => {
@@ -50,11 +68,11 @@ describe("the settings pages", () => {
   });
 
   // Team is the sidebar's own row, not a tab.
-  it("are General, Groups, Shared items, App config, Rules, API keys, Sign-in, with no counts", () => {
+  it("are General, Groups, Shared services, App config, Rules, API keys, Sign-in", () => {
     expect(SETTINGS_PAGES.map((entry) => entry.title)).toEqual([
       "General",
       "Groups",
-      "Shared items",
+      "Shared services",
       "App config",
       "Rules",
       "API keys",
@@ -71,8 +89,8 @@ describe("which tab the pathname selects", () => {
     expect(settingsTabFrom("o1", "/o/o1/settings/apps/github")).toBe(
       "settings/apps",
     );
-    expect(settingsTabFrom("o1", "/o/o1/settings/shared-items/s1")).toBe(
-      "settings/shared-items",
+    expect(settingsTabFrom("o1", "/o/o1/settings/shared-services/s1")).toBe(
+      "settings/shared-services",
     );
   });
 
@@ -109,5 +127,32 @@ describe("the settings bar", () => {
       "href",
       "/o/o1/settings/rules",
     );
+  });
+
+  it("locks the tab of a page whose feature is locked, and still links it", () => {
+    gate.locked = ["feature-g"];
+    render(<SettingsTabs orgId="o1" />);
+    const groups = screen.getByRole("link", {
+      name: "Groups, locked-word",
+    });
+    expect(groups).toHaveAttribute("href", "/o/o1/settings/groups");
+    expect(screen.getByRole("link", { name: "Sign-in" })).toBeInTheDocument();
+  });
+
+  it("locks Sign-in only when both of its parts are locked", () => {
+    gate.locked = ["feature-a"];
+    render(<SettingsTabs orgId="o1" />);
+    expect(screen.getByRole("link", { name: "Sign-in" })).toBeInTheDocument();
+    cleanup();
+    gate.locked = ["feature-a", "feature-b"];
+    render(<SettingsTabs orgId="o1" />);
+    expect(
+      screen.getByRole("link", { name: "Sign-in, locked-word" }),
+    ).toBeInTheDocument();
+  });
+
+  it("locks nothing while every feature is open", () => {
+    render(<SettingsTabs orgId="o1" />);
+    expect(screen.queryByText(/locked-word/)).toBeNull();
   });
 });

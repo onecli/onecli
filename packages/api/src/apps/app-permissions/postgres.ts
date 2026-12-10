@@ -19,11 +19,10 @@ const HOST = "*.postgres.onecli.invalid";
 export const postgresPermissions: AppPermissionDefinition = {
   provider: "postgres",
   // The front door judges every statement as exactly one of the three
-  // requests below, so nothing outside them exists to allow: the catalog is
-  // the whole boundary, and anything else is refused rather than held.
+  // requests below (one it does not know counts as a schema change), so
+  // the service's own level never decides a statement. Both are marks: no
+  // code reads them to refuse or to hide anything.
   unlisted: "block",
-  // ...and so the dialog shows no "Not listed above" rows: they could never
-  // match a statement.
   exhaustive: true,
   groups: [
     {

@@ -22,7 +22,13 @@
  */
 import { db, Prisma } from "@onecli/db";
 import { pathToFileURL } from "node:url";
-import { setConnectionGrant } from "../services/grants-service";
+import { catalogBlocksUnlisted } from "../apps/app-permissions/validate";
+import {
+  toolClassesOf,
+  withVaultPolicyTx,
+  writeServicePermissionsInTx,
+} from "../services/permission-service";
+import type { PermissionLevel } from "../services/permission-service";
 import { vaultAccessProfileCreate } from "../services/access-profile-service";
 import { initPolicyValidator, initRuleActionGate } from "../providers";
 
@@ -40,9 +46,8 @@ export const FIXTURE = {
   org: `${P}org`,
   workspace: `${P}ws`,
   workspaceFence: `${P}ws-b`,
-  agent: `${P}agent`,
-  // The vault's access profile: the agent is on it, and the grants below
-  // become the vault's permissions naming it.
+  // The vault's access profile: the permissions below name it, and every
+  // agent session on the vault is matched through it.
   profile: `${P}profile`,
   secretOpenai: `${P}sec-openai`,
   // An API-KEY-mode OpenAI secret: the host expansion is OAuth-only (#490), so
@@ -54,11 +59,11 @@ export const FIXTURE = {
   // decision semantics are indistinguishable — the sibling makes the pg
   // differential falsifiable (block binds to connGithub, not connGithub2).
   connGithub2: `${P}conn-github2`,
-  // A calendar connection whose GRANT STACK is authored by the REAL grants
+  // A calendar connection whose PERMISSIONS are written by the REAL permission
   // compiler below — the enforce test then proves the gateway enforces genuine
   // service output, not hand-mirrored rows.
   connGcal: `${P}conn-gcal`,
-  // A THIRD github connection carrying the GraphQL-discrimination grant stack
+  // A THIRD github connection carrying the GraphQL-discrimination permissions
   // (queries allowed, mutations in the blocked complement) - separate from
   // connGithub/connGithub2 so the per-connection differential above stays
   // undisturbed. The enforce test decides real bodies against it.
@@ -72,9 +77,45 @@ const reset = async (): Promise<void> => {
   await db.policyRuleV2.deleteMany({ where: { id: { startsWith: P } } });
   await db.appConnection.deleteMany({ where: { id: { startsWith: P } } });
   await db.secret.deleteMany({ where: { id: { startsWith: P } } });
-  await db.agent.deleteMany({ where: { id: { startsWith: P } } });
   await db.workspace.deleteMany({ where: { id: { startsWith: P } } });
   await db.organization.deleteMany({ where: { id: { startsWith: P } } });
+};
+
+/**
+ * One app service's permissions on the vault under test, through the real
+ * writer: the named tools at their level, every other tool of the catalog
+ * at never, and a request no tool describes at the level this seed picks
+ * for it: never for a catalog marked `unlisted: "block"` (AWS), else ask.
+ * That is the seed's choice for its tests, not a rule of the product: the
+ * permission write takes any level there.
+ */
+const setPermissions = async (
+  connectionId: string,
+  provider: string,
+  levels: { allow: string[]; ask: string[] },
+): Promise<void> => {
+  const base: PermissionLevel = catalogBlocksUnlisted(provider)
+    ? "never"
+    : "ask";
+  const tools = [...toolClassesOf(provider).keys()].flatMap((tool) => {
+    const level: PermissionLevel = levels.allow.includes(tool)
+      ? "allow"
+      : levels.ask.includes(tool)
+        ? "ask"
+        : "never";
+    // A tool at the base level needs no row of its own.
+    return level === base ? [] : [{ tool, level }];
+  });
+  await withVaultPolicyTx(FIXTURE.workspace, null, (tx) =>
+    writeServicePermissionsInTx(
+      tx,
+      FIXTURE.org,
+      FIXTURE.workspace,
+      { table: "connection", id: connectionId, provider },
+      { service: base, tools },
+      null,
+    ),
+  );
 };
 
 const seed = async (): Promise<void> => {
@@ -111,24 +152,6 @@ const seed = async (): Promise<void> => {
       name: FIXTURE.workspaceFence,
       organizationId: FIXTURE.org,
       accessProfile: vaultAccessProfileCreate(FIXTURE.org),
-    },
-  });
-
-  // An agent on the vault's profile, as every agent is. The in-crate test
-  // doesn't authenticate, but keep the graph real.
-  await db.agent.create({
-    data: {
-      id: FIXTURE.agent,
-      workspaceId: FIXTURE.workspace,
-      name: "gwenf-agent",
-      identifier: "gwenf-agent",
-    },
-  });
-  await db.agentProfile.create({
-    data: {
-      agentId: FIXTURE.agent,
-      profileId: FIXTURE.profile,
-      organizationId: FIXTURE.org,
     },
   });
 
@@ -204,7 +227,7 @@ const seed = async (): Promise<void> => {
   });
 
   // Workspace-scope rules, first-match by priority — seeded as DRAFTS (gen 0);
-  // the grants-compiler call below publishes the whole draft into generation 1
+  // the permission write below publishes the whole draft into generation 1
   // (its atomic write+publish), so the published set is genuine service output
   // rather than hand-written published rows. Each rule carries its target(s)
   // as a nested create. Empty targets on the terminal Default Rule = "any
@@ -274,20 +297,18 @@ const seed = async (): Promise<void> => {
   );
   await rule("rule-default", 100, "allow", true, []);
 
-  // The calendar grant stack — authored by the REAL compiler (allow
-  // list_events, ask create_event; delete_event lands in the blocked
-  // complement, uncatalogued requests on the approval terminal). Its atomic
-  // publish snapshots the ENTIRE draft above into generation 1, so the active
-  // published set is exactly what the service produces in production.
-  await setConnectionGrant(
-    { workspaceId: FIXTURE.workspace, organizationId: FIXTURE.org },
-    FIXTURE.agent,
-    FIXTURE.connGcal,
-    { access: "custom", allow: ["list_events"], ask: ["create_event"] },
-    null,
-  );
+  // The calendar permissions, written by the REAL permission service (allow
+  // list_events, ask create_event. delete_event and every other tool are
+  // never, and a request no tool describes takes the app's own level for
+  // those). Its publish snapshots the ENTIRE draft above into generation 1,
+  // so the active published set is exactly what the service produces in
+  // production.
+  await setPermissions(FIXTURE.connGcal, "google-calendar", {
+    allow: ["list_events"],
+    ask: ["create_event"],
+  });
 
-  // The GraphQL-discrimination grant stack - the Manage-permissions scenario
+  // The GraphQL-discrimination permissions - the Manage-permissions scenario
   // the classifier exists for, authored by the REAL service: GraphQL queries
   // (and search) allowed; graphql_mutation, create_pull, and every other
   // github tool land in the blocked complement. The enforce test then decides
@@ -296,13 +317,10 @@ const seed = async (): Promise<void> => {
   // tool's path covers it: the vault's permission rows go in catalog order,
   // so a narrow tool under a broader blocked one (`list_pulls` under
   // `get_repo`) is decided by the broader one.
-  await setConnectionGrant(
-    { workspaceId: FIXTURE.workspace, organizationId: FIXTURE.org },
-    FIXTURE.agent,
-    FIXTURE.connGhGraphql,
-    { access: "custom", allow: ["graphql_query", "search"], ask: [] },
-    null,
-  );
+  await setPermissions(FIXTURE.connGhGraphql, "github", {
+    allow: ["graphql_query", "search"],
+    ask: [],
+  });
 
   // The FENCE workspace gets its OWN distinct rule (a block on a host ws-A never
   // mentions), so the cross-workspace isolation test depends on a POPULATED second

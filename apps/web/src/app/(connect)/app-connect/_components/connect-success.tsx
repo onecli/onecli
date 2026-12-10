@@ -9,10 +9,9 @@ interface ConnectSuccessProps {
   appName: string;
   appIcon: string;
   provider: string;
-  agentName?: string;
   /** The freshly-CREATED connection. It rides the parent notification so the
    * dashboard can take exactly this account on: a vault's agent access, or
-   * a shared item's vaults. Choosing happens there, in a full-width dialog,
+   * a shared service's vaults. Choosing happens there, in a full-width dialog,
    * not in this 520px popup. A reconnect or a re-added account never
    * carries it. */
   connectedId?: string;
@@ -29,7 +28,6 @@ interface ConnectSuccessProps {
 export const ConnectSuccess = ({
   appName,
   provider,
-  agentName,
   connectedId,
   missingPermissions = [],
   onRetry,
@@ -102,20 +100,9 @@ export const ConnectSuccess = ({
   return (
     <div className="flex flex-col items-center gap-2 py-4">
       <p className="text-sm font-medium">{appName} connected successfully</p>
-      {agentName ? (
-        <div className="text-muted-foreground text-center text-xs leading-relaxed">
-          <p className="line-clamp-1">
-            Go back to {agentName}. It will retry automatically.
-          </p>
-          <p className="text-muted-foreground/60">
-            {ending ?? `Closing in ${countdown}s`}
-          </p>
-        </div>
-      ) : (
-        <p className="text-muted-foreground text-xs">
-          {ending ?? `This window will close in ${countdown}s`}
-        </p>
-      )}
+      <p className="text-muted-foreground text-xs">
+        {ending ?? `This window will close in ${countdown}s`}
+      </p>
     </div>
   );
 };

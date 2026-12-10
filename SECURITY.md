@@ -27,7 +27,7 @@ credentials and injects them into outbound requests on a user's behalf. We are
 especially interested in reports concerning:
 
 - Credential disclosure, whether in logs, error responses, or across tenants
-- Cross-organization or cross-workspace data access
+- Cross-organization or cross-vault data access
 - Policy engine bypass, where a request reaches a destination a rule should have denied
 - Authentication and session handling on the CLI login and API-key flows
 - Privilege escalation within an organization's role model

@@ -8,8 +8,6 @@ import { CredentialsFlow, type CredentialsFlowProps } from "./credentials-flow";
 
 vi.mock("@/lib/api-fetch", () => ({
   apiFetch: vi.fn(),
-  getWorkspaceId: () => undefined,
-  getOrganizationId: () => undefined,
 }));
 
 beforeEach(() => vi.clearAllMocks());
@@ -31,13 +29,13 @@ const fields = [
   },
 ];
 
-/** Renders the form for Navan's two fields in workspace "w"; a test passes
+/** Renders the form for Navan's two fields in vault "w"; a test passes
  *  only the props it is about. */
 const renderFlow = (props: Partial<CredentialsFlowProps> = {}) =>
   render(
     <QueryClientProvider client={new QueryClient()}>
       <CredentialsFlow
-        workspaceId="w"
+        vaultId="w"
         app={app}
         fields={fields}
         onSuccess={() => {}}
@@ -131,14 +129,14 @@ describe("credential control accessibility", () => {
 });
 
 describe("ordinary credentials ambient scope", () => {
-  it("saves without an explicit workspace using the existing API ambient/default scope", async () => {
+  it("saves without an explicit vault using the existing API ambient/default scope", async () => {
     const { apiFetch } = await import("@/lib/api-fetch");
     const fetchMock = vi.mocked(apiFetch);
     fetchMock.mockResolvedValue(
       new Response(JSON.stringify({ success: true, connectionId: "ordinary" })),
     );
     const onSuccess = vi.fn();
-    renderFlow({ onSuccess, workspaceId: undefined });
+    renderFlow({ onSuccess, vaultId: undefined });
     fireEvent.change(screen.getByLabelText(/Client ID/), {
       target: { value: "client" },
     });
@@ -306,39 +304,10 @@ describe("CredentialsFlow option fields", () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalled());
     const body = JSON.parse(
       String((fetchMock.mock.calls[0]?.[1] as RequestInit).body),
-    ) as { fields: Record<string, string>; agentId?: string };
+    ) as { fields: Record<string, string>; sessionId?: string };
     expect(body.fields).toEqual({ apiKey: "pd-key", region: "us" });
-    // A workspace connect names no agent: the account lands on for none.
-    expect(body).not.toHaveProperty("agentId");
-  });
-
-  it("sends the connecting agent, so the account lands on for it", async () => {
-    const { apiFetch } = await import("@/lib/api-fetch");
-    const fetchMock = vi.mocked(apiFetch);
-    fetchMock.mockClear();
-    fetchMock.mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          success: true,
-          connectionId: "c1",
-          connection: { id: "c1", label: null },
-        }),
-        { status: 200 },
-      ),
-    );
-    renderFlow({
-      app: { ...app, name: "PagerDuty", connectionType: "api_key" },
-      fields: regionFields,
-      agentId: "agent-7",
-    });
-    const key = document.getElementById("connect-apiKey") as HTMLInputElement;
-    fireEvent.change(key, { target: { value: "pd-key" } });
-    fireEvent.click(screen.getByRole("button", { name: "Connect PagerDuty" }));
-    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
-    const body = JSON.parse(
-      String((fetchMock.mock.calls[0]?.[1] as RequestInit).body),
-    ) as { agentId?: string };
-    expect(body.agentId).toBe("agent-7");
+    // A connect is for a vault or the organization, never for one session.
+    expect(body).not.toHaveProperty("sessionId");
   });
 });
 

@@ -15,7 +15,6 @@ path = "src/main.rs"
 approval = { path = "../approval" }
 ca = { path = "../ca" }
 cache = { path = "../cache" }
-common = { path = "../common" }
 context = { path = "../context" }
 crypto = { path = "../crypto" }
 db = { path = "../db" }
@@ -35,11 +34,10 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
-# The rustls CryptoProvider install (main), the healthcheck self-probe
-# (reqwest), and DB_* URL assembly (percent-encoding).
+# The healthcheck self-probe (reqwest) and DB_* URL assembly
+# (percent-encoding).
 percent-encoding = { workspace = true }
 reqwest = { workspace = true }
-rustls = { workspace = true }
 
 # Turning core dumps off at start (`no_core_dumps`).
 [target.'cfg(unix)'.dependencies]

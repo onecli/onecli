@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  * page (`@private/post-auth-handoff`, mocked here;
  * `private/post-auth-handoff.test.ts` pins its slots) picks the sync and
  * resumes after it. Everyone else lands on the first-run steps or their
- * workspace.
+ * vault.
  */
 
 const auth = {
@@ -32,8 +32,8 @@ vi.mock("@/lib/api-fetch", () => ({
   apiFetch: (...args: unknown[]) => apiFetch(...args),
 }));
 
-// The landing lookup: where the session's workspace opens (its first
-// agent). `landing.test.ts` pins the lookup and its fallbacks.
+// The landing lookup: where the session's vault opens. `landing.test.ts`
+// pins the lookup and its fallbacks.
 const postAuthLanding = vi.fn();
 vi.mock("@/lib/auth/post-auth-landing", () => ({
   postAuthLanding: (...args: unknown[]) => postAuthLanding(...args),
@@ -69,7 +69,7 @@ beforeEach(() => {
   postAuthLanding
     .mockReset()
     .mockImplementation(
-      async (ws?: string) => `/w/${ws}/agents/first/connections`,
+      async (session: { workspaceId?: string }) => `/v/${session.workspaceId}`,
     );
   assign.mockReset();
   clearHandoff.mockReset();
@@ -183,16 +183,18 @@ describe("usePostAuthRedirect: a parked hand-off", () => {
     });
   });
 
-  it("a plain sign-in with nothing parked lands straight on the workspace's first agent", async () => {
+  it("a plain sign-in with nothing parked lands straight on the session's vault", async () => {
     apiFetch.mockResolvedValue(response(true, 200, { workspaceId: "ws-1" }));
 
     renderHook(() => usePostAuthRedirect());
 
     await waitFor(() => {
-      expect(replace).toHaveBeenCalledWith("/w/ws-1/agents/first/connections");
+      expect(replace).toHaveBeenCalledWith("/v/ws-1");
     });
     expect(takeParkedHandoff).toHaveBeenCalledWith({ ownJoin: false });
-    expect(postAuthLanding).toHaveBeenCalledWith("ws-1");
+    expect(postAuthLanding).toHaveBeenCalledWith(
+      expect.objectContaining({ workspaceId: "ws-1" }),
+    );
     expect(apiFetch).toHaveBeenCalledWith("/v1/auth/session");
     expect(assign).not.toHaveBeenCalled();
   });
@@ -230,7 +232,7 @@ describe("usePostAuthRedirect: a brand-new account", () => {
     renderHook(() => usePostAuthRedirect());
 
     await waitFor(() => {
-      expect(replace).toHaveBeenCalledWith("/w/ws-1/agents/first/connections");
+      expect(replace).toHaveBeenCalledWith("/v/ws-1");
     });
     expect(replace).toHaveBeenCalledTimes(1);
   });
@@ -256,13 +258,13 @@ describe("usePostAuthRedirect: a brand-new account", () => {
 
 describe("usePostAuthRedirect: a page that sent the person to sign in", () => {
   it("returns to the parked page once, after the sync, and clears the slot", async () => {
-    localStorage.setItem("postAuthCallbackUrl", "/connect-agent");
+    localStorage.setItem("postAuthCallbackUrl", "/start-session");
     apiFetch.mockResolvedValue(response(true, 200, { workspaceId: "ws-1" }));
 
     renderHook(() => usePostAuthRedirect());
 
     await waitFor(() => {
-      expect(replace).toHaveBeenCalledWith("/connect-agent");
+      expect(replace).toHaveBeenCalledWith("/start-session");
     });
     expect(replace).toHaveBeenCalledTimes(1);
     // The plain sync, so a new person still gets their organization.
@@ -275,8 +277,8 @@ describe("usePostAuthRedirect: a page that sent the person to sign in", () => {
     ["a backslash host", "/\\evil.example"],
     ["another origin", "https://evil.example"],
     ["a script", "javascript:alert(1)"],
-    ["a page with a query", "/connect-agent?code=KTRM-DQWX"],
-    ["a page that is not a return page", "/w/ws-1/agents"],
+    ["a page with a query", "/start-session?code=KTRM-DQWX"],
+    ["a page that is not a return page", "/o/o1/vaults"],
   ])("ignores %s and clears it", async (_what, parked) => {
     localStorage.setItem("postAuthCallbackUrl", parked);
     apiFetch.mockResolvedValue(response(true, 200, { workspaceId: "ws-1" }));
@@ -284,7 +286,7 @@ describe("usePostAuthRedirect: a page that sent the person to sign in", () => {
     renderHook(() => usePostAuthRedirect());
 
     await waitFor(() => {
-      expect(replace).toHaveBeenCalledWith("/w/ws-1/agents/first/connections");
+      expect(replace).toHaveBeenCalledWith("/v/ws-1");
     });
     expect(replace).toHaveBeenCalledTimes(1);
     expect(assign).not.toHaveBeenCalled();

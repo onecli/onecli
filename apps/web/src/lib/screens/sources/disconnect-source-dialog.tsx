@@ -22,6 +22,9 @@ import {
 export interface DisconnectSourceDialogProps {
   vault: { id: string; name: string };
   provider: SourceProvider;
+  /** How the pairing is used, as the API says. It words what
+   *  disconnecting does. */
+  sessionsCanList?: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }
@@ -34,6 +37,7 @@ export interface DisconnectSourceDialogProps {
 export const DisconnectSourceDialog = ({
   vault,
   provider,
+  sessionsCanList,
   open,
   onOpenChange,
 }: DisconnectSourceDialogProps) => {
@@ -68,7 +72,7 @@ export const DisconnectSourceDialog = ({
             {disconnectTitle(provider, vault.name)}
           </AlertDialogTitle>
           <AlertDialogDescription className="break-words">
-            {disconnectEffect(vault.name)}
+            {disconnectEffect(vault.name, sessionsCanList)}
           </AlertDialogDescription>
         </AlertDialogHeader>
         {problem ? (

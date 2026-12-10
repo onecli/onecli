@@ -7,6 +7,12 @@
 //! database nothing. A good credential does not reset the count: a caller
 //! that holds one good token cannot use it to hide guesses.
 //!
+//! What counts is a guess: no credential, a credential of another family, a
+//! session token whose id or secret is wrong. The right token of a session
+//! that has stopped does not count ([`Refusal::Stopped`]). Sessions are
+//! short, and an agent that calls on after its own ended is the ordinary
+//! case, not an attack.
+//!
 //! The count is per gateway process, in memory. The map holds a bounded
 //! number of addresses. When it is full, stale entries go first, then the
 //! oldest. Losing an entry only lets a caller try again: the credential is
@@ -36,21 +42,28 @@ pub enum Refusal {
     /// No credential at all.
     Missing,
     /// A credential of a family that is never an agent's: a managing key,
-    /// a connect token, an old workspace or organization key, anything else.
+    /// an auth key, an old workspace or organization key, anything else.
     WrongKind,
-    /// An agent credential that did not check out: unknown, wrong secret,
-    /// expired, revoked, or a broken profile link. One kind on purpose: the
-    /// check itself keeps these apart only in its own log line.
+    /// A session token that did not check out: unknown or wrong secret.
+    /// A guess, as far as the gateway can tell.
     Rejected,
+    /// A session's own token (its id and secret check out) for a session
+    /// that can no longer be used: ended, run out, its starter lost the
+    /// vault, a broken profile link. Counted for the log, and never toward
+    /// the block: it is not a guess, and an agent that keeps calling after
+    /// its session stopped must not get every live session behind the same
+    /// address refused.
+    Stopped,
     /// The address was blocked, so nothing was checked.
     Throttled,
 }
 
 impl Refusal {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Missing,
         Self::WrongKind,
         Self::Rejected,
+        Self::Stopped,
         Self::Throttled,
     ];
 
@@ -59,6 +72,7 @@ impl Refusal {
             Self::Missing => "missing",
             Self::WrongKind => "wrong_kind",
             Self::Rejected => "rejected",
+            Self::Stopped => "stopped",
             Self::Throttled => "throttled",
         }
     }
@@ -67,8 +81,18 @@ impl Refusal {
     pub fn of_token(token: &str) -> Self {
         use context::credentials::Family;
         match Family::of(token) {
-            Family::Agent => Self::Rejected,
+            Family::Session => Self::Rejected,
             _ => Self::WrongKind,
+        }
+    }
+
+    /// The kind for a refusal of the connect check: the right token of a
+    /// stopped session is [`Self::Stopped`], anything else goes by family.
+    pub fn of_refused(token: &str, refused: &crate::connect::ConnectError) -> Self {
+        match refused {
+            crate::connect::ConnectError::StoppedSession
+            | crate::connect::ConnectError::PausedSession => Self::Stopped,
+            _ => Self::of_token(token),
         }
     }
 
@@ -96,7 +120,7 @@ impl Entry {
 pub struct Throttle {
     entries: DashMap<IpAddr, Entry>,
     max_addresses: usize,
-    refused: [AtomicU64; 4],
+    refused: [AtomicU64; 5],
 }
 
 /// The one throttle of this gateway process.
@@ -122,7 +146,7 @@ impl Throttle {
     /// blocks the address once it reaches the limit inside the window.
     pub fn refused(&self, ip: IpAddr, kind: Refusal, now: Instant) {
         self.count(kind);
-        if kind == Refusal::Throttled {
+        if matches!(kind, Refusal::Throttled | Refusal::Stopped) {
             return;
         }
         if !self.entries.contains_key(&ip) && self.entries.len() >= self.max_addresses {
@@ -203,6 +227,33 @@ impl Throttle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The right token of a stopped session is counted for the log and
+    /// never blocks the address, however often it is sent. One guess more
+    /// than the limit still does.
+    #[test]
+    fn a_stopped_sessions_own_token_never_blocks_the_address() {
+        let t = Throttle::new(10);
+        let now = Instant::now();
+        for _ in 0..LIMIT * 5 {
+            t.refused(ip(1), Refusal::Stopped, now);
+        }
+        assert_eq!(t.blocked(ip(1), now), None);
+        assert_eq!(t.refused_count(Refusal::Stopped), u64::from(LIMIT * 5));
+        assert!(t.is_empty());
+        for _ in 0..LIMIT {
+            t.refused(ip(1), Refusal::Rejected, now);
+        }
+        assert!(t.blocked(ip(1), now).is_some());
+        assert_eq!(
+            Refusal::of_refused("oc_agent_x", &crate::connect::ConnectError::StoppedSession),
+            Refusal::Stopped
+        );
+        assert_eq!(
+            Refusal::of_refused("oc_agent_x", &crate::connect::ConnectError::InvalidToken),
+            Refusal::Rejected
+        );
+    }
 
     fn ip(last: u8) -> IpAddr {
         IpAddr::from([10, 0, 0, last])
@@ -329,9 +380,9 @@ mod tests {
     #[test]
     fn the_kind_comes_from_the_family() {
         assert_eq!(Refusal::of_token("oc_agent_x_y"), Refusal::Rejected);
-        assert_eq!(Refusal::of_token("aoc_x"), Refusal::WrongKind);
+        assert_eq!(Refusal::of_token("not-a-onecli-token"), Refusal::WrongKind);
         assert_eq!(Refusal::of_token("oc_key_x_y"), Refusal::WrongKind);
-        assert_eq!(Refusal::of_token("oc_connect_x"), Refusal::WrongKind);
+        assert_eq!(Refusal::of_token("oc_auth_x_y"), Refusal::WrongKind);
         assert_eq!(Refusal::of_token("junk"), Refusal::WrongKind);
     }
 }

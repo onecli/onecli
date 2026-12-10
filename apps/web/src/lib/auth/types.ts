@@ -3,7 +3,7 @@ export interface AuthUser {
   email: string;
   name?: string;
   // Active workspace id, returned by /v1/auth/session. Used by client-side
-  // redirects to land on /w/[workspaceId] (its first agent).
+  // redirects to land on the vault (`/v/<id>`).
   workspaceId?: string;
   // Whether the auth provider proved ownership of `email` (e.g. a verified
   // email claim). Optional — adapters that don't know leave it unset.

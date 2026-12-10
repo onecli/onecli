@@ -1,142 +1,364 @@
-import { hashPassword } from "better-auth/crypto";
-import { createOnpremAuth } from "@onecli/api/lib/better-auth";
+import type { NewSessionStarter } from "@onecli/api/services/agent-session-service";
+import type { PrismaClient } from "@prisma/client";
 
-import { oldKey } from "./credentials.js";
-import { seedOldKey } from "./old-key.js";
+import { apiModule } from "./api.js";
+import { E2E_PEPPER, newToken, storedHash } from "./credentials.js";
 import type { Cx } from "./scenario.js";
 
 /**
- * Browser sessions for the gateway's control routes.
+ * Agent sessions, as the API makes them.
  *
- * The cookie is minted by the real sign-in library against the test's own
- * database, as the API server mints it, so the gateway validates what a
- * browser would really hold.
+ * THE one place the suite makes a session, changes its list and ends it.
+ * A session is started, and a service is put on its list or taken off it,
+ * by the API's own session service (`startAgentSessionInTx`,
+ * `addSessionAccessInTx`, `removeSessionAccessInTx`) inside a transaction of
+ * the scenario's own database, so the rows the gateway reads are the rows
+ * the product writes.
+ *
+ * Three things are still written by hand, each a state the service does
+ * not make, and each says why where it is written:
+ * - the scenario's own session (`seedSession`): its id and token come from
+ *   the test's nonce before anything is seeded, and the service makes its
+ *   own;
+ * - a session the service refuses to start (`seedSession` again): no
+ *   starter, a vault with no access profile, a hash under an earlier pepper;
+ * - the end of a session (`endSession`): the service's end also tells the
+ *   gateway, and the scenes about ending are about what the gateway does
+ *   with and without being told.
  */
 
-/** The secret the cookie is signed with and the gateway verifies with. */
-export const SESSION_SECRET = "e2e-better-auth-secret-e2e-better-auth-secret";
+/** The gateway env that checks `oc_` tokens with the suite's pepper. */
+export const PEPPER = { CREDENTIAL_PEPPER_SECRET: E2E_PEPPER };
 
-/** Spawn env for a gateway that accepts those cookies. */
-export const SESSION_ENV = { BETTER_AUTH_SECRET: SESSION_SECRET } as const;
+/** What a session may list: a secret, a connected app, a password manager. */
+export type Listed =
+  | { readonly secret: string }
+  | { readonly connection: string }
+  | { readonly source: string };
 
-const PASSWORD = "correct horse battery staple";
-
-export interface Person {
+export interface SessionSpec {
   readonly id: string;
-  readonly email: string;
-  /** The `cookie` header a browser would send. */
-  readonly cookie: string;
-}
-
-export interface PersonSpec {
-  /** A plain member of the seeded organization. Default: not a member. */
-  readonly member?: boolean;
+  readonly vault: string;
+  /** The whole `oc_agent_` token. Stored hashed, never as it is. */
+  readonly token: string;
+  readonly tokenId: string;
+  /** The person who started it. `null`: nobody, which finds nothing. */
+  readonly startedBy: string | null;
+  /** Default `dashboard`. */
+  readonly via?: "dashboard" | "key" | "request";
+  /** The managing key that started it, when a key did. */
+  readonly keyId?: string;
+  /** Default: no end until someone ends it. */
+  readonly expiresAt?: Date;
+  /** The pepper its hash is made under. Default: the suite's. */
+  readonly pepper?: string;
+  readonly lists?: ReadonlyArray<Listed>;
 }
 
 /**
- * Add a person next to the seeded owner and sign them in. `tag` keeps the
- * ids apart when a scenario adds more than one. The person holds no vault of
- * their own: a build that grants vaults one by one adds that in its own test.
+ * A person who may start a session on any vault of the organization: an
+ * active owner. Made once per id.
  */
-export const addSignedInPerson = async (
-  cx: Cx,
-  tag: string,
-  spec: PersonSpec = {},
-): Promise<Person> => {
-  const id = `${cx.ids.user}-${tag}`;
-  const email = `${cx.ids.nonce}-${tag}@e2e.invalid`;
-  const { prisma } = cx.db;
-
-  await prisma.user.create({ data: { id, email, externalAuthId: id } });
-  if (spec.member === true) {
-    await prisma.organizationMember.create({
-      data: {
-        organizationId: cx.ids.org,
-        userId: id,
-        userEmail: email,
-        role: "member",
-      },
-    });
-  }
-
-  // The password credential is written with the library's own hasher, then
-  // this is an ordinary sign-in: the library writes the session row and
-  // signs the cookie.
-  await prisma.account.create({
-    data: {
-      userId: id,
-      accountId: id,
-      providerId: "credential",
-      password: await hashPassword(PASSWORD),
-    },
+export const seedStarter = async (
+  prisma: PrismaClient,
+  organizationId: string,
+  userId: string,
+): Promise<void> => {
+  const email = `${userId}@e2e.invalid`;
+  await prisma.user.upsert({
+    where: { id: userId },
+    create: { id: userId, email, externalAuthId: userId },
+    update: {},
   });
-  const auth = createOnpremAuth({
-    prisma,
-    secret: SESSION_SECRET,
-    baseURL: "http://127.0.0.1:10256",
+  await prisma.organizationMember.upsert({
+    where: { organizationId_userId: { organizationId, userId } },
+    create: { organizationId, userId, userEmail: email, role: "owner" },
+    update: {},
   });
-  const response = await auth.api.signInEmail({
-    body: { email, password: PASSWORD },
-    asResponse: true,
-  });
-  if (response.status !== 200) {
-    throw new Error(`sign-in of ${email} answered ${String(response.status)}`);
-  }
-  const cookie = response.headers
-    .getSetCookie()
-    .map((c) => c.split(";")[0])
-    .join("; ");
-  return { id, email, cookie };
 };
 
-/** A workspace key of the person's own on `vault`. */
-export const addWorkspaceKey = async (
+/** A person's role in the organization. */
+export type Role = "owner" | "admin" | "member";
+
+/**
+ * One more person of the scenario's organization, with the role the scene
+ * says. Before they start a session: `startSession` makes nobody. The
+ * scenario's own starter is an owner, made by `seedWorld`.
+ */
+export const addPerson = async (
   cx: Cx,
-  person: Person,
-  tag: string,
-  vault: string,
+  id: string,
+  role: Role,
 ): Promise<string> => {
-  const key = oldKey("oc_");
-  await seedOldKey(cx.db.prisma, {
-    id: `${vault}-key-${tag}`,
-    key,
-    userId: person.id,
-    organizationId: cx.ids.org,
-    workspaceId: vault,
+  const email = `${id}@e2e.invalid`;
+  await cx.db.prisma.user.create({
+    data: { id, email, externalAuthId: id },
   });
-  return key;
+  await cx.db.prisma.organizationMember.create({
+    data: { organizationId: cx.ids.org, userId: id, userEmail: email, role },
+  });
+  return id;
 };
 
-export interface SessionAnswer {
-  readonly status: number;
-  readonly text: string;
+/**
+ * Write a session and its list by hand, with an id and a token the caller
+ * chose. Only for what the API's service does not make (see the top of
+ * this file). The vault must exist.
+ */
+export const seedSession = async (
+  prisma: PrismaClient,
+  organizationId: string,
+  spec: SessionSpec,
+): Promise<void> => {
+  await prisma.agentSession.create({
+    data: {
+      id: spec.id,
+      organizationId,
+      vaultId: spec.vault,
+      name: spec.id,
+      tokenId: spec.tokenId,
+      secretHash: storedHash(spec.token, spec.pepper ?? E2E_PEPPER),
+      startedByUserId: spec.startedBy,
+      startedVia: spec.via ?? "dashboard",
+      startedByKeyId: spec.keyId ?? null,
+      expiresAt: spec.expiresAt ?? null,
+    },
+  });
+  await listOn(prisma, organizationId, spec.id, spec.lists ?? []);
+};
+
+const idOf = (of: Listed): string =>
+  "secret" in of ? of.secret : "connection" in of ? of.connection : of.source;
+
+/** A list in the shape the API's session service takes. */
+const servicesOf = (services: ReadonlyArray<Listed>) => ({
+  secretIds: services.flatMap((of) => ("secret" in of ? [of.secret] : [])),
+  connectionIds: services.flatMap((of) =>
+    "connection" in of ? [of.connection] : [],
+  ),
+  sourceIds: services.flatMap((of) => ("source" in of ? [of.source] : [])),
+});
+
+/**
+ * Put services on a session's list, through the API's own writer. No
+ * check that the session is live or that the service is in its vault: a
+ * scenario that lists another vault's service is testing that the gateway
+ * does not serve it.
+ */
+export const listOn = async (
+  prisma: PrismaClient,
+  organizationId: string,
+  sessionId: string,
+  services: ReadonlyArray<Listed>,
+): Promise<void> => {
+  if (services.length === 0) return;
+  const access = await import("@onecli/api/services/agent-session-access");
+  await prisma.$transaction((tx) =>
+    access.addSessionAccessInTx(
+      tx,
+      { id: sessionId, organizationId },
+      servicesOf(services),
+      null,
+    ),
+  );
+};
+
+/** Take services off a session's list, through the API's own writer. */
+export const unlistFrom = async (
+  prisma: PrismaClient,
+  organizationId: string,
+  sessionId: string,
+  services: ReadonlyArray<Listed>,
+): Promise<void> => {
+  const access = await import("@onecli/api/services/agent-session-access");
+  await prisma.$transaction(async (tx) => {
+    for (const of of services) {
+      await access.removeSessionAccessInTx(
+        tx,
+        { id: sessionId, organizationId },
+        idOf(of),
+      );
+    }
+  });
+};
+
+/**
+ * End a session. The row stays. By hand: the API's `endAgentSession` also
+ * tells the gateway, and a scenario decides for itself whether the gateway
+ * is told.
+ */
+export const endSession = async (
+  prisma: PrismaClient,
+  sessionId: string,
+): Promise<void> => {
+  await prisma.agentSession.update({
+    where: { id: sessionId },
+    data: { endedAt: new Date() },
+  });
+};
+
+/** Everything a vault holds now, as a list: what `services: "all"` gives. */
+export const everythingIn = async (
+  prisma: PrismaClient,
+  vault: string,
+): Promise<Listed[]> => {
+  const [secrets, connections] = await Promise.all([
+    prisma.secret.findMany({
+      where: { workspaceId: vault, deletedAt: null },
+      select: { id: true },
+    }),
+    prisma.appConnection.findMany({
+      where: { workspaceId: vault, deletedAt: null },
+      select: { id: true },
+    }),
+  ]);
+  return [
+    ...secrets.map((s) => ({ secret: s.id })),
+    ...connections.map((c) => ({ connection: c.id })),
+  ];
+};
+
+export interface StartedSession {
+  readonly id: string;
+  readonly vault: string;
+  readonly token: string;
+  readonly tokenId: string;
+  /** The 43-character secret part of the token. */
+  readonly secret: string;
 }
 
 /**
- * Call a control route with the person's session. `vault` is sent as
- * `X-Workspace-Id`; leave it out to send no header at all.
+ * Start one more session in the scenario's organization, through the API's
+ * session service, which makes its id and its token. Default: on the
+ * scenario's vault, started by the scenario's starter, listing nothing,
+ * with no end. Another starter must be added first: a person
+ * (`addPerson`), with the role the scene is about, or an identity and its
+ * auth key (`addIdentity`, `addAuthKey`).
  */
-export const asSession = async (
-  origin: string,
-  person: Person,
-  path: string,
-  options: {
-    readonly vault?: string;
-    readonly method?: "GET" | "POST" | "DELETE";
-    readonly body?: Record<string, unknown>;
+export const startSession = async (
+  cx: Cx,
+  tag: string,
+  options: Partial<Pick<SessionSpec, "vault" | "expiresAt" | "lists">> & {
+    /** Another person than the scenario's starter, made by `addPerson`,
+     * or an identity with the auth key it starts the session with. */
+    startedBy?: string | { identity: string; authKey: string };
   } = {},
-): Promise<SessionAnswer> => {
-  const res = await fetch(`${origin}${path}`, {
-    method: options.method ?? "GET",
-    headers: {
-      cookie: person.cookie,
-      "content-type": "application/json",
-      ...(options.vault === undefined
-        ? {}
-        : { "x-workspace-id": options.vault }),
-    },
-    body: options.body === undefined ? undefined : JSON.stringify(options.body),
-    signal: AbortSignal.timeout(20_000),
+): Promise<StartedSession> => {
+  const vault = options.vault ?? cx.ids.vault;
+  const startedBy = options.startedBy ?? cx.ids.starter;
+  // An identity's session names no person: the gateway reads a computer's
+  // person from the identity.
+  const starter: NewSessionStarter =
+    typeof startedBy === "string"
+      ? { via: "dashboard", userId: startedBy }
+      : {
+          via: "identity",
+          identityId: startedBy.identity,
+          authKeyId: startedBy.authKey,
+        };
+  const service = await apiModule(
+    cx,
+    () => import("@onecli/api/services/agent-session-service"),
+  );
+  const made = await cx.db.prisma.$transaction((tx) =>
+    service.startAgentSessionInTx(
+      tx,
+      {
+        organizationId: cx.ids.org,
+        vaultId: vault,
+        name: `${cx.ids.session}-${tag}`,
+        expiresAt: options.expiresAt ?? null,
+        starter,
+        services: servicesOf(options.lists ?? []),
+      },
+      new Date(),
+    ),
+  );
+  return {
+    id: made.id,
+    vault,
+    token: made.token,
+    tokenId: made.tokenId,
+    secret: made.token.slice(made.token.lastIndexOf("_") + 1),
+  };
+};
+
+/** Why the API's service would refuse a session. */
+export type RefusedBecause =
+  /** Nobody started it. */
+  | { readonly why: "no-starter" }
+  /** Its vault has no access profile. */
+  | { readonly why: "no-profile"; readonly vault: string }
+  /** Its hash is under a pepper the API no longer uses. */
+  | { readonly why: "earlier-pepper"; readonly pepper: string };
+
+/**
+ * A session the API's service refuses to start, written by hand with a
+ * token of its own, for the reason the call names. Anything the reason
+ * does not change is the scenario's: its vault and its starter.
+ */
+export const sessionTheApiRefuses = async (
+  cx: Cx,
+  tag: string,
+  because: RefusedBecause,
+  lists: ReadonlyArray<Listed> = [],
+): Promise<StartedSession> => {
+  const made = newToken("oc_agent_");
+  const id = `${cx.ids.session}-${tag}`;
+  const vault = because.why === "no-profile" ? because.vault : cx.ids.vault;
+  await seedSession(cx.db.prisma, cx.ids.org, {
+    id,
+    vault,
+    token: made.token,
+    tokenId: made.tokenId,
+    startedBy: because.why === "no-starter" ? null : cx.ids.starter,
+    ...(because.why === "earlier-pepper" ? { pepper: because.pepper } : {}),
+    lists,
   });
-  return { status: res.status, text: await res.text() };
+  return { id, vault, ...made };
+};
+
+/**
+ * A second vault in the scenario's organization, `<workspace>-<suffix>`,
+ * with its access profile and a session on it. Sessions that draw from
+ * different services are on different vaults, or list different ones.
+ */
+export const sessionOnNewVault = async (
+  cx: Cx,
+  suffix: string,
+): Promise<StartedSession & { profile: string }> => {
+  const vault = `${cx.ids.vault}-${suffix}`;
+  const profile = `${vault}-profile`;
+  await seedVault(cx.db.prisma, cx.ids.org, { vault, profile });
+  const session = await startSession(cx, suffix, { vault });
+  return { ...session, profile };
+};
+
+/**
+ * A vault with its access profile and the link to it, as the API makes
+ * every vault. A session resolves only on a vault that has one.
+ */
+export const seedVault = async (
+  prisma: PrismaClient,
+  organizationId: string,
+  made: { vault: string; profile: string },
+): Promise<void> => {
+  await prisma.workspace.create({
+    data: {
+      id: made.vault,
+      name: made.vault,
+      organizationId,
+      accessProfile: {
+        create: {
+          organization: { connect: { id: organizationId } },
+          profile: {
+            create: {
+              id: made.profile,
+              organization: { connect: { id: organizationId } },
+            },
+          },
+        },
+      },
+    },
+  });
 };

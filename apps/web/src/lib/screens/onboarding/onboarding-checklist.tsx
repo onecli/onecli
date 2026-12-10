@@ -13,11 +13,12 @@ export interface OnboardingChecklistProps {
   /** The agent's sign-in is there. Null until the first check answers, so
    *  the page never asks to approve a sign-in that is already done. */
   signedIn: boolean | null;
-  agentName: string | null;
+  /** The name of the vault's first live agent session. Null: none yet. */
+  sessionName: string | null;
   call: ActivityRow | null;
   timedOut: boolean;
   isError: boolean;
-  /** Opens the add-item dialog: the step after the test call. */
+  /** Opens the add-service dialog: the step after the test call. */
   onAddApp: () => void;
 }
 
@@ -30,7 +31,7 @@ export const OnboardingChecklist = ({
   orgId,
   vaultId,
   signedIn,
-  agentName,
+  sessionName,
   call,
   timedOut,
   isError,
@@ -46,10 +47,10 @@ export const OnboardingChecklist = ({
       doneDetail: null,
     },
     {
-      title: "Agent connected",
-      done: agentName !== null,
-      detail: "Waiting for your agent to connect.",
-      doneDetail: agentName,
+      title: "Agent session started",
+      done: sessionName !== null,
+      detail: "Waiting for your agent to start a session.",
+      doneDetail: sessionName,
     },
     {
       title: "First call made",
@@ -59,7 +60,7 @@ export const OnboardingChecklist = ({
     },
   ];
   const current = steps.findIndex((step) => !step.done);
-  const complete = signedIn === true && agentName !== null && call !== null;
+  const complete = signedIn === true && sessionName !== null && call !== null;
   return (
     <section
       aria-label="Connection progress"

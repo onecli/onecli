@@ -31,11 +31,8 @@ const ApiScopeContext = createContext<ApiScope>(NO_SCOPE);
  * key its answer is stored under.
  */
 export const ApiScopeProvider = ({ children }: { children: ReactNode }) => {
-  const { organizationId, workspaceId } = apiScopeOf(usePathname());
-  const scope = useMemo<ApiScope>(
-    () => ({ organizationId, workspaceId }),
-    [organizationId, workspaceId],
-  );
+  const { organizationId } = apiScopeOf(usePathname());
+  const scope = useMemo<ApiScope>(() => ({ organizationId }), [organizationId]);
   // A layout effect: it runs before any query of the new page subscribes
   // and fetches (those are passive effects).
   useLayoutEffect(() => {

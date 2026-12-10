@@ -66,9 +66,6 @@ const cleanup = async () => {
   const orgIds = memberships.map((m) => m.organizationId);
   await db.organizationMember.deleteMany({ where: { userId: user.id } });
   if (orgIds.length > 0) {
-    await db.agent.deleteMany({
-      where: { workspace: { organizationId: { in: orgIds } } },
-    });
     await db.policyRuleV2.deleteMany({
       where: { workspace: { organizationId: { in: orgIds } } },
     });

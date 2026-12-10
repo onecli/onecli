@@ -29,7 +29,7 @@ use crate::core::{
     DESTINATION_GUARD_RULE_NAME, FLUSH_BATCH_SIZE, SENDER,
 };
 use cache::CacheStore;
-use common::item_ref::ItemKind;
+use common::service_ref::ServiceKind;
 
 // Re-export shared types for consumer code
 pub use crate::core::{on_request, RequestEvent};
@@ -72,14 +72,14 @@ async fn insert_batch(
         injected.iter().map(|e| serialize_extra_data(e)).collect();
 
     sqlx::query(
-        "INSERT INTO request_logs (id, vault_id, agent_id, method, host, path, provider, status, latency_ms, injection_count, extra_data, matched_rule_logical_id, item_ids, credential_id, decision)
-         SELECT id, vault_id, agent_id, method, host, path, provider, status, latency_ms, injection_count, ed::jsonb, matched_rule_logical_id, item_ids::text[], credential_id, decision
-         FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::int4[], $9::int4[], $10::int4[], $11::text[], $12::text[], $13::text[], $14::text[], $15::text[])
-         AS t(id, vault_id, agent_id, method, host, path, provider, status, latency_ms, injection_count, ed, matched_rule_logical_id, item_ids, credential_id, decision)",
+        "INSERT INTO request_logs (id, vault_id, agent_session_id, method, host, path, provider, status, latency_ms, injection_count, extra_data, matched_rule_logical_id, service_ids, decision)
+         SELECT id, vault_id, agent_session_id, method, host, path, provider, status, latency_ms, injection_count, ed::jsonb, matched_rule_logical_id, service_ids::text[], decision
+         FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::int4[], $9::int4[], $10::int4[], $11::text[], $12::text[], $13::text[], $14::text[])
+         AS t(id, vault_id, agent_session_id, method, host, path, provider, status, latency_ms, injection_count, ed, matched_rule_logical_id, service_ids, decision)",
     )
     .bind(&c.ids)
     .bind(&c.workspace_ids)
-    .bind(&c.agent_ids)
+    .bind(&c.session_ids)
     .bind(&c.methods)
     .bind(&c.hosts)
     .bind(&c.paths)
@@ -89,8 +89,7 @@ async fn insert_batch(
     .bind(&c.injections)
     .bind(&extra_data)
     .bind(&c.matched_rule_logical_ids)
-    .bind(&c.item_ids)
-    .bind(&c.credential_ids)
+    .bind(&c.service_ids)
     .bind(&c.decisions)
     .execute(pool)
     .await?;
@@ -98,23 +97,23 @@ async fn insert_batch(
     Ok(())
 }
 
-/// The `(id, kind, organization)` of every item a flush window used, once
+/// The `(id, kind, organization)` of every service a flush window used, once
 /// each. Pure so the dedup is unit-testable.
-fn used_items(events: &[RequestEvent]) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let mut seen: HashSet<(&str, ItemKind, &str)> = HashSet::new();
-    let mut order: Vec<(&str, ItemKind, &str)> = Vec::new();
+fn used_services(events: &[RequestEvent]) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut seen: HashSet<(&str, ServiceKind, &str)> = HashSet::new();
+    let mut order: Vec<(&str, ServiceKind, &str)> = Vec::new();
     for event in events {
-        for item in &event.item_refs {
-            let key = (item.id.as_str(), item.kind, event.org_id.as_str());
+        for service in &event.service_refs {
+            let key = (service.id.as_str(), service.kind, event.org_id.as_str());
             if seen.insert(key) {
                 order.push(key);
             }
         }
     }
     let seen = order;
-    let kind = |k: ItemKind| match k {
-        ItemKind::Secret => "secret",
-        ItemKind::AppConnection => "app_connection",
+    let kind = |k: ServiceKind| match k {
+        ServiceKind::Secret => "secret",
+        ServiceKind::AppConnection => "app_connection",
     };
     (
         seen.iter().map(|(id, _, _)| (*id).to_string()).collect(),
@@ -123,12 +122,12 @@ fn used_items(events: &[RequestEvent]) -> (Vec<String>, Vec<String>, Vec<String>
     )
 }
 
-/// Stamp `last_used_at` on the items a flush window used, at most once per
-/// item per hour: one statement per flush, whatever the window holds. Each
+/// Stamp `last_used_at` on the services a flush window used, at most once per
+/// service per hour: one statement per flush, whatever the window holds. Each
 /// id is fenced by the organization of the request that used it, so an id
 /// can never touch another organization's row. Returns the rows written.
 async fn touch_last_used(pool: &PgPool, events: &[RequestEvent]) -> Result<u64, sqlx::Error> {
-    let (ids, kinds, orgs) = used_items(events);
+    let (ids, kinds, orgs) = used_services(events);
     if ids.is_empty() {
         return Ok(0);
     }
@@ -138,7 +137,7 @@ async fn touch_last_used(pool: &PgPool, events: &[RequestEvent]) -> Result<u64, 
            ), s AS (
              UPDATE secrets s SET last_used_at = now()
              FROM used u
-             WHERE u.kind = 'secret' AND s.id = u.id
+             WHERE u.kind = 'secret' AND s.id = u.id AND s.deleted_at IS NULL
                AND (s.last_used_at IS NULL OR s.last_used_at < now() - interval '1 hour')
                AND (s.organization_id = u.org
                     OR EXISTS (SELECT 1 FROM vaults w
@@ -147,7 +146,7 @@ async fn touch_last_used(pool: &PgPool, events: &[RequestEvent]) -> Result<u64, 
            ), c AS (
              UPDATE app_connections c SET last_used_at = now()
              FROM used u
-             WHERE u.kind = 'app_connection' AND c.id = u.id
+             WHERE u.kind = 'app_connection' AND c.id = u.id AND c.deleted_at IS NULL
                AND (c.last_used_at IS NULL OR c.last_used_at < now() - interval '1 hour')
                AND (c.organization_id = u.org
                     OR EXISTS (SELECT 1 FROM vaults w
@@ -172,14 +171,14 @@ async fn update_batch(pool: &PgPool, events: &[RequestEvent]) {
         let extra = serialize_extra_data(event).unwrap_or_else(|| "{}".to_string());
         // The resolution sets the final decision word too (an approval row
         // stays `approval`). An approved request injects only after the
-        // pending row was written, so its items arrive here.
+        // pending row was written, so its services arrive here.
         if let Err(e) = sqlx::query(
             "UPDATE request_logs \
              SET status = $1, latency_ms = $2, \
                  extra_data = COALESCE(extra_data, '{}'::jsonb) || $3::jsonb, \
                  decision = $5, \
-                 item_ids = CASE WHEN cardinality($6::text[]) > 0 \
-                                 THEN $6::text[] ELSE item_ids END \
+                 service_ids = CASE WHEN cardinality($6::text[]) > 0 \
+                                 THEN $6::text[] ELSE service_ids END \
              WHERE id = $4",
         )
         .bind(event.status as i32)
@@ -187,7 +186,7 @@ async fn update_batch(pool: &PgPool, events: &[RequestEvent]) {
         .bind(&extra)
         .bind(log_id)
         .bind(event.decision.column())
-        .bind(crate::core::pg_text_array(&event.item_refs))
+        .bind(crate::core::pg_text_array(&event.service_refs))
         .execute(pool)
         .await
         {
@@ -273,7 +272,7 @@ fn serialize_extra_data(event: &RequestEvent) -> Option<String> {
             obj["decision"] = serde_json::json!("blocked");
             obj["blocked_by_rule"] = serde_json::json!(DESTINATION_GUARD_RULE_NAME);
         }
-        // A block by fixed behavior too: the label names no item, so
+        // A block by fixed behavior too: the label names no service, so
         // the row says why without saying which credential was held back.
         RequestDecision::CleartextRefused => {
             obj["decision"] = serde_json::json!("blocked");
@@ -306,7 +305,7 @@ fn serialize_extra_data(event: &RequestEvent) -> Option<String> {
         obj["statement"] = serde_json::json!(statement);
     }
     // Decision detail beside the `decision` column, whose words stay as they
-    // are: a granted secret was skipped. A flag only, never which or why.
+    // are: a selected secret was skipped. A flag only, never which or why.
     if event.credential_unavailable {
         obj["credential_unavailable"] = serde_json::json!(true);
     }
@@ -415,7 +414,7 @@ async fn flush_loop(mut rx: mpsc::Receiver<RequestEvent>, ctx: FlushContext) {
         buffer.extend(regular);
         buffer.extend(updates);
 
-        // 1c. When each used item was last used (at most hourly per item)
+        // 1c. When each used service was last used (at most hourly per service)
         if let Err(e) = touch_last_used(&ctx.pool, &buffer).await {
             warn!(error = %e, "telemetry last used update failed");
         }
@@ -445,8 +444,8 @@ fn build_injection_batch(events: &[RequestEvent], environment: &str, version: &s
                 "event": "injection",
                 "distinct_id": ev.workspace_id,
                 "properties": {
-                    "agent_id": ev.agent_id,
-                    "agent_name": ev.agent_name,
+                    "session_id": ev.session_id,
+                    "session_name": ev.session_name,
                     "host": ev.host,
                     "provider": ev.provider,
                     "method": ev.method,
@@ -530,7 +529,7 @@ async fn flush_redis(ctx: &FlushContext, events: &[RequestEvent]) {
             let _ = write!(
                 key_buf,
                 "api:injections:{}:{}:{}:{}",
-                ev.org_id, ev.workspace_id, ev.agent_id, today
+                ev.org_id, ev.workspace_id, ev.session_id, today
             );
             *injection_counts.entry(key_buf.clone()).or_default() += 1;
         }
@@ -538,7 +537,7 @@ async fn flush_redis(ctx: &FlushContext, events: &[RequestEvent]) {
         let _ = write!(
             key_buf,
             "api:requests:{}:{}:{}:{}",
-            ev.org_id, ev.workspace_id, ev.agent_id, today
+            ev.org_id, ev.workspace_id, ev.session_id, today
         );
         *counts.entry(key_buf.clone()).or_default() += 1;
     }
@@ -590,8 +589,8 @@ mod tests {
         RequestEvent {
             org_id: "org1".into(),
             workspace_id: "p1".into(),
-            agent_id: "a1".into(),
-            agent_name: "test".into(),
+            session_id: "session_1".into(),
+            session_name: "test".into(),
             method: "POST".into(),
             host: "api.anthropic.com".into(),
             path: "/v1/messages".into(),
@@ -607,9 +606,7 @@ mod tests {
             log_id: None,
             matched_rule: None,
             statement: None,
-            item_refs: Vec::new(),
-            credential_id: None,
-            vault_id: None,
+            service_refs: Vec::new(),
             credential_unavailable: false,
         }
     }
@@ -664,14 +661,14 @@ mod tests {
         ev.injected = false;
         ev.provider = "salesforce".into();
         ev.decision = crate::core::RequestDecision::NeedsConnection {
-            error: "connection_host_mismatch".into(),
+            error: "service_host_mismatch".into(),
         };
         assert!(keeps_event(&ev, true));
         assert!(keeps_event(&ev, false));
         let extra: serde_json::Value =
             serde_json::from_str(&serialize_extra_data(&ev).expect("extra data")).unwrap();
         assert_eq!(extra["decision"], "needs_connection");
-        assert_eq!(extra["guidance_error"], "connection_host_mismatch");
+        assert_eq!(extra["guidance_error"], "service_host_mismatch");
     }
 
     /// A held request's row says which card the approver saw, so the
@@ -833,7 +830,7 @@ mod tests {
             logical_id: "l1".into(),
             name: "Allow gmail".into(),
             scope: "organization".into(),
-            grant_tool: None,
+            always_allow_tool: None,
         });
         let extra = serialize_extra_data(&event).expect("extra data");
         let obj: serde_json::Value = serde_json::from_str(&extra).unwrap();
@@ -878,8 +875,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_writer_binds_the_item_credential_vault_and_decision_columns() {
-        use crate::core::{ItemRef, RequestDecision};
+    async fn the_writer_binds_the_service_session_vault_and_decision_columns() {
+        use crate::core::{RequestDecision, ServiceRef};
         let Some(pool) = test_pool().await else {
             return;
         };
@@ -889,8 +886,11 @@ mod tests {
         let mut injected = base_event();
         injected.workspace_id = workspace.clone();
         injected.log_id = Some(injected_id.clone());
-        injected.item_refs = vec![ItemRef::secret("sec_1"), ItemRef::app_connection("conn_1")];
-        injected.credential_id = Some("agent_1".into());
+        injected.service_refs = vec![
+            ServiceRef::secret("sec_1"),
+            ServiceRef::app_connection("conn_1"),
+        ];
+        injected.session_id = "session_1".into();
         let mut blocked = base_event();
         blocked.workspace_id = workspace.clone();
         blocked.log_id = Some(blocked_id.clone());
@@ -913,7 +913,7 @@ mod tests {
             let pool = pool.clone();
             async move {
                 sqlx::query_as::<_, Row>(
-                    "SELECT item_ids, credential_id, vault_id, decision, extra_data \
+                    "SELECT service_ids, agent_session_id, vault_id, decision, extra_data \
                      FROM request_logs WHERE id = $1",
                 )
                 .bind(id)
@@ -924,20 +924,20 @@ mod tests {
         };
         let first = read(injected_id.clone()).await;
         let second = read(blocked_id).await;
-        // The GIN index answers "every request that used this item".
-        let (by_item,): (i64,) = sqlx::query_as(
-            "SELECT count(*) FROM request_logs WHERE vault_id = $1 AND item_ids @> ARRAY['conn_1']",
+        // The GIN index answers "every request that used this service".
+        let (by_service,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM request_logs WHERE vault_id = $1 AND service_ids @> ARRAY['conn_1']",
         )
         .bind(&workspace)
         .fetch_one(&pool)
         .await
-        .expect("by item");
+        .expect("by service");
 
         // An approval's resolution updates its row: the decision word, and
-        // the items it injected once approved.
+        // the services it injected once approved.
         let mut resolved = base_event();
         resolved.existing_log_id = Some(injected_id.clone());
-        resolved.item_refs = vec![ItemRef::secret("sec_2")];
+        resolved.service_refs = vec![ServiceRef::secret("sec_2")];
         resolved.decision = RequestDecision::ApprovalApproved {
             approval_id: "ap".into(),
             triggered_at: "t".into(),
@@ -953,42 +953,42 @@ mod tests {
             .await
             .expect("clean up");
 
-        let (items, credential, vault, decision, _) = &first;
-        assert_eq!(items, &vec!["sec_1".to_string(), "conn_1".to_string()]);
-        assert_eq!(credential.as_deref(), Some("agent_1"));
+        let (services, session, vault, decision, _) = &first;
+        assert_eq!(services, &vec!["sec_1".to_string(), "conn_1".to_string()]);
+        assert_eq!(session.as_deref(), Some("session_1"));
         // `vault_id` is the request's own vault, on every row.
         assert_eq!(vault, &workspace);
         assert_eq!(decision.as_deref(), Some("allowed"));
-        let (items, _, _, decision, extra) = &second;
-        assert!(items.is_empty());
+        let (services, _, _, decision, extra) = &second;
+        assert!(services.is_empty());
         assert_eq!(decision.as_deref(), Some("blocked"));
         // The finer word stays in extra_data for its readers.
         assert_eq!(extra.as_ref().unwrap()["decision"], "blocked");
-        assert_eq!(by_item, 1);
+        assert_eq!(by_service, 1);
         assert_eq!(updated.0, vec!["sec_2".to_string()]);
         assert_eq!(updated.3.as_deref(), Some("approval"));
     }
 
     #[test]
-    fn used_items_lists_each_item_once_with_its_organization() {
-        use crate::core::ItemRef;
+    fn used_services_lists_each_service_once_with_its_organization() {
+        use crate::core::ServiceRef;
         let mut a = base_event();
-        a.item_refs = vec![ItemRef::secret("s1"), ItemRef::app_connection("c1")];
+        a.service_refs = vec![ServiceRef::secret("s1"), ServiceRef::app_connection("c1")];
         let mut b = base_event();
-        b.item_refs = vec![ItemRef::secret("s1")];
+        b.service_refs = vec![ServiceRef::secret("s1")];
         let mut other_org = base_event();
         other_org.org_id = "org2".into();
-        other_org.item_refs = vec![ItemRef::secret("s1")];
-        let (ids, kinds, orgs) = used_items(&[a, b, other_org, base_event()]);
+        other_org.service_refs = vec![ServiceRef::secret("s1")];
+        let (ids, kinds, orgs) = used_services(&[a, b, other_org, base_event()]);
         assert_eq!(ids, vec!["s1", "c1", "s1"]);
         assert_eq!(kinds, vec!["secret", "app_connection", "secret"]);
         assert_eq!(orgs, vec!["org1", "org1", "org2"]);
-        assert_eq!(used_items(&[base_event()]).0.len(), 0);
+        assert_eq!(used_services(&[base_event()]).0.len(), 0);
     }
 
     #[tokio::test]
     async fn last_used_is_written_at_most_hourly_and_only_in_the_requests_organization() {
-        use crate::core::ItemRef;
+        use crate::core::ServiceRef;
         let Some(pool) = test_pool().await else {
             return;
         };
@@ -1012,10 +1012,10 @@ mod tests {
         let mut used = base_event();
         used.org_id = org.clone();
         // The foreign id rides on a request of `org`: it must not be stamped.
-        used.item_refs = vec![
-            ItemRef::secret(&secret),
-            ItemRef::app_connection(&conn),
-            ItemRef::secret(&foreign),
+        used.service_refs = vec![
+            ServiceRef::secret(&secret),
+            ServiceRef::app_connection(&conn),
+            ServiceRef::secret(&foreign),
         ];
         let first = touch_last_used(&pool, std::slice::from_ref(&used))
             .await
@@ -1029,7 +1029,7 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .expect("read");
-        // An hour later the item is stamped again.
+        // An hour later the service is stamped again.
         sqlx::query(
             "UPDATE secrets SET last_used_at = now() - interval '61 minutes' WHERE id = $1",
         )

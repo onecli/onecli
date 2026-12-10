@@ -28,11 +28,11 @@ describe("confirmCliSession refusals", () => {
     ["null", "Failed to confirm"],
     ['{"error":{"message":{"toString":null}}}', "Failed to confirm"],
     ['{"error":{"message":"Code expired","type":"gone"}}', "Code expired"],
-    ['{"error":"Workspace required"}', "Workspace required"],
+    ['{"error":"Vault required"}', "Vault required"],
     ["<html>bad gateway</html>", "Failed to confirm"],
   ])("renders a sentence for the body %s", async (body, message) => {
     apiFetch.mockResolvedValue(new Response(body, { status: 410 }));
-    const error = await confirmCliSession("ABCD-1234", "ws_1").catch(
+    const error = await confirmCliSession("ABCD-1234", "org_1").catch(
       (e: unknown) => e,
     );
     expect(error).toBeInstanceOf(Error);

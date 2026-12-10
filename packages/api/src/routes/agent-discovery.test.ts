@@ -64,8 +64,8 @@ describe("GET /auth.md", () => {
       headers: { Host: "evil.example.test", "X-Forwarded-Host": "evil.test" },
     });
     const text = await res.text();
-    expect(text).toContain(`POST ${API}/v2/agent-signups`);
-    expect(text).toContain(`${APP}/connect-agent`);
+    expect(text).toContain(`POST ${API}/v2/agent-session-requests`);
+    expect(text).toContain(`${APP}/start-session`);
     expect(text).toContain(WWW_AUTHENTICATE);
     expect(text).not.toContain("evil");
   });
@@ -73,8 +73,8 @@ describe("GET /auth.md", () => {
   it("names only calls the API serves", async () => {
     const text = await (await app.request("/auth.md")).text();
     for (const path of [
-      "/v2/agent-signups",
-      "/v2/agents/me",
+      "/v2/agent-session-requests",
+      "/v2/agent-sessions/me",
       "/v2/skill",
       "/v1/gateway/ca",
     ]) {
@@ -128,8 +128,8 @@ describe("a 401", () => {
   });
 
   it("reads the same for no credential and a wrong one", async () => {
-    const none = await app.request("/v2/agents/me");
-    const wrong = await app.request("/v2/agents/me", {
+    const none = await app.request("/v2/agent-sessions/me");
+    const wrong = await app.request("/v2/agent-sessions/me", {
       headers: { Authorization: "Bearer not-a-credential" },
     });
     expect(none.status).toBe(401);

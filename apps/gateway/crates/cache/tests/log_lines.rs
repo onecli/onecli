@@ -37,7 +37,7 @@ async fn a_failed_parse_logs_no_key_and_no_value() {
     let _guard = tracing::subscriber::set_default(subscriber);
 
     let store = cache::in_memory();
-    let key = "connect:v2:org_log:ws_log:agent_log:api.example.com";
+    let key = "connect:v2:org_log:ws_log:session_log:api.example.com";
     // Stored as a string, read as a number: a parse failure quoting the value.
     store.set(key, &"sk-live-known-secret-value", 60).await;
     let read: Option<u64> = store.get(key).await;
@@ -50,7 +50,7 @@ async fn a_failed_parse_logs_no_key_and_no_value() {
         "sk-live-known-secret-value",
         "org_log",
         "ws_log",
-        "agent_log",
+        "session_log",
         "api.example.com",
     ] {
         assert!(!out.contains(leaked), "log names {leaked}: {out}");

@@ -1,34 +1,31 @@
 import { describe, expect, it } from "vitest";
 import { getAppPermissionDefinitions } from ".";
-import { defaultOtherReads } from "./types";
-import {
-  compileConnectionStack,
-  defaultConnectionGrant,
-} from "../../services/grants-compile";
+import { allGroupTools, type AppPermissionDefinition } from "./types";
 import { evaluateNew } from "../../services/policy-translation/evaluator";
-import type { NewRule } from "../../services/policy-translation/types";
+import { permissionStack } from "../../testing/permission-stack";
 
-// "Other reads" (GET/HEAD outside an app's tool list) are allowed by default
-// only on a catalog that opted in with `unlistedReads: "allow"`. The opt-in
-// is a claim about the provider's API: no GET the connection's credential
-// reaches, outside the read tools, returns a credential or secret, runs code,
-// or changes state. This file holds the evidence for each claim, and fails
-// when a catalog flips without it.
+// A catalog marked `unlistedReads: "allow"` makes a claim about the
+// provider's API: no GET the connection's credential reaches, outside the
+// read tools, returns a credential or secret, runs code, or changes state.
+// This file holds the evidence for each claim, and fails when a catalog is
+// marked without it. The mark sets no default: a new app starts with
+// everything allowed, these GETs too (`appDefaultWrite`).
 //
-// Every request below is a vendor-documented GET that a read must never
-// reach without a human: under the REAL default grant, through the real
-// evaluator, each is held for approval (never allowed, never full access).
-// This catches both ways a default attach could leak: an opted-in catalog
-// whose API has such a GET, and a read TOOL broad enough to swallow one (a
-// raw `/projects/*` prefix covering `/projects/{id}/variables`).
+// Every request below is a vendor-documented GET that returns a secret, runs
+// code or changes state. What is proven here is that no read TOOL of its
+// catalog covers it, so the service's own level decides it: on a stack this
+// file builds (every read tool at allow, the service's own level at ask),
+// the real evaluator holds each one for approval. That is not what a new
+// service does by itself. It catches a read tool broad enough to swallow
+// one (a raw `/projects/*` prefix covering `/projects/{id}/variables`).
 //
 // GitHub is the one opted-in catalog with such a GET: its secret scanning
 // alerts return the leaked secret, under `get_repo`'s `/repos/*/*` itself.
-// The gateway holds them whatever the grant allows, so they are pinned there
+// The gateway holds them whatever the permissions allow, so they are pinned there
 // (`apps/gateway/crates/policy-engine/src/secret_reads.rs` and the
 // `grant-other-reads-writes` gateway e2e), not by this evaluator.
 
-/** A GET the default grant must hold, and the doc that says why. */
+/** A GET no read tool may cover, and the doc that says why. */
 interface SensitiveRead {
   host: string;
   path: string;
@@ -240,13 +237,12 @@ const SENSITIVE_READS: Record<string, SensitiveRead[]> = {
   ],
 };
 
-/** Catalogs that keep Other reads on Needs approval (no opt-in) with no
- * SENSITIVE_READS case, each with the reason. Every other catalog opts in,
- * so a new catalog has to land in one list or the other on purpose. */
+/** Catalogs left unmarked with no SENSITIVE_READS case, each with the
+ * reason. Every other catalog is marked, so a new catalog has to land in
+ * one list or the other on purpose. */
 const HELD = new Set([
   ...Object.keys(SENSITIVE_READS),
-  // `unlisted: "block"`: Always allow is invalid, and Query-protocol services
-  // run any Action, deletes included, as a GET.
+  // Query-protocol services run any Action, deletes included, as a GET.
   "aws",
   "aws-role",
   // Its read wildcard (`read_all`, GET on /v1/* and /v2/*) already covers
@@ -259,61 +255,43 @@ const HELD = new Set([
   "postgres",
 ]);
 
-const AGENT = "agent-1";
 const PROFILE = "profile-1";
 const CONNECTION = "conn-1";
 
-/** The default attach's stack as the evaluator reads it: grant rows naming
- * the vault's profile, bound to the connection that wins injection. */
-const defaultStack = (provider: string): NewRule[] =>
-  compileConnectionStack(
-    "Grant: a · c",
-    provider,
-    defaultConnectionGrant(provider),
-  ).map((rule, i) => ({
-    scope: "workspace",
-    priority: i,
-    isDefault: false,
-    source: "grant",
-    name: rule.name,
-    identities: [{ type: "profile", id: PROFILE }],
-    targets: [
-      {
-        kind: "connection",
-        connectionId: CONNECTION,
-        provider,
-        tools: rule.tools,
-        method: rule.method ?? null,
-      },
-    ],
-    action: rule.action,
-    requireApproval: rule.requireApproval,
-    rateLimit: null,
-    rateLimitWindow: null,
-    conditions: null,
-  }));
+/** A vault that allows every read tool of the app and holds the rest: one
+ * allow row per read tool, then the service's own level at ask. */
+const readsAllowedStack = (def: AppPermissionDefinition) =>
+  permissionStack(
+    {
+      service: "ask",
+      tools: def.groups
+        .filter((group) => group.category === "read")
+        .flatMap((group) => allGroupTools(group))
+        .map((tool) => ({ tool: tool.id, level: "allow" as const })),
+    },
+    { profileId: PROFILE, connectionId: CONNECTION, provider: def.provider },
+  );
 
-describe("default Other reads: opt-in per audited catalog", () => {
+describe("the unlistedReads mark: one per audited catalog", () => {
   const definitions = getAppPermissionDefinitions();
 
-  it("every catalog is either opted in or held on purpose", () => {
+  it("every catalog is either marked or left unmarked on purpose", () => {
     for (const def of definitions) {
-      expect(defaultOtherReads(def), def.provider).toBe(
-        HELD.has(def.provider) ? "ask" : "allow",
+      expect(def.unlistedReads, def.provider).toBe(
+        HELD.has(def.provider) ? undefined : "allow",
       );
     }
   });
 
-  it("no catalog that blocks unlisted requests opts in", () => {
+  it("no catalog marked unlisted: block is marked", () => {
     for (const def of definitions.filter((d) => d.unlisted === "block")) {
       expect(def.unlistedReads, def.provider).toBeUndefined();
     }
   });
 
-  // `exhaustive` hides the "Not listed above" rows. That is honest only when
-  // nothing outside the tools can be allowed or held: the catalog must also
-  // block unlisted requests, or the hidden rows would still decide them.
-  it("every exhaustive catalog blocks unlisted requests", () => {
+  // The two marks go together: a catalog whose tools are every request is
+  // one with nothing outside them.
+  it("every catalog marked exhaustive is marked unlisted: block", () => {
     const exhaustive = definitions.filter((d) => d.exhaustive);
     expect(exhaustive.map((d) => d.provider)).toContain("postgres");
     for (const def of exhaustive) {
@@ -325,17 +303,24 @@ describe("default Other reads: opt-in per audited catalog", () => {
     Object.entries(SENSITIVE_READS).flatMap(([provider, reads]) =>
       reads.map((read) => [provider, read.why, read] as const),
     ),
-  )("%s: the default grant holds a GET that %s", (provider, _why, read) => {
-    const decision = evaluateNew(defaultStack(provider), {
-      host: read.host,
-      path: read.path,
-      method: "GET",
-      agentId: AGENT,
-      profileId: PROFILE,
-      hasInjections: true,
-      isLlmHost: false,
-      winningConnectionId: CONNECTION,
-    });
-    expect(decision).toMatchObject({ action: "allow", requireApproval: true });
-  });
+  )(
+    "%s: no read tool covers a GET that %s, so it is held only when the service's own level is ask",
+    (provider, _why, read) => {
+      const def = definitions.find((d) => d.provider === provider);
+      if (!def) throw new Error(`no catalog for ${provider}`);
+      const decision = evaluateNew(readsAllowedStack(def), {
+        host: read.host,
+        path: read.path,
+        method: "GET",
+        profileId: PROFILE,
+        hasInjections: true,
+        isLlmHost: false,
+        winningConnectionId: CONNECTION,
+      });
+      expect(decision).toMatchObject({
+        action: "allow",
+        requireApproval: true,
+      });
+    },
+  );
 });

@@ -36,24 +36,26 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
 /**
  * Read like renders spread over frames: often, and for longer than the
  * store's one-second grace before it stops, which is when it starts again.
+ * The clock is faked, so the second and a half costs no real time.
  */
 const readOften = async (read: () => void) => {
-  const until = Date.now() + 1500;
-  while (Date.now() < until) {
+  for (let ms = 0; ms < 1500; ms++) {
     read();
-    await new Promise((resolve) => setTimeout(resolve, 1));
+    await vi.advanceTimersByTimeAsync(1);
   }
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await vi.advanceTimersByTimeAsync(20);
 };
 
 describe("the session is read once", { timeout: 10_000 }, () => {
   it("fetches once however often the store is read", async () => {
+    vi.useFakeTimers();
     const client = createOnpremAuthClient();
     const session = client.$store.atoms.session;
     expect(session).toBeDefined();
@@ -69,6 +71,7 @@ describe("the session is read once", { timeout: 10_000 }, () => {
     // times). A render that never commits keeps nothing, not even its memo.
     // Here a child suspends on first mount, so each try is thrown away.
     vi.resetModules();
+    vi.useFakeTimers();
     const { OnpremAuthProvider: Provider } =
       await import("./auth-provider-onprem");
     let tries = 0;

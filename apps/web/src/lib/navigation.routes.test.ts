@@ -1,14 +1,14 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { describe, expect, it } from "vitest";
-import type { ScreenPage, WorkspacePage } from "./navigation";
+import { VAULT_PAGES, type ScreenPage } from "./navigation";
 
 /**
  * Two guards that keep `lib/navigation.ts` the only place a dashboard URL is
  * spelled out, so a page can move by editing a
  * builder rather than hunting template literals:
  *
- * 1. No source file builds a `/w/<id>`, `/org/<id>` or `/o/<id>` URL by hand. The
+ * 1. No source file builds a `/v/<id>`, `/org/<id>` or `/o/<id>` URL by hand. The
  *    builders exist for that; a new literal is a link the next move strands.
  * 2. The builders' page unions match the route tree, both ways: a page in
  *    the union that no longer exists is a dead link the type system would
@@ -36,7 +36,7 @@ describe("hand-built dashboard URLs", () => {
       .flatMap((f) => {
         const lines = readFileSync(f, "utf8").split("\n");
         return lines.flatMap((line, i) =>
-          /[`"']\/(w|org|o)\/\$\{/.test(line)
+          /[`"']\/(v|w|org|o)\/\$\{/.test(line)
             ? [`${relative(SRC, f)}:${i + 1}: ${line.trim()}`]
             : [],
         );
@@ -67,9 +67,7 @@ const staticPages = (root: string): string[] =>
 const SCREEN_PAGES = [
   "",
   "vaults",
-  "agents",
   "usage",
-  "activity",
   "settings",
   "settings/general",
   "settings/api-keys",
@@ -78,23 +76,12 @@ const SCREEN_PAGES = [
   "settings/plan",
   "settings/members",
   "settings/groups",
-  "settings/shared-items",
+  "settings/shared-services",
   "settings/sign-in",
 ] as const satisfies readonly ScreenPage[];
 
 // Linked before they land. Empty: every page the redirects send to exists.
 const SCREEN_PAGES_PENDING = new Set<string>([]);
-
-const WORKSPACE_PAGES = [
-  "",
-  "agents",
-  "activity",
-  "connections",
-  "settings",
-  "settings/general",
-  "settings/install",
-  "settings/api-key",
-] as const satisfies readonly WorkspacePage[];
 
 describe("route builder unions", () => {
   // Every old organization address redirects now (`screens-redirects.js`):
@@ -111,20 +98,25 @@ describe("route builder unions", () => {
     );
   });
 
+  // The vault's own pages sit under a dynamic segment, which the walk
+  // above drops: they are held against their folder here.
+  it("VaultPage names exactly the pages directly under /o/[orgId]/v/[vaultId]", () => {
+    const vault = join(APP, "o", "[orgId]", "v", "[vaultId]");
+    const pages = readdirSync(vault)
+      .filter((entry) => existsSync(join(vault, entry, "page.tsx")))
+      .concat(existsSync(join(vault, "page.tsx")) ? [""] : []);
+    expect(pages.sort()).toEqual([...VAULT_PAGES].sort());
+  });
+
   it("a pending screen page is not in the tree yet", () => {
     const tree = new Set(staticPages(join(APP, "o", "[orgId]")));
     expect([...SCREEN_PAGES_PENDING].filter((u) => tree.has(u))).toEqual([]);
   });
 
-  // Every old workspace address is one page now: the root and a catch-all
-  // below it, which send the browser on to the vault. So every name in
-  // WorkspacePage lands, and no static page is left to list.
-  it("WorkspacePage lands on the old workspace page, at the root and below", () => {
-    const ws = join(APP, "w", "[workspaceId]");
-    expect(staticPages(ws)).toEqual([""]);
-    expect(
-      walk(ws).some((f) => f.endsWith(join("[...rest]", "page.tsx"))),
-    ).toBe(true);
-    expect(WORKSPACE_PAGES.length).toBeGreaterThan(0);
+  // The old workspace addresses went with their pages: the short link
+  // `/v/<vaultId>` is the one address that names a vault alone.
+  it("no page is left under /w, and the short link has its page", () => {
+    expect(existsSync(join(APP, "w"))).toBe(false);
+    expect(existsSync(join(APP, "v", "[vaultId]", "page.tsx"))).toBe(true);
   });
 });

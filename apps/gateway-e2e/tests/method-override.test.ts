@@ -1,6 +1,6 @@
 import { describe, expect } from "vitest";
 
-import { compiledGrantStack } from "../src/fixtures.js";
+import { chooseTools } from "../src/fixtures.js";
 import { startForwardProxy } from "../src/forward-proxy.js";
 import { throughProxy } from "../src/proxy.js";
 import { scenario, type Cx } from "../src/scenario.js";
@@ -23,11 +23,13 @@ const ISSUES = `${GH}/repos/acme/web/issues`;
 const RECORD =
   "http://acme.my.salesforce.com/services/data/v62.0/sobjects/Contact/003AA00000AbCdEFGH";
 
-/** A customized GitHub grant: listing issues allowed, creating them Never. */
+/** A GitHub service set tool by tool: listing issues allowed, creating them Never. */
 const listIssuesOnly = {
   appConnections: [{ provider: "github-app", label: "acme" }],
-  rules: compiledGrantStack("github-app", ["list_issues"], {
+  ...chooseTools("github-app", {
+    allow: ["list_issues"],
     otherReads: "allow",
+    otherWrites: "ask",
   }),
 };
 
@@ -45,7 +47,15 @@ const proxied = async (
       },
     });
     const res = await send(gw.origin);
-    return { res, forwarded: proxy.requests().map((r) => r.url) };
+    return {
+      res,
+      // What went out, and whether it carried the account's credential:
+      // only the read permission puts it on.
+      forwarded: proxy.requests().map((r) => ({
+        url: r.url,
+        credential: r.header("authorization") !== undefined,
+      })),
+    };
   } finally {
     await proxy.close();
   }
@@ -53,21 +63,29 @@ const proxied = async (
 
 describe("method overrides", () => {
   scenario(
-    "a POST dressed as a GET can't create an issue through a read grant",
+    "a POST dressed as a GET can't create an issue through a read permission",
     async (cx) => {
       await cx.seed(listIssuesOnly);
-      const { res, forwarded } = await proxied(cx, (origin) =>
-        throughProxy(origin, {
+      const { res, forwarded } = await proxied(cx, async (origin) => {
+        // The control: the read the permission allows goes out with the
+        // credential. So the refusal below is the override's.
+        const read = await throughProxy(origin, {
+          url: ISSUES,
+          token: cx.ids.sessionToken,
+          timeoutMs: 30_000,
+        });
+        expect(read.status).toBe(200);
+        return throughProxy(origin, {
           method: "POST",
           url: ISSUES,
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           headers: {
             "content-type": "application/json",
             "x-http-method-override": "GET",
           },
           body: JSON.stringify({ title: "e2e" }),
-        }),
-      );
+        });
+      });
       expect(res.status).toBe(403);
       expect(res.json()).toMatchObject({
         error: "method_override_refused",
@@ -75,10 +93,13 @@ describe("method overrides", () => {
         override: "GET",
       });
       // The agent is told what to do instead.
-      expect((res.json() as { message: string }).message).toMatch(
-        /using the method you mean as the HTTP method itself/,
-      );
-      expect(forwarded).toEqual([]);
+      expect(res.json()).toMatchObject({
+        message: expect.stringMatching(
+          /using the method you mean as the HTTP method itself/,
+        ),
+      });
+      // Only the control went out.
+      expect(forwarded).toEqual([{ url: ISSUES, credential: true }]);
     },
   );
 
@@ -89,7 +110,7 @@ describe("method overrides", () => {
       const res = await throughProxy((await cx.startGateway()).origin, {
         method: "POST",
         url: ISSUES,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ title: "e2e" }),
       });
@@ -105,13 +126,13 @@ describe("method overrides", () => {
       const { res, forwarded } = await proxied(cx, (origin) =>
         throughProxy(origin, {
           url: ISSUES,
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           headers: { "x-http-method-override": "get" },
           timeoutMs: 30_000,
         }),
       );
       expect(res.status).toBe(200);
-      expect(forwarded).toEqual([ISSUES]);
+      expect(forwarded).toEqual([{ url: ISSUES, credential: true }]);
     },
   );
 
@@ -124,7 +145,7 @@ describe("method overrides", () => {
       const res = await throughProxy(gw.origin, {
         method: "POST",
         url: `${RECORD}?_HttpMethod=DELETE`,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
       expect(res.status).toBe(403);
       expect(res.json()).toMatchObject({

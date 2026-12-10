@@ -88,9 +88,8 @@ export interface CredentialsFlowProps {
   preContent?: ReactNode;
   onSuccess: (connection?: { id: string; label: string | null }) => void;
   onError: (message: string) => void;
-  workspaceId?: string;
+  vaultId?: string;
   orgId?: string;
-  agentId?: string;
   method?: string;
   onBack?: () => void;
   /** Opt-in verification keeps this form mounted until it resolves. */
@@ -109,9 +108,8 @@ export const CredentialsFlow = ({
   preContent,
   onSuccess,
   onError,
-  workspaceId,
+  vaultId,
   orgId,
-  agentId,
   method,
   onBack,
   onSaved,
@@ -224,7 +222,7 @@ export const CredentialsFlow = ({
           appId: app.id,
           scope: orgId
             ? { kind: "organization", organizationId: orgId }
-            : { kind: "workspace", workspaceId },
+            : { kind: "vault", vaultId },
           body: {
             // Only what is on screen: a field hidden by `showWhen` (a CA
             // certificate under Encrypt only) is never submitted.
@@ -239,7 +237,6 @@ export const CredentialsFlow = ({
               ? { label: connectionLabel.trim() }
               : {}),
             ...(method ? { method } : {}),
-            ...(agentId ? { agentId } : {}),
           },
         });
       } finally {

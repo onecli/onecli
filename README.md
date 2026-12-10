@@ -18,10 +18,10 @@
 
 **OneCLI is an open-source vault for the keys your AI agents use.**
 
-Put your API keys, LLM keys and connected apps in a vault, then connect an agent to it. The agent keeps calling GitHub, Stripe or OpenAI exactly as it does today, and the OneCLI gateway attaches the right key on the way out. The agent never gets the key itself, so there's nothing for it to print, log or leak.
+Put your API keys, LLM keys and connected apps in a vault as services, then start an agent session for the ones an agent needs. The agent keeps calling GitHub, Stripe or OpenAI exactly as it does today, and the OneCLI gateway attaches the right key on the way out. The agent never gets the key itself, so there's nothing for it to print, log or leak.
 
 > [!NOTE]
-> **Are you an agent?** Run `onecli status` to check whether you're connected. If you aren't, run `onecli connect` and show your person the link and code it prints. They approve it, and you're connected.
+> **Are you an agent?** Run `onecli status` to check whether you have an agent session. If you don't, run `onecli connect` and show your person the link and code it prints. They pick the services and approve, and your session starts.
 
 <p align="center">
   <a href="#the-problem">The problem</a> ·
@@ -74,18 +74,18 @@ Agents like Claude Code, Hermes and OpenClaw can't do much without your GitHub t
 ### <img alt="" src="assets/icons/flow.svg" width="24" height="29" align="absmiddle"> How it works
 
 <p align="center">
-  <img alt="Your agent sends a normal API call with no key in it. The OneCLI gateway adds the key from the agent's vault and sends the same call on to GitHub." src="assets/how-it-works.gif" width="100%">
+  <img alt="Your agent sends a normal API call with no key in it. The OneCLI gateway adds the key from the session's vault and sends the same call on to GitHub." src="assets/how-it-works.gif" width="100%">
 </p>
 
-#### 1. Make a vault and put things in it
+#### 1. Make a vault and add services
 
-Each thing is an item: a connected app, an API key or an LLM key. The value is encrypted when you save it and nobody sees it again, you included.
+A service is a connected app, an API key or an LLM key. The value is encrypted when you save it and nobody sees it again, you included.
 
 <p align="center">
-  <img alt="The OneCLI dashboard showing a vault called Engineering. It has five items: API keys for Linear, Sentry and Stripe, and LLM keys for OpenAI and Anthropic. Each row shows the host the key works on and what agents may do with it (always allowed, or needs approval) and when it was last used. Three agents are connected." src="assets/product-vault.png" width="100%">
+  <img alt="The OneCLI dashboard showing the Services page of a vault called Engineering. It has five services: API keys for Linear, Sentry and Stripe, and LLM keys for OpenAI and Anthropic. Each row shows the host the key works on and a link to manage what agents may do with it." src="assets/product-vault.png" width="100%">
 </p>
 
-#### 2. Connect an agent
+#### 2. Start an agent session
 
 Paste this prompt into the coding agent you already use, such as Claude Code or Codex, then approve its sign-in in your browser:
 
@@ -97,13 +97,19 @@ Paste this prompt into the coding agent you already use, such as Claude Code or 
 >
 > Or run `curl -fsSL https://onecli.sh/start | sh` in a terminal. It installs the CLI, signs you in and offers to start a coding agent it finds, with the same prompt.
 
-That agent becomes your manager: it signs in as you and connects your other agents where they run. It never connects itself, so its own settings stay as they are. To connect another agent later, click **Connect an agent** on the vault's page and give the prompt it shows to your manager, or run `onecli connect` where the new agent runs and approve the link and code it prints. The new agent can run in an E2B or Daytona sandbox, in Docker, on a server of your own or on your own computer.
+That agent becomes your manager: it signs in as you and starts agent sessions for your other agents where they run. It never uses a session itself, so its own settings stay as they are.
 
-Each place you connect becomes one named agent with its own credential. The agent shows up on the vault's page, and you can disconnect it whenever you like.
+An agent session is a token for the services you pick from one vault, with an end date. There are three more ways to start one:
+
+- **On your own computer:** `onecli run --vault Engineering -- claude` starts a session with your sign-in and ends it when the command exits. The agent never holds the token.
+- **For a server, a sandbox or CI:** click **New agent session** on the vault's **Agent sessions** page, or run `onecli sessions create`. The token is shown once. Pass it to the place the agent runs.
+- **When the agent has nothing yet:** it runs `onecli connect` and shows you a link and a code. You pick the vault and the services, and approve.
+
+Every session shows up on the vault's **Agent sessions** page with who started it, its services and its end date. You can add or remove services, move the end date, or end it whenever you like.
 
 #### 3. Leave the agent alone
 
-It keeps making API calls the way it always did. The gateway looks up the vault's permission for that call, attaches the key and passes the request along. A key only ever goes to the host its item was made for.
+It keeps making API calls the way it always did. The gateway checks that the session has a service for the call, looks up that service's permission, attaches the key and passes the request along. A key only ever goes to the host its service was made for.
 
 <br>
 
@@ -112,10 +118,11 @@ It keeps making API calls the way it always did. The gateway looks up the vault'
 ### <img alt="" src="assets/icons/plug.svg" width="24" height="29" align="absmiddle"> Works with
 
 <p align="center">
-  <img alt="Agents: Claude Code, Codex, Cursor, Hermes, OpenClaw and OpenCode. Apps and keys: GitHub, Gmail, GitLab, Linear, Notion, Stripe, Sentry, HubSpot, Google Drive, Jira, Salesforce, Postgres, OpenAI, Anthropic, Vercel, Datadog, Supabase, PostHog, Google Calendar and more." src="assets/works-with.png" width="100%">
+  <img alt="Agents: Claude Code, Codex, Cursor, Hermes, OpenClaw and OpenCode. Sandboxes: E2B, Daytona, boat, Docker, GitHub Actions and Linux. Apps and keys: GitHub, Gmail, GitLab, Linear, Notion, Stripe, Google Drive, Jira, Postgres, OpenAI, Anthropic, Datadog, PostHog and HubSpot." src="assets/works-with.png" width="100%">
 </p>
 
-- **Agents:** Claude Code, Codex, Cursor, Hermes, OpenClaw, OpenCode, or one you wrote yourself. If it runs in a sandbox, in Docker, on a Linux server or on a Mac, it can connect. On Windows, use WSL.
+- **Agents:** Claude Code, Codex, Cursor, Hermes, OpenClaw, OpenCode, or one you wrote yourself.
+- **Sandboxes:** E2B, Daytona, boat, Modal and Vercel Sandbox. An agent in Docker, on a Linux server, in a CI job or on a Mac can use an agent session too. On Windows, use WSL.
 - **Connected apps:** GitHub, GitLab, Gmail, Google Drive, Google Calendar, Linear, Notion, Jira, Salesforce, HubSpot, Sentry, Datadog and more, about 75 apps in all. Most of them sign in with OAuth, so there's no key to copy. On a self-hosted install, those need your own OAuth app first, which you add in Settings.
 - **API keys and LLM keys:** Stripe, OpenAI, Anthropic, and anything else that takes a key. Postgres too.
 - **Password managers:** a vault can also fetch keys on demand from [Bitwarden or 1Password](docs/vault-integration.md), so they're never stored in OneCLI.
@@ -128,15 +135,11 @@ It keeps making API calls the way it always did. The gateway looks up the vault'
 
 ### <img alt="" src="assets/icons/vault.svg" width="24" height="29" align="absmiddle"> Vaults are the boundary
 
-<p align="center">
-  <img alt="Three vaults: Engineering, Support and Sales. Each vault holds its own items and has its own agents. One vault per agent, one vault per item, zero keys seen by agents." src="assets/vaults.png" width="100%">
-</p>
+A vault is a box of services. An agent reaches it through an agent session. What an agent can reach comes down to three rules:
 
-A vault is a box of items with some agents plugged into it. What an agent can reach comes down to three rules:
-
-- **One agent, one vault.** An agent can use everything in its vault and nothing else. If you connect a place that already holds an agent on another vault, it refuses. To really move the agent, connect again with `--replace`.
-- **One item, one vault.** Items aren't shared between vaults. When two vaults need the same key, put a copy in each.
-- **No per-agent rules.** Two agents on the same vault can do exactly the same things. If one of them should have less access, give it a smaller vault.
+- **One session, one vault.** A session lists the services you picked from its vault, and the agent can use those and nothing else. An agent that needs two vaults gets two sessions.
+- **One service, one vault.** A service belongs to the vault it was added to. When two vaults need the same key, put a copy in each. On OneCLI Cloud an admin can also share one service with several vaults: see the table below.
+- **A session picks services, not permissions.** What an agent may do with a service is set on the service, and it is the same for every session. If one agent should reach less, give its session fewer services.
 
 <br>
 
@@ -145,18 +148,18 @@ A vault is a box of items with some agents plugged into it. What an agent can re
 ### <img alt="" src="assets/icons/approve.svg" width="24" height="29" align="absmiddle"> Permissions and approvals
 
 <p align="center">
-  <img alt="A GitHub item with three tools: List issues is set to always allow, Create pull request to needs approval, Delete branch to never. Next to it, a held request waits for a person to approve or deny." src="assets/permissions.png" width="100%">
+  <img alt="A GitHub service with three tools: List issues is set to always allow, Create pull request to needs approval, Delete branch to never. Next to it, a held request waits for a person to approve or deny." src="assets/permissions.png" width="100%">
 </p>
 
-Permissions live on the item, one tool at a time, and they apply to every agent on that vault.
+Permissions live on the service, one tool at a time, and they apply to every agent session that has it.
 
 | Setting                     | What happens to the request                                                                                                          |
 | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | 🟢&nbsp;Always&nbsp;allow   | The gateway attaches the key and sends the request.                                                                                  |
 | 🟡&nbsp;Needs&nbsp;approval | The request waits, for up to 3 minutes, until someone who can use the vault approves or denies it. If nobody answers, it isn't sent. |
-| 🔴&nbsp;Never               | Blocked.                                                                                                                             |
+| 🔴&nbsp;Never               | Agents do not get the key. On one tool, that call is refused. On a whole service, a call to its host goes out without the key.       |
 
-Every new item starts as always allow: each tool of a connected app, and every API key and LLM key. An agent can use it right away. To make an action wait for a person, or to block it, change that tool's setting on the item.
+Every new service starts as always allow: each tool of a connected app, and every API key and LLM key. A session that has it can use it right away. To make an action wait for a person, or to block it, change that tool's setting on the service.
 
 <br>
 
@@ -164,14 +167,14 @@ Every new item starts as always allow: each tool of a connected app, and every A
 
 ### <img alt="" src="assets/icons/agent.svg" width="24" height="29" align="absmiddle"> What the agent sees
 
-An agent can ask what's in its vault. It gets back names, hosts, permissions and state. There is no command that returns a value.
+An agent can ask what its session has. It gets back names, hosts, permissions and state. There is no command that returns a value.
 
 ```bash
-# Is this agent connected, and to which vault?
+# Does this agent have a session, and on which vault?
 onecli status
 
-# The items it can use
-onecli items
+# The services it can use
+onecli services
 
 # Would this call be allowed?
 onecli check POST https://api.github.com/repos/acme/app/issues
@@ -179,7 +182,7 @@ onecli check POST https://api.github.com/repos/acme/app/issues
 # Run one command through the gateway
 onecli exec -- gh issue create --title "Flaky test"
 
-# Missing something? Ask your person to add it
+# Missing a service? Ask your person for it
 onecli request stripe
 ```
 
@@ -230,18 +233,18 @@ On Kubernetes, use the [Helm chart](charts/onecli/README.md): `helm install onec
 
 ### <img alt="" src="assets/icons/cloud.svg" width="24" height="29" align="absmiddle"> Open source and OneCLI Cloud
 
-Everything in this repository is Apache-2.0, and it's the whole product for one person: as many vaults, items and agents as you want, plus the gateway, the dashboard, the API and the CLI.
+Everything in this repository is Apache-2.0, and it's the whole product for one person: as many vaults, services and agent sessions as you want, plus the gateway, the dashboard, the API and the CLI.
 
 A team needs more than that: other people, vaults they share, single sign-on. That part is [OneCLI Cloud](https://onecli.sh), which we host.
 
-|                                                                | Open source | OneCLI Cloud |
-| -------------------------------------------------------------- | :---------: | :----------: |
-| Vaults, items, agents, permissions and approvals               |     ✅      |      ✅      |
-| Hosting                                                        |     You     |    OneCLI    |
-| Members, invites and roles                                     |     ➖      |      ✅      |
-| Vaults shared with chosen people                               |     ➖      |      ✅      |
-| Shared items: keys and apps an admin shares with chosen vaults |     ➖      |      ✅      |
-| Single sign-on, groups and user provisioning                   |     ➖      |      ✅      |
+|                                                             | Open source | OneCLI Cloud |
+| ----------------------------------------------------------- | :---------: | :----------: |
+| Vaults, services, agent sessions, permissions and approvals |     ✅      |      ✅      |
+| Hosting                                                     |     You     |    OneCLI    |
+| Members, invites and roles                                  |     ➖      |      ✅      |
+| Vaults shared with chosen people                            |     ➖      |      ✅      |
+| Shared services: keys and apps an admin shares with vaults  |     ➖      |      ✅      |
+| Single sign-on, groups and user provisioning                |     ➖      |      ✅      |
 
 <br>
 
@@ -265,8 +268,8 @@ A team needs more than that: other people, vaults they share, single sign-on. Th
 | Part                          | Built with | What it does                                                                                                          |
 | ----------------------------- | ---------- | --------------------------------------------------------------------------------------------------------------------- |
 | [Gateway](apps/gateway)       | Rust       | Sits between your agents and the internet. Checks every request against the vault's permissions and attaches the key. |
-| [API server](apps/api-server) | TypeScript | Vaults, items, agents, permissions and approvals, for the dashboard, the CLI and the SDKs.                            |
-| [Dashboard](apps/web)         | Next.js    | Where you create vaults, add items, connect agents and answer approvals.                                              |
+| [API server](apps/api-server) | TypeScript | Vaults, services, agent sessions, permissions and approvals, for the dashboard, the CLI and the SDKs.                 |
+| [Dashboard](apps/web)         | Next.js    | Where you create vaults, add services, start agent sessions and answer approvals.                                     |
 
 <br>
 

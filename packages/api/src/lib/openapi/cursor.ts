@@ -1,7 +1,7 @@
-import { createHmac, hkdfSync, timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "@hono/zod-openapi";
-import { OAUTH_STATE_SECRET, SECRET_ENCRYPTION_KEY } from "../env";
 import { ServiceError } from "../../services/errors";
+import { derivedKey } from "./derived-key";
 
 /**
  * Cursor paging for every `/v2` list.
@@ -23,27 +23,8 @@ export const PAGE_LIMIT_MAX = 100;
 /** The HKDF label: this key is for cursors only, never shared with another use. */
 const CURSOR_KEY_LABEL = "onecli/v2/cursor";
 
-let cachedKey: Buffer | undefined;
-
-/**
- * A key of its own, derived with HKDF-SHA256 from the server secret the API
- * already holds for signing (the OAuth state secret, else the secret
- * encryption key, the same order the OAuth state signer reads them in). No
- * new setting. Fails closed when neither is set.
- */
-const cursorKey = (): Buffer => {
-  if (cachedKey) return cachedKey;
-  const secret = OAUTH_STATE_SECRET || SECRET_ENCRYPTION_KEY;
-  if (!secret) {
-    throw new Error(
-      "Cursor signing needs OAUTH_STATE_SECRET or SECRET_ENCRYPTION_KEY.",
-    );
-  }
-  cachedKey = Buffer.from(
-    hkdfSync("sha256", secret, Buffer.alloc(0), CURSOR_KEY_LABEL, 32),
-  );
-  return cachedKey;
-};
+/** A key of its own (`derivedKey`). Fails closed with no server secret. */
+const cursorKey = (): Buffer => derivedKey(CURSOR_KEY_LABEL, "Cursor signing");
 
 /** `?limit=` and `?cursor=`, the query every list takes. */
 export const pageQuerySchema = z.object({

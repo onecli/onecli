@@ -1,7 +1,10 @@
 "use client";
 
 import type { Named, Usage } from "@/lib/api/v2-usage";
-import { agentWords, resultWords } from "@/lib/screens/activity/activity-words";
+import {
+  sessionWords,
+  resultWords,
+} from "@/lib/screens/activity/activity-words";
 import {
   activityHref,
   usageSpan,
@@ -19,7 +22,7 @@ import { UsageTiles, type UsageScope } from "./usage-tiles";
 export interface UsageBodyProps {
   orgId: string;
   usage: Usage;
-  /** The vault and agent the counts are narrowed to (the page's filters). */
+  /** The vault and session the counts are narrowed to (the page's filters). */
   scope: UsageScope;
   /** The counts are the last filter's, and new ones are loading. */
   stale: boolean;
@@ -53,8 +56,9 @@ const placeOf = (result: Result): Place => {
 const resultLabel = (result: Result): string =>
   result === "approval" ? "Asked first" : resultWords(result);
 
-/** The tiles, the chart a day and the three "By" cards. Every count opens
- *  the log over what it counted: the same days, vault and agent. */
+/** The tiles, the chart a day and the three "By" cards. A count of one
+ *  vault's requests opens that vault's Activity over what it counted: the
+ *  same days and session. A count over every vault has no log to open. */
 export const UsageBody = ({
   orgId,
   usage,
@@ -63,6 +67,7 @@ export const UsageBody = ({
   vaults,
 }: UsageBodyProps) => {
   const span = usageSpan(usage.byDay);
+  const vault = scope.vault;
   const log = (filters: ActivityLinkFilters) =>
     activityHref(orgId, { ...scope, ...span, ...filters });
   return (
@@ -77,7 +82,15 @@ export const UsageBody = ({
         ) : (
           <UsageChart
             byDay={usage.byDay}
-            dayHref={(date) => log({ days: { first: date } })}
+            dayHref={
+              vault
+                ? (date) =>
+                    vaultActivityHref(orgId, vault, {
+                      session: scope.session,
+                      days: { first: date },
+                    })
+                : undefined
+            }
           />
         )}
       </section>
@@ -90,24 +103,24 @@ export const UsageBody = ({
             key: vaultId,
             label: nameOf(vaults, vaultId),
             count,
-            // The count is narrowed to the page's agent too: so is its log.
+            // The count is narrowed to the page's session too: so is its log.
             href: vaultActivityHref(orgId, vaultId, {
               ...span,
-              agent: scope.agent,
+              session: scope.session,
             }),
           }))}
         />
         <CountList
-          title="By agent"
+          title="Busiest sessions"
           total={usage.total}
-          empty="No agent has made a request."
-          rows={usage.byAgent.map(({ agentId, agentName, count }) => ({
-            key: agentId,
+          empty="No session has made a request."
+          rows={usage.bySession.map(({ sessionId, sessionName, count }) => ({
+            key: sessionId,
             // The Activity log's words, and quieter, as there.
-            label: agentWords({ agentId, agentName }),
-            quiet: agentName === null,
+            label: sessionWords({ sessionId, sessionName }),
+            quiet: sessionName === null,
             count,
-            href: log({ agent: agentId }),
+            href: log({ session: sessionId }),
           }))}
         />
         <CountList

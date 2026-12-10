@@ -118,11 +118,47 @@ const inspect = (files) => {
     }
     // Either arm of a ternary may carry the hooks: a suite that picks its
     // options by a flag still boots with whichever arm the flag selects.
-    if (ts.isConditionalExpression(node))
-      return (
-        property(file, node.whenTrue, key, new Set(seen)) ??
-        property(file, node.whenFalse, key, new Set(seen))
+    // So the hooks are found in either arm, and what they must hold
+    // (capabilities) is asked of both.
+    if (ts.isConditionalExpression(node)) {
+      const arms = [node.whenTrue, node.whenFalse].map((arm) =>
+        property(file, arm, key, new Set(seen)),
       );
+      if (key === "capabilities")
+        return arms.every(Boolean) ? arms[0] : undefined;
+      return arms[0] ?? arms[1];
+    }
+    // A helper that builds the hooks (a door the suites share): what it
+    // returns is what is passed, so the key must be in every object it
+    // returns. A call that cannot be followed to such a helper proves
+    // nothing, and is read as hooks without the key.
+    if (ts.isCallExpression(node)) {
+      const callee = unwrap(node.expression);
+      if (!ts.isIdentifier(callee)) return undefined;
+      const local = bindings.get(file)?.get(callee.text);
+      const made = local?.imported
+        ? bindings.get(local.file)?.get(local.imported)
+        : local;
+      const helper = unwrap(made?.value);
+      if (
+        !helper ||
+        !(ts.isArrowFunction(helper) || ts.isFunctionExpression(helper))
+      )
+        return undefined;
+      // Every return of the helper itself, at any depth, but not those
+      // of a function written inside it.
+      const returned = [];
+      const collect = (inner) => {
+        if (ts.isReturnStatement(inner)) returned.push(inner.expression);
+        else if (!ts.isFunctionLike(inner)) ts.forEachChild(inner, collect);
+      };
+      if (ts.isBlock(helper.body)) ts.forEachChild(helper.body, collect);
+      else returned.push(helper.body);
+      const found = returned.map(
+        (value) => value && property(made.file, value, key, new Set(seen)),
+      );
+      return found.length && found.every(Boolean) ? found.at(-1) : undefined;
+    }
     if (!ts.isObjectLiteralExpression(node)) return undefined;
     let result;
     for (const entry of node.properties) {
@@ -234,8 +270,41 @@ test("hosted boot wiring rejects missing capabilities, including suite delegatio
     "createApiApp(session, { hooks: { capabilities: (null), routes } });",
     "// capabilities: privateBuildCapabilities\nensureEditionDefaults({ routes });",
     "createApiApp(session, flag ? { hooks: { accessCheck } } : {});",
+    // A helper that builds the hooks is read through to what it returns.
+    "const door = () => ({ routes }); createApiApp(session, { hooks: door() });",
+    "const door = () => ({ capabilities: undefined, routes }); createApiApp(session, { hooks: door() });",
+    "const base = { routes }; const door = () => ({ ...base, ...extra() }); createApiApp(session, { hooks: door() });",
+    "const door = (flat) => { if (flat) return { routes }; return { capabilities: privateBuildCapabilities }; }; createApiApp(session, { hooks: door() });",
+    "const door = () => { const hooks = { capabilities: privateBuildCapabilities }; use(hooks); }; createApiApp(session, { hooks: door() });",
+    // A call that cannot be followed proves nothing.
+    "createApiApp(session, { hooks: someHooks() });",
+    "createApiApp(session, { hooks: doors.build() });",
+    // A choice of hooks: each arm is held, not the first that passes.
+    "const door = () => ({ capabilities: privateBuildCapabilities }); createApiApp(session, { hooks: flag ? { routes } : door() });",
+    "const door = () => ({ capabilities: privateBuildCapabilities }); createApiApp(session, { hooks: flag ? door() : { routes } });",
   ])
     assert.equal(inspect(fixture(body)).length, 1, body);
+  // The suites' own shape: the door in a helper file, loaded in beforeAll.
+  const throughDoor = (door) =>
+    fixture(
+      'const { testHooks } = await import("./testing/door.js"); createApiApp(session, { hooks: testHooks() });',
+      {
+        "tests/testing/door.ts": `import { buildHooks } from "../../build-hooks.js"; export const testHooks = (overrides = {}) => ({ ...buildHooks, routes, ...withReasons(overrides) });`,
+        "build-hooks.ts": door,
+      },
+    );
+  assert.equal(
+    inspect(throughDoor("export const buildHooks = { accessCheck };")).length,
+    1,
+  );
+  assert.deepEqual(
+    inspect(
+      throughDoor(
+        "export const buildHooks = { accessCheck, capabilities: privateBuildCapabilities };",
+      ),
+    ),
+    [],
+  );
   const delegated = fixture(
     'import { suite } from "./boot-suite.js"; suite();',
     {
@@ -283,6 +352,11 @@ test("hosted boot wiring accepts explicit private and public build behaviour", (
     "createApiApp(session);",
     'const text = "ensureEditionDefaults({ routes })";',
     "const base = { capabilities: privateBuildCapabilities }; ensureEditionDefaults({ ...base, routes });",
+    // A helper that gives capabilities in every object it returns.
+    "const door = () => ({ capabilities: privateBuildCapabilities, routes }); createApiApp(session, { hooks: door() });",
+    "const door = (because) => { if (!because) throw new Error(); return { capabilities: privateBuildCapabilities, ...extra() }; }; createApiApp(session, { hooks: door('why') });",
+    "const full = () => ({ capabilities: privateBuildCapabilities, routes }); const flat = () => ({ capabilities: privateBuildCapabilities }); createApiApp(session, { hooks: roleChecks ? full() : flat() });",
+    "const door = () => { const inner = () => { return { routes }; }; return { capabilities: privateBuildCapabilities, inner }; }; createApiApp(session, { hooks: door() });",
   ])
     assert.deepEqual(inspect(fixture(body)), [], body);
   assert.deepEqual(

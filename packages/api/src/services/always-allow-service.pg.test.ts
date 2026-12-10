@@ -9,13 +9,18 @@ import {
 } from "vitest";
 
 import { holdVaultLock } from "../testing/hold-vault-lock.js";
-import { proofDatabaseUrl } from "../testing/pg-proof.js";
+import {
+  backendPid,
+  deferred,
+  proofDatabaseUrl,
+  waitForBlockedBy,
+} from "../testing/pg-proof.js";
 
 /**
- * "Always allow" on REAL PostgreSQL: the click flips the grant tool the
- * gateway named (ask → allow in the agent's connection grant, draft AND the
- * live published generation), approves the requests, and writes no rule of
- * its own. Whatever it cannot flip, it refuses without writing anything.
+ * "Always allow" on REAL PostgreSQL: the click flips the tool the gateway
+ * named (ask to allow in the vault's permissions for the service, draft AND
+ * the live published generation), approves the requests, and writes no rule
+ * of its own. Whatever it cannot flip, it refuses without writing anything.
  * The gateway is a fetch stub at its door for the api: the pending list and
  * the decide calls.
  *
@@ -26,30 +31,36 @@ const PROOF_URL = proofDatabaseUrl();
 
 type Db = typeof import("@onecli/db").db;
 type Service = typeof import("./always-allow-service");
-type Grants = typeof import("./grants-service");
+type Permissions = typeof import("./permission-service");
 type AccessCheckModule = typeof import("../providers/access-check");
 type AccessCheck = import("../providers/access-check").AccessCheck;
 
 let db: Db;
 let svc: Service;
-let grants: Grants;
+let perm: Permissions;
 let accessCheck: AccessCheckModule;
 let membershipAccessCheck: AccessCheck;
 
 const P = "aaproof-";
 const ORG = `${P}org`;
 const WORKSPACE = `${P}ws`;
-const AGENT = `${P}agent`;
+const SESSION = `${P}session`;
 const USER = `${P}user`;
 const CONN = `${P}conn`;
 // A sibling workspace of the same org, for the cross-tenant control.
 const OTHER_WORKSPACE = `${P}ws-other`;
-const OTHER_AGENT = `${P}agent-other`;
+const OTHER_SESSION = `${P}session-other`;
 const OTHER_CONN = `${P}conn-other`;
-// A second connection of the main agent, for the all-or-nothing check.
+// Another organization, with a vault, a session and a connection of its
+// own, for the cross-tenant control.
+const FOREIGN_ORG = `${P}org-foreign`;
+const FOREIGN_WORKSPACE = `${P}ws-foreign`;
+const FOREIGN_SESSION = `${P}session-foreign`;
+const FOREIGN_CONN = `${P}conn-foreign`;
+// A second connection of the main vault, for the all-or-nothing check.
 const SECOND_CONN = `${P}conn-2`;
 
-/** The grant row that asks for `update_record`, as of the last grant write. */
+/** The permission row that asks for `update_record`, as of the last write. */
 let holder = "";
 
 const pendingRow = (over: Record<string, unknown> = {}) => ({
@@ -60,8 +71,8 @@ const pendingRow = (over: Record<string, unknown> = {}) => ({
   path: "/v2/objects/people/records/4f9c2d1e-8b7a-4c3d-9e2f-1a2b3c4d5e6f",
   app: "attio",
   ruleId: holder,
-  grantTool: { connectionId: CONN, toolId: "update_record" },
-  agent: { id: AGENT },
+  alwaysAllowTool: { serviceId: CONN, toolId: "update_record" },
+  session: { id: SESSION },
   ...over,
 });
 
@@ -90,10 +101,26 @@ const stubGateway = () =>
     return new Response("{}");
   });
 
-const scope = () => ({ workspaceId: WORKSPACE, organizationId: ORG });
-
-const grantOf = async () =>
-  (await grants.getAgentGrants(scope(), AGENT)).connections[0]!;
+/** The vault's permissions for one Attio connection: its own level and
+ * the tools at each level. */
+const permissionsOf = async (
+  workspaceId = WORKSPACE,
+  connectionId = CONN,
+  organizationId = ORG,
+) => {
+  const read = perm.servicePermissionsFrom(
+    { table: "connection", id: connectionId, provider: "attio" },
+    await perm.loadVaultPermissionRules(organizationId, workspaceId),
+  );
+  const at = (level: string) =>
+    read.tools.filter((t) => t.level === level).map((t) => t.tool);
+  return {
+    service: read.service,
+    allow: at("allow"),
+    ask: at("ask"),
+    never: at("never"),
+  };
+};
 
 const publishedNames = async () => {
   const generation =
@@ -132,50 +159,85 @@ const askingRowFor = async (toolId: string) =>
   });
 
 /** A vault: a workspace with its access profile. */
-const makeVault = async (id: string) => {
+const makeVault = async (id: string, organizationId = ORG) => {
   const { vaultAccessProfileCreate } = await import("./access-profile-service");
   await db.workspace.create({
     data: {
       id,
       name: id,
-      organizationId: ORG,
-      accessProfile: vaultAccessProfileCreate(ORG),
+      organizationId,
+      accessProfile: vaultAccessProfileCreate(organizationId),
     },
   });
 };
 
-/** An agent on its vault's profile, as every connected agent is. */
-const makeVaultAgent = async (id: string, workspaceId: string) => {
-  await db.agent.create({
-    data: { id, name: id, workspaceId, identifier: `${id}-ident` },
+/** An agent session on a vault. */
+const makeSession = async (
+  id: string,
+  workspaceId: string,
+  organizationId = ORG,
+) => {
+  await db.agentSession.create({
+    data: {
+      id,
+      organizationId,
+      vaultId: workspaceId,
+      name: id,
+      tokenId: id.slice(-12).padStart(12, "0"),
+      secretHash: `${id}-hash`,
+      startedVia: "dashboard",
+      // A held call waits only while its session works, so it has a
+      // starter who can use the vault.
+      startedByUserId: USER,
+    },
   });
-  const link = await db.accessProfileVault.findFirstOrThrow({
-    where: { vaultId: workspaceId, organizationId: ORG },
+};
+
+/** A second app account of the vault, with no permission set, that the
+ * session has. */
+const sessionAlsoHas = async (connectionId: string) => {
+  await db.appConnection.create({
+    data: {
+      id: connectionId,
+      provider: "attio",
+      scope: "workspace",
+      status: "connected",
+      workspaceId: WORKSPACE,
+      label: "second attio account",
+    },
   });
-  await db.agentProfile.create({
-    data: { agentId: id, profileId: link.profileId, organizationId: ORG },
+  await db.agentSessionAccess.create({
+    data: {
+      organizationId: ORG,
+      sessionId: SESSION,
+      appConnectionId: connectionId,
+    },
   });
 };
 
 const clearWorkspaces = async () => {
-  const workspaceId = { in: [WORKSPACE, OTHER_WORKSPACE] };
+  const workspaceId = { in: [WORKSPACE, OTHER_WORKSPACE, FOREIGN_WORKSPACE] };
   await db.auditLog.deleteMany({ where: { workspaceId } });
   await db.policyRuleV2.deleteMany({ where: { workspaceId } });
   await db.appConnection.deleteMany({
-    where: { id: { in: [CONN, OTHER_CONN, SECOND_CONN] } },
+    where: { id: { in: [CONN, OTHER_CONN, SECOND_CONN, FOREIGN_CONN] } },
   });
-  await db.agent.deleteMany({ where: { id: { in: [AGENT, OTHER_AGENT] } } });
+  await db.agentSession.deleteMany({
+    where: { id: { in: [SESSION, OTHER_SESSION, FOREIGN_SESSION] } },
+  });
   await db.workspace.deleteMany({ where: { id: workspaceId } });
-  await db.accessProfile.deleteMany({ where: { organizationId: ORG } });
+  await db.accessProfile.deleteMany({
+    where: { organizationId: { in: [ORG, FOREIGN_ORG] } },
+  });
 };
 
-/** A connection of `provider` in `workspaceId`, granted to `agentId` the
- * product-default way (reads allowed, writes ask). */
-const grantDefault = async (
+/** A connection of `provider` in `workspaceId`, with the vault's
+ * permissions set to reads allowed and writes ask. */
+const allowReadsAskWrites = async (
   workspaceId: string,
-  agentId: string,
   connectionId: string,
   provider: string,
+  organizationId = ORG,
 ) => {
   await db.appConnection.create({
     data: {
@@ -187,19 +249,63 @@ const grantDefault = async (
       label: `${provider} account`,
     },
   });
-  await grants.setConnectionGrant(
-    { workspaceId, organizationId: ORG },
-    agentId,
-    connectionId,
-    { access: "default" },
-    USER,
+  // The vault's sessions have the app: a held call waits only while its
+  // session has the service it uses.
+  const sessions = await db.agentSession.findMany({
+    where: { vaultId: workspaceId },
+    select: { id: true },
+  });
+  await db.agentSessionAccess.createMany({
+    data: sessions.map((session) => ({
+      organizationId,
+      sessionId: session.id,
+      appConnectionId: connectionId,
+    })),
+  });
+  const writes = [...perm.toolClassesOf(provider)]
+    .filter(([, toolClass]) => toolClass === "write")
+    .map(([tool]) => ({ tool, level: "ask" as const }));
+  await perm.withVaultPolicyTx(workspaceId, USER, (tx) =>
+    perm.writeServicePermissionsInTx(
+      tx,
+      organizationId,
+      workspaceId,
+      { table: "connection", id: connectionId, provider },
+      { service: "allow", tools: writes },
+      USER,
+    ),
   );
+};
+
+/** Replaces the vault's permissions for a connection with "allow" alone,
+ * as a save in the dashboard does. */
+const allowEverything = async (workspaceId: string, connectionId: string) => {
+  const service = {
+    table: "connection" as const,
+    id: connectionId,
+    provider: "attio",
+  };
+  await perm.withVaultPolicyTx(workspaceId, USER, async (tx) => {
+    await perm.deleteServicePermissionsInTx(tx, workspaceId, service);
+    await perm.writeServicePermissionsInTx(
+      tx,
+      ORG,
+      workspaceId,
+      service,
+      { service: "allow", tools: [] },
+      USER,
+    );
+  });
 };
 
 const reset = async () => {
   await clearWorkspaces();
-  await db.organizationMember.deleteMany({ where: { organizationId: ORG } });
-  await db.organization.deleteMany({ where: { id: ORG } });
+  await db.organizationMember.deleteMany({
+    where: { organizationId: { in: [ORG, FOREIGN_ORG] } },
+  });
+  await db.organization.deleteMany({
+    where: { id: { in: [ORG, FOREIGN_ORG] } },
+  });
   await db.user.deleteMany({ where: { id: USER } });
 };
 
@@ -218,7 +324,7 @@ beforeAll(async () => {
     await import("../testing/membership-access-check"));
   accessCheck.initAccessCheck(membershipAccessCheck);
   svc = await import("./always-allow-service");
-  grants = await import("./grants-service");
+  perm = await import("./permission-service");
   const providers = await import("../providers");
   providers.initRuleActionGate({ assertAllowed: async () => {} });
   providers.initPolicyValidator({ validate: async () => {} });
@@ -243,16 +349,16 @@ afterAll(async () => {
   await db.$disconnect();
 });
 
-/** Each test starts from an Attio connection granted to the agent with the
- * product default (reads allowed, writes ask). */
+/** Each test starts from an Attio connection on the vault with reads
+ * allowed and writes ask, and one agent session on the vault. */
 beforeEach(async () => {
   if (!PROOF_URL) return;
   vi.restoreAllMocks();
   decided.length = 0;
   await clearWorkspaces();
   await makeVault(WORKSPACE);
-  await makeVaultAgent(AGENT, WORKSPACE);
-  await grantDefault(WORKSPACE, AGENT, CONN, "attio");
+  await makeSession(SESSION, WORKSPACE);
+  await allowReadsAskWrites(WORKSPACE, CONN, "attio");
   holder = (await askingRowFor("update_record")).logicalId;
   pending = [pendingRow()];
 });
@@ -274,7 +380,7 @@ describe.skipIf(!PROOF_URL)("always allow over real PostgreSQL", () => {
     const result = await run(["ap-1", "ap-2"]);
     expect(result.decided).toEqual(["ap-1", "ap-2"]);
     // The list, one decision for each request, and the cache flush that
-    // follows the grant change.
+    // follows the permission change.
     expect(
       gatewayCalls.map((call) => new URL(call.url).pathname).sort(),
     ).toEqual(
@@ -293,7 +399,7 @@ describe.skipIf(!PROOF_URL)("always allow over real PostgreSQL", () => {
   });
 
   it("moves the tool from 'needs approval' to 'allowed' on the vault, published, then approves", async () => {
-    const before = await grantOf();
+    const before = await permissionsOf();
     expect(before.ask).toContain("update_record");
     expect(before.allow).not.toContain("update_record");
 
@@ -302,43 +408,41 @@ describe.skipIf(!PROOF_URL)("always allow over real PostgreSQL", () => {
     expect(res).toEqual({ decided: ["ap-1"], alreadySettled: [], failed: [] });
     expect(decided).toEqual(["ap-1"]);
 
-    const after = await grantOf();
-    expect(after.access).toBe("custom");
+    const after = await permissionsOf();
     expect(after.allow).toContain("update_record");
     expect(after.ask).not.toContain("update_record");
-    // Everything else the grant asked for still asks; the catch-alls keep
-    // their choices.
+    // Everything else that asked still asks, and the service keeps its
+    // own level.
     expect(after.ask).toContain("create_record");
     expect(after.ask).toContain("delete_record");
     expect(after.allow).toEqual(
       expect.arrayContaining(before.allow.filter((t) => t !== "update_record")),
     );
-    expect(after.otherReads).toBe(before.otherReads);
-    expect(after.otherWrites).toBe(before.otherWrites);
+    expect(after.service).toBe(before.service);
+    expect(after.never).toEqual(before.never);
 
     // The live generation is the vault's permission rows and nothing else:
-    // no "Always allow:" rule, and the allowing row now names the tool.
+    // no "Always allow:" rule, no row asks for the tool, and the service's
+    // own allowing row (it names no tool) now covers it.
     const live = await publishedNames();
     expect(live.every((r) => r.source === "permission")).toBe(true);
     expect(live.some((r) => r.name.startsWith("Always allow:"))).toBe(false);
-    expect(live.some((r) => !r.asks && r.tools.includes("update_record"))).toBe(
-      true,
-    );
+    expect(live.filter((r) => !r.asks && r.tools.length === 0)).toHaveLength(1);
     expect(live.some((r) => r.asks && r.tools.includes("update_record"))).toBe(
       false,
     );
 
-    // Audited as the grant change it is (the same service as the dialog's).
+    // Audited as the permission change it is.
     const audit = await db.auditLog.findMany({
-      where: { workspaceId: WORKSPACE, service: "grant" },
+      where: { workspaceId: WORKSPACE, resource: "policy" },
     });
     expect(audit).toEqual([
       expect.objectContaining({
         action: "update",
         metadata: expect.objectContaining({
-          agentId: AGENT,
-          connectionId: CONN,
+          serviceId: CONN,
           alwaysAllow: "update_record",
+          approvalIds: "ap-1",
         }),
       }),
     ]);
@@ -354,12 +458,93 @@ describe.skipIf(!PROOF_URL)("always allow over real PostgreSQL", () => {
     const res = await run();
     await lock.released;
     expect(res).toEqual({ decided: ["ap-1"], alreadySettled: [], failed: [] });
-    const after = await grantOf();
+    const after = await permissionsOf();
     expect(after.allow).toContain("update_record");
     expect(after.ask).not.toContain("update_record");
   }, 40_000);
 
-  it("several requests on one card: each tool they name is flipped, in one grant write", async () => {
+  /**
+   * Another writer on the vault: takes the vault's lock, lets the click
+   * start, waits until the click is parked on that lock, then saves
+   * `tools` for the connection and commits. So the click's write always
+   * lands after the save, and the case never passes on timing.
+   */
+  const saveWhileTheClickWaits = async <T>(
+    tools: { tool: string; level: "allow" | "ask" | "never" }[],
+    click: () => Promise<T>,
+  ): Promise<PromiseSettledResult<T>> => {
+    const service = {
+      table: "connection" as const,
+      id: CONN,
+      provider: "attio",
+    };
+    const held = deferred();
+    const mayWrite = deferred();
+    let pid = 0;
+    const saved = perm.withVaultPolicyTx(WORKSPACE, USER, async (tx) => {
+      pid = await backendPid(tx);
+      held.release();
+      await mayWrite.promise;
+      await perm.deleteServicePermissionsInTx(tx, WORKSPACE, service);
+      await perm.writeServicePermissionsInTx(
+        tx,
+        ORG,
+        WORKSPACE,
+        service,
+        { service: "allow", tools },
+        USER,
+      );
+    });
+    await held.promise;
+    const clicked = Promise.allSettled([click()]);
+    try {
+      await waitForBlockedBy(db, pid);
+    } finally {
+      mayWrite.release();
+      await saved;
+    }
+    return (await clicked)[0];
+  };
+
+  it("keeps a Never that another person saved on another tool while the click waited", async () => {
+    // The click replaces every permission row of the service. It must work
+    // them out from what is stored when its write lands, not from a read
+    // made before it had the vault's lock.
+    stubGateway();
+    const res = await saveWhileTheClickWaits(
+      [
+        { tool: "update_record", level: "ask" },
+        { tool: "create_record", level: "ask" },
+        { tool: "delete_record", level: "never" },
+      ],
+      run,
+    );
+    expect(res).toEqual({
+      status: "fulfilled",
+      value: { decided: ["ap-1"], alreadySettled: [], failed: [] },
+    });
+    const after = await permissionsOf();
+    expect(after.never).toEqual(["delete_record"]);
+    expect(after.allow).toContain("update_record");
+    expect(after.ask).toContain("create_record");
+  }, 40_000);
+
+  it("refuses when the tool itself was set to Never while the click waited, and decides nothing", async () => {
+    stubGateway();
+    const res = await saveWhileTheClickWaits(
+      [
+        { tool: "update_record", level: "never" },
+        { tool: "create_record", level: "ask" },
+        { tool: "delete_record", level: "ask" },
+      ],
+      run,
+    );
+    expect(res.status).toBe("rejected");
+    expect(decided).toEqual([]);
+    expect((await permissionsOf()).never).toEqual(["update_record"]);
+  }, 40_000);
+
+  it("several requests on one card: each tool they name is flipped, in one permission write", async () => {
     const deleting = (await askingRowFor("delete_record")).logicalId;
     pending = [
       pendingRow(),
@@ -371,13 +556,13 @@ describe.skipIf(!PROOF_URL)("always allow over real PostgreSQL", () => {
         id: "ap-3",
         method: "DELETE",
         ruleId: deleting,
-        grantTool: { connectionId: CONN, toolId: "delete_record" },
+        alwaysAllowTool: { serviceId: CONN, toolId: "delete_record" },
       }),
     ];
     stubGateway();
     const res = await run(["ap-1", "ap-2", "ap-3"]);
     expect([...res.decided].sort()).toEqual(["ap-1", "ap-2", "ap-3"]);
-    const after = await grantOf();
+    const after = await permissionsOf();
     expect(after.allow).toEqual(
       expect.arrayContaining(["update_record", "delete_record"]),
     );
@@ -386,57 +571,106 @@ describe.skipIf(!PROOF_URL)("always allow over real PostgreSQL", () => {
     expect(after.ask).toContain("create_record");
   });
 
-  it("a hold from before the grant changed (the tool no longer asks): refuses, writes nothing", async () => {
+  it("a hold from before the permissions changed (the tool no longer asks): refuses, writes nothing", async () => {
     stubGateway();
     await run();
-    const flipped = await grantOf();
+    const flipped = await permissionsOf();
 
-    // A gateway that held a request under the OLD grant still names the
-    // old holder and tool; the grant no longer asks for it.
+    // A gateway that held a request under the OLD permissions still names
+    // the old holder and tool. The vault no longer asks for it.
     pending = [pendingRow({ id: "ap-9" })];
     await expect(run(["ap-9"])).rejects.toMatchObject({
       code: "UNPROCESSABLE",
     });
     expect(decided).toEqual(["ap-1"]);
-    expect(await grantOf()).toEqual(flipped);
+    expect(await permissionsOf()).toEqual(flipped);
   });
 
   it.each([
     [
-      "a request no grant tool describes (the catch-all held it)",
-      { grantTool: null },
+      "a request no tool describes (the service's own level held it)",
+      { alwaysAllowTool: null },
     ],
     ["a request with no holder (the Default Rule held it)", { ruleId: null }],
     [
-      "a holder that is not this grant's row",
+      "a holder that is not this vault's permission row",
       { ruleId: "some-custom-rule-logical-id" },
     ],
     [
       "a tool the holder does not ask for",
-      { grantTool: { connectionId: CONN, toolId: "list_records" } },
+      { alwaysAllowTool: { serviceId: CONN, toolId: "list_records" } },
     ],
     [
+      // The session has that connection too, so it is the holder's own
+      // connection that refuses it, not the missing service.
       "a tool on another connection",
-      { grantTool: { connectionId: "other-conn", toolId: "update_record" } },
+      {
+        alwaysAllowTool: { serviceId: SECOND_CONN, toolId: "update_record" },
+      },
+      () => sessionAlsoHas(SECOND_CONN),
     ],
     [
       "a send",
       {
         method: "POST",
         path: "/v2/notes/1/send",
-        grantTool: { connectionId: CONN, toolId: "update_record" },
+        alwaysAllowTool: { serviceId: CONN, toolId: "update_record" },
       },
     ],
     ["a titled send", { summary: { action: "Send contract to Alex" } }],
-  ])("refuses %s, writing nothing and deciding nothing", async (_l, over) => {
-    const before = await grantOf();
-    const liveBefore = await publishedNames();
-    pending = [pendingRow(over)];
+  ] as [string, Record<string, unknown>, (() => Promise<void>)?][])(
+    "refuses %s, writing nothing and deciding nothing",
+    async (_l, over, setUp) => {
+      await setUp?.();
+      const before = await permissionsOf();
+      const liveBefore = await publishedNames();
+      pending = [pendingRow(over)];
+      stubGateway();
+      await expect(run()).rejects.toMatchObject({ code: "UNPROCESSABLE" });
+      expect(decided).toEqual([]);
+      expect(await permissionsOf()).toEqual(before);
+      expect(await publishedNames()).toEqual(liveBefore);
+    },
+  );
+
+  it.each([
+    [
+      "a connection its session does not have",
+      { alwaysAllowTool: { serviceId: "other-conn", toolId: "update_record" } },
+      "This agent session no longer has this service, so its held call was dropped.",
+    ],
+    [
+      "a session that is not on this vault",
+      { session: { id: `${P}no-such-session` } },
+      "This agent session is over, so its held call was dropped.",
+    ],
+  ])(
+    "a held call that names %s is 409 before anything is read of its permission",
+    async (_l, over, message) => {
+      const before = await permissionsOf();
+      const liveBefore = await publishedNames();
+      pending = [pendingRow(over)];
+      stubGateway();
+      await expect(run()).rejects.toMatchObject({ code: "CONFLICT", message });
+      expect(decided).toEqual([]);
+      expect(await permissionsOf()).toEqual(before);
+      expect(await publishedNames()).toEqual(liveBefore);
+    },
+  );
+
+  it("a session that ended since the hold: 409, the permission is not changed and nothing is decided", async () => {
+    const before = await permissionsOf();
+    await db.agentSession.update({
+      where: { id: SESSION },
+      data: { endedAt: new Date() },
+    });
     stubGateway();
-    await expect(run()).rejects.toMatchObject({ code: "UNPROCESSABLE" });
+    await expect(run()).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: "This agent session is over, so its held call was dropped.",
+    });
     expect(decided).toEqual([]);
-    expect(await grantOf()).toEqual(before);
-    expect(await publishedNames()).toEqual(liveBefore);
+    expect(await permissionsOf()).toEqual(before);
   });
 
   it("refuses ids that are not pending (404) and users who can't write policy (403)", async () => {
@@ -445,7 +679,7 @@ describe.skipIf(!PROOF_URL)("always allow over real PostgreSQL", () => {
     await expect(run()).rejects.toMatchObject({ code: "NOT_FOUND" });
 
     pending = [pendingRow()];
-    const before = await grantOf();
+    const before = await permissionsOf();
     await db.organizationMember.update({
       where: { organizationId_userId: { organizationId: ORG, userId: USER } },
       data: { status: "suspended" },
@@ -453,7 +687,7 @@ describe.skipIf(!PROOF_URL)("always allow over real PostgreSQL", () => {
     try {
       await expect(run()).rejects.toMatchObject({ code: "FORBIDDEN" });
       expect(decided).toEqual([]);
-      expect(await grantOf()).toEqual(before);
+      expect(await permissionsOf()).toEqual(before);
     } finally {
       await db.organizationMember.update({
         where: {
@@ -470,7 +704,7 @@ describe.skipIf(!PROOF_URL)("always allow over real PostgreSQL", () => {
     // row itself instead of asking the access check fails the second.
     pending = [pendingRow()];
     stubGateway();
-    const before = await grantOf();
+    const before = await permissionsOf();
     await db.organizationMember.update({
       where: { organizationId_userId: { organizationId: ORG, userId: USER } },
       data: { role: "member" },
@@ -478,12 +712,12 @@ describe.skipIf(!PROOF_URL)("always allow over real PostgreSQL", () => {
     try {
       await expect(run()).rejects.toMatchObject({ code: "FORBIDDEN" });
       expect(decided).toEqual([]);
-      expect(await grantOf()).toEqual(before);
+      expect(await permissionsOf()).toEqual(before);
 
       // A build with no check of its own: an active member is the owner.
       accessCheck.initAccessCheck(accessCheck.ownerOfOwnOrganization);
       expect((await run()).decided).toEqual(["ap-1"]);
-      expect((await grantOf()).allow).toContain("update_record");
+      expect((await permissionsOf()).allow).toContain("update_record");
     } finally {
       accessCheck.initAccessCheck(membershipAccessCheck);
       await db.organizationMember.update({
@@ -495,12 +729,12 @@ describe.skipIf(!PROOF_URL)("always allow over real PostgreSQL", () => {
     }
   });
 
-  it("refuses a holder from ANOTHER workspace's grant (cross-tenant control), touching neither grant", async () => {
-    // A real asking grant row in a sibling workspace of the same org: its
+  it("refuses a holder from ANOTHER vault's permissions (a sibling vault of the same organization), touching neither vault", async () => {
+    // A real asking permission row in a sibling vault of the same org: its
     // logical id must resolve to nothing here, whatever the pending row says.
     await makeVault(OTHER_WORKSPACE);
-    await makeVaultAgent(OTHER_AGENT, OTHER_WORKSPACE);
-    await grantDefault(OTHER_WORKSPACE, OTHER_AGENT, OTHER_CONN, "attio");
+    await makeSession(OTHER_SESSION, OTHER_WORKSPACE);
+    await allowReadsAskWrites(OTHER_WORKSPACE, OTHER_CONN, "attio");
     const foreign = await db.policyRuleV2.findFirstOrThrow({
       where: {
         workspaceId: OTHER_WORKSPACE,
@@ -512,26 +746,134 @@ describe.skipIf(!PROOF_URL)("always allow over real PostgreSQL", () => {
     pending = [
       pendingRow({
         ruleId: foreign.logicalId,
-        agent: { id: OTHER_AGENT },
-        grantTool: { connectionId: OTHER_CONN, toolId: "update_record" },
+        session: { id: OTHER_SESSION },
+        alwaysAllowTool: { serviceId: OTHER_CONN, toolId: "update_record" },
       }),
     ];
-    const before = await grantOf();
+    const before = await permissionsOf();
     stubGateway();
+    // The row names the sibling vault's session, which is not on this
+    // vault: refused as a call no session here made.
+    await expect(run()).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(decided).toEqual([]);
+    expect(await permissionsOf()).toEqual(before);
+
+    // And with this vault's own session and connection named, the holder
+    // from the sibling vault still resolves to nothing here.
+    pending = [pendingRow({ ruleId: foreign.logicalId })];
     await expect(run()).rejects.toMatchObject({ code: "UNPROCESSABLE" });
     expect(decided).toEqual([]);
-    expect(await grantOf()).toEqual(before);
-    const theirs = (
-      await grants.getAgentGrants(
-        { workspaceId: OTHER_WORKSPACE, organizationId: ORG },
-        OTHER_AGENT,
-      )
-    ).connections[0]!;
+    expect(await permissionsOf()).toEqual(before);
+    const theirs = await permissionsOf(OTHER_WORKSPACE, OTHER_CONN);
     expect(theirs.ask).toContain("update_record");
   });
 
-  it("a card over two connections changes neither when one of the grants moved since the hold", async () => {
-    await grantDefault(WORKSPACE, AGENT, SECOND_CONN, "attio");
+  it("refuses a holder, a session and a vault of ANOTHER ORGANIZATION (cross-tenant control), touching neither", async () => {
+    // A whole second tenant: its own vault, session, connection and a real
+    // asking permission row.
+    await db.organization.create({
+      data: { id: FOREIGN_ORG, name: FOREIGN_ORG, slug: FOREIGN_ORG },
+    });
+    await makeVault(FOREIGN_WORKSPACE, FOREIGN_ORG);
+    await makeSession(FOREIGN_SESSION, FOREIGN_WORKSPACE, FOREIGN_ORG);
+    await allowReadsAskWrites(
+      FOREIGN_WORKSPACE,
+      FOREIGN_CONN,
+      "attio",
+      FOREIGN_ORG,
+    );
+    const foreign = await db.policyRuleV2.findFirstOrThrow({
+      where: {
+        workspaceId: FOREIGN_WORKSPACE,
+        status: "draft",
+        requireApproval: true,
+        targets: { some: { appTools: { has: "update_record" } } },
+      },
+    });
+    const theirRow = pendingRow({
+      ruleId: foreign.logicalId,
+      session: { id: FOREIGN_SESSION },
+      alwaysAllowTool: { serviceId: FOREIGN_CONN, toolId: "update_record" },
+    });
+    const before = await permissionsOf();
+    const theirsBefore = await permissionsOf(
+      FOREIGN_WORKSPACE,
+      FOREIGN_CONN,
+      FOREIGN_ORG,
+    );
+    expect(theirsBefore.ask).toContain("update_record");
+    stubGateway();
+    const untouched = async () => {
+      expect(decided).toEqual([]);
+      expect(await permissionsOf()).toEqual(before);
+      expect(
+        await permissionsOf(FOREIGN_WORKSPACE, FOREIGN_CONN, FOREIGN_ORG),
+      ).toEqual(theirsBefore);
+    };
+
+    // 1. On this vault, a row that names the other tenant's session: a
+    // call no session here made.
+    pending = [theirRow];
+    await expect(run()).rejects.toMatchObject({ code: "CONFLICT" });
+    await untouched();
+
+    // 2. On this vault, with this vault's own session and connection, the
+    // other tenant's holder resolves to nothing here.
+    pending = [pendingRow({ ruleId: foreign.logicalId })];
+    await expect(run()).rejects.toMatchObject({ code: "UNPROCESSABLE" });
+    await untouched();
+
+    // 3. The other tenant's VAULT named beside this organization, with a
+    // row where everything else matches that vault: only the organization
+    // differs. This organization's owner flips nothing there: the held
+    // call's session is looked up in the caller's organization, and is not
+    // found in it.
+    // That lookup runs first. Step 4 gets past it.
+    pending = [theirRow];
+    await expect(
+      svc.alwaysAllowApprovals({
+        workspaceId: FOREIGN_WORKSPACE,
+        organizationId: ORG,
+        userId: USER,
+        userEmail: `${USER}@x.test`,
+        approvalIds: ["ap-1"],
+      }),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    await untouched();
+
+    // 4. The same call with the held-call check stood in for, so the
+    // service's OWN two reads are what refuse: the vault's access record
+    // and the held sessions, each read in the caller's organization. The
+    // holder is found (it is that vault's real row), so nothing else
+    // refuses. With the organization taken out of BOTH reads this step
+    // goes red (run and seen: a later check then refuses, with another
+    // code). Taking it out of one alone changes
+    // nothing: the other read still finds no row, and no row can make one
+    // pass alone (the fences say which database key forbids it).
+    const standing = await import("./held-call-standing");
+    const stoodIn = vi
+      .spyOn(standing, "assertHeldCallsStand")
+      .mockResolvedValue(undefined);
+    try {
+      pending = [theirRow];
+      await expect(
+        svc.alwaysAllowApprovals({
+          workspaceId: FOREIGN_WORKSPACE,
+          organizationId: ORG,
+          userId: USER,
+          userEmail: `${USER}@x.test`,
+          approvalIds: ["ap-1"],
+        }),
+      ).rejects.toMatchObject({ code: "UNPROCESSABLE" });
+      expect(stoodIn).toHaveBeenCalledTimes(1);
+      await untouched();
+    } finally {
+      stoodIn.mockRestore();
+    }
+  });
+
+  it("a card over two connections changes neither when one's permissions moved since the hold", async () => {
+    await allowReadsAskWrites(WORKSPACE, SECOND_CONN, "attio");
     const secondHolder = await db.policyRuleV2.findFirstOrThrow({
       where: {
         workspaceId: WORKSPACE,
@@ -545,35 +887,27 @@ describe.skipIf(!PROOF_URL)("always allow over real PostgreSQL", () => {
         },
       },
     });
-    // The first connection's grant changes under the hold (a dialog save
-    // rewrites its stack, so the held logical id no longer resolves). The
-    // whole click is refused BEFORE any grant is written: the second
-    // connection's tool still asks. MUTATION-PROOF: writing each grant whose
-    // holder checks out and refusing at the end flips the second one.
+    // The first connection's permissions change under the hold (a save
+    // rewrites its rows, so the held logical id no longer resolves). The
+    // whole click is refused BEFORE anything is written: the second
+    // connection's tool still asks. MUTATION-PROOF: writing each service
+    // whose holder checks out and refusing at the end flips the second one.
     holder = (await askingRowFor("update_record")).logicalId;
     pending = [
       pendingRow({ ruleId: holder }),
       pendingRow({
         id: "ap-2",
         ruleId: secondHolder.logicalId,
-        grantTool: { connectionId: SECOND_CONN, toolId: "update_record" },
+        alwaysAllowTool: { serviceId: SECOND_CONN, toolId: "update_record" },
       }),
     ];
-    await grants.setConnectionGrant(
-      scope(),
-      AGENT,
-      CONN,
-      { access: "full" },
-      USER,
-    );
+    await allowEverything(WORKSPACE, CONN);
     stubGateway();
     await expect(run(["ap-1", "ap-2"])).rejects.toMatchObject({
       code: "UNPROCESSABLE",
     });
     expect(decided).toEqual([]);
-    const second = (
-      await grants.getAgentGrants(scope(), AGENT)
-    ).connections.find((c) => c.connectionId === SECOND_CONN)!;
+    const second = await permissionsOf(WORKSPACE, SECOND_CONN);
     expect(second.ask).toContain("update_record");
   });
 
@@ -589,26 +923,26 @@ describe.skipIf(!PROOF_URL)("always allow over real PostgreSQL", () => {
         path: "/incidents/PT4KHLK/status_updates",
         app: "pagerduty",
         summary: null,
-        grantTool: { connectionId: CONN, toolId: "send_status_update" },
+        alwaysAllowTool: { serviceId: CONN, toolId: "send_status_update" },
       }),
     ];
-    const before = await grantOf();
+    const before = await permissionsOf();
     stubGateway();
     await expect(run()).rejects.toMatchObject({
       code: "UNPROCESSABLE",
       message: expect.stringContaining("reaches another person"),
     });
     expect(decided).toEqual([]);
-    expect(await grantOf()).toEqual(before);
+    expect(await permissionsOf()).toEqual(before);
   });
 
   it("fails closed when the audit row cannot be written", async () => {
     // A real write failure inside the transaction: a trigger that rejects
-    // this suite's grant audit rows.
+    // this suite's permission audit rows.
     await db.$executeRawUnsafe(`
       CREATE OR REPLACE FUNCTION aaproof_reject_audit() RETURNS trigger AS $$
       BEGIN
-        IF NEW.vault_id = '${WORKSPACE}' AND NEW.service = 'grant' THEN
+        IF NEW.vault_id = '${WORKSPACE}' AND NEW.resource = 'policy' THEN
           RAISE EXCEPTION 'aaproof: audit write rejected';
         END IF;
         RETURN NEW;
@@ -618,39 +952,26 @@ describe.skipIf(!PROOF_URL)("always allow over real PostgreSQL", () => {
        FOR EACH ROW EXECUTE FUNCTION aaproof_reject_audit()`,
     );
     try {
-      const before = await grantOf();
+      const before = await permissionsOf();
       stubGateway();
       await expect(run()).rejects.toThrow();
       expect(decided).toEqual([]);
-      expect(await grantOf()).toEqual(before);
+      expect(await permissionsOf()).toEqual(before);
 
       // Control: the same flip under best-effort withAudit commits even
       // though its row is rejected, which is what the move prevents.
       const { withAudit } = await import("./audit-service");
       await withAudit(
-        () =>
-          grants.setConnectionGrant(
-            scope(),
-            AGENT,
-            CONN,
-            {
-              access: "custom",
-              allow: [...before.allow, "update_record"],
-              ask: before.ask.filter((t) => t !== "update_record"),
-              otherReads: before.otherReads,
-              otherWrites: before.otherWrites,
-            },
-            USER,
-          ),
+        () => allowEverything(WORKSPACE, CONN),
         () => ({
           workspaceId: WORKSPACE,
           userId: USER,
           userEmail: `${USER}@x.test`,
           action: "update",
-          service: "grant",
+          resource: "policy",
         }),
       );
-      expect((await grantOf()).allow).toContain("update_record");
+      expect((await permissionsOf()).allow).toContain("update_record");
     } finally {
       await db.$executeRawUnsafe(
         "DROP TRIGGER IF EXISTS aaproof_reject_audit ON audit_logs",

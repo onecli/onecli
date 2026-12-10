@@ -3,11 +3,11 @@ import type { Prisma } from "@onecli/db";
 import {
   assertVaultAccess,
   type PageSlice,
-  type VaultCaller,
+  type VaultReader,
 } from "./vault-service";
 
 // External sources are workspace-only (the model has no org scope columns), so
-// this takes a plain workspaceId like agent-service rather than a TenantScope.
+// this takes a plain workspaceId rather than a TenantScope.
 // The table is named `external_sources` (Prisma `VaultConnection`).
 export const listExternalSources = async (workspaceId: string) =>
   db.vaultConnection.findMany({
@@ -54,7 +54,7 @@ const sourceSelect = {
  * through the vault it belongs to.
  */
 export const listVaultSources = async (
-  caller: VaultCaller,
+  caller: VaultReader,
   vaultId: string,
   page: PageSlice<Prisma.VaultConnectionWhereInput>,
 ): Promise<VaultSourceView[]> => {

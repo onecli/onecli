@@ -17,6 +17,8 @@ export class V2ApiError extends Error {
   readonly details: V2Error["details"];
   /** The call's X-Request-Id, to quote when asking for help. */
   readonly requestId: string | null;
+  /** The refusal's `Retry-After`, in seconds, when it sent one. */
+  readonly retryAfterSeconds: number | null;
 
   constructor(init: {
     status: number;
@@ -24,6 +26,7 @@ export class V2ApiError extends Error {
     message: string;
     details: V2Error["details"];
     requestId: string | null;
+    retryAfterSeconds?: number | null;
   }) {
     super(init.message);
     this.name = "V2ApiError";
@@ -31,6 +34,7 @@ export class V2ApiError extends Error {
     this.code = init.code;
     this.details = init.details;
     this.requestId = init.requestId;
+    this.retryAfterSeconds = init.retryAfterSeconds ?? null;
   }
 }
 
@@ -59,6 +63,8 @@ const isDetail = (value: unknown): value is V2Detail =>
 export const v2Refusal = async (res: Response): Promise<V2ApiError> => {
   const body: unknown = await res.json().catch(() => null);
   const headerId = res.headers.get("X-Request-Id");
+  const wait = Number(res.headers.get("Retry-After"));
+  const retryAfterSeconds = Number.isFinite(wait) && wait > 0 ? wait : null;
   const error = isRecord(body) ? body.error : undefined;
   if (
     isRecord(error) &&
@@ -75,6 +81,7 @@ export const v2Refusal = async (res: Response): Promise<V2ApiError> => {
         : [],
       requestId:
         typeof error.requestId === "string" ? error.requestId : headerId,
+      retryAfterSeconds,
     });
   }
   return new V2ApiError({
@@ -83,6 +90,7 @@ export const v2Refusal = async (res: Response): Promise<V2ApiError> => {
     message: `Request failed: ${res.status}`,
     details: [],
     requestId: headerId,
+    retryAfterSeconds,
   });
 };
 

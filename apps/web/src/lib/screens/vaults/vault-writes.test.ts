@@ -8,12 +8,16 @@ import {
   vaultWriteProblem,
 } from "./vault-writes";
 
-const refusal = (status: number, message = "from the api") =>
+const refusal = (
+  status: number,
+  message = "from the api",
+  issue: string | null = null,
+) =>
   new V2ApiError({
     status,
     code: null,
     message,
-    details: [],
+    details: issue ? [{ field: "id", issue, message }] : [],
     requestId: "req-1",
   });
 
@@ -56,10 +60,18 @@ describe("the vault name rule", () => {
 
 describe("what a refused vault write says", () => {
   it("explains the refusals the routes name, without a request id", () => {
-    expect(vaultWriteProblem(refusal(400), "delete")).toEqual({
+    expect(
+      vaultWriteProblem(refusal(409, "from the api", "last_vault"), "delete"),
+    ).toEqual({
       message:
         "This is the organization's last vault, so it cannot be deleted.",
       requestId: null,
+    });
+    // The issue names the refusal, not the status: a 409 without it is a
+    // failure the screen cannot explain.
+    expect(vaultWriteProblem(refusal(409), "delete")).toEqual({
+      message: "Could not delete the vault. Nothing changed. Try again.",
+      requestId: "req-1",
     });
     for (const write of [
       "create",
@@ -69,7 +81,7 @@ describe("what a refused vault write says", () => {
       "remove-image",
     ] as const) {
       expect(vaultWriteProblem(refusal(403), write).message).toBe(
-        "You do not have permission to change this vault.",
+        "You don't have permission to manage this vault.",
       );
       expect(vaultWriteProblem(refusal(404), write).message).toBe(
         "This vault no longer exists.",
@@ -114,14 +126,14 @@ describe("what a refused vault write says", () => {
     });
   });
 
-  // The API still words some refusals for the old screens ("workspace",
-  // "slug"): none of that text may reach the person.
+  // The API's own words for a refusal ("slug") are not the page's: none of
+  // that text may reach the person.
   it("never shows the API's own message", () => {
     for (const status of [400, 401, 403, 404, 409, 422, 429, 500, 503]) {
       for (const write of ["create", "rename", "delete"] as const) {
         expect(
           vaultWriteProblem(
-            refusal(status, 'A workspace with slug "x" already exists'),
+            refusal(status, 'A vault with slug "x" already exists'),
             write,
           ).message,
         ).not.toMatch(/workspace|slug/i);
@@ -148,24 +160,24 @@ describe("what a refused vault write says", () => {
 });
 
 describe("what deleting a vault warns of", () => {
-  it("counts items and agents in the singular and the plural", () => {
-    expect(deleteVaultWarning({ itemCount: 3, agentCount: 2 })).toBe(
-      "Its 3 items are deleted with it, and its 2 agents are disconnected. This cannot be undone.",
+  it("counts services and agent sessions in the singular and the plural", () => {
+    expect(deleteVaultWarning({ serviceCount: 3, sessionCount: 2 })).toBe(
+      "Its 3 services are deleted with it, and its 2 agent sessions end. This cannot be undone.",
     );
-    expect(deleteVaultWarning({ itemCount: 1, agentCount: 1 })).toBe(
-      "Its 1 item is deleted with it, and its 1 agent is disconnected. This cannot be undone.",
+    expect(deleteVaultWarning({ serviceCount: 1, sessionCount: 1 })).toBe(
+      "Its 1 service is deleted with it, and its 1 agent session ends. This cannot be undone.",
     );
   });
 
   it("leaves out what the vault does not have", () => {
-    expect(deleteVaultWarning({ itemCount: 2, agentCount: 0 })).toBe(
-      "Its 2 items are deleted with it. This cannot be undone.",
+    expect(deleteVaultWarning({ serviceCount: 2, sessionCount: 0 })).toBe(
+      "Its 2 services are deleted with it. This cannot be undone.",
     );
-    expect(deleteVaultWarning({ itemCount: 0, agentCount: 1 })).toBe(
-      "Its 1 agent is disconnected. This cannot be undone.",
+    expect(deleteVaultWarning({ serviceCount: 0, sessionCount: 1 })).toBe(
+      "Its 1 agent session ends. This cannot be undone.",
     );
-    expect(deleteVaultWarning({ itemCount: 0, agentCount: 0 })).toBe(
-      "It has no items and no agents. This cannot be undone.",
+    expect(deleteVaultWarning({ serviceCount: 0, sessionCount: 0 })).toBe(
+      "It has no services and no agent sessions. This cannot be undone.",
     );
   });
 });

@@ -1,14 +1,44 @@
+import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
+import { accessRequestSchema } from "@onecli/api/lib/openapi/access-requests";
+import { activitySchema } from "@onecli/api/lib/openapi/activity";
+import { sessionRequestSchema } from "@onecli/api/lib/openapi/agent-session-requests";
 import {
-  agentSchema,
-  createdAgentSchema,
-} from "@onecli/api/lib/openapi/agents";
+  agentSessionSchema,
+  agentSessionSummarySchema,
+  startedAgentSessionSchema,
+} from "@onecli/api/lib/openapi/agent-sessions";
+import {
+  approvalDecidedSchema,
+  approvalListSchema,
+  approvalSchema,
+} from "@onecli/api/lib/openapi/approvals";
 import { appSchema } from "@onecli/api/lib/openapi/apps";
-import { createdOneUseConnectTokenSchema } from "@onecli/api/lib/openapi/connect-tokens";
-import { itemSchema, permissionsSchema } from "@onecli/api/lib/openapi/items";
+import { countsSchema } from "@onecli/api/lib/openapi/counts";
+import {
+  authKeySchema,
+  createdAuthKeySchema,
+  identitySchema,
+} from "@onecli/api/lib/openapi/identities";
+import { createdKeySchema, keySchema } from "@onecli/api/lib/openapi/keys";
 import { meSchema } from "@onecli/api/lib/openapi/me";
-import { vaultSchema } from "@onecli/api/lib/openapi/vaults";
+import { createdOrgSchema, orgSchema } from "@onecli/api/lib/openapi/org";
+import {
+  orgAppSchema,
+  orgAppSummarySchema,
+} from "@onecli/api/lib/openapi/org-apps";
+import { orgLogoSchema } from "@onecli/api/lib/openapi/org-logo";
+import { orgRuleSchema } from "@onecli/api/lib/openapi/org-rules";
+import {
+  permissionsSchema,
+  serviceDetailsSchema,
+  serviceSchema,
+} from "@onecli/api/lib/openapi/services";
+import { sourceSchema } from "@onecli/api/lib/openapi/sources";
+import { usageSchema } from "@onecli/api/lib/openapi/usage";
+import { vaultLogoSchema } from "@onecli/api/lib/openapi/vault-logo";
+import { vaultMemberSchema, vaultSchema } from "@onecli/api/lib/openapi/vaults";
 
 /**
  * No screen may draw a secret. This walks every `/v2` answer the web reads
@@ -16,29 +46,89 @@ import { vaultSchema } from "@onecli/api/lib/openapi/vaults";
  * purpose are listed below, each shown once in one dialog that clears it on
  * close. A new answer the web reads goes in `READ`; a new secret one goes in
  * `SHOWN_ONCE` only with its dialog named.
+ *
+ * The lists close themselves: a case below reads every `lib/api/*.ts`
+ * client and fails on a name it imports from the API's schemas that is in
+ * neither list.
  */
 
 const VALUE_NAMED = /value|token|secret|password|credential/i;
 
+/** Each answer under the name the clients import it by. */
 const READ: Record<string, z.ZodType> = {
-  Vault: vaultSchema,
-  Item: itemSchema,
-  ItemPermissions: permissionsSchema,
-  Agent: agentSchema,
-  App: appSchema,
+  accessRequestSchema,
+  activitySchema,
+  agentSessionSchema,
+  agentSessionSummarySchema,
+  approvalDecidedSchema,
+  approvalListSchema,
+  approvalSchema,
+  appSchema,
+  authKeySchema,
+  countsSchema,
+  identitySchema,
+  keySchema,
+  orgAppSchema,
+  orgAppSummarySchema,
+  orgRuleSchema,
+  permissionsSchema,
+  serviceDetailsSchema,
+  serviceSchema,
+  sourceSchema,
+  usageSchema,
+  vaultMemberSchema,
+  vaultSchema,
+  // Imported as a type the API's file names itself.
+  AgentSessionRequest: sessionRequestSchema,
+  CreatedOrganization: createdOrgSchema,
   Me: meSchema,
+  Organization: orgSchema,
+  OrganizationLogo: orgLogoSchema,
+  VaultLogo: vaultLogoSchema,
 };
 
 /** The answer, the field, and the one place it is drawn. */
 const SHOWN_ONCE: Record<string, { schema: z.ZodType; fields: string[] }> = {
-  // No screen makes this call: an agent connects others by prompt.
-  CreatedOneUseConnectToken: {
-    schema: createdOneUseConnectTokenSchema,
-    fields: ["connectToken"],
+  // The New agent session dialog's last step (`started-session.tsx`). It
+  // holds the token in its own state and drops it on close.
+  startedAgentSessionSchema: {
+    schema: startedAgentSessionSchema,
+    fields: ["token"],
   },
-  // No screen makes this call. Listed so the walk sees it is the one place.
-  CreatedAgent: { schema: createdAgentSchema, fields: ["credential"] },
+  // The new key's dialog (`screens/keys/created-key-dialog.tsx`): the key
+  // is in the dialog's own state and gone on Done. `key` is not a word the
+  // pattern can hold (a `keyName` is no secret), so it is named here.
+  createdKeySchema: { schema: createdKeySchema, fields: ["key"] },
+  // The last step of New identity and of New auth key
+  // (`screens/identities/created-auth-key.tsx`): the auth key is in its
+  // dialog's own state and gone on Done.
+  createdAuthKeySchema: { schema: createdAuthKeySchema, fields: ["key"] },
 };
+
+/**
+ * Fields named like a secret that hold none: each says something about
+ * one. Listed by answer, so a new one has to be put here by hand.
+ */
+const ABOUT_A_SECRET: Record<string, string[]> = {
+  // Whether a client secret is stored. The secret is written, never read.
+  orgAppSchema: ["hasClientSecret"],
+  // The same, and how the form draws a field: whether to hide what is
+  // typed, and what a field that is not a secret starts with.
+  orgAppSummarySchema: [
+    "fields.isSecret",
+    "fields.defaultValue",
+    "hasClientSecret",
+  ],
+};
+
+/**
+ * What a client imports from the API's schemas that is not an answer a
+ * screen reads: the error shape, read by `v2-client.ts` alone.
+ */
+const NOT_AN_ANSWER = new Set(["ErrorBody"]);
+
+/** A request's body is sent, not read: `*BodySchema` is not walked. */
+const SENT = /BodySchema$/;
 
 /** Every field name in a schema, nested objects and arrays included. */
 const fieldNames = (schema: unknown, path = ""): string[] => {
@@ -58,23 +148,86 @@ const fieldNames = (schema: unknown, path = ""): string[] => {
   return [];
 };
 
+/** The names a file imports from the API's schema files. */
+const importedSchemaNames = (source: string): string[] =>
+  [
+    ...source.matchAll(
+      /import\s+(?:type\s+)?\{([^}]*)\}\s+from\s+"@onecli\/api\/lib\/openapi\/[^"]+"/g,
+    ),
+  ].flatMap(([, names = ""]) =>
+    names
+      .split(",")
+      .map(
+        (name) =>
+          name
+            .trim()
+            .replace(/^type\s+/, "")
+            .split(/\s+as\s+/)[0],
+      )
+      .filter((name): name is string => !!name),
+  );
+
 const valueNamed = (schema: z.ZodType) =>
   fieldNames(schema).filter((name) =>
     VALUE_NAMED.test(name.split(".").at(-1) ?? ""),
   );
 
 describe("no /v2 answer the screens read has a value-named field", () => {
-  it.each(Object.entries(READ))("%s", (_, schema) => {
+  it.each(Object.entries(READ))("%s", (name, schema) => {
     expect(fieldNames(schema).length).toBeGreaterThan(0);
-    expect(valueNamed(schema)).toEqual([]);
+    expect(valueNamed(schema)).toEqual(ABOUT_A_SECRET[name] ?? []);
   });
 
   it.each(Object.entries(SHOWN_ONCE))(
     "%s carries only its listed field",
     (_, { schema, fields }) => {
-      expect(valueNamed(schema)).toEqual(fields);
+      expect(fieldNames(schema)).toEqual(expect.arrayContaining(fields));
+      expect(
+        valueNamed(schema).filter((name) => !fields.includes(name)),
+      ).toEqual([]);
     },
   );
+
+  it("every answer a client in lib/api imports is in one of the two lists", () => {
+    const dir = new URL(".", import.meta.url);
+    const clients = readdirSync(dir).filter(
+      (name) => name.endsWith(".ts") && !name.includes(".test."),
+    );
+    expect(clients.length).toBeGreaterThan(20);
+    const imported = clients.flatMap((file) =>
+      importedSchemaNames(readFileSync(new URL(file, dir), "utf8")).map(
+        (name) => ({ file, name }),
+      ),
+    );
+    expect(imported.length).toBeGreaterThan(20);
+    const listed = new Set([
+      ...Object.keys(READ),
+      ...Object.keys(SHOWN_ONCE),
+      ...NOT_AN_ANSWER,
+    ]);
+    expect(
+      imported.filter(({ name }) => !SENT.test(name) && !listed.has(name)),
+    ).toEqual([]);
+    // And nothing is listed that no client imports any more.
+    const used = new Set(imported.map(({ name }) => name));
+    expect([...listed].filter((name) => !used.has(name))).toEqual([]);
+  });
+
+  it("the import reader sees every name of a client's schema imports", () => {
+    expect(
+      importedSchemaNames(
+        [
+          'import type { z } from "zod";',
+          "import type {",
+          "  plantedSchema,",
+          "  type Planted as Renamed,",
+          '} from "@onecli/api/lib/openapi/planted";',
+          'import { v2Get } from "./v2-client";',
+          'import type { oneSchema } from "@onecli/api/lib/openapi/one";',
+        ].join("\n"),
+      ),
+    ).toEqual(["plantedSchema", "Planted", "oneSchema"]);
+  });
 
   it("the walk sees a nested value-named field", () => {
     const planted = z.object({

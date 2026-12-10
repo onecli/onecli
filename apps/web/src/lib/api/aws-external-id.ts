@@ -1,4 +1,5 @@
-import { apiGet, workspaceScope } from "./client";
+import { apiGet, vaultScope } from "./client";
+import { inOrganization } from "./in-organization";
 
 /**
  * The organization's AWS `sts:ExternalId` — shown on the AWS Role connect
@@ -17,10 +18,12 @@ import { apiGet, workspaceScope } from "./client";
  * the automatic headers come out empty and a cloud session (which never falls
  * back to a default workspace) resolves to no tenant at all and 401s.
  */
-export const get = (scope?: { workspaceId?: string; orgId?: string }) =>
+export const get = (scope?: { vaultId?: string; orgId?: string }) =>
   apiGet<{ externalId: string }>(
     "/v1/org/apps/aws-external-id",
-    scope?.orgId
-      ? { headers: { "X-Organization-Id": scope.orgId } }
-      : workspaceScope(scope?.workspaceId),
+    // An organization named with an empty id is refused (`inOrganization`),
+    // never read as "none named".
+    scope?.orgId !== undefined
+      ? inOrganization(scope.orgId)
+      : vaultScope(scope?.vaultId),
   );

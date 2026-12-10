@@ -12,6 +12,7 @@ import {
   errorBodySchema,
 } from "./errors";
 import { createV2Router, v2NotFound, v2Route } from "./route";
+import { authMdUrl } from "../agent-auth-discovery";
 import { initSession } from "../../providers/session";
 
 vi.hoisted(() => {
@@ -23,7 +24,8 @@ vi.mock("@onecli/db", () => ({
   Prisma: { PrismaClientKnownRequestError: class extends Error {} },
   db: {
     apiKey: { findUnique: async () => null },
-    agentCredential: { findUnique: async () => null },
+    agentSession: { findUnique: async () => null },
+    identityAuthKey: { findUnique: async () => null },
     user: { findUnique: async () => null },
     organizationMember: { findFirst: async () => null },
     workspace: { findFirst: async () => null, findUnique: async () => null },
@@ -62,6 +64,7 @@ describe("error codes", () => {
       "FORBIDDEN",
       "GONE",
       "RATE_LIMITED",
+      "UNAUTHENTICATED",
       "UNAVAILABLE",
     ];
     expect(Object.keys(SERVICE_ERROR_CODES).sort()).toEqual(codes.sort());
@@ -80,8 +83,22 @@ describe("v2Route", () => {
     expect(v2Route({ ...base, auth: "user" }).security).toEqual([
       { userBearer: [] },
     ]);
-    expect(v2Route({ ...base, auth: "agent" }).security).toEqual([
-      { agentBearer: [] },
+    expect(v2Route({ ...base, auth: "agentSession" }).security).toEqual([
+      { agentSessionBearer: [] },
+    ]);
+    expect(v2Route({ ...base, auth: "agentSessionOrUser" }).security).toEqual([
+      { agentSessionBearer: [] },
+      { userBearer: [] },
+    ]);
+    expect(v2Route({ ...base, auth: "identity" }).security).toEqual([
+      { identityBearer: [] },
+    ]);
+    expect(v2Route({ ...base, auth: "userOrIdentity" }).security).toEqual([
+      { userBearer: [] },
+      { identityBearer: [] },
+    ]);
+    expect(v2Route({ ...base, auth: "person" }).security).toEqual([
+      { personSession: [] },
     ]);
     expect(v2Route({ ...base, auth: "none" }).security).toEqual([]);
   });
@@ -90,10 +107,18 @@ describe("v2Route", () => {
     const post = { method: "post", path: "/p", responses: {} } as const;
     const keyParam = (route: object) =>
       JSON.stringify(Reflect.get(route, "parameters"));
-    for (const mode of ["agent", "connect"] as const) {
+    for (const mode of [
+      "agentSession",
+      "agentSessionOrUser",
+      "identity",
+      "userOrIdentity",
+      "person",
+      "none",
+    ] as const) {
       expect(keyParam(v2Route({ ...post, auth: mode }))).toContain(
         "Not accepted on this call",
       );
+      if (mode === "none") continue;
       expect(() =>
         v2Route({ ...post, auth: mode, idempotency: "accept" }),
       ).toThrow(/cannot accept an Idempotency-Key/);
@@ -103,12 +128,27 @@ describe("v2Route", () => {
     );
   });
 
+  it.each(["person", "identity"] as const)(
+    "refuses options of the user path on a %s route",
+    (mode) => {
+      expect(() =>
+        v2Route({
+          method: "get",
+          path: "/o",
+          auth: mode,
+          authOptions: { requireWorkspace: false },
+          responses: {},
+        }),
+      ).toThrow(/authOptions needs auth "user"/);
+    },
+  );
+
   it("writes who may call it into x-onecli-access, from what its middleware checks", () => {
     const get = { method: "get", path: "/a", responses: {} } as const;
     const post = { method: "post", path: "/a", responses: {} } as const;
     const access = (route: object) => Reflect.get(route, "x-onecli-access");
     expect(access(v2Route({ ...get, auth: "user" }))).toEqual({
-      credentials: ["key", "session"],
+      credentials: ["key", "personSession"],
       role: "member",
       keyPermission: "manage",
     });
@@ -121,7 +161,7 @@ describe("v2Route", () => {
           authOptions: { keys: false },
         }),
       ),
-    ).toEqual({ credentials: ["session"], role: "owner" });
+    ).toEqual({ credentials: ["personSession"], role: "owner" });
     expect(
       access(
         v2Route({
@@ -132,7 +172,7 @@ describe("v2Route", () => {
         }),
       ),
     ).toEqual({
-      credentials: ["key", "session"],
+      credentials: ["key", "personSession"],
       role: "admin",
       keyPermission: "approve",
     });
@@ -144,17 +184,28 @@ describe("v2Route", () => {
           authOptions: { requireOrganization: false },
         }),
       ),
-    ).toEqual({ credentials: ["key", "session"], keyPermission: "manage" });
-    expect(access(v2Route({ ...post, auth: "connect" }))).toEqual({
-      credentials: ["connect_token", "key", "session"],
+    ).toEqual({
+      credentials: ["key", "personSession"],
+      keyPermission: "manage",
+    });
+    expect(access(v2Route({ ...get, auth: "agentSession" }))).toEqual({
+      credentials: ["agentSession"],
+    });
+    expect(access(v2Route({ ...get, auth: "agentSessionOrUser" }))).toEqual({
+      credentials: ["agentSession", "key", "personSession"],
       role: "member",
       keyPermission: "manage",
     });
-    expect(access(v2Route({ ...get, auth: "agent" }))).toEqual({
-      credentials: ["agent"],
+    expect(access(v2Route({ ...get, auth: "identity" }))).toEqual({
+      credentials: ["identity"],
+    });
+    expect(access(v2Route({ ...post, auth: "userOrIdentity" }))).toEqual({
+      credentials: ["key", "personSession", "identity"],
+      role: "member",
+      keyPermission: "manage",
     });
     expect(access(v2Route({ ...post, auth: "person" }))).toEqual({
-      credentials: ["session"],
+      credentials: ["personSession"],
     });
     expect(access(v2Route({ ...get, auth: "none" }))).toEqual({
       credentials: [],
@@ -216,6 +267,7 @@ describe("/v2 errors", () => {
           "FORBIDDEN",
           "GONE",
           "RATE_LIMITED",
+          "UNAUTHENTICATED",
           "UNAVAILABLE",
         ])
         .parse(code);
@@ -242,12 +294,26 @@ describe("/v2 errors", () => {
     v2.openapi(
       v2Route({
         method: "get",
-        path: "/agent-only",
-        auth: "agent",
+        path: "/session-only",
+        auth: "agentSession",
         responses: { 200: { description: "Ok." } },
       }),
       (c) => c.body(null, 200),
     );
+    for (const [path, auth] of [
+      ["/identity-only", "identity"],
+      ["/person-or-identity", "userOrIdentity"],
+    ] as const) {
+      v2.openapi(
+        v2Route({
+          method: "get",
+          path,
+          auth,
+          responses: { 200: { description: "Ok." } },
+        }),
+        (c) => c.body(null, 200),
+      );
+    }
     app = withRequestId(v2);
   });
 
@@ -293,11 +359,14 @@ describe("/v2 errors", () => {
       const res = await app.request(`/v2/svc-${serviceCode}`);
       expect(res.status).toBe(ERROR_STATUS[code]);
       const body = await readError(res);
+      // A 401 also points at the page on how to authenticate.
+      const docUrl = code === "unauthenticated" ? authMdUrl() : null;
       expect(body.error).toEqual({
         code,
         message: `svc ${serviceCode}`,
         details: [],
         requestId: REQUEST_ID,
+        ...(docUrl === null ? {} : { docUrl }),
       });
     },
   );
@@ -348,10 +417,9 @@ describe("/v2 errors", () => {
     expect(body.error.requestId).toBe(REQUEST_ID);
   });
 
-  it("refuses an agent route for every bearer that is not a live agent credential", async () => {
+  it("refuses an agent session route for every bearer that is not a live session's token", async () => {
     const unknown = `oc_agent_${"a".repeat(12)}_${"A".repeat(43)}`;
     for (const authorization of [
-      "Bearer aoc_example",
       `Bearer ${unknown}`,
       `Bearer oc_key_${"a".repeat(12)}_${"A".repeat(43)}`,
       `Bearer oc_connect_${"a".repeat(12)}_${"A".repeat(43)}`,
@@ -359,7 +427,7 @@ describe("/v2 errors", () => {
       "Basic eDp5",
       undefined,
     ]) {
-      const res = await app.request("/v2/agent-only", {
+      const res = await app.request("/v2/session-only", {
         headers: authorization === undefined ? {} : { authorization },
       });
       expect({ authorization, status: res.status }).toEqual({
@@ -369,6 +437,50 @@ describe("/v2 errors", () => {
       const body = await readError(res);
       expect(body.error.code).toBe("unauthenticated");
       expect(body.error.message).toBe("Invalid API key or token.");
+    }
+  });
+
+  it("refuses an identity route for every bearer that is not a live auth key, with one answer", async () => {
+    const shaped = (prefix: string) =>
+      `Bearer ${prefix}${"a".repeat(12)}_${"A".repeat(43)}`;
+    for (const authorization of [
+      shaped("oc_auth_"),
+      shaped("oc_key_"),
+      shaped("oc_agent_"),
+      "Bearer oc_auth_",
+      "Basic eDp5",
+      undefined,
+    ]) {
+      const res = await app.request("/v2/identity-only", {
+        headers: authorization === undefined ? {} : { authorization },
+      });
+      expect({ authorization, status: res.status }).toEqual({
+        authorization,
+        status: 401,
+      });
+      const body = await readError(res);
+      expect(body.error.code).toBe("unauthenticated");
+      expect(body.error.message).toBe("Invalid API key or token.");
+      expect(body.error.details).toEqual([]);
+    }
+  });
+
+  it("never reads a bearer shaped like an auth key as a signed-in person", async () => {
+    // A session is there. The auth key does not check out, and the call
+    // must not fall through to it.
+    initSession({
+      getSession: async () => ({ id: "user-1", email: "p@example.com" }),
+    });
+    try {
+      const res = await app.request("/v2/person-or-identity", {
+        headers: {
+          authorization: `Bearer oc_auth_${"a".repeat(12)}_${"A".repeat(43)}`,
+        },
+      });
+      expect(res.status).toBe(401);
+      expect((await readError(res)).error.code).toBe("unauthenticated");
+    } finally {
+      initSession({ getSession: async () => null });
     }
   });
 

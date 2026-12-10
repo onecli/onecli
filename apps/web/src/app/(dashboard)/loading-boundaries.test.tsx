@@ -4,10 +4,14 @@ import { join, relative, sep } from "node:path";
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import AccountLoading from "./account/loading";
-import OverviewLoading from "./o/[orgId]/(overview)/loading";
 import OrgLoading from "./o/[orgId]/loading";
 import SettingsTabLoading from "./o/[orgId]/settings/(tabs)/loading";
+import VaultActivityLoading from "./o/[orgId]/v/[vaultId]/activity/loading";
+import IdentityLoading from "./o/[orgId]/v/[vaultId]/identities/[identityId]/loading";
+import VaultIdentitiesLoading from "./o/[orgId]/v/[vaultId]/identities/loading";
 import VaultLoading from "./o/[orgId]/v/[vaultId]/loading";
+import VaultServicesLoading from "./o/[orgId]/v/[vaultId]/services/loading";
+import VaultSessionsLoading from "./o/[orgId]/v/[vaultId]/sessions/loading";
 
 /**
  * Every dashboard page has its own `loading.tsx`, beside its `page.tsx`.
@@ -32,8 +36,8 @@ const NO_BOUNDARY = new Set([
   "account/audit-logs",
   "org",
   "o/[orgId]/settings",
-  "w/[workspaceId]",
-  "w/[workspaceId]/[...rest]",
+  // The short link to a vault: it finds the organization and forwards.
+  "v/[vaultId]",
 ]);
 
 const pageFolders = (dir: string, out: string[] = []): string[] => {
@@ -83,10 +87,14 @@ describe("the dashboard's loading boundaries", () => {
 
   it("each skeleton says what is loading", () => {
     for (const [Loading, words] of [
-      [OverviewLoading, "Loading overview"],
       [SettingsTabLoading, "Loading settings"],
       [AccountLoading, "Loading your account"],
       [VaultLoading, "Loading vault"],
+      [VaultServicesLoading, "Loading services"],
+      [VaultSessionsLoading, "Loading agent sessions"],
+      [VaultIdentitiesLoading, "Loading identities"],
+      [IdentityLoading, "Loading identity"],
+      [VaultActivityLoading, "Loading activity"],
     ] as const) {
       render(<Loading />);
       expect(screen.getByText(words)).toBeInTheDocument();
@@ -94,14 +102,33 @@ describe("the dashboard's loading boundaries", () => {
     }
   });
 
-  it("draws what never changes for real: a page's title, a vault's tabs", () => {
-    render(<OverviewLoading />);
-    expect(
-      screen.getByRole("heading", { level: 1, name: "Overview" }),
-    ).toBeInTheDocument();
-    cleanup();
+  it("draws what never changes for real: a page's title, the Overview's four numbers", () => {
+    for (const [Loading, title] of [
+      [VaultServicesLoading, "Services"],
+      [VaultSessionsLoading, "Agent sessions"],
+      [VaultIdentitiesLoading, "Identities"],
+      [VaultActivityLoading, "Activity"],
+    ] as const) {
+      render(<Loading />);
+      expect(
+        screen.getByRole("heading", { level: 1, name: title }),
+      ).toBeInTheDocument();
+      cleanup();
+    }
     render(<VaultLoading />);
-    for (const tab of ["Items", "Agents", "People", "Activity"])
-      expect(screen.getByText(tab)).toBeInTheDocument();
+    for (const label of [
+      "Services",
+      "Live sessions",
+      "Requests today (UTC)",
+      "Waiting on you",
+    ])
+      expect(screen.getByText(label)).toBeInTheDocument();
+  });
+
+  // `/o/<orgId>` only forwards to a vault: its boundary is the
+  // organization's own, which names no page.
+  it("the organization's home has no picture of its own", () => {
+    expect(existsSync(join(here, "o/[orgId]/page.tsx"))).toBe(true);
+    expect(existsSync(join(here, "o/[orgId]/loading.tsx"))).toBe(true);
   });
 });

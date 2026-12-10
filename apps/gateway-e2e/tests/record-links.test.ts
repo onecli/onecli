@@ -43,7 +43,7 @@ describe("record links on approval cards (wire-level)", () => {
         authority: "api.github.com:443",
         path: "/repos/acme/web/issues/42",
         method: "PATCH",
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         caPath: gw.caPath,
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ state: "closed" }),
@@ -87,7 +87,7 @@ describe("record links on approval cards (wire-level)", () => {
       {
         method: "PATCH",
         url: `https://${upstream.authority}${DOTTED}`,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         body: "{}",
       },
       HOLD_MS,
@@ -112,7 +112,7 @@ describe("record links on approval cards (wire-level)", () => {
         {
           method: "PATCH",
           url: `https://api.github.com${DOTTED}`,
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ state: "closed" }),
         },

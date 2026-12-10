@@ -8,7 +8,6 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { useSyncExternalStore } from "react";
 import {
   afterEach,
   beforeAll,
@@ -23,38 +22,20 @@ import type { App } from "@/lib/api/v2-apps";
 import type { V2Page } from "@/lib/api/v2-client";
 import type { Named } from "@/lib/api/v2-usage";
 
-// A small stand-in for the router: `push` changes the URL the log reads.
-const nav = vi.hoisted(() => {
-  const listeners = new Set<() => void>();
-  const state = { path: "/o/o1/activity", search: "" };
-  const go = (href: string) => {
-    const at = href.indexOf("?");
-    state.path = at === -1 ? href : href.slice(0, at);
-    state.search = at === -1 ? "" : href.slice(at);
-    for (const listener of listeners) listener();
-  };
-  return { state, listeners, push: vi.fn(go), go };
-});
-// The shallow URL moves (tabs, filters, pages of a list) land where the
-// router's do.
-vi.mock("@/lib/shallow-url", () => ({
-  pushUrl: nav.push,
-  replaceUrl: nav.push,
-}));
-vi.mock("next/navigation", () => ({
-  useRouter: () => ({ push: nav.push, replace: nav.push }),
-  usePathname: () => nav.state.path,
-  useSearchParams: () =>
-    new URLSearchParams(
-      useSyncExternalStore(
-        (listener) => {
-          nav.listeners.add(listener);
-          return () => nav.listeners.delete(listener);
-        },
-        () => nav.state.search,
-      ),
-    ),
-}));
+// The address the log reads and moves. The router (a real navigation)
+// and the shallow pair (a move in place) are apart: see the stand-in.
+const nav = await vi.hoisted(async () =>
+  (await import("@/test/url-stand-in")).urlStandIn(),
+);
+vi.mock("next/navigation", async () =>
+  (await import("@/test/url-stand-in")).navigationOf(
+    nav,
+    "/o/o1/v/v1/activity",
+  ),
+);
+vi.mock("@/lib/shallow-url", async () =>
+  (await import("@/test/url-stand-in")).shallowUrlOf(nav),
+);
 
 const activityApi = vi.hoisted(() => ({
   list: vi.fn<
@@ -66,9 +47,34 @@ vi.mock("@/lib/api/v2-activity", async (original) => ({
   list: activityApi.list,
 }));
 
+// The build's shared services, as the seam gives them. Empty: what the
+// open-source build's stand-in answers, a build with no shared services.
+const sharedSeam = vi.hoisted(() => ({
+  options:
+    [] as import("@/lib/screens/sessions/session-service-words").PickableService[],
+  failed: false,
+  canOpen: false,
+}));
+vi.mock("@private/vault-shared-services", () => ({
+  VaultSharedServices: () => null,
+  useSharedServiceOptions: () => ({
+    data: sharedSeam.failed ? undefined : sharedSeam.options,
+    isError: sharedSeam.failed,
+    error: null,
+  }),
+  useCanOpenSharedServices: () => sharedSeam.canOpen,
+}));
+const servicesApi = vi.hoisted(() => ({
+  list: vi.fn(),
+}));
+vi.mock("@/lib/api/v2-services", async (original) => ({
+  ...(await original<typeof import("@/lib/api/v2-services")>()),
+  list: servicesApi.list,
+}));
+
 const usageApi = vi.hoisted(() => ({
   vaultNames: vi.fn<() => Promise<Named[]>>(),
-  agentNames: vi.fn<() => Promise<Named[]>>(),
+  sessionNames: vi.fn<() => Promise<Named[]>>(),
   summary: vi.fn(),
 }));
 vi.mock("@/lib/api/v2-usage", () => usageApi);
@@ -100,8 +106,8 @@ const row = (n: number, over: Partial<ActivityRow> = {}): ActivityRow => ({
   id: `r${n}`,
   createdAt: "2026-11-26T10:00:00.000Z",
   vaultId: "v1",
-  agentId: "a1",
-  agentName: "Prod bot",
+  sessionId: "a1",
+  sessionName: "Prod bot",
   method: "GET",
   host: "api.github.com",
   path: `/repos/${n}`,
@@ -109,8 +115,8 @@ const row = (n: number, over: Partial<ActivityRow> = {}): ActivityRow => ({
   status: 200,
   latencyMs: 41,
   result: "allowed",
-  itemIds: ["i1"],
-  items: [{ id: "i1", name: "GitHub" }],
+  serviceIds: ["svc1"],
+  services: [{ id: "svc1", name: "GitHub" }],
   ...over,
 });
 
@@ -128,14 +134,15 @@ const refusal = (status: number) =>
     requestId: "req-9",
   });
 
-const show = (search = "", fixedVault?: string) => {
-  nav.go(`${fixedVault ? "/o/o1/v/v1" : "/o/o1/activity"}${search}`);
+/** The log is always a vault's: v1, on its Activity tab. */
+const show = (search = "") => {
+  nav.start(search);
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   return render(
     <QueryClientProvider client={client}>
-      <ActivityLog orgId="o1" fixedVault={fixedVault} />
+      <ActivityLog orgId="o1" vaultId="v1" />
     </QueryClientProvider>,
   );
 };
@@ -148,23 +155,33 @@ beforeAll(() => {
 
 beforeEach(() => {
   usageApi.vaultNames.mockResolvedValue([{ id: "v1", name: "Engineering" }]);
-  usageApi.agentNames.mockResolvedValue([{ id: "a1", name: "Prod bot" }]);
+  usageApi.sessionNames.mockResolvedValue([{ id: "a1", name: "Prod bot" }]);
   appsApi.list.mockResolvedValue({ data: [GITHUB], nextCursor: null });
 });
 
 afterEach(() => {
   vi.clearAllMocks();
+  nav.reset();
+});
+
+describe("the Session filter's choices", () => {
+  it("are the vault's own sessions on a vault's page", async () => {
+    activityApi.list.mockResolvedValue(page([row(1)]));
+    show();
+    await screen.findByRole("table");
+    await waitFor(() => expect(usageApi.sessionNames).toHaveBeenCalled());
+    expect(usageApi.sessionNames.mock.calls).toEqual([["v1"]]);
+  });
 });
 
 describe("the request log", () => {
-  it("shows Time, Agent, Vault, Method, Endpoint, Provider, Status and Latency, with names and links", async () => {
+  it("shows Time, Session, Method, Endpoint, Provider, Status and Latency, with names and links", async () => {
     activityApi.list.mockResolvedValue(
       page([
         row(1),
         row(2, {
-          agentName: null,
-          agentId: "agent_0123456789",
-          vaultId: "vault_unknown_99",
+          sessionName: null,
+          sessionId: "agent_0123456789",
           method: "POST",
           host: "api.anthropic.com",
           path: "/v1/messages",
@@ -172,8 +189,8 @@ describe("the request log", () => {
           status: 429,
           latencyMs: 130,
           result: "blocked",
-          itemIds: [],
-          items: [],
+          serviceIds: [],
+          services: [],
         }),
         row(3, {
           host: "internal.example.com:443",
@@ -183,7 +200,7 @@ describe("the request log", () => {
           result: null,
         }),
         // Ids the caller may not see named: never an id in the table.
-        row(4, { result: "approval", itemIds: ["x1", "x2"], items: [] }),
+        row(4, { result: "approval", serviceIds: ["x1", "x2"], services: [] }),
       ]),
     );
     show();
@@ -194,26 +211,22 @@ describe("the request log", () => {
         .map((cell) => cell.textContent),
     ).toEqual([
       "Time",
-      "Agent",
-      "Vault",
+      "Session",
       "Method",
       "Endpoint",
       "Provider",
       "Status",
       "Latency",
     ]);
-    await waitFor(() =>
-      expect(
-        within(table)
-          .getAllByRole("link")
-          .find(
-            (link) => link.getAttribute("href") === "/o/o1/v/v1?tab=activity",
-          )?.textContent,
-      ).toBe("Engineering"),
-    );
+    // No link to the vault: the page is the vault's.
+    expect(
+      within(table)
+        .getAllByRole("link")
+        .filter((link) => link.getAttribute("href") === "/o/o1/v/v1/activity"),
+    ).toEqual([]);
     expect(
       within(table).getAllByRole("link", { name: "Prod bot" })[0],
-    ).toHaveAttribute("href", "/o/o1/a/a1");
+    ).toHaveAttribute("href", "/o/o1/v/v1/sessions/a1");
     // Method as an outlined badge; host over path; the whole request in
     // the endpoint's title.
     expect(within(table).getAllByText("GET")[0]).toHaveAttribute(
@@ -239,13 +252,10 @@ describe("the request log", () => {
     expect(within(table).getByText("429")).toHaveClass("text-foreground");
     expect(within(table).getByText("502")).toHaveClass("text-destructive");
     expect(within(table).getByText("130ms")).toBeVisible();
-    // A removed agent and an unknown vault: short ids, never a dead link.
-    expect(within(table).getByText("Removed agent agent_01…")).toBeVisible();
-    expect(
-      within(table).getByRole("link", { name: "vault_un…" }),
-    ).toBeVisible();
+    // A removed session: its short id, never a dead link.
+    expect(within(table).getByText("Removed session agent_01…")).toBeVisible();
     // The outcome stands by the status only when the gateway stepped in:
-    // an allowed or older row has none. No Item column: no item id.
+    // an allowed or older row has none. No Service column: no service id.
     expect(within(table).getByText("Blocked")).toHaveAttribute(
       "data-variant",
       "never",
@@ -256,7 +266,7 @@ describe("the request log", () => {
     );
     expect(within(table).queryByText(/Allowed|Not recorded/)).toBeNull();
     expect(within(table).queryByText(/x1|x2/)).toBeNull();
-    expect(activityApi.list).toHaveBeenCalledWith({}, null);
+    expect(activityApi.list).toHaveBeenCalledWith({ vault: "v1" }, null);
   });
 
   it("never draws a field the row does not name, even if an answer carries one", async () => {
@@ -284,19 +294,22 @@ describe("the request log", () => {
     activityApi.list.mockResolvedValue(page([]));
     show("?result=blocked");
     expect(await screen.findByText("No requests match")).toBeVisible();
-    expect(activityApi.list).toHaveBeenCalledWith({ result: "blocked" }, null);
+    expect(activityApi.list).toHaveBeenCalledWith(
+      { vault: "v1", result: "blocked" },
+      null,
+    );
   });
 
   it("reads every filter from the URL, and a filter change starts the list over", async () => {
     activityApi.list.mockResolvedValue(page([row(1)], "c2"));
     show(
-      "?vault=v1&agent=a1&result=approval&time=day&from=2026-11-25T10%3A00%3A00.000Z&cursor=c9",
+      "?session=a1&result=approval&time=day&from=2026-11-25T10%3A00%3A00.000Z&cursor=c9",
     );
     await screen.findByRole("table");
     expect(activityApi.list).toHaveBeenCalledWith(
       {
         vault: "v1",
-        agent: "a1",
+        session: "a1",
         result: "approval",
         from: "2026-11-25T10:00:00.000Z",
       },
@@ -306,11 +319,17 @@ describe("the request log", () => {
     await userEvent.click(
       await screen.findByRole("option", { name: "Rate limited" }),
     );
-    const url = new URL(nav.push.mock.lastCall?.[0] ?? "", "http://x");
-    expect(url.pathname).toBe("/o/o1/activity");
+    const url = new URL(nav.shallow.push.mock.lastCall?.[0] ?? "", "http://x");
+    expect(url.pathname).toBe("/o/o1/v/v1/activity");
     expect(url.searchParams.get("result")).toBe("rate_limited");
-    expect(url.searchParams.get("vault")).toBe("v1");
+    expect(url.searchParams.get("session")).toBe("a1");
+    expect(url.searchParams.has("vault")).toBe(false);
     expect(url.searchParams.has("cursor")).toBe(false);
+    // A filter is a place Back returns to.
+    expect(nav.shallow.replace).not.toHaveBeenCalled();
+    // In place: a navigation would fetch the page's server render again.
+    expect(nav.router.push).not.toHaveBeenCalled();
+    expect(nav.router.replace).not.toHaveBeenCalled();
   });
 
   it("shows a range of days from a link by its days, and a picked span drops its end", async () => {
@@ -321,6 +340,7 @@ describe("the request log", () => {
     await screen.findByRole("table");
     expect(activityApi.list).toHaveBeenCalledWith(
       {
+        vault: "v1",
         from: "2026-11-26T00:00:00.000Z",
         to: "2026-11-26T23:59:59.999Z",
       },
@@ -333,7 +353,7 @@ describe("the request log", () => {
     await userEvent.click(
       await screen.findByRole("option", { name: "Last 7 days" }),
     );
-    const url = new URL(nav.push.mock.lastCall?.[0] ?? "", "http://x");
+    const url = new URL(nav.shallow.push.mock.lastCall?.[0] ?? "", "http://x");
     expect(url.searchParams.get("time")).toBe("week");
     expect(url.searchParams.has("to")).toBe(false);
   });
@@ -345,7 +365,7 @@ describe("the request log", () => {
     );
     await screen.findByRole("table");
     expect(activityApi.list).toHaveBeenCalledWith(
-      { from: "2026-11-25T10:00:00.000Z" },
+      { vault: "v1", from: "2026-11-25T10:00:00.000Z" },
       null,
     );
   });
@@ -361,12 +381,15 @@ describe("the request log", () => {
       await userEvent.click(
         await screen.findByRole("option", { name: "Last hour" }),
       );
-      const url = new URL(nav.push.mock.lastCall?.[0] ?? "", "http://x");
+      const url = new URL(
+        nav.shallow.push.mock.lastCall?.[0] ?? "",
+        "http://x",
+      );
       expect(url.searchParams.get("time")).toBe("hour");
       expect(url.searchParams.get("from")).toBe("2026-11-26T11:00:00.000Z");
       await waitFor(() =>
         expect(activityApi.list).toHaveBeenLastCalledWith(
-          { from: "2026-11-26T11:00:00.000Z" },
+          { vault: "v1", from: "2026-11-26T11:00:00.000Z" },
           null,
         ),
       );
@@ -375,7 +398,7 @@ describe("the request log", () => {
       await userEvent.click(
         await screen.findByRole("option", { name: "Any time" }),
       );
-      expect(nav.push.mock.lastCall?.[0]).toBe("/o/o1/activity");
+      expect(nav.shallow.push.mock.lastCall?.[0]).toBe("/o/o1/v/v1/activity");
     } finally {
       vi.useRealTimers();
     }
@@ -389,10 +412,17 @@ describe("the request log", () => {
     show();
     expect(await screen.findByText("Showing 1 to 50")).toBeVisible();
     await userEvent.click(screen.getByRole("link", { name: /next/i }));
-    expect(nav.push).toHaveBeenLastCalledWith("/o/o1/activity?cursor=c2");
+    expect(nav.shallow.push).toHaveBeenLastCalledWith(
+      "/o/o1/v/v1/activity?cursor=c2",
+    );
     expect(await screen.findByText("Showing 51")).toBeVisible();
     await userEvent.click(screen.getByRole("link", { name: /previous/i }));
-    expect(nav.push).toHaveBeenLastCalledWith("/o/o1/activity");
+    expect(nav.shallow.push).toHaveBeenLastCalledWith("/o/o1/v/v1/activity");
+    // A page of the list is a place Back returns to.
+    expect(nav.shallow.replace).not.toHaveBeenCalled();
+    // In place, as a filter is.
+    expect(nav.router.push).not.toHaveBeenCalled();
+    expect(nav.router.replace).not.toHaveBeenCalled();
     // Slow, not stuck: it renders a full page of 50 rows, then the next.
     // Measured 3.0 s on an idle machine and 2.5 to 5.5 s under load (4
     // timeouts in 16 loaded runs of the web suite).
@@ -404,16 +434,14 @@ describe("the request log", () => {
     expect(await screen.findByText("Nothing on this page")).toBeVisible();
     expect(
       screen.getByRole("link", { name: "Go to the first page" }),
-    ).toHaveAttribute("href", "/o/o1/activity");
+    ).toHaveAttribute("href", "/o/o1/v/v1/activity");
   });
 
   it("shows a failure with its request id, and Try again reads it again", async () => {
     // The hook tries a 500 twice, a second apart, before it shows it.
     activityApi.list.mockRejectedValue(refusal(500));
     show();
-    expect(
-      await screen.findByText("req-9", { exact: false }, { timeout: 4000 }),
-    ).toBeVisible();
+    expect(await screen.findByText("req-9", { exact: false })).toBeVisible();
     activityApi.list.mockResolvedValue(page([row(1)]));
     await userEvent.click(screen.getByRole("button", { name: /try again/i }));
     expect(await screen.findByRole("table")).toBeVisible();
@@ -429,7 +457,66 @@ const fact = (dialog: HTMLElement, term: string): HTMLElement => {
   return value;
 };
 
+/** A page of the vault's own services: the link asks only for their ids. */
+const own = (ids: string[]) => ({
+  data: ids.map((id) => ({ id })),
+  nextCursor: null,
+});
+
 describe("a request's details", () => {
+  beforeEach(() => {
+    sharedSeam.options = [];
+    sharedSeam.failed = false;
+    sharedSeam.canOpen = false;
+    // The vault's own services: the row's GitHub is one of them.
+    servicesApi.list.mockReset().mockResolvedValue(own(["svc1"]));
+  });
+
+  it("a service that is not the vault's own is text for a member, and links to the organization's page for an admin", async () => {
+    // The row names a shared service: the vault's own list does not have it.
+    servicesApi.list.mockResolvedValue(own([]));
+    sharedSeam.options = [
+      {
+        id: "svc1",
+        kind: "app",
+        app: "github",
+        name: "GitHub",
+        state: "ready",
+        permissionSummary: { service: "allow", allow: 0, ask: 0, never: 0 },
+        shared: { usable: true },
+      },
+    ];
+    activityApi.list.mockResolvedValue(page([row(1)]));
+    const first = show();
+    await screen.findByRole("table");
+    await userEvent.click(await screen.findByText("41ms"));
+    const dialog = await screen.findByRole("dialog");
+    expect(fact(dialog, "Service")).toHaveTextContent("GitHub");
+    expect(within(dialog).queryByRole("link", { name: "GitHub" })).toBeNull();
+    first.unmount();
+
+    sharedSeam.canOpen = true;
+    show();
+    await screen.findByRole("table");
+    await userEvent.click(await screen.findByText("41ms"));
+    expect(
+      await within(await screen.findByRole("dialog")).findByRole("link", {
+        name: "GitHub",
+      }),
+    ).toHaveAttribute("href", "/o/o1/settings/shared-services/svc1");
+  });
+
+  it("a service neither list has is text: never a link that could be Not found", async () => {
+    servicesApi.list.mockResolvedValue(own([]));
+    activityApi.list.mockResolvedValue(page([row(1)]));
+    show();
+    await screen.findByRole("table");
+    await userEvent.click(await screen.findByText("41ms"));
+    const dialog = await screen.findByRole("dialog");
+    expect(fact(dialog, "Service")).toHaveTextContent("GitHub");
+    expect(within(dialog).queryByRole("link", { name: "GitHub" })).toBeNull();
+  });
+
   it("opens from a click on its row: the request as the title, then what happened, by whom, where and when", async () => {
     activityApi.list.mockResolvedValue(page([row(1)]));
     show();
@@ -445,36 +532,33 @@ describe("a request's details", () => {
     expect(fact(dialog, "Result")).toHaveTextContent("Allowed");
     expect(fact(dialog, "Status")).toHaveTextContent("200");
     expect(
-      within(dialog).getByRole("link", { name: "GitHub" }),
-    ).toHaveAttribute("href", "/o/o1/i/i1");
+      await within(dialog).findByRole("link", { name: "GitHub" }),
+    ).toHaveAttribute("href", "/o/o1/v/v1/services/svc1");
     expect(fact(dialog, "Provider")).toHaveTextContent("GitHub");
     expect(
       within(dialog).getByRole("link", { name: "Prod bot" }),
-    ).toHaveAttribute("href", "/o/o1/a/a1");
-    await waitFor(() =>
-      expect(
-        within(dialog).getByRole("link", { name: "Engineering" }),
-      ).toHaveAttribute("href", "/o/o1/v/v1?tab=activity"),
-    );
+    ).toHaveAttribute("href", "/o/o1/v/v1/sessions/a1");
+    // No Vault fact: the page is the vault's.
+    expect(within(dialog).queryByText("Vault", { selector: "dt" })).toBeNull();
     expect(fact(dialog, "Latency")).toHaveTextContent("41ms");
     // To the second, whatever the zone the test runs in: UTC is always one
     // of its lines.
     expect(fact(dialog, "Time")).toHaveTextContent("26 Nov 2026, 10:00:00 UTC");
   });
 
-  it("says what the gateway did, leaves out a fact the row lacks, and never links a removed agent", async () => {
+  it("says what the gateway did, leaves out a fact the row lacks, and never links a removed session", async () => {
     activityApi.list.mockResolvedValue(
       page([
         row(2, {
-          agentName: null,
-          agentId: "agent_0123456789",
+          sessionName: null,
+          sessionId: "agent_0123456789",
           host: "internal.example.com:443",
           path: "",
           provider: "",
           status: 403,
           result: "blocked",
-          itemIds: ["x1"],
-          items: [],
+          serviceIds: ["x1"],
+          services: [],
         }),
         row(3, { result: null, latencyMs: 77 }),
       ]),
@@ -489,12 +573,16 @@ describe("a request's details", () => {
     expect(
       within(fact(blocked, "Result")).getByText("Blocked"),
     ).toHaveAttribute("data-variant", "never");
-    // No item it may name, and a provider that would only repeat the host.
-    expect(within(blocked).queryByText(/^Items?$/)).toBeNull();
+    // No service it may name, and a provider that would only repeat the host.
+    expect(within(blocked).queryByText(/^Services?$/)).toBeNull();
     expect(within(blocked).queryByText("Provider")).toBeNull();
     expect(within(blocked).queryByText(/x1/)).toBeNull();
-    expect(fact(blocked, "Agent")).toHaveTextContent("Removed agent agent_01…");
-    expect(within(blocked).queryByRole("link", { name: /agent/i })).toBeNull();
+    expect(fact(blocked, "Session")).toHaveTextContent(
+      "Removed session agent_01…",
+    );
+    expect(
+      within(blocked).queryByRole("link", { name: /session/i }),
+    ).toBeNull();
     await userEvent.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
@@ -538,10 +626,10 @@ describe("a request's details", () => {
     activityApi.list.mockResolvedValue(page([row(1)]));
     show();
     const table = await screen.findByRole("table");
-    const agent = within(table).getByRole("link", { name: "Prod bot" });
+    const session = within(table).getByRole("link", { name: "Prod bot" });
     // The link's own navigation is not under test here.
-    agent.addEventListener("click", (event) => event.preventDefault());
-    await userEvent.click(agent);
+    session.addEventListener("click", (event) => event.preventDefault());
+    await userEvent.click(session);
     expect(screen.queryByRole("dialog")).toBeNull();
 
     // The click that ends a text selection is the selecting, not a pick.
@@ -560,7 +648,7 @@ describe("a request's details", () => {
 
   it("draws the log's own columns while the first page loads", async () => {
     activityApi.list.mockReturnValue(new Promise(() => {}));
-    show("?tab=activity", "v1");
+    show();
     expect(await screen.findByText("Loading requests")).toBeInTheDocument();
     const skeleton = screen.getByRole("table", { hidden: true });
     expect(
@@ -569,7 +657,7 @@ describe("a request's details", () => {
         .map((cell) => cell.textContent),
     ).toEqual([
       "Time",
-      "Agent",
+      "Session",
       "Method",
       "Endpoint",
       "Provider",
@@ -579,10 +667,10 @@ describe("a request's details", () => {
   });
 });
 
-describe("a vault's Activity tab", () => {
-  it("reads this vault's log only, with no Vault filter or column, and keeps ?tab=", async () => {
+describe("a vault's Activity", () => {
+  it("reads this vault's log only, with no Vault filter or column", async () => {
     activityApi.list.mockResolvedValue(page([row(1)]));
-    show("?tab=activity", "v1");
+    show();
     const table = await screen.findByRole("table");
     expect(activityApi.list).toHaveBeenCalledWith({ vault: "v1" }, null);
     expect(
@@ -591,7 +679,7 @@ describe("a vault's Activity tab", () => {
         .map((cell) => cell.textContent),
     ).toEqual([
       "Time",
-      "Agent",
+      "Session",
       "Method",
       "Endpoint",
       "Provider",
@@ -599,25 +687,27 @@ describe("a vault's Activity tab", () => {
       "Latency",
     ]);
     expect(screen.queryByRole("combobox", { name: "Vault" })).toBeNull();
-    // Its details leave out the vault too, and keep the agent.
+    // With no Vault filter, the log never reads the vaults' names.
+    expect(usageApi.vaultNames).not.toHaveBeenCalled();
+    // Its details leave out the vault too, and keep the session.
     await userEvent.click(within(table).getByText("41ms"));
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).queryByText("Vault", { selector: "dt" })).toBeNull();
-    expect(fact(dialog, "Agent")).toHaveTextContent("Prod bot");
+    expect(fact(dialog, "Session")).toHaveTextContent("Prod bot");
     await userEvent.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await userEvent.click(screen.getByRole("combobox", { name: "Result" }));
     await userEvent.click(
       await screen.findByRole("option", { name: "Blocked" }),
     );
-    expect(nav.push).toHaveBeenLastCalledWith(
-      "/o/o1/v/v1?tab=activity&result=blocked",
+    expect(nav.shallow.push).toHaveBeenLastCalledWith(
+      "/o/o1/v/v1/activity?result=blocked",
     );
   });
 
-  it("a ?vault= in the URL cannot widen the tab to another vault", async () => {
+  it("a ?vault= in the URL cannot widen the page to another vault", async () => {
     activityApi.list.mockResolvedValue(page([]));
-    show("?tab=activity&vault=v2", "v1");
+    show("?vault=v2");
     expect(await screen.findByText("No requests yet")).toBeVisible();
     expect(activityApi.list).toHaveBeenCalledWith({ vault: "v1" }, null);
   });

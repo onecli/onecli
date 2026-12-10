@@ -1,4 +1,3 @@
-import { Lock } from "lucide-react";
 import {
   Avatar,
   AvatarFallback,
@@ -26,13 +25,10 @@ export const vaultInitials = (name: string): string => {
 
 export interface VaultTileProps extends React.ComponentProps<"span"> {
   name: string;
-  /** The vault's image (`logoUrl`), drawn in place of the lock or
-   *  initials. Null or left out: the lock or initials. */
+  /** The vault's image (`logoUrl`), drawn in place of the initials. Null
+   *  or left out: the initials. */
   logoUrl?: string | null;
-  /** The person's own personal vault: a lock on the brand green. Others:
-   *  initials on teal. */
-  personal?: boolean;
-  /** `row`: a list row's tile, as tall as an agent's or an item's. */
+  /** `row`: a list row's tile, as tall as an agent's or a service's. */
   size?: "sm" | "row" | "md" | "lg";
 }
 
@@ -43,49 +39,28 @@ const SIZES = {
   lg: "size-12 rounded-lg text-lg",
 } as const;
 
-const LOCK_SIZES = {
-  sm: "size-3",
-  row: "size-4",
-  md: "size-4",
-  lg: "size-6",
-} as const;
-
 /**
- * A vault's square. Its image when it has one, else one of two looks: the
- * person's own vault is a lock on the brand green, every shared vault is
- * its initials on teal. The lock or initials also stand in while the image
- * loads, and for good if it cannot. The name always stands beside it, so
- * the tile says nothing to a screen reader.
+ * A vault's square. Its image when it has one, else its initials on teal.
+ * The initials also stand in while the image loads, and for good if it
+ * cannot. The name always stands beside it, so the tile says nothing to a
+ * screen reader.
  */
 export const VaultTile = ({
   name,
   logoUrl = null,
-  personal = false,
   size = "md",
   className,
   ...props
 }: VaultTileProps) => {
   const look = cn(
     "flex shrink-0 items-center justify-center font-medium select-none",
-    personal
-      ? "bg-brand text-brand-foreground"
-      : "bg-vault-shared text-vault-shared-foreground",
+    "bg-vault text-vault-foreground",
     SIZES[size],
   );
-  const mark = personal ? (
-    <Lock className={LOCK_SIZES[size]} />
-  ) : (
-    vaultInitials(name)
-  );
-  const kind = personal ? "personal" : "shared";
+  const mark = vaultInitials(name);
   if (!logoUrl) {
     return (
-      <span
-        aria-hidden="true"
-        data-kind={kind}
-        className={cn(look, className)}
-        {...props}
-      >
+      <span aria-hidden="true" className={cn(look, className)} {...props}>
         {mark}
       </span>
     );
@@ -93,7 +68,6 @@ export const VaultTile = ({
   return (
     <Avatar
       aria-hidden="true"
-      data-kind={kind}
       className={cn(SIZES[size], className)}
       {...props}
     >

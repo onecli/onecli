@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
 import { Button } from "@onecli/ui/components/button";
@@ -11,13 +11,8 @@ import {
   EmptyHeader,
   EmptyTitle,
 } from "@onecli/ui/components/empty";
-import {
-  useActivity,
-  useAgentNames,
-  useVaultNames,
-} from "@/hooks/use-v2-activity";
+import { useActivity, useSessionNames } from "@/hooks/use-v2-activity";
 import { ACTIVITY_PAGE_SIZE, ACTIVITY_RESULTS } from "@/lib/api/v2-activity";
-import { V2ApiError } from "@/lib/api/v2-client";
 import { ListPager } from "@/lib/screens/list-pager";
 import {
   FIRST_PAGE_TRAIL,
@@ -26,7 +21,7 @@ import {
   trailAfterNext,
   type PageTrail,
 } from "@/lib/screens/page-trail";
-import { requestIdOf } from "@/lib/screens/refusals";
+import { isDeadCursor, requestIdOf } from "@/lib/screens/refusals";
 import { ScreenError } from "@/lib/screens/screen-error";
 import { pushUrl } from "@/lib/shallow-url";
 import { ActivityFilters, type ActivityFiltersValue } from "./activity-filters";
@@ -37,18 +32,16 @@ import { WaitingBox } from "./waiting-box";
 
 export interface ActivityLogProps {
   orgId: string;
-  /** Set on a vault's Activity tab: every row is this vault's, and the
-   *  Vault filter and column are not shown. */
-  fixedVault?: string;
-  /** Set on an agent's Activity tab: every row is this agent's, and the
-   *  Agent filter and column are not shown. */
-  fixedAgent?: string;
-  /** Show the "waiting on you" box above the log: the Activity page, and
-   *  a vault's or an agent's Activity tab (the box keeps to that vault or
-   *  agent), so a request waiting there can be decided where it shows. */
+  /** The vault whose requests these are. Activity is a vault's page, so
+   *  the log has no Vault filter and no Vault column. */
+  vaultId: string;
+  /** Set on a session's Activity tab: every row is this session's, and the
+   *  Session filter and column are not shown. */
+  fixedSession?: string;
+  /** Show the "waiting on you" box above the log (a vault's Activity tab;
+   *  the box keeps to that vault), so a request waiting there can be
+   *  decided where it shows. */
   waiting?: boolean;
-  /** Drawn on the left of the filters row (the Dashboard | Activity nav). */
-  lead?: React.ReactNode;
 }
 
 const resultFrom = (value: string | null) =>
@@ -62,17 +55,15 @@ const resultFrom = (value: string | null) =>
  */
 export const ActivityLog = ({
   orgId,
-  fixedVault,
-  fixedAgent,
+  vaultId,
+  fixedSession,
   waiting = false,
-  lead,
 }: ActivityLogProps) => {
   const pathname = usePathname();
   const params = useSearchParams();
 
   const filters: ActivityFiltersValue = {
-    vault: fixedVault ?? (params.get("vault") || null),
-    agent: fixedAgent ?? (params.get("agent") || null),
+    session: fixedSession ?? (params.get("session") || null),
     result: resultFrom(params.get("result")),
     time: timeSpanFrom(params.get("time")),
   };
@@ -83,23 +74,18 @@ export const ActivityLog = ({
 
   const log = useActivity(
     {
-      vault: filters.vault,
-      agent: filters.agent,
+      vault: vaultId,
+      session: filters.session,
       result: filters.result,
       from,
       to,
     },
     cursor,
   );
-  const vaults = useVaultNames();
-  const agents = useAgentNames();
-  const vaultNames = useMemo(
-    () => new Map((vaults.data ?? []).map(({ id, name }) => [id, name])),
-    [vaults.data],
-  );
+  const sessions = useSessionNames(vaultId);
 
   // The cursors walked through in this visit, for this one list.
-  const listKey = JSON.stringify({ ...filters, from, to });
+  const listKey = JSON.stringify({ vault: vaultId, ...filters, from, to });
   const [walked, setWalked] = useState<{ listKey: string; trail: PageTrail }>({
     listKey,
     trail: FIRST_PAGE_TRAIL,
@@ -112,8 +98,7 @@ export const ActivityLog = ({
 
   const change = (next: Partial<ActivityFiltersValue>) => {
     const changes: LogChanges = {};
-    if ("vault" in next) changes.vault = next.vault;
-    if ("agent" in next) changes.agent = next.agent;
+    if ("session" in next) changes.session = next.session;
     if ("result" in next) changes.result = next.result;
     if (next.time !== undefined) {
       changes.time = next.time === "any" ? null : next.time;
@@ -128,15 +113,11 @@ export const ActivityLog = ({
   const rows = log.data?.data;
   const nextCursor = log.data?.nextCursor ?? null;
   const filtered =
-    (fixedVault === undefined && filters.vault !== null) ||
-    (fixedAgent === undefined && filters.agent !== null) ||
+    (fixedSession === undefined && filters.session !== null) ||
     filters.result !== null ||
     from !== null;
   // A cursor the API no longer takes (400) is a dead link, not a failure.
-  const deadLink =
-    cursor !== null &&
-    log.error instanceof V2ApiError &&
-    log.error.status === 400;
+  const deadLink = isDeadCursor(cursor, log.error);
 
   const body = () => {
     if (log.isError && !deadLink)
@@ -185,9 +166,7 @@ export const ActivityLog = ({
           orgId={orgId}
           rows={rows}
           stale={log.isPlaceholderData}
-          vaultNames={vaultNames}
-          showVault={fixedVault === undefined}
-          showAgent={fixedAgent === undefined}
+          showSession={fixedSession === undefined}
         />
         {rows && (cursor !== null || nextCursor !== null) ? (
           <ListPager
@@ -221,17 +200,15 @@ export const ActivityLog = ({
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-        {lead}
         <ActivityFilters
           value={filters}
           rangeLabel={rangeLabel(from, to)}
           onChange={change}
-          vaults={fixedVault === undefined ? (vaults.data ?? []) : null}
-          agents={fixedAgent === undefined ? (agents.data ?? []) : null}
+          sessions={fixedSession === undefined ? (sessions.data ?? []) : null}
         />
       </div>
       {waiting ? (
-        <WaitingBox vault={filters.vault} agent={filters.agent} />
+        <WaitingBox vault={vaultId} session={filters.session} />
       ) : null}
       {body()}
     </div>

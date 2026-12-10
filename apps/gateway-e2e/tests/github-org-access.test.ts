@@ -62,14 +62,14 @@ const GITHUB_CONNECTION = {
 } as const;
 
 const WORLD = {
-  grantAll: true,
+  permitAll: true,
   appConnections: [{ ...GITHUB_CONNECTION, metadata: { username: "octo" } }],
 };
 
 /** The connection's stored metadata, read straight from the database. */
 const storedMetadata = async (cx: Cx): Promise<Record<string, unknown>> => {
   const row = await cx.db.prisma.appConnection.findUniqueOrThrow({
-    where: { id: `${cx.ids.workspace}-conn-0` },
+    where: { id: `${cx.ids.vault}-conn-0` },
     select: { metadata: true },
   });
   return (row.metadata ?? {}) as Record<string, unknown>;
@@ -106,7 +106,7 @@ describe("GitHub organization access (wire-level)", () => {
         });
         const res = await throughProxy(gw.origin, {
           url: `${GH}/repos/acme-labs/api/pulls/7`,
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           // What curl --compressed, Node fetch, Python requests and Go send.
           headers: { "accept-encoding": "gzip, deflate" },
           timeoutMs: 30_000,
@@ -132,14 +132,13 @@ describe("GitHub organization access (wire-level)", () => {
           org: "acme-labs",
           reason: "approval_required",
         });
-        // The link opens the GitHub app page naming the org, as the
-        // dashboard and the chat card parse it.
+        // The link opens the vault's page on adding GitHub, naming the
+        // org, as the dashboard and the chat card parse it.
         const link = new URL(
           (res.json() as { connect_url: string }).connect_url,
         );
-        expect(link.pathname).toBe(
-          `/w/${cx.ids.workspace}/connections/apps/github`,
-        );
+        expect(link.pathname).toBe(`/v/${cx.ids.vault}`);
+        expect(link.searchParams.get("add")).toBe("github");
         expect(link.searchParams.get("org_access")).toBe("acme-labs");
 
         // The refusal lands on the connection, the profile kept beside it.
@@ -188,7 +187,7 @@ describe("GitHub organization access (wire-level)", () => {
         });
         const res = await throughProxy(gw.origin, {
           url: `${GH}/repos/Acme/api`,
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           timeoutMs: 30_000,
         });
         expect(res.status).toBe(403);
@@ -239,7 +238,7 @@ describe("GitHub organization access (wire-level)", () => {
         const get = (path: string) =>
           throughProxy(gw.origin, {
             url: `${GH}${path}`,
-            token: cx.ids.agentToken,
+            token: cx.ids.sessionToken,
             timeoutMs: 30_000,
           });
 
@@ -293,7 +292,7 @@ describe("GitHub organization access (wire-level)", () => {
         });
         const res = await throughProxy(gw.origin, {
           url: `${GH}/repos/acme-labs/api/hooks`,
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           timeoutMs: 30_000,
         });
         expect(res.status).toBe(403);

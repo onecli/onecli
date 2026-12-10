@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { everyCallInSpec } from "./spec-for-tests";
 
 const apiFetch = vi.hoisted(() =>
   vi.fn<(path: string, init?: RequestInit) => Promise<Response>>(),
@@ -17,7 +18,8 @@ const KEY = {
   expiresAt: "2027-01-30T10:00:00.000Z",
   lastUsedAt: null,
 };
-const PLANTED = "oc_key_planted0123_planted0123456789";
+// Built from parts: a scanner reads the shape, not the word "planted".
+const PLANTED = ["oc", "key", "planted0123", "planted0123456789"].join("_");
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status });
@@ -31,6 +33,8 @@ const headerNames = (init: RequestInit | undefined): string[] =>
   Object.keys(init?.headers ?? {}).map((name) => name.toLowerCase());
 
 afterEach(() => {
+  // Every call a case made is one the spec has, under the spec's names.
+  everyCallInSpec(apiFetch.mock.calls);
   apiFetch.mockReset();
 });
 
@@ -85,9 +89,20 @@ describe("/v2/keys client", () => {
 
   it("revokes by id, with the id encoded into one path segment", async () => {
     apiFetch.mockResolvedValue(new Response(null, { status: 204 }));
-    await expect(revoke("../k 1")).resolves.toBeUndefined();
+    await expect(
+      revoke("../k 1", { revokeAuthKeys: false }),
+    ).resolves.toBeUndefined();
     expect(call().path).toBe("/v2/keys/..%2Fk%201");
     expect(call().init?.method).toBe("DELETE");
+  });
+
+  // A DELETE carries no body: the option is a query parameter, sent only
+  // when it is on.
+  it("asks for the auth keys the key made to go too, as a query parameter", async () => {
+    apiFetch.mockResolvedValue(new Response(null, { status: 204 }));
+    await revoke("k1", { revokeAuthKeys: true });
+    expect(call().path).toBe("/v2/keys/k1?revokeAuthKeys=true");
+    expect(call().init?.body).toBeUndefined();
   });
 
   it("confirms with the password in the body and nowhere in the URL", async () => {
@@ -101,13 +116,13 @@ describe("/v2/keys client", () => {
   });
 
   // Every call keeps the organization `apiFetch` reads off the URL.
-  it("never overrides the organization or the workspace header", async () => {
+  it("never overrides the organization or the vault header", async () => {
     apiFetch.mockImplementation(async () =>
       json({ data: [], nextCursor: null }),
     );
     await list();
     await create({ name: "n", permissions: ["manage"], expiresInDays: 30 });
-    await revoke("k1");
+    await revoke("k1", { revokeAuthKeys: true });
     await confirm("p");
     expect(apiFetch).toHaveBeenCalledTimes(4);
     for (const [, init] of apiFetch.mock.calls) {

@@ -37,11 +37,6 @@ vi.mock("@/lib/api/gateway-sources", async (original) => ({
   ...gateway,
 }));
 
-const cache = vi.hoisted(() => ({
-  invalidateGatewayCache: vi.fn<(vaultId?: string) => Promise<void>>(),
-}));
-vi.mock("@/lib/api/cache", () => cache);
-
 const { usePairSource, useSourceStatus, useSources, useUnpairSource } =
   await import("./use-sources");
 const { GatewaySourceError } = await import("@/lib/api/gateway-sources");
@@ -54,6 +49,7 @@ const TYPED: PairInput = { provider: "onepassword", token: TOKEN };
 const source = (provider: string): VaultSource => ({
   id: `src-${provider}`,
   provider,
+  sessionsCanList: provider === "bitwarden",
   name: null,
   status: "paired",
   lastConnectedAt: null,
@@ -128,7 +124,6 @@ const expectOthersFresh = (client: QueryClient) => {
 afterEach(() => {
   api.list.mockReset();
   for (const fn of Object.values(gateway)) fn.mockReset();
-  cache.invalidateGatewayCache.mockReset();
   vi.mocked(toast.success).mockClear();
   vi.mocked(toast.error).mockClear();
 });
@@ -159,7 +154,7 @@ describe("useSources", () => {
       ({ enabled }: { enabled: boolean }) => useSources("v1", { enabled }),
       { wrapper, initialProps: { enabled: false } },
     );
-    await new Promise((done) => setTimeout(done, 20));
+    expect(result.current.fetchStatus).toBe("idle");
     expect(api.list).not.toHaveBeenCalled();
     rerender({ enabled: true });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
@@ -207,10 +202,11 @@ describe("useSourceStatus", () => {
 
   it("asks nothing while it is held back", async () => {
     const { wrapper } = setup();
-    renderHook(() => useSourceStatus("v1", "bitwarden", { enabled: false }), {
-      wrapper,
-    });
-    await new Promise((done) => setTimeout(done, 20));
+    const { result } = renderHook(
+      () => useSourceStatus("v1", "bitwarden", { enabled: false }),
+      { wrapper },
+    );
+    expect(result.current.fetchStatus).toBe("idle");
     expect(gateway.status).not.toHaveBeenCalled();
   });
 
@@ -253,17 +249,6 @@ describe("usePairSource", () => {
     expectOthersFresh(client);
   });
 
-  it("tells the gateway to drop what it cached, naming this vault", async () => {
-    gateway.pair.mockResolvedValue(undefined);
-    const { wrapper } = setup();
-    const { result } = renderHook(() => usePairSource("v1"), { wrapper });
-    await act(async () => {
-      await result.current.mutateAsync(TYPED);
-    });
-    expect(cache.invalidateGatewayCache).toHaveBeenCalledTimes(1);
-    expect(cache.invalidateGatewayCache).toHaveBeenCalledWith("v1");
-  });
-
   it("keeps what was typed nowhere once the call is let go", async () => {
     gateway.pair.mockResolvedValue(undefined);
     const { client, wrapper } = setup();
@@ -271,6 +256,9 @@ describe("usePairSource", () => {
     await act(async () => {
       await result.current.mutateAsync(TYPED);
     });
+    // The positive control: while the hook still shows the finished call,
+    // what was typed is there to be found.
+    expect(held(client)).toContain(TOKEN);
     act(() => result.current.reset());
     await waitFor(() => expect(held(client)).not.toContain(TOKEN));
   });
@@ -288,7 +276,7 @@ describe("usePairSource", () => {
     await waitFor(() => expect(held(client)).not.toContain(TOKEN));
   });
 
-  it("on a failure: no toast, nothing stale, the gateway not told, the error kept", async () => {
+  it("on a failure: no toast, nothing stale, the error kept", async () => {
     gateway.pair.mockRejectedValue(new GatewaySourceError("rejected"));
     const { client, wrapper } = setup();
     seed(client);
@@ -302,12 +290,11 @@ describe("usePairSource", () => {
     expect(toast.error).not.toHaveBeenCalled();
     expectThisVaultStale(client, false);
     expectOthersFresh(client);
-    expect(cache.invalidateGatewayCache).not.toHaveBeenCalled();
   });
 });
 
 describe("useUnpairSource", () => {
-  it("unpairs from its vault, says so, marks this vault stale and tells the gateway", async () => {
+  it("unpairs from its vault, says so and marks this vault stale", async () => {
     gateway.unpair.mockResolvedValue(undefined);
     const { client, wrapper } = setup();
     seed(client);
@@ -320,11 +307,9 @@ describe("useUnpairSource", () => {
     expect(toast.success).toHaveBeenCalledWith("Bitwarden disconnected");
     expectThisVaultStale(client, true);
     expectOthersFresh(client);
-    expect(cache.invalidateGatewayCache).toHaveBeenCalledTimes(1);
-    expect(cache.invalidateGatewayCache).toHaveBeenCalledWith("v1");
   });
 
-  it("on a failure: no toast, nothing stale, the gateway not told", async () => {
+  it("on a failure: no toast, nothing stale", async () => {
     gateway.unpair.mockRejectedValue(new GatewaySourceError("failed"));
     const { client, wrapper } = setup();
     seed(client);
@@ -337,6 +322,5 @@ describe("useUnpairSource", () => {
     expect(toast.error).not.toHaveBeenCalled();
     expectThisVaultStale(client, false);
     expectOthersFresh(client);
-    expect(cache.invalidateGatewayCache).not.toHaveBeenCalled();
   });
 });

@@ -73,11 +73,11 @@ const audits = () =>
 const expectOnlyTheFailureRow = async (secretId: string) => {
   const rows = await audits();
   expect(rows.filter((r) => r.status === "success")).toHaveLength(0);
-  expect(rows.filter((r) => r.service === "secret")).toHaveLength(0);
+  expect(rows.filter((r) => r.resource === "secret")).toHaveLength(0);
   expect(rows).toHaveLength(1);
   expect(rows[0]).toMatchObject({
     action: "delete",
-    service: "api-request",
+    resource: "api-request",
     status: "failure",
     source: "api",
   });
@@ -111,7 +111,7 @@ beforeAll(async () => {
   providers.initSelfUrl(SELF_URL);
   const { createApiApp } = await import("../app");
   const resourceHooks: ResourceHooks = {
-    beforeCreateAgent: async () => {},
+    beforeStartAgentSession: async () => {},
     beforeCreateSecret: async () => {},
     beforeCreateWorkspace: async () => {},
     workspaceLimit: async () => ({
@@ -214,7 +214,7 @@ describe.skipIf(!PROOF_URL)(
       const [row] = rows;
       expect(row).toMatchObject({
         action: "delete",
-        service: "secret",
+        resource: "secret",
         source: "api",
         status: "success",
         workspaceId: WORKSPACE,
@@ -222,7 +222,9 @@ describe.skipIf(!PROOF_URL)(
         userEmail: `${OWNER}@example.com`,
       });
       // Exactly the id: no name, no value.
-      expect(row?.metadata).toEqual({ secretId: id });
+      // The id, and how many waiting access requests the delete closed:
+      // none waited for this secret.
+      expect(row?.metadata).toEqual({ secretId: id, closedRequests: 0 });
       expect(JSON.stringify(row)).not.toContain(NAME);
       expect(JSON.stringify(row)).not.toContain(STORED);
     });

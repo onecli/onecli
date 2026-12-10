@@ -1,12 +1,20 @@
+import { getAppPermissionDefinition } from "@onecli/api/apps/app-permissions";
+import { methodsOf } from "@onecli/api/apps/app-permissions/types";
+import { catalogToolIds } from "@onecli/api/apps/app-permissions/validate";
 import { cryptoService } from "@onecli/api/lib/crypto";
-import { compileConnectionStack } from "@onecli/api/services/grants-compile";
-import type { ConnectionGrantInput } from "@onecli/api/validations/grants";
 import type { Prisma, PrismaClient } from "@prisma/client";
 
-import { E2E_PEPPER, storedHash } from "./credentials.js";
 import type { TestIds } from "./ids.js";
 import { seedOldKey } from "./old-key.js";
 import { connectionOwner, secretOwner } from "./owners.js";
+import type { Level, Permissions } from "./permissions.js";
+import {
+  listOn,
+  seedSession,
+  seedStarter,
+  seedVault,
+  type Listed,
+} from "./session.js";
 
 /**
  * Prisma-typed fixtures for one test, written into that test's own database.
@@ -16,8 +24,8 @@ import { connectionOwner, secretOwner } from "./owners.js";
  * mystifying gateway failure at runtime. This mirrors
  * `packages/api/src/testing/gateway-enforce-seed.ts`.
  *
- * Note what is deliberately absent: nothing here accepts an org, workspace, agent
- * or token id. Those come from the per-test nonce and are the suite's Redis
+ * Note what is deliberately absent: nothing here accepts an org, workspace,
+ * session or token id. Those come from the per-test nonce and are the suite's Redis
  * isolation mechanism (see `ids.ts`), so a test must not be able to pin one.
  */
 
@@ -25,7 +33,7 @@ import { connectionOwner, secretOwner } from "./owners.js";
  * How a secret is injected. The gateway derives this from the secret's `type`
  * for the provider types (`anthropic`, `openai`); `generic` reads
  * `injectionConfig`, and exactly one of these shapes applies —
- * `headerName` wins if several are set (`secret_inject.rs:100`).
+ * `headerName` wins if several are set (`secret_inject.rs`, the `generic` arm).
  */
 export interface InjectionSpec {
   /** Header to inject, e.g. `x-test-key`. */
@@ -62,8 +70,8 @@ export interface SecretSpec extends InjectionSpec {
   readonly type?: "generic" | "anthropic" | "openai";
   /**
    * `organization` stores the row against the org with a null workspace, the
-   * shape `find_org_secrets_by_ids` reads. An agent gets one only when it is
-   * shared with its vault. Defaults to `workspace`.
+   * shape `find_org_secrets_by_ids` reads. A session gets one only when it is
+   * shared with its vault and on the session's list. Defaults to `workspace`.
    */
   readonly scope?: "workspace" | "organization";
   /** Display name. Defaults to the row id. Shown to the agent when two
@@ -91,7 +99,7 @@ export interface RuleTargetSpec {
   readonly kind?: "network" | "secret" | "connection" | "app";
   /** `kind: "app"` — the provider whose connections the rule names. */
   readonly provider?: string;
-  /** `kind: "app"` — with a scope, the target means "all of this agent's
+  /** `kind: "app"`: with a scope, the target means "all of this vault's
    * connections of `provider` at that level", and the ids are resolved from
    * the database rather than named here. Without one it is a block/allow
    * app-permission target that injects nothing. */
@@ -105,7 +113,7 @@ export interface RuleTargetSpec {
    * binds to that specific connection (per-connection decisions). */
   readonly connectionIndex?: number;
   /** `kind: "connection" | "app"` - catalog tool ids narrowing the target to
-   * those tools' endpoint fan-out (the production grant stacks' shape). Empty
+   * those tools' endpoint fan-out (the shape of a vault's permission rows). Empty
    * or omitted = the whole app. */
   readonly tools?: ReadonlyArray<string>;
 }
@@ -125,11 +133,13 @@ export interface ConditionSpec {
  * (`apps/gateway/crates/policy-engine/src/inject_select.rs`).
  */
 export type IdentitySpec =
-  | "agent"
+  /** The vault's own access profile: every session of the vault. */
+  | "vault"
   | "user"
   | "user-via-group"
   | "group"
-  | "other-agent";
+  /** The profile of another vault: no session of this one. */
+  | "other-vault";
 
 export interface RuleSpec {
   readonly name: string;
@@ -140,7 +150,7 @@ export interface RuleSpec {
   readonly enabled?: boolean;
   /**
    * On a NON-default rule, empty or omitted targets match NOTHING — the rule
-   * is inert (`evaluate.rs:89`). Only `isDefault` rules mean "any destination".
+   * is inert (`evaluate.rs`). Only `isDefault` rules mean "any destination".
    */
   readonly targets?: ReadonlyArray<RuleTargetSpec>;
   /** `organization` rules apply across the org and form a hard floor. */
@@ -149,7 +159,7 @@ export interface RuleSpec {
   readonly status?: "draft" | "published";
   /** The terminal per-level Default Rule. */
   readonly isDefault?: boolean;
-  readonly source?: "custom" | "default" | "grant";
+  readonly source?: "custom" | "default" | "permission";
   /** Lower wins first-match within a scope. Defaults to declaration order. */
   readonly priority?: number;
   /** Only evaluated by the EE engine; the OSS stub carries but ignores them. */
@@ -182,8 +192,8 @@ export interface AppConnectionSpec {
   readonly label?: string;
   /**
    * `organization` stores the row against the org with a null workspace, the
-   * organization's own shape. An agent gets one only when it is shared with
-   * its vault. Defaults to `workspace`.
+   * organization's own shape. A session gets one only when it is shared with
+   * its vault and on the session's list. Defaults to `workspace`.
    */
   readonly scope?: "workspace" | "organization";
   /**
@@ -219,24 +229,50 @@ export interface WorldSpec {
    */
   readonly withOrgApiKey?: boolean;
   /**
-   * Which apps the organization's agents may reach. `granted` gates every
-   * identifiable app provider on an explicit grant; with no grants seeded,
-   * that blocks all of them. Default `all`.
+   * Which apps the organization's sessions may reach. `restricted` lets
+   * through only the app providers the organization made available; with
+   * none made available, that blocks all of them. Default `all`.
    */
-  readonly reachableApps?: "all" | "granted";
+  readonly reachableApps?: "all" | "restricted";
   /**
-   * Attach every seeded org/workspace secret and app connection to the main
-   * agent: one `source:"grant"` PUBLISHED allow rule per credential (identity:
-   * the agent's vault profile; target: that credential), mirroring the
-   * production attach write — workspace scope, one profile identity, tail-band priority (1000+, AFTER
-   * every spec rule, so spec rules keep first-match precedence; a spec rule
-   * claiming priority ≥ 1000 throws).
+   * Let the vault's sessions use every seeded secret and app connection:
+   * one `source:"permission"` PUBLISHED allow rule per service (identity: the
+   * vault's profile; target: that service), the shape a vault's permissions
+   * have, at tail-band priority (1000+, AFTER every spec rule, so spec rules
+   * keep first-match precedence; a spec rule claiming priority ≥ 1000
+   * throws).
    *
-   * DELIBERATELY no hidden default: a grant is also an ALLOW in decisions, so
-   * an implicit grant would silently rewrite block/default assertions. A world
-   * that wants injection must say so. Throws when there is nothing to grant.
+   * DELIBERATELY no hidden default: a permission is also an ALLOW in
+   * decisions, so an implicit one would silently rewrite block/default
+   * assertions. A world that wants injection must say so. Throws when there
+   * is nothing to permit.
+   *
+   * A permission alone injects nothing: the session must also LIST the
+   * service (`lists`, which defaults to everything seeded).
    */
-  readonly grantAll?: boolean;
+  readonly permitAll?: boolean;
+  /**
+   * The first app connection's permissions, saved and published through the
+   * API's own permission service once the rows above are written (see
+   * `chooseTools`). The publish copies the vault's draft, so with this set
+   * the world's rules are written as draft and published with it.
+   */
+  readonly connectionPermissions?: Permissions;
+  /**
+   * What the scenario's session lists. A service is injected only when the
+   * vault's rules pick it AND the session lists it.
+   *
+   * - `"all"` (the default): every seeded secret and app connection.
+   * - `"none"`: nothing, the state of a session nobody gave a service to.
+   * - indices into `secrets` and `appConnections`: only those.
+   */
+  readonly lists?:
+    | "all"
+    | "none"
+    | {
+        readonly secrets?: ReadonlyArray<number>;
+        readonly appConnections?: ReadonlyArray<number>;
+      };
 }
 
 /**
@@ -272,7 +308,7 @@ const targetRow = (
     return { id, kind, ...narrowing, secret: { connect: { id: secretId } } };
   }
   if (kind === "connection") {
-    // Narrowing is the `appTools` axis (`tools` - the grant stacks' shape);
+    // Narrowing is the `appTools` axis (`tools`, the shape of a tool's permission row);
     // `method` narrows only a whole-app row (a split catch-all's
     // `GET,HEAD` / `!GET,HEAD`). The CHECK rejects host columns on a
     // connection row.
@@ -320,18 +356,19 @@ const identityRow = (
   ids: TestIds,
 ): Prisma.PolicyRuleIdentityCreateWithoutRuleInput => {
   switch (principal) {
-    // A rule for the agent names its vault's profile: an identity naming
-    // one agent matches nobody.
-    case "agent":
+    // A rule for the vault's sessions names the vault's profile. No rule
+    // names one session: what one session may use is its list.
+    case "vault":
       return { id, profile: { connect: { id: ids.profile } } };
-    // The RULE names the same user either way — only the GRANT path differs
-    // (a direct workspace grant row vs inheritance through a granted group).
+    // The RULE names the same user either way. Only how the person has the
+    // vault differs (an access row of their own, or one of a group they
+    // belong to).
     case "user":
     case "user-via-group":
       return { id, user: { connect: { id: ids.user } } };
     case "group":
       return { id, group: { connect: { id: ids.group } } };
-    case "other-agent":
+    case "other-vault":
       return { id, profile: { connect: { id: ids.otherProfile } } };
   }
 };
@@ -350,16 +387,24 @@ const injectionConfig = (spec: InjectionSpec): Prisma.InputJsonValue => {
   return config;
 };
 
-/** Grant-band floor: `grantAll` rules seed at 1000+ so every spec rule keeps
- * first-match precedence; the seeder rejects spec priorities that reach it. */
-const GRANT_PRIORITY_BAND = 1000;
+/** The 12-character id inside an `oc_agent_` token. */
+const tokenIdOf = (token: string): string => {
+  const id = token.split("_")[2];
+  if (id === undefined) throw new Error("not an oc_agent_ token");
+  return id;
+};
 
-/** One `source:"grant"` published allow rule attaching a credential to the
- * main agent — the shape the production grants compiler writes. */
-const createGrantRule = async (
+/** Permission-band floor: `permitAll` rules seed at 1000+ so every spec rule
+ * keeps first-match precedence; the seeder rejects spec priorities that
+ * reach it. */
+const PERMISSION_PRIORITY_BAND = 1000;
+
+/** One `source:"permission"` published allow rule on the vault's profile for
+ * one service: the shape of a vault's permission row at "allow". */
+const createPermissionRule = async (
   prisma: PrismaClient,
   ids: TestIds,
-  grant: {
+  permission: {
     ruleId: string;
     name: string;
     priority: number;
@@ -370,104 +415,152 @@ const createGrantRule = async (
 ): Promise<void> => {
   await prisma.policyRuleV2.create({
     data: {
-      id: grant.ruleId,
+      id: permission.ruleId,
       scope: "workspace",
-      workspaceId: ids.workspace,
+      workspaceId: ids.vault,
       status: "published",
       generation: 1,
       enabled: true,
       isDefault: false,
-      source: "grant",
-      priority: grant.priority,
-      name: grant.name,
+      source: "permission",
+      priority: permission.priority,
+      name: permission.name,
       action: "allow",
       requireApproval: false,
       targets: {
         create: [
-          grant.target.kind === "secret"
+          permission.target.kind === "secret"
             ? {
-                id: `${grant.ruleId}-t0`,
+                id: `${permission.ruleId}-t0`,
                 kind: "secret",
-                secret: { connect: { id: grant.target.secretId } },
+                secret: { connect: { id: permission.target.secretId } },
               }
             : {
-                id: `${grant.ruleId}-t0`,
+                id: `${permission.ruleId}-t0`,
                 kind: "connection",
                 appConnection: {
-                  connect: { id: grant.target.appConnectionId },
+                  connect: { id: permission.target.appConnectionId },
                 },
               },
         ],
       },
       identities: {
-        create: [identityRow(`${grant.ruleId}-i0`, "agent", ids)],
+        create: [identityRow(`${permission.ruleId}-i0`, "vault", ids)],
       },
     },
   });
 };
 
 /**
- * Attach one already-seeded secret to the main agent — the grant half of what
- * a production attach writes. Pairs with `addSecret` for the connect-cache
- * test: credential + grant land together behind the stale cache, and
- * invalidation refreshes both (the cached `ConnectResponse` embeds the rules
- * AND the injections).
+ * Let the vault's sessions use one already-seeded secret, and put it on the
+ * scenario's session's list: what adding a key to a vault and to a live
+ * session writes. Pairs with `addSecret` for the connect-cache test: the
+ * key, its permission and its place on the list land together behind the
+ * stale cache, and a flush refreshes all three (the cached answer embeds the
+ * rules AND the injections).
  */
-export const grantSecret = async (
+export const permitSecret = async (
   prisma: PrismaClient,
   ids: TestIds,
-  secretId = `${ids.workspace}-sec-late`,
+  secretId = `${ids.vault}-sec-late`,
 ): Promise<void> => {
-  await createGrantRule(prisma, ids, {
-    ruleId: `${ids.workspace}-grant-late`,
-    name: "grant-late",
-    priority: GRANT_PRIORITY_BAND + 900,
+  await createPermissionRule(prisma, ids, {
+    ruleId: `${ids.vault}-permit-late`,
+    name: "permit-late",
+    priority: PERMISSION_PRIORITY_BAND + 900,
     target: { kind: "secret", secretId },
   });
+  await listOn(prisma, ids.org, ids.session, [{ secret: secretId }]);
 };
 
+/** A person's choice for a connected app, tool by tool. */
+export interface ToolChoice {
+  readonly allow?: ReadonlyArray<string>;
+  readonly ask?: ReadonlyArray<string>;
+  /** A request no tool describes, read only (`GET`, `HEAD`). */
+  readonly otherReads: Level;
+  /** A request no tool describes, any other method. */
+  readonly otherWrites: Level;
+}
+
+const READ_METHODS = ["GET", "HEAD"];
+
+const strictness = (level: Level): number =>
+  level === "never" ? 2 : level === "ask" ? 1 : 0;
+
 /**
- * The stack the REAL grant compiler emits for "custom access" (`allow`, plus
- * the tools that need approval in `ask`, and the "Not listed above" choices
- * `otherReads` / `otherWrites`) on the world's first app connection, as spec
- * rules bound to the main agent and named `Grant: e2e · <provider>…`.
- * Production-shaped by construction, so a suite asserting on a grant row (its
- * action, approval modifier, or name) can never drift from what a customized
- * grant actually writes.
+ * A tool by tool choice on the world's first app connection, in the rows
+ * the product writes for it: `allow` and `ask` tools at their level, every
+ * other catalog tool at never, and the service's own level for what no
+ * tool describes (`connectionPermissions`, saved through the API).
+ *
+ * The product has one level for what no tool describes. When reads and
+ * writes differ, the service takes the looser one and a custom rule,
+ * narrowed by method, takes the stricter. The gateway applies the stricter
+ * of a custom rule and a service's level, so that rule also reaches every
+ * tool on its side. A chosen tool it would tighten (an allowed write under
+ * other writes asking) is refused here: the rows would not be the choice.
  */
-export const compiledGrantStack = (
+export const chooseTools = (
   provider: string,
-  allow: string[],
-  {
-    ask = [],
-    ...other
-  }: Partial<
-    Pick<
-      Extract<ConnectionGrantInput, { access: "custom" }>,
-      "ask" | "otherReads" | "otherWrites"
-    >
-  > = {},
-): RuleSpec[] =>
-  compileConnectionStack(`Grant: e2e · ${provider}`, provider, {
-    access: "custom",
-    allow,
-    ask,
-    ...other,
-  }).map((rule) => ({
-    name: rule.name,
-    action: rule.action,
-    requireApproval: rule.requireApproval,
-    source: "grant",
-    identities: ["agent"],
-    targets: [
-      {
-        kind: "connection",
-        connectionIndex: 0,
-        tools: rule.tools,
-        ...(rule.method ? { method: rule.method } : {}),
-      },
-    ],
-  }));
+  { allow = [], ask = [], otherReads, otherWrites }: ToolChoice,
+): Pick<WorldSpec, "connectionPermissions" | "rules"> => {
+  const chosen = new Set([...allow, ...ask]);
+  const tools = [
+    ...allow.map((tool) => ({ tool, level: "allow" as const })),
+    ...ask.map((tool) => ({ tool, level: "ask" as const })),
+    ...catalogToolIds(provider)
+      .filter((tool) => !chosen.has(tool))
+      .map((tool) => ({ tool, level: "never" as const })),
+  ];
+  const readsStricter = strictness(otherReads) > strictness(otherWrites);
+  const looser = readsStricter ? otherWrites : otherReads;
+  const stricter = readsStricter ? otherReads : otherWrites;
+  if (looser !== stricter) {
+    const catalog = (
+      getAppPermissionDefinition(provider)?.groups ?? []
+    ).flatMap((group) => group.tools);
+    const isRead = (method: string) => READ_METHODS.includes(method);
+    /** Whether the stricter side's rule matches some call of the tool. */
+    const onStricterSide = (id: string): boolean => {
+      const tool = catalog.find((t) => t.id === id);
+      const methods = tool === undefined ? [] : methodsOf(tool);
+      // No method: the tool answers on any, so both sides reach it.
+      if (methods.length === 0) return true;
+      return readsStricter ? methods.some(isRead) : !methods.every(isRead);
+    };
+    const tightened = tools.filter(
+      ({ tool, level }) =>
+        strictness(level) < strictness(stricter) && onStricterSide(tool),
+    );
+    if (tightened.length > 0) {
+      throw new Error(
+        `chooseTools: the rule for other ${readsStricter ? "reads" : "writes"} at ${stricter} would also reach ${tightened.map((t) => t.tool).join(", ")}`,
+      );
+    }
+  }
+  return {
+    connectionPermissions: { service: looser, tools },
+    rules:
+      looser === stricter
+        ? []
+        : [
+            {
+              name: readsStricter ? "Other reads" : "Other writes",
+              action: stricter === "never" ? "block" : "allow",
+              requireApproval: stricter === "ask",
+              identities: ["vault"],
+              targets: [
+                {
+                  kind: "connection",
+                  connectionIndex: 0,
+                  method: readsStricter ? "GET,HEAD" : "!GET,HEAD",
+                },
+              ],
+            },
+          ],
+  };
+};
 
 /**
  * Write one secret row.
@@ -481,7 +574,7 @@ export const addSecret = async (
   prisma: PrismaClient,
   ids: TestIds,
   secret: SecretSpec,
-  id = `${ids.workspace}-sec-late`,
+  id = `${ids.vault}-sec-late`,
 ): Promise<void> => {
   const scope = secret.scope ?? "workspace";
   const type = secret.type ?? "generic";
@@ -502,7 +595,7 @@ export const addSecret = async (
       scope,
       // An org-scoped row must have a NULL workspace: `find_secrets_by_workspace`
       // does not filter on scope, so a workspace id would return it twice.
-      workspaceId: scope === "workspace" ? ids.workspace : null,
+      workspaceId: scope === "workspace" ? ids.vault : null,
       organizationId: ids.org,
       valueSource: "inline",
       // The production encryptor, against the same AES key the gateway
@@ -541,51 +634,6 @@ const assertOneConditionShape = (rule: RuleSpec): void => {
   }
 };
 
-/**
- * A vault, its profile and an agent on it, as the API makes them: the
- * vault with its profile link, then the agent with its profile row. An
- * agent with no profile row has no access.
- */
-const seedVaultAgent = async (
-  prisma: PrismaClient,
-  ids: TestIds,
-  made: { vault: string; profile: string; agent: string },
-): Promise<void> => {
-  await prisma.workspace.create({
-    data: {
-      id: made.vault,
-      name: made.vault,
-      organizationId: ids.org,
-      accessProfile: {
-        create: {
-          organization: { connect: { id: ids.org } },
-          profile: {
-            create: {
-              id: made.profile,
-              organization: { connect: { id: ids.org } },
-            },
-          },
-        },
-      },
-    },
-  });
-  await prisma.agent.create({
-    data: {
-      id: made.agent,
-      workspaceId: made.vault,
-      name: made.agent,
-      identifier: made.agent,
-    },
-  });
-  await prisma.agentProfile.create({
-    data: {
-      agentId: made.agent,
-      profileId: made.profile,
-      organizationId: ids.org,
-    },
-  });
-};
-
 export const seedWorld = async (
   prisma: PrismaClient,
   ids: TestIds,
@@ -596,49 +644,38 @@ export const seedWorld = async (
       id: ids.org,
       name: ids.org,
       slug: ids.org,
-      // The column says `open` (all) or `restricted` (granted).
+      // The column's own words.
       appAvailabilityMode:
-        spec.reachableApps === "granted" ? "restricted" : "open",
+        spec.reachableApps === "restricted" ? "restricted" : "open",
     },
   });
-  await seedVaultAgent(prisma, ids, {
-    vault: ids.workspace,
+  await seedVault(prisma, ids.org, {
+    vault: ids.vault,
     profile: ids.profile,
-    agent: ids.agent,
   });
-  // The agent's `oc_agent_` credential, as the API stores it.
-  await prisma.agentCredential.create({
-    data: {
-      id: `${ids.agent}-cred`,
-      organizationId: ids.org,
-      agentId: ids.agent,
-      tokenId: ids.agentTokenId,
-      secretHash: storedHash(ids.agentToken, E2E_PEPPER),
-      createdVia: "connect",
-      createdBy: "e2e",
-    },
-  });
+  // The person who starts the scenario's session. The session itself is
+  // written below, once the services it lists exist.
+  await seedStarter(prisma, ids.org, ids.starter);
 
   const secretIds = (spec.secrets ?? []).map(
-    (_, i) => `${ids.workspace}-sec-${String(i)}`,
+    (_, i) => `${ids.vault}-sec-${String(i)}`,
   );
   for (const [i, secret] of (spec.secrets ?? []).entries()) {
     await addSecret(prisma, ids, secret, secretIds[i]);
   }
 
   const connectionIds = (spec.appConnections ?? []).map(
-    (_, i) => `${ids.workspace}-conn-${String(i)}`,
+    (_, i) => `${ids.vault}-conn-${String(i)}`,
   );
   for (const [i, connection] of (spec.appConnections ?? []).entries()) {
     const orgScoped = connection.scope === "organization";
-    const connectionId =
-      connectionIds[i] ?? `${ids.workspace}-conn-${String(i)}`;
+    const connectionId = connectionIds[i] ?? `${ids.vault}-conn-${String(i)}`;
     await prisma.appConnection.create({
       data: {
         id: connectionId,
         scope: orgScoped ? "organization" : "workspace",
         // Org rows carry a NULL workspace id (see AppConnectionSpec.scope).
-        workspaceId: orgScoped ? null : ids.workspace,
+        workspaceId: orgScoped ? null : ids.vault,
         organizationId: ids.org,
         provider: connection.provider,
         label: connection.label ?? `${connection.provider}-${String(i)}`,
@@ -660,14 +697,55 @@ export const seedWorld = async (
     });
   }
 
-  // A rule bound to a `user` reaches the agent only through the connect-time
+  // What the scenario's session lists: everything seeded unless the world
+  // says otherwise. A listed service still needs a rule that picks it.
+  const lists = spec.lists ?? "all";
+  const listedIds = (
+    all: ReadonlyArray<string>,
+    picked?: ReadonlyArray<number>,
+  ): string[] =>
+    lists === "none"
+      ? []
+      : lists === "all"
+        ? [...all]
+        : (picked ?? []).map((index) => {
+            const id = all[index];
+            if (id === undefined) {
+              throw new Error(
+                `lists: index ${String(index)} names nothing seeded (${String(all.length)} seeded)`,
+              );
+            }
+            return id;
+          });
+  const listed: Listed[] = [
+    ...listedIds(
+      secretIds,
+      typeof lists === "object" ? lists.secrets : undefined,
+    ).map((secret) => ({ secret })),
+    ...listedIds(
+      connectionIds,
+      typeof lists === "object" ? lists.appConnections : undefined,
+    ).map((connection) => ({ connection })),
+  ];
+  // The session's `oc_agent_` token, as the API stores it: its hash only.
+  await seedSession(prisma, ids.org, {
+    id: ids.session,
+    vault: ids.vault,
+    token: ids.sessionToken,
+    tokenId: ids.sessionTokenId,
+    startedBy: ids.starter,
+    lists: listed,
+  });
+
+  // A rule bound to a `user` reaches the session only through the connect-time
   // principal-set resolution (`find_principal_set`): the user must be an
-  // ACTIVE org member AND bound to the agent's workspace by a direct grant row.
+  // ACTIVE org member AND have the session's vault by an access row of their
+  // own.
   const needsUser = (spec.rules ?? []).some((r) =>
     r.identities?.includes("user"),
   );
-  // The inheritance twin: the SAME user, granted the workspace only through a
-  // granted group's membership (no direct grant row). The private
+  // The inheritance twin: the SAME user, who has the vault only through a
+  // group's access row (none of their own). The private
   // group CTE inherits them, the public direct-user twin does not.
   const needsUserViaGroup = (spec.rules ?? []).some((r) =>
     r.identities?.includes("user-via-group"),
@@ -679,9 +757,9 @@ export const seedWorld = async (
       "RuleSpec: a 'user'/'user-via-group' identity cannot combine with withApiKey — both seed ids.user.",
     );
   }
-  // A rule bound to a `group` reaches the agent through the CTE's
-  // `direct_groups` arm: the group is org-scoped and granted to the agent's
-  // workspace by a grant row.
+  // A rule bound to a `group` reaches the session through the CTE's
+  // `direct_groups` arm: the group is org-scoped and has the session's
+  // vault by an access row.
   const needsGroup = (spec.rules ?? []).some((r) =>
     r.identities?.includes("group"),
   );
@@ -692,7 +770,7 @@ export const seedWorld = async (
   }
   if (needsUser && needsUserViaGroup) {
     throw new Error(
-      "RuleSpec: 'user' and 'user-via-group' cannot combine — both seed ids.user with conflicting grants.",
+      "RuleSpec: 'user' and 'user-via-group' cannot combine: both seed ids.user with conflicting access rows.",
     );
   }
   if (needsUser) {
@@ -710,8 +788,8 @@ export const seedWorld = async (
     });
     await prisma.workspaceAccess.create({
       data: {
-        id: `${ids.workspace}-pa`,
-        workspaceId: ids.workspace,
+        id: `${ids.vault}-pa`,
+        workspaceId: ids.vault,
         userId: ids.user,
       },
     });
@@ -730,8 +808,8 @@ export const seedWorld = async (
         role: "member",
       },
     });
-    // The grant path: a group granted to the workspace, with the user as a
-    // member, and deliberately NO direct user grant row.
+    // Through the group: a group that has the vault, with the user as a
+    // member, and deliberately NO access row of the user's own.
     await prisma.group.create({
       data: { id: ids.group, organizationId: ids.org, name: ids.group },
     });
@@ -740,8 +818,8 @@ export const seedWorld = async (
     });
     await prisma.workspaceAccess.create({
       data: {
-        id: `${ids.workspace}-pa-group`,
-        workspaceId: ids.workspace,
+        id: `${ids.vault}-pa-group`,
+        workspaceId: ids.vault,
         groupId: ids.group,
       },
     });
@@ -753,32 +831,38 @@ export const seedWorld = async (
     });
     await prisma.workspaceAccess.create({
       data: {
-        id: `${ids.workspace}-pa-group`,
-        workspaceId: ids.workspace,
+        id: `${ids.vault}-pa-group`,
+        workspaceId: ids.vault,
         groupId: ids.group,
       },
     });
   }
 
-  const needsOtherAgent = (spec.rules ?? []).some((r) =>
-    r.identities?.includes("other-agent"),
+  const needsOtherVault = (spec.rules ?? []).some((r) =>
+    r.identities?.includes("other-vault"),
   );
-  if (needsOtherAgent) {
-    // Different access means a different vault.
-    await seedVaultAgent(prisma, ids, {
-      vault: ids.otherWorkspace,
+  if (needsOtherVault) {
+    // Other rules means another vault, with a session of its own.
+    await seedVault(prisma, ids.org, {
+      vault: ids.otherVault,
       profile: ids.otherProfile,
-      agent: ids.otherAgent,
+    });
+    await seedSession(prisma, ids.org, {
+      id: ids.otherSession,
+      vault: ids.otherVault,
+      token: ids.otherSessionToken,
+      tokenId: tokenIdOf(ids.otherSessionToken),
+      startedBy: ids.starter,
     });
   }
 
   for (const [i, rule] of (spec.rules ?? []).entries()) {
     assertOneConditionShape(rule);
-    const ruleId = `${ids.workspace}-rule-${String(i)}`;
+    const ruleId = `${ids.vault}-rule-${String(i)}`;
     const scope = rule.scope ?? "workspace";
-    if ((rule.priority ?? i + 1) >= GRANT_PRIORITY_BAND) {
+    if ((rule.priority ?? i + 1) >= PERMISSION_PRIORITY_BAND) {
       throw new Error(
-        `RuleSpec: priorities >= ${String(GRANT_PRIORITY_BAND)} are reserved for the grant band (grantAll)`,
+        `RuleSpec: priorities >= ${String(PERMISSION_PRIORITY_BAND)} are reserved for the permission band (permitAll)`,
       );
     }
     await prisma.policyRuleV2.create({
@@ -788,9 +872,11 @@ export const seedWorld = async (
         // `policy_rules_scope_shape` requires exactly one of these — an org
         // rule carries no workspace id and a workspace rule carries no org id.
         organizationId: scope === "organization" ? ids.org : null,
-        workspaceId: scope === "organization" ? null : ids.workspace,
+        workspaceId: scope === "organization" ? null : ids.vault,
         // The gateway loads only published rules at the highest generation.
-        status: rule.status ?? "published",
+        status:
+          rule.status ??
+          (spec.connectionPermissions === undefined ? "published" : "draft"),
         generation: 1,
         enabled: rule.enabled ?? true,
         isDefault: rule.isDefault ?? false,
@@ -833,27 +919,29 @@ export const seedWorld = async (
     });
   }
 
-  if (spec.grantAll === true) {
-    const grantable = [
+  if (spec.permitAll === true) {
+    const permitted = [
       ...(spec.secrets ?? []).map((_, i) => ({ kind: "secret" as const, i })),
       ...(spec.appConnections ?? []).map((_, i) => ({
         kind: "connection" as const,
         i,
       })),
     ];
-    if (grantable.length === 0) {
-      throw new Error("grantAll: no secrets or app connections to grant");
+    if (permitted.length === 0) {
+      throw new Error("permitAll: no secrets or app connections to permit");
     }
-    for (const [seq, g] of grantable.entries()) {
+    for (const [seq, service] of permitted.entries()) {
       const targetId =
-        g.kind === "secret" ? secretIds[g.i] : connectionIds[g.i];
-      if (targetId === undefined) continue; // unreachable — same-length maps
-      await createGrantRule(prisma, ids, {
-        ruleId: `${ids.workspace}-grant-${g.kind === "secret" ? "s" : "c"}${String(g.i)}`,
-        name: `grant-${g.kind === "secret" ? "sec" : "conn"}-${String(g.i)}`,
-        priority: GRANT_PRIORITY_BAND + seq,
+        service.kind === "secret"
+          ? secretIds[service.i]
+          : connectionIds[service.i];
+      if (targetId === undefined) continue; // unreachable: same-length maps
+      await createPermissionRule(prisma, ids, {
+        ruleId: `${ids.vault}-permit-${service.kind === "secret" ? "s" : "c"}${String(service.i)}`,
+        name: `permit-${service.kind === "secret" ? "sec" : "conn"}-${String(service.i)}`,
+        priority: PERMISSION_PRIORITY_BAND + seq,
         target:
-          g.kind === "secret"
+          service.kind === "secret"
             ? { kind: "secret", secretId: targetId }
             : { kind: "connection", appConnectionId: targetId },
       });
@@ -877,16 +965,16 @@ export const seedWorld = async (
     });
     if (spec.withApiKey === true) {
       await seedOldKey(prisma, {
-        id: `${ids.workspace}-key`,
+        id: `${ids.vault}-key`,
         key: ids.apiKey,
         userId: ids.user,
         organizationId: ids.org,
-        workspaceId: ids.workspace,
+        workspaceId: ids.vault,
       });
     }
     if (spec.withOrgApiKey === true) {
       await seedOldKey(prisma, {
-        id: `${ids.workspace}-org-key`,
+        id: `${ids.vault}-org-key`,
         key: ids.orgApiKey,
         userId: ids.user,
         organizationId: ids.org,

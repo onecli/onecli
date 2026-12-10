@@ -136,7 +136,7 @@ let flushed: unknown[] = [];
 
 const auditRows = (organizationId: string) =>
   db.auditLog.findMany({
-    where: { organizationId, service: "policy" },
+    where: { organizationId, resource: "policy" },
     select: { action: true, userId: true, source: true, metadata: true },
     orderBy: { createdAt: "asc" },
   });
@@ -395,6 +395,62 @@ describe.skipIf(!PROOF_URL)("/v2/org/rules (real PostgreSQL)", () => {
     expect((await call("GET", `/${rule.id}`)).status).toBe(404);
   });
 
+  it("names a vault's level vault both ways, and stores the old word", async () => {
+    const rule = await create("levels", {
+      action: "allow",
+      targets: [
+        { kind: "app", provider: "github", connectionScope: "vault" },
+        { kind: "secret", secretScope: "vault" },
+      ],
+    });
+    expect(rule.targets).toEqual([
+      {
+        kind: "app",
+        provider: "github",
+        tools: [],
+        connectionScope: "vault",
+      },
+      { kind: "secret", secretId: null, secretScope: "vault" },
+    ]);
+    // What the gateway reads is the stored word, unchanged.
+    const levels = async () =>
+      db.$queryRaw<
+        { kind: string; app: string | null; secret: string | null }[]
+      >`
+        SELECT t.kind, t.app_connection_scope AS app, t.secret_scope AS secret
+        FROM policy_rule_targets t JOIN policy_rules r ON r.id = t.rule_id
+        WHERE r.organization_id = ${ORG} AND r.status = 'draft'
+        ORDER BY t.kind`;
+    expect(await levels()).toEqual([
+      { kind: "app", app: "workspace", secret: null },
+      { kind: "secret", app: null, secret: "workspace" },
+    ]);
+    const one = await call("GET", `/${rule.id}`);
+    expect(await one.json()).toEqual(rule);
+    // The organization's level keeps its name.
+    const res = await call("PATCH", `/${rule.id}`, {
+      targets: [
+        { kind: "app", provider: "github", connectionScope: "organization" },
+        { kind: "secret", secretScope: "vault" },
+      ],
+    });
+    const text = await res.text();
+    expect({ status: res.status, text }).toMatchObject({ status: 200 });
+    expect((JSON.parse(text) as OrgRule).targets).toEqual([
+      {
+        kind: "app",
+        provider: "github",
+        tools: [],
+        connectionScope: "organization",
+      },
+      { kind: "secret", secretId: null, secretScope: "vault" },
+    ]);
+    expect(await levels()).toEqual([
+      { kind: "app", app: "organization", secret: null },
+      { kind: "secret", app: null, secret: "workspace" },
+    ]);
+  });
+
   it("each organization reads and changes its own rules only", async () => {
     const ours = await create("ours");
     const theirs = await create("theirs", {}, THEIRS);
@@ -534,8 +590,19 @@ describe.skipIf(!PROOF_URL)("/v2/org/rules (real PostgreSQL)", () => {
       { ...base, action: "allow", rateLimit: 5 },
       { ...base, conditions: { repositories: ["a/b"] } },
       { ...base, identities: [{ type: "user", id: `${P}no-such-person` }] },
-      // An organization rule is for people, never for one agent.
-      { ...base, identities: [{ type: "agent", id: `${P}an-agent` }] },
+      // An organization rule is for people, never for one agent session.
+      { ...base, identities: [{ type: "agentSession", id: `${P}a-session` }] },
+      // A level is the organization's or the vault's: the stored word and
+      // the older one are not /v2 words.
+      ...["workspace", "project"].flatMap((level) => [
+        {
+          ...base,
+          targets: [
+            { kind: "app", provider: "github", connectionScope: level },
+          ],
+        },
+        { ...base, targets: [{ kind: "secret", secretScope: level }] },
+      ]),
     ]) {
       const res = await call("POST", "", body);
       expect({ body, status: res.status }).toEqual({ body, status: 422 });
@@ -618,7 +685,7 @@ describe.skipIf(!PROOF_URL)("/v2/org/rules (real PostgreSQL)", () => {
 
   describe("rules for chosen vaults", () => {
     const V2 = `${P}v2`;
-    const AGENT = `${P}agent`;
+    const SESSION = `${P}agent-session`;
 
     beforeEach(async () => {
       const { vaultAccessProfileCreate } =
@@ -631,19 +698,22 @@ describe.skipIf(!PROOF_URL)("/v2/org/rules (real PostgreSQL)", () => {
           accessProfile: vaultAccessProfileCreate(ORG),
         },
       });
-      await db.agent.create({
+      await db.agentSession.create({
         data: {
-          id: AGENT,
-          workspaceId: V1,
-          name: AGENT,
-          identifier: AGENT,
+          id: SESSION,
+          organizationId: ORG,
+          vaultId: V1,
+          name: SESSION,
+          tokenId: `${SESSION}-token`,
+          secretHash: `${SESSION}-hash`,
+          startedVia: "dashboard",
         },
       });
     });
 
     afterEach(async () => {
       await db.policyRuleV2.deleteMany({ where: { organizationId: ORG } });
-      await db.agent.deleteMany({ where: { id: AGENT } });
+      await db.agentSession.deleteMany({ where: { id: SESSION } });
       await db.workspace.deleteMany({ where: { id: V2 } });
     });
 
@@ -781,12 +851,12 @@ describe.skipIf(!PROOF_URL)("/v2/org/rules (real PostgreSQL)", () => {
       expect(read?.identities).toEqual([{ type: "vault", id: V1 }]);
     });
 
-    it("refuses a new agent identity, and reads an older one back as it is", async () => {
+    it("refuses an identity that names one agent session, a real one too", async () => {
       const res = await call("POST", "", {
-        name: "agent",
+        name: "session",
         action: "block",
-        targets: [host("agent")],
-        identities: [{ type: "agent", id: AGENT }],
+        targets: [host("session")],
+        identities: [{ type: "agentSession", id: SESSION }],
       });
       expect(res.status).toBe(422);
       // Refused by the /v2 shape itself, before any service check.
@@ -798,17 +868,14 @@ describe.skipIf(!PROOF_URL)("/v2/org/rules (real PostgreSQL)", () => {
       );
       expect(await stored(ORG)).toBe(0);
 
-      // An older rule that names an agent, as an earlier write left it.
-      const older = await create("older");
-      await db.policyRuleIdentity.create({
-        data: { ruleId: older.id, agentId: AGENT },
-      });
-      const read = (await list()).find((r) => r.id === older.id);
-      expect(read?.identities).toEqual([{ type: "agent", id: AGENT }]);
-      const patch = await call("PATCH", `/${older.id}`, {
-        identities: [{ type: "agent", id: AGENT }],
+      // Nor can a rule that exists be changed to name one.
+      const made = await create("made");
+      const patch = await call("PATCH", `/${made.id}`, {
+        identities: [{ type: "agentSession", id: SESSION }],
       });
       expect(patch.status).toBe(422);
+      const read = (await list()).find((r) => r.id === made.id);
+      expect(read?.identities).toEqual([]);
     });
   });
 });

@@ -47,18 +47,9 @@ const BROADCAST_CAPACITY: usize = 16;
 pub struct PendingApproval {
     pub id: String,
     pub organization_id: String,
-    /// Deserialize-only rename compat (temporary — deletion recipe in
-    /// `compat.rs`): a post-rename binary reads PRE-rename Redis payloads
-    /// (`project_id`), so approvals created before a deploy that crosses the
-    /// rename survive onto new instances. The REVERSE is deliberately uncovered —
-    /// rows a new instance writes are invisible to not-yet-replaced old ones for
-    /// the rolling window, bounded by the 190s Redis TTL (and moot under the
-    /// planned scale-to-zero cutover).
-    #[serde(alias = "project_id")]
     pub workspace_id: String,
-    pub agent_id: String,
-    pub agent_name: String,
-    pub agent_identifier: Option<String>,
+    pub session_id: String,
+    pub session_name: String,
     pub method: String,
     pub scheme: String,
     pub host: String,
@@ -85,18 +76,18 @@ pub struct PendingApproval {
     pub batch: Option<ApprovalBatch>,
     /// The generation-stable `logical_id` of the WORKSPACE rule that held
     /// this request (stable across policy republishes, unlike the snapshot
-    /// row id), which "Always allow" re-checks against the grant. `None`
+    /// row id), which "Always allow" re-checks against the permission. `None`
     /// when no workspace rule held it: an organization rule (never named to
     /// every member), or none (a secret read held by default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_id: Option<String>,
-    /// The connection GRANT's catalog tool this request hit, when a grant row
+    /// The connection permission's catalog tool this request hit, when a permission row
     /// listing that tool as "needs approval" is what held it: what an "Always
     /// allow" click flips to allowed. `None` for every other holder (a
-    /// grant's "all other writes" catch-all, a custom rule, the Default Rule,
+    /// permission's "all other writes" catch-all, a custom rule, the Default Rule,
     /// a secret), and then no card offers Always allow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grant_tool: Option<common::grant_tool::GrantTool>,
+    pub always_allow_tool: Option<common::always_allow_tool::AlwaysAllowTool>,
     pub created_at: u64,
     pub expires_at: u64,
 }
@@ -744,9 +735,9 @@ pub fn pending_approval_row(a: &PendingApproval) -> serde_json::Value {
         "batch": a.batch,
         // Logical (generation-stable) id of the holding rule, or null.
         "ruleId": a.rule_id,
-        // The grant tool an Always allow click flips, or null (see the field).
-        "grantTool": a.grant_tool,
-        "agent": { "id": a.agent_id, "name": a.agent_name, "externalId": a.agent_identifier },
+        // The tool an Always allow click flips, or null (see the field).
+        "alwaysAllowTool": a.always_allow_tool,
+        "session": { "id": a.session_id, "name": a.session_name },
         "createdAt": format_unix_ts(a.created_at),
         "expiresAt": format_unix_ts(a.expires_at),
     });
@@ -840,29 +831,23 @@ mod tests {
         assert!(pending_approval_row(&a).get("similar").is_none());
     }
 
-    /// The grant tool rides the poll row in camelCase (what the API's zod
-    /// schema and every card surface read), survives the store round trip,
-    /// and a row stored before the field existed still loads (None).
+    /// The tool rides the poll row in camelCase (what the API's zod schema
+    /// and every card surface read) and survives the store round trip.
     #[test]
-    fn grant_tool_is_on_the_poll_row_and_survives_storage() {
+    fn always_allow_tool_is_on_the_poll_row_and_survives_storage() {
         let mut a = make_approval("ap-1", "ws-1");
-        assert!(pending_approval_row(&a)["grantTool"].is_null());
-        a.grant_tool = Some(common::grant_tool::GrantTool {
-            connection_id: "conn-1".into(),
+        assert!(pending_approval_row(&a)["alwaysAllowTool"].is_null());
+        a.always_allow_tool = Some(common::always_allow_tool::AlwaysAllowTool {
+            service_id: "conn-1".into(),
             tool_id: "update_record".into(),
         });
         assert_eq!(
-            pending_approval_row(&a)["grantTool"],
-            serde_json::json!({ "connectionId": "conn-1", "toolId": "update_record" })
+            pending_approval_row(&a)["alwaysAllowTool"],
+            serde_json::json!({ "serviceId": "conn-1", "toolId": "update_record" })
         );
         let back: PendingApproval =
             serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
-        assert_eq!(back.grant_tool, a.grant_tool);
-
-        let mut stored = serde_json::to_value(&a).unwrap();
-        stored.as_object_mut().unwrap().remove("grant_tool");
-        let legacy: PendingApproval = serde_json::from_value(stored).unwrap();
-        assert!(legacy.grant_tool.is_none());
+        assert_eq!(back.always_allow_tool, a.always_allow_tool);
     }
 
     /// Masking itself is `summary::mask_secrets`'s (tested there); this pins
@@ -917,27 +902,6 @@ mod tests {
         assert_eq!(pending_approval_row(&a)["rawBody"]["text"], "{}");
     }
 
-    /// Old-format Redis payloads (`project_id`) written by a pre-rename
-    /// binary must deserialize on the new one, or every in-flight approval
-    /// silently vanishes (expires unreviewed) during a rolling deploy.
-    #[test]
-    fn pending_approval_reads_the_pre_rename_redis_field() {
-        let old_format = r#"{
-            "id": "ap-1", "organization_id": "org-1", "project_id": "ws-1",
-            "agent_id": "ag-1", "agent_name": "agent", "agent_identifier": null,
-            "method": "GET", "scheme": "https", "host": "api.example.com",
-            "path": "/v", "headers": {}, "body_preview": null,
-            "created_at": 1, "expires_at": 2
-        }"#;
-        let parsed: PendingApproval =
-            serde_json::from_str(old_format).expect("old-format payload must deserialize");
-        assert_eq!(parsed.workspace_id, "ws-1");
-
-        let new_format = old_format.replace("project_id", "workspace_id");
-        let parsed: PendingApproval =
-            serde_json::from_str(&new_format).expect("new-format payload must deserialize");
-        assert_eq!(parsed.workspace_id, "ws-1");
-    }
     use super::*;
 
     async fn new_store() -> Arc<dyn ApprovalStore> {
@@ -972,9 +936,8 @@ mod tests {
             id: id.to_string(),
             organization_id: TEST_ORG.to_string(),
             workspace_id: workspace_id.to_string(),
-            agent_id: "agent-1".to_string(),
-            agent_name: "Test Agent".to_string(),
-            agent_identifier: Some("test-agent".to_string()),
+            session_id: "session-1".to_string(),
+            session_name: "Test session".to_string(),
             method: "POST".to_string(),
             scheme: "https".to_string(),
             host: "api.example.com".to_string(),
@@ -986,7 +949,7 @@ mod tests {
             app: None,
             batch: None,
             rule_id: None,
-            grant_tool: None,
+            always_allow_tool: None,
             created_at: now,
             expires_at: now + APPROVAL_TIMEOUT_SECS,
         }
@@ -997,9 +960,8 @@ mod tests {
             id: id.to_string(),
             organization_id: TEST_ORG.to_string(),
             workspace_id: workspace_id.to_string(),
-            agent_id: "agent-1".to_string(),
-            agent_name: "Test Agent".to_string(),
-            agent_identifier: Some("test-agent".to_string()),
+            session_id: "session-1".to_string(),
+            session_name: "Test session".to_string(),
             method: "POST".to_string(),
             scheme: "https".to_string(),
             host: "api.example.com".to_string(),
@@ -1011,7 +973,7 @@ mod tests {
             app: None,
             batch: None,
             rule_id: None,
-            grant_tool: None,
+            always_allow_tool: None,
             created_at: 0,
             expires_at: 1, // expired long ago
         }

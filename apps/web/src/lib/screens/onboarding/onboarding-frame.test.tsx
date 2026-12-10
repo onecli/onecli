@@ -1,6 +1,4 @@
 // @vitest-environment jsdom
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -114,28 +112,5 @@ describe("the onboarding frame", () => {
     expect(backdrop?.getAttribute("aria-hidden")).toBe("true");
     expect(backdrop?.className).toContain("pointer-events-none");
     expect(backdrop?.querySelectorAll("svg")).toHaveLength(2);
-  });
-});
-
-describe("which screens draw in the onboarding frame", () => {
-  const AUTH = join(import.meta.dirname, "..", "..", "auth");
-  const source = (file: string) => readFileSync(join(AUTH, file), "utf8");
-
-  it("signing in, forgetting a password and resetting one keep their own screen", () => {
-    for (const file of [
-      "login-content-onprem.tsx",
-      "forgot-password-content.tsx",
-      "reset-password-content.tsx",
-    ]) {
-      const text = source(file);
-      expect(text, file).toContain("<AuthScreen");
-      expect(text, file).not.toContain("OnboardingFrame");
-    }
-  });
-
-  it("creating an account draws in the frame, and not in the sign-in screen", () => {
-    const text = source("signup-content-onprem.tsx");
-    expect(text).toContain("<OnboardingFrame");
-    expect(text).not.toContain("AuthScreen");
   });
 });

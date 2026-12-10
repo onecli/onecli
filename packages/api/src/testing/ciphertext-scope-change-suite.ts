@@ -8,7 +8,7 @@ import { proofDatabaseUrl } from "./pg-proof.js";
  * A value is sealed for its key id, its organization, its table, its row
  * and its column. The scope (workspace or organization) is not one of them.
  * So a row that changes scope, keeping its id and staying in the same
- * organization, must still open with no reseal. Shared items rest on
+ * organization, must still open with no reseal. Shared services rest on
  * that, and these cases prove it against real PostgreSQL, once for each
  * key backend (the caller installs the backend).
  *
@@ -135,7 +135,8 @@ export const scopeChangeSuite = (
   ): Promise<string> =>
     (await connections.createConnection(scope, PROVIDER, CONNECTION)).id;
 
-  // The scope change itself, in SQL, exactly as a data move would write it.
+  // The scope change itself, in SQL, as a migration of the rows would
+  // write it.
   const secretToOrganization = (id: string, org = ORG) =>
     db.$executeRaw`UPDATE secrets
       SET scope = 'organization', organization_id = ${org}, vault_id = NULL
@@ -306,7 +307,7 @@ export const scopeChangeSuite = (
 
       it("a workspace row may also hold its own organization's id, and still opens", async () => {
         // No database rule forbids it, on either table. No API writer makes
-        // such a row, but a data move could pass through one.
+        // such a row, but a migration of the rows could pass through one.
         const secret = await newSecret({ workspaceId: WS }, "both-ids");
         const connection = await newConnection({ workspaceId: WS });
         await db.$executeRaw`UPDATE secrets SET organization_id = ${ORG} WHERE id = ${secret}`;

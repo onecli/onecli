@@ -1,60 +1,21 @@
 // `@private/plans` resolves here when this build has no `src/private` folder
-// (tsconfig `paths`). No plan, no limits: the hooks report nothing, every
-// quota is open, and the dialogs and banners render nothing.
-interface ResourceQuota {
-  current: number;
-  limit: number;
-  plan: string;
-  atLimit: boolean;
-  organizationId: string;
-}
-
-const nothing = <P extends object>(props: P): null => {
-  void props;
-  return null;
-};
+// (tsconfig `paths`). No plans: the usage read reports nothing, no feature
+// is above a plan, the upgrade dialog renders nothing, no Settings page
+// needs a plan feature, and the lock words never show.
+import type { LockWords } from "@/lib/feature-gate";
+import type { ScreenPage } from "@/lib/navigation";
 
 /** No usage to report: the plan locks stay off. */
 export const useOrgUsage = (): { plan: never } | null => null;
 
-export const useResourceQuota = (
-  resourceName: string,
-): ResourceQuota | null => {
-  void resourceName;
-  return null;
-};
-
-interface DialogProps {
+export const FeatureUpgradeDialog = (props: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-}
-
-export const LimitReachedDialog = (
-  props: DialogProps & {
-    resourceName: string;
-    current: number;
-    limit: number;
-    plan: string;
-  },
-): null => nothing(props);
-export const UpgradeButton = nothing;
-export const OverLimitBanner = nothing;
-export const PaymentIssueBanner = nothing;
-export const FeatureUpgradeDialog = (
-  props: DialogProps & { feature: string | null },
-): null => nothing(props);
-
-/** No plans: sharing is not held back by one. */
-export const planIncludesSharing = (plan: string): boolean => {
-  void plan;
-  return true;
+  feature: string | null;
+}): null => {
+  void props;
+  return null;
 };
-
-/** No plans: nothing to upgrade. */
-export const useOrgUpgradeOffered = (): boolean => false;
-
-/** No features of its own: nothing for the build lock to add. */
-export const buildFeatureLabels: Readonly<Record<string, string>> = {};
 
 /** No plans: no feature is above one. */
 export const isFeatureAbovePlan = (
@@ -64,4 +25,17 @@ export const isFeatureAbovePlan = (
   void feature;
   void plan;
   return false;
+};
+
+/** No plans: no Settings page needs a plan feature. */
+export const settingsPageFeatures: Readonly<
+  Partial<Record<ScreenPage, readonly string[]>>
+> = {};
+
+/** Nothing locks here, so these never show. Were one to, it says no more than this deployment. */
+export const lockWords: LockWords = {
+  tab: "not available on this deployment",
+  limitLocked: "Limits are not available on this deployment.",
+  limitKept: "This deployment keeps this limit, but cannot change it.",
+  seeOptions: "Learn more",
 };

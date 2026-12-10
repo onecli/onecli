@@ -1,26 +1,19 @@
 /**
- * Acceptance walk for who a new credential is on for, over the REAL public
- * interfaces: the `/v1` routes the dashboard, the CLI and the SDK call,
- * through `createApiApp` with a signed-in workspace owner, on real
- * PostgreSQL. Every agent is a vault agent (a profile row on the vault's
- * profile), so what one agent is given, the vault gives every agent on it:
+ * Acceptance walk for what a new credential may be used by, over the REAL
+ * public interfaces: the `/v1` connect and secret routes the dashboard, the
+ * CLI and the SDK call, and the `/v2` reads of a service's permissions and
+ * of an agent session, through `createApiApp` with a signed-in vault owner,
+ * on real PostgreSQL. A permission is the vault's, the same for every agent
+ * session on it. A session holds only the services it was given.
  *
- *  1. The user connects an app from the VAULT (no agent): the vault gets
- *     the app's default permission (everything allowed), so every agent on
- *     it reads it, and the credential reflection lists it as injectable.
- *  2. A custom secret is on for nobody either, and the "choose agents" view
- *     lists both agents, off.
- *  3. Connecting from an AGENT lands the same way, and a customized
- *     permission survives a re-add of the same account (add-only).
- *  4. A foreign agent id is refused (404) and leaves no connection behind;
- *     an organization connect naming an agent is a 400.
- *  5. An agent with no profile row (from before 3.0) has no access: a
- *     connect from it stores the connection and grants nothing.
- *  6. Planted control: no rule ever names an agent.
- *
- * The service-level laws are proven row by row in
- * `agent-connect-grant-service.pg.test`; this suite proves what a caller of
- * the API observes.
+ *  1. The user connects an app from the VAULT (no session): the vault gets
+ *     the app's default permission (everything allowed), and no session is
+ *     given the service.
+ *  2. A custom secret is allowed for nobody: its permission is not set and
+ *     no session is given it.
+ *  3. A second account lands the same way. A customized permission
+ *     survives a re-add of the same account (add-only), and still no
+ *     session is given the service: a person adds a service to a session.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { proofDatabaseUrl } from "../testing/pg-proof.js";
@@ -38,12 +31,10 @@ const OTHER_WORKSPACE = `${P}other-ws`;
 /** A vault: a workspace with its access profile. */
 const VAULT = `${P}vault`;
 const OWNER = `${P}owner`;
-const FOREIGN_AGENT = `${P}foreign-agent`;
-// A different ORGANIZATION entirely, with its own workspace and agent: the
+// A different ORGANIZATION entirely, with its own workspace: the
 // cross-tenant planted control, beyond the sibling-workspace one.
 const FOREIGN_ORG = `${P}foreign-org`;
 const FOREIGN_ORG_WORKSPACE = `${P}foreign-org-ws`;
-const FOREIGN_ORG_AGENT = `${P}foreign-org-agent`;
 const SELF_URL = "https://api.aawire.test";
 
 let currentSession: { id: string; email: string } | null = null;
@@ -71,59 +62,56 @@ const call = async (
   };
 };
 
-interface Grants {
-  connections: { connectionId: string; access: string }[];
-  secrets: { secretId: string }[];
-}
-interface Effective {
-  connections: { id: string }[];
-  secrets: { id: string }[];
+const inOrganization = { "x-organization-id": ORG };
+
+interface Permissions {
+  service: string | null;
+  tools: { tool: string; level: string | null }[];
 }
 
-const grantsOf = async (agentId: string) => {
-  const res = await call("GET", `/v1/agents/${agentId}/grants`);
-  expect(res.status).toBe(200);
-  const g = res.json as Grants;
-  return {
-    connections: g.connections
-      .map((c) => `${c.connectionId}:${c.access}`)
-      .sort(),
-    secrets: g.secrets.map((s) => s.secretId).sort(),
-  };
+/** What agents may do with a service, as `/v2` answers it. */
+const permissionsOf = async (serviceId: string) => {
+  const res = await call(
+    "GET",
+    `/v2/services/${serviceId}/permissions`,
+    undefined,
+    inOrganization,
+  );
+  expect(res.status, JSON.stringify(res.json)).toBe(200);
+  return res.json as Permissions;
 };
 
-/** What the gateway will inject for the agent: the reflection reads the
- * PUBLISHED rule set with the same selection as `inject_select.rs`. */
-const injectableFor = async (agentId: string) => {
-  const res = await call("GET", `/v1/agents/${agentId}/effective-credentials`);
-  expect(res.status).toBe(200);
-  const e = res.json as Effective;
-  return {
-    connections: e.connections.map((c) => c.id).sort(),
-    secrets: e.secrets.map((s) => s.id).sort(),
-  };
+/** The services an agent session was given, as `/v2` answers them. */
+const servicesOf = async (sessionId: string) => {
+  const res = await call(
+    "GET",
+    `/v2/agent-sessions/${sessionId}`,
+    undefined,
+    inOrganization,
+  );
+  expect(res.status, JSON.stringify(res.json)).toBe(200);
+  return (res.json as { services: { id: string }[] }).services
+    .map((service) => service.id)
+    .sort();
 };
 
-/** A vault agent, as connect makes one; `onProfile: false` is an agent
- * from before 3.0, with no row and so no access. */
-const makeAgent = async (identifier: string, onProfile = true) => {
-  const agent = await db.agent.create({
-    data: { id: identifier, identifier, name: identifier, workspaceId: VAULT },
+/** A live agent session, given no service. */
+const makeSession = (
+  id: string,
+  vaultId: string = VAULT,
+  organizationId: string = ORG,
+) =>
+  db.agentSession.create({
+    data: {
+      id,
+      organizationId,
+      vaultId,
+      name: id,
+      tokenId: `${id}-token`,
+      secretHash: `${id}-hash`,
+      startedVia: "dashboard",
+    },
   });
-  if (onProfile) {
-    const link = await db.accessProfileVault.findFirstOrThrow({
-      where: { vaultId: VAULT, organizationId: ORG },
-    });
-    await db.agentProfile.create({
-      data: {
-        agentId: agent.id,
-        profileId: link.profileId,
-        organizationId: ORG,
-      },
-    });
-  }
-  return agent;
-};
 
 const createSecret = async (
   path: "/v1/secrets" | "/v1/org/secrets",
@@ -131,7 +119,7 @@ const createSecret = async (
 ) => {
   const res = await call("POST", path, input);
   expect(res.status).toBe(201);
-  return res.json as { id: string; attachedAgents?: string[] };
+  return res.json as { id: string; allowedOnVault: boolean };
 };
 
 const cleanup = async () => {
@@ -151,7 +139,6 @@ const cleanup = async () => {
   });
   await db.appConnection.deleteMany({ where: scoped });
   await db.secret.deleteMany({ where: scoped });
-  await db.agent.deleteMany({ where: { workspaceId: { in: workspaces } } });
   await db.workspaceAccess.deleteMany({
     where: { workspaceId: { in: workspaces } },
   });
@@ -228,14 +215,6 @@ beforeAll(async () => {
       data: { workspaceId, userId: OWNER, role: "owner" },
     });
   }
-  await db.agent.create({
-    data: {
-      id: FOREIGN_AGENT,
-      identifier: FOREIGN_AGENT,
-      name: "Foreign",
-      workspaceId: OTHER_WORKSPACE,
-    },
-  });
   await db.organization.create({
     data: { id: FOREIGN_ORG, name: FOREIGN_ORG, slug: FOREIGN_ORG },
   });
@@ -244,14 +223,6 @@ beforeAll(async () => {
       id: FOREIGN_ORG_WORKSPACE,
       name: FOREIGN_ORG_WORKSPACE,
       organizationId: FOREIGN_ORG,
-    },
-  });
-  await db.agent.create({
-    data: {
-      id: FOREIGN_ORG_AGENT,
-      identifier: FOREIGN_ORG_AGENT,
-      name: "Other Org",
-      workspaceId: FOREIGN_ORG_WORKSPACE,
     },
   });
   currentSession = { id: OWNER, email: `${OWNER}@example.com` };
@@ -264,13 +235,13 @@ afterAll(async () => {
 });
 
 describe.skipIf(!PROOF_URL)(
-  "who a new credential is on for, as the API's callers see them",
+  "what a new credential may be used by, as the API's callers see it",
   () => {
-    it("on for the vault, whoever connects it, and add-only", async () => {
-      const alpha = await makeAgent(`${P}alpha`);
-      const beta = await makeAgent(`${P}beta`);
+    it("allowed on the vault, whoever connects it, given to no session, and add-only", async () => {
+      const alpha = await makeSession(`${P}alpha`);
+      const beta = await makeSession(`${P}beta`);
 
-      // ── 1. Connect an app from the vault: the vault's default, for all.
+      // 1. Connect an app from the vault: the vault's default, no session.
       const connect = await call("POST", "/v1/apps/resend/connect", {
         fields: { apiKey: "re_wire_key" },
         label: "mail@aawire.test",
@@ -279,16 +250,17 @@ describe.skipIf(!PROOF_URL)(
       const connectionId = (connect.json as { connection: { id: string } })
         .connection.id;
       expect(connect.json).toMatchObject({ connectionId });
-      for (const agent of [alpha, beta]) {
-        expect((await grantsOf(agent.id)).connections).toEqual([
-          `${connectionId}:full`,
-        ]);
-        expect((await injectableFor(agent.id)).connections).toEqual([
-          connectionId,
-        ]);
+      const everythingAllowed = await permissionsOf(connectionId);
+      expect(everythingAllowed.service).toBe("allow");
+      expect(everythingAllowed.tools.length).toBeGreaterThan(0);
+      expect(
+        everythingAllowed.tools.filter((tool) => tool.level !== "allow"),
+      ).toEqual([]);
+      for (const session of [alpha, beta]) {
+        expect(await servicesOf(session.id)).toEqual([]);
       }
 
-      // ── 2. A custom secret is on for nobody; its view lists both, off.
+      // 2. A custom secret is allowed for nobody, and in no session.
       const custom = await createSecret("/v1/secrets", {
         name: "Custom API",
         type: "generic",
@@ -296,55 +268,50 @@ describe.skipIf(!PROOF_URL)(
         hostPattern: "api.example.com",
         injectionConfig: { headerName: "x-api-key" },
       });
-      expect(custom.attachedAgents).toEqual([]);
-      expect((await injectableFor(alpha.id)).secrets).not.toContain(custom.id);
-      const access = await call("GET", `/v1/secrets/${custom.id}/agents`);
-      expect(access.status).toBe(200);
-      expect(
-        (
-          access.json as { agents: { agentId: string; granted: boolean }[] }
-        ).agents
-          .map((a) => `${a.agentId}:${a.granted}`)
-          .sort(),
-      ).toEqual([`${alpha.id}:false`, `${beta.id}:false`].sort());
+      expect(custom.allowedOnVault).toBe(false);
+      expect(await permissionsOf(custom.id)).toEqual({
+        service: null,
+        tools: [],
+      });
+      for (const session of [alpha, beta]) {
+        expect(await servicesOf(session.id)).not.toContain(custom.id);
+      }
 
-      // ── 3. Connect from alpha: on for the vault, so for beta too.
-      const alsoOn = `${connectionId}:full`;
+      // 3. A second account: allowed on the vault like the first, and in
+      // no session.
       const fromAlpha = await call("POST", "/v1/apps/resend/connect", {
         fields: { apiKey: "re_alpha_key" },
         label: "alpha@aawire.test",
-        agentId: alpha.id,
       });
       expect(fromAlpha.status).toBe(200);
       const alphaConnection = (fromAlpha.json as { connection: { id: string } })
         .connection.id;
-      for (const agent of [alpha, beta]) {
-        expect((await grantsOf(agent.id)).connections).toEqual(
-          [alsoOn, `${alphaConnection}:full`].sort(),
-        );
-        expect((await injectableFor(agent.id)).connections).toEqual(
-          [connectionId, alphaConnection].sort(),
-        );
-      }
+      expect(await permissionsOf(alphaConnection)).toEqual(
+        await permissionsOf(connectionId),
+      );
+      expect(await servicesOf(alpha.id)).toEqual([]);
+      expect(await servicesOf(beta.id)).toEqual([]);
 
-      // Narrowed by hand; beta re-adds the same account from its own
-      // page: the choice survives.
+      // Narrowed by hand; the same account is added again: the choice
+      // survives.
       const narrow = await call(
         "PUT",
-        `/v1/agents/${alpha.id}/grants/connections/${alphaConnection}`,
+        `/v2/services/${alphaConnection}/permissions`,
         {
-          access: "custom",
-          allow: ["list_emails"],
-          ask: [],
-          otherReads: "never",
-          otherWrites: "never",
+          service: "never",
+          tools: [{ tool: "list_emails", level: "allow" }],
         },
+        inOrganization,
       );
       expect(narrow.status, JSON.stringify(narrow.json)).toBe(200);
+      const narrowed = await permissionsOf(alphaConnection);
+      expect(narrowed.service).toBe("never");
+      expect(
+        narrowed.tools.filter((tool) => tool.level === "allow"),
+      ).toMatchObject([{ tool: "list_emails" }]);
       const fromBeta = await call("POST", "/v1/apps/resend/connect", {
         fields: { apiKey: "re_alpha_key_rotated" },
         label: "alpha@aawire.test",
-        agentId: beta.id,
       });
       expect(fromBeta.status).toBe(200);
       // A re-add carries no `connection` (nothing was created).
@@ -352,148 +319,69 @@ describe.skipIf(!PROOF_URL)(
         success: true,
         connectionId: alphaConnection,
       });
-      for (const agent of [alpha, beta]) {
-        expect((await grantsOf(agent.id)).connections).toEqual(
-          [alsoOn, `${alphaConnection}:custom`].sort(),
-        );
-      }
-
-      // ── 4. A foreign agent id is refused and leaves nothing behind.
-      const before = await db.appConnection.count({
-        where: { workspaceId: VAULT },
-      });
-      const foreign = await call("POST", "/v1/apps/resend/connect", {
-        fields: { apiKey: "re_foreign_key" },
-        label: "foreign@aawire.test",
-        agentId: FOREIGN_AGENT,
-      });
-      expect(foreign.status).toBe(404);
-      // …and so is an agent of another ORGANIZATION.
-      const otherOrg = await call("POST", "/v1/apps/resend/connect", {
-        fields: { apiKey: "re_other_org_key" },
-        label: "other-org@aawire.test",
-        agentId: FOREIGN_ORG_AGENT,
-      });
-      expect(otherOrg.status).toBe(404);
-      expect(
-        await db.appConnection.count({ where: { workspaceId: VAULT } }),
-      ).toBe(before);
-      // An org-level connect has no agent to turn on: a 400, nothing stored.
-      const orgBefore = await db.appConnection.count({
-        where: { organizationId: ORG, scope: "organization" },
-      });
-      const orgConnect = await call(
-        "POST",
-        "/v1/apps/resend/connect",
-        {
-          fields: { apiKey: "re_org_key" },
-          label: "org@aawire.test",
-          agentId: alpha.id,
-        },
-        { "x-organization-id": ORG },
-      );
-      expect(orgConnect.status).toBe(400);
-      expect(JSON.stringify(orgConnect.json)).toContain(
-        "An organization connection has no agent to turn on.",
-      );
-      expect(
-        await db.appConnection.count({
-          where: { organizationId: ORG, scope: "organization" },
-        }),
-      ).toBe(orgBefore);
-
-      // ── 5. An agent with no profile row has no access.
-      const old = await makeAgent(`${P}old`, false);
-      const fromOld = await call("POST", "/v1/apps/resend/connect", {
-        fields: { apiKey: "re_old_key" },
-        label: "old@aawire.test",
-        agentId: old.id,
-      });
-      expect(fromOld.status).toBe(200);
-      const oldConnection = (fromOld.json as { connection: { id: string } })
-        .connection.id;
-      // The connection is the vault's, but the old agent reads none of it.
-      expect(oldConnection).toBeTruthy();
-      expect(await grantsOf(old.id)).toEqual({ connections: [], secrets: [] });
-
-      // ── 6. Planted control: no rule names an agent.
-      expect(
-        await db.policyRuleIdentity.count({
-          where: {
-            agentId: {
-              in: [alpha.id, beta.id, old.id, FOREIGN_AGENT, FOREIGN_ORG_AGENT],
-            },
-          },
-        }),
-      ).toBe(0);
+      expect(await permissionsOf(alphaConnection)).toEqual(narrowed);
+      expect(await permissionsOf(connectionId)).toEqual(everythingAllowed);
+      expect(await servicesOf(alpha.id)).toEqual([]);
+      expect(await servicesOf(beta.id)).toEqual([]);
 
       // Nothing in the audit carries a stored value.
       const audit = await db.auditLog.findMany({
         where: { workspaceId: VAULT },
         select: { metadata: true },
       });
+      expect(audit.length).toBeGreaterThan(0);
       expect(JSON.stringify(audit)).not.toMatch(/custom-wire-value|re_/);
     });
 
     it("a reconnect keeps the vault's permissions exactly as they were", async () => {
-      const keeper = await makeAgent(`${P}keeper`);
+      const keeper = await makeSession(`${P}keeper`);
       const connect = await call("POST", "/v1/apps/resend/connect", {
         fields: { apiKey: "re_keep_key" },
         label: "keep@aawire.test",
-        agentId: keeper.id,
       });
       expect(connect.status).toBe(200);
       const connectionId = (connect.json as { connection: { id: string } })
         .connection.id;
 
-      // The user narrows it: reads allowed, sending needs approval, other
-      // writes blocked.
+      // The user narrows it: reads allowed, sending needs approval,
+      // everything else never.
       const narrowed = await call(
         "PUT",
-        `/v1/agents/${keeper.id}/grants/connections/${connectionId}`,
+        `/v2/services/${connectionId}/permissions`,
         {
-          access: "custom",
-          allow: ["get_email", "list_emails"],
-          ask: ["send_email"],
-          otherReads: "never",
-          otherWrites: "never",
+          service: "never",
+          tools: [
+            { tool: "get_email", level: "allow" },
+            { tool: "list_emails", level: "allow" },
+            { tool: "send_email", level: "ask" },
+          ],
         },
+        inOrganization,
       );
       expect(narrowed.status, JSON.stringify(narrowed.json)).toBe(200);
 
-      const permissionsOf = async () => {
-        const res = await call("GET", `/v1/agents/${keeper.id}/grants`);
-        expect(res.status).toBe(200);
-        const grant = (
-          res.json as {
-            connections: (Record<string, unknown> & { connectionId: string })[];
-          }
-        ).connections.find((c) => c.connectionId === connectionId);
-        expect(grant).toBeDefined();
-        return grant;
-      };
-      const before = await permissionsOf();
-      expect(before).toMatchObject({
-        access: "custom",
-        ask: ["send_email"],
-      });
+      const before = await permissionsOf(connectionId);
+      expect(before.service).toBe("never");
+      expect(before.tools.filter((tool) => tool.level === "ask")).toMatchObject(
+        [{ tool: "send_email" }],
+      );
 
-      // Reconnect by id (the ⋮ menu / card Reconnect)…
+      // Reconnect by id (the menu's Reconnect)...
       const byId = await call("POST", "/v1/apps/resend/connect", {
         fields: { apiKey: "re_keep_key_rotated" },
         connectionId,
       });
       expect(byId.status).toBe(200);
-      expect(await permissionsOf()).toEqual(before);
+      expect(await permissionsOf(connectionId)).toEqual(before);
 
-      // …and by re-adding the same account name, from the same agent.
+      // ...and by re-adding the same account name.
       const byName = await call("POST", "/v1/apps/resend/connect", {
         fields: { apiKey: "re_keep_key_rotated_again" },
         label: "keep@aawire.test",
-        agentId: keeper.id,
       });
       expect(byName.status).toBe(200);
-      expect(await permissionsOf()).toEqual(before);
+      expect(await permissionsOf(connectionId)).toEqual(before);
+      expect(await servicesOf(keeper.id)).toEqual([]);
     });
   },
 );

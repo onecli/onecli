@@ -64,7 +64,7 @@ async fn account(pool: &PgPool, a: Account<'_>) {
 }
 
 #[tokio::test]
-async fn guidance_connections_pg_sees_only_the_agents_own_tenancy() {
+async fn guidance_connections_pg_sees_only_the_sessions_own_tenancy() {
     let Some(pool) = test_pool().await else {
         return;
     };

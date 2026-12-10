@@ -15,7 +15,6 @@ import { ConnectFlow } from "./connect-flow";
 vi.mock("@/lib/api-fetch", () => ({
   API_ORIGIN: "http://api.test",
   getAuthToken: vi.fn().mockResolvedValue(null),
-  getWorkspaceId: () => "ws-1",
 }));
 
 const render = (ui: ReactElement) =>
@@ -111,23 +110,10 @@ describe("ConnectFlow ready screen", () => {
     expect(fakeLocation.href).toContain(
       "http://api.test/v1/apps/monday/authorize",
     );
-    // A workspace connect names no agent: the account lands on for none.
-    expect(new URL(fakeLocation.href).searchParams.has("agent_id")).toBe(false);
-  });
-
-  it("carries the connecting agent to authorize, so the account lands on for it", async () => {
-    render(
-      <ConnectFlow
-        app={baseApp}
-        hasDefaults
-        agentName="Arik"
-        agentId="agent-7"
-      />,
+    // A connect is for a vault or the organization, never for one session.
+    expect(new URL(fakeLocation.href).searchParams.has("session_id")).toBe(
+      false,
     );
-    await advance(3500);
-    const params = new URL(fakeLocation.href).searchParams;
-    expect(params.get("agent_id")).toBe("agent-7");
-    expect(params.get("agent_name")).toBe("Arik");
   });
 
   const accessLevels = {
@@ -212,7 +198,7 @@ describe("ConnectFlow ready screen", () => {
         hasDefaults
         status="success"
         connectionId="conn-1"
-        workspaceId="ws-2"
+        vaultId="v2"
         missingPermissions={[
           { scope: "boards:write", name: "Boards", description: "Edit" },
         ]}
@@ -227,7 +213,7 @@ describe("ConnectFlow ready screen", () => {
     });
     const params = new URL(fakeLocation.href).searchParams;
     expect(params.get("connectionId")).toBe("conn-1");
-    expect(params.get("_workspace")).toBe("ws-2");
+    expect(params.get("_workspace")).toBe("v2");
   });
 
   // An agent's link opens this page as a tab of its own, which the browser
@@ -241,8 +227,7 @@ describe("ConnectFlow ready screen", () => {
         hasDefaults
         status="success"
         connectedId="conn-1"
-        agentName="my-agent"
-        workspaceId="ws-2"
+        vaultId="v2"
       />,
     );
     expect(screen.getByText("Opening your vault in 3s")).toBeInTheDocument();
@@ -250,7 +235,7 @@ describe("ConnectFlow ready screen", () => {
     expect(fakeLocation.href).toBe("http://localhost/");
     await advance(1000);
     await advance(300);
-    expect(fakeLocation.href).toBe("/w/ws-2");
+    expect(fakeLocation.href).toBe("/v/v2");
   });
 
   it("closes a popup and never navigates it", async () => {
@@ -263,7 +248,7 @@ describe("ConnectFlow ready screen", () => {
         hasDefaults
         status="success"
         connectedId="conn-1"
-        workspaceId="ws-2"
+        vaultId="v2"
       />,
     );
     expect(

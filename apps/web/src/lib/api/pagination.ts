@@ -40,3 +40,10 @@ export const fetchAllPages = async <T>(
   } while (cursor && items.length < maxItems);
   return items;
 };
+
+/**
+ * The cursor of a list's first page, for `initialPageParam`. A function,
+ * so its type stays the cursor's (a text or none) and is not narrowed to
+ * "none".
+ */
+export const firstPage = (): string | null => null;

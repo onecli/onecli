@@ -11,9 +11,9 @@ import {
   type ActivityFilters,
   type ActivityRow,
 } from "@/lib/api/v2-activity";
-import { ARRIVAL_SCAN_PAGES, usePollUntilFound } from "./use-connected-agents";
+import { ARRIVAL_SCAN_PAGES, usePollUntilFound } from "./use-poll-until-found";
 import {
-  agentNames,
+  sessionNames,
   summary,
   vaultNames,
   type UsageDays,
@@ -28,21 +28,21 @@ export const ACTIVITY_STALE_MS = 30_000;
 /** Filters with their empty values dropped, so "no vault" is one key. */
 const activityFilters = ({
   vault,
-  agent,
+  session,
   result,
   from,
   to,
 }: ActivityFilters): ActivityFilters => ({
   ...(vault && { vault }),
-  ...(agent && { agent }),
+  ...(session && { session }),
   ...(result && { result }),
   ...(from && { from }),
   ...(to && { to }),
 });
 
-const usageFilters = ({ vault, agent }: UsageFilters): UsageFilters => ({
+const usageFilters = ({ vault, session }: UsageFilters): UsageFilters => ({
   ...(vault && { vault }),
-  ...(agent && { agent }),
+  ...(session && { session }),
 });
 
 /** Whether a cached log page is about the same vault, or both about none.
@@ -129,12 +129,15 @@ export const useVaultNames = () => {
   });
 };
 
-/** The first agents' names, for the filters and the By agent labels. */
-export const useAgentNames = () => {
+/**
+ * The first sessions' names, for the filters and the Busiest sessions labels.
+ * A page about one vault names it, and gets that vault's sessions only.
+ */
+export const useSessionNames = (vault?: string) => {
   const queryKeys = useQueryKeys();
   return useQuery({
-    queryKey: queryKeys.v2.usage.agentNames(),
-    queryFn: agentNames,
+    queryKey: queryKeys.v2.usage.sessionNames(vault ?? null),
+    queryFn: () => sessionNames(vault),
     staleTime: ACTIVITY_STALE_MS,
     retry: retryUnlessRefused,
   });
