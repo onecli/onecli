@@ -9,17 +9,14 @@ use super::types::{Action, Identity, MethodFilter, NewRule, RateWindow, Scope, T
 /// Decode each identity row to its `Identity` variant. Exactly one principal
 /// column is set (the DB `one_principal` CHECK); the directory kinds
 /// (user/group) are matched against the connection's resolved
-/// principal set. A row naming one agent, or with no principal (unreachable
-/// given the CHECK), → `Unresolved`, which never matches. The rows were parsed from the aggregate JSON at
+/// principal set. A row with no principal (unreachable
+/// given the CHECK) → `Unresolved`, which never matches. The rows were parsed from the aggregate JSON at
 /// LOAD (`Json<Vec<…>>` on `PolicyRuleV2Row`); here we only map, so the
 /// per-request path never re-parses JSON.
 fn decode_identities(rows: &[PolicyIdentityRow]) -> Vec<Identity> {
     rows.iter()
         .map(|r| {
-            if r.agent_id.is_some() {
-                // A row naming one agent matches nobody.
-                Identity::Unresolved
-            } else if let Some(id) = &r.user_id {
+            if let Some(id) = &r.user_id {
                 Identity::User(id.clone())
             } else if let Some(id) = &r.group_id {
                 Identity::Group(id.clone())
@@ -159,7 +156,6 @@ fn decode_row(
 /// the fourth.
 fn principal_count(identity: &PolicyIdentityRow) -> usize {
     [
-        identity.agent_id.is_some(),
         identity.user_id.is_some(),
         identity.group_id.is_some(),
         identity.profile_id.is_some(),
@@ -205,7 +201,7 @@ pub(super) fn check_rows(rows: &[PolicyRuleV2Row]) -> anyhow::Result<()> {
 ///
 /// `source="equipment"` rows are DROPPED here by SOURCE: they materialize
 /// the equipment/injection model — their connection/secret target names a credential
-/// to inject at connect, not a policy grant — so the block/allow engine must not see
+/// to inject at connect, not a policy decision, so the block/allow engine must not see
 /// them. Dropping by source is load-bearing now that a `secret` target PERMITS its
 /// host: an undropped equipment secret rule would wrongly grant its host. It also
 /// neutralizes a rule orphaned to zero targets by an FK cascade when its
@@ -218,12 +214,12 @@ pub(super) fn assemble_v2(
 ) -> Vec<NewRule> {
     org_rows
         .iter()
-        .filter(|row| row.source != "equipment")
+        .filter(|row| !row.is_injection_only())
         .map(|row| decode_row(row, Scope::Organization, secret_hosts, connection_providers))
         .chain(
             workspace_rows
                 .iter()
-                .filter(|row| row.source != "equipment")
+                .filter(|row| !row.is_injection_only())
                 .map(|row| decode_row(row, Scope::Workspace, secret_hosts, connection_providers)),
         )
         .collect()
@@ -280,10 +276,10 @@ mod tests {
     }
 
     #[test]
-    fn decodes_agent_identity_and_network_target() {
+    fn decodes_an_identity_with_no_principal_and_a_network_target() {
         let rows = vec![row(
             "block",
-            json!([{ "agentId": "a1", "userId": null, "groupId": null }]),
+            json!([{ "userId": null, "groupId": null }]),
             json!([{ "kind": "network", "hostPattern": "api.example.com", "pathPattern": "/*", "method": "GET" }]),
         )];
         let rules = assemble_v2(
@@ -298,7 +294,9 @@ mod tests {
         assert_eq!(rules[0].priority, 3);
         match &rules[0].identities[..] {
             [Identity::Unresolved] => {}
-            other => panic!("an agent identity must decode to Unresolved, got {other:?}"),
+            other => {
+                panic!("an identity with no principal must decode to Unresolved, got {other:?}")
+            }
         }
         match &rules[0].targets[..] {
             [Target::Network {
@@ -344,12 +342,12 @@ mod tests {
         let rows = vec![
             row(
                 "allow",
-                json!([{ "agentId": null, "userId": "u1", "groupId": null }]),
+                json!([{ "userId": "u1", "groupId": null }]),
                 json!([]),
             ),
             row(
                 "allow",
-                json!([{ "agentId": null, "userId": null, "groupId": "g1" }]),
+                json!([{ "userId": null, "groupId": "g1" }]),
                 json!([]),
             ),
         ];
@@ -376,7 +374,7 @@ mod tests {
         };
         let rows = vec![row(
             "allow",
-            json!([{ "agentId": null, "userId": null, "groupId": "g1" }]),
+            json!([{ "userId": null, "groupId": "g1" }]),
             json!([{ "kind": "connection", "appConnectionId": "c1" }]),
         )];
         let rules = assemble_v2(&[], &rows, &SecretHosts::default(), &providers);
@@ -458,7 +456,7 @@ mod tests {
         let rows = vec![
             row(
                 "block",
-                json!([{ "agentId": "a1" }, { "userId": "u1" }, { "groupId": "g1" }, { "profileId": "p1" }]),
+                json!([{ "userId": "u1" }, { "groupId": "g1" }, { "profileId": "p1" }]),
                 json!([
                     { "kind": "network", "hostPattern": "api.example.com" },
                     { "kind": "app", "appProvider": "github" },
@@ -483,17 +481,21 @@ mod tests {
                 "identity with two principals",
                 row(
                     "block",
-                    json!([{ "agentId": "a1", "userId": "u1" }]),
+                    json!([{ "groupId": "g1", "userId": "u1" }]),
                     json!([]),
                 ),
             ),
             (
-                "identity with a profile and an agent",
+                "identity with a profile and a person",
                 row(
                     "block",
-                    json!([{ "agentId": "a1", "profileId": "p1" }]),
+                    json!([{ "userId": "u1", "profileId": "p1" }]),
                     json!([]),
                 ),
+            ),
+            (
+                "identity naming nobody",
+                row("block", json!([{}]), json!([])),
             ),
             (
                 "unknown target kind",
@@ -519,7 +521,7 @@ mod tests {
     fn malformed_identities_or_targets_json_fails_to_decode() {
         for bad in [
             json!({ "not": "a list" }),
-            json!([{ "agentId": 7 }]),
+            json!([{ "profileId": 7 }]),
             json!("x"),
         ] {
             assert!(serde_json::from_value::<Vec<PolicyIdentityRow>>(bad).is_err());

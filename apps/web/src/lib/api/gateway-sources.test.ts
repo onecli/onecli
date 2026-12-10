@@ -1,15 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // The gateway client for a vault's password managers, through the real
-// options builder: only the URL's workspace and the session are faked.
+// options builder: only the session is faked.
 
 vi.mock("@/lib/gateway-url", () => ({
   getGatewayApiUrl: () => "https://gw.test",
 }));
 vi.mock("@/lib/api-fetch", () => ({
   getAuthToken: async () => "session-token",
-  // Another vault, the one the URL would name. No call may reach it.
-  getWorkspaceId: () => "ws-url",
 }));
 
 const { GatewaySourceError, pair, pairingCodeParts, status, unpair } =
@@ -68,12 +66,11 @@ describe("status", () => {
     expect(call().vault).toBe("vault-1");
   });
 
-  it("names the vault given, never the one in the URL", async () => {
+  it("names the vault given, each call its own", async () => {
     gatewayFetch.mockResolvedValue(json({ connected: false }));
     await status("vault-2", "onepassword");
     expect(call().url).toBe("https://gw.test/v1/vault/onepassword/status");
     expect(call().vault).toBe("vault-2");
-    expect(call().vault).not.toBe("ws-url");
   });
 
   it.each([
@@ -108,7 +105,7 @@ describe("status", () => {
 
   it("fails as not yours when the gateway refuses the vault", async () => {
     gatewayFetch.mockResolvedValue(
-      new Response("workspace not found", { status: 401 }),
+      new Response("vault not found", { status: 401 }),
     );
     expect((await failure(status("vault-1", "bitwarden"))).kind).toBe(
       "not_yours",
@@ -197,7 +194,7 @@ describe("pair", () => {
     ["missing service_account_token", "malformed"],
     [`invalid PSK: ${ECHO}`, "malformed"],
     ["invalid fingerprint: must be 32 hex-encoded bytes", "malformed"],
-    ["workspace not found", "not_yours"],
+    ["vault not found", "not_yours"],
     [`unknown vault provider: ${ECHO}`, "failed"],
     [`encryption failed: ${ECHO}`, "failed"],
     [ECHO, "failed"],
@@ -251,6 +248,30 @@ describe("pair", () => {
   });
 });
 
+// The options builder reads an empty vault as none given, and the gateway
+// would then act on the person's default vault.
+describe("an empty vault", () => {
+  it.each(["", "  "])("sends nothing (%j)", async (vault) => {
+    const calls = [
+      () => status(vault, "bitwarden"),
+      () => pair(vault, { provider: "onepassword", token: TOKEN }),
+      () => pair(vault, { provider: "bitwarden", pairingCode: CODE }),
+      () => unpair(vault, "bitwarden"),
+    ];
+    for (const one of calls)
+      await expect(one()).rejects.toThrow("No vault to ask about.");
+    expect(gatewayFetch).not.toHaveBeenCalled();
+  });
+
+  it("the refusal holds nothing of what was typed", async () => {
+    const error: unknown = await pair("", {
+      provider: "onepassword",
+      token: TOKEN,
+    }).catch((e: unknown) => e);
+    expect(String(error)).not.toContain(TOKEN);
+  });
+});
+
 describe("unpair", () => {
   it("sends DELETE with no body, naming the vault given", async () => {
     gatewayFetch.mockResolvedValue(json({ status: "disconnected" }));
@@ -261,7 +282,6 @@ describe("unpair", () => {
     expect(call().body).toBeUndefined();
     expect(call().contentType).toBeNull();
     expect(call().vault).toBe("vault-1");
-    expect(call().vault).not.toBe("ws-url");
   });
 
   it("reads a server error as failed, and keeps none of its words", async () => {

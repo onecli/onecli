@@ -21,19 +21,24 @@ vi.mock("@/lib/api/v2-activity", () => activityApi);
 const usageApi = vi.hoisted(() => ({
   summary: vi.fn<(days: UsageDays, f: UsageFilters) => Promise<Usage>>(),
   vaultNames: vi.fn(),
-  agentNames: vi.fn(),
+  sessionNames: vi.fn(),
 }));
 vi.mock("@/lib/api/v2-usage", () => usageApi);
 
-const { ACTIVITY_STALE_MS, useActivity, useUsage } =
-  await import("./use-v2-activity");
+const {
+  ACTIVITY_STALE_MS,
+  useActivity,
+  useSessionNames,
+  useUsage,
+  useVaultNames,
+} = await import("./use-v2-activity");
 
 const row = (id: string, vaultId: string): ActivityRow => ({
   id,
   createdAt: "2026-11-26T10:00:00.000Z",
   vaultId,
-  agentId: "a1",
-  agentName: "Bot",
+  sessionId: "a1",
+  sessionName: "Bot",
   method: "GET",
   host: "api.github.com",
   path: "/user",
@@ -41,8 +46,8 @@ const row = (id: string, vaultId: string): ActivityRow => ({
   status: 200,
   latencyMs: 12,
   result: "allowed",
-  itemIds: [],
-  items: [],
+  serviceIds: [],
+  services: [],
 });
 
 const USAGE: Usage = {
@@ -50,9 +55,9 @@ const USAGE: Usage = {
   total: 0,
   byDay: [],
   byVault: [],
-  byAgent: [],
+  bySession: [],
   byResult: [],
-  byItem: [],
+  byService: [],
   extra: {},
 };
 
@@ -75,7 +80,7 @@ describe("useActivity", () => {
     activityApi.list.mockResolvedValue({ data: [], nextCursor: null });
     const { client, wrapper } = setup();
     const { result } = renderHook(
-      () => useActivity({ vault: "", agent: null, result: null }, null),
+      () => useActivity({ vault: "", session: null, result: null }, null),
       { wrapper },
     );
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
@@ -85,16 +90,19 @@ describe("useActivity", () => {
     ).toBeDefined();
   });
 
-  it("is fresh for 30 s, and no write invalidates it", async () => {
+  // Read from the hook's own observer: with no staleTime of its own a
+  // query is stale the moment it answers, and its option would be unset.
+  it("is fresh for 30 s", async () => {
     activityApi.list.mockResolvedValue({ data: [], nextCursor: null });
     const { client, wrapper } = setup();
-    renderHook(() => useActivity({}, null), { wrapper });
-    await waitFor(() => expect(activityApi.list).toHaveBeenCalledTimes(1));
+    const { result } = renderHook(() => useActivity({}, null), { wrapper });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(result.current.isStale).toBe(false);
     const query = client
       .getQueryCache()
       .find({ queryKey: queryKeys.v2.activity.list({}, null) });
+    expect(query?.observers[0]?.options.staleTime).toBe(30_000);
     expect(ACTIVITY_STALE_MS).toBe(30_000);
-    expect(query?.isStaleByTime(ACTIVITY_STALE_MS)).toBe(false);
   });
 
   it("keeps the same vault's last page while the next loads, never another vault's", async () => {
@@ -143,14 +151,43 @@ describe("useUsage", () => {
     usageApi.summary.mockResolvedValue(USAGE);
     const { client, wrapper } = setup();
     const { result } = renderHook(
-      () => useUsage(4, { vault: "v1", agent: "" }),
+      () => useUsage(4, { vault: "v1", session: "" }),
       { wrapper },
     );
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(usageApi.summary).toHaveBeenCalledWith(4, { vault: "v1" });
+    expect(result.current.isStale).toBe(false);
     const query = client
       .getQueryCache()
       .find({ queryKey: queryKeys.v2.usage.summary(4, { vault: "v1" }) });
-    expect(query?.isStaleByTime(ACTIVITY_STALE_MS)).toBe(false);
+    expect(query?.observers[0]?.options.staleTime).toBe(ACTIVITY_STALE_MS);
+  });
+});
+
+// The names behind the filters: fresh as long as the lists they label.
+describe("the names for the filters", () => {
+  it("vault names are 30 s fresh", async () => {
+    usageApi.vaultNames.mockResolvedValue([{ id: "v1", name: "Payments" }]);
+    const { client, wrapper } = setup();
+    const { result } = renderHook(() => useVaultNames(), { wrapper });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(result.current.isStale).toBe(false);
+    const query = client
+      .getQueryCache()
+      .find({ queryKey: queryKeys.v2.usage.vaultNames() });
+    expect(query?.observers[0]?.options.staleTime).toBe(ACTIVITY_STALE_MS);
+  });
+
+  it("session names are 30 s fresh, asked for the page's vault", async () => {
+    usageApi.sessionNames.mockResolvedValue([{ id: "s1", name: "qa-7f3a" }]);
+    const { client, wrapper } = setup();
+    const { result } = renderHook(() => useSessionNames("v1"), { wrapper });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(usageApi.sessionNames).toHaveBeenCalledWith("v1");
+    expect(result.current.isStale).toBe(false);
+    const query = client
+      .getQueryCache()
+      .find({ queryKey: queryKeys.v2.usage.sessionNames("v1") });
+    expect(query?.observers[0]?.options.staleTime).toBe(ACTIVITY_STALE_MS);
   });
 });

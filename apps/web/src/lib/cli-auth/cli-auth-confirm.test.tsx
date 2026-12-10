@@ -6,7 +6,7 @@ const me = vi.hoisted(() => ({
   data: undefined as { user: { email: string } } | undefined,
 }));
 vi.mock("@/hooks/use-me", () => ({ useMe: () => me }));
-const options = vi.hoisted(() => ({ isError: false }));
+const options = vi.hoisted(() => ({ isError: false, useOnly: false }));
 const auth = vi.hoisted(() => ({
   signOut: vi.fn(async () => {}),
   signInWithPassword: undefined as (() => Promise<void>) | undefined,
@@ -47,7 +47,10 @@ vi.mock("./hooks", () => ({
   useCliConnectOptions: () => ({
     data: options.isError
       ? undefined
-      : { organizations: [{ id: "o1", name: "Acme", workspaces: [] }] },
+      : {
+          organizations: [{ id: "o1", name: "Acme" }],
+          useOnly: options.useOnly,
+        },
     isPending: false,
     isError: options.isError,
   }),
@@ -91,6 +94,7 @@ const confirmRefused = (issue: string) =>
 beforeEach(() => {
   me.data = { user: { email: "dana@acme.test" } };
   options.isError = false;
+  options.useOnly = false;
   auth.signOut.mockClear();
   auth.signInWithPassword = undefined;
   refusal.confirm = null;
@@ -121,6 +125,22 @@ describe("the terminal approval page", () => {
     expect(
       screen.getByRole("button", { name: "Confirm connection" }),
     ).toBeEnabled();
+    expect(
+      screen.getByText(
+        "This makes a key for your terminal and signs this computer in as an identity. The key acts as you, in the vaults you can use. You can revoke both in Settings.",
+      ),
+    ).toBeVisible();
+  });
+
+  it("says only an identity is made, before the person confirms, when the terminal asked", () => {
+    options.useOnly = true;
+    render(<CliAuthConfirm code={CODE} />);
+    expect(
+      screen.getByText(
+        "This signs this computer in as an identity. It can start agent sessions on the vaults you can use, and nothing else. You can remove it in Settings.",
+      ),
+    ).toBeVisible();
+    expect(screen.queryByText(/acts as you/)).toBeNull();
   });
 
   it("still lets the person approve when their email cannot be read", () => {

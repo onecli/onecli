@@ -88,7 +88,7 @@ impl OnePasswordSession {
     fn in_error_cooldown(&self) -> bool {
         self.error_until
             .lock()
-            .expect("session lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some_and(|t| Instant::now() < t)
     }
 }
@@ -117,7 +117,7 @@ impl OnePasswordSourceProvider {
                         .value()
                         .last_used
                         .lock()
-                        .expect("session lock poisoned");
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if last.elapsed() > SESSION_IDLE_TIMEOUT {
                         to_evict.push(entry.key().clone());
                     }
@@ -163,7 +163,10 @@ impl OnePasswordSourceProvider {
                 })?;
             match check {
                 SessionCheck::Current => {
-                    *session.last_used.lock().expect("session lock poisoned") = Instant::now();
+                    *session
+                        .last_used
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
                     return Ok(Some(session));
                 }
                 SessionCheck::Gone => {
@@ -271,7 +274,10 @@ impl OnePasswordSourceProvider {
 
         match onepassword_api::resolve(session.decrypted_sa_token.expose(), op_ref).await {
             Ok(value) if !value.is_empty() => {
-                *session.last_error.lock().expect("session lock poisoned") = None;
+                *session
+                    .last_error
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 session.ref_cache.insert(
                     op_ref.to_string(),
                     CachedRef {
@@ -292,8 +298,14 @@ impl OnePasswordSourceProvider {
                 Err(ExternalSourceError::BadRequest(msg))
             }
             Err(OpError::Transient(msg)) => {
-                *session.last_error.lock().expect("session lock poisoned") = Some(msg.clone());
-                *session.error_until.lock().expect("session lock poisoned") =
+                *session
+                    .last_error
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(msg.clone());
+                *session
+                    .error_until
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     Some(Instant::now() + ERROR_COOLDOWN);
                 Err(ExternalSourceError::Internal(msg))
             }
@@ -380,7 +392,7 @@ impl ExternalSourceProvider for OnePasswordSourceProvider {
 
         let (org_id, row_id) = db::find_external_source_owner(&self.pool, workspace_id, PROVIDER)
             .await?
-            .ok_or_else(|| anyhow!("workspace not found"))?;
+            .ok_or_else(|| anyhow!("vault not found"))?;
         let encrypted = self
             .crypto
             .encrypt(
@@ -448,7 +460,7 @@ impl ExternalSourceProvider for OnePasswordSourceProvider {
         let last_err = session
             .last_error
             .lock()
-            .expect("session lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
 
         ProviderStatus {
@@ -477,20 +489,32 @@ async fn live_check(session: &OnePasswordSession) -> bool {
     if session
         .last_ok
         .lock()
-        .expect("session lock poisoned")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .is_some_and(|t| t.elapsed() < STATUS_OK_TTL)
     {
         return true;
     }
     match onepassword_api::validate(session.decrypted_sa_token.expose()).await {
         Ok(()) => {
-            *session.last_error.lock().expect("session lock poisoned") = None;
-            *session.last_ok.lock().expect("session lock poisoned") = Some(Instant::now());
+            *session
+                .last_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            *session
+                .last_ok
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
             true
         }
         Err(e) => {
-            *session.last_error.lock().expect("session lock poisoned") = Some(e.to_string());
-            *session.error_until.lock().expect("session lock poisoned") =
+            *session
+                .last_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e.to_string());
+            *session
+                .error_until
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some(Instant::now() + ERROR_COOLDOWN);
             false
         }
@@ -510,6 +534,31 @@ fn op_err_to_external_source(e: OpError) -> ExternalSourceError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 1Password gives a value to a secret that names it. Asked by host,
+    /// as a password manager that fills in logins is, it answers nothing,
+    /// for any vault and any host.
+    #[tokio::test]
+    async fn asked_by_host_it_answers_nothing() {
+        // Nothing is read from the pool here: it never connects.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+            .expect("a lazy pool");
+        let key = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [7u8; 32]);
+        let crypto = Arc::new(CryptoService::from_base64_key(&key).expect("a key"));
+        let provider = OnePasswordSourceProvider::new(pool, crypto);
+        for (vault, host) in [
+            ("v1", "api.example.com"),
+            ("v1", "my.1password.com"),
+            ("another-vault", "api.anthropic.com"),
+            ("", ""),
+        ] {
+            assert!(
+                provider.request_credential(vault, host).await.is_none(),
+                "{vault} {host}"
+            );
+        }
+    }
 
     #[test]
     fn config_round_trip() {

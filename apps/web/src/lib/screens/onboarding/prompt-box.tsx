@@ -1,3 +1,6 @@
+/** The bar's words where the box stands with no heading of its own. */
+export const PROMPT_BOX_LABEL = "Use this prompt";
+
 export interface PromptBoxProps {
   /** The bar's words. Unset: "Prompt". */
   label?: string;

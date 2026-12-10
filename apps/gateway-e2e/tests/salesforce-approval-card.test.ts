@@ -36,9 +36,9 @@ const WORLD = {
     {
       name: "sf reads",
       action: "allow" as const,
-      source: "grant" as const,
+      source: "permission" as const,
       priority: 1,
-      identities: ["agent"] as const,
+      identities: ["vault"] as const,
       targets: [
         {
           kind: "connection" as const,
@@ -51,9 +51,9 @@ const WORLD = {
       name: "sf writes need approval",
       action: "allow" as const,
       requireApproval: true,
-      source: "grant" as const,
+      source: "permission" as const,
       priority: 2,
-      identities: ["agent"] as const,
+      identities: ["vault"] as const,
       targets: [
         {
           kind: "connection" as const,
@@ -77,7 +77,7 @@ describe("salesforce approval card (wire-level)", () => {
         {
           method: "POST",
           url: `http://${HOST}/services/data/v59.0/sobjects/Contact`,
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
             AccountId: "001QO000010eH0cYAF",

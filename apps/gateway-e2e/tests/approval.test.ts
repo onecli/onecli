@@ -32,7 +32,7 @@ describe("manual approval", () => {
       {
         method: "POST",
         url: upstream.url("/v1/send"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         body: "{}",
       },
       HOLD_MS,
@@ -41,7 +41,7 @@ describe("manual approval", () => {
     const approval = await waitForApproval(gw, cx.ids.apiKey);
     expect(approval.url).toContain("/v1/send");
     // The reviewer must never be shown the agent's own credentials.
-    expect(JSON.stringify(approval.headers)).not.toContain(cx.ids.agentToken);
+    expect(JSON.stringify(approval.headers)).not.toContain(cx.ids.sessionToken);
     expect(approval.headers["authorization"]).toBeUndefined();
     expect(upstream.requests()).toHaveLength(0);
 
@@ -62,7 +62,7 @@ describe("manual approval", () => {
         {
           method: "POST",
           url: upstream.url("/v1/contacts"),
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           headers: {
             "X-OneCLI-Batch": "import-7",
             "X-OneCLI-Batch-Label": " Add 3\tcontacts ",
@@ -106,7 +106,7 @@ describe("manual approval", () => {
       {
         method: "POST",
         url: upstream.url("/v1/send"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         body: "{}",
       },
       HOLD_MS,
@@ -144,7 +144,7 @@ describe("manual approval", () => {
       {
         method: "POST",
         url: upstream.url("/v1/send"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         body,
       },
       HOLD_MS,
@@ -168,7 +168,7 @@ describe("manual approval", () => {
       {
         method: "POST",
         url: upstream.url("/v1/send"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         body: "{}",
       },
       HOLD_MS,
@@ -200,7 +200,7 @@ describe("manual approval", () => {
         const request = {
           method: "POST",
           url: upstream.url("/v1/send"),
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           body: original,
         };
         const first = await startHeldRequest(gw.origin, request, HOLD_MS);
@@ -283,7 +283,7 @@ describe("manual approval", () => {
         {
           method: "POST",
           url: upstream.url("/v1/send"),
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           body: "{}",
         },
         HOLD_MS,

@@ -5,7 +5,7 @@
 //! would apply both with last-writer-wins, so which credential went upstream
 //! depended on unordered pool rows. This module decides one winner per slot,
 //! or reports the collision so the agent can pin one with
-//! `x-onecli-connection-id`, exactly like several accounts of one app.
+//! `x-onecli-service-id`, exactly like several accounts of one app.
 //!
 //! Resolution per slot, among the tagged rules whose path matches:
 //! 1. a pin naming a member of the slot keeps only that member;
@@ -83,7 +83,7 @@ pub fn rules_name_secret(rules: &[InjectionRule], id: &str) -> bool {
 }
 
 /// Every custom secret on this host that shares a slot with another one,
-/// regardless of path. Advertised in `x-onecli-connections` so the agent
+/// regardless of path. Advertised in `x-onecli-services` so the agent
 /// learns the ids before it hits a collision.
 #[must_use]
 pub fn colliding_secrets(rules: &[InjectionRule]) -> Vec<SecretRef> {
@@ -104,7 +104,7 @@ pub fn colliding_secrets(rules: &[InjectionRule]) -> Vec<SecretRef> {
 }
 
 /// Pick at most one custom secret per slot for this request. See the module
-/// docs for the order. `pin` is the `x-onecli-connection-id` value; it only
+/// docs for the order. `pin` is the `x-onecli-service-id` value; it only
 /// ever selects among `rules` (already fenced to the agent's pool).
 #[must_use]
 pub fn disambiguate_secret_rules(
@@ -254,7 +254,7 @@ mod tests {
                 name: format!("name-{id}"),
                 scope: scope.to_string(),
             }),
-            item: Some(common::item_ref::ItemRef::secret(id)),
+            service: Some(common::service_ref::ServiceRef::secret(id)),
             allow_plain_http: false,
         }
     }
@@ -429,7 +429,7 @@ mod tests {
             path_pattern: "*".into(),
             injections: vec![header("x-api-key", "llm")],
             secret: None,
-            item: None,
+            service: None,
             allow_plain_http: false,
         };
         let rules = vec![
@@ -494,7 +494,7 @@ mod tests {
                 value: "Bearer sk-live-do-not-print".into(),
             }],
             secret: None,
-            item: None,
+            service: None,
             allow_plain_http: false,
         };
         let rendered = format!("{rule:?}");

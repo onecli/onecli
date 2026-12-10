@@ -29,7 +29,7 @@ use crate::{ForwardResponseBody, ProxyContext};
 #[async_trait::async_trait]
 pub trait RequestScope: Send + Sync {
     /// The policy to attach to a connection, from the organization's bound
-    /// and the workspace's selection. Default: none.
+    /// and the vault's selection. Default: none.
     fn attach(&self, _bound: Option<&Value>, _selection: Option<&Value>) -> Option<Value> {
         None
     }
@@ -51,7 +51,7 @@ pub trait RequestScope: Send + Sync {
     fn allows_nothing_response(&self) -> Response<ForwardResponseBody> {
         forbidden(
             "resource_access_denied",
-            "This request is outside the agent's scope.",
+            "This request is outside the agent session's scope.",
         )
     }
 
@@ -167,7 +167,7 @@ pub trait AppAccess: Send + Sync {
     ) -> Response<ForwardResponseBody> {
         forbidden(
             "app_unavailable",
-            &format!("The \"{provider}\" app is not available to this workspace."),
+            &format!("The \"{provider}\" app is not available to this vault."),
         )
     }
 }
@@ -186,7 +186,7 @@ pub enum Admit {
 pub struct MeteredCall {
     pub organization_id: String,
     pub vault_id: Option<String>,
-    pub agent_id: Option<String>,
+    pub session_id: Option<String>,
     /// Made once per request by the gateway, never read from the request.
     pub request_id: String,
     /// The organization's usage tier label, as resolved for the request.
@@ -250,19 +250,19 @@ pub fn mount_extra_routes(
     }
 }
 
-/// The organization items a vault may use besides its own: read once when
+/// The organization services a vault may use besides its own: read once when
 /// the vault's credentials load, cached with them, never per request.
 #[async_trait::async_trait]
-pub trait SharedItems: Send + Sync {
-    /// The items shared with `vault_id` of `organization_id`. An error fails
+pub trait SharedServices: Send + Sync {
+    /// The services shared with `vault_id` of `organization_id`. An error fails
     /// the connect closed. Default: none, so a vault draws from its own rows.
     async fn load(
         &self,
         _pool: &PgPool,
         _organization_id: &str,
         _vault_id: &str,
-    ) -> anyhow::Result<db::SharedItems> {
-        Ok(db::SharedItems::default())
+    ) -> anyhow::Result<db::SharedServices> {
+        Ok(db::SharedServices::default())
     }
 }
 
@@ -271,13 +271,13 @@ impl RequestScope for Plain {}
 impl Identity for Plain {}
 impl AppAccess for Plain {}
 impl UsageMeter for Plain {}
-impl SharedItems for Plain {}
+impl SharedServices for Plain {}
 
 static REQUEST_SCOPE: OnceLock<Box<dyn RequestScope>> = OnceLock::new();
 static IDENTITY: OnceLock<Box<dyn Identity>> = OnceLock::new();
 static APP_ACCESS: OnceLock<Box<dyn AppAccess>> = OnceLock::new();
 static USAGE_METER: OnceLock<Box<dyn UsageMeter>> = OnceLock::new();
-static SHARED_ITEMS: OnceLock<Box<dyn SharedItems>> = OnceLock::new();
+static SHARED_SERVICES: OnceLock<Box<dyn SharedServices>> = OnceLock::new();
 static PLAIN: Plain = Plain;
 
 /// Install a hook. A second installation is a startup-order bug: it panics.
@@ -299,8 +299,8 @@ pub fn install_app_access(hook: Box<dyn AppAccess>) {
 pub fn install_usage_meter(hook: Box<dyn UsageMeter>) {
     install(&USAGE_METER, hook, "usage meter");
 }
-pub fn install_shared_items(hook: Box<dyn SharedItems>) {
-    install(&SHARED_ITEMS, hook, "shared items");
+pub fn install_shared_services(hook: Box<dyn SharedServices>) {
+    install(&SHARED_SERVICES, hook, "shared services");
 }
 
 #[must_use]
@@ -328,10 +328,10 @@ pub fn usage_meter() -> &'static dyn UsageMeter {
         .map_or(&PLAIN as &dyn UsageMeter, |h| h.as_ref())
 }
 #[must_use]
-pub fn shared_items() -> &'static dyn SharedItems {
-    SHARED_ITEMS
+pub fn shared_services() -> &'static dyn SharedServices {
+    SHARED_SERVICES
         .get()
-        .map_or(&PLAIN as &dyn SharedItems, |h| h.as_ref())
+        .map_or(&PLAIN as &dyn SharedServices, |h| h.as_ref())
 }
 
 /// A 403 with a JSON `{error, message}` body and `x-should-retry: false`,
@@ -390,11 +390,9 @@ mod tests {
         let ctx = ProxyContext {
             workspace_id: Some("ws".into()),
             organization_id: Some("org".into()),
-            agent_id: Some("agent".into()),
-            agent_name: None,
-            agent_identifier: None,
-            agent_token: "aoc_test".into(),
-            vault_id: None,
+            session_id: Some("session".into()),
+            session_name: None,
+            session_token: "not-a-onecli-token".into(),
         };
         let store = cache::in_memory();
         let meter = usage_meter();
@@ -408,7 +406,7 @@ mod tests {
                 meter.record(MeteredCall {
                     organization_id: "org".into(),
                     vault_id: None,
-                    agent_id: Some("agent".into()),
+                    session_id: Some("session".into()),
                     request_id: "req".into(),
                     plan: plan.into(),
                 });

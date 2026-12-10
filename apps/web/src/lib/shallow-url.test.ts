@@ -12,9 +12,9 @@ describe("shallow URL moves", () => {
   it("pushUrl adds an entry Back returns from", () => {
     window.history.replaceState(null, "", "/o/o1/v/v1");
     const before = window.history.length;
-    pushUrl("/o/o1/v/v1?tab=agents");
+    pushUrl("/o/o1/v/v1?tab=activity");
     expect(window.location.pathname).toBe("/o/o1/v/v1");
-    expect(window.location.search).toBe("?tab=agents");
+    expect(window.location.search).toBe("?tab=activity");
     expect(window.history.length).toBe(before + 1);
   });
 

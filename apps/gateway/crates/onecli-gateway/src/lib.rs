@@ -77,14 +77,8 @@ fn default_data_dir() -> &'static str {
 /// modes (`--healthcheck`, `--generate-ca`, which exit), the startup checks,
 /// the wiring, the listener and the drain. A binary's `main` is this call.
 pub async fn run(mut hooks: Hooks) -> Result<()> {
-    // Install ring as the default rustls CryptoProvider (required by reqwest)
-    if rustls::crypto::ring::default_provider()
-        .install_default()
-        .is_err()
-    {
-        eprintln!("fatal: failed to install rustls CryptoProvider");
-        std::process::exit(1);
-    }
+    // First: every TLS config built below, and reqwest, read this provider.
+    ca::install_crypto_provider();
 
     let cli = Cli::parse();
 
@@ -577,7 +571,7 @@ fn credential_hasher() -> context::credentials::CredentialHasher {
     if !hasher.can_hash() {
         warn!(
             "CREDENTIAL_PEPPER_SECRET is not set, or is shorter than 32 characters: \
-             agents connected with a connect token and keys moved to hashed storage \
+             agent sessions and keys moved to hashed storage \
              are refused until it is set. Give the gateway the same value as the api."
         );
     }

@@ -66,6 +66,12 @@ const clean = async () => {
   await db.user.deleteMany({ where: { id: { startsWith: P } } });
 };
 
+/** The vault a bootstrap made. A bootstrap that made none fails the test. */
+const vaultIdOf = (made: { workspace: { id: string } | null }): string => {
+  if (!made.workspace) throw new Error("the bootstrap made no vault");
+  return made.workspace.id;
+};
+
 describe.skipIf(!PROOF_URL)(
   "a new organization's Test key (real PostgreSQL)",
   () => {
@@ -105,9 +111,9 @@ describe.skipIf(!PROOF_URL)(
         where: { workspaceId: vaultId, workspace: { organizationId } },
       });
       expect(rows).toHaveLength(1);
-      const item = rows[0];
-      if (!item) throw new Error("no seeded item");
-      expect(item).toMatchObject({
+      const service = rows[0];
+      if (!service) throw new Error("no seeded service");
+      expect(service).toMatchObject({
         name: "Test key",
         type: "generic",
         hostPattern: "httpbin.org",
@@ -118,14 +124,14 @@ describe.skipIf(!PROOF_URL)(
         currentVersion: 1,
       });
       const { ciphertextOwner } = await import("../lib/ciphertext-owners");
-      if (!item.encryptedValue) throw new Error("no seeded value");
+      if (!service.encryptedValue) throw new Error("no seeded value");
       const value = await crypto.decrypt(
-        item.encryptedValue,
-        ciphertextOwner("secret", organizationId, item.id),
+        service.encryptedValue,
+        ciphertextOwner("secret", organizationId, service.id),
       );
       expect(value).toMatch(/^onecli-test-[a-f0-9]{32}$/);
-      const versions = await db.itemVersion.findMany({
-        where: { secretId: item.id, organizationId },
+      const versions = await db.serviceVersion.findMany({
+        where: { secretId: service.id, organizationId },
       });
       expect(versions).toHaveLength(1);
       const version = versions[0];
@@ -133,26 +139,26 @@ describe.skipIf(!PROOF_URL)(
       expect(
         await crypto.decrypt(
           version.encryptedValue,
-          ciphertextOwner("itemVersion", organizationId, version.id),
+          ciphertextOwner("serviceVersion", organizationId, version.id),
         ),
       ).toBe(value);
-      const permission = permissions.itemPermissionsFrom(
-        { table: "secret", id: item.id },
+      const permission = permissions.servicePermissionsFrom(
+        { table: "secret", id: service.id },
         await permissions.loadVaultPermissionRules(organizationId, vaultId),
       );
-      expect(permission).toMatchObject({ item: "allow" });
+      expect(permission).toMatchObject({ service: "allow" });
       const audit = await db.auditLog.findMany({
         where: {
           organizationId,
           workspaceId: vaultId,
-          service: "secret",
+          resource: "secret",
           action: "create",
         },
       });
       expect(audit).toHaveLength(1);
       expect(audit[0]).toMatchObject({
         userId,
-        metadata: { itemId: item.id, name: "Test key", seeded: true },
+        metadata: { serviceId: service.id, name: "Test key", seeded: true },
       });
       expect(JSON.stringify(audit) + state.warnings.join("\n")).not.toContain(
         value,
@@ -163,34 +169,39 @@ describe.skipIf(!PROOF_URL)(
       const user = await makeUser();
       const made = await orgs.ensureUserOrganization(user.id, user.email);
       expect(made.created).toBe(true);
-      await assertSeed(made.organization.id, made.workspace.id, user.id);
+      await assertSeed(made.organization.id, vaultIdOf(made), user.id);
       await orgs.ensureUserOrganization(user.id, user.email);
-      await assertSeed(made.organization.id, made.workspace.id, user.id);
+      await assertSeed(made.organization.id, vaultIdOf(made), user.id);
     });
 
-    it("also seeds direct bootstrap, but not a joining member's Personal vault", async () => {
+    it("also seeds direct bootstrap, and nothing for a person who is already in an organization", async () => {
       const owner = await makeUser();
       const made = await orgs.bootstrapOrganization(owner.id, owner.email);
-      await assertSeed(made.organization.id, made.workspace.id, owner.id);
+      await assertSeed(made.organization.id, vaultIdOf(made), owner.id);
+      // A person who joined: the bootstrap finds their organization, makes
+      // no vault and seeds no key anywhere.
       const member = await makeUser();
-      await db.$transaction((tx) =>
-        orgs.provisionMemberWithWorkspace(
-          made.organization.id,
-          member.id,
-          member.email,
-          "member",
-          tx,
-        ),
-      );
-      const vault = await db.workspace.findFirstOrThrow({
-        where: {
+      await db.organizationMember.create({
+        data: {
           organizationId: made.organization.id,
-          personalUserId: member.id,
+          userId: member.id,
+          userEmail: member.email,
+          role: "member",
         },
       });
-      expect(await db.secret.count({ where: { workspaceId: vault.id } })).toBe(
-        0,
-      );
+      const before = await db.secret.count({
+        where: { organizationId: made.organization.id },
+      });
+      const joined = await orgs.ensureUserOrganization(member.id, member.email);
+      expect(joined).toMatchObject({ created: false, workspace: null });
+      expect(
+        await db.workspace.count({ where: { createdByUserId: member.id } }),
+      ).toBe(0);
+      expect(
+        await db.secret.count({
+          where: { organizationId: made.organization.id },
+        }),
+      ).toBe(before);
     });
 
     it("a failing seed is logged and never fails sign-up or retries on converge", async () => {
@@ -204,7 +215,7 @@ describe.skipIf(!PROOF_URL)(
         }),
       ).toBe(1);
       expect(
-        await db.secret.count({ where: { workspaceId: made.workspace.id } }),
+        await db.secret.count({ where: { workspaceId: vaultIdOf(made) } }),
       ).toBe(0);
       expect(state.warnings.join("\n")).toContain(
         "new-org test key seed failed",
@@ -212,7 +223,7 @@ describe.skipIf(!PROOF_URL)(
       state.fail = false;
       await orgs.ensureUserOrganization(user.id, user.email);
       expect(
-        await db.secret.count({ where: { workspaceId: made.workspace.id } }),
+        await db.secret.count({ where: { workspaceId: vaultIdOf(made) } }),
       ).toBe(0);
     });
   },

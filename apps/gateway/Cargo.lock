@@ -195,7 +195,6 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "cache",
  "common",
  "dashmap",
  "serde",
@@ -788,7 +787,9 @@ name = "ca"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "base64",
+ "common",
  "dashmap",
  "rcgen",
  "rustls 0.23.46",
@@ -1018,7 +1019,6 @@ dependencies = [
  "base64",
  "serde",
  "serde_json",
- "time",
  "tracing",
 ]
 
@@ -1518,7 +1518,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
- "time",
  "tokio",
  "tracing",
 ]
@@ -2696,7 +2695,6 @@ dependencies = [
  "ca",
  "cache",
  "clap",
- "common",
  "context",
  "crypto",
  "db",
@@ -2706,7 +2704,6 @@ dependencies = [
  "percent-encoding",
  "proxy",
  "reqwest",
- "rustls 0.23.46",
  "server",
  "shutdown",
  "telemetry",
@@ -3713,6 +3710,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shutdown",
+ "sqlx",
  "tokio",
  "tokio-rustls 0.26.4",
  "tower",

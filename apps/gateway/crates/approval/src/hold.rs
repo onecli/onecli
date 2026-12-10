@@ -44,6 +44,11 @@ pub enum HoldOutcome {
     /// The gateway began shutting down with nobody having decided. The
     /// approval was withdrawn, so the agent may retry on another instance.
     ShuttingDown,
+    /// The caller's own watch ended the wait: what the request was held for
+    /// has stopped (its agent session ended, ran out or is paused). Nobody
+    /// decided, and the
+    /// request must not run.
+    Withdrawn,
 }
 
 /// Why a held request may not run.
@@ -73,9 +78,11 @@ pub struct HoldLog {
     pub pool: sqlx::PgPool,
 }
 
-/// Hold `approval` until a human decides, it expires, or the gateway shuts
-/// down. `on_stored` runs once the approval is visible and before waiting:
-/// the caller records its "pending" row there.
+/// Hold `approval` until a human decides, it expires, the gateway shuts
+/// down, or `withdrawn` completes (the caller's watch on whatever the request
+/// depends on: pass `std::future::pending()` for none). `on_stored` runs once
+/// the approval is visible and before waiting: the caller records its
+/// "pending" row there.
 ///
 /// Every outcome removes the approval from the store. If the future is
 /// dropped (the agent went away), the guard removes it in the background and
@@ -84,6 +91,7 @@ pub async fn hold(
     store: &Arc<dyn ApprovalStore>,
     approval: &PendingApproval,
     log: Option<HoldLog>,
+    withdrawn: impl std::future::Future<Output = ()>,
     on_stored: impl FnOnce(),
 ) -> HoldOutcome {
     let org_id = approval.organization_id.as_str();
@@ -110,8 +118,15 @@ pub async fn hold(
     on_stored();
 
     let mut shutdown_signal = shutdown::subscribe();
+    let mut was_withdrawn = false;
     let waited = tokio::select! {
         outcome = decision_rx.wait(Duration::from_secs(APPROVAL_TIMEOUT_SECS)) => Some(outcome),
+        // The card goes with it, so nobody approves a request that can no
+        // longer run.
+        () = withdrawn => {
+            was_withdrawn = true;
+            None
+        }
         // Left alone, a request held across a shutdown would be cut without an
         // answer while its card lingered, approvable into a process that no
         // longer exists. Release it explicitly instead.
@@ -122,6 +137,7 @@ pub async fn hold(
     store.remove(org_id, workspace_id, id).await;
 
     match waited {
+        None if was_withdrawn => HoldOutcome::Withdrawn,
         None => HoldOutcome::ShuttingDown,
         Some(Err(error)) => HoldOutcome::WaitFailed(error),
         Some(Ok(outcome)) => match outcome {
@@ -150,9 +166,8 @@ mod tests {
             id: id.to_string(),
             organization_id: "org".to_string(),
             workspace_id: "ws".to_string(),
-            agent_id: "agent".to_string(),
-            agent_name: "Agent".to_string(),
-            agent_identifier: None,
+            session_id: "session".to_string(),
+            session_name: "Session".to_string(),
             method: "POST".to_string(),
             scheme: "https".to_string(),
             host: "api.example.com".to_string(),
@@ -164,7 +179,7 @@ mod tests {
             app: None,
             batch: None,
             rule_id: None,
-            grant_tool: None,
+            always_allow_tool: None,
             created_at: 0,
             expires_at: u64::MAX,
         }
@@ -194,7 +209,10 @@ mod tests {
             },
         );
         let mut stored = false;
-        let outcome = hold(&store, &pending("a1"), None, || stored = true).await;
+        let outcome = hold(&store, &pending("a1"), None, std::future::pending(), || {
+            stored = true
+        })
+        .await;
         assert!(stored, "the pending row is recorded before waiting");
         assert_eq!(
             outcome,
@@ -217,7 +235,7 @@ mod tests {
             },
         );
         assert_eq!(
-            hold(&store, &pending("d1"), None, || {}).await,
+            hold(&store, &pending("d1"), None, std::future::pending(), || {}).await,
             HoldOutcome::Rejected {
                 rejection: Rejection::Declined,
                 decided_by: Some("u2".into())
@@ -229,5 +247,15 @@ mod tests {
     fn rejections_keep_their_recorded_reasons() {
         assert_eq!(Rejection::Declined.telemetry_reason(), "denied");
         assert_eq!(Rejection::Expired.telemetry_reason(), "timed out");
+    }
+
+    /// A watch that ends the wait: nothing is left pending, and the outcome
+    /// is not an approval.
+    #[tokio::test]
+    async fn a_withdrawn_hold_runs_nothing_and_leaves_nothing_pending() {
+        let store = crate::in_memory();
+        let outcome = hold(&store, &pending("w1"), None, std::future::ready(()), || {}).await;
+        assert_eq!(outcome, HoldOutcome::Withdrawn);
+        assert!(store.get_pending("org", "ws", "w1").await.is_none());
     }
 }

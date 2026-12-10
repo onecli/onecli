@@ -28,7 +28,7 @@ describe("response passthrough", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/start"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     // The agent decides whether to follow. A gateway that followed would strip
@@ -56,7 +56,7 @@ describe("response passthrough", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/v1/models"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     // Hop-by-hop headers describe the upstream connection, not this one.
@@ -76,7 +76,7 @@ describe("response passthrough", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/v1/models"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       headers: {
         connection: "x-secret-hop",
         "x-secret-hop": "hop-only",
@@ -108,7 +108,7 @@ describe("response passthrough", () => {
 
       const res = await throughProxy(gw.origin, {
         url: upstream.url("/v1/models"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
 
       expect(res.status).toBe(200);
@@ -129,7 +129,7 @@ describe("response passthrough", () => {
 
     const res = await streamThroughProxy(gw.origin, {
       url: upstream.url("/v1/messages"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     expect(res.status).toBe(200);
@@ -151,7 +151,7 @@ describe("response passthrough", () => {
 /**
  * When an upstream rejects a request the gateway did NOT credential, it
  * replaces the bare 401/403 with guidance the agent can act on
- * (`forward.rs:683-790`). Nothing else in the suite covers this surface, and it
+ * (`forward.rs`). Nothing else in the suite covers this surface, and it
  * is the gateway's most agent-visible behavior after policy.
  */
 describe("credential guidance", () => {
@@ -165,13 +165,13 @@ describe("credential guidance", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/v1/models?limit=5"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     expect(res.status).toBe(401);
     expect(res.header("x-should-retry")).toBe("false");
     const body = res.json() as { error: string; secret_url: string };
-    expect(body.error).toBe("credential_not_found");
+    expect(body.error).toBe("no_service");
     // The link is the whole point of the response, and it is assembled from
     // APP_URL plus the workspace id — both of which a restructure can drop.
     expect(body.secret_url).toContain(GATEWAY_APP_URL);
@@ -181,7 +181,7 @@ describe("credential guidance", () => {
     const upstream = await cx.upstream();
     upstream.respond({ status: 401, body: '{"error":"upstream says no"}' });
     await cx.seed({
-      grantAll: true,
+      permitAll: true,
       secrets: [
         {
           hostPattern: "127.0.0.1",
@@ -194,7 +194,7 @@ describe("credential guidance", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/v1/models"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     // The negative control. A credential WAS injected, so the 401 is the
@@ -213,7 +213,7 @@ describe("credential guidance", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/v1/models"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     // A 400 is sniffed for auth wording before being rewritten. This one has
@@ -232,11 +232,11 @@ describe("credential guidance", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/v1/models"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     expect(res.status).toBe(400);
-    expect(res.json()).toMatchObject({ error: "credential_not_found" });
+    expect(res.json()).toMatchObject({ error: "no_service" });
     expect(res.header("x-should-retry")).toBe("false");
   });
 });

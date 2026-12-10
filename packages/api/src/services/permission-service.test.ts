@@ -4,15 +4,13 @@ import {
   getAppPermissionDefinitions,
   registerAppPermission,
 } from "../apps/app-permissions";
-import { defaultConnectionGrant } from "./grants-compile";
-import { connectionGrantToWrite } from "./grants-profile";
 import {
   appDefaultWrite,
-  itemPermissionsFrom,
+  servicePermissionsFrom,
   levelOfRule,
   summarize,
   toolClassesOf,
-  writeItemPermissionsInTx,
+  writeServicePermissionsInTx,
 } from "./permission-service";
 import type { PermissionRuleRow } from "./permission-service";
 
@@ -58,11 +56,14 @@ describe("levelOfRule", () => {
   });
 });
 
-describe("itemPermissionsFrom", () => {
-  it("reads null for an item with no rule (before the move), never a default", () => {
-    expect(itemPermissionsFrom(SECRET, [])).toEqual({ item: null, tools: [] });
-    const app = itemPermissionsFrom(GITHUB, []);
-    expect(app.item).toBeNull();
+describe("servicePermissionsFrom", () => {
+  it("reads null for a service with no rule (before the move), never a default", () => {
+    expect(servicePermissionsFrom(SECRET, [])).toEqual({
+      service: null,
+      tools: [],
+    });
+    const app = servicePermissionsFrom(GITHUB, []);
+    expect(app.service).toBeNull();
     expect(app.tools.length).toBeGreaterThan(0);
     expect(app.tools.every((t) => t.level === null)).toBe(true);
   });
@@ -73,8 +74,8 @@ describe("itemPermissionsFrom", () => {
       rule("allow", true, { secretId: "s1" }),
       rule("allow", false, { secretId: "s1" }),
     ];
-    expect(itemPermissionsFrom(SECRET, rules)).toEqual({
-      item: "ask",
+    expect(servicePermissionsFrom(SECRET, rules)).toEqual({
+      service: "ask",
       tools: [],
     });
   });
@@ -83,7 +84,7 @@ describe("itemPermissionsFrom", () => {
     const rules = [
       rule("block", false, { kind: "connection", appConnectionId: "s1" }),
     ];
-    expect(itemPermissionsFrom(SECRET, rules).item).toBeNull();
+    expect(servicePermissionsFrom(SECRET, rules).service).toBeNull();
   });
 
   it("gives every tool the app switch, then tool rules override it", () => {
@@ -95,8 +96,8 @@ describe("itemPermissionsFrom", () => {
       }),
       rule("allow", false, { kind: "connection", appConnectionId: "c1" }),
     ];
-    const perms = itemPermissionsFrom(GITHUB, rules);
-    expect(perms.item).toBe("allow");
+    const perms = servicePermissionsFrom(GITHUB, rules);
+    expect(perms.service).toBe("allow");
     const byTool = new Map(perms.tools.map((t) => [t.tool, t]));
     expect(byTool.get("get_repo")).toEqual({
       tool: "get_repo",
@@ -118,8 +119,8 @@ describe("itemPermissionsFrom", () => {
       }),
       rule("block", false, { kind: "connection", appConnectionId: "c1" }),
     ];
-    const perms = itemPermissionsFrom(GITHUB, rules);
-    expect(perms.item).toBe("never");
+    const perms = servicePermissionsFrom(GITHUB, rules);
+    expect(perms.service).toBe("never");
     expect(perms.tools.find((t) => t.tool === "get_repo")?.level).toBe("allow");
     expect(
       perms.tools
@@ -132,7 +133,7 @@ describe("itemPermissionsFrom", () => {
     const rules = [
       rule("block", false, { kind: "connection", appConnectionId: "c1" }),
     ];
-    const perms = itemPermissionsFrom(GITHUB, rules);
+    const perms = servicePermissionsFrom(GITHUB, rules);
     expect(perms.tools.every((t) => t.level === "never")).toBe(true);
   });
 
@@ -144,13 +145,13 @@ describe("itemPermissionsFrom", () => {
         appTools: ["gone_tool"],
       }),
     ];
-    const perms = itemPermissionsFrom(GITHUB, rules);
+    const perms = servicePermissionsFrom(GITHUB, rules);
     expect(perms.tools.some((t) => t.tool === "gone_tool")).toBe(false);
   });
 
   it("an app with no catalog has no tool rows", () => {
     expect(
-      itemPermissionsFrom(
+      servicePermissionsFrom(
         { table: "connection", id: "c1", provider: "no-such-app" },
         [],
       ).tools,
@@ -185,9 +186,9 @@ describe("appDefaultWrite", () => {
 
   it("allows every tool by name, reads and writes alike", () => {
     // A tool in both classes is listed once. Anything no tool describes
-    // falls to the item's level, also allow.
+    // falls to the service's level, also allow.
     expect(appDefaultWrite("default-probe")).toEqual({
-      item: "allow",
+      service: "allow",
       tools: [
         { tool: "look", level: "allow" },
         { tool: "both", level: "allow" },
@@ -201,15 +202,15 @@ describe("appDefaultWrite", () => {
     for (const { provider } of getAppPermissionDefinitions()) {
       const write = appDefaultWrite(provider);
       expect(
-        [write.item, ...write.tools.map((t) => t.level)],
+        [write.service, ...write.tools.map((t) => t.level)],
         provider,
       ).toEqual(write.tools.map(() => "allow").concat("allow"));
     }
   });
 
-  it("gives an app with no catalog the item's level alone", () => {
+  it("gives an app with no catalog the service's level alone", () => {
     expect(appDefaultWrite("no-such-app")).toEqual({
-      item: "allow",
+      service: "allow",
       tools: [],
     });
   });
@@ -223,43 +224,33 @@ describe("appDefaultWrite", () => {
     );
   });
 
-  it("names the same tools as the old default, for every catalog", () => {
-    // The old default (the connecting agent's grant,
-    // `attachDefaultConnectionGrant`) allowed the reads and held the
-    // writes. The new one allows everything, but must still name every
-    // tool the catalog lists so a later "ask" on one shows a card that
-    // names it.
+  it("names every tool of every catalog, and allows each", () => {
+    // The default allows everything, but must still name every tool the
+    // catalog lists so a later "ask" on one shows a card that names it.
     const catalogs = getAppPermissionDefinitions().filter(
       (def) => def.provider !== "default-probe",
     );
     expect(catalogs.length).toBeGreaterThan(50);
     for (const { provider } of catalogs) {
-      const old = connectionGrantToWrite(
-        provider,
-        defaultConnectionGrant(provider),
-        { stricterCatchAll: true },
-      );
       const now = appDefaultWrite(provider);
       const classes = toolClassesOf(provider);
       expect(
         now.tools.map((t) => t.tool),
         provider,
       ).toEqual([...classes.keys()]);
-      // Every read the old default allowed is still allowed.
-      for (const t of old.tools.filter((t) => t.level === "allow")) {
-        expect(now.tools.find((n) => n.tool === t.tool)?.level, provider).toBe(
-          "allow",
-        );
-      }
+      expect(
+        now.tools.every((t) => t.level === "allow"),
+        provider,
+      ).toBe(true);
     }
   });
 });
 
 describe("summarize", () => {
-  it("counts the tools per level and keeps the item's switch", () => {
+  it("counts the tools per level and keeps the service's switch", () => {
     expect(
       summarize({
-        item: "allow",
+        service: "allow",
         tools: [
           {
             tool: "a",
@@ -292,11 +283,11 @@ describe("summarize", () => {
           { tool: "e", name: "e", description: "", class: "read", level: null },
         ],
       }),
-    ).toEqual({ item: "allow", allow: 1, ask: 2, never: 1 });
+    ).toEqual({ service: "allow", allow: 1, ask: 2, never: 1 });
   });
 });
 
-describe("writeItemPermissionsInTx", () => {
+describe("writeServicePermissionsInTx", () => {
   const fakeTx = () => {
     const calls: { model: string; data: Record<string, unknown>[] }[] = [];
     const batch = (model: string) => ({
@@ -319,13 +310,13 @@ describe("writeItemPermissionsInTx", () => {
 
   it("writes every row in one insert per table", async () => {
     const { calls, tx } = fakeTx();
-    await writeItemPermissionsInTx(
+    await writeServicePermissionsInTx(
       tx,
       "org-1",
       "vault-1",
       GITHUB,
       {
-        item: "ask",
+        service: "ask",
         tools: [
           { tool: "a", level: "allow" },
           { tool: "b", level: "never" },
@@ -339,7 +330,7 @@ describe("writeItemPermissionsInTx", () => {
       ["target", 3],
     ]);
     const [rules, identities, targets] = calls.map((c) => c.data);
-    // Tool rows first, then the item's own switch, after the tail.
+    // Tool rows first, then the service's own switch, after the tail.
     expect(
       rules?.map((r) => [r.priority, r.action, r.requireApproval]),
     ).toEqual([
@@ -361,12 +352,12 @@ describe("writeItemPermissionsInTx", () => {
 
   it("writes nothing for an empty write", async () => {
     const { calls, tx } = fakeTx();
-    await writeItemPermissionsInTx(
+    await writeServicePermissionsInTx(
       tx,
       "org-1",
       "vault-1",
       SECRET,
-      { item: null, tools: [] },
+      { service: null, tools: [] },
       null,
     );
     expect(calls).toEqual([]);

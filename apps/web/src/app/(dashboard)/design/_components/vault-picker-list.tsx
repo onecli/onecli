@@ -14,15 +14,15 @@ import { cn } from "@onecli/ui/lib/utils";
 export interface VaultOption {
   id: string;
   name: string;
-  items: number;
+  services: number;
   private?: boolean;
 }
 
 export const SAMPLE_VAULTS: VaultOption[] = [
-  { id: "private", name: "Private", items: 4, private: true },
-  { id: "engineering", name: "Engineering", items: 12 },
-  { id: "staging", name: "Staging", items: 3 },
-  { id: "finance", name: "Finance", items: 7 },
+  { id: "private", name: "Private", services: 4, private: true },
+  { id: "engineering", name: "Engineering", services: 12 },
+  { id: "staging", name: "Staging", services: 3 },
+  { id: "finance", name: "Finance", services: 7 },
 ];
 
 export interface VaultPickerListProps {
@@ -61,7 +61,7 @@ export const VaultPickerList = ({
             </span>
             <span className="flex-1 truncate">{vault.name}</span>
             <span className="text-muted-foreground text-xs">
-              {vault.items} items
+              {vault.services} services
             </span>
             <Check
               className={cn(

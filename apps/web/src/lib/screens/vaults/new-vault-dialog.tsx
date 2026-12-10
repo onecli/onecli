@@ -74,8 +74,8 @@ export const NewVaultDialog = ({
         <DialogHeader>
           <DialogTitle>New vault</DialogTitle>
           <DialogDescription className="sr-only">
-            A vault holds the items your agents use. Only you can use it until
-            you share it.
+            A vault holds the services your agents use. Only you can use it
+            until you share it.
           </DialogDescription>
         </DialogHeader>
         <NameForm

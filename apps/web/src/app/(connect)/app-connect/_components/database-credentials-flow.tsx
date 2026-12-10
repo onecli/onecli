@@ -25,7 +25,7 @@ export const DatabaseCredentialsFlow = (props: CredentialsFlowProps) => {
   const [checkError, setCheckError] = useState<Error | null>(null);
   const scope: ConnectionTestScope = props.orgId
     ? { kind: "organization", organizationId: props.orgId }
-    : { kind: "workspace", workspaceId: props.workspaceId };
+    : { kind: "vault", vaultId: props.vaultId };
 
   const check = async (id: string) => {
     if (checkingRef.current) return;
@@ -71,7 +71,7 @@ export const DatabaseCredentialsFlow = (props: CredentialsFlowProps) => {
             const scopeId =
               scope.kind === "organization"
                 ? scope.organizationId
-                : scope.workspaceId;
+                : scope.vaultId;
             if (!scopeId?.trim())
               throw new Error("An explicit connection scope is required.");
           }}

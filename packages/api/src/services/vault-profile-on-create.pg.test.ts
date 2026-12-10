@@ -144,6 +144,12 @@ afterAll(async () => {
   await db.$disconnect();
 });
 
+/** The vault a bootstrap made. A bootstrap that made none fails the test. */
+const vaultIdOf = (made: { workspace: { id: string } | null }): string => {
+  if (!made.workspace) throw new Error("the bootstrap made no vault");
+  return made.workspace.id;
+};
+
 describe.skipIf(!PROOF_URL)(
   "every vault is created with its access profile",
   () => {
@@ -184,7 +190,7 @@ describe.skipIf(!PROOF_URL)(
         user.email,
       );
       expect(result.created).toBe(true);
-      await expectVaultHasProfile(result.workspace.id);
+      await expectVaultHasProfile(vaultIdOf(result));
     });
 
     it("ensureUserOrganization, the crashed-bootstrap repair", async () => {
@@ -197,27 +203,7 @@ describe.skipIf(!PROOF_URL)(
         user.email,
       );
       expect(result.organization.id).toBe(org);
-      await expectVaultHasProfile(result.workspace.id);
-    });
-
-    it("provisionMemberWithWorkspace, in one transaction as its callers run it", async () => {
-      const owner = await makeUser("owner");
-      const joiner = await makeUser("joiner");
-      const org = await makeOrg("join", owner.id, owner.email);
-      await db.$transaction((tx) =>
-        orgService.provisionMemberWithWorkspace(
-          org,
-          joiner.id,
-          joiner.email,
-          "member",
-          tx,
-        ),
-      );
-      const vault = await db.workspace.findFirstOrThrow({
-        where: { organizationId: org, createdByUserId: joiner.id },
-        select: { id: true },
-      });
-      await expectVaultHasProfile(vault.id);
+      await expectVaultHasProfile(vaultIdOf(result));
     });
 
     it("the gateway enforce fixture seed", async () => {
@@ -250,16 +236,16 @@ describe.skipIf(!PROOF_URL)(
     }
     const made: Made[] = [];
     let fail = false;
-    let hooks: typeof import("../providers/hooks/item-link-hooks");
+    let hooks: typeof import("../providers/hooks/service-link-hooks");
 
     beforeAll(async () => {
-      hooks = await import("../providers/hooks/item-link-hooks");
+      hooks = await import("../providers/hooks/service-link-hooks");
     });
 
     beforeEach(() => {
       made.length = 0;
       fail = false;
-      hooks.initItemLinkHooks({
+      hooks.initServiceLinkHooks({
         vaultMade: async (tx, { organizationId, vaultId }) => {
           const where = { id: vaultId, organizationId };
           made.push({
@@ -276,7 +262,7 @@ describe.skipIf(!PROOF_URL)(
       });
     });
 
-    afterEach(() => hooks.initItemLinkHooks(null));
+    afterEach(() => hooks.initServiceLinkHooks(null));
 
     /** Each path makes one vault for `user`. `org` is empty when the path
      * makes the organization too. */
@@ -317,20 +303,6 @@ describe.skipIf(!PROOF_URL)(
         needsOrg: true,
         ownerOfOrg: true,
         run: (user) => orgService.ensureUserOrganization(user.id, user.email),
-      },
-      {
-        name: "provisionMemberWithWorkspace",
-        needsOrg: true,
-        run: (user, org) =>
-          db.$transaction((tx) =>
-            orgService.provisionMemberWithWorkspace(
-              org,
-              user.id,
-              user.email,
-              "member",
-              tx,
-            ),
-          ),
       },
     ];
 
@@ -405,7 +377,7 @@ describe.skipIf(!PROOF_URL)(
     }
 
     it("with no build answer, nothing is asked and every path still works", async () => {
-      hooks.initItemLinkHooks(null);
+      hooks.initServiceLinkHooks(null);
       for (const path of paths) {
         const { user, org } = await arrange(path);
         await path.run(user, org);

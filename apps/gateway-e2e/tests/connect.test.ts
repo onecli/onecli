@@ -18,7 +18,7 @@ describe("CONNECT interception", () => {
       const res = await throughMitm(gw.origin, {
         authority: upstream.authority,
         path: "/v1/models",
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         caPath: gw.caPath,
       });
 
@@ -30,7 +30,7 @@ describe("CONNECT interception", () => {
   scenario("injects a credential inside the tunnel", async (cx) => {
     const upstream = await cx.upstreamTls();
     await cx.seed({
-      grantAll: true,
+      permitAll: true,
       secrets: [
         { hostPattern: "127.0.0.1", headerName: "x-test-key", value: SECRET },
       ],
@@ -40,7 +40,7 @@ describe("CONNECT interception", () => {
     await throughMitm(gw.origin, {
       authority: upstream.authority,
       path: "/v1/models",
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       caPath: gw.caPath,
     });
 
@@ -64,7 +64,7 @@ describe("CONNECT interception", () => {
     const res = await throughMitm(gw.origin, {
       authority: upstream.authority,
       path: "/blocked/thing",
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       caPath: gw.caPath,
     });
 

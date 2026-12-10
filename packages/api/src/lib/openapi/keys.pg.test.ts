@@ -360,6 +360,38 @@ describe.skipIf(!PROOF_URL)("managing keys (real PostgreSQL)", () => {
     expect(list.status).toBe(403);
   });
 
+  it("only an approve key reads access requests", async () => {
+    const manager = await created(
+      await makeKey({ name: "manage", permissions: ["manage"] }),
+    );
+    for (const path of ["/v2/access-requests", "/v2/access-requests/any"]) {
+      const res = await app.request(path, {
+        headers: keyHeaders(manager.key),
+      });
+      expect(res.status, path).toBe(403);
+    }
+    const answer = await app.request("/v2/access-requests/any", {
+      method: "PATCH",
+      headers: keyHeaders(manager.key),
+      body: JSON.stringify({ decision: "allow" }),
+    });
+    expect(answer.status).toBe(403);
+    const approver = await created(
+      await makeKey({ name: "answers", permissions: ["approve"] }),
+    );
+    // The approve key is let in: the list answers, and an id nobody has is
+    // not found (not refused).
+    for (const [path, status] of [
+      ["/v2/access-requests", 200],
+      ["/v2/access-requests/any", 404],
+    ] as const) {
+      const res = await app.request(path, {
+        headers: keyHeaders(approver.key),
+      });
+      expect(res.status, path).toBe(status);
+    }
+  });
+
   it("an old oc_ key, stored as its hash, keeps its one workspace", async () => {
     await seedOldKey({
       key: OLD_WS_KEY,

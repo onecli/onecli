@@ -5,6 +5,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // `private/services/default-workspace.pg.test.ts`.
 const state = vi.hoisted(() => ({
   created: null as { id: string; organizationId: string } | null,
+  /** The first organization the person is an active member of. */
+  firstOrganization: null as string | null,
   role: null as string | null,
   oldestVisible: null as { id: string; organizationId: string } | null,
   usable: new Set<string>(),
@@ -24,6 +26,7 @@ vi.mock("@onecli/db", () => ({
 }));
 vi.mock("./organization-service", () => ({
   findUserDefaultWorkspace: async () => state.created,
+  findUserFirstOrganizationId: async () => state.firstOrganization,
 }));
 vi.mock("./authorization-service", () => ({
   visibleWorkspacesWhere: (
@@ -47,6 +50,7 @@ const OTHER = { id: "ws-other", organizationId: "org-1" };
 
 beforeEach(() => {
   state.created = null;
+  state.firstOrganization = null;
   state.role = null;
   state.oldestVisible = null;
   state.usable = new Set();
@@ -63,13 +67,36 @@ describe("findUsableDefaultWorkspace", () => {
     expect(state.workspaceReads).toEqual([]);
   });
 
-  it("answers none for a person who created no workspace, and looks no further", async () => {
+  it("answers none for a person in no organization, and looks no further", async () => {
     state.role = "member";
     state.oldestVisible = OTHER;
     state.usable.add(OTHER.id);
     expect(await findUsableDefaultWorkspace("u1")).toBeNull();
     expect(state.checks).toEqual([]);
     expect(state.workspaceReads).toEqual([]);
+  });
+
+  it("a person who joined and created no workspace starts on the oldest one shared with them", async () => {
+    state.firstOrganization = "org-1";
+    state.role = "member";
+    state.oldestVisible = OTHER;
+    state.usable.add(OTHER.id);
+    expect(await findUsableDefaultWorkspace("u1")).toEqual(OTHER);
+    expect(state.checks).toEqual([OTHER.id]);
+    expect(state.workspaceReads).toEqual([
+      {
+        where: { visibleTo: "u1", organizationId: "org-1", role: "member" },
+        select: { id: true, organizationId: true },
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+      },
+    ]);
+  });
+
+  it("a person who joined and has nothing shared with them gets none", async () => {
+    state.firstOrganization = "org-1";
+    state.role = "member";
+    expect(await findUsableDefaultWorkspace("u1")).toBeNull();
+    expect(state.checks).toEqual([]);
   });
 
   it("falls back to the oldest workspace the person can use, read through the visible-workspaces filter", async () => {

@@ -2,9 +2,14 @@ import { describe, expect } from "vitest";
 import { hashPassword } from "better-auth/crypto";
 import { createOnpremAuth } from "@onecli/api/lib/better-auth";
 
-import { PERSON_SESSION, recordFetch, startApiApp } from "../src/api.js";
+import {
+  DOOR_SECRET,
+  SIGNED_IN_PERSON,
+  recordFetch,
+  startApiApp,
+} from "../src/api.js";
 import { E2E_PEPPER, newToken, storedHash } from "../src/credentials.js";
-import { addSecret, grantSecret } from "../src/fixtures.js";
+import { addSecret, permitSecret } from "../src/fixtures.js";
 import type { GatewayHandle } from "../src/gateway.js";
 import { secretOwner } from "../src/owners.js";
 import { throughProxy } from "../src/proxy.js";
@@ -14,7 +19,7 @@ import { scenario, type Cx } from "../src/scenario.js";
  * The gateway's door for the api (`POST /internal/cache/invalidate`), through
  * the real binary, and the api's writes that use it.
  *
- * - Only the shared secret opens the door. A key, a session, an agent token,
+ * - Only the shared secret opens the door. A key, a signed-in person, a session token,
  *   or the secret in the wrong place does not, and a refused call flushes
  *   nothing.
  * - A flush by workspace and a flush by organization really flush: the next
@@ -29,9 +34,6 @@ import { scenario, type Cx } from "../src/scenario.js";
  * Hermetic: the upstream is a local stub.
  */
 
-// Built here, 40 characters (the gateway's floor is 32), so no key-shaped
-// literal sits in the file.
-const INTERNAL_SECRET = "e2e-door".repeat(5);
 const BETTER_AUTH_SECRET = "e2e-better-auth-secret-e2e-better-auth-secret";
 const PASSWORD = "correct horse battery staple";
 const DOOR = "/internal/cache/invalidate";
@@ -43,20 +45,20 @@ interface WorldOptions {
 }
 
 const WITH_DOOR: WorldOptions = {
-  env: { GATEWAY_INTERNAL_SECRET: INTERNAL_SECRET },
+  env: { GATEWAY_INTERNAL_SECRET: DOOR_SECRET },
 };
 
 /** The three things a caller with no secret of its own can put in the header. */
 const NO_SECRET_HEADERS: readonly Record<string, string>[] = [
   {},
   { "x-gateway-secret": "" },
-  { "x-gateway-secret": INTERNAL_SECRET },
+  { "x-gateway-secret": DOOR_SECRET },
 ];
 
 const door = (
   origin: string,
   body: unknown,
-  headers: Record<string, string> = { "x-gateway-secret": INTERNAL_SECRET },
+  headers: Record<string, string> = { "x-gateway-secret": DOOR_SECRET },
 ) =>
   fetch(`${origin}${DOOR}`, {
     method: "POST",
@@ -74,20 +76,20 @@ const world = async (cx: Cx, options: WorldOptions = WITH_DOOR) => {
     headerName: "x-test-key",
     value: "value-0",
   });
-  await grantSecret(cx.db.prisma, cx.ids);
+  await permitSecret(cx.db.prisma, cx.ids);
   const gw = await cx.startGateway(options);
   const handed = async (): Promise<string | undefined> => {
     const before = upstream.requests().length;
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/v1/models"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
     expect(res.status).toBe(200);
     return (await upstream.waitForRequests(before + 1))[before]?.header(
       "x-test-key",
     );
   };
-  return { gw, handed, secretId: `${cx.ids.workspace}-sec-late` };
+  return { gw, handed, secretId: `${cx.ids.vault}-sec-late` };
 };
 
 /** Change the secret's value behind the gateway's back (no flush). */
@@ -137,7 +139,7 @@ describe("the gateway's door for the api", () => {
   scenario("only the shared secret opens it", async (cx) => {
     const { gw, handed, secretId } = await world(cx, {
       env: {
-        GATEWAY_INTERNAL_SECRET: INTERNAL_SECRET,
+        GATEWAY_INTERNAL_SECRET: DOOR_SECRET,
         BETTER_AUTH_SECRET,
       },
     });
@@ -150,24 +152,24 @@ describe("the gateway's door for the api", () => {
     const me = await fetch(`${gw.origin}/me`, { headers: { cookie } });
     expect(me.status).toBe(200);
 
-    const body = { workspaceIds: [cx.ids.workspace] };
+    const body = { workspaceIds: [cx.ids.vault] };
     const refused: Record<string, Record<string, string>> = {
       "no credential": {},
-      "a wrong secret": { "x-gateway-secret": `${INTERNAL_SECRET}x` },
+      "a wrong secret": { "x-gateway-secret": `${DOOR_SECRET}x` },
       "a prefix of the secret": {
-        "x-gateway-secret": INTERNAL_SECRET.slice(0, -1),
+        "x-gateway-secret": DOOR_SECRET.slice(0, -1),
       },
       "an empty secret": { "x-gateway-secret": "" },
-      "the secret as a bearer": { authorization: `Bearer ${INTERNAL_SECRET}` },
+      "the secret as a bearer": { authorization: `Bearer ${DOOR_SECRET}` },
       "a workspace key": { authorization: `Bearer ${cx.ids.apiKey}` },
       "an organization key": { authorization: `Bearer ${cx.ids.orgApiKey}` },
-      "an agent token": { authorization: `Bearer ${cx.ids.agentToken}` },
-      "a session": { cookie, "x-workspace-id": cx.ids.workspace },
+      "a session token": { authorization: `Bearer ${cx.ids.sessionToken}` },
+      "a signed-in person": { cookie, "x-workspace-id": cx.ids.vault },
     };
     for (const [who, headers] of Object.entries(refused)) {
       const res = await door(gw.origin, body, headers);
       expect(res.status, who).toBe(401);
-      expect(await res.text(), who).not.toContain(INTERNAL_SECRET);
+      expect(await res.text(), who).not.toContain(DOOR_SECRET);
     }
     // Nothing was flushed by any refused call.
     expect(await handed()).toBe("value-0");
@@ -175,7 +177,7 @@ describe("the gateway's door for the api", () => {
     // The refusals are logged, and no log line holds the secret or a key.
     const logs = gw.logs();
     expect(logs).toContain("internal auth: refused");
-    expect(logs).not.toContain(INTERNAL_SECRET);
+    expect(logs).not.toContain(DOOR_SECRET);
     expect(logs).not.toContain(cx.ids.apiKey);
     expect(logs).not.toContain(cx.ids.orgApiKey);
 
@@ -190,7 +192,7 @@ describe("the gateway's door for the api", () => {
     const { gw, handed, secretId } = await world(cx, { env: {} });
     expect(await handed()).toBe("value-0");
     await rewrite(cx, secretId, "value-1");
-    const body = { workspaceIds: [cx.ids.workspace] };
+    const body = { workspaceIds: [cx.ids.vault] };
     for (const headers of NO_SECRET_HEADERS) {
       expect((await door(gw.origin, body, headers)).status).toBe(401);
     }
@@ -252,12 +254,12 @@ describe("the gateway's door for the api", () => {
       "nothing named": {},
       "an empty list": { workspaceIds: [] },
       "both scopes": {
-        workspaceIds: [cx.ids.workspace],
+        workspaceIds: [cx.ids.vault],
         organizationId: cx.ids.org,
       },
-      "a misnamed field": { workspaceId: cx.ids.workspace },
-      "an extra field": { workspaceIds: [cx.ids.workspace], all: true },
-      "a blank id": { workspaceIds: [cx.ids.workspace, " "] },
+      "a misnamed field": { workspaceId: cx.ids.vault },
+      "an extra field": { workspaceIds: [cx.ids.vault], all: true },
+      "a blank id": { workspaceIds: [cx.ids.vault, " "] },
       "a blank organization": { organizationId: "" },
       "an id too long": { workspaceIds: ["w".repeat(201)] },
       "too many ids": {
@@ -294,7 +296,7 @@ describe("the gateway's door for the api", () => {
     expect(await handed()).toBe("value-0");
 
     // Another workspace, and one that does not exist: not this one.
-    const other = `${cx.ids.workspace}-other`;
+    const other = `${cx.ids.vault}-other`;
     await cx.db.prisma.workspace.create({
       data: { id: other, name: other, organizationId: cx.ids.org },
     });
@@ -302,7 +304,7 @@ describe("the gateway's door for the api", () => {
     expect(await miss.json()).toEqual({ invalidated: 1 });
     expect(await handed()).toBe("value-0");
 
-    const hit = await door(gw.origin, { workspaceIds: [cx.ids.workspace] });
+    const hit = await door(gw.origin, { workspaceIds: [cx.ids.vault] });
     expect(hit.status).toBe(200);
     expect(await hit.json()).toEqual({ invalidated: 1 });
     expect(await handed()).toBe("value-1");
@@ -310,7 +312,7 @@ describe("the gateway's door for the api", () => {
 
   scenario("flushes every workspace of an organization", async (cx) => {
     const { gw, handed, secretId } = await world(cx);
-    const other = `${cx.ids.workspace}-other`;
+    const other = `${cx.ids.vault}-other`;
     await cx.db.prisma.workspace.create({
       data: { id: other, name: other, organizationId: cx.ids.org },
     });
@@ -383,7 +385,7 @@ describe("a write through the api flushes the gateway at once", () => {
       const managing = newToken("oc_key_");
       await cx.db.prisma.managingKey.create({
         data: {
-          id: `${cx.ids.workspace}-mk`,
+          id: `${cx.ids.vault}-mk`,
           organizationId: cx.ids.org,
           userId: cx.ids.user,
           tokenId: managing.tokenId,
@@ -394,14 +396,14 @@ describe("a write through the api flushes the gateway at once", () => {
         },
       });
 
-      const api = await realApi(cx, gw, INTERNAL_SECRET);
+      const api = await realApi(cx, gw, DOOR_SECRET);
       try {
         const scope = {
-          "x-workspace-id": cx.ids.workspace,
+          "x-workspace-id": cx.ids.vault,
           "x-organization-id": cx.ids.org,
         };
         const callers: Record<string, Record<string, string>> = {
-          "a session": { authorization: PERSON_SESSION, ...scope },
+          "a signed-in person": { authorization: SIGNED_IN_PERSON, ...scope },
           "a workspace key": { authorization: `Bearer ${cx.ids.apiKey}` },
           "an organization key": {
             authorization: `Bearer ${cx.ids.orgApiKey}`,
@@ -446,7 +448,7 @@ describe("a write through the api flushes the gateway at once", () => {
         // any of them, and neither is the vault's stored key.
         expect(api.outgoing).toHaveLength(4);
         const callerOnly = [
-          PERSON_SESSION,
+          SIGNED_IN_PERSON,
           cx.ids.orgApiKey,
           managing.token,
           managing.secret,
@@ -461,7 +463,7 @@ describe("a write through the api flushes the gateway at once", () => {
             "content-type",
             "x-gateway-secret",
           ]);
-          expect(call.headers["x-gateway-secret"]).toBe(INTERNAL_SECRET);
+          expect(call.headers["x-gateway-secret"]).toBe(DOOR_SECRET);
           const whole = JSON.stringify(call);
           for (const value of [...callerOnly, cx.ids.apiKey]) {
             expect(whole).not.toContain(value);
@@ -482,7 +484,7 @@ describe("a write through the api flushes the gateway at once", () => {
         expect(
           flushes.filter((l) => l.includes('"auth_method":"api_key:')),
         ).toHaveLength(0);
-        for (const value of [...callerOnly, cx.ids.apiKey, INTERNAL_SECRET]) {
+        for (const value of [...callerOnly, cx.ids.apiKey, DOOR_SECRET]) {
           expect(logs).not.toContain(value);
         }
       } finally {
@@ -503,8 +505,8 @@ describe("a write through the api flushes the gateway at once", () => {
           method: "PATCH",
           headers: {
             "content-type": "application/json",
-            authorization: PERSON_SESSION,
-            "x-workspace-id": cx.ids.workspace,
+            authorization: SIGNED_IN_PERSON,
+            "x-workspace-id": cx.ids.vault,
             "x-organization-id": cx.ids.org,
           },
           body: JSON.stringify({ value: "value-1" }),
@@ -521,7 +523,7 @@ describe("a write through the api flushes the gateway at once", () => {
           "x-gateway-secret",
         ]);
         const sent = JSON.stringify(api.outgoing);
-        expect(sent).not.toContain(PERSON_SESSION);
+        expect(sent).not.toContain(SIGNED_IN_PERSON);
         expect(sent).not.toContain(cx.ids.apiKey);
 
         // Nothing was flushed: the gateway refused the call, and the agent
@@ -539,7 +541,7 @@ describe("a write through the api flushes the gateway at once", () => {
         // with the gateway's own secret, and the agent is handed the new
         // value. Only the flush was missing.
         const flushed = await door(gw.origin, {
-          workspaceIds: [cx.ids.workspace],
+          workspaceIds: [cx.ids.vault],
         });
         expect(flushed.status).toBe(200);
         expect(await flushed.json()).toEqual({ invalidated: 1 });
@@ -554,7 +556,7 @@ describe("a write through the api flushes the gateway at once", () => {
     "a value replaced through /v2 is the one the agent's very next request carries",
     async (cx) => {
       const { gw, handed, secretId } = await world(cx);
-      const api = await realApi(cx, gw, INTERNAL_SECRET);
+      const api = await realApi(cx, gw, DOOR_SECRET);
       try {
         expect(await handed()).toBe("value-0");
         const { currentVersion } = await cx.db.prisma.secret.findUniqueOrThrow({
@@ -562,11 +564,11 @@ describe("a write through the api flushes the gateway at once", () => {
           select: { currentVersion: true },
         });
         const sent = api.outgoing.length;
-        const res = await api.app.request(`/v2/items/${secretId}/value`, {
+        const res = await api.app.request(`/v2/services/${secretId}/value`, {
           method: "PUT",
           headers: {
             "content-type": "application/json",
-            authorization: PERSON_SESSION,
+            authorization: SIGNED_IN_PERSON,
             "x-organization-id": cx.ids.org,
             "if-match": `"${String(currentVersion)}"`,
           },
@@ -585,7 +587,7 @@ describe("a write through the api flushes the gateway at once", () => {
         ]);
         expect(calls.map((c) => c.body).sort()).toEqual(
           [
-            JSON.stringify({ workspaceIds: [cx.ids.workspace] }),
+            JSON.stringify({ workspaceIds: [cx.ids.vault] }),
             JSON.stringify({ organizationId: cx.ids.org }),
           ].sort(),
         );

@@ -11,16 +11,15 @@ import {
 import { appById, useApps } from "@/hooks/use-apps";
 import type { ActivityRow } from "@/lib/api/v2-activity";
 import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
-import { connectedAgentPath, vaultPath } from "@/lib/navigation";
+import { sessionPath } from "@/lib/navigation";
 import { ActivityDetailDialog } from "./activity-detail-dialog";
 import { ActivityTableHeader } from "./activity-table-header";
 import { ActivityTableSkeleton } from "./activity-table-skeleton";
 import {
-  agentWords,
+  sessionWords,
   bareHost,
   providerWords,
   requestWords,
-  shortId,
   steppedIn,
 } from "./activity-words";
 import { MethodBadge } from "./method-badge";
@@ -35,12 +34,8 @@ export interface ActivityTableProps {
   rows: ActivityRow[] | undefined;
   /** The rows are the last answer's, and a new one is loading. */
   stale?: boolean;
-  /** Vault names by id. A vault not in it shows its short id. */
-  vaultNames: ReadonlyMap<string, string>;
-  /** False on a vault's own tab, where every row is that vault's. */
-  showVault?: boolean;
   /** False on an agent's own tab, where every row is that agent's. */
-  showAgent?: boolean;
+  showSession?: boolean;
 }
 
 /** The button in each row that opens its details. */
@@ -55,7 +50,7 @@ const opensDetails = (event: React.MouseEvent): boolean =>
 
 /**
  * The request log, as the old one read: Time ("2h ago", the exact time on
- * hover), Agent, Method (an outlined mono badge), Endpoint (host, then path
+ * hover), Session, Method (an outlined mono badge), Endpoint (host, then path
  * in mono), Provider (the app's icon and name), Status (the HTTP number,
  * with the outcome when the gateway blocked, held or rate limited the
  * request) and Latency. A row opens its details: the endpoint is the
@@ -66,9 +61,7 @@ export const ActivityTable = ({
   orgId,
   rows,
   stale = false,
-  vaultNames,
-  showVault = true,
-  showAgent = true,
+  showSession = true,
 }: ActivityTableProps) => {
   const apps = useApps();
   // The request whose details are shown. It stays when they close, so the
@@ -94,7 +87,7 @@ export const ActivityTable = ({
   if (rows === undefined)
     return (
       <div aria-busy="true">
-        <ActivityTableSkeleton showVault={showVault} showAgent={showAgent} />
+        <ActivityTableSkeleton showSession={showSession} />
         <span className="sr-only">Loading requests</span>
       </div>
     );
@@ -105,7 +98,7 @@ export const ActivityTable = ({
       aria-busy={stale}
     >
       <Table>
-        <ActivityTableHeader showVault={showVault} showAgent={showAgent} />
+        <ActivityTableHeader showSession={showSession} />
         <TableBody>
           {rows.map((row) => {
             const host = bareHost(row.host);
@@ -124,34 +117,24 @@ export const ActivityTable = ({
                 <TableCell className="whitespace-nowrap">
                   <TimeCell iso={row.createdAt} />
                 </TableCell>
-                {showAgent ? (
+                {showSession ? (
                   <TableCell className="max-w-36 truncate text-sm">
-                    {row.agentName === null ? (
+                    {row.sessionName === null ? (
                       <span
                         className="text-muted-foreground font-mono text-xs"
-                        title={agentWords(row)}
+                        title={sessionWords(row)}
                       >
-                        {agentWords(row)}
+                        {sessionWords(row)}
                       </span>
                     ) : (
                       <Link
-                        href={connectedAgentPath(orgId, row.agentId)}
+                        href={sessionPath(orgId, row.vaultId, row.sessionId)}
                         className={TEXT_LINK_CLASS}
-                        title={row.agentName}
+                        title={row.sessionName}
                       >
-                        {row.agentName}
+                        {row.sessionName}
                       </Link>
                     )}
-                  </TableCell>
-                ) : null}
-                {showVault ? (
-                  <TableCell className="hidden max-w-28 truncate text-sm xl:table-cell">
-                    <Link
-                      href={vaultPath(orgId, row.vaultId, "activity")}
-                      className={TEXT_LINK_CLASS}
-                    >
-                      {vaultNames.get(row.vaultId) ?? shortId(row.vaultId)}
-                    </Link>
                   </TableCell>
                 ) : null}
                 <TableCell>
@@ -216,11 +199,7 @@ export const ActivityTable = ({
           setDetails((shown) => (shown ? { ...shown, open } : null))
         }
         onCloseAutoFocus={returnFocus}
-        vaultName={
-          details ? (vaultNames.get(details.row.vaultId) ?? null) : null
-        }
-        showVault={showVault}
-        showAgent={showAgent}
+        showSession={showSession}
       />
     </div>
   );

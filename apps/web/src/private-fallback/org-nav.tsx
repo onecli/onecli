@@ -1,11 +1,11 @@
 // `@private/org-nav` resolves here when this build has no `src/private`
-// folder (tsconfig `paths`). A self-hosted dashboard has no Organization
-// section (Team and the plan's row): it is not drawn at all, no heading and no hole.
-export interface OrgNavSectionProps {
+// folder (tsconfig `paths`). A self-hosted dashboard adds no row of its
+// own: the Organization section holds Usage alone.
+export interface OrgNavRowsProps {
   orgId: string;
 }
 
-export const OrgNavSection = (props: OrgNavSectionProps): null => {
+export const OrgNavRows = (props: OrgNavRowsProps): null => {
   void props;
   return null;
 };

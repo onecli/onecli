@@ -3,7 +3,7 @@ import { describe, expect } from "vitest";
 
 import { throughProxy } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
-import { SESSION_SECRET, addSignedInPerson } from "../src/session.js";
+import { SIGN_IN_SECRET, addSignedInPerson } from "../src/person.js";
 
 // ── The public build ───────────────────────────────────────────────────────
 //
@@ -39,7 +39,7 @@ const METERED_WORLD = {
       value: METERED_SECRET,
     },
   ],
-  grantAll: true,
+  permitAll: true,
 };
 
 const TIERED_SECRETS = {
@@ -56,17 +56,17 @@ const TIERED_SECRETS = {
       value: WORKSPACE_SECRET,
     },
   ],
-  grantAll: true,
+  permitAll: true,
 };
 
 // An org-scoped connection whose resolution is observable WITHOUT a socket:
 // the block rule stops the forward after connect-resolution, and the policy
-// 403 advertises the resolved account choices via `x-onecli-connections`
+// 403 advertises the resolved account choices via `x-onecli-services`
 // (the app-connections suite pins that contract).
 const GMAIL_HOST = "gmail.googleapis.com";
 
 const ORG_CONNECTION_WORLD = {
-  grantAll: true,
+  permitAll: true,
   appConnections: [{ provider: "gmail", scope: "organization" as const }],
   rules: [
     {
@@ -134,11 +134,11 @@ const ACCESS_LIMIT_WORLD = {
       resources: { repositories: ["acme/api"] },
     },
     {
-      name: "grant: agent → connection",
+      name: "permission: connection",
       action: "allow" as const,
-      source: "grant" as const,
+      source: "permission" as const,
       priority: 90,
-      identities: ["agent" as const],
+      identities: ["vault" as const],
       targets: [{ kind: "connection" as const, connectionIndex: 0 }],
       resources: { repositories: ["acme/secrets"] },
     },
@@ -160,7 +160,7 @@ const ORG_FLOOR_WORLD = {
       value: WORKSPACE_SECRET,
     },
   ],
-  grantAll: true,
+  permitAll: true,
   rules: [
     {
       name: "org-floor-block",
@@ -181,7 +181,7 @@ describe("public self-host build (default edition)", () => {
 
       const res = await throughProxy(gw.origin, {
         url: upstream.url("/v1/models"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
 
       expect(res.status).toBe(200);
@@ -201,7 +201,7 @@ describe("public self-host build (default edition)", () => {
 
       const res = await throughProxy(gw.origin, {
         url: `http://${GMAIL_HOST}/gmail/v1/users/me`,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
 
       // The block rule stops the request before any socket opens, and the
@@ -210,7 +210,7 @@ describe("public self-host build (default edition)", () => {
       expect(res.status).toBe(403);
       expect(res.json()).toMatchObject({ error: "blocked_by_policy" });
       const advertised = JSON.parse(
-        res.header("x-onecli-connections") ?? "[]",
+        res.header("x-onecli-services") ?? "[]",
       ) as Array<{ id: string }>;
       expect(advertised.map((c) => c.id)).toEqual([]);
     },
@@ -225,7 +225,7 @@ describe("public self-host build (default edition)", () => {
 
       const res = await throughProxy(gw.origin, {
         url: upstream.url("/anything"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
 
       // The private lane (private/private-build.test.ts) proves this same world
@@ -247,7 +247,7 @@ describe("public self-host build (default edition)", () => {
 
       const res = await throughProxy(gw.origin, {
         url: upstream.url("/anything"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
 
       // The user's only grant is membership in a granted group: group
@@ -267,7 +267,7 @@ describe("public self-host build (default edition)", () => {
 
       const res = await throughProxy(gw.origin, {
         url: upstream.url("/anything"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
 
       // The over-removal guard: individual-user targeting is FREE, so the
@@ -285,7 +285,7 @@ describe("public self-host build (default edition)", () => {
     "a restricted availability posture is ignored: policy still decides",
     async (cx) => {
       await cx.seed({
-        reachableApps: "granted",
+        reachableApps: "restricted",
         rules: [
           {
             name: "block-gmail",
@@ -298,7 +298,7 @@ describe("public self-host build (default edition)", () => {
 
       const res = await throughProxy(gw.origin, {
         url: "https://gmail.googleapis.com/gmail/v1/users/me/profile",
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
 
       // The private lane answers `app_unavailable` here (availability wins
@@ -326,7 +326,7 @@ describe("public self-host build (default edition)", () => {
 
       const res = await throughProxy(gw.origin, {
         url: `http://${GITHUB_HOST}/repos/acme/api`,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
 
       // Not the scope refusal but the ordinary policy block: the request
@@ -352,7 +352,7 @@ describe("public self-host build (default edition)", () => {
 
       const res = await throughProxy(gw.origin, {
         url: "http://127.0.0.1/anything",
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
 
       expect(res.status).toBe(403);
@@ -408,7 +408,7 @@ describe("public self-host build (default edition)", () => {
 
       const auth = createOnpremAuth({
         prisma: cx.db.prisma,
-        secret: SESSION_SECRET,
+        secret: SIGN_IN_SECRET,
         baseURL: "http://127.0.0.1:10256",
       });
       const email = `${cx.ids.nonce}-second@e2e.invalid`;
@@ -439,7 +439,7 @@ describe("public self-host build (default edition)", () => {
           Array.from({ length: CALL_BATCH }, (_, i) =>
             throughProxy(gw.origin, {
               url: upstream.url(`/v1/calls/${String(sent + i)}`),
-              token: cx.ids.agentToken,
+              token: cx.ids.sessionToken,
             }),
           ),
         );

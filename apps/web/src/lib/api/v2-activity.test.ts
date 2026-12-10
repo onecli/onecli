@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { everyCallInSpec } from "./spec-for-tests";
 
 const apiFetch = vi.hoisted(() =>
   vi.fn<(path: string, init?: RequestInit) => Promise<Response>>(),
@@ -15,13 +16,15 @@ const json = (body: unknown, status = 200) =>
 const urlOf = (n = 0) => new URL(apiFetch.mock.calls[n]?.[0] ?? "", "http://x");
 
 afterEach(() => {
+  // Every call a case made is one the spec has, under the spec's names.
+  everyCallInSpec(apiFetch.mock.calls);
   apiFetch.mockReset();
 });
 
 describe("/v2/activity client", () => {
   it("asks for the first page with the API's page size and no empty filter", async () => {
     apiFetch.mockResolvedValue(json({ data: [], nextCursor: null }));
-    await activity.list({ vault: "", agent: null });
+    await activity.list({ vault: "", session: null });
     expect(apiFetch.mock.calls[0]?.[0]).toBe("/v2/activity?limit=50");
     expect(apiFetch.mock.calls[0]?.[1]?.method).toBe("GET");
   });
@@ -31,7 +34,7 @@ describe("/v2/activity client", () => {
     const page = await activity.list(
       {
         vault: "v 1&x",
-        agent: "a1",
+        session: "sess-1",
         result: "rate_limited",
         from: "2026-11-20T00:00:00.000Z",
         to: "2026-11-26T00:00:00+02:00",
@@ -43,7 +46,7 @@ describe("/v2/activity client", () => {
     expect(url.pathname).toBe("/v2/activity");
     expect(Object.fromEntries(url.searchParams)).toEqual({
       vault: "v 1&x",
-      agent: "a1",
+      session: "sess-1",
       result: "rate_limited",
       from: "2026-11-20T00:00:00.000Z",
       to: "2026-11-26T00:00:00+02:00",
@@ -70,31 +73,44 @@ describe("/v2/usage client", () => {
     expect(apiFetch.mock.calls[0]?.[0]).toBe("/v2/usage?days=4");
   });
 
-  it("sends the vault and the agent", async () => {
+  it("sends the vault and the session", async () => {
     apiFetch.mockResolvedValue(json({}));
-    await usage.summary(30, { vault: "v1", agent: "a/1" });
+    await usage.summary(30, { vault: "v1", session: "a/1" });
     expect(Object.fromEntries(urlOf().searchParams)).toEqual({
       days: "30",
       vault: "v1",
-      agent: "a/1",
+      session: "a/1",
     });
   });
 
-  it("reads names from the first page of vaults and agents, ids and names only", async () => {
+  it("reads names from the first page of vaults and sessions, ids and names only", async () => {
     apiFetch.mockResolvedValueOnce(
       json({
-        data: [{ id: "v1", name: "Prod", itemCount: 3 }],
+        data: [{ id: "v1", name: "Prod", serviceCount: 3 }],
         nextCursor: "more",
       }),
     );
     apiFetch.mockResolvedValueOnce(
-      json({ data: [{ id: "a1", name: "Bot", runtime: "docker" }] }),
+      json({ data: [{ id: "sess-1", name: "Bot", runtime: "docker" }] }),
     );
     expect(await usage.vaultNames()).toEqual([{ id: "v1", name: "Prod" }]);
-    expect(await usage.agentNames()).toEqual([{ id: "a1", name: "Bot" }]);
+    expect(await usage.sessionNames()).toEqual([{ id: "sess-1", name: "Bot" }]);
     expect(apiFetch.mock.calls.map(([path]) => path)).toEqual([
       "/v2/vaults?limit=100",
-      "/v2/agents?limit=100",
+      "/v2/agent-sessions?limit=100",
     ]);
+  });
+
+  it("reads one vault's sessions when the page is about a vault", async () => {
+    apiFetch.mockResolvedValueOnce(
+      json({ data: [{ id: "sess-1", name: "Bot" }] }),
+    );
+    expect(await usage.sessionNames("v 1")).toEqual([
+      { id: "sess-1", name: "Bot" },
+    ]);
+    const [path] = apiFetch.mock.calls[0] ?? [];
+    const query = new URL(String(path), "http://api.test").searchParams;
+    expect(query.get("vault")).toBe("v 1");
+    expect(query.get("limit")).toBe("100");
   });
 });

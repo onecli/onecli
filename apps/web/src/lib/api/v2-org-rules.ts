@@ -5,15 +5,7 @@ import type {
   updateOrgRuleBodySchema,
 } from "@onecli/api/lib/openapi/org-rules";
 import type { QueryKeys } from "./keys";
-import {
-  v2Delete,
-  v2Get,
-  v2Page,
-  v2Patch,
-  v2Post,
-  type V2Page,
-} from "./v2-client";
-import { NAMES_PAGE_SIZE, type Named } from "./v2-usage";
+import { v2Delete, v2Get, v2Patch, v2Post, type V2Page } from "./v2-client";
 
 /**
  * `/v2/org/rules`: the organization's rules, on top of every vault's
@@ -34,7 +26,6 @@ export const orgRuleKeys = (queryKeys: QueryKeys) => {
   return {
     root,
     list: () => [...root(), "list"] as const,
-    ruleVaults: () => [...root(), "rule-vaults"] as const,
   };
 };
 
@@ -55,15 +46,3 @@ export const update = (id: string, body: OrgRuleUpdate): Promise<OrgRule> =>
   v2Patch<OrgRule>(path(id), body);
 
 export const remove = (id: string): Promise<void> => v2Delete(path(id));
-
-/**
- * The vaults a rule may name, by name: the first vaults the person can use,
- * without their personal vault. A rule never names a personal vault.
- */
-export const ruleVaults = async (): Promise<Named[]> => {
-  const page = await v2Page<Named>("/vaults", {
-    personal: "false",
-    limit: String(NAMES_PAGE_SIZE),
-  });
-  return page.data.map(({ id, name }) => ({ id, name }));
-};

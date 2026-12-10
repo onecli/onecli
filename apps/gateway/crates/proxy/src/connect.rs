@@ -1,22 +1,25 @@
 //! Policy resolution and caching for CONNECT decisions.
 //!
 //! Resolves what to do when the gateway receives a CONNECT request by querying
-//! the database directly via SQLx. Responses are cached per (agent, host)
-//! with a configurable TTL.
+//! the database directly via SQLx. Responses are cached per (agent session,
+//! host) with a configurable TTL.
 //!
 //! Cache keys hold ids only, never a token: a key can reach a log line or a
 //! `SCAN` listing where a value never does. Each cached type's namespace
-//! carries a version (`connect:v10:`), raised when the type's shape changes, so
+//! carries a version (`connect:v11:`), raised when the type's shape changes, so
 //! a deploy reads the old entries as a clean miss instead of failing to parse
 //! each one.
 
 mod cached_rules;
 pub mod check;
 pub mod flush_signal;
+mod held_watch;
+mod open_watch;
+pub use held_watch::Stopped;
+pub(crate) use open_watch::Allowed;
 pub mod sealed;
 
 use std::borrow::Cow;
-#[cfg(test)]
 use std::sync::Arc;
 
 use tracing::{debug, info, warn};
@@ -30,25 +33,63 @@ use inject::{Injection, InjectionRule, Secret};
 /// How long to cache resolved connect responses before re-checking.
 const CACHE_TTL_SECS: u64 = 60;
 
+/// A stored hash no token has, compared when a token id finds no session.
+const NO_SESSION_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// How long an ended session's token is refused from memory, with no query.
+/// An ended session never works again.
+const ENDED_MEMO_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+/// The same for a session that ran out. Short, because a person can give
+/// it more time: the gateway that takes the vault's flush forgets it at once
+/// ([`forget_stopped_sessions_of`]), and another gateway of the same
+/// deployment within these seconds.
+const RUN_OUT_MEMO_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+/// The most ended sessions remembered. A full memo is emptied.
+const STOPPED_MEMO_MAX: usize = 10_000;
+
+/// A session that ended or ran out, as [`STOPPED_SESSIONS`] keeps it.
+#[derive(Clone)]
+struct StoppedSession {
+    /// The stored hash, so a hit still compares the secret.
+    hash: String,
+    /// Its vault, so a flush of that vault forgets it and no other does.
+    vault_id: String,
+    /// Until when it is kept.
+    until: std::time::Instant,
+}
+
+/// Sessions that ended or ran out, by token id. An agent that keeps calling after its session stopped is
+/// answered from here, so it costs the database one pair of queries per
+/// token each [`ENDED_MEMO_TTL`] or [`RUN_OUT_MEMO_TTL`], not a pair a
+/// call. Only a token whose secret checked out puts an entry in, so a
+/// guesser cannot fill it, and a hit still compares the secret.
+static STOPPED_SESSIONS: std::sync::LazyLock<dashmap::DashMap<String, StoppedSession>> =
+    std::sync::LazyLock::new(dashmap::DashMap::new);
+
 /// The version in the connect cache's namespace. Raise it when
 /// [`CachedConnect`] changes shape. v1 was the unversioned `connect:` that
-/// held the agent's token in the key, v2 held plain injection rules, v3
-/// holds them sealed, v4 carries the agent's vault profile, v5
-/// holds a vault-only agent's connections marked `vault_only` and never an
-/// organization row, v6 adds each rule's item ref, v7 adds
+/// held the session's token in the key, v2 held plain injection rules, v3
+/// holds them sealed, v4 carries the session's vault profile, v5
+/// holds a session's connections marked as its vault's and never an
+/// organization row, v6 adds each rule's service ref, v7 adds
 /// each rule's and app connection's `allow_plain_http`.
 /// v8 says what each entry is bound to: an old token's digest, or an agent
 /// credential's id and expiry. v9: a vault-only entry may hold organization
 /// rows shared with the vault, so no v8 entry is read as that answer.
 /// v10 renames each app connection's limit field to `access_limit`; a v9
 /// entry would read its limit as absent, so none is read here.
-const CONNECT_CACHE_VERSION: &str = "v10";
+/// v11: an entry is an agent session's, keyed by the session's id, and holds
+/// only what the session lists. No v10 entry (an agent's, with everything
+/// its vault allows) is read as that answer.
+const CONNECT_CACHE_VERSION: &str = "v11";
 
 /// The version in the app injection cache's namespace. Raise it when
 /// `CachedAppInjection` changes shape. v3 holds the rules sealed, v4 adds
-/// each rule's item ref (so a v3 entry, without it, is never read), v5 adds
-/// each rule's `allow_plain_http`.
-const INJECTION_CACHE_VERSION: &str = "v5";
+/// each rule's service ref (so a v3 entry, without it, is never read), v5 adds
+/// each rule's `allow_plain_http`. v6 drops the `:pool=vault` marker every
+/// key carried: no v5 entry, which may hold a mint borrowed across vaults, is
+/// read.
+const INJECTION_CACHE_VERSION: &str = "v6";
 
 /// Every cached connect response of one workspace starts with this prefix.
 /// The responses carry credential ciphertext, so anything that replaces a
@@ -58,28 +99,19 @@ pub fn connect_cache_prefix(organization_id: &str, workspace_id: &str) -> String
     format!("connect:{CONNECT_CACHE_VERSION}:{organization_id}:{workspace_id}:")
 }
 
-/// The cache key of one agent's connect response for one host. `subject` is
-/// [`connect_cache_subject`]: its credential's id. Never a token.
+/// The cache key of one agent session's connect response for one host. It
+/// names the session by its id. Never a token.
 #[must_use]
 pub fn connect_cache_key(
     organization_id: &str,
     workspace_id: &str,
-    subject: &str,
+    session_id: &str,
     hostname: &str,
 ) -> String {
     format!(
-        "{}{subject}:{hostname}",
+        "{}{session_id}:{hostname}",
         connect_cache_prefix(organization_id, workspace_id)
     )
-}
-
-/// Who a connect cache entry is for: the `oc_agent_` credential's id, so a
-/// replaced credential never reads its predecessor's entry. `None` for any
-/// token that is not exactly an agent credential: nothing is cached or read
-/// for it.
-#[must_use]
-pub fn connect_cache_subject(token: &str) -> Option<String> {
-    credentials::agent_token_id(token).map(credentials::credential_cache_segment)
 }
 
 /// Every cached injection-rule entry of one workspace starts with this
@@ -104,42 +136,32 @@ pub fn connection_injection_cache_prefix(
     )
 }
 
-/// The injection-rule cache key of `conn` on `hostname`.
-///
-/// A connection selected for a vault-only connect (an agent on its vault's
-/// profile) gets a `:pool=vault` marker right after the host, BEFORE the
-/// session-policy suffix: a host never holds `:`, and the policy suffix is
-/// always `:{json}` whose first byte is `{` or another JSON value, never
-/// `p`, so no policy can produce the marker and no two keys collide. Its
-/// mint may differ from a no-row agent's (the borrowed GitHub App key is
-/// fenced to the vault), so the two never share an entry. The prefix is
-/// unchanged, so the per-connection and per-vault flushes cover both, and
-/// a no-row agent's key is byte for byte what it was (no version raise).
+/// The injection-rule cache key of `conn` on `hostname`: the host, then the
+/// session policy suffix (`:{json}`) when the connection has one.
 fn injection_cache_key(
     organization_id: &str,
     workspace_id: &str,
     conn: &db::AppConnectionRow,
     hostname: &str,
 ) -> String {
-    let pool_marker = if conn.vault_only { ":pool=vault" } else { "" };
     let policy_suffix = conn
         .access_limit
         .as_ref()
         .map(|sp| format!(":{sp}"))
         .unwrap_or_default();
     format!(
-        "{}{hostname}{pool_marker}{policy_suffix}",
+        "{}{hostname}{policy_suffix}",
         connection_injection_cache_prefix(organization_id, workspace_id, &conn.id)
     )
 }
 
 /// Header name for per-request app connection disambiguation (request).
-pub const CONNECTION_ID_HEADER: &str = "x-onecli-connection-id";
+pub const SERVICE_ID_HEADER: &str = "x-onecli-service-id";
 /// Header name for listing available connections (response).
-pub const CONNECTIONS_HEADER: &str = "x-onecli-connections";
+pub const SERVICES_HEADER: &str = "x-onecli-services";
 
 /// Response header the gateway adds (to the agent, never upstream) when a
-/// granted secret for the host could not be produced and the request went
+/// selected secret for the host could not be produced and the request went
 /// out without it. Its one value names no secret, id or reason.
 pub const CREDENTIAL_HEADER: &str = "x-onecli-credential";
 
@@ -155,166 +177,584 @@ pub fn mark_credential_unavailable<B>(resp: &mut hyper::Response<B>, skipped: bo
     }
 }
 
-/// Which ORG/WORKSPACE credential pool a connecting agent draws from. The v2
-/// selection IS the whole story: every agent is rule-selected (the legacy
-/// `agents.secret_mode` column is dropped).
+/// What the session may have injected: what the vault's rules pick, kept
+/// only where the session lists it (`agent_session_access`). The one place
+/// a selection is made for a session, for a real connect and for a check.
+/// A list that cannot be read refuses the connect: it is never read as
+/// "everything".
+pub(crate) async fn session_selection(
+    engine: &PolicyEngine,
+    session: &db::SessionRow,
+    rules: &db::PolicyV2Rules,
+) -> Result<db::InjectSelection, ConnectError> {
+    let listed = db::find_session_services(
+        &engine.pool,
+        &session.organization_id,
+        &session.workspace_id,
+        &session.id,
+    )
+    .await
+    .map_err(db_err)?;
+    Ok(
+        policy_engine::derive_inject_selection(rules, context::hooks::request_scope())
+            .in_session(listed),
+    )
+}
+
+/// A live session by its id, inside one organization, for a caller that
+/// holds no token of the session's (the API's check). The same session a
+/// CONNECT would accept: not ended, not expired, and its starter may use
+/// its vault right now. Anything else is `None`, the answer for a session
+/// that is not there.
+pub async fn live_session_by_id(
+    pool: &sqlx::PgPool,
+    organization_id: &str,
+    session_id: &str,
+) -> anyhow::Result<Option<db::SessionRow>> {
+    Ok(
+        match session_now(pool, organization_id, session_id).await? {
+            SessionNow::Live(session) => Some(*session),
+            SessionNow::Paused | SessionNow::Over => None,
+        },
+    )
+}
+
+/// What a session is right now, asked of the database.
+pub enum SessionNow {
+    /// A CONNECT would accept it.
+    Live(Box<db::SessionRow>),
+    /// Not ended and not run out, and its starter cannot use its vault now.
+    /// It works again when its starter can.
+    Paused,
+    /// Ended, run out, or not there.
+    Over,
+}
+
+/// A session by its id, inside one organization: live, paused or over.
+pub async fn session_now(
+    pool: &sqlx::PgPool,
+    organization_id: &str,
+    session_id: &str,
+) -> anyhow::Result<SessionNow> {
+    let Some(session) =
+        db::find_session_by_id_in_organization(pool, organization_id, session_id).await?
+    else {
+        return Ok(SessionNow::Over);
+    };
+    Ok(match usable(pool, &session).await? {
+        Usable::Yes => SessionNow::Live(Box::new(session)),
+        Usable::StarterMayNot => SessionNow::Paused,
+        Usable::Broken(_) => SessionNow::Over,
+    })
+}
+
+/// Whether a session that is not ended and not run out may be used now.
+enum Usable {
+    Yes,
+    /// Its starter cannot use its vault now.
+    StarterMayNot,
+    /// Its vault has no working profile link.
+    Broken(db::BrokenLink),
+}
+
+/// The one test of a found session, for a CONNECT and for a lookup by id:
+/// its starter may use its vault, and its vault has a working profile link.
+async fn usable(pool: &sqlx::PgPool, session: &db::SessionRow) -> anyhow::Result<Usable> {
+    // Every session works only while its starter may use its vault.
+    if !context::auth::starter_may_use_vault(pool, session).await? {
+        return Ok(Usable::StarterMayNot);
+    }
+    // A vault with no profile, or a broken profile link, fails closed: never
+    // a resolved connect whose rules could still allow.
+    Ok(match session.access() {
+        db::SessionAccess::Profile(_) => Usable::Yes,
+        db::SessionAccess::Broken(reason) => Usable::Broken(reason),
+    })
+}
+
+/// Forget the remembered stopped sessions of one vault. Called when the
+/// vault's cache is flushed, which the API does after it gives a session
+/// more time: the session then works on its next call, not some seconds
+/// later. Another vault's flush leaves them, so a busy deployment keeps its
+/// memory.
+pub fn forget_stopped_sessions_of(vault_id: &str) {
+    STOPPED_SESSIONS.retain(|_, stopped| stopped.vault_id != vault_id);
+}
+
+/// Test-only: remember `token_id` as a stopped session of `vault_id` for a
+/// minute.
+#[cfg(test)]
+pub(crate) fn remember_stopped_in_a_test(token_id: &str, vault_id: &str) {
+    STOPPED_SESSIONS.insert(
+        token_id.to_string(),
+        StoppedSession {
+            hash: "hash".to_string(),
+            vault_id: vault_id.to_string(),
+            until: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        },
+    );
+}
+
+/// Forget every remembered stopped session: for when flushes may have been
+/// lost and no vault can be named.
+pub fn forget_stopped_sessions() {
+    STOPPED_SESSIONS.clear();
+}
+
+/// Held by a test for as long as it counts on what the stopped-session
+/// memory holds. The memory is one per process and tests run side by side:
+/// without this, one test's flush empties the entry another is reading.
+#[cfg(test)]
+pub(crate) static STOPPED_SESSIONS_IN_A_TEST: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+/// Completes when the session of an open WebSocket or tunnel can no longer
+/// be used, and says why: over (ended, run out) or paused (its starter
+/// cannot use the vault now). Such a connection can stay open for hours, so
+/// its watch does not ask on a short tick. It reads when it starts, at the
+/// session's end date, when the vault is flushed in this process
+/// ([`vault_flushed`]), and once a minute ([`open_watch`], which says what
+/// a failed read does). Every connection of one session shares one watch.
+pub async fn open_connection_stopped(
+    pool: &sqlx::PgPool,
+    organization_id: &str,
+    vault_id: &str,
+    session_id: &str,
+) -> Stopped {
+    let (pool, organization_id, session_id) = (
+        pool.clone(),
+        organization_id.to_string(),
+        session_id.to_string(),
+    );
+    let key = held_watch::key(&organization_id, &session_id);
+    let read = move || {
+        let (pool, organization_id, session_id) =
+            (pool.clone(), organization_id.clone(), session_id.clone());
+        async move {
+            match session_now(&pool, &organization_id, &session_id).await {
+                Ok(SessionNow::Live(session)) => open_watch::Read::Live {
+                    ends_in: session.expires_at_ms.map(time_left_to),
+                },
+                Ok(SessionNow::Paused) => open_watch::Read::Stopped(Stopped::Paused),
+                Ok(SessionNow::Over) => open_watch::Read::Stopped(Stopped::Over),
+                Err(error) => {
+                    warn!(session_id = %session_id, error = %error, "an open connection's session could not be read");
+                    open_watch::Read::Failed
+                }
+            }
+        }
+    };
+    open_watch::stopped(&open_watch::OPEN, key, vault_id.to_string(), read).await
+}
+
+/// The time from now to `at_ms` (milliseconds since the epoch), zero when
+/// it has passed.
+fn time_left_to(at_ms: i64) -> std::time::Duration {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+        });
+    std::time::Duration::from_millis(u64::try_from(at_ms.saturating_sub(now_ms)).unwrap_or(0))
+}
+
+/// A vault's cache was flushed in this process, by the door or by the
+/// signal from another gateway. What a flush means for what is already
+/// open: the vault's sessions with a WebSocket or a tunnel open are read
+/// again now.
+pub fn vault_flushed(vault_id: &str) {
+    open_watch::OPEN.vault_flushed(vault_id);
+}
+
+/// The flush subscription was reopened, so flushes may have been lost:
+/// every session with a WebSocket or a tunnel open is read again, spread
+/// over ten seconds.
+pub fn flushes_may_be_lost() {
+    open_watch::OPEN.flushes_may_be_lost();
+}
+
+/// What an open WebSocket's upgrade was let through with, owned, so it can
+/// be decided again for as long as the socket is open.
+pub struct OpenCall {
+    pub proxy_ctx: Arc<context::ProxyContext>,
+    /// The host the rules match: before any rewrite, without the port.
+    pub policy_host: String,
+    pub path: String,
+    pub has_injections: bool,
+    pub is_llm_host: bool,
+    pub winning_connection_id: Option<String>,
+    pub injected_secret_ids: Vec<String>,
+}
+
+impl OpenCall {
+    /// The upgrade as a call to decide again: a GET, as it was decided.
+    fn as_held(&self) -> HeldRequest<'_> {
+        HeldRequest {
+            proxy_ctx: &self.proxy_ctx,
+            policy_host: &self.policy_host,
+            method: "GET",
+            path: &self.path,
+            has_injections: self.has_injections,
+            is_llm_host: self.is_llm_host,
+            winning_connection_id: self.winning_connection_id.as_deref(),
+            injected_secret_ids: &self.injected_secret_ids,
+        }
+    }
+}
+
+/// Completes when an open WebSocket's upgrade would no longer be let
+/// through with the services it carries: one of them was taken out of the
+/// session, deleted, turned off or set to never, or the rules or
+/// permissions now block it or ask for approval. A WebSocket cannot wait
+/// for an approval, so a rule that asks refuses it, as it refuses a new
+/// upgrade.
+///
+/// Checked when the socket opens, when its vault is flushed in this process
+/// (the API flushes after each such change), after flushes may have been
+/// lost, and once a minute for a change nobody told this process about
+/// (`open_watch::no_longer_allowed`). The answer is the one a new upgrade
+/// would get now, read through the same cache: a flush has just emptied
+/// it, so the first check after one reads the database.
+///
+/// A session that is over or paused is not this check's to answer: the
+/// session's own watch closes the socket with its own word
+/// ([`open_connection_stopped`]). A socket without a whole identity has no
+/// session to check, so this never completes for one.
+pub async fn open_call_no_longer_allowed(
+    engine: Arc<PolicyEngine>,
+    cache: Arc<dyn CacheStore>,
+    call: OpenCall,
+) {
+    let (Some(organization_id), Some(vault_id), Some(session_id)) = (
+        call.proxy_ctx.organization_id.as_deref(),
+        call.proxy_ctx.workspace_id.as_deref(),
+        call.proxy_ctx.session_id.as_deref(),
+    ) else {
+        return std::future::pending().await;
+    };
+    // The socket's own moment in a spread: its session, host and path.
+    let key = format!(
+        "{organization_id}\0{session_id}\0{}\0{}",
+        call.policy_host, call.path
+    );
+    let check = || open_call_check(&engine, &*cache, &call);
+    open_watch::no_longer_allowed(&open_watch::OPEN, vault_id, &key, check).await;
+}
+
+/// One check of an open WebSocket's upgrade: whether a new one would be let
+/// through now with the services it carries, read as a new one is.
+pub(crate) async fn open_call_check(
+    engine: &PolicyEngine,
+    cache: &dyn CacheStore,
+    call: &OpenCall,
+) -> Allowed {
+    let (Some(organization_id), Some(vault_id), Some(session_id)) = (
+        call.proxy_ctx.organization_id.as_deref(),
+        call.proxy_ctx.workspace_id.as_deref(),
+        call.proxy_ctx.session_id.as_deref(),
+    ) else {
+        return Allowed::Unknown;
+    };
+    let now = resolve_from_cache(
+        CachedSession {
+            organization_id,
+            workspace_id: vault_id,
+            session_id,
+            token: &call.proxy_ctx.session_token,
+        },
+        &call.policy_host,
+        engine,
+        cache,
+    )
+    .await;
+    match now {
+        Ok(now) if still_allowed(&now, &call.as_held(), Approved::No) => Allowed::Yes,
+        Ok(_) => Allowed::No,
+        // The session's own watch says over or paused.
+        Err(
+            ConnectError::StoppedSession | ConnectError::InvalidToken | ConnectError::PausedSession,
+        ) => Allowed::Unknown,
+        Err(ConnectError::Internal(error)) => {
+            warn!(session_id = %session_id, error = %format_args!("{error:#}"), "an open WebSocket's services could not be checked");
+            Allowed::Unknown
+        }
+    }
+}
+
+/// Completes when the session of a held request can no longer be used, and
+/// says why: over (ended, run out) or paused (its starter cannot use the
+/// vault now). A request must not wait for an approval its session can no
+/// longer use. A failed read is not an answer: it asks again.
+///
+/// Every held request of one session shares one watch ([`held_watch`]), so
+/// the database is asked once a tick for the session, however many of its
+/// requests are held.
+pub async fn session_stopped(
+    pool: &sqlx::PgPool,
+    organization_id: &str,
+    session_id: &str,
+) -> Stopped {
+    let (pool, organization_id, session_id) = (
+        pool.clone(),
+        organization_id.to_string(),
+        session_id.to_string(),
+    );
+    let key = held_watch::key(&organization_id, &session_id);
+    held_watch::stopped(&held_watch::WATCHES, key, move || {
+        let (pool, organization_id, session_id) =
+            (pool.clone(), organization_id.clone(), session_id.clone());
+        async move {
+            match session_now(&pool, &organization_id, &session_id).await {
+                Ok(SessionNow::Over) => Some(Stopped::Over),
+                Ok(SessionNow::Paused) => Some(Stopped::Paused),
+                Ok(SessionNow::Live(_)) | Err(_) => None,
+            }
+        }
+    })
+    .await
+}
+
+/// What a held request finds when its approval arrives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InjectionPool {
-    /// A rule-driven selection: the fenced pool narrowed to what the agent's
-    /// v2 allow rules name.
-    RuleSelected,
-    /// No selection: nothing from the org/workspace pool is injected. The old
-    /// per-agent grant tables are unread and there is no all-mode fallback.
-    /// An empty selection injects NOTHING, or a deliberately restricted agent
-    /// would silently receive every org/workspace credential.
-    Empty,
+pub enum Release {
+    /// Everything it was held with still holds: it may go out.
+    Go,
+    /// Its session is over.
+    SessionOver,
+    /// Its session is paused: its starter cannot use the vault now.
+    SessionPaused,
+    /// The session no longer lists a service the request carries, or the
+    /// vault's permissions no longer let the request out.
+    NoLongerAllowed,
+    /// The question could not be answered. Nothing goes out.
+    Unavailable,
 }
 
-/// The pool for the SECRET side: rule-selected when the agent's rules name
-/// secret ids and/or whole levels.
-pub fn secret_pool(selection: &db::InjectSelection) -> InjectionPool {
-    if selection.secret_ids.is_empty() && selection.secret_scopes.is_empty() {
-        return InjectionPool::Empty;
+/// Decides whether an approved request may go out. The request path is given
+/// one, so a test of what follows an approval gives its own and the real one
+/// has no door in it.
+#[async_trait::async_trait]
+pub trait ReleaseCheck: Send + Sync {
+    async fn release(&self, engine: &PolicyEngine, held: &HeldRequest<'_>) -> Release;
+}
+
+/// The release check every build runs: [`release_check`], against the
+/// database.
+pub struct FromDatabase;
+
+#[async_trait::async_trait]
+impl ReleaseCheck for FromDatabase {
+    async fn release(&self, engine: &PolicyEngine, held: &HeldRequest<'_>) -> Release {
+        release_check(engine, held).await
     }
-    InjectionPool::RuleSelected
 }
 
-/// The pool for the APP-CONNECTION side: the symmetric rule, over named
-/// connection ids and/or (provider, level) scopes.
-pub fn connection_pool(selection: &db::InjectSelection) -> InjectionPool {
-    if selection.connections.is_empty() && selection.app_scopes.is_empty() {
-        return InjectionPool::Empty;
+/// What a call was decided with, to be decided again: a held request at
+/// its release, an open WebSocket's upgrade while the socket stays open.
+pub struct HeldRequest<'a> {
+    pub proxy_ctx: &'a context::ProxyContext,
+    pub policy_host: &'a str,
+    pub method: &'a str,
+    pub path: &'a str,
+    pub has_injections: bool,
+    pub is_llm_host: bool,
+    pub winning_connection_id: Option<&'a str>,
+    pub injected_secret_ids: &'a [String],
+}
+
+/// Ask again, as for a new request and from the database, never the cache,
+/// whether an approved request may still go out: an approval answers "may
+/// this call run", not "is this session still allowed to make it". The
+/// session must be live, every service the request carries must still be
+/// one the session may use, and the rules must not refuse it now.
+pub async fn release_check(engine: &PolicyEngine, held: &HeldRequest<'_>) -> Release {
+    let (Some(organization_id), Some(session_id)) = (
+        held.proxy_ctx.organization_id.as_deref(),
+        held.proxy_ctx.session_id.as_deref(),
+    ) else {
+        return Release::Unavailable;
+    };
+    let session = match session_now(&engine.pool, organization_id, session_id).await {
+        Ok(SessionNow::Live(session)) => *session,
+        Ok(SessionNow::Over) => return Release::SessionOver,
+        Ok(SessionNow::Paused) => return Release::SessionPaused,
+        Err(error) => {
+            warn!(session_id = %session_id, error = %error, "release check: session lookup failed");
+            return Release::Unavailable;
+        }
+    };
+    let now = match engine.resolve_uncached(&session, held.policy_host).await {
+        Ok(now) => now,
+        Err(ConnectError::StoppedSession | ConnectError::InvalidToken) => {
+            return Release::SessionOver
+        }
+        Err(ConnectError::PausedSession) => return Release::SessionPaused,
+        Err(ConnectError::Internal(error)) => {
+            warn!(session_id = %session_id, error = %format_args!("{error:#}"), "release check: resolution failed");
+            return Release::Unavailable;
+        }
+    };
+    // A request that still needs an approval goes, because the approval is
+    // what it was held for.
+    if still_allowed(&now, held, Approved::Yes) {
+        Release::Go
+    } else {
+        Release::NoLongerAllowed
     }
-    InjectionPool::RuleSelected
 }
 
-/// The organization items shared with the agent's vault, from the build's
-/// `SharedItems` hook. Read while the connect resolves, so a cached answer
+/// Whether a person approved the call being decided again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Approved {
+    /// A held request at its release: a rule that asks lets it go.
+    Yes,
+    /// An open WebSocket: a rule that asks refuses it.
+    No,
+}
+
+/// Whether a call decided earlier may still go out under `now`, what the
+/// session resolves to at this moment: every service the call carries must
+/// still be one the session may use (still listed, not deleted, not set to
+/// never), and the rules must not refuse it.
+fn still_allowed(now: &ConnectResponse, held: &HeldRequest<'_>, approved: Approved) -> bool {
+    let secrets_now = inject::secret_ids_on_path(&now.injection_rules, held.path);
+    let services_still_there = held
+        .injected_secret_ids
+        .iter()
+        .all(|id| secrets_now.contains(id))
+        && held
+            .winning_connection_id
+            .is_none_or(|id| now.app_connections.iter().any(|c| c.id == id));
+    if !services_still_there {
+        return false;
+    }
+    let (decision, _) = policy_engine::preview(
+        held.proxy_ctx,
+        held.policy_host,
+        held.method,
+        held.path,
+        held.has_injections,
+        held.is_llm_host,
+        held.winning_connection_id,
+        held.injected_secret_ids,
+        &now.policy_rules_v2,
+    );
+    // Every decision is named: one added later does not compile here until
+    // someone says whether it lets the call go.
+    match decision {
+        policy_engine::PreviewDecision::Blocked { .. }
+        | policy_engine::PreviewDecision::BlockedByDefault => false,
+        policy_engine::PreviewDecision::Allow
+        | policy_engine::PreviewDecision::AllowWithinLimit { .. } => true,
+        policy_engine::PreviewDecision::NeedsApproval { .. } => approved == Approved::Yes,
+    }
+}
+
+/// The organization services shared with the session's vault, from the build's
+/// `SharedServices` hook. Read while the connect resolves, so a cached answer
 /// carries them and a request never reads them. An error fails the connect
 /// closed, with the vault's id in the log and nothing else.
 async fn shared_with_vault(
     pool: &sqlx::PgPool,
-    agent: &db::AgentRow,
-) -> Result<db::SharedItems, ConnectError> {
-    context::hooks::shared_items()
-        .load(pool, &agent.organization_id, &agent.workspace_id)
+    session: &db::SessionRow,
+) -> Result<db::SharedServices, ConnectError> {
+    context::hooks::shared_services()
+        .load(pool, &session.organization_id, &session.workspace_id)
         .await
         .map_err(|e| {
-            tracing::warn!(vault_id = %agent.workspace_id, "shared items could not be read");
+            tracing::warn!(vault_id = %session.workspace_id, "shared services could not be read");
             db_err(e)
         })
 }
 
-/// The tier label for `agent`'s organization. Requests and checks both ask
+/// The tier label for the session's organization. Requests and checks both ask
 /// here, so they pass the meter the same label.
 pub(crate) async fn usage_tier(
     meter: &dyn context::hooks::UsageMeter,
-    agent: &db::AgentRow,
+    session: &db::SessionRow,
 ) -> String {
-    meter.usage_tier(&agent.organization_id).await
+    meter.usage_tier(&session.organization_id).await
 }
 
 // ── Data types ──────────────────────────────────────────────────────────
 
-/// What the workspace or organization holds for a host that the connecting
-/// agent was not granted. Each kind is attached to an agent on a different
-/// dashboard page, so `access_restricted` links by kind, never by host: a
-/// custom secret on a host a registered app also serves must not be sent to
-/// that app's page.
+/// What the vault holds for a host that the session cannot use. The answer
+/// (`not_in_session`) names the service, so the agent can ask for it by id.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RestrictedCredential {
-    /// A secret that would inject on the host.
-    Secret(SecretKind),
-    /// Connected accounts of the host's apps exist. Holds the apps this agent
-    /// could be switched on for (each an [`InactiveApp`]); an empty list (every
-    /// account already granted, or waiting on a reconnect) still means the
+pub enum OutOfSession {
+    /// A secret that would inject on the host: its id.
+    Secret(String),
+    /// Connected accounts of the host's apps exist. Holds the apps the
+    /// session could be given (each an [`UnlistedApp`]). An empty list (every
+    /// account already usable, or waiting on a reconnect) still means the
     /// host is credentialed, so the vault fallback stays off for it.
-    AppConnections(Vec<InactiveApp>),
+    AppConnections(Vec<UnlistedApp>),
 }
 
-/// Which page attaches a secret: split like the dashboard (`type ===
-/// "generic"` is the Custom tab, every other type an LLM key).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SecretKind {
-    /// A `generic` secret: the agent's Connections page, Custom tab.
-    Custom,
-    /// A typed LLM key (`anthropic`, `openai`): the agent's Models page.
-    LlmKey,
-}
-
-impl SecretKind {
-    /// The kind of a secret of `secret_type`.
-    #[must_use]
-    pub fn of(secret_type: &str) -> Self {
-        if secret_type == "generic" {
-            Self::Custom
-        } else {
-            Self::LlmKey
-        }
-    }
-}
-
-/// An app the agent could use by being switched on for it: a connected
-/// account of `provider` in its workspace or organization that its grants do
-/// not select and that needs no reconnect. One entry per app, and never an
-/// account id or label: the agent only needs to know that turning it on is
-/// the fix, and the user picks the account on the page it is sent to.
+/// An app the session could use by being given one of its accounts: a
+/// connected account of `provider` in the vault that the session does not
+/// list and that needs no reconnect. One entry per app, naming its first account
+/// by id and never by label.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct InactiveApp {
+pub struct UnlistedApp {
     pub provider: String,
-    /// Every such account is the organization's (shared with every
-    /// workspace) rather than this workspace's own.
-    pub shared_by_organization: bool,
+    pub service_id: String,
 }
 
-/// The apps among `connections` the agent could be switched on for, in the
-/// order their first account was connected (see [`InactiveApp`]).
-fn inactive_apps(
+/// The apps among `connections` the session could be given, in the order
+/// their first account was connected (see [`UnlistedApp`]).
+fn unlisted_apps(
     connections: &[db::GuidanceConnectionRow],
     selection: &db::InjectSelection,
-) -> Vec<InactiveApp> {
-    let mut inactive: Vec<InactiveApp> = Vec::new();
-    let switchable = connections.iter().filter(|c| {
-        !c.reauth_required && !selection.selects_connection(&c.id, &c.provider, &c.scope)
-    });
-    for c in switchable {
-        let organization = c.scope == "organization";
-        match inactive.iter_mut().find(|app| app.provider == c.provider) {
-            Some(app) => app.shared_by_organization &= organization,
-            None => inactive.push(InactiveApp {
+) -> Vec<UnlistedApp> {
+    let mut unlisted: Vec<UnlistedApp> = Vec::new();
+    // Listed is the test, not selected: asking again for an account the
+    // session already lists would change nothing.
+    let usable = connections
+        .iter()
+        .filter(|c| !c.reauth_required && !selection.session().app_connection_ids.contains(&c.id));
+    for c in usable {
+        if !unlisted.iter().any(|app| app.provider == c.provider) {
+            unlisted.push(UnlistedApp {
                 provider: c.provider.clone(),
-                shared_by_organization: organization,
-            }),
+                service_id: c.id.clone(),
+            });
         }
     }
-    inactive
+    unlisted
 }
 
-/// The inactive app an uncredentialed auth failure on `hostname` + `path` is
+/// The unlisted app an uncredentialed auth failure on `hostname` + `path` is
 /// about, if any: one of the apps that serves that request, so an account of
 /// another app sharing the host (Calendar, for a Gmail path) is never offered.
 #[must_use]
-pub(crate) fn inactive_app_for<'a>(
-    inactive: &'a [InactiveApp],
+pub(crate) fn unlisted_app_for<'a>(
+    unlisted: &'a [UnlistedApp],
     hostname: &str,
     path: &str,
-) -> Option<&'a InactiveApp> {
-    inactive
+) -> Option<&'a UnlistedApp> {
+    unlisted
         .iter()
         .find(|app| apps::provider_explains(&app.provider, hostname, path))
 }
 
-/// The secret half of [`PolicyEngineExt::restricted_credential`]: the kind of
+/// The secret half of [`PolicyEngineExt::unused`]'s `not_in_session`: the id of the
 /// secret in `secrets` that would inject on `hostname`. Same predicate as
 /// injection (`secret_injects_on_host`), so a host no secret would ever inject
-/// on (e.g. auth.openai.com) can't surface as a bogus `access_restricted`.
-/// When one host has both, the custom secret wins: it was scoped to this host
-/// on purpose, while a key's host follows from its type.
-fn restricted_secret_kind(secrets: &[db::SecretRow], hostname: &str) -> Option<SecretKind> {
+/// on (e.g. auth.openai.com) can't surface as a bogus `not_in_session`.
+/// When one host has both, the custom secret wins over an LLM key: it was
+/// scoped to this host on purpose, while a key's host follows from its type.
+/// A secret the session already lists is never named: asking for it again
+/// would change nothing.
+fn out_of_session_secret(
+    secrets: &[db::SecretRow],
+    hostname: &str,
+    session: &db::SessionServices,
+) -> Option<String> {
     secrets
         .iter()
+        .filter(|s| !session.secret_ids.contains(&s.id))
         .filter(|s| {
             secret_inject::secret_injects_on_host(
                 &s.type_,
@@ -323,17 +763,142 @@ fn restricted_secret_kind(secrets: &[db::SecretRow], hostname: &str) -> Option<S
                 hostname,
             )
         })
-        .map(|s| SecretKind::of(&s.type_))
-        .max_by_key(|kind| *kind == SecretKind::Custom)
+        .max_by_key(|s| s.type_ == "generic")
+        .map(|s| s.id.clone())
+}
+
+/// Why a service the session lists gives it nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Withholding {
+    /// No permission row names the service: its level was never set.
+    NotSet,
+    /// Permission rows name it and none allows: the whole service is at
+    /// "never". Its credential is withheld. The call is not blocked.
+    Never,
+}
+
+/// A service of the vault for this host that the session lists and whose
+/// credential the vault's permissions withhold, so nothing is injected. The
+/// answer (`permission_not_set` or `permission_never`) names it, so a person
+/// is sent to its page and not to add it again.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Withheld {
+    pub service_id: String,
+    /// The service's app. Absent for a secret.
+    pub provider: Option<String>,
+    pub why: Withholding,
+}
+
+/// The `source` of a service permission rule.
+const PERMISSION_SOURCE: &str = "permission";
+
+/// Why the vault's permission rows withhold `service_id`, or `None` when
+/// one of them allows it (then it is not withheld by its permission). A
+/// row that allows only some tools still allows: the service is carried,
+/// and its other rows refuse what they refuse.
+fn withholding(rules: &db::PolicyV2Rules, service_id: &str) -> Option<Withholding> {
+    let mut rows = rules
+        .workspace
+        .iter()
+        .filter(|rule| rule.source == PERMISSION_SOURCE)
+        .filter(|rule| {
+            rule.targets.0.iter().any(|target| {
+                target.secret_id.as_deref() == Some(service_id)
+                    || target.app_connection_id.as_deref() == Some(service_id)
+            })
+        })
+        .peekable();
+    if rows.peek().is_none() {
+        return Some(Withholding::NotSet);
+    }
+    rows.all(|rule| rule.action != "allow")
+        .then_some(Withholding::Never)
+}
+
+/// The services for `hostname` that the session lists and the vault's
+/// permissions withhold. A secret is judged by the predicate injection uses
+/// (`secret_injects_on_host`), an account by needing no reconnect: one that
+/// waits on a reconnect has its own answer.
+fn withheld(
+    secrets: &[db::SecretRow],
+    connections: &[db::GuidanceConnectionRow],
+    hostname: &str,
+    selection: &db::InjectSelection,
+    rules: &db::PolicyV2Rules,
+) -> Vec<Withheld> {
+    let secrets = secrets
+        .iter()
+        .filter(|s| selection.session().secret_ids.contains(&s.id))
+        .filter(|s| {
+            secret_inject::secret_injects_on_host(
+                &s.type_,
+                &s.host_pattern,
+                s.metadata.as_ref(),
+                hostname,
+            )
+        })
+        .filter_map(|s| {
+            Some(Withheld {
+                service_id: s.id.clone(),
+                provider: None,
+                why: withholding(rules, &s.id)?,
+            })
+        });
+    let accounts = connections
+        .iter()
+        .filter(|c| !c.reauth_required && selection.session().app_connection_ids.contains(&c.id))
+        .filter_map(|c| {
+            Some(Withheld {
+                service_id: c.id.clone(),
+                provider: Some(c.provider.clone()),
+                why: withholding(rules, &c.id)?,
+            })
+        });
+    secrets.chain(accounts).collect()
+}
+
+/// The withheld service an uncredentialed auth failure on `hostname` +
+/// `path` is about. One whose permission is not set before one at never
+/// (setting it is the likelier fix). Within each, a secret of the host
+/// first, else an account of an app that serves that request (never an
+/// account of another app sharing the host).
+#[must_use]
+pub(crate) fn withheld_for<'a>(
+    withheld: &'a [Withheld],
+    hostname: &str,
+    path: &str,
+) -> Option<&'a Withheld> {
+    let pick = |why: Withholding| {
+        let mut of_kind = withheld.iter().filter(move |s| s.why == why);
+        let secret = of_kind.clone().find(|s| s.provider.is_none());
+        secret.or_else(|| {
+            of_kind.find(|s| {
+                s.provider
+                    .as_deref()
+                    .is_some_and(|provider| apps::provider_explains(provider, hostname, path))
+            })
+        })
+    };
+    pick(Withholding::NotSet).or_else(|| pick(Withholding::Never))
+}
+
+/// What the vault holds for a host that gives the session nothing, and why.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Unused {
+    /// The session does not list it.
+    pub not_in_session: Option<OutOfSession>,
+    /// The session lists it and the vault's permissions withhold it.
+    pub withheld: Vec<Withheld>,
 }
 
 /// What the secret side of a CONNECT resolution produced.
 #[derive(Debug)]
 pub struct SecretInjections {
     pub rules: Vec<InjectionRule>,
-    /// A granted secret for this host was skipped because its value could not
-    /// be produced: its kind (see [`ConnectResponse::credential_unavailable`]).
-    pub unavailable: Option<SecretKind>,
+    /// A selected secret for this host was skipped because its value could not
+    /// be produced: its id (see [`ConnectResponse::credential_unavailable`]).
+    pub unavailable: Option<String>,
 }
 
 /// Result of policy resolution for a CONNECT request.
@@ -348,28 +913,32 @@ pub struct ConnectResponse {
     pub app_connections: Vec<db::AppConnectionRow>,
     pub workspace_id: Option<String>,
     pub organization_id: Option<String>,
-    pub agent_id: Option<String>,
-    pub agent_name: Option<String>,
-    pub agent_identifier: Option<String>,
-    /// Set when the workspace or organization has a credential (secret or app
-    /// connection) for this host that the agent can't access: what it is, so
-    /// an upstream auth failure is answered with `access_restricted` pointing
-    /// at the page that switches it on, instead of "connect the app".
-    /// Same field name as when it was a bare bool, on purpose: during a rolling
-    /// deploy an entry written by the other version fails to parse, which reads
-    /// as a cache miss and re-resolves, rather than defaulting to "not restricted".
+    pub session_id: Option<String>,
+    pub session_name: Option<String>,
+    /// The providers of the paired password managers the session lists
+    /// (`agent_session_access.external_source_id`). Only these are ever
+    /// asked for a credential on the session's behalf. Empty: none is.
+    pub sources: Vec<String>,
+    /// Set when the vault has a service (a secret or an app connection) for
+    /// this host that the session cannot use: which one, so an upstream auth
+    /// failure is answered with `not_in_session` naming it, instead of
+    /// "nothing here serves this host".
+    pub not_in_session: Option<OutOfSession>,
+    /// The services for this host that the session lists and the vault's
+    /// permissions withhold (no level set, or the whole service at never).
+    /// An upstream auth failure is then answered with `permission_not_set`
+    /// or `permission_never` naming one, instead of "nothing here serves
+    /// this host". Read only after `not_in_session` finds nothing.
+    pub withheld: Vec<Withheld>,
+    /// Set when the session HAS a secret for this host but its value could
+    /// not be produced (a decrypt failure, a 1Password reference that did
+    /// not resolve), so nothing injected: the secret's id. An upstream auth
+    /// failure is then answered with `credential_unavailable` instead of
+    /// `not_in_session`: the fix is re-entering the stored value on the
+    /// service's page.
     #[serde(default)]
-    pub access_restricted: Option<RestrictedCredential>,
-    /// Set when the agent WAS granted a secret for this host but its value
-    /// could not be produced (a decrypt failure, a 1Password reference that
-    /// did not resolve), so nothing injected. An upstream auth failure is then
-    /// answered with `credential_unavailable` instead of `access_restricted`:
-    /// the agent has access, and the fix is re-entering the stored value on
-    /// the page its kind names. A cache entry from a version without the field
-    /// reads as `None`, the answer that version gave.
-    #[serde(default)]
-    pub credential_unavailable: Option<SecretKind>,
-    /// Set when ANY granted secret for this host was skipped because its value
+    pub credential_unavailable: Option<String>,
+    /// Set when ANY selected secret for this host was skipped because its value
     /// could not be produced, even when another one injected. Drives the
     /// `X-OneCLI-Credential: unavailable` response header and the request
     /// log's `extra_data.credential_unavailable`. A cache entry from a version
@@ -390,14 +959,10 @@ pub struct ConnectResponse {
     /// here (cached ~60s with the rest of this response) so the per-request app
     /// pre-check is DB-free. Unrestricted (every app available) in OSS, when the
     /// org's availability mode is "open", or when enforcement is off.
-    /// Its stored key is the previous version's name: this response is
-    /// cached in the shared store, and a gateway of either version must
-    /// read the other's entries with the restriction intact (a missing key
-    /// reads as unrestricted).
-    #[serde(default, rename = "available_apps")]
+    #[serde(default)]
     pub reachable_apps: db::ReachableApps,
     /// On a non-injecting alias host (`apps::alias_host`, e.g.
-    /// `login.salesforce.com`): the agent's connections of the provider that
+    /// `login.salesforce.com`): the session's connections of the provider that
     /// owns the alias, credentials stripped. Never injected — they exist so a
     /// failed request can be answered with the host the connection IS bound
     /// to, instead of a generic "no credentials" nudge. Empty elsewhere.
@@ -406,16 +971,18 @@ pub struct ConnectResponse {
 }
 
 impl ConnectResponse {
-    /// The vault the agent draws from, for the request log: its workspace
-    /// when it resolved through its vault's profile (connect refuses a
-    /// profile linked to any other vault), `None` for an agent with no
-    /// profile row, which may also draw from the organization.
+    /// Whether a password manager the session lists may fill in for this
+    /// host. Never when the vault holds a service for the host that the
+    /// session may not use: one left off its list, one its permission
+    /// withholds, or a key that could not be read. Those are answered as
+    /// what they are, with no credential. The one rule for every way in:
+    /// CONNECT, each request of a tunnel, the plain proxy and the address
+    /// form.
     #[must_use]
-    pub fn vault_id(&self) -> Option<String> {
-        self.policy_rules_v2
-            .profile_id
-            .as_ref()
-            .and(self.workspace_id.clone())
+    pub fn source_may_fill_in(&self) -> bool {
+        self.not_in_session.is_none()
+            && self.withheld.is_empty()
+            && self.credential_unavailable.is_none()
     }
 }
 
@@ -442,7 +1009,7 @@ pub enum AppConnectionResult {
         /// Access limit of THIS connection, the one that
         /// won injection. Carried here (rather than re-derived by a provider
         /// scan) so request-level enforcement applies the correct policy even
-        /// when an agent has several same-provider connections.
+        /// when a session has several same-provider connections.
         access_limit: Option<serde_json::Value>,
         /// Id of the connection that won injection for this request; `None`
         /// when no connection serves this path per the catalog (the
@@ -460,11 +1027,11 @@ pub enum AppConnectionResult {
     /// No app connections available for this provider.
     NoConnections,
     /// Multiple connections exist and no header was provided — agent must pick.
-    Ambiguous { connections: Vec<ConnectionChoice> },
+    Ambiguous { connections: Vec<ServiceChoice> },
     /// Multiple providers match the same request path — agent must pick.
-    MultipleProviders { connections: Vec<ConnectionChoice> },
+    MultipleProviders { connections: Vec<ServiceChoice> },
     /// The requested connection ID was not found — return the valid options.
-    NotFound { connections: Vec<ConnectionChoice> },
+    NotFound { connections: Vec<ServiceChoice> },
     /// Every connection that could serve this request is bound to a DIFFERENT
     /// host than the one requested (a host-gated provider such as Salesforce,
     /// Snowflake or JFrog: `credential_host_field`). Nothing was injected — the
@@ -473,15 +1040,15 @@ pub enum AppConnectionResult {
     /// request still proceeds uncredentialed (bare-suffix providers carry
     /// legitimate public traffic), and the choices are surfaced only when it
     /// then fails in a way the mismatch explains.
-    HostMismatch { connections: Vec<ConnectionChoice> },
+    HostMismatch { connections: Vec<ServiceChoice> },
     /// The connection serving this request holds a credential its provider
     /// refused for good (`apps::CredentialRevoked`: a revoked refresh token,
     /// a GitHub App installation that is gone, a deleted key, a rotated
     /// secret): nothing can be injected until the user reconnects it. The
-    /// request is answered with `connection_needs_reconnect` straight away,
+    /// request is answered with `service_needs_reconnect` straight away,
     /// before any policy or approval hold, because approving it could only
     /// forward a dead token.
-    NeedsReconnect { connection: ConnectionChoice },
+    NeedsReconnect { connection: ServiceChoice },
 }
 
 /// How one app connection is resolved while the connection serving a
@@ -549,9 +1116,9 @@ fn preview_connection_injections(
         return Ok(reaches_nothing_result(conn));
     }
     if apps::credential_host_field(&conn.provider, hostname).is_some() {
-        return Err(ConnectError::Internal(
-            "the host this connection serves is inside its credential".to_string(),
-        ));
+        return Err(ConnectError::Internal(anyhow::anyhow!(
+            "the host this connection serves is inside its credential"
+        )));
     }
     Ok(serving_result(
         conn,
@@ -604,18 +1171,22 @@ fn serving_result(
     }
 }
 
-/// The apps the agent's vault may reach, as the build's app access hook
+/// The apps the session's vault may reach, as the build's app access hook
 /// reads them. Shared by the connect resolve and the check, so both ask
 /// the same hook for the same vault.
-async fn reachable_apps(engine: &PolicyEngine, agent: &db::AgentRow) -> db::ReachableApps {
+async fn reachable_apps(engine: &PolicyEngine, session: &db::SessionRow) -> db::ReachableApps {
     context::hooks::app_access()
-        .load(&engine.pool, &agent.organization_id, &agent.workspace_id)
+        .load(
+            &engine.pool,
+            &session.organization_id,
+            &session.workspace_id,
+        )
         .await
 }
 
 /// The injection rule of one stored secret carrying `value`. Shared by the
 /// real build and the check, which passes an empty value, so both have the
-/// same path, slots and item.
+/// same path, slots and service.
 fn secret_injection_rule(secret: &db::SecretRow, value: &str) -> InjectionRule {
     InjectionRule {
         path_pattern: secret
@@ -635,7 +1206,7 @@ fn secret_injection_rule(secret: &db::SecretRow, value: &str) -> InjectionRule {
             name: secret.name.clone(),
             scope: secret.scope.clone(),
         }),
-        item: Some(common::item_ref::ItemRef::secret(&secret.id)),
+        service: Some(common::service_ref::ServiceRef::secret(&secret.id)),
         allow_plain_http: secret.allow_plain_http,
     }
 }
@@ -651,7 +1222,7 @@ fn connection_rule_shapes(
 ) -> Vec<InjectionRule> {
     // Every rule below carries the connection's ref, so the request log
     // can name the connection that injected (it is cached with them).
-    let item = Some(common::item_ref::ItemRef::app_connection(&conn.id));
+    let service = Some(common::service_ref::ServiceRef::app_connection(&conn.id));
     let mut rules: Vec<InjectionRule> =
         apps::build_app_injection_rules(&conn.provider, hostname, token)
             .into_iter()
@@ -659,7 +1230,7 @@ fn connection_rule_shapes(
                 path_pattern,
                 injections,
                 secret: None,
-                item: item.clone(),
+                service: service.clone(),
                 allow_plain_http: conn.allow_plain_http,
             })
             .collect();
@@ -677,7 +1248,7 @@ fn connection_rule_shapes(
             path_pattern: "*".to_string(),
             injections: Vec::with_capacity(capacity),
             secret: None,
-            item,
+            service,
             allow_plain_http: conn.allow_plain_http,
         });
     }
@@ -693,7 +1264,7 @@ pub enum TokenFailure {
     Unavailable,
     /// The provider refused the stored credential for good
     /// (`apps::CredentialRevoked`). Only the user reconnecting the account can
-    /// fix it, so the request is answered with `connection_needs_reconnect`
+    /// fix it, so the request is answered with `service_needs_reconnect`
     /// before any approval hold.
     NeedsReconnect,
 }
@@ -717,64 +1288,61 @@ fn reconnect_refusal(error: &anyhow::Error, from_scoper: bool) -> Option<&apps::
     error.downcast_ref::<apps::CredentialRevoked>()
 }
 
-/// Every app connection the agent's v2 allow rules select, regardless of
+/// Every app connection the session's v2 allow rules select, regardless of
 /// host: the shared pool behind `resolve_app_connections` (which keeps the
 /// providers that inject on the host) and `resolve_alias_connections` (which
 /// keeps the provider owning a non-injecting alias host).
 async fn selected_app_connections(
     engine: &PolicyEngine,
-    agent: &db::AgentRow,
+    session: &db::SessionRow,
     selection: &db::InjectSelection,
 ) -> Result<Vec<db::AppConnectionRow>, ConnectError> {
-    let connections = match connection_pool(selection) {
-        InjectionPool::RuleSelected => {
-            // Rule-driven: the agent's allow rules name SPECIFIC connections
-            // (`kind=connection`) and/or ALL connections of a provider at a
-            // level (`kind=app` + `connection_scope`). Fetch the
-            // ORG/WORKSPACE-fenced pool and keep the connections a rule
-            // selects: a named id, or a (provider, scope) match. Attach the
-            // scope each one may reach below. Org-fence on the FETCH → a
-            // foreign id/scope can't pull a foreign connection.
-            // Never outside the vault: the vault's rows and the organization
-            // rows shared with it, then the second guard, so no rule (named
-            // id, app + scope, boundary) can bring in another vault's row or
-            // an organization row not shared.
-            let shared = shared_with_vault(&engine.pool, agent).await?;
-            let (own, linked) = tokio::join!(
-                db::find_app_connections_by_workspace(&engine.pool, &agent.workspace_id),
-                db::find_org_app_connections_by_ids(
-                    &engine.pool,
-                    &agent.organization_id,
-                    &shared.app_connection_ids,
-                ),
-            );
-            let mut merged = own.map_err(db_err)?;
-            merged.extend(linked.map_err(db_err)?);
-            db::within_vault(&mut merged, &agent.workspace_id, &shared.app_connection_ids);
-            for row in &mut merged {
-                row.vault_only = true;
-            }
-            merged.retain(|c| selection.selects_connection(&c.id, &c.provider, &c.scope));
-            // Org-scoped credentials always inject; the `RequestScope` hook
-            // decides whether an access limit is stamped on them.
-            // Its default stamps none.
-            stamp_access_limits(&mut merged, selection, context::hooks::request_scope());
-            merged
-        }
-        // An agent with no rule-driven selection reaches no app connections
-        // → none injected. As with secrets, WHICH connections an agent gets
-        // comes solely from its v2 allow rules. The legacy per-agent grant
-        // tables are dropped, and there is no all-mode fallback.
-        InjectionPool::Empty => Vec::new(),
-    };
-    Ok(connections)
+    // A session with no rule-driven selection reaches no app connections, so
+    // none is injected. As with secrets, WHICH connections a session gets
+    // comes solely from its v2 allow rules.
+    if !selection.picks_connections() {
+        return Ok(Vec::new());
+    }
+    // Rule-driven: the session's allow rules name SPECIFIC connections
+    // (`kind=connection`) and/or ALL connections of a provider at a
+    // level (`kind=app` + `connection_scope`). Fetch the
+    // ORG/WORKSPACE-fenced pool and keep the connections a rule
+    // selects: a named id, or a (provider, scope) match. Attach the
+    // scope each one may reach below. Org-fence on the FETCH → a
+    // foreign id/scope can't pull a foreign connection.
+    // Never outside the vault: the vault's rows and the organization
+    // rows shared with it, then the second guard, so no rule (named
+    // id, app + scope, boundary) can bring in another vault's row or
+    // an organization row not shared.
+    let shared = shared_with_vault(&engine.pool, session).await?;
+    let (own, linked) = tokio::join!(
+        db::find_app_connections_by_workspace(&engine.pool, &session.workspace_id),
+        db::find_org_app_connections_by_ids(
+            &engine.pool,
+            &session.organization_id,
+            &shared.app_connection_ids,
+        ),
+    );
+    let mut merged = own.map_err(db_err)?;
+    merged.extend(linked.map_err(db_err)?);
+    db::within_vault(
+        &mut merged,
+        &session.workspace_id,
+        &shared.app_connection_ids,
+    );
+    merged.retain(|c| selection.selects_connection(&c.id, &c.provider, &c.scope));
+    // Org-scoped credentials always inject; the `RequestScope` hook
+    // decides whether an access limit is stamped on them.
+    // Its default stamps none.
+    stamp_access_limits(&mut merged, selection, context::hooks::request_scope());
+    Ok(merged)
 }
 
 /// Stamp what each connection may reach: its own selected scope narrowed to
 /// the organization's boundary.
 ///
-/// Both halves matter. A grant that NAMES a connection carries its own scope
-/// (already composed with the boundary while folding); a PROVIDER-LEVEL grant
+/// Both halves matter. An allow rule that NAMES a connection carries its own scope
+/// (already composed with the boundary while folding); a PROVIDER-LEVEL allow rule
 /// carries none, and its connections are only known here — this is the first
 /// point at which those ids exist, so it is the only place their boundary can
 /// be applied. Re-applying a boundary already composed in the fold is a no-op:
@@ -789,10 +1357,7 @@ fn stamp_access_limits(
         // NULL). The default scope hook attaches none, so every per-request
         // scope check short-circuits on `None` and credentials inject
         // unscoped.
-        c.access_limit = scope.attach(
-            selection.boundaries.get(&c.id),
-            selection.connections.get(&c.id).and_then(|p| p.as_ref()),
-        );
+        c.access_limit = scope.attach(selection.boundary(&c.id), selection.access_limit(&c.id));
     }
 }
 
@@ -848,30 +1413,24 @@ struct CachedConnect {
     sealed_rules: Option<String>,
 }
 
-/// Which proof may read a cached connect response. The entry itself says
-/// it, so a key built for one proof never serves another.
+/// Which session token may read a cached connect response: an
+/// `oc_agent_` token, by its id, with the moment it stops. Never the secret,
+/// and never a hash of it. The entry itself says it, so an entry is never
+/// served to another token.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum Bound {
-    /// An `oc_agent_` credential, by its id, with the moment it
-    /// stops. Never the secret, and never a hash of it.
-    Credential {
-        token_id: String,
-        expires_at_ms: Option<i64>,
-    },
+struct Bound {
+    token_id: String,
+    expires_at_ms: Option<i64>,
 }
 
 impl Bound {
-    /// The binding for a response resolved for `agent`: the credential that
-    /// found the row. `None` for a row found any other way: nothing is cached.
-    fn of(agent: &db::AgentRow) -> Option<Self> {
-        agent
-            .credential_token_id
-            .as_deref()
-            .map(|token_id| Self::Credential {
-                token_id: token_id.to_string(),
-                expires_at_ms: agent.credential_expires_at_ms,
-            })
+    /// The binding for a response resolved for `session`: its token's id
+    /// and the moment it stops.
+    fn of(session: &db::SessionRow) -> Self {
+        Self {
+            token_id: session.token_id.clone(),
+            expires_at_ms: session.expires_at_ms,
+        }
     }
 }
 
@@ -921,18 +1480,11 @@ async fn load_connect(
         return Loaded::Miss;
     };
     // Checked before any decrypt.
-    match &entry.bound {
-        Bound::Credential {
-            token_id,
-            expires_at_ms,
-        } => {
-            if credentials::agent_token_id(token) != Some(token_id.as_str()) {
-                return Loaded::Miss;
-            }
-            if credentials::is_expired(*expires_at_ms, now_ms) {
-                return Loaded::Expired;
-            }
-        }
+    if credentials::session_token_id(token) != Some(entry.bound.token_id.as_str()) {
+        return Loaded::Miss;
+    }
+    if credentials::is_expired(entry.bound.expires_at_ms, now_ms) {
+        return Loaded::Expired;
     }
     let workspace_id = entry.response.workspace_id.clone().unwrap_or_default();
     let Some(rules) =
@@ -946,9 +1498,10 @@ async fn load_connect(
 }
 
 /// Test-only: cache a connect response exactly the way the resolver does for
-/// an agent credential (`token` must be one), sealed with the key of [`PolicyEngine::test_stub`], for the
+/// a session token (`token` must be one), sealed with the key of
+/// [`PolicyEngine::test_stub`], for the
 /// organization the key names.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn seed_connect_cache(
     cache: &dyn CacheStore,
     organization_id: &str,
@@ -963,9 +1516,9 @@ pub async fn seed_connect_cache(
             organization_id,
             key,
         },
-        &Bound::Credential {
-            token_id: credentials::agent_token_id(token)
-                .expect("an agent credential")
+        &Bound {
+            token_id: credentials::session_token_id(token)
+                .expect("a session token")
                 .to_string(),
             expires_at_ms: None,
         },
@@ -976,20 +1529,20 @@ pub async fn seed_connect_cache(
 
 /// A single app connection option returned in disambiguation responses.
 #[derive(Debug, Clone, serde::Serialize)]
-pub struct ConnectionChoice {
+pub struct ServiceChoice {
     pub id: String,
     pub label: Option<String>,
     pub provider: String,
     pub display_name: Option<&'static str>,
     /// The host this connection's credential is bound to (host-gated providers
     /// only). Absent — and absent from the wire — everywhere else, so the
-    /// existing 409/404 bodies and the `x-onecli-connections` header are
+    /// existing 409/404 bodies and the `x-onecli-services` header are
     /// unchanged for every provider that has no host gate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
 }
 
-impl ConnectionChoice {
+impl ServiceChoice {
     pub fn from_row(row: &db::AppConnectionRow) -> Self {
         Self::for_connection(&row.id, &row.provider, row.label.clone())
     }
@@ -1026,7 +1579,7 @@ impl ConnectionChoice {
     }
 }
 
-/// `provider` value of a custom-secret [`ConnectionChoice`].
+/// `provider` value of a custom-secret [`ServiceChoice`].
 pub const CUSTOM_PROVIDER: &str = "custom";
 
 /// Per-request outcome of choosing among the custom secrets on a host.
@@ -1035,32 +1588,32 @@ pub enum SecretSelection {
     /// The secret rules to merge, at most one custom secret per slot.
     /// `app_pin` is the pin to hand the app resolver: `None` when it named a
     /// secret. `advertised` is every custom secret that collides on a slot on
-    /// this host, listed in `x-onecli-connections` so the agent learns the
+    /// this host, listed in `x-onecli-services` so the agent learns the
     /// ids before it hits a collision.
     Rules {
         rules: Vec<InjectionRule>,
         app_pin: Option<String>,
-        advertised: Vec<ConnectionChoice>,
+        advertised: Vec<ServiceChoice>,
     },
     /// Two or more custom secrets fill one slot and no pin chose.
-    Ambiguous(Vec<ConnectionChoice>),
+    Ambiguous(Vec<ServiceChoice>),
     /// The pin names no allowed app connection or secret, and the custom
     /// secrets on this request collide, so it cannot be ignored.
-    NotFound(Vec<ConnectionChoice>),
+    NotFound(Vec<ServiceChoice>),
 }
 
 /// The colliding custom secrets on this host, as connection choices.
-fn secret_choices(rules: &[InjectionRule], host: &str) -> Vec<ConnectionChoice> {
+fn secret_choices(rules: &[InjectionRule], host: &str) -> Vec<ServiceChoice> {
     inject::secret_choice::colliding_secrets(rules)
         .iter()
-        .map(|s| ConnectionChoice::from_secret(s, host))
+        .map(|s| ServiceChoice::from_secret(s, host))
         .collect()
 }
 
 /// Choose among the custom secrets that would fill the same injection slot
 /// for this request (see `inject::secret_choice`). `rules` and
-/// `app_connections` are the agent's already-fenced pools, so a pin can
-/// only ever select something the agent is allowed to use.
+/// `app_connections` are the session's already-fenced pools, so a pin can
+/// only ever select something the session is allowed to use.
 #[must_use]
 pub fn select_secret_rules(
     rules: Vec<InjectionRule>,
@@ -1090,9 +1643,9 @@ pub fn select_secret_rules(
         SecretDisambiguation::Ambiguous(secrets) => {
             if pin.is_some() && !pin_is_app {
                 // An unknown pin: answer like an unknown app connection id.
-                let mut choices: Vec<ConnectionChoice> = app_connections
+                let mut choices: Vec<ServiceChoice> = app_connections
                     .iter()
-                    .map(ConnectionChoice::from_row)
+                    .map(ServiceChoice::from_row)
                     .collect();
                 choices.extend(advertised);
                 return SecretSelection::NotFound(choices);
@@ -1100,19 +1653,92 @@ pub fn select_secret_rules(
             SecretSelection::Ambiguous(
                 secrets
                     .iter()
-                    .map(|s| ConnectionChoice::from_secret(s, host))
+                    .map(|s| ServiceChoice::from_secret(s, host))
                     .collect(),
             )
         }
     }
 }
 
-/// Extract the connection ID from request headers.
-pub fn extract_connection_id(headers: &hyper::HeaderMap) -> Option<String> {
+/// The service a request names in its [`SERVICE_ID_HEADER`]. A value that
+/// is not readable text is still a header that was sent: it is read with
+/// its unreadable bytes replaced, so it names nothing and the request is
+/// refused, never sent as if it had named no service.
+pub fn extract_service_id(headers: &hyper::HeaderMap) -> Option<String> {
     headers
-        .get(CONNECTION_ID_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string())
+        .get(SERVICE_ID_HEADER)
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+}
+
+/// The two places a request's pin can come from: its own
+/// [`SERVICE_ID_HEADER`], and the proxy username of the tunnel it rides
+/// in ([`inject::ProxyCredential::service_id`]). Not an agent session:
+/// a pin lasts as long as one proxy setting does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServicePins<'a> {
+    /// The request's own header: a choice for this one request.
+    pub header: Option<&'a str>,
+    /// The proxy username `service-<id>`: a choice for every request
+    /// of a command that cannot send the header.
+    pub proxy_user: Option<&'a str>,
+}
+
+impl<'a> ServicePins<'a> {
+    /// The pin this request resolves with, given the session's services on
+    /// this host (`rules`, `app_connections`). The header always stands.
+    /// The proxy username's pin stands only where it names one of
+    /// those services: one proxy setting carries a command to many hosts, and
+    /// a pin meant for one must not turn another's call into a
+    /// `service_not_found`. Elsewhere the request resolves as if unpinned.
+    #[must_use]
+    pub fn choose(
+        self,
+        rules: &[InjectionRule],
+        app_connections: &[db::AppConnectionRow],
+    ) -> Option<&'a str> {
+        self.header.or_else(|| {
+            self.proxy_user.filter(|pin| {
+                app_connections.iter().any(|c| c.id == *pin)
+                    || inject::secret_choice::rules_name_secret(rules, pin)
+            })
+        })
+    }
+}
+
+/// What a request's pin is refused with when it names no service of the
+/// session on this host: the services it could have named. `None` when there
+/// is no pin or it names one of them.
+///
+/// The pin a request resolves with ([`ServicePins::choose`]) is either
+/// the header's, which always stands, or a proxy username's that names a
+/// service here. So a pin that names nothing here is one an agent sent on
+/// this very request. It is answered, never dropped: an agent that names a
+/// service and mistypes must not have its call sent with another credential.
+#[must_use]
+pub fn unknown_pin_choices(
+    pin: Option<&str>,
+    rules: &[InjectionRule],
+    app_connections: &[db::AppConnectionRow],
+    host: &str,
+) -> Option<Vec<ServiceChoice>> {
+    let pin = pin?;
+    let names_a_rule = rules.iter().any(|rule| {
+        rule.service.as_ref().is_some_and(|s| s.id == pin)
+            || rule.secret.as_ref().is_some_and(|s| s.id == pin)
+    });
+    if names_a_rule || app_connections.iter().any(|c| c.id == pin) {
+        return None;
+    }
+    let mut choices: Vec<ServiceChoice> = app_connections
+        .iter()
+        .map(ServiceChoice::from_row)
+        .collect();
+    for secret in rules.iter().filter_map(|rule| rule.secret.as_ref()) {
+        if !choices.iter().any(|choice| choice.id == secret.id) {
+            choices.push(ServiceChoice::from_secret(secret, host));
+        }
+    }
+    Some(choices)
 }
 
 /// Re-encode serialized JSON as pure ASCII: every non-ASCII char becomes a
@@ -1138,28 +1764,28 @@ fn ascii_json(json: &str) -> String {
     out
 }
 
-/// Inject the `x-onecli-connections` response header listing available connections.
+/// Inject the `x-onecli-services` response header listing available connections.
 ///
 /// `secret_choices` are custom secrets that collide on an injection slot on
 /// this host (see [`SecretSelection::Rules`]); they are listed after the
 /// apps. The JSON is ASCII-escaped so a non-ASCII label reads back intact.
-pub fn inject_connections_header<B>(
+pub fn inject_services_header<B>(
     resp: &mut hyper::Response<B>,
     app_connections: &[db::AppConnectionRow],
-    secret_choices: &[ConnectionChoice],
+    secret_choices: &[ServiceChoice],
 ) {
     if app_connections.is_empty() && secret_choices.is_empty() {
         return;
     }
-    let mut choices: Vec<ConnectionChoice> = app_connections
+    let mut choices: Vec<ServiceChoice> = app_connections
         .iter()
-        .map(ConnectionChoice::from_row)
+        .map(ServiceChoice::from_row)
         .collect();
     choices.extend(secret_choices.iter().cloned());
     if let Ok(json) = serde_json::to_string(&choices) {
         match hyper::header::HeaderValue::from_str(&ascii_json(&json)) {
             Ok(val) => {
-                resp.headers_mut().insert(CONNECTIONS_HEADER, val);
+                resp.headers_mut().insert(SERVICES_HEADER, val);
             }
             Err(e) => {
                 tracing::debug!(error = %e, "failed to encode connections header");
@@ -1171,10 +1797,44 @@ pub fn inject_connections_header<B>(
 /// Errors from the connect resolution.
 #[derive(Debug)]
 pub enum ConnectError {
-    /// Agent token is invalid (DB lookup found nothing).
+    /// Session token is invalid (DB lookup found nothing).
     InvalidToken,
-    /// An internal error occurred (DB query, decryption, etc.).
-    Internal(String),
+    /// The token is a session's own (its id and its secret check out), and
+    /// the session can no longer be used: it ended, ran out, its starter lost
+    /// the vault, or its vault's profile link is broken. Answered exactly as
+    /// [`Self::InvalidToken`]. Kept apart only so the bad-credential throttle
+    /// does not count it as a guess.
+    StoppedSession,
+    /// The token is a session's own, the session has not ended or run out,
+    /// and its starter cannot use its vault now (a person taken off it or
+    /// suspended, an identity that is paused). A new connection is answered
+    /// exactly as [`Self::InvalidToken`]. Inside a connection already open
+    /// the answer says paused, not over: the session works again when its
+    /// starter can.
+    PausedSession,
+    /// An internal error occurred (DB query, decryption, etc.), with its
+    /// cause chain.
+    Internal(anyhow::Error),
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidToken => f.write_str("the session token was not accepted"),
+            Self::StoppedSession => f.write_str("the agent session has stopped"),
+            Self::PausedSession => f.write_str("the agent session is paused"),
+            Self::Internal(error) => write!(f, "{error:#}"),
+        }
+    }
+}
+
+impl std::error::Error for ConnectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Internal(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
 }
 
 // ── PolicyEngine ───────────────────────────────────────────────────
@@ -1192,28 +1852,28 @@ pub use context::PolicyEngine;
 /// implemented only for `PolicyEngine`, so it adds no public API.
 #[async_trait::async_trait]
 pub trait PolicyEngineExt {
-    /// Look up the agent a proxy credential proves.
-    async fn find_agent(&self, agent_token: &str) -> Result<db::AgentRow, ConnectError>;
+    /// Look up the session a proxy credential proves.
+    async fn find_session(&self, session_token: &str) -> Result<db::SessionRow, ConnectError>;
 
     /// Check an `oc_agent_` credential against its hashed row.
-    async fn find_agent_by_credential(
+    async fn find_session_by_token(
         &self,
-        agent_token: &str,
-    ) -> Result<db::AgentRow, ConnectError>;
+        session_token: &str,
+    ) -> Result<db::SessionRow, ConnectError>;
 
-    /// Resolve what to do for an agent + host combination (without caching).
+    /// Resolve what to do for a session + host combination (without caching).
     async fn resolve_uncached(
         &self,
-        agent: &db::AgentRow,
+        session: &db::SessionRow,
         hostname: &str,
     ) -> Result<ConnectResponse, ConnectError>;
 
-    /// The secrets the agent's rules select that inject on this host, as
+    /// The secrets the session's rules select that inject on this host, as
     /// stored rows. Reads no value: nothing is decrypted and no outside
     /// source is asked.
     async fn select_secrets_for_host(
         &self,
-        agent: &db::AgentRow,
+        session: &db::SessionRow,
         hostname: &str,
         selection: &db::InjectSelection,
     ) -> Result<Vec<db::SecretRow>, ConnectError>;
@@ -1221,7 +1881,7 @@ pub trait PolicyEngineExt {
     /// Build injection rules from secrets matching this host.
     async fn resolve_secret_injections(
         &self,
-        agent: &db::AgentRow,
+        session: &db::SessionRow,
         hostname: &str,
         selection: &db::InjectSelection,
     ) -> Result<SecretInjections, ConnectError>;
@@ -1233,7 +1893,7 @@ pub trait PolicyEngineExt {
     async fn resolve_secret_value(
         &self,
         secret: &db::SecretRow,
-        agent: &db::AgentRow,
+        session: &db::SessionRow,
     ) -> Option<Secret>;
 
     /// Fetch app connections matching providers for this host (deferred resolution).
@@ -1241,21 +1901,21 @@ pub trait PolicyEngineExt {
     /// Returns the raw `AppConnectionRow` values filtered to providers that match
     /// the hostname. Decryption and injection rule building are deferred to
     /// per-request time via [`PolicyEngineExt::resolve_app_injection_for_request`] so that
-    /// multi-connection disambiguation can happen with the `x-onecli-connection-id` header.
+    /// multi-connection disambiguation can happen with the `x-onecli-service-id` header.
     async fn resolve_app_connections(
         &self,
-        agent: &db::AgentRow,
+        session: &db::SessionRow,
         hostname: &str,
         selection: &db::InjectSelection,
     ) -> Result<Vec<db::AppConnectionRow>, ConnectError>;
 
     /// For a non-injecting alias host (`apps::alias_host`, e.g.
-    /// `login.salesforce.com`), the agent's connections of the owning
+    /// `login.salesforce.com`), the session's connections of the owning
     /// provider, credentials stripped. Used only to tell the agent which host
     /// its connection is actually bound to.
     async fn resolve_alias_connections(
         &self,
-        agent: &db::AgentRow,
+        session: &db::SessionRow,
         hostname: &str,
         selection: &db::InjectSelection,
     ) -> Result<Vec<db::AppConnectionRow>, ConnectError>;
@@ -1324,18 +1984,24 @@ pub trait PolicyEngineExt {
         cache: &dyn CacheStore,
     ) -> Result<(Vec<InjectionRule>, Option<String>, Option<i64>), TokenFailure>;
 
-    /// What the workspace or org holds for this host that the agent's grants
-    /// (`selection`) do not attach. Probed only when no secret injects for this
-    /// agent, so an uncredentialed auth failure reads as "connected, but this
-    /// agent lacks access" rather than "not connected", and names the page that
-    /// fixes it. Secrets are checked before app connections, so a host with
-    /// both reports the secret.
-    async fn restricted_credential(
+    /// What the vault holds for this host that gives the session nothing:
+    /// a service the session does not list, or one it lists whose credential
+    /// the permission rows of `rules` withhold. Probed only when no secret
+    /// injects for this session, so an uncredentialed auth failure reads as
+    /// what is true ("the vault has it, this session does not", "its
+    /// permission is not set", "the vault says never") rather than "nothing
+    /// serves this host", and names the service. Secrets are checked before app connections, so a
+    /// host with both reports the secret.
+    ///
+    /// A read that fails is an error, like every other read of a connect:
+    /// "nothing" would tell the agent to ask for a service the vault has.
+    async fn unused(
         &self,
-        agent: &db::AgentRow,
+        session: &db::SessionRow,
         hostname: &str,
         selection: &db::InjectSelection,
-    ) -> Option<RestrictedCredential>;
+        rules: &db::PolicyV2Rules,
+    ) -> Result<Unused, ConnectError>;
 
     /// Extract the access token from a connection's decrypted credentials,
     /// refreshing it when expired (or minting a scoped one when the policy
@@ -1393,35 +2059,22 @@ pub trait PolicyEngineExt {
 
 #[async_trait::async_trait]
 impl PolicyEngineExt for PolicyEngine {
-    /// Look up the agent a proxy credential proves. The family is
+    /// Look up the session a proxy credential proves. The family is
     /// read from the prefix BEFORE any lookup: `oc_agent_` is checked against
-    /// its hashed row, and every other token (an old `aoc_` token too) is
-    /// refused without a query. So a managing key, a connect token
-    /// or anything else is never compared with an agent's rows.
-    async fn find_agent(&self, agent_token: &str) -> Result<db::AgentRow, ConnectError> {
-        let agent = match Family::of(agent_token) {
-            Family::Agent => self.find_agent_by_credential(agent_token).await?,
+    /// its hashed row, and every other token is refused without a query. So
+    /// a managing key, an auth key or anything else is never compared with
+    /// a session's rows.
+    async fn find_session(&self, session_token: &str) -> Result<db::SessionRow, ConnectError> {
+        match Family::of(session_token) {
+            Family::Session => self.find_session_by_token(session_token).await,
             family => {
                 warn!(
                     family = family.as_str(),
-                    "connect refused: not an agent credential"
+                    "connect refused: not a session's token"
                 );
-                return Err(ConnectError::InvalidToken);
+                Err(ConnectError::InvalidToken)
             }
-        };
-        // No profile row, or a broken profile link, fails closed, refused
-        // like an unknown token: never a resolved connect whose rules could
-        // still allow. The reason is for the log only.
-        if let db::AgentAccess::Broken(reason) = agent.access() {
-            warn!(
-                agent_id = %agent.id,
-                workspace_id = %agent.workspace_id,
-                reason = reason.as_str(),
-                "connect refused: the agent has no working profile link"
-            );
-            return Err(ConnectError::InvalidToken);
         }
-        Ok(agent)
     }
 
     /// Check an `oc_agent_` credential: read its id from the token,
@@ -1429,66 +2082,135 @@ impl PolicyEngineExt for PolicyEngine {
     /// with the stored hash in constant time, then check the expiry. Every
     /// failure is the same refusal. Logs the credential's id at most, never
     /// the token or a hash.
-    async fn find_agent_by_credential(
+    async fn find_session_by_token(
         &self,
-        agent_token: &str,
-    ) -> Result<db::AgentRow, ConnectError> {
+        session_token: &str,
+    ) -> Result<db::SessionRow, ConnectError> {
         // No pepper: nothing can be checked, so nothing is accepted. The one
         // warning about it is written at start.
         if !self.credentials.can_hash() {
-            debug!("connect refused: this gateway cannot check agent credentials");
+            debug!("connect refused: this gateway cannot check session tokens");
             return Err(ConnectError::InvalidToken);
         }
         // Not exactly the shape: refused without a lookup.
         let token_id =
-            credentials::agent_token_id(agent_token).ok_or(ConnectError::InvalidToken)?;
-        let row = db::find_agent_by_credential_id(&self.pool, token_id)
+            credentials::session_token_id(session_token).ok_or(ConnectError::InvalidToken)?;
+        if let Some(stopped) = remembered_as_stopped(&self.credentials, token_id, session_token) {
+            return Err(stopped);
+        }
+        let Some(row) = db::find_session_by_token_id(&self.pool, token_id)
             .await
             .map_err(db_err)?
-            .ok_or(ConnectError::InvalidToken)?;
-        let Some(matched) = self.credentials.matches(agent_token, &row.secret_hash) else {
-            warn!(token_id = %token_id, "connect refused: agent credential does not match");
+        else {
+            // No live session. One more question, and one compare, the same
+            // for a session that stopped and for an id nobody has: the time
+            // a refusal takes does not tell those two apart. It does tell a
+            // live id from both (a wrong secret under a live id is refused
+            // after one question): an id is not the secret, and that guess
+            // is the one the throttle counts.
+            let stored = db::find_any_session_hash_by_token_id(&self.pool, token_id)
+                .await
+                .map_err(db_err)?;
+            let (hash, vault_id, ended) = match &stored {
+                Some((hash, vault_id, ended)) => (hash.as_str(), vault_id.as_str(), *ended),
+                None => (NO_SESSION_HASH, "", false),
+            };
+            if self.credentials.matches(session_token, hash).is_none() {
+                return Err(ConnectError::InvalidToken);
+            }
+            warn!(token_id = %token_id, ended, "connect refused: agent session ended or ran out");
+            if STOPPED_SESSIONS.len() >= STOPPED_MEMO_MAX {
+                STOPPED_SESSIONS.clear();
+            }
+            let kept_for = if ended {
+                ENDED_MEMO_TTL
+            } else {
+                RUN_OUT_MEMO_TTL
+            };
+            STOPPED_SESSIONS.insert(
+                token_id.to_string(),
+                StoppedSession {
+                    hash: hash.to_string(),
+                    vault_id: vault_id.to_string(),
+                    until: std::time::Instant::now() + kept_for,
+                },
+            );
+            return Err(ConnectError::StoppedSession);
+        };
+        let Some(matched) = self.credentials.matches(session_token, &row.secret_hash) else {
+            warn!(token_id = %token_id, "connect refused: session token does not match");
             return Err(ConnectError::InvalidToken);
         };
-        if credentials::is_expired(row.agent.credential_expires_at_ms, credentials::now_ms()) {
+        // The lookup's own clock already refused an expired session. This is
+        // the same check by this process's clock, the one a cache hit uses.
+        if credentials::is_expired(row.session.expires_at_ms, credentials::now_ms()) {
             warn!(
                 token_id = %token_id,
-                agent_id = %row.agent.id,
-                "connect refused: agent credential expired"
+                session_id = %row.session.id,
+                "connect refused: agent session expired"
             );
-            return Err(ConnectError::InvalidToken);
+            return Err(ConnectError::StoppedSession);
+        }
+        match usable(&self.pool, &row.session).await.map_err(db_err)? {
+            Usable::Yes => {}
+            Usable::StarterMayNot => {
+                warn!(
+                    token_id = %token_id,
+                    session_id = %row.session.id,
+                    starter = row.session.starter.kind(),
+                    // Recorded only for an identity's session.
+                    identity_id = row.session.starter.identity_id(),
+                    "connect refused: the session's starter may no longer use this vault"
+                );
+                return Err(ConnectError::PausedSession);
+            }
+            Usable::Broken(reason) => {
+                warn!(
+                    session_id = %row.session.id,
+                    workspace_id = %row.session.workspace_id,
+                    reason = reason.as_str(),
+                    "connect refused: the session's vault has no working profile link"
+                );
+                return Err(ConnectError::StoppedSession);
+            }
         }
 
         // After the answer is known, off the request's path. Neither write
         // decides anything: a failure is logged with ids only.
         if row.touch_due {
-            let (pool, id) = (self.pool.clone(), row.credential_id.clone());
+            let (pool, org, id) = (
+                self.pool.clone(),
+                row.session.organization_id.clone(),
+                row.session.id.clone(),
+            );
             tokio::spawn(async move {
-                if let Err(e) = db::touch_agent_credential(&pool, &id).await {
-                    warn!(credential_id = %id, error = %e, "could not record agent credential use");
+                if let Err(e) = db::touch_session(&pool, &org, &id).await {
+                    warn!(session_id = %id, error = %e, "could not record agent session use");
                 }
             });
         }
         if matched == PepperMatch::Old {
-            if let Some(current) = self.credentials.hash(agent_token) {
-                let (pool, id, old) = (
+            if let Some(current) = self.credentials.hash(session_token) {
+                let (pool, org, id, old) = (
                     self.pool.clone(),
-                    row.credential_id.clone(),
+                    row.session.organization_id.clone(),
+                    row.session.id.clone(),
                     row.secret_hash.clone(),
                 );
                 tokio::spawn(async move {
-                    if let Err(e) = db::rehash_agent_credential(&pool, &id, &old, &current).await {
-                        warn!(credential_id = %id, error = %e, "could not rehash agent credential");
+                    if let Err(e) = db::rehash_session_token(&pool, &org, &id, &old, &current).await
+                    {
+                        warn!(session_id = %id, error = %e, "could not rehash session token");
                     }
                 });
             }
         }
-        Ok(row.agent)
+        Ok(row.session)
     }
-    /// Resolve what to do for an agent + host combination (without caching).
+    /// Resolve what to do for a session + host combination (without caching).
     async fn resolve_uncached(
         &self,
-        agent: &db::AgentRow,
+        session: &db::SessionRow,
         hostname: &str,
     ) -> Result<ConnectResponse, ConnectError> {
         // Load the published new-model policy for this connection's scopes FIRST
@@ -1500,140 +2222,127 @@ impl PolicyEngineExt for PolicyEngine {
         // agent retries. So does a rule row the engine could only read in part
         // (`assemble::check_rows`): a partly read policy is never enforced.
         // Resolving empty instead would be doubly wrong: every request would
-        // decide Allow AND a selective agent would get no credentials, both
+        // decide Allow AND a session with a selection would get no credentials, both
         // cached for ~60s. An empty set from a good load means no rules are
-        // published, which decides Allow (item permissions still apply).
-        // The agent's vault profile. `find_agent` already refused an agent
-        // with no profile row or a broken link.
-        let profile_id = match agent.access() {
-            db::AgentAccess::Profile(id) => id,
-            db::AgentAccess::Broken(_) => return Err(ConnectError::InvalidToken),
+        // published, which decides Allow (service permissions still apply).
+        // The profile of the session's vault. `find_session` already refused
+        // a session whose vault has none, or a broken link.
+        let profile_id = match session.access() {
+            db::SessionAccess::Profile(id) => id,
+            db::SessionAccess::Broken(_) => return Err(ConnectError::StoppedSession),
         };
         let policy_rules_v2 = policy_engine::load_connect_v2(
             &self.pool,
-            &agent.organization_id,
-            &agent.workspace_id,
+            &session.organization_id,
+            &session.workspace_id,
             Some(profile_id.as_str()),
         )
         .await
         .map_err(db_err)?;
-        let inject_selection = policy_engine::derive_inject_selection(
-            &policy_rules_v2,
-            context::hooks::request_scope(),
-        );
+        let inject_selection = session_selection(self, session, &policy_rules_v2).await?;
 
         let SecretInjections {
             rules: injection_rules,
             unavailable: secret_unavailable,
         } = self
-            .resolve_secret_injections(agent, hostname, &inject_selection)
+            .resolve_secret_injections(session, hostname, &inject_selection)
             .await?;
         let app_connections = self
-            .resolve_app_connections(agent, hostname, &inject_selection)
+            .resolve_app_connections(session, hostname, &inject_selection)
             .await?;
         let alias_connections = self
-            .resolve_alias_connections(agent, hostname, &inject_selection)
+            .resolve_alias_connections(session, hostname, &inject_selection)
             .await?;
         // Intercept when this host has a credential to inject. Enforcement does
-        // NOT depend on this: `gateway.rs` forces MITM for every authenticated
+        // NOT depend on this: `server/src/lib.rs` forces MITM for every authenticated
         // agent, so a block / rate-limit / approval rule on an uncredentialed host
         // is intercepted and enforced regardless. Keeping a rule-derived term here
-        // would only suppress the vault fallback (`gateway.rs` runs it when
-        // `!intercept`) for hosts some rule happens to name — including rules
-        // scoped to a different agent.
+        // would only suppress the password manager fallback for hosts some
+        // rule happens to name. Whether that fallback may run is
+        // `ConnectResponse::source_may_fill_in`.
         let has_credentials = !injection_rules.is_empty() || !app_connections.is_empty();
 
-        // Check if the workspace has credentials (secrets or app connections) for
-        // this host that the agent's grants don't attach — surfaced as an
-        // `access_restricted` error pointing at the attach surface instead of a
-        // generic credential-not-found. Skipped when the agent WAS granted a
-        // secret here whose value could not be read: that agent has access, and
-        // telling it to attach a key it already holds sends the person to the
-        // wrong fix (`credential_unavailable` answers instead).
+        // Whether the vault has a service for this host that the session
+        // cannot use, answered as `not_in_session` instead of `no_service`.
+        // Skipped when the session HAS a secret here whose value could not be
+        // read: telling it to ask for a key it already holds sends the person
+        // to the wrong fix (`credential_unavailable` answers instead).
+        let credential_skipped = secret_unavailable.is_some();
         let credential_unavailable = secret_unavailable.filter(|_| injection_rules.is_empty());
-        let access_restricted = if injection_rules.is_empty() && credential_unavailable.is_none() {
-            self.restricted_credential(agent, hostname, &inject_selection)
-                .await
+        let Unused {
+            not_in_session,
+            withheld,
+        } = if injection_rules.is_empty() && credential_unavailable.is_none() {
+            self.unused(session, hostname, &inject_selection, &policy_rules_v2)
+                .await?
         } else {
-            None
+            Unused::default()
         };
 
-        let plan = usage_tier(context::hooks::usage_meter(), agent).await;
+        let plan = usage_tier(context::hooks::usage_meter(), session).await;
 
         // Resolve which apps this workspace may connect, cached here
         // so the per-request pre-check is DB-free. "All available" with the
         // default app access hook.
-        let reachable_apps = reachable_apps(self, agent).await;
+        let reachable_apps = reachable_apps(self, session).await;
 
         Ok(ConnectResponse {
             intercept: has_credentials
-                || access_restricted.is_some()
+                || not_in_session.is_some()
+                || !withheld.is_empty()
                 || credential_unavailable.is_some(),
             injection_rules,
             app_connections,
-            workspace_id: Some(agent.workspace_id.clone()),
-            organization_id: Some(agent.organization_id.clone()),
-            agent_id: Some(agent.id.clone()),
-            agent_name: Some(agent.name.clone()),
-            agent_identifier: agent.identifier.clone(),
-            access_restricted,
+            workspace_id: Some(session.workspace_id.clone()),
+            organization_id: Some(session.organization_id.clone()),
+            session_id: Some(session.id.clone()),
+            session_name: Some(session.name.clone()),
+            sources: inject_selection.session().source_providers.clone(),
+            not_in_session,
+            withheld,
             credential_unavailable,
-            credential_skipped: secret_unavailable.is_some(),
+            credential_skipped,
             plan,
             policy_rules_v2,
             reachable_apps,
             alias_connections,
         })
     }
-    /// The secrets the agent's rules select that inject on this host, as
+    /// The secrets the session's rules select that inject on this host, as
     /// stored rows. Reads no value: nothing is decrypted and no outside
     /// source is asked.
     async fn select_secrets_for_host(
         &self,
-        agent: &db::AgentRow,
+        session: &db::SessionRow,
         hostname: &str,
         selection: &db::InjectSelection,
     ) -> Result<Vec<db::SecretRow>, ConnectError> {
-        let mut pool_secrets = if matches!(secret_pool(selection), InjectionPool::RuleSelected) {
-            // Never outside the vault: the vault's own secrets and the
-            // organization secrets shared with it, then the second guard. A
-            // rule naming another vault's secret, an organization secret not
-            // shared, or the organization level finds no row.
-            let shared = shared_with_vault(&self.pool, agent).await?;
-            let (own, linked) = tokio::join!(
-                db::find_secrets_by_workspace(&self.pool, &agent.workspace_id),
-                db::find_org_secrets_by_ids(&self.pool, &agent.organization_id, &shared.secret_ids),
-            );
-            let mut rows = own.map_err(db_err)?;
-            rows.extend(linked.map_err(db_err)?);
-            db::within_vault(&mut rows, &agent.workspace_id, &shared.secret_ids);
-            rows
-        } else {
-            Vec::new()
-        };
+        // A session with no rule-driven selection injects nothing: WHICH
+        // org/workspace secrets a session gets comes solely from its v2
+        // allow rules.
+        if !selection.picks_secrets() {
+            return Ok(Vec::new());
+        }
 
-        let secrets = match secret_pool(selection) {
-            InjectionPool::RuleSelected => {
-                // Rule-driven: the agent's allow rules name specific secrets
-                // (`secret_ids`) and/or "all secrets at a level"
-                // (`secret_scopes`). NARROW the ORG/WORKSPACE-fenced candidate
-                // pool to the named ids OR the named levels (a secret's own
-                // `scope` — "organization" / "workspace"). The org-fence is on
-                // the FETCH, so a rule naming another org's secret can't pull
-                // it (the id simply isn't in the pool).
-                pool_secrets.retain(|s| {
-                    selection.secret_ids.contains(&s.id)
-                        || selection.secret_scopes.contains(&s.scope)
-                });
-                pool_secrets
-            }
-            // An agent with no rule-driven selection injects nothing: WHICH
-            // org/workspace secrets an agent gets comes solely from its v2 allow
-            // rules (incl. the frozen equipment rules that mirror its old
-            // grants). The legacy per-agent grant tables are dropped, and
-            // there is no all-mode fallback.
-            InjectionPool::Empty => Vec::new(),
-        };
+        // Never outside the vault: the vault's own secrets and the
+        // organization secrets shared with it, then the second guard. A
+        // rule naming another vault's secret, an organization secret not
+        // shared, or the organization level finds no row.
+        let shared = shared_with_vault(&self.pool, session).await?;
+        let (own, linked) = tokio::join!(
+            db::find_secrets_by_workspace(&self.pool, &session.workspace_id),
+            db::find_org_secrets_by_ids(&self.pool, &session.organization_id, &shared.secret_ids),
+        );
+        let mut secrets = own.map_err(db_err)?;
+        secrets.extend(linked.map_err(db_err)?);
+        db::within_vault(&mut secrets, &session.workspace_id, &shared.secret_ids);
+        // Rule-driven: the session's allow rules name specific secrets
+        // (`secret_ids`) and/or "all secrets at a level" (`secret_scopes`).
+        // NARROW the fenced candidate pool to the named ids OR the named
+        // levels (a secret's own `scope`, "organization" or "workspace"). The
+        // org fence is on the FETCH, so a rule naming another org's secret
+        // can't pull it (the id simply isn't in the pool).
+        secrets.retain(|s| selection.selects_secret(&s.id, &s.scope));
 
         let matching: Vec<_> = secrets
             .into_iter()
@@ -1658,12 +2367,12 @@ impl PolicyEngineExt for PolicyEngine {
     /// Build injection rules from secrets matching this host.
     async fn resolve_secret_injections(
         &self,
-        agent: &db::AgentRow,
+        session: &db::SessionRow,
         hostname: &str,
         selection: &db::InjectSelection,
     ) -> Result<SecretInjections, ConnectError> {
         let matching = self
-            .select_secrets_for_host(agent, hostname, selection)
+            .select_secrets_for_host(session, hostname, selection)
             .await?;
 
         // One credential per LLM provider type, workspace over organization,
@@ -1680,10 +2389,10 @@ impl PolicyEngineExt for PolicyEngine {
             // Resolve the value from its source (inline column or live 1Password
             // reference); a failure skips the secret, exactly as a decrypt
             // failure always has, and is remembered so an upstream auth failure
-            // is answered with the truth (a granted credential that could not
-            // be read) instead of "this agent has no access".
-            let Some(value) = self.resolve_secret_value(secret, agent).await else {
-                unavailable = Some(SecretKind::of(&secret.type_));
+            // is answered with the truth (a selected credential that could not
+            // be read) instead of "this session has no access".
+            let Some(value) = self.resolve_secret_value(secret, session).await else {
+                unavailable = Some(secret.id.clone());
                 continue;
             };
 
@@ -1698,7 +2407,7 @@ impl PolicyEngineExt for PolicyEngine {
                     &self.crypto,
                     &self.pool,
                     value.expose(),
-                    &agent.organization_id,
+                    &session.organization_id,
                     &secret.id,
                 )
                 .await
@@ -1722,9 +2431,9 @@ impl PolicyEngineExt for PolicyEngine {
     async fn resolve_secret_value(
         &self,
         secret: &db::SecretRow,
-        agent: &db::AgentRow,
+        session: &db::SessionRow,
     ) -> Option<Secret> {
-        let workspace_id = agent.workspace_id.as_str();
+        let workspace_id = session.workspace_id.as_str();
         match secret.value_source.as_str() {
             "onepassword" => {
                 let Some(op_ref) = secret.op_ref.as_deref() else {
@@ -1757,9 +2466,9 @@ impl PolicyEngineExt for PolicyEngine {
                     );
                     return None;
                 };
-                // Both secret pools are fetched fenced to the agent's
+                // Both secret pools are fetched fenced to the session's
                 // organization, so it is the secret's owner organization.
-                let owner = owners::SECRET_VALUE.owner(&agent.organization_id, &secret.id);
+                let owner = owners::SECRET_VALUE.owner(&session.organization_id, &secret.id);
                 match self.crypto.decrypt(encrypted, &owner).await {
                     Ok(v) => Some(v),
                     Err(e) => {
@@ -1780,10 +2489,10 @@ impl PolicyEngineExt for PolicyEngine {
     /// Returns the raw `AppConnectionRow` values filtered to providers that match
     /// the hostname. Decryption and injection rule building are deferred to
     /// per-request time via [`PolicyEngineExt::resolve_app_injection_for_request`] so that
-    /// multi-connection disambiguation can happen with the `x-onecli-connection-id` header.
+    /// multi-connection disambiguation can happen with the `x-onecli-service-id` header.
     async fn resolve_app_connections(
         &self,
-        agent: &db::AgentRow,
+        session: &db::SessionRow,
         hostname: &str,
         selection: &db::InjectSelection,
     ) -> Result<Vec<db::AppConnectionRow>, ConnectError> {
@@ -1794,11 +2503,12 @@ impl PolicyEngineExt for PolicyEngine {
         }
         debug!(host = %hostname, providers = ?providers, "app_connections: matched providers");
 
-        let matching: Vec<db::AppConnectionRow> = selected_app_connections(self, agent, selection)
-            .await?
-            .into_iter()
-            .filter(|c| providers.contains(&c.provider.as_str()))
-            .collect();
+        let matching: Vec<db::AppConnectionRow> =
+            selected_app_connections(self, session, selection)
+                .await?
+                .into_iter()
+                .filter(|c| providers.contains(&c.provider.as_str()))
+                .collect();
 
         debug!(host = %hostname, count = matching.len(), "app_connections: deferred connections");
         Ok(matching)
@@ -1806,14 +2516,14 @@ impl PolicyEngineExt for PolicyEngine {
 
     async fn resolve_alias_connections(
         &self,
-        agent: &db::AgentRow,
+        session: &db::SessionRow,
         hostname: &str,
         selection: &db::InjectSelection,
     ) -> Result<Vec<db::AppConnectionRow>, ConnectError> {
         let Some(alias) = apps::alias_host(hostname) else {
             return Ok(Vec::new());
         };
-        Ok(selected_app_connections(self, agent, selection)
+        Ok(selected_app_connections(self, session, selection)
             .await?
             .into_iter()
             .filter(|c| c.provider == alias.provider)
@@ -1871,7 +2581,7 @@ impl PolicyEngineExt for PolicyEngine {
                 return Ok(AppConnectionResult::NotFound {
                     connections: app_connections
                         .iter()
-                        .map(ConnectionChoice::from_row)
+                        .map(ServiceChoice::from_row)
                         .collect(),
                 });
             };
@@ -1881,7 +2591,7 @@ impl PolicyEngineExt for PolicyEngine {
             // Drive /drive/*) an id naming a different provider than the
             // request path builds rules that self-select to a path this
             // request isn't on, so NOTHING injects and the upstream 401
-            // surfaces as a bogus `access_restricted` — a credential the
+            // surfaces as a bogus `not_in_session`: a credential the
             // agent HAS looks unattached. When another attached connection
             // does serve this path, ignore the mismatched pin and fall through
             // to path narrowing below.
@@ -2000,7 +2710,7 @@ impl PolicyEngineExt for PolicyEngine {
                     let connections = app_connections
                         .iter()
                         .filter(|c| matching_providers.contains(&c.provider.as_str()))
-                        .map(ConnectionChoice::from_row)
+                        .map(ServiceChoice::from_row)
                         .collect();
                     return Ok(AppConnectionResult::MultipleProviders { connections });
                 }
@@ -2021,7 +2731,7 @@ impl PolicyEngineExt for PolicyEngine {
             // when NO connection injects: a serving sibling makes the mismatch
             // irrelevant to this request (the credential in play is the
             // sibling's), and surfacing it would mislead.
-            let mut host_mismatches: Vec<ConnectionChoice> = Vec::new();
+            let mut host_mismatches: Vec<ServiceChoice> = Vec::new();
             for conn in app_connections {
                 match resolve_connection(
                     self,
@@ -2123,7 +2833,7 @@ impl PolicyEngineExt for PolicyEngine {
         Ok(AppConnectionResult::Ambiguous {
             connections: app_connections
                 .iter()
-                .map(ConnectionChoice::from_row)
+                .map(ServiceChoice::from_row)
                 .collect(),
         })
     }
@@ -2235,7 +2945,7 @@ impl PolicyEngineExt for PolicyEngine {
                 "credential host mismatch: request host does not match the connection's bound host; no injection"
             );
             return Ok(AppConnectionResult::HostMismatch {
-                connections: vec![ConnectionChoice::from_row(conn).with_host(bound_host)],
+                connections: vec![ServiceChoice::from_row(conn).with_host(bound_host)],
             });
         }
 
@@ -2248,7 +2958,7 @@ impl PolicyEngineExt for PolicyEngine {
         //
         // Only this shape defers. An ordinary expired-token refresh is
         // persisted and would be needed by the next allowed request anyway, so
-        // deferring it would buy nothing. Session policies are EE grant data,
+        // deferring it would buy nothing. Session policies are rule data of the private build,
         // so an OSS deployment never defers.
         // The scoper is keyed by CREDENTIAL type (`github_app`), which lives in
         // the credentials payload — not by provider name (`github-app`), which
@@ -2299,7 +3009,7 @@ impl PolicyEngineExt for PolicyEngine {
             Ok(built) => built,
             Err(TokenFailure::NeedsReconnect) => {
                 return Ok(AppConnectionResult::NeedsReconnect {
-                    connection: ConnectionChoice::from_row(conn),
+                    connection: ServiceChoice::from_row(conn),
                 });
             }
             Err(TokenFailure::Unavailable) => return Ok(AppConnectionResult::NoConnections),
@@ -2432,55 +3142,50 @@ impl PolicyEngineExt for PolicyEngine {
 
         Ok((rules, rewrite_host, expires_at))
     }
-    async fn restricted_credential(
+    async fn unused(
         &self,
-        agent: &db::AgentRow,
+        session: &db::SessionRow,
         hostname: &str,
         selection: &db::InjectSelection,
-    ) -> Option<RestrictedCredential> {
-        // Check 1: the vault's own secrets matching this host. A failed query
-        // is logged and contributes nothing: this only picks which guidance
-        // an already-uncredentialed request gets. An agent is told about its
-        // vault's own only.
-        let secrets = db::find_secrets_by_workspace(&self.pool, &agent.workspace_id)
+        rules: &db::PolicyV2Rules,
+    ) -> Result<Unused, ConnectError> {
+        // Check 1: the vault's own secrets matching this host. A session is
+        // told about its vault's own only.
+        let secrets = db::find_secrets_by_workspace(&self.pool, &session.workspace_id)
             .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "restricted_credential: secrets query failed");
-                Vec::new()
+            .map_err(db_err)?;
+        if let Some(id) = out_of_session_secret(&secrets, hostname, selection.session()) {
+            return Ok(Unused {
+                not_in_session: Some(OutOfSession::Secret(id)),
+                withheld: Vec::new(),
             });
-        if let Some(kind) = restricted_secret_kind(&secrets, hostname) {
-            return Some(RestrictedCredential::Secret(kind));
         }
 
-        // Check 2: connected accounts of the host's apps in the agent's
-        // workspace or organization. An alias host (login.salesforce.com)
-        // counts for its owning provider, so an ungranted agent is sent to the
-        // switch, not told to connect.
+        // Check 2: connected accounts of the host's apps in the session's
+        // vault. An alias host (login.salesforce.com) counts for its owning
+        // provider, so a session that does not list the account is told to
+        // ask for it, not to connect one.
         let mut providers = apps::providers_for_host(hostname);
         if let Some(alias) = apps::alias_host(hostname) {
             providers.push(alias.provider);
         }
-        if providers.is_empty() {
-            return None;
-        }
-        let guidance = db::find_guidance_connections_in_vault(
-            &self.pool,
-            &agent.workspace_id,
-            &agent.organization_id,
-            &providers,
-        )
-        .await;
-        match guidance {
-            Ok(connections) if connections.is_empty() => None,
-            Ok(connections) => Some(RestrictedCredential::AppConnections(inactive_apps(
-                &connections,
-                selection,
-            ))),
-            Err(e) => {
-                tracing::warn!(error = %e, "restricted_credential: app connections query failed");
-                None
-            }
-        }
+        let connections = if providers.is_empty() {
+            Vec::new()
+        } else {
+            db::find_guidance_connections_in_vault(
+                &self.pool,
+                &session.workspace_id,
+                &session.organization_id,
+                &providers,
+            )
+            .await
+            .map_err(db_err)?
+        };
+        Ok(Unused {
+            not_in_session: (!connections.is_empty())
+                .then(|| OutOfSession::AppConnections(unlisted_apps(&connections, selection))),
+            withheld: withheld(&secrets, &connections, hostname, selection, rules),
+        })
     }
     async fn resolve_access_token(
         &self,
@@ -2819,9 +3524,9 @@ impl PolicyEngineExt for PolicyEngine {
         workspace_id: &str,
         provider: &str,
     ) -> Option<db::AppConfigRow> {
-        // Stays for an agent on its vault's profile: this is
+        // Stays for a session on its vault's profile: this is
         // the organization's own OAuth client, an app setting,
-        // not a credential. It only refreshes a connection the agent already
+        // not a credential. It only refreshes a connection the session already
         // reaches, and is looked up by that connection's own vault, so it is
         // always the same organization.
         let organization_id = db::find_organization_id_by_workspace(&self.pool, workspace_id)
@@ -2844,35 +3549,34 @@ impl PolicyEngineExt for PolicyEngine {
 // ── Error helpers ──────────────────────────────────────────────────────
 
 fn db_err(e: anyhow::Error) -> ConnectError {
-    ConnectError::Internal(format!("db error: {e:#}"))
+    ConnectError::Internal(e.context("db error"))
 }
 
 // ── Cached resolution ───────────────────────────────────────────────────
 
 /// Resolve with caching. Checks the generic `CacheStore` first, then
 /// queries the DB if needed. The cache key is [`connect_cache_key`]
-/// (`connect:v10:{org}:{workspace}:{agent_id}:{hostname}`), so cache
+/// (`connect:v11:{org}:{workspace}:{session_id}:{hostname}`), so cache
 /// invalidation can target all entries for a workspace by prefix.
 pub async fn resolve(
-    agent_token: &str,
+    session_token: &str,
     hostname: &str,
     policy_engine: &PolicyEngine,
     cache: &dyn CacheStore,
 ) -> Result<ConnectResponse, ConnectError> {
-    // Look up the agent first: its ids make the cache key. The token is
+    // Look up the session first: its ids make the cache key. The token is
     // never part of it. This runs on every call, so the credential itself
     // is checked at the door each time: a cache hit never stands in for it.
-    let agent = policy_engine.find_agent(agent_token).await?;
+    let session = policy_engine.find_session(session_token).await?;
 
-    let subject = connect_cache_subject(agent_token).ok_or(ConnectError::InvalidToken)?;
     let cache_key = connect_cache_key(
-        &agent.organization_id,
-        &agent.workspace_id,
-        &subject,
+        &session.organization_id,
+        &session.workspace_id,
+        &session.id,
         hostname,
     );
     let slot = sealed::CacheSlot {
-        organization_id: &agent.organization_id,
+        organization_id: &session.organization_id,
         key: &cache_key,
     };
 
@@ -2880,7 +3584,7 @@ pub async fn resolve(
         &policy_engine.crypto,
         cache,
         slot,
-        agent_token,
+        session_token,
         credentials::now_ms(),
     )
     .await
@@ -2889,53 +3593,76 @@ pub async fn resolve(
             debug!(host = %hostname, intercept = response.intercept, "resolve: cache hit");
             return Ok(*response);
         }
-        Loaded::Expired => return Err(expired_on_hit(&agent.id)),
+        Loaded::Expired => return Err(expired_on_hit(&session.id)),
         Loaded::Miss => {}
     }
 
     debug!(host = %hostname, "resolve: cache miss, querying DB");
 
-    // Query the database (agent already resolved, avoids re-querying)
-    let response = policy_engine.resolve_uncached(&agent, hostname).await?;
+    // Query the database (session already resolved, avoids re-querying)
+    let response = policy_engine.resolve_uncached(&session, hostname).await?;
 
-    if let Some(bound) = Bound::of(&agent) {
-        store_connect(&policy_engine.crypto, cache, slot, &bound, &response).await;
-    }
+    store_connect(
+        &policy_engine.crypto,
+        cache,
+        slot,
+        &Bound::of(&session),
+        &response,
+    )
+    .await;
 
     Ok(response)
 }
 
-/// A credential's cache entry said it has stopped. Refused like an unknown
-/// token. The log names the agent, never the token.
-fn expired_on_hit(agent_id: &str) -> ConnectError {
-    warn!(
-        agent_id = %agent_id,
-        "connect refused: agent credential expired (cache hit)"
-    );
-    ConnectError::InvalidToken
+/// A token of a session this process saw stop: within the last
+/// [`ENDED_MEMO_TTL`] for one that ended, [`RUN_OUT_MEMO_TTL`] for one that
+/// ran out. Refused with no query. The secret is still compared, so a wrong
+/// secret under a stopped session's id goes on to the full check and is
+/// counted as the guess it is.
+fn remembered_as_stopped(
+    hasher: &credentials::CredentialHasher,
+    token_id: &str,
+    session_token: &str,
+) -> Option<ConnectError> {
+    let stopped = STOPPED_SESSIONS.get(token_id)?.value().clone();
+    if std::time::Instant::now() >= stopped.until {
+        STOPPED_SESSIONS.remove(token_id);
+        return None;
+    }
+    hasher.matches(session_token, &stopped.hash)?;
+    Some(ConnectError::StoppedSession)
 }
 
-/// Resolve with caching, using a known `workspace_id` to skip the agent DB
+/// A credential's cache entry said it has stopped. Refused like an unknown
+/// token. The log names the session, never the token.
+fn expired_on_hit(session_id: &str) -> ConnectError {
+    warn!(
+        session_id = %session_id,
+        "connect refused: session token expired (cache hit)"
+    );
+    ConnectError::StoppedSession
+}
+
+/// Resolve with caching, using a known `workspace_id` to skip the session DB
 /// query on cache hits. Designed for per-request resolution inside MITM
-/// tunnels where the agent identity is already known from CONNECT time.
+/// tunnels where the session identity is already known from CONNECT time.
 ///
 /// On cache hit: zero DB queries (just a cache lookup).
-/// On cache miss: falls back to full resolution (agent query + DB).
+/// On cache miss: falls back to full resolution (session query + DB).
 pub async fn resolve_from_cache(
-    agent: CachedAgent<'_>,
+    session: CachedSession<'_>,
     hostname: &str,
     policy_engine: &PolicyEngine,
     cache: &dyn CacheStore,
 ) -> Result<ConnectResponse, ConnectError> {
-    let subject = connect_cache_subject(agent.token).ok_or(ConnectError::InvalidToken)?;
     let cache_key = connect_cache_key(
-        agent.organization_id,
-        agent.workspace_id,
-        &subject,
+        session.organization_id,
+        session.workspace_id,
+        session.session_id,
         hostname,
     );
     let slot = sealed::CacheSlot {
-        organization_id: agent.organization_id,
+        organization_id: session.organization_id,
         key: &cache_key,
     };
 
@@ -2943,46 +3670,54 @@ pub async fn resolve_from_cache(
         &policy_engine.crypto,
         cache,
         slot,
-        agent.token,
+        session.token,
         credentials::now_ms(),
     )
     .await
     {
         Loaded::Hit(response) => return Ok(*response),
-        Loaded::Expired => return Err(expired_on_hit(agent.agent_id)),
+        Loaded::Expired => return Err(expired_on_hit(session.session_id)),
         Loaded::Miss => {}
     }
 
     debug!(host = %hostname, "resolve_from_cache: cache miss, querying DB");
 
-    let row = policy_engine.find_agent(agent.token).await?;
+    let row = policy_engine.find_session(session.token).await?;
     let response = policy_engine.resolve_uncached(&row, hostname).await?;
-    // The token resolved to this agent at CONNECT time. A row that now names
-    // another one (the token was reissued) must not fill this agent's key.
-    if let Some(bound) = Bound::of(&row).filter(|_| row.id == agent.agent_id) {
-        store_connect(&policy_engine.crypto, cache, slot, &bound, &response).await;
+    // A token is one session's for good (its id is the session's own unique
+    // column), so the row found is the session this tunnel connected as.
+    // Checked all the same before its answer fills that session's key.
+    if row.id == session.session_id {
+        store_connect(
+            &policy_engine.crypto,
+            cache,
+            slot,
+            &Bound::of(&row),
+            &response,
+        )
+        .await;
     }
 
     Ok(response)
 }
 
-/// The agent a session already resolved at CONNECT time: the ids that make
+/// What a session already resolved at CONNECT time: the ids that make
 /// its cache key, and the token to resolve again on a miss. Named fields, so
 /// two `&str` ids can never be swapped by position.
 #[derive(Clone, Copy)]
-pub struct CachedAgent<'a> {
+pub struct CachedSession<'a> {
     pub organization_id: &'a str,
     pub workspace_id: &'a str,
-    pub agent_id: &'a str,
+    pub session_id: &'a str,
     pub token: &'a str,
 }
 
-impl std::fmt::Debug for CachedAgent<'_> {
+impl std::fmt::Debug for CachedSession<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CachedAgent")
+        f.debug_struct("CachedSession")
             .field("organization_id", &self.organization_id)
             .field("workspace_id", &self.workspace_id)
-            .field("agent_id", &self.agent_id)
+            .field("session_id", &self.session_id)
             .field("token", &"<redacted>")
             .finish()
     }
@@ -2995,8 +3730,8 @@ impl std::fmt::Debug for CachedAgent<'_> {
 /// Gmail, Calendar and Drive coexist by path prefix).
 ///
 /// Without this, two connections of a single provider (e.g. two Gmail accounts)
-/// make *every* path on the shared host ambiguous — including Calendar/Drive
-/// requests that are unambiguous by path — forcing an `x-onecli-connection-id`
+/// make *every* path on the shared host ambiguous (including Calendar/Drive
+/// requests that are unambiguous by path), forcing an `x-onecli-service-id`
 /// header on requests that need none. Dedicated hosts (`gmail.googleapis.com`,
 /// no path prefix) are not path-scoped, so the full set is returned unchanged.
 ///
@@ -3098,7 +3833,7 @@ enum HostGate {
 /// rule `credential_host_gate` applies), so a malformed value is reported
 /// as "no bound host" (reconnect) rather than handed to the agent as a
 /// destination. `None` when there is nothing to report.
-pub fn alias_host_choices(rows: &[db::AppConnectionRow]) -> Option<Vec<ConnectionChoice>> {
+pub fn alias_host_choices(rows: &[db::AppConnectionRow]) -> Option<Vec<ServiceChoice>> {
     if rows.is_empty() {
         return None;
     }
@@ -3112,7 +3847,7 @@ pub fn alias_host_choices(rows: &[db::AppConnectionRow]) -> Option<Vec<Connectio
                     .and_then(|v| v.as_str())
                     .map(apps::normalize_host)
                     .filter(|h| vouched_bound_host(&row.provider, h));
-                ConnectionChoice::from_row(row).with_host(bound)
+                ServiceChoice::from_row(row).with_host(bound)
             })
             .collect(),
     )
@@ -3182,36 +3917,35 @@ fn credential_host_mismatch(
 
 #[cfg(test)]
 mod tests {
-    /// The cached entry keeps the key the previous version stored, so a
-    /// restricted workspace stays restricted across a rolling deploy. A
-    /// renamed key would read as the default, every app.
     #[test]
-    fn a_cached_entry_keeps_its_reachable_apps_across_versions() {
-        const STORED_KEY: &str = "available_apps";
-        // A whole entry as the previous version wrote it: every field, with
-        // the app set under its stored key.
-        let mut legacy = serde_json::to_value(super::ConnectResponse::default()).expect("base");
-        let obj = legacy.as_object_mut().expect("object");
-        obj.remove("reachable_apps");
-        obj.insert(
-            STORED_KEY.into(),
-            serde_json::json!({"restricted": true, "providers": ["github"]}),
-        );
-        let resp: super::ConnectResponse = serde_json::from_value(legacy).expect("legacy entry");
-        assert!(resp.reachable_apps.restricted, "the restriction survives");
-        assert_eq!(resp.reachable_apps.providers, ["github"]);
+    fn a_password_manager_never_fills_in_for_a_service_the_session_may_not_use() {
+        use super::{ConnectResponse, OutOfSession, Withheld, Withholding};
+        assert!(ConnectResponse::default().source_may_fill_in());
 
-        let written = serde_json::to_value(&resp).expect("serialize");
-        assert_eq!(
-            written[STORED_KEY]["restricted"],
-            serde_json::json!(true),
-            "written under the stored key"
-        );
-        assert!(
-            written.get("reachable_apps").is_none(),
-            "never the new name"
-        );
+        let never = ConnectResponse {
+            withheld: vec![Withheld {
+                service_id: "sec-1".to_string(),
+                provider: None,
+                why: Withholding::Never,
+            }],
+            ..Default::default()
+        };
+        assert!(!never.source_may_fill_in());
+
+        let off_the_list = ConnectResponse {
+            not_in_session: Some(OutOfSession::Secret("sec-1".to_string())),
+            ..Default::default()
+        };
+        assert!(!off_the_list.source_may_fill_in());
+
+        // The session has a key here whose value could not be read.
+        let unreadable = ConnectResponse {
+            credential_unavailable: Some("sec-1".to_string()),
+            ..Default::default()
+        };
+        assert!(!unreadable.source_may_fill_in());
     }
+
     #[test]
     fn the_credential_header_is_set_only_when_a_secret_was_skipped() {
         let mut skipped = hyper::Response::new(());
@@ -3228,18 +3962,19 @@ mod tests {
         assert!(fine.headers().get(super::CREDENTIAL_HEADER).is_none());
     }
 
-    /// A cache entry written before the flag existed reads as "nothing
-    /// skipped", the answer that version gave, never a parse failure.
+    /// An entry without a field the v11 namespace always writes does not
+    /// parse, which the cache reads as a miss. It is never read as "no
+    /// sources, nothing out of the session, nothing withheld".
     #[test]
-    fn an_old_connect_response_reads_as_nothing_skipped() {
-        let resp: super::ConnectResponse =
-            serde_json::from_value(serde_json::json!({ "intercept": true })).expect("parses");
-        assert!(!resp.credential_skipped);
+    fn a_connect_response_missing_a_session_field_does_not_parse() {
+        let parsed: Result<super::ConnectResponse, _> =
+            serde_json::from_value(serde_json::json!({ "intercept": true }));
+        assert!(parsed.is_err(), "parsed: {parsed:?}");
     }
 
     #[test]
     fn connections_header_survives_non_ascii_labels() {
-        let choice = super::ConnectionChoice {
+        let choice = super::ServiceChoice {
             id: "sec-1".into(),
             label: Some("Clé prod 🔑".into()),
             provider: "custom".into(),
@@ -3247,10 +3982,10 @@ mod tests {
             host: None,
         };
         let mut resp = hyper::Response::new(());
-        super::inject_connections_header(&mut resp, &[], &[choice]);
+        super::inject_services_header(&mut resp, &[], &[choice]);
         let raw = resp
             .headers()
-            .get(super::CONNECTIONS_HEADER)
+            .get(super::SERVICES_HEADER)
             .expect("header present")
             .to_str()
             .expect("ascii header");
@@ -3266,66 +4001,54 @@ mod tests {
     }
 
     // ── Injection pool ───────────────────────────────────────────────
-    // The v2 selection is the WHOLE story for the ORG/WORKSPACE tiers: the old
-    // per-agent grant tables are unread and there is no all-mode merge, so
-    // there is nothing left to fall back to. The load-bearing property is
-    // that an agent with nothing selected draws NOTHING from those tiers.
-    // Anything else would hand a deliberately restricted agent every
-    // credential in the workspace and org.
+    // The v2 selection is the WHOLE story for the ORG/WORKSPACE tiers. The
+    // load-bearing property is that a session with nothing selected draws
+    // NOTHING from those tiers. Anything else would hand a deliberately
+    // restricted session every credential in the workspace and org.
 
-    fn selection_with_secret(id: &str) -> db::InjectSelection {
-        db::InjectSelection {
-            secret_ids: std::collections::HashSet::from([id.to_string()]),
-            ..Default::default()
-        }
-    }
-
-    fn selection_with_connection(id: &str) -> db::InjectSelection {
-        db::InjectSelection {
-            connections: std::collections::HashMap::from([(id.to_string(), None)]),
-            ..Default::default()
-        }
+    fn with_no_list(picks: db::RulePicks) -> db::InjectSelection {
+        picks.in_session(db::SessionServices::default())
     }
 
     #[test]
-    fn agent_without_a_selection_injects_nothing() {
+    fn session_without_a_selection_injects_nothing() {
         let empty = db::InjectSelection::default();
-        assert_eq!(
-            secret_pool(&empty),
-            InjectionPool::Empty,
+        assert!(
+            !empty.picks_secrets(),
             "no secret selection injects nothing from the org/workspace tiers"
         );
-        assert_eq!(
-            connection_pool(&empty),
-            InjectionPool::Empty,
+        assert!(
+            !empty.picks_connections(),
             "no connection selection injects no app connections"
         );
     }
 
     #[test]
-    fn agent_with_a_selection_draws_the_narrowed_pool() {
-        assert_eq!(
-            secret_pool(&selection_with_secret("sec-1")),
-            InjectionPool::RuleSelected
-        );
-        assert_eq!(
-            secret_pool(&db::InjectSelection {
+    fn session_with_a_selection_draws_the_narrowed_pool() {
+        assert!(with_no_list(db::RulePicks {
+            secret_ids: std::collections::HashSet::from(["sec-1".to_string()]),
+            ..Default::default()
+        })
+        .picks_secrets());
+        assert!(
+            with_no_list(db::RulePicks {
                 secret_scopes: vec!["workspace".to_string()],
                 ..Default::default()
-            }),
-            InjectionPool::RuleSelected,
+            })
+            .picks_secrets(),
             "a whole-level secret target selects too, not just named ids"
         );
-        assert_eq!(
-            connection_pool(&selection_with_connection("conn-1")),
-            InjectionPool::RuleSelected
-        );
-        assert_eq!(
-            connection_pool(&db::InjectSelection {
+        assert!(with_no_list(db::RulePicks {
+            connections: std::collections::HashMap::from([("conn-1".to_string(), None)]),
+            ..Default::default()
+        })
+        .picks_connections());
+        assert!(
+            with_no_list(db::RulePicks {
                 app_scopes: vec![("github".to_string(), "workspace".to_string())],
                 ..Default::default()
-            }),
-            InjectionPool::RuleSelected,
+            })
+            .picks_connections(),
             "a provider+level app target selects too"
         );
     }
@@ -3339,28 +4062,29 @@ mod tests {
             app_connections: vec![],
             workspace_id: None,
             organization_id: None,
-            agent_id: None,
-            agent_name: None,
-            agent_identifier: None,
-            access_restricted: None,
+            session_id: None,
+            session_name: None,
+            not_in_session: None,
+            withheld: Vec::new(),
             credential_unavailable: None,
             credential_skipped: false,
             plan: "pro".to_string(),
             policy_rules_v2: db::PolicyV2Rules::default(),
             reachable_apps: db::ReachableApps::default(),
             alias_connections: Vec::new(),
+            sources: Vec::new(),
         };
 
         store
             .set(
-                "connect:v10:acc_123:ws_1:agent_1:api.anthropic.com",
+                "connect:v11:acc_123:ws_1:session_1:api.anthropic.com",
                 &response,
                 60,
             )
             .await;
 
         let cached: Option<ConnectResponse> = store
-            .get("connect:v10:acc_123:ws_1:agent_1:api.anthropic.com")
+            .get("connect:v11:acc_123:ws_1:session_1:api.anthropic.com")
             .await;
         assert_eq!(cached, Some(response));
     }
@@ -3383,35 +4107,36 @@ mod tests {
                 path_pattern: "*".to_string(),
                 injections: vec![],
                 secret: None,
-                item: None,
+                service: None,
                 allow_plain_http: false,
             }],
             app_connections: vec![],
             workspace_id: Some("proj_1".to_string()),
             organization_id: Some("org_1".to_string()),
-            agent_id: Some("agent_1".to_string()),
-            agent_name: Some("Test".to_string()),
-            agent_identifier: None,
-            access_restricted: None,
+            session_id: Some("session_1".to_string()),
+            session_name: Some("Test".to_string()),
+            not_in_session: None,
+            withheld: Vec::new(),
             credential_unavailable: None,
             credential_skipped: false,
             plan: "pro".to_string(),
             policy_rules_v2: db::PolicyV2Rules::default(),
             reachable_apps: db::ReachableApps::default(),
             alias_connections: Vec::new(),
+            sources: Vec::new(),
         };
 
         // Pre-populate the cache under the key resolve() writes.
-        let key = connect_cache_key("org_1", "proj_1", "cred.aaaaaaaaaaaa", "api.example.com");
+        let key = connect_cache_key("org_1", "proj_1", "session_1", "api.example.com");
         seed_connect_cache(store.as_ref(), "org_1", &key, CRED_A, &response).await;
 
         // A hit never reaches the stub engine, so a wrong key would fail here.
         let engine = PolicyEngine::test_stub();
         let hit = resolve_from_cache(
-            CachedAgent {
+            CachedSession {
                 organization_id: "org_1",
                 workspace_id: "proj_1",
-                agent_id: "agent_1",
+                session_id: "session_1",
                 token: CRED_A,
             },
             "api.example.com",
@@ -3430,28 +4155,28 @@ mod tests {
     #[tokio::test]
     async fn a_rotated_token_misses_the_cache() {
         let store = new_store().await;
-        let key = connect_cache_key("org_1", "ws_1", "cred.aaaaaaaaaaaa", "api.example.com");
+        let key = connect_cache_key("org_1", "ws_1", "session_1", "api.example.com");
         let response = ConnectResponse {
             intercept: true,
-            agent_id: Some("agent_1".to_string()),
+            session_id: Some("session_1".to_string()),
             ..Default::default()
         };
         seed_connect_cache(store.as_ref(), "org_1", &key, CRED_A, &response).await;
         let engine = PolicyEngine::test_stub();
-        let agent = |token| CachedAgent {
+        let session = |token| CachedSession {
             organization_id: "org_1",
             workspace_id: "ws_1",
-            agent_id: "agent_1",
+            session_id: "session_1",
             token,
         };
         // Positive control: the token the entry was resolved for hits.
-        let hit = resolve_from_cache(agent(CRED_A), "api.example.com", &engine, store.as_ref())
+        let hit = resolve_from_cache(session(CRED_A), "api.example.com", &engine, store.as_ref())
             .await
             .expect("hit");
         assert!(hit.intercept);
         // The old token misses, and never sees the cached response.
         let old = resolve_from_cache(
-            agent(CRED_A_REISSUED),
+            session(CRED_A_REISSUED),
             "api.example.com",
             &engine,
             store.as_ref(),
@@ -3473,10 +4198,10 @@ mod tests {
     #[tokio::test]
     async fn an_entry_without_the_owner_organization_misses_the_cache() {
         let store = new_store().await;
-        let key = connect_cache_key("org_1", "ws_1", "cred.aaaaaaaaaaaa", "api.example.com");
+        let key = connect_cache_key("org_1", "ws_1", "session_1", "api.example.com");
         let response = ConnectResponse {
             intercept: true,
-            agent_id: Some("agent_1".to_string()),
+            session_id: Some("session_1".to_string()),
             app_connections: vec![db::AppConnectionRow {
                 id: "c1".into(),
                 provider: "resend".into(),
@@ -3488,14 +4213,14 @@ mod tests {
         };
         seed_connect_cache(store.as_ref(), "org_1", &key, CRED_A, &response).await;
         let engine = PolicyEngine::test_stub();
-        let agent = CachedAgent {
+        let session = CachedSession {
             organization_id: "org_1",
             workspace_id: "ws_1",
-            agent_id: "agent_1",
+            session_id: "session_1",
             token: CRED_A,
         };
         // Positive control: the entry as this build writes it hits.
-        let hit = resolve_from_cache(agent, "api.example.com", &engine, store.as_ref())
+        let hit = resolve_from_cache(session, "api.example.com", &engine, store.as_ref())
             .await
             .expect("hit");
         assert_eq!(hit.app_connections[0].owner_org_id, "org_1");
@@ -3509,34 +4234,83 @@ mod tests {
             .remove("owner_org_id");
         assert!(removed.is_some(), "the entry must have carried the field");
         store.set_raw(&key, &entry.to_string(), 60).await;
-        let old = resolve_from_cache(agent, "api.example.com", &engine, store.as_ref()).await;
+        let old = resolve_from_cache(session, "api.example.com", &engine, store.as_ref()).await;
         assert!(old.is_err(), "an entry with no owner must re-resolve");
     }
 
-    /// The deleted-agent twin: deleting an agent flushes its vault's connect
-    /// prefix, and that prefix covers the agent's entry, so the same token
-    /// re-resolves (and the database, which has no row, refuses it). Never
-    /// a hit on the cached credentials of an agent that is gone.
+    /// A database error keeps its cause: the chain is the error's source, and
+    /// its text names every step.
+    #[test]
+    fn an_internal_error_keeps_its_cause() {
+        let error = db_err(anyhow::anyhow!("connection refused").context("querying sessions"));
+        let source = std::error::Error::source(&error).expect("a source");
+        assert_eq!(source.to_string(), "db error");
+        assert_eq!(
+            error.to_string(),
+            "db error: querying sessions: connection refused"
+        );
+    }
+
+    /// With the database unreachable an approved request is not released:
+    /// the check at release fails closed.
     #[tokio::test]
-    async fn a_deleted_agent_misses_the_cache() {
+    async fn an_approved_request_is_not_released_when_the_database_cannot_be_asked() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(300))
+            .connect_lazy("postgres://unused:unused@127.0.0.1:9/unused")
+            .expect("lazy pool");
+        let engine = PolicyEngine::test_with_pool(pool, std::time::Duration::from_secs(1));
+        // A session the database would have to be asked about, and a request
+        // that names no session at all.
+        for session_id in [Some("session_1".to_string()), None] {
+            let ctx = context::ProxyContext {
+                workspace_id: Some("ws_1".to_string()),
+                organization_id: Some("org_1".to_string()),
+                session_id,
+                session_name: None,
+                session_token: "test-token".to_string(),
+            };
+            let held = HeldRequest {
+                proxy_ctx: &ctx,
+                policy_host: "api.example.com",
+                method: "POST",
+                path: "/v1/things",
+                has_injections: true,
+                is_llm_host: false,
+                winning_connection_id: None,
+                injected_secret_ids: &[],
+            };
+            assert!(matches!(
+                release_check(&engine, &held).await,
+                Release::Unavailable
+            ));
+        }
+    }
+
+    /// The ended-session twin: ending a session flushes its vault's connect
+    /// prefix, and that prefix covers the session's entry, so the same token
+    /// re-resolves (and the database, which has no row, refuses it). Never
+    /// a hit on the cached credentials of a session that is gone.
+    #[tokio::test]
+    async fn an_ended_session_misses_the_cache() {
         let store = new_store().await;
-        let key = connect_cache_key("org_1", "ws_1", "cred.aaaaaaaaaaaa", "api.example.com");
+        let key = connect_cache_key("org_1", "ws_1", "session_1", "api.example.com");
         assert!(key.starts_with(&connect_cache_prefix("org_1", "ws_1")));
         let response = ConnectResponse {
             intercept: true,
-            agent_id: Some("agent_1".to_string()),
+            session_id: Some("session_1".to_string()),
             ..Default::default()
         };
         seed_connect_cache(store.as_ref(), "org_1", &key, CRED_A, &response).await;
         let engine = PolicyEngine::test_stub();
-        let agent = CachedAgent {
+        let session = CachedSession {
             organization_id: "org_1",
             workspace_id: "ws_1",
-            agent_id: "agent_1",
+            session_id: "session_1",
             token: CRED_A,
         };
         // Positive control: before the delete, the entry hits.
-        let hit = resolve_from_cache(agent, "api.example.com", &engine, store.as_ref())
+        let hit = resolve_from_cache(session, "api.example.com", &engine, store.as_ref())
             .await
             .expect("hit");
         assert!(hit.intercept);
@@ -3544,40 +4318,29 @@ mod tests {
         store
             .del_by_prefix(&connect_cache_prefix("org_1", "ws_1"))
             .await;
-        let after = resolve_from_cache(agent, "api.example.com", &engine, store.as_ref()).await;
-        assert!(after.is_err(), "a deleted agent must re-resolve, not hit");
+        let after = resolve_from_cache(session, "api.example.com", &engine, store.as_ref()).await;
+        assert!(after.is_err(), "an ended session must re-resolve, not hit");
     }
 
-    /// A vault-only connection's injection key carries `:pool=vault` before
-    /// the session policy, a no-row one is byte for byte the old key, and
-    /// both sit under the same connection prefix, so the per-connection and
-    /// per-vault flushes drop both.
+    /// A connection's injection key is the host under its connection's
+    /// prefix, so the per-connection and per-vault flushes drop it.
     #[test]
-    fn the_injection_key_splits_the_pools_under_one_prefix() {
-        let mut conn = conn("c1", "github");
-        let legacy = injection_cache_key("org_1", "ws_1", &conn, "api.github.com");
-        assert_eq!(legacy, "app_injection:v5:org_1:ws_1:c1:api.github.com");
-        conn.vault_only = true;
-        let vault = injection_cache_key("org_1", "ws_1", &conn, "api.github.com");
-        assert_eq!(
-            vault,
-            "app_injection:v5:org_1:ws_1:c1:api.github.com:pool=vault"
-        );
-        for key in [&legacy, &vault] {
-            assert!(key.starts_with(&connection_injection_cache_prefix("org_1", "ws_1", "c1")));
-            assert!(key.starts_with(&injection_cache_prefix("org_1", "ws_1")));
-        }
+    fn the_injection_key_sits_under_its_connection_prefix() {
+        let key = injection_cache_key("org_1", "ws_1", &conn("c1", "github"), "api.github.com");
+        assert_eq!(key, "app_injection:v6:org_1:ws_1:c1:api.github.com");
+        assert!(key.starts_with(&connection_injection_cache_prefix("org_1", "ws_1", "c1")));
+        assert!(key.starts_with(&injection_cache_prefix("org_1", "ws_1")));
         // The session-policy half: `deferred_injection_tests`.
     }
 
-    /// The connect key names the agent by id. The token appears nowhere in
+    /// The connect key names the session by id. The token appears nowhere in
     /// it, and the namespace carries its version.
     #[test]
     fn connect_cache_key_holds_ids_only() {
-        let key = connect_cache_key("org_1", "ws_1", "agent_1", "api.example.com");
-        assert_eq!(key, "connect:v10:org_1:ws_1:agent_1:api.example.com");
+        let key = connect_cache_key("org_1", "ws_1", "session_1", "api.example.com");
+        assert_eq!(key, "connect:v11:org_1:ws_1:session_1:api.example.com");
         assert!(key.starts_with(&connect_cache_prefix("org_1", "ws_1")));
-        assert!(injection_cache_prefix("org_1", "ws_1").starts_with("app_injection:v5:"));
+        assert!(injection_cache_prefix("org_1", "ws_1").starts_with("app_injection:v6:"));
     }
 
     /// No serialized shared-cache entry holds a plain value: every cached
@@ -3600,7 +4363,7 @@ mod tests {
                 },
             ],
             secret: None,
-            item: None,
+            service: None,
             allow_plain_http: false,
         }];
         let response = ConnectResponse {
@@ -3608,11 +4371,10 @@ mod tests {
             injection_rules: rules.clone(),
             workspace_id: Some("ws_1".to_string()),
             organization_id: Some("org_1".to_string()),
-            agent_id: Some("agent_1".to_string()),
+            session_id: Some("session_1".to_string()),
             ..Default::default()
         };
-        let connect_key =
-            connect_cache_key("org_1", "ws_1", "cred.aaaaaaaaaaaa", "api.example.com");
+        let connect_key = connect_cache_key("org_1", "ws_1", "session_1", "api.example.com");
         seed_connect_cache(store.as_ref(), "org_1", &connect_key, CRED_A, &response).await;
         let conn = conn("c1", "github");
         seed_app_injection_cache(
@@ -3674,7 +4436,7 @@ mod tests {
     async fn seed_bound(store: &dyn CacheStore, key: &str, bound: &Bound) {
         let response = ConnectResponse {
             intercept: true,
-            agent_id: Some("agent_1".to_string()),
+            session_id: Some("session_1".to_string()),
             ..Default::default()
         };
         store_connect(
@@ -3703,25 +4465,17 @@ mod tests {
         }
     }
 
-    /// An agent credential is cached by its id: the key holds the id, and
-    /// neither the key nor the entry holds the token or its secret part.
+    /// A session's answer is cached under the session's id: neither the key
+    /// nor the entry holds the token or its secret part.
     #[tokio::test]
-    async fn a_credential_is_cached_by_its_id_never_by_the_token() {
+    async fn a_session_is_cached_by_its_id_never_by_the_token() {
         let store = new_store().await;
-        let subject = connect_cache_subject(CRED_A).expect("a subject");
-        assert_eq!(subject, "cred.aaaaaaaaaaaa");
-        let key = connect_cache_key("org_1", "ws_1", &subject, "api.example.com");
-        assert_eq!(
-            key,
-            "connect:v10:org_1:ws_1:cred.aaaaaaaaaaaa:api.example.com"
-        );
+        let key = connect_cache_key("org_1", "ws_1", "session_1", "api.example.com");
+        assert_eq!(key, "connect:v11:org_1:ws_1:session_1:api.example.com");
         // The vault's flush prefix still covers it.
         assert!(key.starts_with(&connect_cache_prefix("org_1", "ws_1")));
-        // Not exactly a credential: no subject, so nothing is read or written.
-        assert_eq!(connect_cache_subject("aoc_x"), None);
-        assert_eq!(connect_cache_subject("oc_agent_nope"), None);
 
-        let bound = Bound::Credential {
+        let bound = Bound {
             token_id: "aaaaaaaaaaaa".to_string(),
             expires_at_ms: None,
         };
@@ -3744,7 +4498,7 @@ mod tests {
         seed_bound(
             store.as_ref(),
             &key,
-            &Bound::Credential {
+            &Bound {
                 token_id: "aaaaaaaaaaaa".to_string(),
                 expires_at_ms: None,
             },
@@ -3760,7 +4514,7 @@ mod tests {
         );
         for other in [
             CRED_B,
-            "aoc_token",
+            "not-a-onecli-token",
             "oc_agent_aaaaaaaaaaaa",
             "aaaaaaaaaaaa",
             "",
@@ -3778,11 +4532,11 @@ mod tests {
     #[tokio::test]
     async fn an_expired_credential_stops_on_a_cache_hit() {
         let store = new_store().await;
-        let key = connect_cache_key("org_1", "ws_1", "cred.aaaaaaaaaaaa", "api.example.com");
+        let key = connect_cache_key("org_1", "ws_1", "session_1", "api.example.com");
         seed_bound(
             store.as_ref(),
             &key,
-            &Bound::Credential {
+            &Bound {
                 token_id: "aaaaaaaaaaaa".to_string(),
                 expires_at_ms: Some(10_000),
             },
@@ -3805,10 +4559,10 @@ mod tests {
         // stopped a second ago is refused, and the unreachable pool of the
         // stub proves no lookup stood in for it (that would be Internal).
         let engine = PolicyEngine::test_stub();
-        let agent = CachedAgent {
+        let session = CachedSession {
             organization_id: "org_1",
             workspace_id: "ws_1",
-            agent_id: "agent_1",
+            session_id: "session_1",
             token: CRED_A,
         };
         for (expires_at_ms, expect_hit) in [
@@ -3819,38 +4573,43 @@ mod tests {
             seed_bound(
                 store.as_ref(),
                 &key,
-                &Bound::Credential {
+                &Bound {
                     token_id: "aaaaaaaaaaaa".to_string(),
                     expires_at_ms,
                 },
             )
             .await;
-            let got = resolve_from_cache(agent, "api.example.com", &engine, store.as_ref()).await;
+            let got = resolve_from_cache(session, "api.example.com", &engine, store.as_ref()).await;
             match (expect_hit, got) {
                 (true, Ok(response)) => assert!(response.intercept),
-                (false, Err(ConnectError::InvalidToken)) => {}
+                (false, Err(ConnectError::StoppedSession)) => {}
                 (_, other) => panic!("{expires_at_ms:?}: {:?}", other.map(|r| r.intercept)),
             }
         }
     }
 
-    /// What a row binds to: a row found by a credential binds to it, with
-    /// its expiry. Any other row binds to nothing and is not cached.
+    /// What a row binds to: its token's id, with the moment it stops.
     #[test]
-    fn a_resolved_row_binds_to_the_proof_that_found_it() {
-        let by_credential = db::AgentRow {
-            credential_token_id: Some("aaaaaaaaaaaa".to_string()),
-            credential_expires_at_ms: Some(42),
+    fn a_resolved_row_binds_to_its_token() {
+        let session = db::SessionRow {
+            token_id: "aaaaaaaaaaaa".to_string(),
+            expires_at_ms: Some(42),
             ..Default::default()
         };
         assert_eq!(
-            Bound::of(&by_credential),
-            Some(Bound::Credential {
+            Bound::of(&session),
+            Bound {
                 token_id: "aaaaaaaaaaaa".to_string(),
                 expires_at_ms: Some(42),
-            })
+            }
         );
-        assert_eq!(Bound::of(&db::AgentRow::default()), None);
+        assert_eq!(
+            Bound::of(&db::SessionRow::default()),
+            Bound {
+                token_id: String::new(),
+                expires_at_ms: None,
+            }
+        );
     }
 
     /// The family is read before any lookup. The stub's pool is unreachable,
@@ -3871,18 +4630,17 @@ mod tests {
         let body = "0".repeat(43);
         for token in [
             format!("oc_key_abcdefgh2345_{body}"),
-            format!("oc_connect_abcdefgh2345_{body}"),
+            format!("oc_auth_abcdefgh2345_{body}"),
             format!("oc_{hex}"),
-            // Old agent tokens, in both of their prefixes.
-            "aoc_token".to_string(),
-            "oat_token".to_string(),
+            // Tokens of prefixes nobody makes.
+            "not-a-onecli-token".to_string(),
             format!("oc_org_{hex}"),
             "oc_e2e_key".to_string(),
-            "oat".to_string(),
-            "agent-id".to_string(),
+            "tkn".to_string(),
+            "session-id".to_string(),
             "null".to_string(),
             String::new(),
-            // An agent credential that is not exactly one.
+            // A session token that is not exactly one.
             "oc_agent_".to_string(),
             "oc_agent_short_secret".to_string(),
             format!("oc_agent_ABCDEFGH2345_{body}"),
@@ -3891,7 +4649,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    engine.find_agent(&token).await,
+                    engine.find_session(&token).await,
                     Err(ConnectError::InvalidToken)
                 ),
                 "family {} reached a lookup",
@@ -3906,52 +4664,50 @@ mod tests {
             "",
         ));
         assert!(matches!(
-            with_pepper.find_agent(CRED_A).await,
+            with_pepper.find_session(CRED_A).await,
             Err(ConnectError::Internal(_))
         ));
     }
 
-    /// No cache key holds an agent token, whatever the caller passes.
+    /// No cache key holds a session token, whatever the caller passes.
     #[test]
     fn no_cache_key_holds_a_token_prefix() {
         let conn = conn("c1", "github");
         for key in [
-            connect_cache_key("org_1", "ws_1", "agent_1", "api.example.com"),
+            connect_cache_key("org_1", "ws_1", "session_1", "api.example.com"),
             connect_cache_prefix("org_1", "ws_1"),
             injection_cache_key("org_1", "ws_1", &conn, "api.github.com"),
             injection_cache_prefix("org_1", "ws_1"),
         ] {
-            for prefix in ["aoc_", "oc_agent_"] {
-                assert!(!key.contains(prefix), "{key}");
-            }
+            assert!(!key.contains("oc_agent_"), "{key}");
         }
     }
 
     /// An entry from an older shape (plain rules in v2, no profile id in v3,
-    /// no item refs before v6) under its own namespace is never read: the
+    /// no service refs before v6) under its own namespace is never read: the
     /// current key is a different key.
     #[test]
     fn the_namespaces_moved_past_the_plain_shape() {
-        assert!(connect_cache_prefix("o", "w").starts_with("connect:v10:"));
-        assert!(injection_cache_prefix("o", "w").starts_with("app_injection:v5:"));
+        assert!(connect_cache_prefix("o", "w").starts_with("connect:v11:"));
+        assert!(injection_cache_prefix("o", "w").starts_with("app_injection:v6:"));
     }
 
-    /// The redacted Debug of a cached agent never prints its token.
+    /// The redacted Debug of a cached session never prints its token.
     #[test]
-    fn cached_agent_debug_hides_token() {
-        let agent = CachedAgent {
+    fn cached_session_debug_hides_token() {
+        let session = CachedSession {
             organization_id: "o",
             workspace_id: "w",
-            agent_id: "a",
+            session_id: "session_1",
             token: CRED_A,
         };
-        let shown = format!("{agent:?}");
+        let shown = format!("{session:?}");
         assert!(!shown.contains(CRED_A), "{shown}");
         assert!(shown.contains("<redacted>"));
     }
 
     #[tokio::test]
-    async fn cache_round_trip_with_access_restricted() {
+    async fn cache_round_trip_with_what_gives_the_session_nothing() {
         let store = new_store().await;
         let response = ConnectResponse {
             intercept: true,
@@ -3959,52 +4715,40 @@ mod tests {
             app_connections: vec![],
             workspace_id: Some("proj_restricted".to_string()),
             organization_id: Some("org_restricted".to_string()),
-            agent_id: Some("agent_selective".to_string()),
-            agent_name: Some("Selective Agent".to_string()),
-            agent_identifier: None,
-            access_restricted: Some(RestrictedCredential::AppConnections(vec![InactiveApp {
+            session_id: Some("session_selective".to_string()),
+            session_name: Some("Selective session".to_string()),
+            not_in_session: Some(OutOfSession::AppConnections(vec![UnlistedApp {
                 provider: "resend".to_string(),
-                shared_by_organization: true,
+                service_id: "conn_1".to_string(),
             }])),
-            credential_unavailable: Some(SecretKind::LlmKey),
+            withheld: vec![Withheld {
+                service_id: "conn_2".to_string(),
+                provider: Some("resend".to_string()),
+                why: Withholding::Never,
+            }],
+            credential_unavailable: Some("sec_1".to_string()),
             credential_skipped: true,
             plan: "pro".to_string(),
             policy_rules_v2: db::PolicyV2Rules::default(),
             reachable_apps: db::ReachableApps::default(),
             alias_connections: Vec::new(),
+            sources: Vec::new(),
         };
 
         store
             .set(
-                "connect:v10:org_restricted:proj_restricted:agent_selective:api.resend.com",
+                "connect:v11:org_restricted:proj_restricted:session_selective:api.resend.com",
                 &response,
                 60,
             )
             .await;
 
         let cached: Option<ConnectResponse> = store
-            .get("connect:v10:org_restricted:proj_restricted:agent_selective:api.resend.com")
+            .get("connect:v11:org_restricted:proj_restricted:session_selective:api.resend.com")
             .await;
         let cached = cached.expect("should be cached");
         assert_eq!(cached, response);
         assert_eq!(cached.workspace_id.as_deref(), Some("proj_restricted"));
-    }
-
-    /// A rolling deploy shares the connect cache between versions. An entry
-    /// from a gateway that cached `access_restricted` in an older shape (a
-    /// bare bool, or the kind-only string) must read as a miss (re-resolve)
-    /// here, never as "not restricted".
-    #[tokio::test]
-    async fn cached_legacy_access_restricted_reads_as_a_miss() {
-        let store = new_store().await;
-        for legacy_value in [serde_json::json!(true), serde_json::json!("app_connection")] {
-            let mut legacy = serde_json::to_value(ConnectResponse::default()).unwrap();
-            legacy["access_restricted"] = legacy_value.clone();
-            store.set("connect:legacy", &legacy, 60).await;
-
-            let cached: Option<ConnectResponse> = store.get("connect:legacy").await;
-            assert!(cached.is_none(), "{legacy_value}");
-        }
     }
 
     fn secret_row(type_: &str, host_pattern: &str) -> db::SecretRow {
@@ -4024,46 +4768,253 @@ mod tests {
         }
     }
 
-    /// A custom PostHog secret on a host the app registry also serves. The
-    /// kind comes from the secret, not from the host, so it
-    /// is a custom secret even though `app.posthog.com` belongs to an app.
+    /// A custom PostHog secret on a host the app registry also serves: the
+    /// secret is named, whatever app the host belongs to.
     #[test]
-    fn restricted_secret_kind_follows_the_secret_not_the_host() {
+    fn out_of_session_secret_follows_the_secret_not_the_host() {
         let secrets = [secret_row("generic", "app.posthog.com")];
         assert_eq!(
-            restricted_secret_kind(&secrets, "app.posthog.com"),
-            Some(SecretKind::Custom)
+            out_of_session_secret(&secrets, "app.posthog.com", &nothing_listed()).as_deref(),
+            Some("generic-app.posthog.com")
         );
-        assert_eq!(restricted_secret_kind(&secrets, "eu.posthog.com"), None);
+        assert_eq!(
+            out_of_session_secret(&secrets, "eu.posthog.com", &nothing_listed()),
+            None
+        );
     }
 
+    /// Both on one host: the custom secret was scoped there on purpose, so
+    /// it is the one named whichever row the query returns first.
     #[test]
-    fn restricted_secret_kind_splits_llm_keys_from_custom_secrets() {
+    fn out_of_session_secret_prefers_a_custom_secret_to_an_llm_key() {
         let key = || secret_row("anthropic", "api.anthropic.com");
         let custom = || secret_row("generic", "api.anthropic.com");
         assert_eq!(
-            restricted_secret_kind(&[key()], "api.anthropic.com"),
-            Some(SecretKind::LlmKey)
+            out_of_session_secret(&[key()], "api.anthropic.com", &nothing_listed()).as_deref(),
+            Some("anthropic-api.anthropic.com")
         );
-        // Both on one host: the custom secret was scoped there on purpose, so
-        // its page wins whichever row the query returns first.
         for secrets in [[key(), custom()], [custom(), key()]] {
             assert_eq!(
-                restricted_secret_kind(&secrets, "api.anthropic.com"),
-                Some(SecretKind::Custom)
+                out_of_session_secret(&secrets, "api.anthropic.com", &nothing_listed()).as_deref(),
+                Some("generic-api.anthropic.com")
             );
         }
     }
 
     /// The injection predicate decides, carve-outs included: an OpenAI key
-    /// never injects on its OAuth token host, so it restricts nothing there.
+    /// never injects on its OAuth token host, so it is not named there.
     #[test]
-    fn restricted_secret_kind_ignores_secrets_that_would_not_inject() {
+    fn out_of_session_secret_ignores_secrets_that_would_not_inject() {
         let secrets = [secret_row("openai", "*.openai.com")];
-        assert_eq!(restricted_secret_kind(&secrets, "auth.openai.com"), None);
         assert_eq!(
-            restricted_secret_kind(&secrets, "api.openai.com"),
-            Some(SecretKind::LlmKey)
+            out_of_session_secret(&secrets, "auth.openai.com", &nothing_listed()),
+            None
+        );
+        assert_eq!(
+            out_of_session_secret(&secrets, "api.openai.com", &nothing_listed()).as_deref(),
+            Some("openai-*.openai.com")
+        );
+    }
+
+    fn nothing_listed() -> db::SessionServices {
+        db::SessionServices::default()
+    }
+
+    /// One permission row of a vault, naming a secret or an account.
+    fn permission_row(
+        action: &str,
+        secret: Option<&str>,
+        account: Option<&str>,
+    ) -> db::PolicyRuleV2Row {
+        db::PolicyRuleV2Row {
+            id: "r1".to_string(),
+            logical_id: "lr1".to_string(),
+            name: "Permission".to_string(),
+            source: "permission".to_string(),
+            priority: 1,
+            is_default: false,
+            action: action.to_string(),
+            rate_limit: None,
+            rate_limit_window: None,
+            require_approval: false,
+            conditions: None,
+            identities: sqlx::types::Json(Vec::new()),
+            targets: sqlx::types::Json(vec![db::PolicyTargetRow {
+                kind: if secret.is_some() {
+                    "secret"
+                } else {
+                    "connection"
+                }
+                .to_string(),
+                app_provider: None,
+                app_tools: Vec::new(),
+                app_connection_scope: None,
+                app_connection_id: account.map(str::to_string),
+                secret_id: secret.map(str::to_string),
+                secret_scope: None,
+                host_pattern: None,
+                path_pattern: None,
+                method: None,
+            }]),
+        }
+    }
+
+    fn account(id: &str, provider: &str, reauth_required: bool) -> db::GuidanceConnectionRow {
+        db::GuidanceConnectionRow {
+            id: id.to_string(),
+            provider: provider.to_string(),
+            scope: "workspace".to_string(),
+            reauth_required,
+        }
+    }
+
+    /// Listed and no permission row: not set. Listed and every row refuses:
+    /// never. A row that allows, a service not listed, a secret that would
+    /// not inject on the host, an account waiting on a reconnect: not named.
+    #[test]
+    fn withheld_names_a_listed_service_its_permission_withholds() {
+        let secrets = [secret_row("generic", "app.posthog.com")];
+        let accounts = [
+            account("conn_ok", "resend", false),
+            account("conn_reauth", "resend", true),
+            account("conn_unlisted", "resend", false),
+        ];
+        let mut listed = db::SessionServices::default();
+        listed
+            .secret_ids
+            .insert("generic-app.posthog.com".to_string());
+        for id in ["conn_ok", "conn_reauth"] {
+            listed.app_connection_ids.insert(id.to_string());
+        }
+        let selection = db::RulePicks::default().in_session(listed);
+        let no_rows = db::PolicyV2Rules::default();
+        let found = |host: &str, rules: &db::PolicyV2Rules| {
+            withheld(&secrets, &accounts, host, &selection, rules)
+                .into_iter()
+                .map(|s| (s.service_id, s.provider, s.why))
+                .collect::<Vec<_>>()
+        };
+        let both = |why: Withholding| {
+            vec![
+                ("generic-app.posthog.com".to_string(), None, why),
+                ("conn_ok".to_string(), Some("resend".to_string()), why),
+            ]
+        };
+        let rows_at = |action: &str| db::PolicyV2Rules {
+            workspace: vec![
+                permission_row(action, Some("generic-app.posthog.com"), None),
+                permission_row(action, None, Some("conn_ok")),
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            found("app.posthog.com", &no_rows),
+            both(Withholding::NotSet)
+        );
+        // Another host: the secret would not inject there.
+        assert_eq!(
+            found("eu.posthog.com", &no_rows),
+            vec![(
+                "conn_ok".to_string(),
+                Some("resend".to_string()),
+                Withholding::NotSet
+            )]
+        );
+        // Every row refuses: the whole service is at never.
+        assert_eq!(
+            found("app.posthog.com", &rows_at("block")),
+            both(Withholding::Never)
+        );
+        // A row that allows: the permission does not withhold it.
+        assert_eq!(found("app.posthog.com", &rows_at("allow")), Vec::new());
+        // Never with one tool allowed is carried, so it is not withheld.
+        let mut mixed = rows_at("block");
+        mixed.workspace.extend(rows_at("allow").workspace);
+        assert_eq!(found("app.posthog.com", &mixed), Vec::new());
+        // Never with one tool at ask is carried too: an ask row is an
+        // allow row that needs approval, and the tool could not be asked
+        // for with its credential withheld.
+        let mut ask_tool = permission_row("allow", None, Some("conn_ok"));
+        ask_tool.require_approval = true;
+        ask_tool.targets.0[0].app_tools = vec!["send_email".to_string()];
+        let never_with_ask = db::PolicyV2Rules {
+            workspace: vec![permission_row("block", None, Some("conn_ok")), ask_tool],
+            ..Default::default()
+        };
+        assert_eq!(
+            found("app.posthog.com", &never_with_ask),
+            vec![(
+                "generic-app.posthog.com".to_string(),
+                None,
+                Withholding::NotSet
+            )]
+        );
+        // A custom rule that names it is not its permission.
+        let mut custom = permission_row("allow", Some("generic-app.posthog.com"), None);
+        custom.source = "custom".to_string();
+        let rules = db::PolicyV2Rules {
+            workspace: vec![custom],
+            ..Default::default()
+        };
+        assert_eq!(found("app.posthog.com", &rules), both(Withholding::NotSet));
+        // Nothing listed: nothing named.
+        assert_eq!(
+            withheld(
+                &secrets,
+                &accounts,
+                "app.posthog.com",
+                &db::InjectSelection::default(),
+                &no_rows
+            ),
+            Vec::new()
+        );
+    }
+
+    /// Not set before never. Within each, a secret of the host before an
+    /// account, and an account only for a request its app serves.
+    #[test]
+    fn withheld_for_picks_the_service_the_request_is_about() {
+        let service = |id: &str, provider: Option<&str>, why| Withheld {
+            service_id: id.to_string(),
+            provider: provider.map(str::to_string),
+            why,
+        };
+        let key = service("sec_1", None, Withholding::NotSet);
+        let calendar = service("conn_cal", Some("google-calendar"), Withholding::NotSet);
+        let never_key = service("sec_never", None, Withholding::Never);
+        let gmail_unset = service("conn_gmail", Some("gmail"), Withholding::NotSet);
+        let gmail = ("gmail.googleapis.com", "/gmail/v1/users/me/messages");
+        assert_eq!(
+            withheld_for(&[calendar.clone(), key.clone()], gmail.0, gmail.1),
+            Some(&key)
+        );
+        // A Calendar account does not answer for a Gmail request.
+        assert_eq!(withheld_for(&[calendar], gmail.0, gmail.1), None);
+        assert_eq!(withheld_for(&[], gmail.0, gmail.1), None);
+        // One that is not set is named before one at never, key or not.
+        assert_eq!(
+            withheld_for(&[never_key.clone(), gmail_unset.clone()], gmail.0, gmail.1),
+            Some(&gmail_unset)
+        );
+        assert_eq!(
+            withheld_for(std::slice::from_ref(&never_key), gmail.0, gmail.1),
+            Some(&never_key)
+        );
+    }
+
+    /// A secret the session lists is in the session: it is never the one
+    /// named, even when no rule picks it.
+    #[test]
+    fn out_of_session_secret_never_names_a_listed_secret() {
+        let secrets = [secret_row("generic", "app.posthog.com")];
+        let mut session = db::SessionServices::default();
+        session
+            .secret_ids
+            .insert("generic-app.posthog.com".to_string());
+        assert_eq!(
+            out_of_session_secret(&secrets, "app.posthog.com", &session),
+            None
         );
     }
 
@@ -4076,17 +5027,17 @@ mod tests {
         }
     }
 
-    fn inactive(provider: &str, shared_by_organization: bool) -> InactiveApp {
-        InactiveApp {
+    fn unlisted(provider: &str, service_id: &str) -> UnlistedApp {
+        UnlistedApp {
             provider: provider.to_string(),
-            shared_by_organization,
+            service_id: service_id.to_string(),
         }
     }
 
-    /// One entry per app, in the order its first account was connected; it
-    /// reads as the organization's only while every such account is.
+    /// One entry per app, in the order its first account was connected,
+    /// naming that account.
     #[test]
-    fn inactive_apps_groups_accounts_by_app() {
+    fn unlisted_apps_groups_accounts_by_app() {
         let rows = [
             guidance_row("c1", "resend", "organization"),
             guidance_row("c2", "gmail", "organization"),
@@ -4094,16 +5045,16 @@ mod tests {
             guidance_row("c4", "resend", "organization"),
         ];
         assert_eq!(
-            inactive_apps(&rows, &db::InjectSelection::default()),
-            vec![inactive("resend", true), inactive("gmail", false)]
+            unlisted_apps(&rows, &db::InjectSelection::default()),
+            vec![unlisted("resend", "c1"), unlisted("gmail", "c2")]
         );
     }
 
-    /// An account the agent already holds, by id or through a provider-level
-    /// grant at its level, is not "off"; one waiting on a reconnect cannot be
-    /// fixed by switching it on. An app left with no such account is absent.
+    /// An account the session already lists is not missing, and one waiting
+    /// on a reconnect cannot be fixed by asking for it. An app left with no such
+    /// account is absent.
     #[test]
-    fn inactive_apps_skips_granted_and_reauth_accounts() {
+    fn unlisted_apps_skips_usable_and_reauth_accounts() {
         let mut needs_reconnect = guidance_row("c3", "github", "workspace");
         needs_reconnect.reauth_required = true;
         let rows = [
@@ -4112,32 +5063,32 @@ mod tests {
             needs_reconnect,
             guidance_row("c4", "gmail", "workspace"),
         ];
-        let mut selection = db::InjectSelection::default();
-        selection.connections.insert("c1".to_string(), None);
-        selection
-            .app_scopes
-            .push(("gmail".to_string(), "organization".to_string()));
+        let mut listed = db::SessionServices::default();
+        for id in ["c1", "c2"] {
+            listed.app_connection_ids.insert(id.to_string());
+        }
+        let selection = db::RulePicks::default().in_session(listed);
         assert_eq!(
-            inactive_apps(&rows, &selection),
-            vec![inactive("gmail", false)]
+            unlisted_apps(&rows, &selection),
+            vec![unlisted("gmail", "c4")]
         );
     }
 
     /// On a host several apps share, only the app serving the request's path
     /// is offered: a Calendar account never answers for a Gmail request.
     #[test]
-    fn inactive_app_for_follows_the_request_path() {
-        let apps = [inactive("google-calendar", true), inactive("gmail", false)];
+    fn unlisted_app_for_follows_the_request_path() {
+        let apps = [unlisted("google-calendar", "c1"), unlisted("gmail", "c2")];
         let host = "www.googleapis.com";
         assert_eq!(
-            inactive_app_for(&apps, host, "/gmail/v1/users/me/messages"),
+            unlisted_app_for(&apps, host, "/gmail/v1/users/me/messages"),
             Some(&apps[1])
         );
         assert_eq!(
-            inactive_app_for(&apps[..1], host, "/gmail/v1/users/me/messages"),
+            unlisted_app_for(&apps[..1], host, "/gmail/v1/users/me/messages"),
             None
         );
-        assert_eq!(inactive_app_for(&apps, host, "/drive/v3/files"), None);
+        assert_eq!(unlisted_app_for(&apps, host, "/drive/v3/files"), None);
     }
 
     // ── credential_host_mismatch ─────────────────────────────────────────
@@ -4429,7 +5380,7 @@ mod tests {
         }
     }
 
-    /// A granted Salesforce connection bound to one org, and a request to the
+    /// A selected Salesforce connection bound to one org, and a request to the
     /// docs' placeholder host: the mismatch is reported with the bound host,
     /// and nothing is injected or cached.
     #[tokio::test]
@@ -4669,7 +5620,7 @@ mod tests {
                 value: format!("Bearer {token}").into(),
             }],
             secret: None,
-            item: None,
+            service: None,
             allow_plain_http: false,
         }
     }
@@ -4791,7 +5742,7 @@ mod tests {
         )
         .await;
 
-        // An explicit x-onecli-connection-id is a deliberate override: the
+        // An explicit x-onecli-service-id is a deliberate override: the
         // serves-path gate does not apply — unless another attached
         // connection actually serves the path (see the fallback test below).
         // Here the pinned connection is the only one, so the pin stands even
@@ -4833,7 +5784,7 @@ mod tests {
         // www.googleapis.com host). The pin names an account, not a provider:
         // honoring it would build only /gmail/* rules, which self-select away
         // from this path, so nothing injects and Google's 401 surfaces as a
-        // bogus `access_restricted`. The Calendar connection serves the path,
+        // bogus `not_in_session`. The Calendar connection serves the path,
         // so it wins instead.
         let engine = PolicyEngine::test_stub();
         let store = new_store().await;
@@ -5030,7 +5981,7 @@ mod tests {
     fn narrow_calendar_request_selects_calendar_connection() {
         // Beside two Gmail accounts, a Calendar request must narrow to the
         // single Calendar connection, so it injects without an
-        // x-onecli-connection-id header.
+        // x-onecli-service-id header.
         let conns = vec![
             conn("gmail1", "gmail"),
             conn("gmail2", "gmail"),
@@ -5136,7 +6087,7 @@ mod stamp_access_limits_tests {
         connections: &[(&str, Option<serde_json::Value>)],
         boundaries: &[(&str, serde_json::Value)],
     ) -> db::InjectSelection {
-        db::InjectSelection {
+        db::RulePicks {
             connections: connections
                 .iter()
                 .map(|(id, p)| ((*id).to_string(), p.clone()))
@@ -5147,6 +6098,7 @@ mod stamp_access_limits_tests {
                 .collect(),
             ..Default::default()
         }
+        .in_session(db::SessionServices::default())
     }
 
     /// A test double for a scope hook that attaches whichever side is
@@ -5170,7 +6122,7 @@ mod stamp_access_limits_tests {
         let mut rows = vec![conn("named"), conn("by-provider"), conn("unbounded")];
         let sel = selection(
             &[
-                // Named grant: its own selection (the fold already composed the
+                // Named rule: its own selection (the fold already composed the
                 // boundary in, so re-applying must not change it).
                 (
                     "named",
@@ -5194,12 +6146,12 @@ mod stamp_access_limits_tests {
         assert_eq!(
             rows[0].access_limit,
             Some(serde_json::json!({ "repositories": ["org/a"] })),
-            "a named grant keeps its composed scope — re-application is a no-op"
+            "a named rule keeps its composed scope: re-application is a no-op"
         );
         assert_eq!(
             rows[1].access_limit,
             Some(serde_json::json!({ "repositories": ["org/b"] })),
-            "a provider-level grant inherits the boundary it never named"
+            "a provider-level rule inherits the boundary it never named"
         );
         assert_eq!(
             rows[2].access_limit,
@@ -5247,40 +6199,6 @@ mod deferred_injection_tests {
 
     async fn store() -> Arc<dyn CacheStore> {
         cache::in_memory()
-    }
-
-    /// With a session policy the `:pool=vault` marker still comes first,
-    /// and no policy makes a no-row key equal a vault one: a policy suffix
-    /// is `:` then JSON, which never starts with `pool=`.
-    #[tokio::test]
-    async fn the_pool_marker_comes_before_the_scope_suffix() {
-        let policy = serde_json::json!("pool=vault");
-        let engine = PolicyEngine::test_stub();
-        let with_policy = github_conn(&engine, Some(policy.clone())).await;
-        let key_for = |vault_only: bool| {
-            let c = db::AppConnectionRow {
-                vault_only,
-                ..with_policy.clone()
-            };
-            injection_cache_key("org_1", "ws_1", &c, "api.github.com")
-        };
-        let (vault, legacy) = (key_for(true), key_for(false));
-        assert_eq!(
-            vault,
-            format!("app_injection:v5:org_1:ws_1:c-gh:api.github.com:pool=vault:{policy}")
-        );
-        assert_eq!(
-            legacy,
-            format!("app_injection:v5:org_1:ws_1:c-gh:api.github.com:{policy}")
-        );
-        let bare = db::AppConnectionRow {
-            vault_only: true,
-            ..github_conn(&engine, None).await
-        };
-        assert_ne!(
-            legacy,
-            injection_cache_key("org_1", "ws_1", &bare, "api.github.com")
-        );
     }
 
     /// A GitHub App connection carrying real (test-key) encrypted credentials:
@@ -5471,7 +6389,7 @@ mod deferred_injection_tests {
                     value: "Bearer cached".to_string().into(),
                 }],
                 secret: None,
-                item: None,
+                service: None,
                 allow_plain_http: false,
             }],
             None,
@@ -5521,7 +6439,7 @@ mod deferred_injection_tests {
                     value: "Bearer cached".to_string().into(),
                 }],
                 secret: None,
-                item: Some(common::item_ref::ItemRef::app_connection(&conn.id)),
+                service: Some(common::service_ref::ServiceRef::app_connection(&conn.id)),
                 allow_plain_http: false,
             }],
             None,
@@ -5546,8 +6464,8 @@ mod deferred_injection_tests {
             panic!("expected Rules");
         };
         assert_eq!(
-            rules[0].item,
-            Some(common::item_ref::ItemRef::app_connection(&conn.id))
+            rules[0].service,
+            Some(common::service_ref::ServiceRef::app_connection(&conn.id))
         );
     }
 }
@@ -5621,7 +6539,7 @@ mod app_preview_tests {
     /// What a result decides, without its values: the kind, the serving
     /// connection, the provider and the paths of its rules.
     fn outline(result: &AppConnectionResult) -> String {
-        let ids = |connections: &[ConnectionChoice]| {
+        let ids = |connections: &[ServiceChoice]| {
             connections
                 .iter()
                 .map(|c| c.id.as_str())
@@ -5843,5 +6761,88 @@ mod app_preview_tests {
             .await;
         assert!(matches!(result, Err(ConnectError::Internal(_))));
         assert_eq!(counting.calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(test)]
+mod connection_pins_tests {
+    use super::*;
+
+    fn conn(id: &str) -> db::AppConnectionRow {
+        db::AppConnectionRow {
+            id: id.into(),
+            provider: "gmail".into(),
+            ..Default::default()
+        }
+    }
+
+    fn secret_rule(id: &str) -> InjectionRule {
+        InjectionRule {
+            path_pattern: "*".into(),
+            injections: vec![],
+            secret: Some(inject::secret_choice::SecretRef {
+                id: id.into(),
+                name: id.into(),
+                scope: "workspace".into(),
+            }),
+            service: None,
+            allow_plain_http: false,
+        }
+    }
+
+    fn pins<'a>(header: Option<&'a str>, proxy_user: Option<&'a str>) -> ServicePins<'a> {
+        ServicePins { header, proxy_user }
+    }
+
+    #[test]
+    fn the_header_always_stands_even_naming_nothing() {
+        let chosen = pins(Some("gone"), Some("c1")).choose(&[], &[conn("c1")]);
+        assert_eq!(chosen, Some("gone"));
+    }
+
+    #[test]
+    fn the_proxy_user_pin_stands_where_it_names_a_service_here() {
+        let rules = [secret_rule("s1")];
+        let conns = [conn("c1")];
+        assert_eq!(pins(None, Some("c1")).choose(&rules, &conns), Some("c1"));
+        assert_eq!(pins(None, Some("s1")).choose(&rules, &conns), Some("s1"));
+    }
+
+    #[test]
+    fn the_proxy_user_pin_is_dropped_where_it_names_nothing_here() {
+        let rules = [secret_rule("s1")];
+        let conns = [conn("c1")];
+        assert_eq!(pins(None, Some("elsewhere")).choose(&rules, &conns), None);
+        assert_eq!(pins(None, None).choose(&rules, &conns), None);
+    }
+}
+
+#[cfg(test)]
+mod unused_tests {
+    use super::{ConnectError, PolicyEngineExt as _};
+    use context::PolicyEngine;
+
+    /// A vault whose services cannot be read is not a vault with none: the
+    /// agent would be told to ask for a service that is already there.
+    #[tokio::test]
+    async fn a_failed_read_is_an_error_and_never_an_empty_answer() {
+        // A pool whose database cannot be reached, and that gives up soon.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://unused:unused@127.0.0.1:9/unused")
+            .expect("lazy pool");
+        let engine = PolicyEngine::test_with_pool(pool, std::time::Duration::from_secs(1));
+        let unused = engine
+            .unused(
+                &db::SessionRow::default(),
+                "api.example.test",
+                &db::InjectSelection::default(),
+                &db::PolicyV2Rules::default(),
+            )
+            .await;
+        assert!(
+            matches!(unused, Err(ConnectError::Internal(_))),
+            "{unused:?}"
+        );
     }
 }

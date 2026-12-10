@@ -5,46 +5,13 @@ import { createVaultInTx } from "./access-profile-service";
 import { logger } from "../lib/logger";
 import { ServiceError } from "./errors";
 import { orgNameFromEmail } from "../lib/email-org-name";
-import {
-  validateDisplayName,
-  DISPLAY_NAME_MAX_LEN,
-} from "../validations/display-name";
+import { DISPLAY_NAME_MAX_LEN } from "../validations/display-name";
 
 export const slugify = (raw: string) =>
   raw
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "");
-
-/**
- * The name an auto-created workspace is born with: the owner's display name,
- * falling back to their email (clamped) when the name is missing or wouldn't
- * pass the workspace-name rules. The single naming law for every provision
- * site (bootstrap, member provisioning, org-switch auto-create) — never a
- * generic "Default" again.
- *
- * The output always satisfies `validateDisplayName`, so it can be fed to the
- * validating create paths without ever throwing. The truthiness guards matter:
- * `validateDisplayName("")` is `null` (valid) by design — empty means
- * "optional field not provided" to the UI — so emptiness must be rejected
- * here explicitly.
- */
-export const workspaceNameForOwner = (
-  ownerName: string | null | undefined,
-  ownerEmail: string,
-): string => {
-  const name = (ownerName ?? "").trim();
-  if (name && validateDisplayName(name) === null) return name;
-  const email = ownerEmail
-    .trim()
-    .slice(0, DISPLAY_NAME_MAX_LEN)
-    // The clamp counts UTF-16 units; drop a split surrogate pair's leftover
-    // high half so an SMTPUTF8 email can never yield an ill-formed name.
-    .replace(/[\uD800-\uDBFF]$/, "")
-    .trim();
-  if (email && validateDisplayName(email) === null) return email;
-  return "Personal";
-};
 
 /**
  * Membership filter every ACCESS-GRANTING read applies: suspended members are
@@ -57,6 +24,23 @@ export const workspaceNameForOwner = (
 export const activeMembershipWhere = {
   status: { not: "suspended" },
 } as const;
+
+/**
+ * The first organization a person is an active member of, oldest membership
+ * first. The organization of a request that names none. A person who joined
+ * an organization has one here and may have no vault in it.
+ */
+export const findUserFirstOrganizationId = async (
+  userId: string,
+  client: Prisma.TransactionClient = db,
+): Promise<string | null> => {
+  const membership = await client.organizationMember.findFirst({
+    where: { userId, ...activeMembershipWhere },
+    select: { organizationId: true },
+    orderBy: [{ createdAt: "asc" }, { organizationId: "asc" }],
+  });
+  return membership?.organizationId ?? null;
+};
 
 /**
  * Resolve the user's default workspace: first organization → first workspace.
@@ -74,16 +58,12 @@ export const findUserDefaultWorkspace = async (
   userId: string,
   client: Prisma.TransactionClient = db,
 ): Promise<{ id: string; organizationId: string } | null> => {
-  const membership = await client.organizationMember.findFirst({
-    where: { userId, ...activeMembershipWhere },
-    select: { organizationId: true },
-    orderBy: [{ createdAt: "asc" }, { organizationId: "asc" }],
-  });
-  if (!membership) return null;
+  const organizationId = await findUserFirstOrganizationId(userId, client);
+  if (!organizationId) return null;
 
   return client.workspace.findFirst({
     where: {
-      organizationId: membership.organizationId,
+      organizationId,
       createdByUserId: userId,
     },
     select: { id: true, organizationId: true },
@@ -106,49 +86,72 @@ const bootstrapNames = (
 };
 
 /**
- * The name every personal vault is born with. Fixed: a personal vault is
- * never renamed, so the word is the same for everyone and in every
- * organization.
+ * The name a person's first vault is born with: the first word of their
+ * name and "'s vault" ("Dana's vault"). With no name, the part of their
+ * email before the `@`. When the organization already has a vault of that
+ * name, compared without case, a number is added ("Dana's vault 2").
+ * `taken` is the names the organization's vaults have now.
  */
-export const PERSONAL_VAULT_NAME = "Personal";
+export const firstVaultName = (
+  userName: string | null | undefined,
+  userEmail: string,
+  taken: readonly (string | null)[],
+): string => {
+  const suffix = "'s vault";
+  // The first word of the name. A name that is an email address (a sign-in
+  // that knew no name) and the email itself both give the part before the @.
+  const first = (text: string) => text.trim().split(/\s+/)[0]?.split("@")[0];
+  // Room is kept for the suffix and a number, so the name always passes
+  // the rules a vault's name is held to. The clamp counts UTF-16 units, so
+  // the half of a split pair that is left over is dropped.
+  const word = (first(userName ?? "") || first(userEmail) || "")
+    .slice(0, DISPLAY_NAME_MAX_LEN - suffix.length - 4)
+    .replace(/[\uD800-\uDBFF]$/, "");
+  const base = word ? `${word}${suffix}` : "Vault";
+  const held = new Set(taken.map((name) => (name ?? "").toLowerCase()));
+  let name = base;
+  for (let n = 2; held.has(name.toLowerCase()); n++) name = `${base} ${n}`;
+  return name;
+};
 
 /**
- * Makes `userId`'s personal vault in `organizationId`, in the caller's open
- * transaction: the vault row names its person (`personal_user_id`), and the
- * person's own sharing row comes with it, like every vault a person makes.
- * Only that person and their agents use it. Admins do not reach it, it is
- * never shared, renamed or deleted by hand, and it goes when the person
- * leaves (`departingPersonalVaults`). The one maker of a person's own vault:
- * a new organization's owner and every joining member get theirs here.
+ * Makes the vault a new organization starts with, in the caller's open
+ * transaction. It is an ordinary vault: made by the one vault maker, owned
+ * by the person who made the organization (their own sharing row comes
+ * with it, like every vault a person makes), and named after them
+ * (`firstVaultName`). They may rename it, share it and delete it like any
+ * other, and the build's access check decides who else sees it.
  *
- * One per person per organization: the unique key on
- * (organization_id, personal_user_id) refuses a second with P2002, and the
- * callers' transactions roll back whole on it.
+ * The vault is born with no key. A fresh organization seeds a Test key
+ * after its bootstrap commits.
  *
- * The vault itself is born with no key or agent. A fresh organization
- * seeds a Test key after its bootstrap commits. A joining member's vault
- * stays empty, and agents are made only when someone connects one.
- *
- * The slug is `personal-` and the start of the user id. A slug in the
- * organization that already holds it (a vault someone named that way) gets
- * six random characters on the end.
+ * The slug is the name's, as for a vault made by hand. One that is taken
+ * gets six random characters on the end.
  */
-export const createPersonalVaultInTx = async (
+const createFirstVaultInTx = async (
   client: Prisma.TransactionClient,
   organizationId: string,
   userId: string,
   userEmail: string,
 ) => {
-  const ownSlug = `personal-${userId.slice(0, 8)}`;
-  const taken = await client.workspace.findUnique({
-    where: { organizationId_slug: { organizationId, slug: ownSlug } },
-    select: { id: true },
-  });
+  const [user, vaults] = await Promise.all([
+    client.user.findUnique({ where: { id: userId }, select: { name: true } }),
+    client.workspace.findMany({
+      where: { organizationId },
+      select: { name: true, slug: true },
+    }),
+  ]);
+  const name = firstVaultName(
+    user?.name,
+    userEmail,
+    vaults.map((v) => v.name),
+  );
+  const ownSlug = slugify(name) || "vault";
+  const taken = vaults.some((v) => v.slug === ownSlug);
   return createVaultInTx(client, organizationId, {
     id: generateWorkspaceId(),
-    name: PERSONAL_VAULT_NAME,
+    name,
     slug: taken ? `${ownSlug}-${randomSlugTail()}` : ownSlug,
-    personalUserId: userId,
     createdByUserId: userId,
     createdByUserEmail: userEmail,
     // The person's own owner row, written with the vault. The shared
@@ -160,15 +163,15 @@ export const createPersonalVaultInTx = async (
 
 /**
  * Brings a user's organization into existence: the org with its owner
- * membership, then the owner's personal vault, in the caller's open
+ * membership, then the owner's first vault, in the caller's open
  * transaction. Both callers pass one, so a crash or a lost race cannot leave
  * a membership without its vault — the state that used to wedge every
  * subsequent session sync on the org-slug unique constraint. The vault is its
  * own write, not nested under the org, so that it goes through
  * `createVaultInTx` like every other vault.
  *
- * A new organization starts with the owner's personal vault only. Vaults for
- * others are made by hand.
+ * A new organization starts with that one vault. Every other vault is made
+ * by hand.
  */
 const createOrgWithDefaultWorkspace = async (
   client: Prisma.TransactionClient,
@@ -191,12 +194,7 @@ const createOrgWithDefaultWorkspace = async (
     },
     select: { id: true },
   });
-  const vault = await createPersonalVaultInTx(
-    client,
-    org.id,
-    userId,
-    userEmail,
-  );
+  const vault = await createFirstVaultInTx(client, org.id, userId, userEmail);
   return {
     workspace: { id: vault.id, organizationId: vault.organizationId },
     organization: { id: org.id },
@@ -216,8 +214,8 @@ const createOrgWithDefaultWorkspace = async (
  * which serializes concurrent syncs and converges instead of throwing.
  *
  * `displayName` names the ORGANIZATION (the "New organization" flow passes
- * the user-typed org name here, not the person's name). The owner's vault is
- * their personal vault, named "Personal".
+ * the user-typed org name here, not the person's name). The owner's first
+ * vault is named after the person (`firstVaultName`).
  */
 export const bootstrapOrganization = async (
   userId: string,
@@ -266,7 +264,7 @@ const seedNewOrgPolicy = async (
 
 /**
  * A first key in a person's new organization, best effort like its policy
- * seed. Lazy import keeps the secret/item graph out of the bootstrap's
+ * seed. Lazy import keeps the secret/service graph out of the bootstrap's
  * module-load path. Runs only after the bootstrap committed, never on a
  * converge, a repair, or when a member joins an existing organization.
  */
@@ -293,7 +291,11 @@ export const orgBootstrapLockKey = (userId: string) =>
 
 export interface EnsuredOrganization {
   organization: { id: string };
-  workspace: { id: string; organizationId: string };
+  /**
+   * The vault the person made in that organization. `null` for a person
+   * who joined an organization and made no vault there: joining makes none.
+   */
+  workspace: { id: string; organizationId: string } | null;
   /**
    * Whether THIS call bootstrapped a brand-new organization. The session route
    * feeds it to `onUserCreated` — a converging loser or a repair must not
@@ -318,10 +320,11 @@ export interface EnsuredOrganization {
  *    has ZERO workspaces — org+membership commit was atomic, the workspace
  *    write never ran; only pre-atomicity databases can carry it) → create
  *    just the missing workspace;
+ *  - member: any other active membership (a person who joined an
+ *    organization, or whose own vaults are gone) → their organization and
+ *    no vault. Nothing is made: joining makes no vault, and a second
+ *    organization is never made for someone who has one;
  *  - fresh: no active membership → full bootstrap.
- * Any other membership-without-workspace shape (deleted workspaces, multi-org
- * members) deliberately falls through to fresh — minting resources inside an
- * org an admin manages is not this function's call.
  */
 export const ensureUserOrganization = async (
   userId: string,
@@ -360,7 +363,7 @@ export const ensureUserOrganization = async (
             where: { organizationId: membership.organizationId },
           });
           if (workspaces === 0) {
-            const vault = await createPersonalVaultInTx(
+            const vault = await createFirstVaultInTx(
               tx,
               membership.organizationId,
               userId,
@@ -378,6 +381,18 @@ export const ensureUserOrganization = async (
               seed: true,
             };
           }
+        }
+
+        // A member of an organization they did not start has one already.
+        // They get no second organization and no vault: they use what is
+        // shared with them, or make a vault themselves.
+        if (membership) {
+          return {
+            workspace: null,
+            organization: { id: membership.organizationId },
+            created: false,
+            seed: false,
+          };
         }
 
         const result = await createOrgWithDefaultWorkspace(tx, {
@@ -412,13 +427,13 @@ export const ensureUserOrganization = async (
     throw err;
   }
 
-  if (outcome.seed) {
+  if (outcome.seed && outcome.workspace) {
     await seedNewOrgPolicy(
       outcome.workspace.organizationId,
       outcome.workspace.id,
     );
   }
-  if (outcome.created) {
+  if (outcome.created && outcome.workspace) {
     await seedNewOrgTestKey(
       outcome.workspace.organizationId,
       outcome.workspace.id,
@@ -444,42 +459,9 @@ export const validateOrgName = (raw: string): string => {
 /**
  * Six random characters for the end of a slug. The one way a slug is made
  * unique when its plain form may be taken: a workspace a person creates by
- * hand always gets them, a joining member's only when their slug is taken.
+ * hand always gets them, a person's first vault only when its slug is taken.
  */
 export const randomSlugTail = () => Math.random().toString(36).slice(2, 8);
-
-/**
- * Makes a user an org member with their own personal vault. Shared by every
- * path a build adds that places a person in an existing organization.
- * `client` MUST be an open transaction: a member row can never exist without
- * its vault, and the slug check in `createPersonalVaultInTx` has to read in
- * the transaction that inserts.
- *
- * A person who was a member before and was removed lost their personal vault
- * with the removal (`departingPersonalVaults`), so a rejoin makes a new,
- * empty one. Nothing of the old one is handed back.
- *
- * Order matters: the member row goes in first. Two joins of one person to
- * one organization meet on its key, so the second waits and then fails
- * there, before it reads any slug; the first commits whole.
- */
-export const provisionMemberWithWorkspace = async (
-  organizationId: string,
-  userId: string,
-  userEmail: string,
-  role: string,
-  client: Prisma.TransactionClient,
-): Promise<void> => {
-  await client.organizationMember.create({
-    data: {
-      organizationId,
-      userId,
-      userEmail,
-      role,
-    },
-  });
-  await createPersonalVaultInTx(client, organizationId, userId, userEmail);
-};
 
 /**
  * The roles a member may be given, whether on joining or by a later role

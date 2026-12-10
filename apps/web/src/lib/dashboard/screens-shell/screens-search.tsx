@@ -14,19 +14,14 @@ import {
 } from "@onecli/ui/components/command";
 import { Kbd } from "@onecli/ui/components/kbd";
 import {
-  SidebarMenu,
-  SidebarMenuButton,
-  SidebarMenuItem,
-  useSidebar,
-} from "@onecli/ui/components/sidebar";
-import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
 } from "@onecli/ui/components/tooltip";
 import { useVaultPicker } from "@/hooks/use-vaults";
 import { vaultPath } from "@/lib/navigation";
-import { screensNavRows } from "./screens-nav";
+import { screensNavRows, usageNavRow } from "./screens-nav";
+import { useOpenVaultId } from "./use-open-vault";
 
 /** ⌘K on a Mac, Ctrl+K elsewhere. Chrome and Firefox use Ctrl+K for the
  *  address bar's search; a page may claim it, and this one does only when
@@ -47,23 +42,16 @@ const isTyping = (target: EventTarget | null): boolean =>
 
 export interface ScreensSearchProps {
   orgId: string;
-  /** `box` (the default): a Search field with its ⌘K hint, a row of its
-   *  own. `icon`: a square button for a row it shares, the hint in its
-   *  tooltip. */
-  variant?: "box" | "icon";
 }
 
 /**
- * The sidebar's Search control with its ⌘K hint, and the dialog it opens:
- * the pages, and the vaults whose name matches (`/v2/vaults?q=`). Items are
+ * The top bar's Search button with its ⌘K hint, and the dialog it opens:
+ * the open vault's pages, and the vaults whose name matches (`/v2/vaults?q=`). Services are
  * not searched yet: `/v2` has no search across vaults.
  */
-export const ScreensSearch = ({
-  orgId,
-  variant = "box",
-}: ScreensSearchProps) => {
+export const ScreensSearch = ({ orgId }: ScreensSearchProps) => {
   const router = useRouter();
-  const { setOpenMobile } = useSidebar();
+  const vaultId = useOpenVaultId(orgId);
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
   const vaults = useVaultPicker(q.trim(), { enabled: open });
@@ -84,51 +72,32 @@ export const ScreensSearch = ({
   const go = (href: string) => {
     setOpen(false);
     setQ("");
-    setOpenMobile(false);
     router.push(href);
   };
 
-  const pages = screensNavRows(orgId);
+  const pages = [...screensNavRows(orgId, vaultId), usageNavRow(orgId)];
   const found = vaults.data?.data ?? [];
 
   return (
     <>
-      {variant === "icon" ? (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              variant="ghost"
-              size="icon"
-              aria-label="Search"
-              aria-keyshortcuts="Meta+K Control+K"
-              onClick={() => setOpen(true)}
-              className="text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground shrink-0"
-            >
-              <Search aria-hidden="true" />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent side="bottom" className="flex items-center gap-2">
-            Search
-            <Kbd>⌘K</Kbd>
-          </TooltipContent>
-        </Tooltip>
-      ) : (
-        <SidebarMenu>
-          <SidebarMenuItem>
-            <SidebarMenuButton
-              tooltip="Search"
-              onClick={() => setOpen(true)}
-              className="bg-background border-sidebar-border text-muted-foreground border"
-            >
-              <Search aria-hidden="true" />
-              <span className="flex-1">Search</span>
-              <Kbd className="bg-transparent group-data-[collapsible=icon]:hidden">
-                ⌘K
-              </Kbd>
-            </SidebarMenuButton>
-          </SidebarMenuItem>
-        </SidebarMenu>
-      )}
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label="Search"
+            aria-keyshortcuts="Meta+K Control+K"
+            onClick={() => setOpen(true)}
+            className="text-muted-foreground shrink-0"
+          >
+            <Search aria-hidden="true" />
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent side="bottom" className="flex items-center gap-2">
+          Search
+          <Kbd>⌘K</Kbd>
+        </TooltipContent>
+      </Tooltip>
       <CommandDialog
         open={open}
         onOpenChange={(next) => {

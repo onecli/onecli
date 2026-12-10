@@ -18,7 +18,8 @@ import { initOAuthOrg, setDefaultOAuthOrg } from "./providers/oauth-org";
 import { setDefaultReachableApps } from "./providers/reachable-apps";
 import { setDefaultSessionEnforcer } from "./providers/session-enforcer";
 import { setDefaultSessionThrottle } from "./providers/session-throttle";
-import { setDefaultSignupThrottle } from "./providers/signup-throttle";
+import { setDefaultAgentSessionRequestThrottle } from "./providers/agent-session-request-throttle";
+import { setDefaultAuthKeyFailureLimit } from "./providers/auth-key-failure-limit";
 import {
   initOrgAppConfig,
   setDefaultOrgAppConfig,
@@ -40,8 +41,7 @@ import {
 import { setDefaultRuleActionGate } from "./providers/hooks/rule-action-gate";
 import { setDefaultPolicyValidator } from "./providers/hooks/policy-validator";
 import { setDefaultNewOrgPolicySeeder } from "./providers/hooks/new-org-policy-seeder";
-import { initVaultMoveHooks } from "./providers/hooks/vault-move-hooks";
-import { initItemLinkHooks } from "./providers/hooks/item-link-hooks";
+import { initServiceLinkHooks } from "./providers/hooks/service-link-hooks";
 import { initRewrapHooks } from "./providers/hooks/rewrap-hooks";
 import { initAccessLimits } from "./providers/hooks/access-limits";
 import { initUsageExtraCounts } from "./providers/hooks/usage-extra-counts";
@@ -142,10 +142,11 @@ const installIfGiven = <T>(
  * points) and are injected imperatively. STILL required on every server boot
  * path:
  *
- * - `createApiApp`: every HTTP host (web /v1 catch-all, api-server, and any
- *   host a build adds).
- * - the web app's eager server init (`lib/init/server.ts`) — server actions
- *   call the shared services directly without ever running `createApiApp`.
+ * - `createApiApp`: every HTTP host (the api-server, and any host a build
+ *   adds).
+ * - the web app's server start (`instrumentation.ts` and
+ *   `lib/init/server.ts`): its server components and route guards call the
+ *   shared services directly, without ever running `createApiApp`.
  * - standalone server scripts that touch providers.
  *
  * `hooks` is what the build adds (see `hooks.ts`). The first call wins, so
@@ -196,11 +197,9 @@ export const ensureEditionDefaults = (hooks: ApiHooks = {}): void => {
   initEmailVouch(hooks.emailVouch ?? null);
   initCallerAddress(hooks.callerAddress ?? null);
   initPolicyShapeCheck(hooks.policyShapeCheck ?? null);
-  // The data move reads it the same way on every edition.
-  initVaultMoveHooks(hooks.vaultMove ?? null);
-  // Which organization items a vault may use: the same on every edition,
+  // Which organization services a vault may use: the same on every edition,
   // and nothing without the build's answer.
-  initItemLinkHooks(hooks.itemLinks ?? null);
+  initServiceLinkHooks(hooks.serviceLinks ?? null);
   // And the re-encrypt pass, for the cells only this build has.
   initRewrapHooks(hooks.rewrap ?? null);
   // More usage counts, the same on every edition: none unless the build
@@ -231,7 +230,11 @@ export const ensureEditionDefaults = (hooks: ApiHooks = {}): void => {
     installIfGiven(hooks.appFilter, setDefaultReachableApps);
     installIfGiven(hooks.sessionCheck, setDefaultSessionEnforcer);
     installIfGiven(hooks.sessionThrottle, setDefaultSessionThrottle);
-    installIfGiven(hooks.signupThrottle, setDefaultSignupThrottle);
+    installIfGiven(
+      hooks.agentSessionRequestThrottle,
+      setDefaultAgentSessionRequestThrottle,
+    );
+    installIfGiven(hooks.authKeyFailureLimit, setDefaultAuthKeyFailureLimit);
     installIfGiven(hooks.accessCheck, setDefaultAccessCheck);
     installIfGiven(hooks.connectionHooks, setDefaultConnectionHooks);
     installIfGiven(hooks.resourceHooks, setDefaultResourceHooks);

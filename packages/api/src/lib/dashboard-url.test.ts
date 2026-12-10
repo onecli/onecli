@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 
-import { dashboardUrl } from "./dashboard-url";
+import { addServiceUrl, dashboardUrl, vaultShortUrl } from "./dashboard-url";
 
 describe("dashboardUrl", () => {
   const orig = {
@@ -22,7 +22,7 @@ describe("dashboardUrl", () => {
   it("prefers a configured APP_URL over the caller's fallback origin", () => {
     process.env.APP_URL = "https://onecli.example.com";
     delete process.env.NEXT_PUBLIC_APP_URL;
-    expect(dashboardUrl("/connections", undefined, "https://api.example")).toBe(
+    expect(dashboardUrl("/connections", "https://api.example")).toBe(
       "https://onecli.example.com/connections",
     );
   });
@@ -31,7 +31,7 @@ describe("dashboardUrl", () => {
   // hand out localhost links even though it knew the caller's real origin.
   it("uses the fallback origin when APP_URL is unconfigured", () => {
     unconfigured();
-    expect(dashboardUrl("/connections", undefined, "https://box.example")).toBe(
+    expect(dashboardUrl("/connections", "https://box.example")).toBe(
       "https://box.example/connections",
     );
   });
@@ -43,17 +43,28 @@ describe("dashboardUrl", () => {
     );
   });
 
-  it("keeps the workspace- and org-scoped path shapes", () => {
+  it("a vault's link is the short one, with no organization and no /w/", () => {
     unconfigured();
-    expect(
-      dashboardUrl(
-        "/connections",
-        { workspaceId: "p1" },
-        "https://box.example",
-      ),
-    ).toBe("https://box.example/w/p1/connections");
-    expect(
-      dashboardUrl("/usage", { organizationId: "o1" }, "https://box.example"),
-    ).toBe("https://box.example/org/o1/usage");
+    expect(vaultShortUrl("v1", "", "https://box.example")).toBe(
+      "https://box.example/v/v1",
+    );
+    expect(vaultShortUrl("v1", "?request=r1", "https://box.example")).toBe(
+      "https://box.example/v/v1?request=r1",
+    );
+  });
+
+  it("the link to add an app is /v/<vaultId>?add=<app>, exactly", () => {
+    unconfigured();
+    expect(addServiceUrl("v1", "github", "https://box.example")).toBe(
+      "https://box.example/v/v1?add=github",
+    );
+    process.env.APP_URL = "https://onecli.example.com";
+    expect(addServiceUrl("v1", "google-drive", "https://box.example")).toBe(
+      "https://onecli.example.com/v/v1?add=google-drive",
+    );
+    // An id is one path segment and one query value, whatever it holds.
+    expect(addServiceUrl("a/b", "x&y", "https://box.example")).toBe(
+      "https://onecli.example.com/v/a%2Fb?add=x%26y",
+    );
   });
 });

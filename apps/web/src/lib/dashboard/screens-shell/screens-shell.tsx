@@ -13,7 +13,7 @@ import { ScreensSidebar } from "./screens-sidebar";
 import { ScreensTopBar } from "./screens-top-bar";
 
 /**
- * The shell of the 3.0 screens (`/o/<orgId>/...`) and the profile
+ * The shell of the organization's screens (`/o/<orgId>/...`) and the profile
  * (`/account`): the sidebar, the top bar and the page. Every dashboard
  * page draws it.
  *
@@ -41,7 +41,7 @@ export const ScreensShell = ({ children }: { children: React.ReactNode }) => {
       </a>
       {orgId !== null && <ScreensSidebar orgId={orgId} />}
       <SidebarInset id="main" tabIndex={-1} className="min-w-0 outline-none">
-        <ScreensTopBar />
+        <ScreensTopBar orgId={orgId} />
         <div className="mx-auto w-full max-w-6xl min-w-0 p-4 sm:p-6">
           {children}
         </div>

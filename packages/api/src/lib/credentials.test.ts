@@ -25,8 +25,16 @@ const {
   hashesEqual,
   makeCredential,
   parseCredential,
-  verifyCredential,
+  matchCredential,
 } = await import("./credentials");
+
+/** True when the token hashes to the stored hash under any pepper. */
+const verifies = (
+  module: { matchCredential: typeof matchCredential },
+  token: string,
+  storedHash: string,
+): boolean => module.matchCredential(token, storedHash) !== null;
+const here = { matchCredential };
 
 // Shared vectors: the gateway must assert the same file byte for byte.
 const VECTORS = fileURLToPath(
@@ -64,10 +72,11 @@ const hkdfByHand = (ikm: string, info: string): Buffer => {
 };
 
 describe("credential vectors (shared with the gateway)", () => {
-  it("covers every kind and three sources", () => {
+  // An auth key is sent to the API only, so the file has none.
+  it("covers every kind the gateway hashes and three sources", () => {
     expect(vectors.label).toBe(CREDENTIAL_PEPPER_LABEL);
     expect(new Set(vectors.cases.map((c) => c.kind))).toEqual(
-      new Set(["key", "agent", "connect", "legacy"]),
+      new Set(["key", "agentSession", "legacy"]),
     );
     expect(new Set(vectors.cases.map((c) => c.source)).size).toBe(3);
   });
@@ -83,7 +92,7 @@ describe("credential vectors (shared with the gateway)", () => {
 
   it("hashes with the server pepper (the CREDENTIAL_PEPPER_SECRET source)", () => {
     const current = vectors.cases.filter((c) => c.source === CURRENT);
-    expect(current.length).toBe(5);
+    expect(current.length).toBe(4);
     for (const c of current) expect(hashCredential(c.token)).toBe(c.hash);
   });
 
@@ -185,9 +194,9 @@ describe("the pepper source", () => {
     await withPepperEnv({ old: OLD }, (fresh) => {
       expect(fresh.canHashCredentials()).toBe(false);
       expect(fresh.pepperCandidates()).toEqual([]);
-      expect(
-        fresh.verifyCredential("oc_key_x", storedUnder(OLD, "oc_key_x")),
-      ).toBe(false);
+      expect(verifies(fresh, "oc_key_x", storedUnder(OLD, "oc_key_x"))).toBe(
+        false,
+      );
     });
   });
 });
@@ -198,17 +207,13 @@ describe("rotation (old values)", () => {
 
   it("verifies under the current value, under an old one, and not under a value in neither", async () => {
     await withPepperEnv({ current: CURRENT, old: OLD }, (fresh) => {
-      expect(fresh.verifyCredential(token, storedUnder(CURRENT, token))).toBe(
-        true,
-      );
+      expect(verifies(fresh, token, storedUnder(CURRENT, token))).toBe(true);
       expect(fresh.matchCredential(token, storedUnder(CURRENT, token))).toBe(
         "current",
       );
-      expect(fresh.verifyCredential(token, storedUnder(OLD, token))).toBe(true);
+      expect(verifies(fresh, token, storedUnder(OLD, token))).toBe(true);
       expect(fresh.matchCredential(token, storedUnder(OLD, token))).toBe("old");
-      expect(fresh.verifyCredential(token, storedUnder(OTHER, token))).toBe(
-        false,
-      );
+      expect(verifies(fresh, token, storedUnder(OTHER, token))).toBe(false);
       expect(
         fresh.matchCredential(token, storedUnder(OTHER, token)),
       ).toBeNull();
@@ -255,14 +260,14 @@ describe("rotation (old values)", () => {
       { current: CURRENT, gateway: "gateway-two-0123456789abcdefghijklmn" },
       (fresh) => {
         expect(fresh.hashCredential(token)).toBe(first);
-        expect(fresh.verifyCredential(token, first)).toBe(true);
+        expect(verifies(fresh, token, first)).toBe(true);
       },
     );
   });
 });
 
 describe("makeCredential", () => {
-  it.each(["key", "agent", "connect"] as const)("makes a %s", (kind) => {
+  it.each(["key", "agentSession", "authKey"] as const)("makes a %s", (kind) => {
     const c = makeCredential(kind);
     expect(c.token.startsWith(CREDENTIAL_PREFIXES[kind])).toBe(true);
     expect(c.tokenId).toMatch(/^[a-z2-7]{12}$/);
@@ -272,28 +277,30 @@ describe("makeCredential", () => {
     expect(c.secretHash).toMatch(/^[0-9a-f]{64}$/);
     expect(c.secretHash).not.toContain(c.token);
     expect(parseCredential(c.token)).toEqual({ kind, tokenId: c.tokenId });
-    expect(verifyCredential(c.token, c.secretHash)).toBe(true);
+    expect(verifies(here, c.token, c.secretHash)).toBe(true);
   });
 
   it("never repeats an id or a secret", () => {
-    const made = Array.from({ length: 200 }, () => makeCredential("agent"));
+    const made = Array.from({ length: 200 }, () =>
+      makeCredential("agentSession"),
+    );
     expect(new Set(made.map((c) => c.tokenId)).size).toBe(200);
     expect(new Set(made.map((c) => c.token)).size).toBe(200);
   });
 });
 
-describe("verifyCredential", () => {
+describe("a tampered token or hash", () => {
   it("refuses a token with one character changed", () => {
     const c = makeCredential("key");
     const last = c.token.endsWith("A") ? "B" : "A";
     const tampered = `${c.token.slice(0, -1)}${last}`;
-    expect(verifyCredential(tampered, c.secretHash)).toBe(false);
-    expect(verifyCredential(c.token, c.secretHash)).toBe(true);
+    expect(verifies(here, tampered, c.secretHash)).toBe(false);
+    expect(verifies(here, c.token, c.secretHash)).toBe(true);
   });
 
   it("refuses a hash of another length", () => {
     const c = makeCredential("key");
-    expect(verifyCredential(c.token, c.secretHash.slice(1))).toBe(false);
+    expect(verifies(here, c.token, c.secretHash.slice(1))).toBe(false);
     expect(hashesEqual("ab", "ab")).toBe(true);
     expect(hashesEqual("ab", "abc")).toBe(false);
   });
@@ -309,8 +316,15 @@ describe("parseCredential", () => {
       kind: "key",
       tokenId: id,
     });
-    expect(parseCredential(`oc_agent_${id}_${secret}`)?.kind).toBe("agent");
-    expect(parseCredential(`oc_connect_${id}_${secret}`)?.kind).toBe("connect");
+    expect(parseCredential(`oc_agent_${id}_${secret}`)?.kind).toBe(
+      "agentSession",
+    );
+    expect(parseCredential(`oc_auth_${id}_${secret}`)).toEqual({
+      kind: "authKey",
+      tokenId: id,
+    });
+    // A prefix that is no longer made has no known shape.
+    expect(parseCredential(`oc_connect_${id}_${secret}`)).toBeNull();
   });
 
   it("reads the old person keys as legacy", () => {
@@ -334,6 +348,9 @@ describe("parseCredential", () => {
     `oc_key_abcdefgh2345_${"a".repeat(42)}`,
     `oc_key_abcdefgh2345-${secret}`,
     `oc_other_abcdefgh2345_${secret}`,
+    `oc_auth_abcdefgh234_${secret}`,
+    `oc_authabcdefgh2345_${secret}`,
+    `oc_auth_oc_key_abcdefgh2345_${secret}`,
     `oc_key_abcdefgh2345_${"!".repeat(43)}`,
     `oc_${"AB".repeat(32)}`,
     `oc_${"ab".repeat(31)}`,

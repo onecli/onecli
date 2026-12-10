@@ -61,13 +61,13 @@ const makeApp = (): Hono<ApiEnv> => {
   add("/plain");
   add("/admin-only", "admin");
   add("/owner-only", "owner");
-  // A connect route: a person on it (no connect token sent) takes the `user`
-  // path, with the same default minimum.
+  // A route an agent session or a person may call: a person on it (no
+  // session token sent) takes the `user` path, with the same default minimum.
   v2.openapi(
     v2Route({
       method: "get",
-      path: "/connect-or-person",
-      auth: "connect",
+      path: "/session-or-person",
+      auth: "agentSessionOrUser",
       authOptions: AUTH,
       responses: ok,
     }),
@@ -130,7 +130,7 @@ describe("v2Route role", () => {
       "/plain",
       "/admin-only",
       "/owner-only",
-      "/connect-or-person",
+      "/session-or-person",
     ]) {
       const res = await app.request(path);
       expect(res.status).toBe(403);
@@ -138,9 +138,9 @@ describe("v2Route role", () => {
     }
   });
 
-  it("a person on a connect route is asked for the default minimum", async () => {
+  it("a person on a route a session may also call is asked for the default minimum", async () => {
     initAccessCheck(fixedAccessCheck("member"));
-    const res = await app.request("/connect-or-person");
+    const res = await app.request("/session-or-person");
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ role: "member" });
   });
@@ -177,8 +177,10 @@ describe("v2Route role", () => {
     expect(() => v2Route({ ...base, auth: "none", role: "admin" })).toThrow(
       /role needs auth "user"/,
     );
-    expect(() => v2Route({ ...base, auth: "agent", role: "admin" })).toThrow(
-      /role needs auth "user"/,
-    );
+    for (const auth of ["agentSession", "agentSessionOrUser"] as const) {
+      expect(() => v2Route({ ...base, auth, role: "admin" })).toThrow(
+        /role needs auth "user"/,
+      );
+    }
   });
 });

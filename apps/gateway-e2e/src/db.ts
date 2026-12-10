@@ -11,7 +11,7 @@ import type { TestIds } from "./ids.js";
  * source of truth and no stray session can block a clone.
  *
  * Note this isolates rows only. Redis is shared and never flushed, which is why
- * every test also draws unique org/workspace/agent ids — see `ids.ts`.
+ * every test also draws unique org/vault/session ids (see `ids.ts`).
  */
 export interface TestDatabase {
   readonly name: string;

@@ -36,6 +36,7 @@ const store = vi.hoisted(() => ({
   calls: [] as string[],
   deleteManyWheres: [] as ConnWhere[],
   countWheres: [] as ConnWhere[],
+  requestWheres: [] as unknown[],
 }));
 
 const matches = (conn: Conn, where: ConnWhere) =>
@@ -46,9 +47,21 @@ const matches = (conn: Conn, where: ConnWhere) =>
   (where.provider === undefined || conn.provider === where.provider) &&
   (where.appConfigId === undefined || conn.appConfigId === where.appConfigId);
 
-vi.mock("@onecli/db", () => ({
-  Prisma: {},
-  db: {
+vi.mock("@onecli/db", () => {
+  const db = {
+    // A delete of connections runs in a transaction that first closes the
+    // access requests waiting for them. Here: the same stand-in, in order.
+    $transaction: async (
+      work: (tx: unknown) => Promise<unknown>,
+    ): Promise<unknown> => work(db),
+    // The hold on the rows of the connections about to go.
+    $queryRaw: async () => [],
+    accessRequest: {
+      updateMany: async ({ where }: { where: unknown }) => {
+        store.requestWheres.push(where);
+        return { count: 0 };
+      },
+    },
     appConfig: {
       findUnique: async () => store.appConfigRow,
       delete: async () => {
@@ -77,9 +90,13 @@ vi.mock("@onecli/db", () => ({
       findMany: async ({
         where,
       }: {
-        where: { OR?: ConnWhere[] } & ConnWhere;
+        where: { OR?: ConnWhere[]; AND?: [ConnWhere, unknown] } & ConnWhere;
       }) => {
-        const conds = where.OR ?? [where];
+        // The close of waiting requests reads the live connections it is
+        // about to lose (`AND: [the delete's where, not deleted]`), to
+        // hold their rows.
+        const asked = where.AND ? where.AND[0] : where;
+        const conds = (asked as { OR?: ConnWhere[] }).OR ?? [asked];
         return store.connections
           .filter((c) => conds.some((w) => matches(c, w)))
           .map((c) => ({ id: c.id }));
@@ -90,8 +107,9 @@ vi.mock("@onecli/db", () => ({
     agentAppConnection: {
       findMany: async () => [] as { agent: { workspaceId: string } }[],
     },
-  },
-}));
+  };
+  return { Prisma: {}, db };
+});
 
 vi.mock("../providers", () => ({
   getCrypto: () => ({
@@ -134,6 +152,7 @@ beforeEach(() => {
   store.calls = [];
   store.deleteManyWheres = [];
   store.countWheres = [];
+  store.requestWheres = [];
 });
 
 describe("disconnectIfConnected via deleteAppConfig — org scope", () => {
@@ -176,14 +195,14 @@ describe("disconnectIfConnected via deleteAppConfig — org scope", () => {
   });
 
   it("disconnects the org-scoped row and exactly the linked workspace rows", async () => {
-    await deleteAppConfig({ organizationId: "org-1" }, "prov");
+    await deleteAppConfig({ organizationId: "org-1" }, "prov", { count: 0 });
 
     const survivors = store.connections.map((c) => c.id).sort();
     expect(survivors).toEqual(["proj-other", "proj-unlinked"]);
   });
 
   it("disconnects BEFORE deleting the config row (SetNull would blind the sweep)", async () => {
-    await deleteAppConfig({ organizationId: "org-1" }, "prov");
+    await deleteAppConfig({ organizationId: "org-1" }, "prov", { count: 0 });
 
     expect(store.calls).toEqual(["deleteMany", "deleteMany", "configDelete"]);
   });
@@ -202,10 +221,19 @@ describe("disconnectIfConnected via deleteAppConfig — workspace scope stays bl
       },
     ];
 
-    await deleteAppConfig({ workspaceId: "p-1" }, "prov");
+    await deleteAppConfig({ workspaceId: "p-1" }, "prov", { count: 0 });
 
     expect(store.deleteManyWheres).toEqual([
       { workspaceId: "p-1", provider: "prov" },
+    ]);
+    // The requests that waited for those connections are closed first,
+    // found by the vault and by the same connections.
+    expect(store.requestWheres).toEqual([
+      {
+        vaultId: "p-1",
+        status: "pending",
+        appConnection: { is: { workspaceId: "p-1", provider: "prov" } },
+      },
     ]);
     expect(store.calls).toEqual(["deleteMany", "configDelete"]);
   });
@@ -231,7 +259,9 @@ describe("toggleAppConfigEnabled — org scope disconnects before writing", () =
       },
     ];
 
-    await toggleAppConfigEnabled({ organizationId: "org-1" }, "prov", false);
+    await toggleAppConfigEnabled({ organizationId: "org-1" }, "prov", false, {
+      count: 0,
+    });
 
     expect(store.calls).toEqual(["deleteMany", "deleteMany", "configUpdate"]);
     expect(store.connections).toHaveLength(0);

@@ -1,10 +1,10 @@
 //! Inject-selection: derive the specific credentials a connect's published
-//! v2 rules ALLOW the requesting agent to have injected, from the already-loaded
+//! v2 rules ALLOW the requesting session to have injected, from the already-loaded
 //! `PolicyV2Rules` — pure and DB-free, so it stays off the per-request path.
 //!
-//! Every agent is rule-selected at connect (`connect.rs`).
+//! Every session is rule-selected at connect (`connect.rs`).
 //! Injection is a UNION (order-independent), so we walk every ALLOW rule whose
-//! identity EXPLICITLY matches the agent (its own id, or an inherited
+//! identity EXPLICITLY matches the session (its vault's profile, or an inherited
 //! user / group in the connect-resolved `PrincipalSet` — never "any";
 //! see `identity_matches`) and collect its connection/secret target ids. A
 //! `connection` target carries its
@@ -19,32 +19,32 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use context::hooks::RequestScope;
-use db::{InjectSelection, PolicyIdentityRow, PolicyRuleV2Row, PolicyV2Rules, PrincipalSet};
+use db::{PolicyIdentityRow, PolicyRuleV2Row, PolicyV2Rules, PrincipalSet, RulePicks};
 
-/// Whether a rule's identities match the requesting agent — its own id, or an
-/// inherited user / group in its principal set.
+/// Whether a rule's identities match the requesting session: its vault's
+/// profile, or an inherited user / group in its principal set.
 ///
 /// Injection requires an EXPLICIT identity: an injection rule names WHO receives
 /// the credential, so — unlike the block/allow engine, where empty identities mean
 /// "any" — an EMPTY identity here is NEVER a match. That is both a safety choice (a
-/// credential should not inject to every agent) and the orphan guard: if an agent
-/// is deleted, its identity row cascades off the equipment rule, and treating the
-/// now-empty identity as "any" would leak that agent's credentials to every other
-/// agent. So empty → no match.
+/// credential should not inject to every session) and the orphan guard: if a
+/// principal is deleted, its identity row cascades off the rule, and treating the
+/// now-empty identity as "any" would leak that rule's credentials to every
+/// session. So empty → no match.
 fn identity_matches(identities: &[PolicyIdentityRow], who: &Who<'_>) -> bool {
     !identities.is_empty() && principal_matches(identities, who)
 }
 
-/// The connecting agent as rules may name it: its inherited principals
-/// and its vault profile. A rule naming the agent itself matches nobody.
+/// The connecting session as rules may name it: its inherited principals
+/// and its vault's profile. No rule names a session itself.
 struct Who<'a> {
     principals: &'a PrincipalSet,
     profile_id: Option<&'a str>,
 }
 
-/// Whether a rule's identities match the agent for the purposes of a RESOURCE
+/// Whether a rule's identities match the session for the purposes of a RESOURCE
 /// BOUNDARY — the decision engine's law, where empty identities mean "every
-/// agent".
+/// session".
 ///
 /// The two laws differ because the stakes are opposite. Injection asks "who
 /// receives this credential?", so an unnamed rule must never widen it to
@@ -57,10 +57,7 @@ fn boundary_identity_matches(identities: &[PolicyIdentityRow], who: &Who<'_>) ->
 
 fn principal_matches(identities: &[PolicyIdentityRow], who: &Who<'_>) -> bool {
     identities.iter().any(|i| {
-        if i.agent_id.is_some() {
-            // A rule naming one agent matches nobody: access is the profile's.
-            false
-        } else if let Some(id) = &i.user_id {
+        if let Some(id) = &i.user_id {
             who.principals.user_ids.contains(id)
         } else if let Some(id) = &i.group_id {
             who.principals.group_ids.contains(id)
@@ -106,18 +103,19 @@ fn collect(
                 "connection" => {
                     if let Some(id) = &t.app_connection_id {
                         // The rule's conditions ride as the connection's
-                        // access limit (the equipment backfill emits one rule per
-                        // connection; last match wins WITHIN one scope — across
-                        // scopes `derive_inject_selection` intersects). The
-                        // block/allow engine separately gates the connection's
-                        // provider hosts — this arm stays the injection side of
-                        // that symmetry.
+                        // access limit. Such targets arrive on custom rules,
+                        // and on the `equipment` rows a database still holds
+                        // from before 3.0 (nothing writes those now). The last
+                        // match wins within one scope. Across scopes
+                        // `derive_inject_selection` intersects. The block and
+                        // allow engine separately gates the connection's
+                        // provider hosts. This arm is the injection side.
                         connections.insert(id.clone(), row.conditions.clone());
                     }
                 }
                 "app" => {
                     // A kind=app target WITH a connection_scope is an injection
-                    // instruction ("all the agent's connections of `provider` at
+                    // instruction ("all the session's connections of `provider` at
                     // that level"); WITHOUT one it's a block/allow app-permission
                     // rule (no injection) and is skipped here.
                     if let (Some(provider), Some(scope)) =
@@ -133,7 +131,7 @@ fn collect(
     }
 }
 
-/// The ORG resource boundaries that apply to this agent: the session policy of
+/// The ORG resource boundaries that apply to this session: the resource policy of
 /// every org allow rule naming a connection, under the DECISION identity law.
 ///
 /// Separate from `collect` on purpose. The org fold there both GRANTS
@@ -141,7 +139,7 @@ fn collect(
 /// explicit-identity-only; boundaries alone may come from rules that name
 /// nobody, because restricting everyone is always safe. Feeding these into the
 /// grant map instead would hand every unnamed org rule's credential to every
-/// agent.
+/// session.
 fn collect_boundaries(
     rows: &[PolicyRuleV2Row],
     who: &Who<'_>,
@@ -188,11 +186,11 @@ fn as_resource_policy(conditions: &Option<serde_json::Value>) -> Option<&serde_j
     conditions.as_ref().filter(|v| v.is_object())
 }
 
-/// Derive the agent's inject-selection from the connect's published v2 rules.
+/// Derive the session's inject-selection from the connect's published v2 rules.
 ///
 /// `scope` composes the resource policies of rules that grant the same
 /// connection (`context::hooks::request_scope()` in production).
-pub fn derive_inject_selection(rules: &PolicyV2Rules, scope: &dyn RequestScope) -> InjectSelection {
+pub fn derive_inject_selection(rules: &PolicyV2Rules, scope: &dyn RequestScope) -> RulePicks {
     let mut secret_ids = HashSet::new();
     let mut org_connections = HashMap::new();
     let mut connections = HashMap::new();
@@ -243,7 +241,7 @@ pub fn derive_inject_selection(rules: &PolicyV2Rules, scope: &dyn RequestScope) 
             }
         }
     }
-    // Then every org boundary applies to whatever the agent ended up with —
+    // Then every org boundary applies to whatever the session ended up with,
     // including connections granted purely at workspace level, which is the
     // whole point of a boundary.
     for (id, boundary) in &org_boundaries {
@@ -254,7 +252,7 @@ pub fn derive_inject_selection(rules: &PolicyV2Rules, scope: &dyn RequestScope) 
         }
     }
 
-    InjectSelection {
+    RulePicks {
         secret_ids,
         connections,
         // Carried onward: a provider-level grant resolves its connections from
@@ -333,15 +331,16 @@ mod tests {
         }
     }
 
-    /// The profile of the vault agent `id` is on. The agent under test is
-    /// always `a1`, on `prof-a1`.
+    /// The profile of the vault session `id` is on. The session under test is
+    /// always `session_1`, on `prof-session_1`.
     fn vault_of(id: &str) -> serde_json::Value {
         profile(&format!("prof-{id}"))
     }
 
-    /// An identity row naming one agent, as rows from before 3.0 may.
-    fn agent(id: &str) -> serde_json::Value {
-        json!([{ "agentId": id, "userId": null, "groupId": null }])
+    /// An identity row with no principal. The database refuses to store
+    /// one. Read anyway, it names nobody.
+    fn nobody() -> serde_json::Value {
+        json!([{ "userId": null, "groupId": null }])
     }
 
     fn v2(workspace: Vec<PolicyRuleV2Row>, principals: PrincipalSet) -> PolicyV2Rules {
@@ -357,7 +356,7 @@ mod tests {
             org,
             workspace,
             principals,
-            profile_id: Some("prof-a1".to_string()),
+            profile_id: Some("prof-session_1".to_string()),
             ..Default::default()
         }
     }
@@ -366,34 +365,34 @@ mod tests {
     /// a published condition-less row stores jsonb null → `Some(Value::Null)`
     /// (never `None` — `snapshotDraftRules` writes `Prisma.JsonNull`).
     fn conn_allow(
-        agent_id: &str,
+        session_id: &str,
         connection_id: &str,
         conditions: serde_json::Value,
     ) -> PolicyRuleV2Row {
         row(
             "allow",
-            "grant",
-            vault_of(agent_id),
+            "permission",
+            vault_of(session_id),
             json!([{ "kind": "connection", "appConnectionId": connection_id }]),
             Some(conditions),
         )
     }
 
     #[test]
-    fn collects_secret_and_connection_targets_for_the_agent() {
+    fn collects_secret_and_connection_targets_for_the_session() {
         let rules = v2(
             vec![
                 row(
                     "allow",
                     "equipment",
-                    vault_of("a1"),
+                    vault_of("session_1"),
                     json!([{ "kind": "secret", "secretId": "s1" }]),
                     None,
                 ),
                 row(
                     "allow",
                     "equipment",
-                    vault_of("a1"),
+                    vault_of("session_1"),
                     json!([{ "kind": "connection", "appConnectionId": "c1" }]),
                     Some(json!({ "folders": ["/x"] })),
                 ),
@@ -410,22 +409,22 @@ mod tests {
     }
 
     #[test]
-    fn ignores_block_rules_and_other_agents() {
+    fn ignores_block_rules_and_other_sessions() {
         let rules = v2(
             vec![
                 // A block rule (not an allow) — never contributes to injection.
                 row(
                     "block",
                     "custom",
-                    vault_of("a1"),
+                    vault_of("session_1"),
                     json!([{ "kind": "secret", "secretId": "s_block" }]),
                     None,
                 ),
-                // Another agent's grant — must not leak to a1.
+                // Another vault's permission: it must not leak to a1.
                 row(
                     "allow",
                     "equipment",
-                    vault_of("a2"),
+                    vault_of("session_2"),
                     json!([{ "kind": "secret", "secretId": "s_other" }]),
                     None,
                 ),
@@ -449,13 +448,13 @@ mod tests {
                 row(
                     "allow",
                     "custom",
-                    json!([{ "agentId": null, "userId": null, "groupId": "g1" }]),
+                    json!([{ "userId": null, "groupId": "g1" }]),
                     json!([{ "kind": "secret", "secretId": "s_grp" }]),
                     None,
                 ),
                 // Empty identity (e.g. an equipment rule orphaned when its owning
-                // agent was deleted, cascading the identity row) is NOT "any" for
-                // injection — it must never leak a credential to every agent.
+                // principal was deleted, cascading the identity row) is NOT "any" for
+                // injection: it must never leak a credential to every session.
                 row(
                     "allow",
                     "equipment",
@@ -479,7 +478,7 @@ mod tests {
                 row(
                     "allow",
                     "custom",
-                    vault_of("a1"),
+                    vault_of("session_1"),
                     json!([{ "kind": "app", "appProvider": "gmail", "appConnectionScope": "workspace" }]),
                     None,
                 ),
@@ -488,7 +487,7 @@ mod tests {
                 row(
                     "allow",
                     "app_permission",
-                    vault_of("a1"),
+                    vault_of("session_1"),
                     json!([{ "kind": "app", "appProvider": "github", "appTools": ["x"] }]),
                     None,
                 ),
@@ -513,7 +512,7 @@ mod tests {
                 row(
                     "allow",
                     "custom",
-                    vault_of("a1"),
+                    vault_of("session_1"),
                     json!([{ "kind": "secret", "secretScope": "organization" }]),
                     None,
                 ),
@@ -521,7 +520,7 @@ mod tests {
                 row(
                     "allow",
                     "equipment",
-                    vault_of("a1"),
+                    vault_of("session_1"),
                     json!([{ "kind": "secret", "secretId": "s1" }]),
                     None,
                 ),
@@ -553,8 +552,12 @@ mod tests {
         // A plain workspace attach publishes jsonb null; it must not clear the
         // organization's restriction.
         let rules = v2_scoped(
-            vec![conn_allow("a1", "c1", json!({ "repositories": ["org/a"] }))],
-            vec![conn_allow("a1", "c1", json!(null))],
+            vec![conn_allow(
+                "session_1",
+                "c1",
+                json!({ "repositories": ["org/a"] }),
+            )],
+            vec![conn_allow("session_1", "c1", json!(null))],
             PrincipalSet::default(),
         );
         let sel = derive_inject_selection(&rules, &Intersect);
@@ -567,7 +570,7 @@ mod tests {
     #[test]
     fn the_workspace_narrows_within_the_org_boundary() {
         // THE headline case, exactly as reported: an org rule that applies to
-        // every agent allows two repositories; the workspace picks one of them.
+        // every session allows two repositories; the workspace picks one of them.
         // The agent gets the one — the overlap — not the org's wider list and
         // not an unrestricted credential.
         let rules = v2_scoped(
@@ -576,7 +579,7 @@ mod tests {
                 json!({ "repositories": ["acme/electron", "acme/api"] }),
             )],
             vec![conn_allow(
-                "a1",
+                "session_1",
                 "c1",
                 json!({ "repositories": ["acme/api"] }),
             )],
@@ -591,7 +594,7 @@ mod tests {
 
     #[test]
     fn an_org_wide_boundary_binds_but_never_grants() {
-        // The leak pin. An org rule naming nobody restricts every agent, yet it
+        // The leak pin. An org rule naming nobody restricts every session, yet it
         // must not hand its connection to an agent the workspace never attached —
         // injection stays explicit-identity-only.
         let rules = v2_scoped(
@@ -612,7 +615,11 @@ mod tests {
         // rather than sailing past unmanaged) but reaches nothing.
         let rules = v2_scoped(
             vec![org_wide("c1", json!({ "repositories": ["org/a"] }))],
-            vec![conn_allow("a1", "c1", json!({ "repositories": ["org/z"] }))],
+            vec![conn_allow(
+                "session_1",
+                "c1",
+                json!({ "repositories": ["org/z"] }),
+            )],
             PrincipalSet::default(),
         );
         let sel = derive_inject_selection(&rules, &Intersect);
@@ -628,7 +635,7 @@ mod tests {
         // grants it, but its boundary still bounds it.
         let rules = v2_scoped(
             vec![org_wide("c1", json!({ "folders": ["/clients"] }))],
-            vec![conn_allow("a1", "c1", json!(null))],
+            vec![conn_allow("session_1", "c1", json!(null))],
             PrincipalSet::default(),
         );
         let sel = derive_inject_selection(&rules, &Intersect);
@@ -641,13 +648,13 @@ mod tests {
     #[test]
     fn a_plain_org_attach_cannot_evict_an_org_wide_boundary() {
         // Two unrelated org rows for the same connection: an org-wide boundary
-        // and this agent's own plain attach (no policy). The plain row sorts
+        // and this vault's own plain attach (no policy). The plain row sorts
         // later, and under last-match-wins it would erase the boundary — making
         // the effective scope depend on the order of unrelated rules.
         let rules = v2_scoped(
             vec![
                 org_wide("c1", json!({ "repositories": ["org/a"] })),
-                conn_allow("a1", "c1", json!(null)),
+                conn_allow("session_1", "c1", json!(null)),
             ],
             vec![],
             PrincipalSet::default(),
@@ -668,7 +675,7 @@ mod tests {
                 org_wide("c1", json!({ "repositories": ["org/a", "org/b"] })),
                 org_wide("c1", json!({ "repositories": ["org/b", "org/c"] })),
             ],
-            vec![conn_allow("a1", "c1", json!(null))],
+            vec![conn_allow("session_1", "c1", json!(null))],
             PrincipalSet::default(),
         );
         let sel = derive_inject_selection(&rules, &Intersect);
@@ -679,7 +686,7 @@ mod tests {
     }
 
     #[test]
-    fn a_boundary_inherited_through_a_group_binds_this_agent() {
+    fn a_boundary_inherited_through_a_group_binds_this_session() {
         let principals = PrincipalSet {
             user_ids: vec![],
             group_ids: vec!["g1".to_string()],
@@ -687,13 +694,13 @@ mod tests {
         let group_rule = row(
             "allow",
             "custom",
-            json!([{ "agentId": null, "userId": null, "groupId": "g1" }]),
+            json!([{ "userId": null, "groupId": "g1" }]),
             json!([{ "kind": "connection", "appConnectionId": "c1" }]),
             Some(json!({ "repositories": ["org/a"] })),
         );
         let rules = v2_scoped(
             vec![group_rule],
-            vec![conn_allow("a1", "c1", json!(null))],
+            vec![conn_allow("session_1", "c1", json!(null))],
             principals,
         );
         let sel = derive_inject_selection(&rules, &Intersect);
@@ -715,7 +722,7 @@ mod tests {
             vec![row(
                 "allow",
                 "custom",
-                vault_of("a1"),
+                vault_of("session_1"),
                 json!([{ "kind": "app", "appProvider": "github-app", "appConnectionScope": "organization" }]),
                 None,
             )],
@@ -736,11 +743,15 @@ mod tests {
     }
 
     #[test]
-    fn an_org_boundary_for_another_agent_does_not_bind_this_one() {
+    fn an_org_boundary_for_another_session_does_not_bind_this_one() {
         let rules = v2_scoped(
-            vec![conn_allow("a2", "c1", json!({ "repositories": ["org/a"] }))],
             vec![conn_allow(
-                "a1",
+                "session_2",
+                "c1",
+                json!({ "repositories": ["org/a"] }),
+            )],
+            vec![conn_allow(
+                "session_1",
                 "c1",
                 json!({ "repositories": ["proj/b"] }),
             )],
@@ -760,8 +771,12 @@ mod tests {
         // `is_some()` here would unrestrict every workspace policy whose
         // connection any org rule also grants.
         let rules = v2_scoped(
-            vec![conn_allow("a1", "c1", json!(null))],
-            vec![conn_allow("a1", "c1", json!({ "folders": ["/clients"] }))],
+            vec![conn_allow("session_1", "c1", json!(null))],
+            vec![conn_allow(
+                "session_1",
+                "c1",
+                json!({ "folders": ["/clients"] }),
+            )],
             PrincipalSet::default(),
         );
         let sel = derive_inject_selection(&rules, &Intersect);
@@ -777,12 +792,12 @@ mod tests {
         // letting one win the merge would disable a real workspace restriction.
         let rules = v2_scoped(
             vec![conn_allow(
-                "a1",
+                "session_1",
                 "c1",
                 json!([{ "type": "body_contains", "value": "x" }]),
             )],
             vec![conn_allow(
-                "a1",
+                "session_1",
                 "c1",
                 json!({ "repositories": ["proj/b"] }),
             )],
@@ -799,8 +814,12 @@ mod tests {
     fn org_only_entries_are_copied_as_is() {
         let rules = v2_scoped(
             vec![
-                conn_allow("a1", "c_restricted", json!({ "repositories": ["org/a"] })),
-                conn_allow("a1", "c_plain", json!(null)),
+                conn_allow(
+                    "session_1",
+                    "c_restricted",
+                    json!({ "repositories": ["org/a"] }),
+                ),
+                conn_allow("session_1", "c_plain", json!(null)),
             ],
             vec![],
             PrincipalSet::default(),
@@ -820,8 +839,8 @@ mod tests {
         // compiler carries conditions on EVERY allow row of a stack.
         let rules = v2(
             vec![
-                conn_allow("a1", "c1", json!({ "repositories": ["proj/a"] })),
-                conn_allow("a1", "c1", json!(null)),
+                conn_allow("session_1", "c1", json!({ "repositories": ["proj/a"] })),
+                conn_allow("session_1", "c1", json!(null)),
             ],
             PrincipalSet::default(),
         );
@@ -836,7 +855,7 @@ mod tests {
             vec![row(
                 "allow",
                 "custom",
-                json!([{ "agentId": null, "userId": null, "groupId": "g_other" }]),
+                json!([{ "userId": null, "groupId": "g_other" }]),
                 json!([{ "kind": "secret", "secretId": "s_x" }]),
                 None,
             )],
@@ -847,7 +866,7 @@ mod tests {
     }
 
     fn profile(id: &str) -> serde_json::Value {
-        json!([{ "agentId": null, "userId": null, "groupId": null, "profileId": id }])
+        json!([{ "userId": null, "groupId": null, "profileId": id }])
     }
 
     fn on_profile(workspace: Vec<PolicyRuleV2Row>, profile_id: &str) -> PolicyV2Rules {
@@ -859,7 +878,7 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_permission_injects_for_its_agents_only() {
+    fn a_profile_permission_injects_for_its_sessions_only() {
         let rows = vec![row(
             "allow",
             "permission",
@@ -870,30 +889,30 @@ mod tests {
         let sel = derive_inject_selection(&on_profile(rows.clone(), "prof-1"), &Intersect);
         assert!(
             sel.secret_ids.contains("s1"),
-            "an agent on the profile gets it"
+            "a session on the profile gets it"
         );
         let sel = derive_inject_selection(&on_profile(rows, "prof-2"), &Intersect);
         assert!(
             sel.secret_ids.is_empty(),
-            "an agent on another vault's profile does not"
+            "a session on another vault's profile does not"
         );
     }
 
-    /// A leftover rule naming an agent injects nothing for anyone.
+    /// A rule whose identity names nobody injects nothing for anyone.
     #[test]
-    fn a_rule_naming_an_agent_injects_for_nobody() {
+    fn a_rule_naming_nobody_injects_for_nobody() {
         let rows = vec![
             row(
                 "allow",
-                "grant",
-                agent("a1"),
+                "custom",
+                nobody(),
                 json!([{ "kind": "secret", "secretId": "s-old" }]),
                 None,
             ),
             row(
                 "allow",
-                "grant",
-                agent("a1"),
+                "custom",
+                nobody(),
                 json!([{ "kind": "connection", "appConnectionId": "c-old" }]),
                 Some(serde_json::Value::Null),
             ),
@@ -903,7 +922,7 @@ mod tests {
         assert!(sel.connections.is_empty());
     }
 
-    /// A key at never is never carried. The vault-only pool keeps only the
+    /// A key at never is never carried. The vault's pool keeps only the
     /// ids this selection collects, and a block row collects nothing.
     #[test]
     fn a_key_at_never_is_never_carried() {

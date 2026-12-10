@@ -72,14 +72,12 @@ export const refusal = async (res: Response): Promise<ApiError> => {
   );
 };
 
-/** Explicit workspace targeting for callers whose URL carries no scope (the
+/** Explicit vault targeting for callers whose URL carries no scope (the
  * org-level Get Started picker, onboarding). The override wins over the
  * path-derived scope (apiFetch spreads options.headers last) and the server
  * re-fences it against the caller's memberships. */
-export const workspaceScope = (
-  workspaceId?: string,
-): RequestInit | undefined =>
-  workspaceId ? { headers: { "X-Workspace-Id": workspaceId } } : undefined;
+export const vaultScope = (vaultId?: string): RequestInit | undefined =>
+  vaultId ? { headers: { "X-Workspace-Id": vaultId } } : undefined;
 
 export const apiGet = async <T>(
   path: string,
@@ -90,59 +88,16 @@ export const apiGet = async <T>(
   return res.json();
 };
 
-export const apiPost = async <T>(
-  path: string,
-  body: unknown,
-  init?: RequestInit,
-): Promise<T> => {
+export const apiPost = async <T>(path: string, body: unknown): Promise<T> => {
   const res = await apiFetch(path, {
     method: "POST",
     body: JSON.stringify(body),
-    ...init,
   });
   if (!res.ok) throw await refusal(res);
   return res.json();
 };
 
-export const apiPatch = async <T>(
-  path: string,
-  body: unknown,
-  init?: RequestInit,
-): Promise<T> => {
-  const res = await apiFetch(path, {
-    method: "PATCH",
-    body: JSON.stringify(body),
-    ...init,
-  });
-  if (!res.ok) throw await refusal(res);
-  return res.json();
-};
-
-export const apiPut = async <T>(
-  path: string,
-  body: unknown,
-  init?: RequestInit,
-): Promise<T> => {
-  const res = await apiFetch(path, {
-    method: "PUT",
-    body: JSON.stringify(body),
-    ...init,
-  });
-  if (!res.ok) throw await refusal(res);
-  return res.json();
-};
-
-export const apiDelete = async (
-  path: string,
-  body?: unknown,
-  init?: RequestInit,
-): Promise<void> => {
-  const res = await apiFetch(path, {
-    method: "DELETE",
-    // Some deletes carry options (channel detach: `{ deleteRemote }`); a plain
-    // delete sends no body at all, exactly as before.
-    ...(body !== undefined && { body: JSON.stringify(body) }),
-    ...init,
-  });
+export const apiDelete = async (path: string): Promise<void> => {
+  const res = await apiFetch(path, { method: "DELETE" });
   if (!res.ok) throw await refusal(res);
 };

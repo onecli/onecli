@@ -9,16 +9,20 @@ import {
   DialogTitle,
 } from "@onecli/ui/components/dialog";
 import { appById, useApps } from "@/hooks/use-apps";
+import { useEveryVaultService } from "@/hooks/use-services";
+import {
+  useCanOpenSharedServices,
+  useSharedServiceOptions,
+} from "@private/vault-shared-services";
 import type { ActivityRow } from "@/lib/api/v2-activity";
 import { Fact } from "@/lib/components/fact";
 import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
-import { connectedAgentPath, itemPath, vaultPath } from "@/lib/navigation";
+import { serviceLink, sessionPath } from "@/lib/navigation";
 import {
-  agentWords,
+  sessionWords,
   bareHost,
   providerWords,
   resultWords,
-  shortId,
   steppedIn,
 } from "./activity-words";
 import { ExactTime } from "./exact-time";
@@ -36,17 +40,13 @@ export interface ActivityDetailDialogProps {
   onOpenChange: (open: boolean) => void;
   /** Where the keyboard goes once the dialog has closed. */
   onCloseAutoFocus?: (event: Event) => void;
-  /** The row's vault by name. Null: not known, and its short id stands in. */
-  vaultName: string | null;
-  /** False on a vault's own tab: no Vault, as the table has none. */
-  showVault: boolean;
-  /** False on an agent's own tab: no Agent, as the table has none. */
-  showAgent: boolean;
+  /** False on a session's own page: no Session, as the table has none. */
+  showSession: boolean;
 }
 
 /**
  * One request, opened from its row in the log: the request itself as the
- * title, then what the gateway did, what the agent got back, the items it
+ * title, then what the gateway did, what the agent got back, the services it
  * used, who sent it where, and when to the second. Only what the activity
  * route answers: never a header value or a body. A fact the row does not
  * have, or one the title already says, is left out.
@@ -57,11 +57,38 @@ export const ActivityDetailDialog = ({
   open,
   onOpenChange,
   onCloseAutoFocus,
-  vaultName,
-  showVault,
-  showAgent,
+  showSession,
 }: ActivityDetailDialogProps) => {
   const apps = useApps();
+  // A row names its services by id and name only, not whose they are. A
+  // name links when the vault's own list has it, or the shared list has
+  // it and this person may open that page. Anything else is text: never a
+  // link that could answer "Not found".
+  const named = open && row !== null && row.services.length > 0;
+  const own = useEveryVaultService(row?.vaultId ?? "", named);
+  const shared = useSharedServiceOptions({
+    vaultId: row?.vaultId,
+    enabled: named,
+  });
+  const canOpenShared = useCanOpenSharedServices(orgId);
+  const hrefOf = (serviceId: string): string | null => {
+    if (!row) return null;
+    if (own.data?.services.some((service) => service.id === serviceId))
+      return serviceLink(
+        orgId,
+        row.vaultId,
+        { id: serviceId, shared: false },
+        canOpenShared,
+      );
+    if (shared.data?.some((service) => service.id === serviceId))
+      return serviceLink(
+        orgId,
+        row.vaultId,
+        { id: serviceId, shared: true },
+        canOpenShared,
+      );
+    return null;
+  };
   const host = row ? bareHost(row.host) : "";
   const provider = row
     ? providerWords(row, appById(apps.data, row.provider))
@@ -104,19 +131,23 @@ export const ActivityDetailDialog = ({
               <Fact term="Status">
                 <StatusCode status={row.status} />
               </Fact>
-              {row.items.length > 0 ? (
-                <Fact term={row.items.length === 1 ? "Item" : "Items"}>
+              {row.services.length > 0 ? (
+                <Fact term={row.services.length === 1 ? "Service" : "Services"}>
                   <ul className="flex flex-wrap gap-x-3 gap-y-1">
-                    {row.items.map((item) => (
-                      <li key={item.id} className="min-w-0">
-                        <Link
-                          href={itemPath(orgId, item.id)}
-                          className={TEXT_LINK_CLASS}
-                        >
-                          {item.name}
-                        </Link>
-                      </li>
-                    ))}
+                    {row.services.map((service) => {
+                      const href = hrefOf(service.id);
+                      return (
+                        <li key={service.id} className="min-w-0">
+                          {href ? (
+                            <Link href={href} className={TEXT_LINK_CLASS}>
+                              {service.name}
+                            </Link>
+                          ) : (
+                            service.name
+                          )}
+                        </li>
+                      );
+                    })}
                   </ul>
                 </Fact>
               ) : null}
@@ -125,30 +156,20 @@ export const ActivityDetailDialog = ({
                   <ProviderName provider={provider} />
                 </Fact>
               ) : null}
-              {showAgent ? (
-                <Fact term="Agent" className="break-words">
-                  {row.agentName === null ? (
+              {showSession ? (
+                <Fact term="Session" className="break-words">
+                  {row.sessionName === null ? (
                     <span className="text-muted-foreground font-mono text-xs">
-                      {agentWords(row)}
+                      {sessionWords(row)}
                     </span>
                   ) : (
                     <Link
-                      href={connectedAgentPath(orgId, row.agentId)}
+                      href={sessionPath(orgId, row.vaultId, row.sessionId)}
                       className={TEXT_LINK_CLASS}
                     >
-                      {row.agentName}
+                      {row.sessionName}
                     </Link>
                   )}
-                </Fact>
-              ) : null}
-              {showVault ? (
-                <Fact term="Vault" className="break-words">
-                  <Link
-                    href={vaultPath(orgId, row.vaultId, "activity")}
-                    className={TEXT_LINK_CLASS}
-                  >
-                    {vaultName ?? shortId(row.vaultId)}
-                  </Link>
                 </Fact>
               ) : null}
               <Fact term="Latency" className="font-mono text-xs tabular-nums">

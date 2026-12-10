@@ -2,47 +2,21 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { useSyncExternalStore } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { V2Page } from "@/lib/api/v2-client";
 import type { Vault, VaultListQuery } from "@/lib/api/v2-vaults";
 
-// A small stand-in for the router: `push` and `replace` change the URL the
-// screen reads, as the real one does.
-const nav = vi.hoisted(() => {
-  const listeners = new Set<() => void>();
-  const state = { search: "" };
-  const go = (href: string) => {
-    state.search = href.includes("?") ? href.slice(href.indexOf("?")) : "";
-    for (const listener of listeners) listener();
-  };
-  return {
-    state,
-    listeners,
-    push: vi.fn(go),
-    replace: vi.fn(go),
-  };
-});
-// The shallow URL moves (tabs, filters, pages of a list) land where the
-// router's do.
-vi.mock("@/lib/shallow-url", () => ({
-  pushUrl: nav.push,
-  replaceUrl: nav.replace,
-}));
-vi.mock("next/navigation", () => ({
-  useRouter: () => ({ push: nav.push, replace: nav.replace }),
-  useSearchParams: () =>
-    new URLSearchParams(
-      useSyncExternalStore(
-        (listener) => {
-          nav.listeners.add(listener);
-          return () => nav.listeners.delete(listener);
-        },
-        () => nav.state.search,
-      ),
-    ),
-}));
-
+// The address the screen reads and moves. The router (a real navigation)
+// and the shallow pair (a move in place) are apart: see the stand-in.
+const nav = await vi.hoisted(async () =>
+  (await import("@/test/url-stand-in")).urlStandIn(),
+);
+vi.mock("next/navigation", async () =>
+  (await import("@/test/url-stand-in")).navigationOf(nav, "/o/o1/vaults"),
+);
+vi.mock("@/lib/shallow-url", async () =>
+  (await import("@/test/url-stand-in")).shallowUrlOf(nav),
+);
 vi.mock("sonner", () => ({
   toast: { success: vi.fn(), error: vi.fn() },
 }));
@@ -58,38 +32,34 @@ vi.mock("@/lib/api/v2-vaults", () => ({ ...api, VAULTS_PAGE_SIZE: 50 }));
 const { VaultsScreen } = await import("./vaults-screen");
 const { V2ApiError } = await import("@/lib/api/v2-client");
 const { toast } = await import("sonner");
+const { aVault } = await import("@/lib/screens/vaults/vault-fixtures");
 
-const vault = (n: number, over: Partial<Vault> = {}): Vault => ({
-  id: `v${n}`,
-  name: `Vault ${n}`,
-  slug: `vault-${n}`,
-  personal: false,
-  agentCount: n,
-  itemCount: n + 1,
-  lastUsedAt: null,
-  createdAt: "2026-11-01T10:00:00.000Z",
-  members: [],
-  memberCount: 0,
-  logoUrl: null,
-  ...over,
-});
+const vault = (n: number, over: Partial<Vault> = {}): Vault =>
+  aVault({
+    id: `v${n}`,
+    name: `Vault ${n}`,
+    slug: `vault-${n}`,
+    sessionCount: n,
+    serviceCount: n + 1,
+    ...over,
+  });
 
 const page = (data: Vault[], nextCursor: string | null = null) => ({
   data,
   nextCursor,
 });
 
-const refusal = (status: number) =>
+const refusal = (status: number, issue: string | null = null) =>
   new V2ApiError({
     status,
     code: null,
-    message: 'A workspace with slug "x" already exists',
-    details: [],
+    message: 'A vault with slug "x" already exists',
+    details: issue ? [{ field: "id", issue, message: "from the api" }] : [],
     requestId: "req-7",
   });
 
 const show = (search = "") => {
-  nav.state.search = search;
+  nav.start(search);
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -119,10 +89,10 @@ const openMenu = async (name: string, item: string) => {
 };
 
 afterEach(() => {
+  // The image stand-in of one case, gone whether that case passed or not.
+  vi.unstubAllGlobals();
   for (const fn of Object.values(api)) fn.mockReset();
-  nav.push.mockClear();
-  nav.replace.mockClear();
-  nav.listeners.clear();
+  nav.reset();
   vi.mocked(toast.success).mockClear();
 });
 
@@ -143,7 +113,7 @@ describe("the vaults screen: reading", () => {
     expect(screen.queryByText("Loading vaults")).toBeNull();
     expect(
       screen.getAllByRole("columnheader").map((th) => th.textContent),
-    ).toEqual(["Vault", "Items", "Agents", "Created", "Actions"]);
+    ).toEqual(["Vault", "Services", "Live sessions", "Created", "Actions"]);
     const cells = within(screen.getAllByRole("row")[2] as HTMLElement)
       .getAllByRole("cell")
       .map((td) => td.textContent);
@@ -202,27 +172,28 @@ describe("the vaults screen: reading", () => {
       const { unmount } = show(search);
       const link = await screen.findByRole("link", { name: "Vault 1" });
       const holder = link.closest("li, tr");
+      // The whole card or row, found: no holder would pass on nothing.
+      expect(holder).toHaveTextContent("Vault 1");
       expect(holder?.textContent).not.toMatch(/private|shared|personal/i);
       unmount();
     }
   });
 
-  it("tints a shared vault's tile teal and a personal one brand green, with no badge", async () => {
+  it("draws every vault's tile the same way: its initials on teal, with no badge", async () => {
     api.list.mockResolvedValue(
-      page([vault(1, { name: "Engineering" }), vault(2, { personal: true })]),
+      page([
+        vault(1, { name: "Engineering" }),
+        vault(2, { name: "Dana's vault" }),
+      ]),
     );
     show();
-    const shared = (await screen.findByRole("link", { name: "Engineering" }))
-      .closest("li")
-      ?.querySelector('[data-kind="shared"]');
-    const personal = screen
-      .getByRole("link", { name: "Vault 2" })
-      .closest("li")
-      ?.querySelector('[data-kind="personal"]');
-    expect(shared).toHaveClass("bg-vault-shared");
-    expect(shared).toHaveTextContent("En");
-    expect(personal).toHaveClass("bg-brand");
-    expect(personal).not.toHaveClass("bg-vault-shared");
+    const tile = async (name: string) =>
+      (await screen.findByRole("link", { name }))
+        .closest("li")
+        ?.querySelector('[aria-hidden="true"]');
+    expect(await tile("Engineering")).toHaveClass("bg-vault");
+    expect(await tile("Engineering")).toHaveTextContent("En");
+    expect(await tile("Dana's vault")).toHaveClass("bg-vault");
   });
 
   it("draws a vault's image in its tile, in the grid and the list, and its initials while it loads", async () => {
@@ -237,9 +208,9 @@ describe("the vaults screen: reading", () => {
       const holder = (
         await screen.findByRole("link", { name: "Engineering" })
       ).closest("li, tr");
-      expect(holder?.querySelector('[data-kind="shared"]')).toHaveTextContent(
-        "En",
-      );
+      expect(
+        holder?.querySelector('span[aria-hidden="true"]'),
+      ).toHaveTextContent("En");
       unmount();
     }
     // Loaded, the image takes the tile's place.
@@ -265,7 +236,6 @@ describe("the vaults screen: reading", () => {
         .closest("tr")
         ?.querySelector("img"),
     ).toBeNull();
-    vi.unstubAllGlobals();
   });
 
   it("stacks a card's members as initials, four at most, then +N", async () => {
@@ -355,16 +325,18 @@ describe("the vaults screen: search", () => {
     // a loaded run). The debounce is still what keeps "p" and "pr" from
     // being sent.
     await userEvent.type(
-      screen.getByRole("searchbox", { name: "Search vaults and items" }),
+      screen.getByRole("searchbox", { name: "Search vaults and services" }),
       "pro",
       { delay: null },
     );
     await waitFor(() => expect(rowNames()).toEqual(["Prod"]));
     // One history entry for the search, not one per letter, and no call
     // for "p" or "pr".
-    expect(nav.replace).toHaveBeenCalledTimes(1);
-    expect(nav.replace).toHaveBeenCalledWith("/o/o1/vaults?q=pro");
-    expect(nav.push).not.toHaveBeenCalled();
+    expect(nav.shallow.replace.mock.calls).toEqual([["/o/o1/vaults?q=pro"]]);
+    expect(nav.shallow.push).not.toHaveBeenCalled();
+    // A move in place: a navigation would fetch the page's server render again.
+    expect(nav.router.push).not.toHaveBeenCalled();
+    expect(nav.router.replace).not.toHaveBeenCalled();
     expect(api.list.mock.calls.map(([query]) => query?.q)).toEqual(["", "pro"]);
   });
 
@@ -413,7 +385,7 @@ describe("the vaults screen: search", () => {
     expect(
       await screen.findByRole("link", { name: "Vault 1" }),
     ).toBeInTheDocument();
-    expect(nav.replace).toHaveBeenLastCalledWith("/o/o1/vaults");
+    expect(nav.shallow.replace).toHaveBeenLastCalledWith("/o/o1/vaults");
     expect(screen.getByRole("searchbox")).toHaveValue("");
   });
 
@@ -423,7 +395,7 @@ describe("the vaults screen: search", () => {
     await screen.findByRole("link", { name: "Vault 1" });
     await userEvent.type(screen.getByRole("searchbox"), "ab");
     await waitFor(() =>
-      expect(nav.replace).toHaveBeenCalledWith("/o/o1/vaults?q=ab"),
+      expect(nav.shallow.replace).toHaveBeenCalledWith("/o/o1/vaults?q=ab"),
     );
     expect(api.list).toHaveBeenLastCalledWith(
       { q: "ab", cursor: null },
@@ -461,7 +433,12 @@ describe("the vaults screen: pages", () => {
       pager().getByRole("link", { name: "Go to next page" }),
     );
     await screen.findByRole("link", { name: "Vault 51" });
-    expect(nav.push).toHaveBeenLastCalledWith("/o/o1/vaults?cursor=c2");
+    // A page of the list is its own history entry, made in place.
+    expect(nav.shallow.push.mock.calls).toEqual([["/o/o1/vaults?cursor=c2"]]);
+    expect(nav.shallow.replace).not.toHaveBeenCalled();
+    // A move in place: a navigation would fetch the page's server render again.
+    expect(nav.router.push).not.toHaveBeenCalled();
+    expect(nav.router.replace).not.toHaveBeenCalled();
     expect(screen.getByText("Showing 51 to 52")).toBeInTheDocument();
 
     await userEvent.click(
@@ -629,7 +606,13 @@ describe("the vaults screen: New vault", () => {
       dialog.getByRole("textbox", { name: "Name" }),
       "  Staging {Enter}",
     );
-    await waitFor(() => expect(nav.push).toHaveBeenCalledWith("/o/o1/v/v9"));
+    // Another page: a real navigation. A move in place would change the
+    // address and open nothing.
+    await waitFor(() =>
+      expect(nav.router.push.mock.calls).toEqual([["/o/o1/v/v9"]]),
+    );
+    expect(nav.shallow.push).not.toHaveBeenCalled();
+    expect(nav.shallow.replace).not.toHaveBeenCalled();
     expect(api.create).toHaveBeenCalledTimes(1);
     expect(api.create.mock.calls[0]?.[0]).toBe("Staging");
     expect(api.create.mock.calls[0]?.[1]).toMatch(/^[\x21-\x7e]{8,255}$/);
@@ -649,7 +632,8 @@ describe("the vaults screen: New vault", () => {
     );
     expect(dialog.getByRole("alert")).toHaveTextContent("req-7");
     expect(dialog.getByRole("alert")).not.toHaveTextContent(/workspace|slug/i);
-    expect(nav.push).not.toHaveBeenCalled();
+    expect(nav.router.push).not.toHaveBeenCalled();
+    expect(nav.shallow.push).not.toHaveBeenCalled();
     expect(toast.success).not.toHaveBeenCalled();
 
     // The same name again: the same request, so the same key. If the
@@ -726,7 +710,8 @@ describe("the vaults screen: Rename", () => {
     expect(api.rename).toHaveBeenCalledWith("v2", "Prod");
     expect(toast.success).toHaveBeenCalledWith("Vault renamed");
     await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
-    expect(nav.push).not.toHaveBeenCalled();
+    expect(nav.router.push).not.toHaveBeenCalled();
+    expect(nav.shallow.push).not.toHaveBeenCalled();
     // The keyboard is back on the row's menu, not at the top of the page.
     await waitFor(() =>
       expect(
@@ -748,7 +733,7 @@ describe("the vaults screen: Rename", () => {
 
   it.each([
     [409, "Could not rename the vault just now. Nothing changed. Try again."],
-    [403, "You do not have permission to change this vault."],
+    [403, "You don't have permission to manage this vault."],
     [404, "This vault no longer exists."],
   ])("explains a %i in the dialog, in our words", async (status, message) => {
     api.rename.mockRejectedValue(refusal(status));
@@ -784,20 +769,34 @@ describe("the vaults screen: a vault's menu", () => {
     expect(remove).toHaveAttribute("data-variant", "default");
   });
 
-  it("has no menu for a personal vault, in either view, and keeps the others'", async () => {
+  it("has no menu for a vault the person only uses, in either view", async () => {
     for (const search of ["", "?view=list"]) {
       api.list.mockResolvedValue(
-        page([vault(1, { name: "Personal", personal: true }), vault(2)]),
+        page([vault(1), vault(2, { canManage: false })]),
       );
       const { unmount } = show(search);
-      await screen.findByRole("link", { name: "Personal" });
+      await screen.findByRole("link", { name: "Vault 2" });
       expect(
-        screen.queryByRole("button", { name: "More actions for Personal" }),
-      ).toBeNull();
-      // Control: the vault beside it keeps its menu.
-      expect(
-        screen.getByRole("button", { name: "More actions for Vault 2" }),
+        screen.getByRole("button", { name: "More actions for Vault 1" }),
       ).toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "More actions for Vault 2" }),
+      ).toBeNull();
+      unmount();
+    }
+  });
+
+  it("gives every vault its menu, a person's first vault too, in either view", async () => {
+    for (const search of ["", "?view=list"]) {
+      api.list.mockResolvedValue(
+        page([vault(1, { name: "Dana's vault" }), vault(2)]),
+      );
+      const { unmount } = show(search);
+      await screen.findByRole("link", { name: "Dana's vault" });
+      for (const name of ["Dana's vault", "Vault 2"])
+        expect(
+          screen.getByRole("button", { name: `More actions for ${name}` }),
+        ).toBeInTheDocument();
       unmount();
     }
   });
@@ -818,7 +817,7 @@ describe("the vaults screen: Delete", () => {
     const dialog = await openDelete();
     expect(
       dialog.getByText(
-        "Its 3 items are deleted with it, and its 2 agents are disconnected. This cannot be undone.",
+        "Its 3 services are deleted with it, and its 2 agent sessions end. This cannot be undone.",
       ),
     ).toBeInTheDocument();
     await userEvent.click(dialog.getByRole("button", { name: "Cancel" }));
@@ -854,10 +853,14 @@ describe("the vaults screen: Delete", () => {
   });
 
   it.each([
-    [400, "This is the organization's last vault, so it cannot be deleted."],
-    [403, "You do not have permission to change this vault."],
-  ])("stays open on a %i and explains it", async (status, message) => {
-    api.remove.mockRejectedValue(refusal(status));
+    [
+      409,
+      "last_vault",
+      "This is the organization's last vault, so it cannot be deleted.",
+    ],
+    [403, null, "You don't have permission to manage this vault."],
+  ])("stays open on a %i and explains it", async (status, issue, message) => {
+    api.remove.mockRejectedValue(refusal(status, issue));
     const dialog = await openDelete();
     await userEvent.click(dialog.getByRole("button", { name: "Delete vault" }));
     const alert = await dialog.findByRole("alert");
@@ -897,14 +900,14 @@ describe("the vaults screen: grid and list", () => {
         page([
           vault(1, {
             name: "Engineering",
-            itemCount: 5,
-            agentCount: 2,
+            serviceCount: 5,
+            sessionCount: 2,
             lastUsedAt: "2026-11-27T11:58:00.000Z",
           }),
           vault(2, {
             name: "Solo",
-            itemCount: 1,
-            agentCount: 1,
+            serviceCount: 1,
+            sessionCount: 1,
             lastUsedAt: null,
           }),
         ]),
@@ -919,7 +922,9 @@ describe("the vaults screen: grid and list", () => {
         "aria-hidden",
         "true",
       );
-      expect(within(card).getByText("5 items · 2 agents")).toBeInTheDocument();
+      expect(
+        within(card).getByText("5 services · 2 sessions"),
+      ).toBeInTheDocument();
       expect(within(card).getByText("Used 2 minutes ago")).toHaveAttribute(
         "datetime",
         "2026-11-27T11:58:00.000Z",
@@ -933,7 +938,9 @@ describe("the vaults screen: grid and list", () => {
       const solo = screen
         .getByRole("link", { name: "Solo" })
         .closest("li") as HTMLElement;
-      expect(within(solo).getByText("1 item · 1 agent")).toBeInTheDocument();
+      expect(
+        within(solo).getByText("1 service · 1 session"),
+      ).toBeInTheDocument();
       expect(within(solo).getByText("Not used yet")).toBeInTheDocument();
     } finally {
       vi.useRealTimers();
@@ -974,7 +981,7 @@ describe("the vaults screen: grid and list", () => {
     expect(grid).toHaveAttribute("aria-checked", "true");
 
     await userEvent.click(screen.getByRole("radio", { name: "List" }));
-    expect(nav.replace).toHaveBeenLastCalledWith(
+    expect(nav.shallow.replace).toHaveBeenLastCalledWith(
       "/o/o1/vaults?q=va&cursor=c2&view=list",
     );
     expect(await screen.findByRole("table")).toBeInTheDocument();
@@ -988,7 +995,13 @@ describe("the vaults screen: grid and list", () => {
     ).toHaveAttribute("href", "/o/o1/vaults?q=va&cursor=c3&view=list");
 
     await userEvent.click(screen.getByRole("radio", { name: "Grid" }));
-    expect(nav.replace).toHaveBeenLastCalledWith("/o/o1/vaults?q=va&cursor=c2");
+    expect(nav.shallow.replace).toHaveBeenLastCalledWith(
+      "/o/o1/vaults?q=va&cursor=c2",
+    );
+    // A view is not a place to go Back to, and not a navigation.
+    expect(nav.shallow.push).not.toHaveBeenCalled();
+    expect(nav.router.push).not.toHaveBeenCalled();
+    expect(nav.router.replace).not.toHaveBeenCalled();
     await waitFor(() => expect(screen.queryByRole("table")).toBeNull());
   });
 
@@ -997,10 +1010,11 @@ describe("the vaults screen: grid and list", () => {
     show();
     await screen.findByRole("link", { name: "Vault 1" });
     await userEvent.click(screen.getByRole("radio", { name: "Grid" }));
-    expect(nav.replace).not.toHaveBeenCalled();
+    expect(nav.router.replace).not.toHaveBeenCalled();
+    expect(nav.shallow.replace).not.toHaveBeenCalled();
   });
 
-  it("renames and deletes from a card's menu", async () => {
+  it("opens Rename and Delete from a card's menu", async () => {
     api.list.mockResolvedValue(page([vault(1), vault(2)]));
     show();
     await screen.findByRole("link", { name: "Vault 1" });

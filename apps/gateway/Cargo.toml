@@ -48,6 +48,10 @@ ap-proxy-protocol = "0.9.0"
 async-trait = "0.1"
 aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-credential-types = "1"
+# Tests only: makes keys of the kinds rustls' aws-lc-rs provider loads, to
+# check which of them the gateway serves (ca::public). Same crate and
+# backend rustls already builds on.
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
 aws-sdk-sts = "1"
 aws-sigv4 = "1"
 axum = "0.8"
@@ -82,14 +86,20 @@ rcgen = "0.13"
 regex = "1"
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream"], default-features = false }
 ring = "0.17"
-rustls = { version = "0.23", features = ["ring"] }
+# aws-lc-rs is the provider every TLS lane runs on, and `prefer-post-quantum`
+# puts the hybrid group X25519MLKEM768 first (ca::install_crypto_provider).
+# Both are rustls defaults today. They are named so a default cannot drop them.
+rustls = { version = "0.23", features = ["aws_lc_rs", "prefer-post-quantum"] }
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # TCP keepalive tuning (idle, interval, retries) for long-lived database
 # sessions; already in the tree through tokio and hyper.
 socket2 = "0.6"
-sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "postgres"] }
+# `tls-rustls-aws-lc-rs`, not `tls-rustls`: sqlx builds its own provider and
+# ignores the process default, and the plain feature is ring, which has no
+# post-quantum key exchange.
+sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres"] }
 tempfile = "3"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { version = "1", features = ["full"] }

@@ -5,6 +5,7 @@ import type {
 } from "@onecli/api/lib/openapi/vaults";
 import type { VaultLogo } from "@onecli/api/lib/openapi/vault-logo";
 import { apiUpload } from "@/lib/api-fetch";
+import { inOrganization } from "./in-organization";
 import {
   v2Delete,
   v2Get,
@@ -15,14 +16,7 @@ import {
   type V2Page,
 } from "./v2-client";
 
-/**
- * `/v2/vaults` for the 3.0 screens. `vaults.ts` beside this file is the old
- * `/v1/vaults` (password-manager connections), an unrelated list.
- *
- * `personal` is true on the person's own personal vault only: nobody is
- * shown another person's. It is also what draws the vault's tile apart
- * (`VaultTile`).
- */
+/** `/v2/vaults`: the vaults a person can use in an organization. */
 export type Vault = z.infer<typeof vaultSchema>;
 
 /** One person with access to a vault, as the list shows them. */
@@ -50,22 +44,9 @@ export const list = (
       cursor: cursor || undefined,
       limit: String(VAULTS_PAGE_SIZE),
     },
-    orgId ? { headers: { "X-Organization-Id": orgId } } : undefined,
-  );
-
-/**
- * The person's own personal vault, as a page of at most one row: none
- * where they have no personal vault in the organization. A page, so a
- * vault's page can paint its header from it (`rowFromCachedLists`).
- */
-export const personal = (
-  /** The organization to read, where the URL names none (`/account`). */
-  orgId?: string,
-): Promise<V2Page<Vault>> =>
-  v2Page<Vault>(
-    "/vaults",
-    { personal: "true", limit: "1" },
-    orgId ? { headers: { "X-Organization-Id": orgId } } : undefined,
+    // Left out: the page's own organization. Named: that one, and an
+    // empty name is refused, never read as "the page's".
+    orgId === undefined ? undefined : inOrganization(orgId),
   );
 
 /** How many vaults a vault picker shows: search finds the rest. */

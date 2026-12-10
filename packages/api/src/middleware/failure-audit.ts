@@ -5,7 +5,7 @@ import type { ApiEnv } from "../types";
 import { logger } from "../lib/logger";
 import {
   AUDIT_ACTIONS,
-  AUDIT_SERVICES,
+  AUDIT_RESOURCES,
   AUDIT_SOURCE,
   AUDIT_STATUS,
   recordAuditEvent,
@@ -148,7 +148,7 @@ export const failureAudit: MiddlewareHandler<ApiEnv> = async (c, next) => {
     userId: caller.userId,
     userEmail: caller.userEmail,
     action: ACTION_FOR_METHOD[c.req.method] ?? AUDIT_ACTIONS.READ,
-    service: AUDIT_SERVICES.API_REQUEST,
+    resource: AUDIT_RESOURCES.API_REQUEST,
     status: AUDIT_STATUS.FAILURE,
     source: AUDIT_SOURCE.API,
     metadata: {

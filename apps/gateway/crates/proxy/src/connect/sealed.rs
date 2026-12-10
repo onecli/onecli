@@ -264,7 +264,7 @@ mod tests {
     /// The slot most tests seal for. The owner tests build their own.
     const SLOT: CacheSlot<'static> = CacheSlot {
         organization_id: "org_a",
-        key: "connect:v3:org_a:ws_a:agent_1:api.example.com",
+        key: "connect:v3:org_a:ws_a:session_1:api.example.com",
     };
 
     /// A v2 value of `rules` for `owner`, under the key of [`crypto`] (32
@@ -305,7 +305,7 @@ mod tests {
         assert_eq!(
             owner.aad("l00000000").expect("owner"),
             "onecli:v2|key=l00000000|org=org_a|table=gateway_cache\
-             |row=connect:v3:org_a:ws_a:agent_1:api.example.com|col=sealed"
+             |row=connect:v3:org_a:ws_a:session_1:api.example.com|col=sealed"
         );
     }
 
@@ -318,7 +318,7 @@ mod tests {
         let blob = seal_v2(&rules("Bearer sk-org-a"), &SLOT.owner());
         let other_key = CacheSlot {
             organization_id: "org_a",
-            key: "connect:v3:org_a:ws_a:agent_2:api.example.com",
+            key: "connect:v3:org_a:ws_a:session_2:api.example.com",
         };
         let other_org = CacheSlot {
             organization_id: "org_b",
@@ -353,7 +353,7 @@ mod tests {
         assert_eq!(plain.len(), 1);
         let other_org = CacheSlot {
             organization_id: "org_b",
-            key: "connect:v3:org_b:ws_b:agent_9:api.example.com",
+            key: "connect:v3:org_b:ws_b:session_9:api.example.com",
         };
         assert!(open(&crypto, &plain, Some(&blob), other_org, "ws_b")
             .await
@@ -368,7 +368,7 @@ mod tests {
         for slot in [
             CacheSlot {
                 organization_id: "org_a",
-                key: "connect:v3:org_a:ws_a:agent_1:evil|host",
+                key: "connect:v3:org_a:ws_a:session_1:evil|host",
             },
             CacheSlot {
                 organization_id: "",
@@ -387,7 +387,7 @@ mod tests {
                 value: value.into(),
             }],
             secret: None,
-            item: None,
+            service: None,
             allow_plain_http: false,
         }]
     }

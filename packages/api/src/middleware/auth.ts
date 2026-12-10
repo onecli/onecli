@@ -5,12 +5,22 @@ import type {
   OrgRole,
   SessionDenial,
 } from "../providers";
-import { getStrictApiKeyAuth } from "../providers";
+import { getStrictApiKeyAuth, keyAllows } from "../providers";
 import { roleAtLeast, roleOf } from "../providers/access-check";
 import { recordRequestOrg } from "../lib/request-log";
 import { ServiceError } from "../services/errors";
 import type { ApiEnv } from "../types";
-import { apiKeyBearer, authenticateApiKey } from "./auth/api-key";
+import {
+  apiKeyBearer,
+  authenticateApiKey,
+  isAuthKeyTriesBlocked,
+} from "./auth/api-key";
+import type { AuthKeyTriesBlocked } from "./auth/api-key";
+import { clientAddress } from "../lib/client-address";
+import { AUTH_KEY_TRIES_MESSAGE } from "../services/auth-key-check";
+import type { Context } from "hono";
+import { parseCredential } from "../lib/credentials";
+import { authenticateAgentSession } from "../services/agent-session-auth";
 import { authenticateSession, resolveSessionUser } from "./auth/session";
 
 export interface AuthOptions {
@@ -78,16 +88,42 @@ const FORBIDDEN_SESSION_ONLY = {
 } as const;
 
 /**
- * A live agent credential on a person's route. 403, not 401: the credential
+ * A live agent session's token on a person's route. 403, not 401: the token
  * is good, it is just not a person's, so signing in again would not help.
  */
-const FORBIDDEN_AGENT_CREDENTIAL = {
+const FORBIDDEN_AGENT_SESSION_TOKEN = {
   error: {
     message: "This call is for a person, not an agent.",
     type: "authentication_error",
     code: "person_required",
   },
 } as const;
+
+/**
+ * An identity's auth key on a route that is not for an identity. 403, not
+ * 401: the key is good, so making a new one would not help. One message
+ * for every such route.
+ */
+const FORBIDDEN_IDENTITY = {
+  error: {
+    message:
+      "This call is not for an identity. An identity starts agent sessions and nothing else.",
+    type: "authentication_error",
+    code: "identity_not_allowed",
+  },
+} as const;
+
+/**
+ * An auth key from an address that failed too often: 429, with the seconds
+ * to wait. The key was not looked up, so a good key waits too.
+ */
+const tooManyAuthKeyTries = (c: Context, blocked: AuthKeyTriesBlocked) => {
+  c.header("Retry-After", String(blocked.authKeyRetryAfterSeconds));
+  return c.json(
+    { error: { message: AUTH_KEY_TRIES_MESSAGE, type: "rate_limit_error" } },
+    429,
+  );
+};
 
 /** The sign-in policy refused a valid session: its own words and code. */
 const deniedBody = (denial: SessionDenial) => ({
@@ -140,7 +176,12 @@ export const auth = (options?: AuthOptions) => {
     }
 
     // API key (workspace or org)
-    const apiKeyAuth = await authenticateApiKey(request, requireWorkspace);
+    const apiKeyAuth = await authenticateApiKey(request, requireWorkspace, () =>
+      clientAddress(c),
+    );
+    if (isAuthKeyTriesBlocked(apiKeyAuth)) {
+      return tooManyAuthKeyTries(c, apiKeyAuth);
+    }
     let authResult: AuthContext | null =
       typeof apiKeyAuth === "string" ? null : apiKeyAuth;
 
@@ -157,8 +198,11 @@ export const auth = (options?: AuthOptions) => {
       if (apiKeyAuth === "invalid-key") {
         return c.json(UNAUTHORIZED, 401);
       }
-      if (apiKeyAuth === "agent-credential") {
-        return c.json(FORBIDDEN_AGENT_CREDENTIAL, 403);
+      if (apiKeyAuth === "agent-session-token") {
+        return c.json(FORBIDDEN_AGENT_SESSION_TOKEN, 403);
+      }
+      if (apiKeyAuth === "auth-key") {
+        return c.json(FORBIDDEN_IDENTITY, 403);
       }
     }
 
@@ -206,7 +250,7 @@ export const auth = (options?: AuthOptions) => {
       return c.json(FORBIDDEN_SESSION_ONLY, 403);
     }
     const needed = options?.permission ?? "manage";
-    if (authResult.permissions && !authResult.permissions.includes(needed)) {
+    if (authResult.permissions && !keyAllows(authResult.permissions, needed)) {
       return c.json(FORBIDDEN_KEY_PERMISSION, 403);
     }
 
@@ -236,6 +280,25 @@ export const auth = (options?: AuthOptions) => {
 };
 
 export const authMiddleware = auth();
+
+/**
+ * For a route an agent reads as itself: a live agent session's token, or a
+ * person (a key or a sign-in) with no vault named. A session token sets no
+ * `auth`: the route behind this reads nothing of an organization. A token
+ * that does not check out is 401, the same as a bad key.
+ */
+export const agentSessionOrPersonAuth = () => {
+  const person = auth({ requireWorkspace: false });
+  return createMiddleware<ApiEnv>(async (c, next) => {
+    const bearer = apiKeyBearer(c.req.raw);
+    if (bearer && parseCredential(bearer)?.kind === "agentSession") {
+      return (await authenticateAgentSession(bearer))
+        ? next()
+        : c.json(UNAUTHORIZED, 401);
+    }
+    return person(c, next);
+  });
+};
 
 /**
  * Session-only authentication with NO tenancy: sets `c.var.sessionUser` (the
@@ -276,14 +339,19 @@ export const sessionAuth = () =>
  */
 export const personAuth = () =>
   createMiddleware<ApiEnv>(async (c, next) => {
-    const keyAuth = await authenticateApiKey(c.req.raw, false);
+    const keyAuth = await authenticateApiKey(c.req.raw, false, () =>
+      clientAddress(c),
+    );
+    if (isAuthKeyTriesBlocked(keyAuth)) return tooManyAuthKeyTries(c, keyAuth);
     if (typeof keyAuth === "string") {
       // As `auth()`: strict mode refuses here. Without it the bearer is
       // not a session either, so the session read below finds none.
       if (getStrictApiKeyAuth()) {
-        return keyAuth === "agent-credential"
-          ? c.json(FORBIDDEN_AGENT_CREDENTIAL, 403)
-          : c.json(UNAUTHORIZED, 401);
+        if (keyAuth === "agent-session-token") {
+          return c.json(FORBIDDEN_AGENT_SESSION_TOKEN, 403);
+        }
+        if (keyAuth === "auth-key") return c.json(FORBIDDEN_IDENTITY, 403);
+        return c.json(UNAUTHORIZED, 401);
       }
     } else if (keyAuth) {
       return c.json(FORBIDDEN_SESSION_ONLY, 403);

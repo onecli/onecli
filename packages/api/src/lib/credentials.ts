@@ -7,8 +7,8 @@ import {
 import { CREDENTIAL_PEPPER_SECRET, CREDENTIAL_PEPPER_SECRET_OLD } from "./env";
 
 /**
- * The three credential kinds: a person's managing key, an agent's
- * credential and a vault's connect token. One shape for all three:
+ * The three credential kinds: a person's managing key, an agent session's
+ * token and an identity's auth key. One shape for all:
  *
  *   `<prefix><id>_<secret>`
  *
@@ -40,11 +40,16 @@ import { CREDENTIAL_PEPPER_SECRET, CREDENTIAL_PEPPER_SECRET_OLD } from "./env";
 
 export const CREDENTIAL_PREFIXES = {
   key: "oc_key_",
-  agent: "oc_agent_",
-  connect: "oc_connect_",
+  agentSession: "oc_agent_",
+  // Sent to the API only. The gateway never checks one, so the vectors
+  // file it shares with this one has none.
+  authKey: "oc_auth_",
 } as const;
 
 export type CredentialKind = keyof typeof CREDENTIAL_PREFIXES;
+
+const isCredentialKind = (kind: string): kind is CredentialKind =>
+  kind in CREDENTIAL_PREFIXES;
 
 export const CREDENTIAL_ID_LENGTH = 12;
 export const CREDENTIAL_SECRET_LENGTH = 43;
@@ -150,6 +155,12 @@ export const warnIfCredentialHashingOff = (log: {
   );
 };
 
+/**
+ * A hash no token has. A lookup that found no row compares against it, so
+ * a guess at an id costs the same as a guess at a secret.
+ */
+export const NO_ROW_HASH = "0".repeat(64);
+
 /** Constant-time compare of two hex hashes. */
 export const hashesEqual = (a: string, b: string): boolean => {
   const ab = Buffer.from(a, "utf8");
@@ -176,10 +187,6 @@ export const matchCredential = (
   }
   return match;
 };
-
-/** True when `token` hashes to `storedHash` under any pepper. */
-export const verifyCredential = (token: string, storedHash: string): boolean =>
-  matchCredential(token, storedHash) !== null;
 
 const randomId = (): string => {
   const bytes = randomBytes(CREDENTIAL_ID_LENGTH);
@@ -223,17 +230,19 @@ export type ParsedCredential =
 
 const ID_PART = `[${ID_ALPHABET}]{${CREDENTIAL_ID_LENGTH}}`;
 const SECRET_PART = `[0-9A-Za-z]{${CREDENTIAL_SECRET_LENGTH}}`;
+// Both are built from the one list of prefixes, so a new kind is one line
+// there. No prefix holds a character a pattern reads as more than itself.
 const NEW_SHAPE = new RegExp(
-  `^(oc_key_|oc_agent_|oc_connect_)(${ID_PART})_${SECRET_PART}$`,
+  `^(${Object.values(CREDENTIAL_PREFIXES).join("|")})(${ID_PART})_${SECRET_PART}$`,
 );
 const LEGACY_ORG = /^oc_org_[0-9a-f]{64}$/;
 const LEGACY_WORKSPACE = /^oc_[0-9a-f]{64}$/;
 
-const KIND_FOR_PREFIX: Record<string, CredentialKind> = {
-  oc_key_: "key",
-  oc_agent_: "agent",
-  oc_connect_: "connect",
-};
+const KIND_FOR_PREFIX: ReadonlyMap<string, CredentialKind> = new Map(
+  Object.keys(CREDENTIAL_PREFIXES)
+    .filter(isCredentialKind)
+    .map((kind) => [CREDENTIAL_PREFIXES[kind], kind]),
+);
 
 /**
  * What a token is, from its shape alone, before any lookup. `null` for
@@ -242,7 +251,7 @@ const KIND_FOR_PREFIX: Record<string, CredentialKind> = {
 export const parseCredential = (token: string): ParsedCredential | null => {
   const m = NEW_SHAPE.exec(token);
   if (m) {
-    const kind = KIND_FOR_PREFIX[m[1] ?? ""];
+    const kind = KIND_FOR_PREFIX.get(m[1] ?? "");
     const tokenId = m[2];
     if (kind && tokenId) return { kind, tokenId };
     return null;

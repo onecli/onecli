@@ -173,7 +173,7 @@ export const withoutSecrets = (
 
 /** The connected accounts a save or a removal disconnects. */
 export const dependentCount = (app: Pick<OrgApp, "dependents">): number =>
-  app.dependents.orgConnections + app.dependents.workspaceConnections;
+  app.dependents.orgConnections + app.dependents.vaultConnections;
 
 /** "1 connected account" or "3 connected accounts". */
 export const accountsWords = (count: number): string =>

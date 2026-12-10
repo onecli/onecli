@@ -4,7 +4,7 @@ import {
 } from "../validations/secret";
 
 /**
- * Picks a name for an item the caller sent without one: `base`, else
+ * Picks a name for a service the caller sent without one: `base`, else
  * `base 2`, `base 3` and so on, the first that is not `taken`. `taken` holds
  * the names already in use that start with `base`, read under the lock the
  * create holds, so two creates cannot pick the same one.

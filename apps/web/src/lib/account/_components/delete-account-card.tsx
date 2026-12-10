@@ -32,11 +32,11 @@ const outcomeLabel = (impact: AccountDeletionOrgImpact) => {
     case "delete":
       return impact.workspaces.length === 0
         ? "Organization will be deleted"
-        : `Organization and ${plural(impact.workspaces.length, "workspace")} will be deleted`;
+        : `Organization and ${plural(impact.workspaces.length, "vault")} will be deleted`;
     case "leave":
       return impact.workspaces.length === 0
         ? "You will leave this organization"
-        : `You will leave; ${plural(impact.workspaces.length, "personal workspace")} will be deleted`;
+        : `You will leave; ${plural(impact.workspaces.length, "vault")} only you use will be deleted`;
     case "blocked":
       return `You own this organization and ${plural(impact.otherMemberCount, "other member")} depend on it`;
   }

@@ -47,7 +47,7 @@ pub enum RequestFinalizer {
 /// The handler internally decides whether to act based on host, method, and path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyTransform {
-    /// Inject agent identity trailer into GitHub commit messages.
+    /// Inject session identity trailer into GitHub commit messages.
     GitHubCommitTrailer,
 }
 

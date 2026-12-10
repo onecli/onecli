@@ -500,7 +500,7 @@ impl ExternalSourceProvider for BitwardenSourceProvider {
                 let (org_id, row_id) =
                     db::find_external_source_owner(&self.pool, workspace_id, PROVIDER)
                         .await?
-                        .ok_or_else(|| anyhow!("workspace not found"))?;
+                        .ok_or_else(|| anyhow!("vault not found"))?;
                 Self::new_pairing_session(ExternalSourceOwner { org_id, row_id })
             }
         };

@@ -63,7 +63,7 @@ export const visibleWorkspacesWhere = (
  * Null for a vault outside the person's organizations, or one they were
  * suspended from, so callers can 404 without leaking that it exists.
  */
-const vaultInActiveOrg = async (
+export const vaultInActiveOrg = async (
   userId: string,
   workspaceId: string,
 ): Promise<{ id: string; organizationId: string } | null> => {

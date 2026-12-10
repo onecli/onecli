@@ -3,11 +3,10 @@
 import { LoaderCircle, Pencil } from "lucide-react";
 import { cn } from "@onecli/ui/lib/utils";
 import type { VaultImage } from "./use-vault-image";
-import { VaultTile } from "./vault-tile";
+import { VaultTile, vaultInitials } from "./vault-tile";
 
 export interface EditableVaultTileProps {
   name: string;
-  personal: boolean;
   logoUrl: string | null;
   /** The vault's image picker (`useVaultImage`), shared with its menu. */
   image: VaultImage;
@@ -20,7 +19,6 @@ export interface EditableVaultTileProps {
  */
 export const EditableVaultTile = ({
   name,
-  personal,
   logoUrl,
   image,
 }: EditableVaultTileProps) => (
@@ -32,17 +30,19 @@ export const EditableVaultTile = ({
         back by the margin, makes it a 44px target around the 36px tile. */}
     <button
       type="button"
-      aria-label="Change vault image"
+      // Named by what it shows, then what it does: the initials are the
+      // only words on it until the vault has an image.
+      aria-label={
+        (image.preview ?? logoUrl)
+          ? "Change vault image"
+          : `${vaultInitials(name)}, change vault image`
+      }
       aria-busy={image.busy}
       aria-disabled={image.busy}
       onClick={image.choose}
       className="group/tile focus-visible:ring-ring relative -m-1 shrink-0 p-1 outline-none focus-visible:ring-2 aria-disabled:cursor-progress"
     >
-      <VaultTile
-        name={name}
-        personal={personal}
-        logoUrl={image.preview ?? logoUrl}
-      />
+      <VaultTile name={name} logoUrl={image.preview ?? logoUrl} />
       <span
         aria-hidden="true"
         className={cn(

@@ -6,17 +6,18 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { proofDatabaseUrl } from "../../testing/pg-proof.js";
 
 /**
- * The REAL api-server process (`apps/api-server/src/index.ts`, started the
- * way `test/released-clients/run.sh` starts it), with its own request
+ * The REAL api-server process (`apps/api-server/src/index.ts`, started
+ * with tsx as `pnpm dev` starts it), with its own request
  * logger and its own pino writing JSON lines to stdout. The other suites
  * capture the API package's logger only. This one reads everything the
- * process prints, on both streams, and proves no line of a connect token
- * create, a rotation, or an agent connect holds a token.
+ * process prints, on both streams, and proves no line of a service create,
+ * an agent session start, or a session's own call holds a token or a
+ * stored value.
  *
  * The server runs as a self-host whatever lane this file runs in: it is
  * handed a small named set of settings, not this process's own, and the
  * hosted sign-in needs settings no test has. Callers use a managing key
- * and a connect token, so no browser session is needed.
+ * and an agent session's token, so no browser session is needed.
  *
  * Env-gated like the other proof suites (see `pg-proof.ts`).
  */
@@ -41,9 +42,14 @@ let output = "";
 
 const secretOf = (token: string) => token.split("_")[3] ?? "";
 
-const post = async (path: string, bearer: string, body?: unknown) => {
+const send = async (
+  method: "GET" | "POST" | "DELETE",
+  path: string,
+  bearer: string,
+  body?: unknown,
+) => {
   const res = await fetch(`${base}${path}`, {
-    method: "POST",
+    method,
     headers: {
       authorization: `Bearer ${bearer}`,
       ...(body === undefined ? {} : { "content-type": "application/json" }),
@@ -94,7 +100,7 @@ describe.skipIf(!PROOF_URL)(
       const vaults = { startsWith: P };
       await db.auditLog.deleteMany({ where: { organizationId: ORG } });
       await db.managingKey.deleteMany({ where: { organizationId: ORG } });
-      await db.agent.deleteMany({ where: { workspaceId: vaults } });
+      await db.secret.deleteMany({ where: { workspaceId: vaults } });
       await db.accessProfile.deleteMany({ where: { organizationId: ORG } });
       await db.workspace.deleteMany({ where: { id: vaults } });
       await db.organizationMember.deleteMany({
@@ -203,52 +209,67 @@ describe.skipIf(!PROOF_URL)(
       await db?.$disconnect();
     });
 
-    it("a connect token create, a rotation and two agent connects log no token", async () => {
-      const tokenPath = `/v2/vaults/${VAULT}/connect-token`;
-      const first = await post(tokenPath, key);
-      expect(first.status).toBe(201);
-      const rotated = await post(tokenPath, key);
-      expect(rotated.status).toBe(201);
-      const firstToken = field(first.json, "connectToken");
-      const liveToken = field(rotated.json, "connectToken");
-
-      const byToken = await post("/v2/agents", liveToken, { name: "by-token" });
-      expect(byToken.status).toBe(201);
-      const byKey = await post("/v2/agents", key, {
-        vaultId: VAULT,
-        name: "by-key",
+    it("a service create, two session starts and a session's own calls log no token and no value", async () => {
+      // A session needs a service to be given, and the value of one is as
+      // secret as a token. Built here so no key-shaped literal sits in the
+      // file.
+      const value = ["log-proof-value", randomBytes(24).toString("hex")].join(
+        "-",
+      );
+      const servicesPath = `/v2/vaults/${VAULT}/services`;
+      const service = await send("POST", servicesPath, key, {
+        kind: "api_key",
+        name: "log proof service",
+        value,
+        hostPattern: "api.example.com",
+        injectionConfig: { headerName: "x-log-proof" },
       });
-      expect(byKey.status).toBe(201);
-      // Failures print too: the replaced token, and a taken name.
-      expect((await post("/v2/agents", firstToken, {})).status).toBe(401);
+      expect(service.status).toBe(201);
+
+      const start = (name: string) =>
+        send("POST", "/v2/agent-sessions", key, {
+          vaultId: VAULT,
+          services: "all",
+          name,
+        });
+      const first = await start("first");
+      expect(first.status).toBe(201);
+      const second = await start("second");
+      expect(second.status).toBe(201);
+      const firstToken = field(first.json, "token");
+      const secondToken = field(second.json, "token");
+      // Failures print too: a taken name, and a token that no longer works.
+      expect((await start("first")).status).toBe(409);
+      // The session's own calls carry its token as the bearer.
+      const own = await send("GET", "/v2/agent-sessions/me", firstToken);
+      expect(own.status).toBe(200);
+      const ended = await send("DELETE", "/v2/agent-sessions/me", firstToken);
+      expect(ended.status).toBe(204);
       expect(
-        (await post("/v2/agents", liveToken, { name: "by-token" })).status,
-      ).toBe(409);
+        (await send("GET", "/v2/agent-sessions/me", firstToken)).status,
+      ).toBe(401);
 
       // The server's own request logger saw every one of these calls.
-      const seen = (path: string, status: number) =>
-        requestLines().filter((l) => l.path === path && l.status === status)
-          .length;
+      const seen = (method: string, path: string, status: number) =>
+        requestLines().filter(
+          (l) => l.method === method && l.path === path && l.status === status,
+        ).length;
       await waitFor(
-        () => seen("/v2/agents", 409) === 1,
+        () => seen("GET", "/v2/agent-sessions/me", 401) === 1,
         "the last request was never logged",
       );
-      expect(seen(tokenPath, 201)).toBe(2);
-      expect(seen("/v2/agents", 201)).toBe(2);
-      expect(seen("/v2/agents", 401)).toBe(1);
+      expect(seen("POST", servicesPath, 201)).toBe(1);
+      expect(seen("POST", "/v2/agent-sessions", 201)).toBe(2);
+      expect(seen("POST", "/v2/agent-sessions", 409)).toBe(1);
+      expect(seen("GET", "/v2/agent-sessions/me", 200)).toBe(1);
+      expect(seen("DELETE", "/v2/agent-sessions/me", 204)).toBe(1);
 
-      const secrets = [
-        key,
-        firstToken,
-        liveToken,
-        field(byToken.json, "credential"),
-        field(byKey.json, "credential"),
-      ];
-      for (const secret of secrets) {
-        expect(output).not.toContain(secret);
-        expect(output).not.toContain(secretOf(secret));
+      expect(output).not.toContain(value);
+      for (const token of [key, firstToken, secondToken]) {
+        expect(output).not.toContain(token);
+        expect(output).not.toContain(secretOf(token));
       }
-      for (const prefix of ["oc_connect_", "oc_agent_", "oc_key_"]) {
+      for (const prefix of ["oc_agent_", "oc_key_"]) {
         expect(output).not.toContain(prefix);
       }
     }, 60_000);

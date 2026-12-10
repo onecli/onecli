@@ -146,7 +146,7 @@ services:
       ONECLI_AGENT_PROXY_ADDRESS: ${ONECLI_AGENT_PROXY_ADDRESS:-${GATEWAY_BASE_URL:-${ONECLI_BIND_HOST:-127.0.0.1}:${ONECLI_GATEWAY_PORT:-10255}}}
       # How agents are told to reach it: http by default. Set https when the
       # gateway holds its TLS pair (GATEWAY_TLS_CERT_FILE/KEY_FILE): it then
-      # refuses an agent credential in plain. A TLS address is needed only
+      # refuses a session's token in plain. A TLS address is needed only
       # when TLS is served somewhere else than the address above.
       ONECLI_AGENT_PROXY_SCHEME: ${ONECLI_AGENT_PROXY_SCHEME:-http}
       ONECLI_AGENT_PROXY_TLS_ADDRESS: ${ONECLI_AGENT_PROXY_TLS_ADDRESS:-}
@@ -241,8 +241,8 @@ services:
       # rotating it (see .env.example). The same on every service.
       SECRET_ENCRYPTION_KEYS_OLD: ${SECRET_ENCRYPTION_KEYS_OLD:-}
       GATEWAY_INTERNAL_SECRET: ${GATEWAY_INTERNAL_SECRET:?put GATEWAY_INTERNAL_SECRET in the .env beside this file (head -c 32 /dev/urandom | base64), or install via https://onecli.sh/install}
-      # The same two values as the api: the gateway checks an agent's
-      # credential, and an old key moved to hashed storage, against the
+      # The same two values as the api: the gateway checks a session's
+      # token, and an old key moved to hashed storage, against the
       # hashes the api stored. Without it the gateway still starts and
       # refuses every one of them.
       CREDENTIAL_PEPPER_SECRET: ${CREDENTIAL_PEPPER_SECRET:?put CREDENTIAL_PEPPER_SECRET in the .env beside this file (head -c 32 /dev/urandom | base64), or install via https://onecli.sh/install}
@@ -266,9 +266,9 @@ services:
       # your own CA) for the name they reach the gateway by. Paths inside the
       # container: mount the files in with a compose override (see
       # .env.example). Set both or neither. The files are read again every
-      # 5 seconds, so a renewal needs no restart. With them set, an agent
-      # credential is taken over https:// only. With neither, keep port
-      # 10255 on a private network: agents send their credential in clear.
+      # 5 seconds, so a renewal needs no restart. With them set, a session's
+      # token is taken over https:// only. With neither, keep port
+      # 10255 on a private network: agents send their token in clear.
       GATEWAY_TLS_CERT_FILE: ${GATEWAY_TLS_CERT_FILE:-}
       GATEWAY_TLS_KEY_FILE: ${GATEWAY_TLS_KEY_FILE:-}
       # A second port for a reverse proxy that ends TLS and sets

@@ -8,13 +8,11 @@ import { errorBodySchema } from "./errors.js";
  * A vault's image on REAL PostgreSQL through the real HTTP stack:
  *
  *   - a manager sets one (raster, by its bytes), it is audited on the
- *     vault, the vault's answers and its agents' answers carry its URL, and
- *     that URL serves it with no credential;
+ *     vault, the vault's answers and its agent sessions' answers carry its
+ *     URL, and that URL serves it with no credential;
  *   - a new upload rotates the key, so the old URL stops serving;
- *   - a member who uses the vault without managing it, another person on a
- *     personal vault, another organization and a key are refused, and
- *     nothing changes;
- *   - a personal vault's own person may set its image;
+ *   - a member who uses the vault without managing it, another
+ *     organization and a key are refused, and nothing changes;
  *   - an SVG, an empty or an oversized body is refused;
  *   - removing it, or deleting the vault, removes the row.
  *
@@ -37,9 +35,8 @@ const MEMBER = `${P}member`;
 const OTHER = `${P}other-owner`;
 const VAULT = `${P}vault`;
 const SPARE = `${P}spare`;
-const PERSONAL = `${P}personal`;
 const FOREIGN = `${P}foreign`;
-const AGENT = `${P}agent`;
+const SESSION = `${P}agent-session`;
 const ORGS = [ORG_A, ORG_B];
 const USERS = [OWNER, MEMBER, OTHER];
 const session = (user: string) => `Bearer session-${user}`;
@@ -98,7 +95,7 @@ const logoOf = (vault: string) =>
 
 const auditOf = () =>
   db.auditLog.findMany({
-    where: { organizationId: ORG_A, service: "workspace" },
+    where: { organizationId: ORG_A, resource: "workspace" },
     select: { action: true, userId: true, workspaceId: true, metadata: true },
     orderBy: { createdAt: "asc" },
   });
@@ -155,8 +152,8 @@ describe.skipIf(!PROOF_URL)("/v2/vaults/{id}/logo (real PostgreSQL)", () => {
   const clean = async () => {
     await db.auditLog.deleteMany({ where: { organizationId: { in: ORGS } } });
     await db.managingKey.deleteMany({ where: { userId: { in: USERS } } });
-    await db.agent.deleteMany({ where: { id: AGENT } });
-    // The image rows go with their vault (ON DELETE CASCADE).
+    // The image rows and the agent session go with their vault (ON DELETE
+    // CASCADE).
     await db.workspace.deleteMany({ where: { organizationId: { in: ORGS } } });
     await db.organizationMember.deleteMany({
       where: { organizationId: { in: ORGS } },
@@ -192,11 +189,10 @@ describe.skipIf(!PROOF_URL)("/v2/vaults/{id}/logo (real PostgreSQL)", () => {
     await member(ORG_A, OWNER, "owner");
     await member(ORG_A, MEMBER, "member");
     await member(ORG_B, OTHER, "owner");
-    for (const [id, org, personalUserId] of [
-      [VAULT, ORG_A, null],
-      [SPARE, ORG_A, null],
-      [PERSONAL, ORG_A, MEMBER],
-      [FOREIGN, ORG_B, null],
+    for (const [id, org] of [
+      [VAULT, ORG_A],
+      [SPARE, ORG_A],
+      [FOREIGN, ORG_B],
     ] as const) {
       await db.workspace.create({
         data: {
@@ -204,13 +200,21 @@ describe.skipIf(!PROOF_URL)("/v2/vaults/{id}/logo (real PostgreSQL)", () => {
           name: id,
           slug: id,
           organizationId: org,
-          personalUserId,
           accessProfile: vaultAccessProfileCreate(org),
         },
       });
     }
-    await db.agent.create({
-      data: { id: AGENT, workspaceId: VAULT, name: "bot", identifier: AGENT },
+    await db.agentSession.create({
+      data: {
+        id: SESSION,
+        organizationId: ORG_A,
+        vaultId: VAULT,
+        name: "bot",
+        tokenId: `${SESSION}-token`,
+        secretHash: `${SESSION}-hash`,
+        startedByUserId: OWNER,
+        startedVia: "dashboard",
+      },
     });
   });
 
@@ -237,8 +241,9 @@ describe.skipIf(!PROOF_URL)("/v2/vaults/{id}/logo (real PostgreSQL)", () => {
     ]);
 
     // Whoever uses the vault is given the URL, in every answer that draws
-    // its tile: the vault, the list and its agents' vault. (The lists are
-    // read by the owner: this access check lists vaults by standing.)
+    // its tile: the vault, the list and its agent sessions' vault. (The
+    // lists are read by the owner: this access check lists vaults by
+    // standing.)
     const one = await read<{ logoUrl: string | null }>(
       MEMBER,
       `/vaults/${VAULT}`,
@@ -250,10 +255,10 @@ describe.skipIf(!PROOF_URL)("/v2/vaults/{id}/logo (real PostgreSQL)", () => {
     );
     expect(list.data.find((v) => v.id === VAULT)?.logoUrl).toBe(logoUrl);
     expect(list.data.find((v) => v.id === SPARE)?.logoUrl).toBeNull();
-    const agents = await read<{
+    const sessions = await read<{
       data: { id: string; vault: { logoUrl: string | null } }[];
-    }>(OWNER, "/agents");
-    expect(agents.data.find((a) => a.id === AGENT)?.vault.logoUrl).toBe(
+    }>(OWNER, "/agent-sessions");
+    expect(sessions.data.find((s) => s.id === SESSION)?.vault.logoUrl).toBe(
       logoUrl,
     );
 
@@ -296,24 +301,6 @@ describe.skipIf(!PROOF_URL)("/v2/vaults/{id}/logo (real PostgreSQL)", () => {
     expect((await remove(MEMBER, VAULT)).status).toBe(403);
     expect(await logoOf(VAULT)).toBeNull();
     expect(await auditOf()).toEqual([]);
-  });
-
-  it("a personal vault's own person sets its image, though nobody manages one; nobody else can", async () => {
-    const res = await put(MEMBER, PERSONAL, PNG);
-    expect(res.status).toBe(200);
-    const { logoUrl } = (await res.json()) as { logoUrl: string };
-    expect(
-      (await read<{ logoUrl: string | null }>(MEMBER, `/vaults/${PERSONAL}`))
-        .logoUrl,
-    ).toBe(logoUrl);
-
-    // Even the organization's owner cannot use another person's vault.
-    expect((await put(OWNER, PERSONAL, WEBP, "image/webp")).status).toBe(403);
-    expect((await remove(OWNER, PERSONAL)).status).toBe(403);
-    expect((await logoOf(PERSONAL))?.mime).toBe("image/png");
-
-    expect((await remove(MEMBER, PERSONAL)).status).toBe(204);
-    expect(await logoOf(PERSONAL)).toBeNull();
   });
 
   it("another organization's vault answers 404, and is untouched", async () => {

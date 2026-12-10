@@ -8,7 +8,6 @@
     "dev": "tsx watch src/index.ts",
     "build": "node build.mjs",
     "start": "node dist/index.mjs",
-    "vault-move": "tsx src/vault-move.ts",
     "ciphertext-rewrap": "tsx src/ciphertext-rewrap.ts",
     "check-types": "tsc --noEmit",
     "lint": "eslint --max-warnings 0",

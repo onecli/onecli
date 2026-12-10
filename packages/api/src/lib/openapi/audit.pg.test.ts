@@ -12,7 +12,10 @@ import type { OrgRole } from "../../providers/types.js";
  *   - a row older than retention never shows;
  *   - paging is stable when rows share a `created_at`;
  *   - filters combine;
- *   - a service row names no person, and a value-named field never leaves.
+ *   - a system row names no person, and a value-named field never leaves;
+ *   - an identity's row names the identity and no person, also once the
+ *     identity is deleted or its row is gone, and never an identity of
+ *     another organization.
  */
 
 const PROOF_URL = proofDatabaseUrl();
@@ -36,10 +39,11 @@ interface Entry {
   id: string;
   createdAt: string;
   action: string;
-  service: string;
+  resource: string;
   actorKind: string;
-  serviceActor: string | null;
+  systemActor: string | null;
   actor: { userId: string; email: string } | null;
+  identity: { id: string; name: string } | null;
   vaultId: string | null;
   metadata: unknown;
 }
@@ -125,7 +129,12 @@ describe.skipIf(!PROOF_URL)("GET /v2/audit (real PostgreSQL)", () => {
   });
 
   const clean = async () => {
-    await db.auditLog.deleteMany({ where: { userId: { in: USERS } } });
+    await db.auditLog.deleteMany({
+      where: { OR: [{ userId: { in: USERS } }, { id: { startsWith: P } }] },
+    });
+    await db.identity.deleteMany({
+      where: { organizationId: { in: [ORG, OTHER_ORG] } },
+    });
     await db.workspace.deleteMany({
       where: { id: { in: [VAULT, OTHER_VAULT] } },
     });
@@ -146,9 +155,9 @@ describe.skipIf(!PROOF_URL)("GET /v2/audit (real PostgreSQL)", () => {
       organizationId?: string;
       workspaceId?: string;
       action?: string;
-      service?: string;
+      resource?: string;
       actorKind?: string;
-      serviceActor?: string;
+      systemActor?: string;
       metadata?: object;
     } = {},
   ) =>
@@ -158,13 +167,13 @@ describe.skipIf(!PROOF_URL)("GET /v2/audit (real PostgreSQL)", () => {
         userId,
         userEmail: `${userId}@example.com`,
         action: extra.action ?? "create",
-        service: extra.service ?? "agent",
+        resource: extra.resource ?? "agent-session",
         status: "success",
         createdAt,
         organizationId: extra.organizationId,
         workspaceId: extra.workspaceId,
         actorKind: extra.actorKind,
-        serviceActor: extra.serviceActor,
+        systemActor: extra.systemActor,
         metadata: extra.metadata,
       },
     });
@@ -213,7 +222,7 @@ describe.skipIf(!PROOF_URL)("GET /v2/audit (real PostgreSQL)", () => {
     await row("member-vault", MEMBER, ago(2 * HOUR), {
       workspaceId: VAULT,
       action: "update",
-      service: "secret",
+      resource: "secret",
       metadata: {
         secretId: "s1",
         value: PLANTED,
@@ -221,10 +230,10 @@ describe.skipIf(!PROOF_URL)("GET /v2/audit (real PostgreSQL)", () => {
         nested: { token: PLANTED },
       },
     });
-    await row("service", ADMIN, ago(3 * HOUR), {
+    await row("system", ADMIN, ago(3 * HOUR), {
       organizationId: ORG,
-      actorKind: "service",
-      serviceActor: "directory-sync",
+      actorKind: "system",
+      systemActor: "directory-sync",
     });
     await row("other-org", STRANGER, ago(1 * HOUR), {
       organizationId: OTHER_ORG,
@@ -245,7 +254,7 @@ describe.skipIf(!PROOF_URL)("GET /v2/audit (real PostgreSQL)", () => {
     expect(ids(await read(ADMIN))).toEqual([
       "admin-org",
       "member-vault",
-      "service",
+      "system",
     ]);
   });
 
@@ -308,11 +317,13 @@ describe.skipIf(!PROOF_URL)("GET /v2/audit (real PostgreSQL)", () => {
   });
 
   it("filters combine", async () => {
-    expect(ids(await read(ADMIN, "?action=update&service=secret"))).toEqual([
+    expect(ids(await read(ADMIN, "?action=update&resource=secret"))).toEqual([
       "member-vault",
     ]);
-    expect(ids(await read(ADMIN, "?action=update&service=agent"))).toEqual([]);
-    expect(ids(await read(ADMIN, `?actor=${MEMBER}&service=secret`))).toEqual([
+    expect(
+      ids(await read(ADMIN, "?action=update&resource=agent-session")),
+    ).toEqual([]);
+    expect(ids(await read(ADMIN, `?actor=${MEMBER}&resource=secret`))).toEqual([
       "member-vault",
     ]);
     const until = encodeURIComponent(ago(90 * 60 * 1000).toISOString());
@@ -326,15 +337,97 @@ describe.skipIf(!PROOF_URL)("GET /v2/audit (real PostgreSQL)", () => {
     expect((await call(ADMIN, "?since=yesterday")).status).toBe(422);
   });
 
-  it("a service row names no person, and no value leaves", async () => {
+  it("a system row names no person, and no value leaves", async () => {
     const page = await read(ADMIN);
-    const service = page.data.find((e) => e.id === `${P}service`);
-    expect(service?.actorKind).toBe("service");
-    expect(service?.actor).toBeNull();
-    expect(service?.serviceActor).toBe("directory-sync");
+    const system = page.data.find((e) => e.id === `${P}system`);
+    expect(system?.actorKind).toBe("system");
+    expect(system?.actor).toBeNull();
+    expect(system?.systemActor).toBe("directory-sync");
     const vaultRow = page.data.find((e) => e.id === `${P}member-vault`);
     expect(vaultRow?.vaultId).toBe(VAULT);
     expect(vaultRow?.metadata).toEqual({ secretId: "s1", nested: {} });
     expect(JSON.stringify(page)).not.toContain(PLANTED);
+  });
+
+  describe("a row an identity wrote", () => {
+    const LIVE = `${P}identity-live`;
+    const DELETED = `${P}identity-deleted`;
+    const GONE = `${P}identity-gone`;
+    /** In the other organization. Its id is on a row of this one. */
+    const FOREIGN = `${P}identity-foreign`;
+
+    const identityRow = (identityId: string, hoursAgo: number) =>
+      db.auditLog.create({
+        data: {
+          id: `${P}by-${identityId.replace(`${P}identity-`, "")}`,
+          action: "create",
+          resource: "agent-session",
+          status: "success",
+          createdAt: ago(hoursAgo * HOUR),
+          workspaceId: VAULT,
+          organizationId: ORG,
+          actorKind: "identity",
+          identityId,
+        },
+      });
+
+    beforeEach(async () => {
+      setRetention(1);
+      await db.identity.createMany({
+        data: [
+          { id: LIVE, organizationId: ORG, vaultId: VAULT, name: "ci" },
+          {
+            id: DELETED,
+            organizationId: ORG,
+            vaultId: VAULT,
+            name: "old-ci",
+            deletedAt: new Date(),
+          },
+          {
+            id: FOREIGN,
+            organizationId: OTHER_ORG,
+            vaultId: OTHER_VAULT,
+            name: "their-ci",
+          },
+        ],
+      });
+      await identityRow(LIVE, 4);
+      await identityRow(DELETED, 5);
+      await identityRow(GONE, 6);
+      await identityRow(FOREIGN, 7);
+    });
+
+    const actors = async (user: string) =>
+      (await read(user)).data
+        .filter((entry) => entry.id.startsWith(`${P}by-`))
+        .map(({ id, actorKind, systemActor, actor, identity }) => ({
+          id: id.replace(`${P}by-`, ""),
+          actorKind,
+          systemActor,
+          actor,
+          identity,
+        }));
+
+    const by = (id: string, identityId: string, name: string) => ({
+      id,
+      actorKind: "identity",
+      systemActor: null,
+      actor: null,
+      identity: { id: identityId, name },
+    });
+
+    it("names the identity and no person: by its name while its row is there, deleted or not", async () => {
+      expect(await actors(ADMIN)).toEqual([
+        by("live", LIVE, "ci"),
+        by("deleted", DELETED, "old-ci"),
+        by("gone", GONE, "Removed identity"),
+        // An identity of another organization is never named here.
+        by("foreign", FOREIGN, "Removed identity"),
+      ]);
+    });
+
+    it("is not a member's own row", async () => {
+      expect(await actors(MEMBER)).toEqual([]);
+    });
   });
 });

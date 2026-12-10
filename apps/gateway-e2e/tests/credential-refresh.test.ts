@@ -26,7 +26,7 @@ import { scenario } from "../src/scenario.js";
 const ATLAS_URL = "http://cloud.mongodb.com/api/atlas/v2/groups";
 
 const expiredAtlas = (tokenUrl: string) => ({
-  grantAll: true,
+  permitAll: true,
   appConnections: [
     {
       provider: "mongodb-atlas",
@@ -72,7 +72,7 @@ describe("non-OAuth credential refresh", () => {
       body: JSON.stringify({ access_token: "atlas-fresh", expires_in: 3600 }),
     });
     await cx.seed(expiredAtlas(tokens.url("/token")));
-    const connectionId = `${cx.ids.workspace}-conn-0`;
+    const connectionId = `${cx.ids.vault}-conn-0`;
     const proxy = await startForwardProxy();
 
     try {
@@ -86,7 +86,7 @@ describe("non-OAuth credential refresh", () => {
 
       const res = await throughProxy(gw.origin, {
         url: ATLAS_URL,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         timeoutMs: 30_000,
       });
       expect(res.status).toBe(200);
@@ -120,7 +120,7 @@ describe("non-OAuth credential refresh", () => {
         delayMs: 1_500,
       });
       await cx.seed(expiredAtlas(tokens.url("/token")));
-      const connectionId = `${cx.ids.workspace}-conn-0`;
+      const connectionId = `${cx.ids.vault}-conn-0`;
       const proxy = await startForwardProxy();
 
       try {
@@ -134,7 +134,7 @@ describe("non-OAuth credential refresh", () => {
 
         const inFlight = throughProxy(gw.origin, {
           url: ATLAS_URL,
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           timeoutMs: 30_000,
         });
         await tokens.waitForRequests(1);
@@ -210,7 +210,7 @@ describe("a credential the provider refuses for good", () => {
 
   for (const refusal of refusals) {
     scenario(
-      `answers connection_needs_reconnect, flags the account, sends nothing upstream (${refusal.provider} refusal)`,
+      `answers service_needs_reconnect, flags the account, sends nothing upstream (${refusal.provider} refusal)`,
       async (cx) => {
         const tokens = await cx.upstream();
         tokens.respond({
@@ -219,7 +219,7 @@ describe("a credential the provider refuses for good", () => {
           body: JSON.stringify(refusal.body),
         });
         await cx.seed(expiredAtlas(tokens.url("/token")));
-        const connectionId = `${cx.ids.workspace}-conn-0`;
+        const connectionId = `${cx.ids.vault}-conn-0`;
         const proxy = await startForwardProxy();
 
         try {
@@ -233,7 +233,7 @@ describe("a credential the provider refuses for good", () => {
 
           const res = await throughProxy(gw.origin, {
             url: ATLAS_URL,
-            token: cx.ids.agentToken,
+            token: cx.ids.sessionToken,
             timeoutMs: 30_000,
           });
 
@@ -241,15 +241,15 @@ describe("a credential the provider refuses for good", () => {
           expect(res.headers["x-should-retry"]).toBe("false");
           const body = res.json() as {
             error: string;
-            connection_id: string;
+            service_id: string;
             connect_url: string;
           };
-          expect(body.error).toBe("connection_needs_reconnect");
-          expect(body.connection_id).toBe(connectionId);
-          // The link the chat's Reconnect card opens: this app's page, naming
-          // exactly this account.
+          expect(body.error).toBe("service_needs_reconnect");
+          expect(body.service_id).toBe(connectionId);
+          // The link the chat's Reconnect card opens: the vault's page,
+          // naming exactly this account.
           const link = new URL(body.connect_url);
-          expect(link.pathname).toMatch(/\/connections\/apps\/mongodb-atlas$/);
+          expect(link.pathname).toBe(`/v/${cx.ids.vault}`);
           expect(link.searchParams.get("reconnect")).toBe(connectionId);
           // Neither the dead token nor the secret reaches the agent.
           expect(JSON.stringify(body)).not.toMatch(
@@ -268,7 +268,7 @@ describe("a credential the provider refuses for good", () => {
           expect(rows[0]).toMatchObject({ status: 401, injectionCount: 0 });
           expect(rows[0]?.extraData).toMatchObject({
             decision: "needs_connection",
-            guidance_error: "connection_needs_reconnect",
+            guidance_error: "service_needs_reconnect",
           });
         } finally {
           await proxy.close();
@@ -287,7 +287,7 @@ describe("a credential the provider refuses for good", () => {
       body: JSON.stringify({ error: "invalid_client" }),
     });
     await cx.seed(expiredAtlas(tokens.url("/token")));
-    const connectionId = `${cx.ids.workspace}-conn-0`;
+    const connectionId = `${cx.ids.vault}-conn-0`;
     const proxy = await startForwardProxy();
 
     try {
@@ -302,15 +302,15 @@ describe("a credential the provider refuses for good", () => {
       const res = await throughMitm(gw.origin, {
         authority: "cloud.mongodb.com:443",
         path: "/api/atlas/v2/groups",
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         caPath: gw.caPath,
       });
 
       expect(res.status).toBe(401);
       expect(res.headers["x-should-retry"]).toBe("false");
       expect(res.json()).toMatchObject({
-        error: "connection_needs_reconnect",
-        connection_id: connectionId,
+        error: "service_needs_reconnect",
+        service_id: connectionId,
       });
       // No tunnel to the provider: the expired token never left.
       expect(proxy.connects()).toHaveLength(0);
@@ -323,7 +323,7 @@ describe("a credential the provider refuses for good", () => {
       expect(rows).toHaveLength(1);
       expect(rows[0]?.extraData).toMatchObject({
         decision: "needs_connection",
-        guidance_error: "connection_needs_reconnect",
+        guidance_error: "service_needs_reconnect",
       });
     } finally {
       await proxy.close();
@@ -340,7 +340,7 @@ describe("a credential the provider refuses for good", () => {
         body: JSON.stringify({ error: "server_error" }),
       });
       await cx.seed(expiredAtlas(tokens.url("/token")));
-      const connectionId = `${cx.ids.workspace}-conn-0`;
+      const connectionId = `${cx.ids.vault}-conn-0`;
       const proxy = await startForwardProxy();
 
       try {
@@ -354,7 +354,7 @@ describe("a credential the provider refuses for good", () => {
 
         const res = await throughProxy(gw.origin, {
           url: ATLAS_URL,
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           timeoutMs: 30_000,
         });
 
@@ -380,7 +380,7 @@ describe("a credential the provider refuses for good", () => {
         (c) => ({ ...c, reauthRequired: true }),
       ),
     });
-    const connectionId = `${cx.ids.workspace}-conn-0`;
+    const connectionId = `${cx.ids.vault}-conn-0`;
     const proxy = await startForwardProxy();
 
     try {
@@ -394,7 +394,7 @@ describe("a credential the provider refuses for good", () => {
 
       const res = await throughProxy(gw.origin, {
         url: ATLAS_URL,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         timeoutMs: 30_000,
       });
 
@@ -419,7 +419,7 @@ describe("a credential the provider refuses for good", () => {
         delayMs: 1_500,
       });
       await cx.seed(expiredAtlas(tokens.url("/token")));
-      const connectionId = `${cx.ids.workspace}-conn-0`;
+      const connectionId = `${cx.ids.vault}-conn-0`;
       const proxy = await startForwardProxy();
 
       try {
@@ -433,7 +433,7 @@ describe("a credential the provider refuses for good", () => {
 
         const inFlight = throughProxy(gw.origin, {
           url: ATLAS_URL,
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           timeoutMs: 30_000,
         });
         await tokens.waitForRequests(1);
@@ -491,11 +491,11 @@ describe("dropbox with a folder scope", () => {
         ],
         rules: [
           {
-            name: "grant: agent → dropbox",
+            name: "permission: dropbox",
             action: "allow",
-            source: "grant",
+            source: "permission",
             priority: 90,
-            identities: ["agent"],
+            identities: ["vault"],
             targets: [{ kind: "connection", connectionIndex: 0 }],
             resources: { folders: ["/Marketing"] },
           },
@@ -519,7 +519,7 @@ describe("dropbox with a folder scope", () => {
           const res = await throughProxy(gw.origin, {
             method: "POST",
             url: "http://api.dropboxapi.com/2/files/list_folder",
-            token: cx.ids.agentToken,
+            token: cx.ids.sessionToken,
             headers: { "content-type": "application/json" },
             body: JSON.stringify({ path: "/Marketing" }),
             timeoutMs: 30_000,

@@ -55,13 +55,13 @@ pub(super) struct PolicyRequest {
     /// connection serves it (uncredentialed, secret-served, vault, or the
     /// non-serving wipe). `Target::Connection` matches only against this id.
     pub winning_connection_id: Option<String>,
-    /// The agent's vault profile, `None` for an agent with no
-    /// profile row. `Identity::Profile` matches only this id.
+    /// The profile of the session's vault. `None` only where no session
+    /// resolved. `Identity::Profile` matches only this id.
     pub profile_id: Option<String>,
     /// The secrets this request carries: the ids of the injection rules that
     /// apply on its path, after secret disambiguation
-    /// (`inject::injected_items`, the same set the forward path applies). An
-    /// item permission rule's secret target matches only these.
+    /// (`inject::secret_ids_on_path`, the same set the forward path applies). A
+    /// service permission rule's secret target matches only these.
     pub injected_secret_ids: Vec<String>,
 }
 
@@ -145,8 +145,7 @@ impl Decision {
 
 /// A rule identity. The directory kinds match against the connection's
 /// resolved principal set: `User`/`Group` ∈ the request's
-/// `user_ids`/`group_ids`. A row naming one agent decodes to `Unresolved`:
-/// access is the vault profile's, never the agent's own. Empty `identities`
+/// `user_ids`/`group_ids`. Empty `identities`
 /// on a rule = "any". `Unresolved` is the fail-safe for a row with no
 /// principal (the DB `one_principal` CHECK makes this unreachable) — it never
 /// matches, so a malformed rule can't silently widen to "any".
@@ -154,7 +153,7 @@ impl Decision {
 pub(super) enum Identity {
     User(String),
     Group(String),
-    /// A vault's access profile: matches the agents on it, which
+    /// A vault's access profile: matches the agent sessions on it, which
     /// is `request.profile_id`.
     Profile(String),
     Unresolved,
@@ -263,7 +262,7 @@ pub(super) enum Target {
     /// allow AND block.
     ///
     /// `methods` narrows a WHOLE-APP connection target (empty `tools`) by HTTP
-    /// method: a grant's split catch-all puts it on the STRICTER of "All
+    /// method: a permission's split catch-all puts it on the STRICTER of "All
     /// other reads" (`GET,HEAD`) and "All other writes" (`!GET,HEAD`: every
     /// method but those), so a binary that predates it, matching the row
     /// whole-app, only ever applies the stricter choice. `Any` = no narrowing
@@ -283,8 +282,8 @@ pub(super) enum Target {
     /// matches (fail-closed).
     ///
     /// `id` is the one secret a specific target names (`None` for a level
-    /// scope). On an item permission rule (`source = "permission"`) the
-    /// target governs that ITEM, not its host: it matches only when this
+    /// scope). On a service permission rule (`source = "permission"`) the
+    /// target governs that SERVICE, not its host: it matches only when this
     /// request injects that secret (`PolicyRequest::injected_secret_ids`).
     Secret {
         id: Option<String>,
@@ -309,9 +308,9 @@ pub(super) struct NewRule {
     /// Generation-stable identity for the rate counter (see PolicyRuleV2Row).
     pub logical_id: String,
     pub name: String,
-    /// Rule origin (`grant` | `custom` | `default` | ...): a `grant` row that
-    /// holds for approval names, on its pending row, the catalog tool the
-    /// request hit (`MatchedRule::grant_tool`).
+    /// Rule origin (`permission` | `custom` | `default` | ...): a `permission`
+    /// row that holds for approval names, on its pending row, the tool the
+    /// request hit (`MatchedRule::always_allow_tool`).
     pub source: String,
     pub scope: Scope,
     /// First-match order within a scope, lower first. Signed, the column's own

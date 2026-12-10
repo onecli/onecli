@@ -1,8 +1,8 @@
-//! Inject agent identity into GitHub commit bodies.
+//! Inject session identity into GitHub commit bodies.
 //!
 //! When the gateway creates commits on behalf of an agent using a GitHub App
 //! installation token, the commit has no natural author identity. This module
-//! prefixes the agent name onto the commit message and appends an
+//! prefixes the session name onto the commit message and appends an
 //! `On-Behalf-Of` trailer for traceability.
 //!
 //! Invoked via the `BodyTransform::GitHubCommitTrailer` dispatch in `forward.rs`.
@@ -11,10 +11,22 @@
 use hyper::Method;
 use tracing::debug;
 
-/// Agent identity to inject into commit messages.
-struct AgentCommitIdentity<'a> {
-    agent_name: &'a str,
+/// Session identity to inject into commit messages.
+struct CommitIdentity<'a> {
+    session_name: std::borrow::Cow<'a, str>,
     workspace_id: &'a str,
+}
+
+/// A session's name as it may be written into a commit message: with no
+/// control character. A line break in it would add trailer lines of its
+/// own. The API refuses such a name. This is the second fence, for a row
+/// written any other way.
+fn on_one_line(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.chars().any(char::is_control) {
+        name.chars().filter(|c| !c.is_control()).collect()
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    }
 }
 
 /// Attempt to inject a commit identity trailer into the request body.
@@ -26,15 +38,15 @@ pub async fn try_inject_trailer(
     method: &Method,
     path: &str,
     body: reqwest::Body,
-    agent_name: &str,
+    session_name: &str,
     workspace_id: &str,
 ) -> anyhow::Result<reqwest::Body> {
     if !is_commit_request(host, method, path) {
         return Ok(body);
     }
 
-    let identity = AgentCommitIdentity {
-        agent_name,
+    let identity = CommitIdentity {
+        session_name: on_one_line(session_name),
         workspace_id,
     };
 
@@ -59,19 +71,19 @@ fn is_commit_request(host: &str, method: &Method, path: &str) -> bool {
     is_commit_endpoint(method, path)
 }
 
-/// Prefixes the agent name and appends an `On-Behalf-Of` trailer to the
+/// Prefixes the session name and appends an `On-Behalf-Of` trailer to the
 /// commit message. Returns `None` if no modification was needed.
-fn inject_commit_trailer(body: &[u8], identity: &AgentCommitIdentity) -> Option<Vec<u8>> {
+fn inject_commit_trailer(body: &[u8], identity: &CommitIdentity) -> Option<Vec<u8>> {
     let mut json: serde_json::Value = serde_json::from_slice(body).ok()?;
     let obj = json.as_object_mut()?;
 
     let message = obj
         .get_mut("message")
         .and_then(|v| v.as_str().map(String::from))?;
-    let prefix = format!("[{}] ", identity.agent_name);
+    let prefix = format!("[{}] ", identity.session_name);
     let trailer = format!(
         "\n\nOn-Behalf-Of: {}[onecli] ({})",
-        identity.agent_name, identity.workspace_id
+        identity.session_name, identity.workspace_id
     );
     if message.contains("On-Behalf-Of:") {
         return None;
@@ -88,7 +100,7 @@ fn inject_commit_trailer(body: &[u8], identity: &AgentCommitIdentity) -> Option<
     );
 
     debug!(
-        agent = identity.agent_name,
+        session = %identity.session_name,
         "injected On-Behalf-Of trailer into commit message"
     );
     serde_json::to_vec(&json).ok()
@@ -198,8 +210,8 @@ mod tests {
             "message": "Create file",
             "content": "SGVsbG8=",
         });
-        let identity = AgentCommitIdentity {
-            agent_name: "deploy-bot",
+        let identity = CommitIdentity {
+            session_name: "deploy-bot".into(),
             workspace_id: "proj_abc123",
         };
 
@@ -211,14 +223,35 @@ mod tests {
         assert!(msg.contains("On-Behalf-Of: deploy-bot[onecli] (proj_abc123)"));
     }
 
+    /// A name with line breaks adds no line of its own to the message.
+    #[test]
+    fn a_name_with_a_line_break_adds_no_trailer_of_its_own() {
+        let body = serde_json::json!({ "message": "Create file" });
+        let identity = CommitIdentity {
+            session_name: on_one_line("bot\n\nSigned-off-by: Someone Else <else@example.com>\r\n"),
+            workspace_id: "v1",
+        };
+
+        let result = inject_commit_trailer(body.to_string().as_bytes(), &identity).unwrap();
+        let modified: serde_json::Value = serde_json::from_slice(&result).unwrap();
+
+        let msg = modified["message"].as_str().unwrap();
+        let lines: Vec<&str> = msg.lines().collect();
+        assert_eq!(lines.len(), 3, "{msg:?}");
+        assert!(lines[0].ends_with("Create file"), "{msg:?}");
+        assert_eq!(lines[1], "");
+        assert!(lines[2].starts_with("On-Behalf-Of: "), "{msg:?}");
+        assert_eq!(on_one_line("deploy-bot"), "deploy-bot");
+    }
+
     #[test]
     fn does_not_duplicate_trailer() {
         let body = serde_json::json!({
             "message": "Create file\n\nOn-Behalf-Of: someone",
             "content": "SGVsbG8=",
         });
-        let identity = AgentCommitIdentity {
-            agent_name: "deploy-bot",
+        let identity = CommitIdentity {
+            session_name: "deploy-bot".into(),
             workspace_id: "proj_abc123",
         };
 

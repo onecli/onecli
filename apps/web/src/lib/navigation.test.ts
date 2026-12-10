@@ -1,40 +1,62 @@
 import { describe, expect, it } from "vitest";
 import {
-  agentPagePath,
-  agentPath,
-  agentSectionPath,
-  agentsPath,
-  connectedAgentPath,
-  connectionsPath,
-  hasWorkspaceContext,
-  isAgentPagePath,
   isDashboardPath,
   isOnboardingPath,
-  isOrgScopedPath,
   onboardingPath,
   isScreensPath,
-  itemPath,
-  matchAgentPage,
+  identityPath,
+  servicePath,
+  sessionPath,
   ORG_PATH_RE,
   screenPath,
   screensOrgId,
   screensVaultId,
-  sharedItemPath,
-  sharedItemsPath,
+  screensVaultPage,
+  serviceLink,
+  servicePermissionPath,
+  sharedServicePath,
+  sharedServicesPath,
+  shortVaultPath,
   vaultPath,
   vaultsPath,
-  vaultTabFrom,
   orgHomePath,
-  withWorkspacePrefix,
-  workspacePath,
 } from "./navigation";
 
+describe("serviceLink", () => {
+  it("links the vault's own service to its page in the vault, whoever looks", () => {
+    for (const canOpenShared of [true, false])
+      expect(
+        serviceLink("o1", "v1", { id: "s/1", shared: false }, canOpenShared),
+      ).toBe("/o/o1/v/v1/services/s%2F1");
+  });
+
+  it("links a shared service to the organization's page only for who may open it", () => {
+    expect(serviceLink("o1", "v1", { id: "s1", shared: true }, true)).toBe(
+      "/o/o1/settings/shared-services/s1",
+    );
+    // No page in the vault can read it: no link at all, never one that
+    // answers Not found.
+    expect(
+      serviceLink("o1", "v1", { id: "s1", shared: true }, false),
+    ).toBeNull();
+  });
+
+  it("says where a service's permission is set for a vault", () => {
+    expect(servicePermissionPath("o1", "v1", { id: "s1", shared: false })).toBe(
+      "/o/o1/v/v1/services/s1",
+    );
+    // A shared service's level for a vault is set on the vault's Services.
+    expect(servicePermissionPath("o1", "v1", { id: "s1", shared: true })).toBe(
+      "/o/o1/v/v1/services",
+    );
+  });
+});
+
 describe("isDashboardPath", () => {
-  it("is the home page and every workspace, org and account URL", () => {
+  it("is the home page and every short link, org and account URL", () => {
     for (const path of [
       "/",
-      "/w/abc",
-      "/w/abc/agents/ag/connections",
+      "/v/abc",
       "/org/o1/workspaces",
       "/org",
       "/account",
@@ -54,6 +76,7 @@ describe("isDashboardPath", () => {
       "/workspaces",
       "/organic",
       "/accounts",
+      "/vaults",
     ]) {
       expect(isDashboardPath(path)).toBe(false);
     }
@@ -81,7 +104,6 @@ describe("the first-run steps' address", () => {
     expect(path).toBe("/o/o1/onboarding?vault=v1");
     const pathname = path.split("?")[0] ?? "";
     expect(isOnboardingPath(pathname)).toBe(true);
-    expect(isOrgScopedPath(pathname)).toBe(true);
     expect(ORG_PATH_RE.exec(pathname)?.[1]).toBe("o1");
   });
 
@@ -103,24 +125,10 @@ describe("the first-run steps' address", () => {
       "/o/o1",
       "/o/o1/onboardings",
       "/org/o1/onboarding",
-      "/w/w1/onboarding",
       "/o//onboarding",
     ]) {
       expect(isOnboardingPath(path)).toBe(false);
     }
-  });
-});
-
-describe("isOrgScopedPath", () => {
-  it("is every workspace and org URL, and never the account's", () => {
-    expect(isOrgScopedPath("/w/abc/agents/a1/connections")).toBe(true);
-    expect(isOrgScopedPath("/org/o1/team")).toBe(true);
-    expect(isOrgScopedPath("/org/o1")).toBe(true);
-    expect(isOrgScopedPath("/account")).toBe(false);
-    expect(isOrgScopedPath("/account/preferences")).toBe(false);
-    expect(isOrgScopedPath("/")).toBe(false);
-    expect(isOrgScopedPath("/org")).toBe(false);
-    expect(isOrgScopedPath("/workspaces")).toBe(false);
   });
 });
 
@@ -129,7 +137,6 @@ describe("the short /o form", () => {
     expect("/o/o1".match(ORG_PATH_RE)?.[1]).toBe("o1");
     expect("/o/o1/v/v1".match(ORG_PATH_RE)?.[1]).toBe("o1");
     expect("/org/o1/team".match(ORG_PATH_RE)?.[1]).toBe("o1");
-    expect(isOrgScopedPath("/o/o1/vaults")).toBe(true);
     expect(isDashboardPath("/o/o1")).toBe(true);
   });
 
@@ -143,16 +150,14 @@ describe("the short /o form", () => {
 
   it("only /o draws the new shell", () => {
     expect(isScreensPath("/o/o1")).toBe(true);
-    expect(isScreensPath("/o/o1/a/a1")).toBe(true);
+    expect(isScreensPath("/o/o1/v/v1/sessions/sess-1")).toBe(true);
     expect(isScreensPath("/org/o1/team")).toBe(false);
-    expect(isScreensPath("/w/abc")).toBe(false);
   });
 
-  it("reads the organization a 3.0 screen names, and none elsewhere", () => {
+  it("reads the organization a screen names, and none elsewhere", () => {
     expect(screensOrgId("/o/o1")).toBe("o1");
     expect(screensOrgId("/o/o1/v/v1")).toBe("o1");
     expect(screensOrgId("/org/o1/team")).toBeNull();
-    expect(screensOrgId("/w/abc")).toBeNull();
     expect(screensOrgId("/o")).toBeNull();
   });
 
@@ -166,74 +171,64 @@ describe("the short /o form", () => {
   });
 });
 
-describe("the 3.0 screens' paths", () => {
+describe("the screens' paths", () => {
   it("spells each screen as the plan's URL table does", () => {
     expect(screenPath("o1")).toBe("/o/o1");
     expect(screenPath("o1", "vaults")).toBe("/o/o1/vaults");
-    expect(screenPath("o1", "agents")).toBe("/o/o1/agents");
     expect(screenPath("o1", "usage")).toBe("/o/o1/usage");
-    expect(screenPath("o1", "activity")).toBe("/o/o1/activity");
     expect(screenPath("o1", "settings")).toBe("/o/o1/settings");
     expect(vaultPath("o1", "v1")).toBe("/o/o1/v/v1");
-    expect(vaultPath("o1", "v1", "items")).toBe("/o/o1/v/v1");
-    expect(vaultPath("o1", "v1", "agents")).toBe("/o/o1/v/v1?tab=agents");
-    expect(itemPath("o1", "i1")).toBe("/o/o1/i/i1");
-    expect(connectedAgentPath("o1", "a1")).toBe("/o/o1/a/a1");
+    expect(vaultPath("o1", "v1", "services")).toBe("/o/o1/v/v1/services");
+    expect(vaultPath("o1", "v1", "sessions")).toBe("/o/o1/v/v1/sessions");
+    expect(vaultPath("o1", "v1", "identities")).toBe("/o/o1/v/v1/identities");
+    expect(vaultPath("o1", "v1", "activity")).toBe("/o/o1/v/v1/activity");
+    expect(servicePath("o1", "v1", "svc-1")).toBe("/o/o1/v/v1/services/svc-1");
+    expect(sessionPath("o1", "v1", "sess-1")).toBe(
+      "/o/o1/v/v1/sessions/sess-1",
+    );
+    expect(identityPath("o1", "v1", "idn-1")).toBe(
+      "/o/o1/v/v1/identities/idn-1",
+    );
+    expect(shortVaultPath("v1")).toBe("/v/v1");
   });
 
   it("percent-encodes ids so a crafted value cannot splice segments", () => {
     expect(screenPath("../x", "vaults")).toBe("/o/..%2Fx/vaults");
     expect(vaultPath("o1", "v1?tab=people")).toBe("/o/o1/v/v1%3Ftab%3Dpeople");
-    expect(itemPath("o1", "../../auth/login")).toBe(
-      "/o/o1/i/..%2F..%2Fauth%2Flogin",
+    expect(servicePath("o1", "v1", "../../auth/login")).toBe(
+      "/o/o1/v/v1/services/..%2F..%2Fauth%2Flogin",
     );
-    expect(connectedAgentPath("o1", "a/b")).toBe("/o/o1/a/a%2Fb");
+    expect(sessionPath("o1", "v/1", "a/b")).toBe(
+      "/o/o1/v/v%2F1/sessions/a%2Fb",
+    );
+    expect(identityPath("o1", "v/1", "a/b")).toBe(
+      "/o/o1/v/v%2F1/identities/a%2Fb",
+    );
+    expect(shortVaultPath("../auth/login")).toBe("/v/..%2Fauth%2Flogin");
   });
 
-  it("puts a vault tab's page in the query, after the tab", () => {
-    expect(vaultPath("o1", "v1", "items", { cursor: null })).toBe("/o/o1/v/v1");
-    expect(vaultPath("o1", "v1", "items", { cursor: "c2" })).toBe(
-      "/o/o1/v/v1?cursor=c2",
+  it("puts a vault page's search and place in the query", () => {
+    expect(vaultPath("o1", "v1", "services", { cursor: null })).toBe(
+      "/o/o1/v/v1/services",
     );
-    expect(vaultPath("o1", "v1", "agents", { cursor: "c2" })).toBe(
-      "/o/o1/v/v1?tab=agents&cursor=c2",
+    expect(vaultPath("o1", "v1", "services", { cursor: "c2" })).toBe(
+      "/o/o1/v/v1/services?cursor=c2",
     );
-    expect(vaultPath("o1", "v1", "agents", { q: "qa", cursor: "c2" })).toBe(
-      "/o/o1/v/v1?tab=agents&cursor=c2&q=qa",
+    expect(vaultPath("o1", "v1", "sessions", { q: "qa", cursor: "c2" })).toBe(
+      "/o/o1/v/v1/sessions?cursor=c2&q=qa",
     );
-    expect(vaultPath("o1", "v1", "agents", { q: "" })).toBe(
-      "/o/o1/v/v1?tab=agents",
+    expect(vaultPath("o1", "v1", "sessions", { q: "" })).toBe(
+      "/o/o1/v/v1/sessions",
     );
     // A cursor cannot add a parameter or leave the path.
     const url = new URL(
-      vaultPath("o1", "v1", "items", { cursor: "c&tab=people#/x" }),
+      vaultPath("o1", "v1", "services", { cursor: "c&q=x#/x" }),
       "http://x",
     );
-    expect(url.pathname).toBe("/o/o1/v/v1");
-    expect(url.searchParams.get("cursor")).toBe("c&tab=people#/x");
-    expect(url.searchParams.get("tab")).toBeNull();
+    expect(url.pathname).toBe("/o/o1/v/v1/services");
+    expect(url.searchParams.get("cursor")).toBe("c&q=x#/x");
+    expect(url.searchParams.get("q")).toBeNull();
     expect(url.hash).toBe("");
-  });
-
-  it("puts the Agents list's filter, search and page in the query, and none when empty", () => {
-    expect(agentsPath("o1")).toBe("/o/o1/agents");
-    expect(agentsPath("o1", { vault: null, q: "", cursor: null })).toBe(
-      "/o/o1/agents",
-    );
-    expect(agentsPath("o1", { vault: "v1", q: "qa", cursor: "c2" })).toBe(
-      "/o/o1/agents?vault=v1&q=qa&cursor=c2",
-    );
-    // What a person types, or a vault id, cannot add a parameter or leave
-    // the path.
-    const url = new URL(
-      agentsPath("a/b", { vault: "v&cursor=x", q: "a#/../y" }),
-      "http://x",
-    );
-    expect(url.pathname).toBe("/o/a%2Fb/agents");
-    expect(url.hash).toBe("");
-    expect(url.searchParams.get("vault")).toBe("v&cursor=x");
-    expect(url.searchParams.get("q")).toBe("a#/../y");
-    expect(url.searchParams.get("cursor")).toBeNull();
   });
 
   it("puts the vault list's search and page in the query, and neither when empty", () => {
@@ -250,27 +245,29 @@ describe("the 3.0 screens' paths", () => {
     expect(url.searchParams.getAll("cursor")).toEqual(["c 2"]);
   });
 
-  it("puts the shared items' page, and a shared item's vault search and page, in the query", () => {
-    expect(sharedItemsPath("o1")).toBe("/o/o1/settings/shared-items");
-    expect(sharedItemsPath("o1", { cursor: null })).toBe(
-      "/o/o1/settings/shared-items",
+  it("puts the shared services' page, and a shared service's vault search and page, in the query", () => {
+    expect(sharedServicesPath("o1")).toBe("/o/o1/settings/shared-services");
+    expect(sharedServicesPath("o1", { cursor: null })).toBe(
+      "/o/o1/settings/shared-services",
     );
-    expect(sharedItemsPath("o1", { cursor: "c2" })).toBe(
-      "/o/o1/settings/shared-items?cursor=c2",
+    expect(sharedServicesPath("o1", { cursor: "c2" })).toBe(
+      "/o/o1/settings/shared-services?cursor=c2",
     );
-    expect(sharedItemPath("o1", "s1")).toBe("/o/o1/settings/shared-items/s1");
-    expect(sharedItemPath("o1", "s1", { q: "", cursor: null })).toBe(
-      "/o/o1/settings/shared-items/s1",
+    expect(sharedServicePath("o1", "s1")).toBe(
+      "/o/o1/settings/shared-services/s1",
     );
-    expect(sharedItemPath("o1", "s1", { q: "prod", cursor: "c2" })).toBe(
-      "/o/o1/settings/shared-items/s1?q=prod&cursor=c2",
+    expect(sharedServicePath("o1", "s1", { q: "", cursor: null })).toBe(
+      "/o/o1/settings/shared-services/s1",
+    );
+    expect(sharedServicePath("o1", "s1", { q: "prod", cursor: "c2" })).toBe(
+      "/o/o1/settings/shared-services/s1?q=prod&cursor=c2",
     );
     // An id cannot leave the path, and a search cannot add a parameter.
     const url = new URL(
-      sharedItemPath("o1", "../../x", { q: "a&cursor=y#/z" }),
+      sharedServicePath("o1", "../../x", { q: "a&cursor=y#/z" }),
       "http://x",
     );
-    expect(url.pathname).toBe("/o/o1/settings/shared-items/..%2F..%2Fx");
+    expect(url.pathname).toBe("/o/o1/settings/shared-services/..%2F..%2Fx");
     expect(url.hash).toBe("");
     expect(url.searchParams.get("q")).toBe("a&cursor=y#/z");
     expect(url.searchParams.get("cursor")).toBeNull();
@@ -280,184 +277,33 @@ describe("the 3.0 screens' paths", () => {
     expect(screensVaultId("/o/o1/v/v1")).toBe("v1");
     expect(screensVaultId("/o/o1/v/a%2Fb")).toBe("a/b");
     expect(screensVaultId("/o/o1/vaults")).toBeNull();
-    expect(screensVaultId("/o/o1/i/v1")).toBeNull();
+    expect(screensVaultId("/o/o1/s/v1")).toBeNull();
     expect(screensVaultId("/o/o1/v")).toBeNull();
     expect(screensVaultId("/org/o1/v/v1")).toBeNull();
     expect(screensVaultId("/o/o1/v/%E0%A4%A")).toBeNull();
   });
 
-  it("reads ?tab=, and anything unknown is the first tab", () => {
-    expect(vaultTabFrom("people")).toBe("people");
-    expect(vaultTabFrom("activity")).toBe("activity");
-    expect(vaultTabFrom(null)).toBe("items");
-    expect(vaultTabFrom("")).toBe("items");
-    expect(vaultTabFrom("settings")).toBe("items");
-    // Recently deleted is a dialog now, not a tab: an old link opens Items.
-    expect(vaultTabFrom("deleted")).toBe("items");
-  });
-});
-
-describe("hasWorkspaceContext", () => {
-  it("only /w/<id> paths carry a workspace context", () => {
-    expect(hasWorkspaceContext("/w/abc")).toBe(true);
-    expect(hasWorkspaceContext("/w/abc/agents")).toBe(true);
-    expect(hasWorkspaceContext("/")).toBe(false);
-    expect(hasWorkspaceContext("/org/o1/settings/global-connections")).toBe(
-      false,
-    );
-    expect(hasWorkspaceContext("/org/o1/workspaces")).toBe(false);
-  });
-});
-
-describe("withWorkspacePrefix", () => {
-  it("prefixes the target with the current workspace scope", () => {
-    expect(withWorkspacePrefix("/w/abc/connections", "/agents")).toBe(
-      "/w/abc/agents",
-    );
-    expect(withWorkspacePrefix("/w/abc", "/install")).toBe("/w/abc/install");
-  });
-
-  it("never emits a bare dead path outside a workspace scope", () => {
-    // Bare workspace paths (/agents, /connections, ...) 404 everywhere on the
-    // org-scoped surface: org context degrades to the org's overview.
-    expect(
-      withWorkspacePrefix("/org/o1/settings/global-connections", "/agents"),
-    ).toBe("/o/o1");
-    expect(withWorkspacePrefix("/org/o1/settings/team", "/connections")).toBe(
-      "/o/o1",
-    );
-    // No org either (account routes, home): fall back to home.
-    expect(withWorkspacePrefix("/account/profile", "/install")).toBe("/");
-  });
-});
-
-describe("agentPath", () => {
-  it("resolves inside the workspace scope and degrades elsewhere", () => {
-    expect(agentPath("/w/abc/agents", "a1")).toBe("/w/abc/agents/a1");
-    expect(agentPath("/org/o1/settings/global-connections", "a1")).toBe(
-      "/o/o1",
-    );
-  });
-
-  it("percent-encodes the id so a crafted value cannot splice segments", () => {
-    expect(agentPath("/w/abc/agents", "../secrets")).toBe(
-      "/w/abc/agents/..%2Fsecrets",
-    );
-  });
-});
-
-describe("agentSectionPath", () => {
-  it("appends the section under the agent page", () => {
-    expect(agentSectionPath("/w/abc/agents", "a1", "settings")).toBe(
-      "/w/abc/agents/a1/settings",
-    );
-    expect(agentSectionPath("/w/abc/activity", "a1", "apps")).toBe(
-      "/w/abc/agents/a1/apps",
-    );
-  });
-});
-
-describe("connectionsPath", () => {
-  it("uses an explicit basePath verbatim", () => {
-    expect(
-      connectionsPath(
-        {
-          pathname: "/org/o1/settings/global-connections",
-          basePath: "/org/o1/settings/global-connections",
-        },
-        "/apps/github",
-      ),
-    ).toBe("/org/o1/settings/global-connections/apps/github");
-  });
-
-  it("derives the workspace connections root from a /p pathname", () => {
-    expect(connectionsPath({ pathname: "/w/abc/connections" })).toBe(
-      "/w/abc/connections",
-    );
-    expect(
-      connectionsPath({ pathname: "/w/abc/agents/a1" }, "/vaults/onepassword"),
-    ).toBe("/w/abc/connections/vaults/onepassword");
-  });
-
-  it("sends an org-scope connections link to the vaults list", () => {
-    expect(
-      connectionsPath({
-        pathname: "/org/o1/settings/global-connections/apps/github",
-      }),
-    ).toBe("/o/o1/vaults");
-  });
-
-  it("falls back to home when the pathname carries no scope", () => {
-    expect(connectionsPath({ pathname: "/account/profile" })).toBe("/");
-  });
-});
-
-describe("matchAgentPage", () => {
-  it("reads the agent and its section", () => {
-    expect(matchAgentPage("/w/abc/agents/a1")).toEqual({
-      agentId: "a1",
-      section: "",
-    });
-    expect(matchAgentPage("/w/abc/agents/a1/connections")).toEqual({
-      agentId: "a1",
-      section: "connections",
-    });
-    expect(matchAgentPage("/w/abc/agents/a1/")).toEqual({
-      agentId: "a1",
-      section: "",
-    });
-  });
-
-  it("is null off the agent page — the agents LIST included", () => {
-    expect(matchAgentPage("/w/abc/agents")).toBeNull();
-    expect(matchAgentPage("/w/abc/agents/")).toBeNull();
-    expect(matchAgentPage("/w/abc/agentsy/a1")).toBeNull();
-    expect(matchAgentPage("/org/o1/agents/a1")).toBeNull();
-  });
-});
-
-describe("isAgentPagePath", () => {
-  it("matches the agent page and every section under it", () => {
-    expect(isAgentPagePath("/w/abc/agents/a1")).toBe(true);
-    expect(isAgentPagePath("/w/abc/agents/a1/connections")).toBe(true);
-    expect(isAgentPagePath("/w/abc/agents/a1/settings")).toBe(true);
-  });
-
-  it("never matches the agents LIST or non-workspace paths", () => {
-    expect(isAgentPagePath("/w/abc/agents")).toBe(false);
-    expect(isAgentPagePath("/w/abc/agents/")).toBe(false);
-    expect(isAgentPagePath("/w/abc/agentsy/a1")).toBe(false);
-    expect(isAgentPagePath("/org/o1/agents/a1")).toBe(false);
+  it("reads the vault page a screen is on or under, and none off a vault", () => {
+    expect(screensVaultPage("/o/o1/v/v1")).toBe("");
+    expect(screensVaultPage("/o/o1/v/v1/services")).toBe("services");
+    expect(screensVaultPage("/o/o1/v/v1/services/svc-1")).toBe("services");
+    expect(screensVaultPage("/o/o1/v/v1/sessions/sess-1")).toBe("sessions");
+    expect(screensVaultPage("/o/o1/v/v1/identities/idn-1")).toBe("identities");
+    expect(screensVaultPage("/o/o1/v/v1/activity")).toBe("activity");
+    expect(screensVaultPage("/o/o1/vaults")).toBeNull();
+    expect(screensVaultPage("/o/o1/usage")).toBeNull();
+    expect(screensVaultPage("/v/v1")).toBeNull();
+    // A page the vault does not have is no page.
+    expect(screensVaultPage("/o/o1/v/v1/people")).toBeNull();
   });
 });
 
 describe("route builders", () => {
-  it("orgHomePath: where 'go to this org' lands (the 3.0 overview)", () => {
+  it("orgHomePath: where 'go to this org' lands (it forwards to a vault)", () => {
     expect(orgHomePath("o1")).toBe("/o/o1");
-    // The pathname-derived degrade of withWorkspacePrefix is the same door.
-    expect(withWorkspacePrefix("/org/o1/team", "/x")).toBe(orgHomePath("o1"));
-  });
-
-  it("workspacePath: the workspace root and every page under it", () => {
-    expect(workspacePath("w1")).toBe("/w/w1");
-    expect(workspacePath("w1", "agents")).toBe("/w/w1/agents");
-    expect(workspacePath("w1", "settings/install")).toBe(
-      "/w/w1/settings/install",
-    );
-  });
-
-  it("agentPagePath: the agent index and a section under it", () => {
-    expect(agentPagePath("w1", "a1")).toBe("/w/w1/agents/a1");
-    expect(agentPagePath("w1", "a1", "connections")).toBe(
-      "/w/w1/agents/a1/connections",
-    );
   });
 
   it("encodes every id so a crafted one cannot splice extra segments", () => {
     expect(screenPath("o/1", "settings/plan")).toBe("/o/o%2F1/settings/plan");
-    expect(workspacePath("w/1", "agents")).toBe("/w/w%2F1/agents");
-    expect(agentPagePath("w/1", "a/../b", "settings")).toBe(
-      "/w/w%2F1/agents/a%2F..%2Fb/settings",
-    );
   });
 });

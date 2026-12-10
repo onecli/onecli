@@ -105,7 +105,7 @@ export default function DashboardLayout({
     return <PendingLanding>{children}</PendingLanding>;
   }
 
-  // Every page that renders draws the new shell: the 3.0 screens
+  // Every page that renders draws the new shell: the organization's screens
   // (`/o/<orgId>/...`), the person's own profile (`/account`), and the few
   // others (the design gallery). The old shell is gone. No plan gate around
   // it: that reads the old API, and these screens call only `/v2`.

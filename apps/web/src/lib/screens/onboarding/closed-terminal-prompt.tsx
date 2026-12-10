@@ -6,8 +6,8 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@onecli/ui/components/collapsible";
-import { PROMPT_BOX_LABEL } from "@/lib/screens/your-agent/sign-in-card-layout";
 import { ConnectStep } from "./connect-step";
+import { PROMPT_BOX_LABEL } from "./prompt-box";
 
 export interface ClosedTerminalPromptProps {
   /** The account the person's terminal signed in as: the dashboard's own. */

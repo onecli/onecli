@@ -15,6 +15,7 @@
 
 pub mod flush;
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -120,18 +121,40 @@ struct CachedEntry {
 /// In-memory cache backed by `DashMap`. Used when no shared store is
 /// configured (single-instance deployments).
 ///
-/// Expired entries are evicted lazily on read — no background reaper.
-/// Acceptable for the gateway's bounded key space (one entry per
-/// agent×host pair), but not suitable for unbounded key sets.
+/// An expired entry goes when it is read, and every write sweeps the rest
+/// at most once per [`SWEEP_EVERY`]. The sweep matters because the keys hold
+/// session ids: an agent session that has ended is never read again, so
+/// without it each one would leave its entries here for the life of the
+/// process.
 struct InMemoryCacheStore {
     map: DashMap<String, CachedEntry>,
+    last_sweep: Mutex<Instant>,
 }
+
+/// How often a write sweeps expired entries.
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
 
 impl InMemoryCacheStore {
     pub fn new() -> Self {
         Self {
             map: DashMap::new(),
+            last_sweep: Mutex::new(Instant::now()),
         }
+    }
+
+    /// Drop every expired entry, at most once per [`SWEEP_EVERY`].
+    fn sweep_if_due(&self, now: Instant) {
+        {
+            let mut last = self
+                .last_sweep
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if now.saturating_duration_since(*last) < SWEEP_EVERY {
+                return;
+            }
+            *last = now;
+        }
+        self.map.retain(|_, entry| entry.expires_at > now);
     }
 }
 
@@ -150,6 +173,7 @@ impl CacheStore for InMemoryCacheStore {
 
     async fn set_raw(&self, key: &str, value: &str, ttl_secs: u64) {
         let now = Instant::now();
+        self.sweep_if_due(now);
         let expires_at = now
             .checked_add(Duration::from_secs(ttl_secs))
             .unwrap_or(now + Duration::from_secs(86_400 * 365));
@@ -177,6 +201,7 @@ impl CacheStore for InMemoryCacheStore {
 
     async fn incrby(&self, key: &str, amount: u64, ttl_secs: u64) -> Option<u64> {
         let now = Instant::now();
+        self.sweep_if_due(now);
         let ttl = Duration::from_secs(ttl_secs);
 
         let mut entry = self.map.entry(key.to_string()).or_insert(CachedEntry {
@@ -206,17 +231,17 @@ mod tests {
     /// apart.
     #[test]
     fn loggable_key_hides_all_but_the_namespace() {
-        let a = loggable_key("connect:v2:org_1:ws_1:agent_1:api.example.com");
-        let b = loggable_key("connect:v2:org_1:ws_1:agent_2:api.example.com");
+        let a = loggable_key("connect:v2:org_1:ws_1:session_1:api.example.com");
+        let b = loggable_key("connect:v2:org_1:ws_1:session_2:api.example.com");
         assert!(a.starts_with("connect:#"), "{a}");
         assert_eq!(a.len(), "connect:#".len() + 12);
-        assert!(!a.contains("agent_1") && !a.contains("org_1"), "{a}");
+        assert!(!a.contains("session_1") && !a.contains("org_1"), "{a}");
         assert_ne!(a, b);
         assert_eq!(
             a,
-            loggable_key("connect:v2:org_1:ws_1:agent_1:api.example.com")
+            loggable_key("connect:v2:org_1:ws_1:session_1:api.example.com")
         );
-        assert!(loggable_key("aoc_no_namespace").starts_with(":#"));
+        assert!(loggable_key("no_namespace").starts_with(":#"));
     }
 
     /// Helper: create a store as `Arc<dyn CacheStore>` to test the dyn path.
@@ -248,6 +273,21 @@ mod tests {
         assert!(result.is_none());
     }
 
+    /// An entry nobody reads again (an ended session's) does not stay.
+    #[tokio::test]
+    async fn a_write_sweeps_expired_entries_nobody_reads() {
+        let store = InMemoryCacheStore::new();
+        store.set_raw("ended", "v", 0).await;
+        store.set_raw("live", "v", 600).await;
+        assert_eq!(store.map.len(), 2);
+        // Not due yet: nothing is swept.
+        store.sweep_if_due(Instant::now());
+        assert_eq!(store.map.len(), 2);
+        store.sweep_if_due(Instant::now() + SWEEP_EVERY);
+        assert_eq!(store.map.len(), 1);
+        assert!(store.map.contains_key("live"));
+    }
+
     #[tokio::test]
     async fn del_removes_entry() {
         let store = new_store();
@@ -260,24 +300,24 @@ mod tests {
     #[tokio::test]
     async fn del_by_prefix_removes_matching_entries() {
         let store = new_store();
-        store.set("connect:acc1:agent1:host1", &"v1", 60).await;
-        store.set("connect:acc1:agent2:host2", &"v2", 60).await;
-        store.set("connect:acc2:agent3:host3", &"v3", 60).await;
+        store.set("connect:acc1:session1:host1", &"v1", 60).await;
+        store.set("connect:acc1:session2:host2", &"v2", 60).await;
+        store.set("connect:acc2:session3:host3", &"v3", 60).await;
         store.set("rate:rule1:tok1:123", &"1", 60).await;
 
         store.del_by_prefix("connect:acc1:").await;
 
         assert!(store
-            .get::<String>("connect:acc1:agent1:host1")
+            .get::<String>("connect:acc1:session1:host1")
             .await
             .is_none());
         assert!(store
-            .get::<String>("connect:acc1:agent2:host2")
+            .get::<String>("connect:acc1:session2:host2")
             .await
             .is_none());
         assert_eq!(
             store
-                .get::<String>("connect:acc2:agent3:host3")
+                .get::<String>("connect:acc2:session3:host3")
                 .await
                 .as_deref(),
             Some("v3")

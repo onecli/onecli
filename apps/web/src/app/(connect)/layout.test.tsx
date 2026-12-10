@@ -12,7 +12,7 @@ const auth = { isAuthenticated: false, isLoading: false };
 vi.mock("@/providers/auth-provider", () => ({ useAuth: () => auth }));
 
 const replace = vi.fn();
-const nav = { pathname: "/connect-agent" };
+const nav = { pathname: "/start-session" };
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ replace }),
   usePathname: () => nav.pathname,
@@ -25,7 +25,7 @@ beforeEach(() => {
   localStorage.clear();
   auth.isAuthenticated = false;
   auth.isLoading = false;
-  nav.pathname = "/connect-agent";
+  nav.pathname = "/start-session";
 });
 
 afterEach(() => {
@@ -36,15 +36,15 @@ describe("the connect layout", () => {
   it("parks the page's path and sends a signed-out person to sign in", () => {
     render(<ConnectLayout>page</ConnectLayout>);
     expect(replace).toHaveBeenCalledWith("/auth/login");
-    expect(localStorage.getItem("postAuthCallbackUrl")).toBe("/connect-agent");
+    expect(localStorage.getItem("postAuthCallbackUrl")).toBe("/start-session");
   });
 
   it("never parks a query, even when the address had one", () => {
     // usePathname has no query by contract. The address is set too, to
     // show a code in it is not what gets parked.
-    window.history.replaceState(null, "", "/connect-agent?code=KTRM-DQWX");
+    window.history.replaceState(null, "", "/start-session?code=KTRM-DQWX");
     render(<ConnectLayout>page</ConnectLayout>);
-    expect(localStorage.getItem("postAuthCallbackUrl")).toBe("/connect-agent");
+    expect(localStorage.getItem("postAuthCallbackUrl")).toBe("/start-session");
     expect(JSON.stringify({ ...localStorage })).not.toContain("KTRM");
     window.history.replaceState(null, "", "/");
   });

@@ -110,12 +110,12 @@ describe("REDIRECT_ONLY_ROUTES", () => {
   });
 
   it("leaves out every page that renders something", () => {
-    // The old workspace page renders a skeleton while its lookup runs, then
-    // forwards: it is matched on purpose (`OLD_WORKSPACE`), so skip it here.
+    // The short link's page renders a skeleton while its lookup runs, then
+    // forwards: it is matched on purpose (`VAULT_LINK`), so skip it here.
     const rendering = pages
       .filter((f) => !onlyRedirects(f))
       .map(routeOf)
-      .filter((route) => route !== "/w/*" && !route.startsWith("/w/*/"))
+      .filter((route) => route !== "/v/*")
       // The org index forwards from the browser too (`ORG_INDEX`).
       .filter((route) => route !== "/org");
     expect(rendering.length).toBeGreaterThan(5);
@@ -141,7 +141,7 @@ describe("isRedirectOnlyPath", () => {
   });
 
   it("does not match the pages the old addresses forward to", () => {
-    for (const path of ["/", "/o/o1", "/o/o1/v/w1", "/w"]) {
+    for (const path of ["/", "/o/o1", "/o/o1/v/w1", "/v"]) {
       expect(isRedirectOnlyPath(path), path).toBe(false);
     }
   });
@@ -150,10 +150,11 @@ describe("isRedirectOnlyPath", () => {
     expect(isRedirectOnlyPath("/org/o1")).toBe(false);
   });
 
-  it("matches every old workspace address, at any depth", () => {
-    for (const path of ["/w/w1", "/w/w1/", "/w/w1/agents/a1/apps/x1"]) {
+  it("matches the short link to a vault, and nothing under it", () => {
+    for (const path of ["/v/v1", "/v/v1/"]) {
       expect(isRedirectOnlyPath(path), path).toBe(true);
     }
+    expect(isRedirectOnlyPath("/v/v1/services")).toBe(false);
   });
 });
 

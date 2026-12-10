@@ -39,8 +39,11 @@ vi.mock("@onecli/db", async () => {
   const mock = {
     Prisma: { PrismaClientKnownRequestError: class extends Error {} },
     db: {
-      // No agent credential is stored: a made-up one checks out as nothing.
-      agentCredential: { findUnique: async () => null },
+      // No agent session is stored: a made-up token checks out as nothing.
+      agentSession: {
+        findUnique: async () => null,
+        findFirst: async () => null,
+      },
       user: {
         findUnique: async () => ({ id: "user-1", email: "a@example.test" }),
       },
@@ -216,7 +219,7 @@ describe("/v2/keys auth", () => {
   });
 
   it.each([
-    ["an agent credential", AGENT],
+    ["an agent session token", AGENT],
     ["a connect token", CONNECT],
     ["a made-up key", `oc_key_zzzzzzzzzzzz_${SECRET}`],
   ])("refuses %s with one 401", async (_name, token) => {

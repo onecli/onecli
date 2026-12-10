@@ -48,13 +48,13 @@ describe("the activity and usage answers have no value-named field", () => {
   it("an activity row has exactly the fields the log draws from", () => {
     expect(Object.keys(activitySchema.shape).sort()).toEqual(
       [
-        "agentId",
-        "agentName",
+        "sessionId",
+        "sessionName",
         "createdAt",
         "host",
         "id",
-        "itemIds",
-        "items",
+        "serviceIds",
+        "services",
         "latencyMs",
         "method",
         "path",
@@ -64,12 +64,12 @@ describe("the activity and usage answers have no value-named field", () => {
         "vaultId",
       ].sort(),
     );
-    // An item is its id and its name, nothing more.
+    // A service is its id and its name, nothing more.
     expect(
       fieldNames(activitySchema)
-        .filter((name) => name.startsWith("items."))
+        .filter((name) => name.startsWith("services."))
         .sort(),
-    ).toEqual(["items.id", "items.name"]);
+    ).toEqual(["services.id", "services.name"]);
   });
 
   it("the walk sees a nested value-named field", () => {

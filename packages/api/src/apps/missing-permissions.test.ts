@@ -178,11 +178,12 @@ describe("setPartialGrantParams", () => {
       status: "success",
       missing: `${G}drive.readonly`,
       connectionId: "conn-1",
-      workspaceId: "ws-1",
+      // The vault goes out under the name the connect window reads.
+      vaultId: "ws-1",
     });
   });
 
-  it("carries an org connection's org, not a workspace", () => {
+  it("carries an org connection's org, not a vault", () => {
     expect(params([`${G}drive.file`], { orgId: "org-1" })).toEqual({
       status: "success",
       missing: `${G}drive.readonly`,

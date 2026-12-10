@@ -11,37 +11,31 @@ import {
   vi,
 } from "vitest";
 
-import {
-  deferred,
-  proofDatabaseUrl,
-  waitForLockWaiters,
-} from "../testing/pg-proof.js";
+import { proofDatabaseUrl, waitForLockWaiters } from "../testing/pg-proof.js";
 
 /**
- * Deleting an AGENT or a VAULT on REAL PostgreSQL, when a rule of the
- * ORGANIZATION names it. The user and group half is
- * policy-principal-delete.pg.test.ts, an agent's own workspace rules are
- * agent-connect-grant-service.pg.test.ts.
+ * Deleting a VAULT on REAL PostgreSQL, when a rule names it through its
+ * access record. The user and group half is
+ * policy-principal-delete.pg.test.ts.
  *
- * The identity row of a rule goes with the agent, or with the vault's
- * access record, by cascade. A rule left with no identity is for everyone.
- * So an organization "only this agent may reach X" allow, with a block for
- * everyone behind it, would open X to every agent of the organization the
- * day that agent, or that vault, is deleted.
+ * The identity row of a rule goes with the vault's access record, by
+ * cascade. A rule left with no identity is for everyone. So an
+ * organization "only this vault may reach X" allow, with a block for
+ * everyone behind it, would open X to every agent session of the
+ * organization the day that vault is deleted.
  *
  * Laws, each driven through the product's own delete:
- *  - a rule naming ONLY the deleted one goes, in the draft and in every
- *    published generation, and an agent it never named stays refused;
- *  - a rule naming another one too keeps it, and matches only it;
+ *  - a rule naming ONLY the deleted vault goes, in the draft and in every
+ *    published generation, and a vault it never named stays refused;
+ *  - a rule naming another vault too keeps it, and matches only it;
  *  - a rule for everyone, and another organization's rules, are untouched;
  *  - every vault of the organization is flushed from the gateway's cache
  *    when a rule of the organization went, and only then;
- *  - a rule write naming the deleted one, still open when the delete
+ *  - a rule write naming the deleted vault, still open when the delete
  *    runs, never leaves a rule for everyone.
  *
- * The write path refuses an organization rule that names an agent, and no
- * route writes one naming a vault, so the rules here are written straight
- * into the tables, as older rows hold them.
+ * No route writes a rule naming a vault, so the rules here are written
+ * straight into the tables.
  */
 
 const PROOF_URL = proofDatabaseUrl();
@@ -62,7 +56,7 @@ const GATEWAY = "http://gateway.ord.test";
 const DOOR_SECRET = `${P}door-secret-`.repeat(3);
 const HOST = "ord.example.test";
 
-type Identity = { agentId: string } | { profileId: string };
+type Identity = { profileId: string };
 type Scope =
   | { scope: "organization"; organizationId: string }
   | { scope: "workspace"; workspaceId: string };
@@ -82,7 +76,6 @@ const reset = async () => {
       OR: [{ organizationId: orgs }, { workspace: { organizationId: orgs } }],
     },
   });
-  await db.agent.deleteMany({ where: { workspace: { organizationId: orgs } } });
   await db.accessProfile.deleteMany({ where: { organizationId: orgs } });
   await db.workspace.deleteMany({ where: { organizationId: orgs } });
   await db.organization.deleteMany({ where: { id: orgs } });
@@ -109,33 +102,6 @@ const recordOf = async (vaultId: string, organizationId = ORG) => {
   });
   if (!link) throw new Error(`no access record for ${vaultId}`);
   return link.profileId;
-};
-
-/** An agent of a vault. `onRecord` attaches it to the vault's access
- * record, so a rule naming the record matches it. */
-const makeAgent = async (
-  id: string,
-  vaultId: string,
-  onRecord = false,
-  organizationId = ORG,
-) => {
-  await db.agent.create({
-    data: {
-      id,
-      workspaceId: vaultId,
-      name: id,
-      identifier: id,
-    },
-  });
-  if (onRecord) {
-    await db.agentProfile.create({
-      data: {
-        agentId: id,
-        profileId: await recordOf(vaultId, organizationId),
-        organizationId,
-      },
-    });
-  }
 };
 
 /** One rule in the draft and in every published generation. */
@@ -179,12 +145,12 @@ const identitiesOf = async (name: string) => {
     await db.policyRuleV2.findMany({
       where: { name },
       select: {
-        identities: { select: { agentId: true, profileId: true } },
+        identities: { select: { profileId: true } },
       },
     })
   ).map((r) =>
     r.identities
-      .map((i) => i.agentId ?? i.profileId ?? "")
+      .map((i) => i.profileId ?? "")
       .sort()
       .join(","),
   );
@@ -205,9 +171,9 @@ const leftForEveryone = async () =>
     })
   ).map((r) => r.name);
 
-/** What an agent gets for the host, as the readers decide it: the live
- * rules of its organization and of its vault. */
-const decide = async (vaultId: string, agentId: string) => {
+/** What an agent session on the vault gets for the host, as the readers
+ * decide it: the live rules of its organization and of its vault. */
+const decide = async (vaultId: string) => {
   const loaders = await import("./policy-simulate/load-rules");
   const { toSimRule } = await import("./policy-simulate/sim-rule");
   const { loadSecretHosts } = await import("./policy-simulate/secret-hosts");
@@ -215,7 +181,7 @@ const decide = async (vaultId: string, agentId: string) => {
     await import("./policy-simulate/connection-providers");
   const principals = await import("./policy-simulate/principal-set");
   const { evaluateNew } = await import("./policy-translation/evaluator");
-  const [orgRows, vaultRows, hosts, providers, set, profiles] =
+  const [orgRows, vaultRows, hosts, providers, set, profileId] =
     await Promise.all([
       loaders.loadRulesForSimulation(ORG_SCOPE, "published"),
       loaders.loadRulesForSimulation(
@@ -225,16 +191,15 @@ const decide = async (vaultId: string, agentId: string) => {
       loadSecretHosts(ORG, vaultId),
       loadConnectionProviders(ORG, vaultId),
       principals.resolvePrincipalSet(vaultId, ORG),
-      principals.agentProfilesOf(vaultId, ORG, [agentId]),
+      principals.vaultProfileOf(vaultId, ORG),
     ]);
-  const matched = principals.principalsForAgent(set, profiles, agentId);
+  const matched = principals.principalsForVault(set, profileId);
   const decision = await evaluateNew(
     [...orgRows, ...vaultRows].map((r) => toSimRule(r, hosts, providers).rule),
     {
       host: HOST,
       path: "/x",
       method: "GET",
-      agentId,
       userIds: matched.userIds,
       groupIds: matched.groupIds,
       profileId: matched.profileId,
@@ -261,9 +226,6 @@ const flushes = (fetchSpy: ReturnType<typeof gatewaySpy>): unknown[] =>
       ? [JSON.parse(String(init?.body))]
       : [],
   );
-
-const deleteAgent = async (vaultId: string, agentId: string) =>
-  (await import("./agent-service")).deleteAgent(vaultId, agentId);
 
 const deleteVault = async (vaultId: string) =>
   (await import("./workspace-service")).deleteOrgWorkspace(ORG, vaultId);
@@ -378,136 +340,22 @@ afterEach(() => {
 });
 
 describe.skipIf(!PROOF_URL)(
-  "deleting an agent that an organization rule names",
-  () => {
-    const NAMED = `${P}named`;
-    const SECOND = `${P}second`;
-    const BYSTANDER = `${P}bystander`;
-
-    beforeEach(async () => {
-      await makeAgent(NAMED, V1);
-      await makeAgent(SECOND, V1);
-      await makeAgent(BYSTANDER, V2);
-    });
-
-    it("an agent the rule did not name stays refused, and the rule goes in every generation", async () => {
-      await seedOnlyThese([{ agentId: NAMED }]);
-      // A rule naming one agent matches nobody since 3.0: even the agent it
-      // names is refused. What the delete must keep is that it never widens.
-      expect(await decide(V1, NAMED)).toBe("block");
-      expect(await decide(V1, SECOND)).toBe("block");
-      expect(await decide(V2, BYSTANDER)).toBe("block");
-
-      await deleteAgent(V1, NAMED);
-
-      // Before the fix: the allow lost its identity and matched everyone.
-      expect(await decide(V1, SECOND)).toBe("block");
-      expect(await decide(V2, BYSTANDER)).toBe("block");
-      expect(await copiesOf("only-these")).toBe(0);
-      expect(await leftForEveryone()).toEqual([]);
-      // The block for everyone was written for everyone: it stays.
-      expect(await copiesOf("no-one")).toBe(COPIES.length);
-    });
-
-    it("a rule naming a second agent keeps it, and still matches nobody", async () => {
-      await seedOnlyThese([{ agentId: NAMED }, { agentId: SECOND }]);
-      expect(await decide(V2, BYSTANDER)).toBe("block");
-
-      await deleteAgent(V1, NAMED);
-
-      expect(await copiesOf("only-these")).toBe(COPIES.length);
-      expect(await identitiesOf("only-these")).toEqual([SECOND]);
-      expect(await decide(V1, SECOND)).toBe("block");
-      expect(await decide(V2, BYSTANDER)).toBe("block");
-    });
-
-    it("never deletes a rule of another organization: planted control", async () => {
-      // No write path makes a rule naming another organization's agent,
-      // but the tables allow one, so it is planted. The delete must write
-      // only inside the agent's own organization.
-      await seedRule(
-        { scope: "organization", organizationId: OTHER_ORG },
-        "planted",
-        "block",
-        0,
-        [{ agentId: NAMED }],
-      );
-      await seedOnlyThese([{ agentId: NAMED }]);
-
-      await deleteAgent(V1, NAMED);
-
-      expect(await copiesOf("only-these")).toBe(0);
-      expect(await copiesOf("planted")).toBe(COPIES.length);
-    });
-
-    it("flushes every vault of the organization when a rule of the organization went, and none otherwise", async () => {
-      const fetchSpy = gatewaySpy();
-      vi.stubGlobal("fetch", fetchSpy);
-
-      // No organization rule names this agent: the service flushes nothing
-      // (the agent's own vault is the caller's to flush).
-      await deleteAgent(V1, SECOND);
-      expect(flushes(fetchSpy)).toEqual([]);
-
-      await seedOnlyThese([{ agentId: NAMED }]);
-      await deleteAgent(V1, NAMED);
-      // One flush of this organization, which covers both its vaults.
-      // Never the other organization.
-      expect(flushes(fetchSpy)).toEqual([{ organizationId: ORG }]);
-    });
-
-    it("a rule write naming the agent, still open when the delete runs, leaves no rule for everyone", async () => {
-      const { writer, release } = await holdIdentityWrite({ agentId: NAMED });
-      const deleting = deleteAgent(V1, NAMED);
-      // The writer commits only once the delete waits on the agent's row.
-      await waitForLockWaiters(db);
-      release();
-      await writer;
-      await deleting;
-
-      expect(await leftForEveryone()).toEqual([]);
-      expect(await copiesOf("in-flight")).toBe(0);
-    });
-
-    it("waits for the organization's scope lock when a rule of the organization names the agent, and takes none otherwise", async () => {
-      // No organization rule names it: a rule write of the organization
-      // in flight does not hold up the delete.
-      expect(
-        await waitsForOrganizationScope(() => deleteAgent(V1, SECOND)),
-      ).toBe(false);
-      await seedOnlyThese([{ agentId: NAMED }]);
-      expect(
-        await waitsForOrganizationScope(() => deleteAgent(V1, NAMED)),
-      ).toBe(true);
-      expect(await copiesOf("only-these")).toBe(0);
-    });
-  },
-);
-
-describe.skipIf(!PROOF_URL)(
   "deleting a vault that a rule names through its access record",
   () => {
-    const IN_V1 = `${P}in-v1`;
-    const IN_V2 = `${P}in-v2`;
-    const IN_V3 = `${P}in-v3`;
-
     beforeEach(async () => {
       await makeVault(V3);
-      await makeAgent(IN_V1, V1, true);
-      await makeAgent(IN_V2, V2, true);
-      await makeAgent(IN_V3, V3, true);
     });
 
-    it("an agent of another vault stays refused, and the rule goes in every generation", async () => {
+    it("a session on another vault stays refused, and the rule goes in every generation", async () => {
       await seedOnlyThese([{ profileId: await recordOf(V1) }]);
-      expect(await decide(V1, IN_V1)).toBe("allow");
-      expect(await decide(V2, IN_V2)).toBe("block");
+      expect(await decide(V1)).toBe("allow");
+      expect(await decide(V2)).toBe("block");
 
       await deleteVault(V1);
 
       // Before the fix: the allow lost its identity and matched everyone.
-      expect(await decide(V2, IN_V2)).toBe("block");
-      expect(await decide(V3, IN_V3)).toBe("block");
+      expect(await decide(V2)).toBe("block");
+      expect(await decide(V3)).toBe("block");
       expect(await copiesOf("only-these")).toBe(0);
       expect(await leftForEveryone()).toEqual([]);
       expect(await copiesOf("no-one")).toBe(COPIES.length);
@@ -519,19 +367,19 @@ describe.skipIf(!PROOF_URL)(
         { profileId: await recordOf(V1) },
         { profileId: second },
       ]);
-      expect(await decide(V3, IN_V3)).toBe("block");
+      expect(await decide(V3)).toBe("block");
 
       await deleteVault(V1);
 
       expect(await copiesOf("only-these")).toBe(COPIES.length);
       expect(await identitiesOf("only-these")).toEqual([second]);
-      expect(await decide(V2, IN_V2)).toBe("allow");
-      expect(await decide(V3, IN_V3)).toBe("block");
+      expect(await decide(V2)).toBe("allow");
+      expect(await decide(V3)).toBe("block");
     });
 
     it("a rule in another vault naming only the deleted vault's record goes too", async () => {
       // No route writes one today. Left alone it would be a rule for
-      // every agent of the vault that holds it.
+      // every agent session on the vault that holds it.
       await seedRule(
         { scope: "workspace", workspaceId: V2 },
         "in-another-vault",
@@ -546,12 +394,12 @@ describe.skipIf(!PROOF_URL)(
         1,
         [],
       );
-      expect(await decide(V2, IN_V2)).toBe("block");
+      expect(await decide(V2)).toBe("block");
 
       await deleteVault(V1);
 
       expect(await copiesOf("in-another-vault")).toBe(0);
-      expect(await decide(V2, IN_V2)).toBe("block");
+      expect(await decide(V2)).toBe("block");
       expect(await leftForEveryone()).toEqual([]);
     });
 
@@ -647,51 +495,6 @@ describe.skipIf(!PROOF_URL)(
 
       expect(changed).toEqual([]);
       expect(await copiesOf("only-these")).toBe(COPIES.length);
-    });
-
-    it("a delete of a vault the data move holds waits for the move, and neither ends as a deadlock", async () => {
-      // The move's own lock taking, then the write its attach makes: a
-      // profile row for an agent of the vault that has none. That write
-      // takes a share lock on the vault's access record (the foreign
-      // key). Run by hand in the move's order, because the move cannot be
-      // stopped between the two. No rule of the organization names the
-      // vault, so the delete takes no organization lock.
-      const { lockOrganization } = await import("./vault-move/apply");
-      const ROWLESS = `${P}rowless`;
-      await makeAgent(ROWLESS, V1);
-      const profileId = await recordOf(V1);
-      const gate = deferred();
-      const locked = deferred();
-      const move = db.$transaction(
-        async (tx) => {
-          await lockOrganization(tx, ORG, [V1]);
-          locked.release();
-          await gate.promise;
-          await tx.agentProfile.createMany({
-            data: [{ agentId: ROWLESS, profileId, organizationId: ORG }],
-          });
-        },
-        { timeout: 20_000 },
-      );
-      await locked.promise;
-      const deleting = deleteVault(V1);
-      // The delete must stop at the vault's scope lock, which the move
-      // holds, before it locks any row.
-      const parkedOnScope = await waitForLockWaiters(db, {
-        queryLike: "%pg_advisory_xact_lock%",
-        timeoutMs: 1_500,
-      }).then(
-        () => true,
-        () => false,
-      );
-      gate.release();
-      const ended = await Promise.allSettled([move, deleting]);
-
-      expect(
-        ended.map((r) => (r.status === "rejected" ? String(r.reason) : "ok")),
-      ).toEqual(["ok", "ok"]);
-      expect(parkedOnScope).toBe(true);
-      expect(await db.workspace.count({ where: { id: V1 } })).toBe(0);
     });
   },
 );

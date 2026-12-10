@@ -4,7 +4,10 @@ import {
   POST_AUTH_RETURN_KEY,
   readSignInReturn,
 } from "@/lib/auth/post-auth-return";
-import { workspacePath } from "@/lib/navigation";
+import type { SessionVault } from "@/lib/auth/post-auth-landing";
+import { vaultLanding } from "@/lib/dashboard/landing";
+import { lastVaultKey } from "@/lib/last-vault";
+import { orgHomePath } from "@/lib/navigation";
 import { resolveDefaultHome } from "@/lib/dashboard/default-home";
 import {
   onboardingLanding,
@@ -45,7 +48,7 @@ export const resolveHomeRedirect = async (): Promise<string> => {
     localStorage.removeItem(POST_AUTH_RETURN_KEY);
     return postAuthCallback;
   }
-  const data = (await res.json()) as SessionLanding & { workspaceId?: string };
+  const data = (await res.json()) as SessionLanding & SessionVault;
 
   // A brand-new account (a sign-up that came back to the home page, as a
   // Google one does) starts on the first-run steps. A parked return and a
@@ -53,17 +56,29 @@ export const resolveHomeRedirect = async (): Promise<string> => {
   const onboarding = onboardingLanding(data);
   if (onboarding) return onboarding;
 
-  // The default org's first workspace and agent, resolved here so the home
-  // page goes straight there: through the org's workspaces URL the shell
-  // would render empty first, then forward. The org is the last-viewed one
+  // The default org's home, resolved here so the home page goes straight
+  // there: through the org's own address the shell would render empty
+  // first, then forward. The org is the last-viewed one
   // validated against the user's actual memberships (their first org when
   // the cookie is stale or foreign), so a cookie left over from a previous
   // account can never misroute into an org they don't belong to. A failed
   // lookup takes `/org`, which picks the same default once the page loads.
   const home = await resolveDefaultHome().catch(() => "/org");
+  // That home forwards to the vault this browser last opened there. With
+  // none remembered and the session's own vault in that organization, the
+  // vault's address is known already: go to the page that draws.
+  if (
+    home &&
+    data.workspaceId &&
+    data.organizationId &&
+    home === orgHomePath(data.organizationId) &&
+    localStorage.getItem(lastVaultKey(data.organizationId)) === null
+  )
+    return vaultLanding(data.workspaceId, data.organizationId);
   if (home) return home;
 
-  if (data.workspaceId) return workspacePath(data.workspaceId);
+  if (data.workspaceId)
+    return vaultLanding(data.workspaceId, data.organizationId || undefined);
 
   return "/create-org";
 };

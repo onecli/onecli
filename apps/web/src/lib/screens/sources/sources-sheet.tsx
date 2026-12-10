@@ -24,7 +24,7 @@ export interface SourcesSheetProps {
 }
 
 /**
- * "External sources": the password managers a vault's agents can fetch
+ * "External sources": the password managers a vault's agent sessions can fetch
  * credentials from. A side panel of the vault's page. Nothing is asked of
  * the API or the gateway before it opens, and every call it makes names
  * this vault.
@@ -81,7 +81,7 @@ export const SourcesSheet = ({
                   disabled={sources.isFetching}
                   onClick={() => void sources.refetch()}
                 >
-                  {sources.isFetching ? "Trying..." : "Try again"}
+                  {sources.isFetching ? "Trying…" : "Try again"}
                 </Button>
               </div>
             )

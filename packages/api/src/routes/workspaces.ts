@@ -17,7 +17,7 @@ import {
 import {
   withAudit,
   AUDIT_ACTIONS,
-  AUDIT_SERVICES,
+  AUDIT_RESOURCES,
   AUDIT_SOURCE,
 } from "../services/audit-service";
 
@@ -74,7 +74,7 @@ export const workspaceRoutes = () => {
         userId: authCtx.userId,
         userEmail: authCtx.userEmail,
         action: AUDIT_ACTIONS.CREATE,
-        service: AUDIT_SERVICES.WORKSPACE,
+        resource: AUDIT_RESOURCES.WORKSPACE,
         source: AUDIT_SOURCE.API,
         metadata: { name: p.name, organizationId: authCtx.organizationId },
       }),
@@ -106,7 +106,7 @@ export const workspaceRoutes = () => {
         userId: authCtx.userId,
         userEmail: authCtx.userEmail,
         action: AUDIT_ACTIONS.UPDATE,
-        service: AUDIT_SERVICES.WORKSPACE,
+        resource: AUDIT_RESOURCES.WORKSPACE,
         source: AUDIT_SOURCE.API,
         metadata: { name: p.name },
       }),
@@ -129,7 +129,7 @@ export const workspaceRoutes = () => {
         userId: authCtx.userId,
         userEmail: authCtx.userEmail,
         action: AUDIT_ACTIONS.DELETE,
-        service: AUDIT_SERVICES.WORKSPACE,
+        resource: AUDIT_RESOURCES.WORKSPACE,
         source: AUDIT_SOURCE.API,
         metadata: {
           workspaceId: targetId,

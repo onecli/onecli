@@ -80,7 +80,7 @@ export const OrgRulesPage = () => {
           <EmptyHeader>
             <EmptyTitle>No organization rules</EmptyTitle>
             <EmptyDescription>
-              Each item&apos;s permission decides on its own.
+              Each service&apos;s permission decides on its own.
             </EmptyDescription>
           </EmptyHeader>
           <EmptyContent>{newRule}</EmptyContent>

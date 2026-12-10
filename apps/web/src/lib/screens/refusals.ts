@@ -25,3 +25,10 @@ export const requestIdOf = (error: unknown): string | null =>
 export const retryUnlessRefused = (failures: number, error: unknown): boolean =>
   failures < 1 &&
   !(error instanceof V2ApiError && error.status >= 400 && error.status < 500);
+
+/**
+ * A later page's cursor that the API no longer takes (400): a dead link,
+ * not a failure. The list offers its first page, not Try again.
+ */
+export const isDeadCursor = (cursor: string | null, error: unknown): boolean =>
+  cursor !== null && error instanceof V2ApiError && error.status === 400;

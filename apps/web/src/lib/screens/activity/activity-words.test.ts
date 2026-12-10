@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  agentWords,
+  sessionWords,
   daysBounds,
   fromOf,
   providerWords,
@@ -83,12 +83,12 @@ describe("activity words", () => {
     ).toBe("POST api.x.com/v1/a");
   });
 
-  it("shortens ids, and names a removed agent by its short id", () => {
+  it("shortens ids, and names a removed session by its short id", () => {
     expect(shortId("abc")).toBe("abc");
     expect(shortId("abcdefghijk")).toBe("abcdefgh…");
-    expect(agentWords({ agentName: "Bot", agentId: "a1" })).toBe("Bot");
-    expect(agentWords({ agentName: null, agentId: "abcdefghijk" })).toBe(
-      "Removed agent abcdefgh…",
+    expect(sessionWords({ sessionName: "Bot", sessionId: "a1" })).toBe("Bot");
+    expect(sessionWords({ sessionName: null, sessionId: "abcdefghijk" })).toBe(
+      "Removed session abcdefgh…",
     );
   });
 
@@ -124,44 +124,50 @@ describe("activity words", () => {
 
 describe("activityHref", () => {
   const now = Date.parse("2026-11-26T12:00:00.000Z");
-  it("pins a relative span to now, so ?time= never shows all time", () => {
-    expect(activityHref("o1", { time: "day" }, now)).toBe(
-      "/o/o1/activity?time=day&from=2026-11-25T12%3A00%3A00.000Z",
+  it("opens the filter's vault, and pins a relative span to now, so ?time= never shows all time", () => {
+    expect(activityHref("o1", { vault: "v1", time: "day" }, now)).toBe(
+      "/o/o1/v/v1/activity?time=day&from=2026-11-25T12%3A00%3A00.000Z",
     );
   });
   it("links a range of days with both ends, and drops empty filters", () => {
     expect(
       activityHref("o1", {
-        vault: null,
-        agent: "a1",
+        vault: "v1",
+        session: "a1",
+        result: null,
         days: { first: "2026-11-26" },
       }),
     ).toBe(
-      "/o/o1/activity?agent=a1&time=range&from=2026-11-26T00%3A00%3A00.000Z&to=2026-11-26T23%3A59%3A59.999Z",
+      "/o/o1/v/v1/activity?session=a1&time=range&from=2026-11-26T00%3A00%3A00.000Z&to=2026-11-26T23%3A59%3A59.999Z",
     );
-    expect(activityHref("o1")).toBe("/o/o1/activity");
+    expect(activityHref("o1", { vault: "v1" })).toBe("/o/o1/v/v1/activity");
   });
-  it("narrows a vault's Activity tab the same way", () => {
+  it("is no link without a vault: Activity is a vault's page", () => {
+    expect(activityHref("o1")).toBeUndefined();
+    expect(activityHref("o1", { vault: null, session: "a1" })).toBeUndefined();
+    expect(activityHref("o1", { vault: "", time: "day" }, now)).toBeUndefined();
+  });
+  it("narrows a vault's Activity the same way", () => {
     expect(
       vaultActivityHref("o1", "v1", { days: { first: "2026-11-26" } }),
     ).toBe(
-      "/o/o1/v/v1?tab=activity&time=range&from=2026-11-26T00%3A00%3A00.000Z&to=2026-11-26T23%3A59%3A59.999Z",
+      "/o/o1/v/v1/activity?time=range&from=2026-11-26T00%3A00%3A00.000Z&to=2026-11-26T23%3A59%3A59.999Z",
     );
   });
 });
 
 describe("logHref", () => {
-  const current = new URLSearchParams("tab=activity&result=blocked&cursor=c2");
+  const current = new URLSearchParams("result=blocked&cursor=c2");
 
   it("keeps other params, and a filter change drops the cursor", () => {
-    expect(logHref("/o/o1/v/v1", current, { agent: "a 1" })).toBe(
-      "/o/o1/v/v1?tab=activity&result=blocked&agent=a+1",
+    expect(logHref("/o/o1/v/v1/activity", current, { session: "a 1" })).toBe(
+      "/o/o1/v/v1/activity?result=blocked&session=a+1",
     );
   });
 
   it("a page change keeps the filters", () => {
-    expect(logHref("/o/o1/v/v1", current, { cursor: "c3" })).toBe(
-      "/o/o1/v/v1?tab=activity&result=blocked&cursor=c3",
+    expect(logHref("/o/o1/v/v1/activity", current, { cursor: "c3" })).toBe(
+      "/o/o1/v/v1/activity?result=blocked&cursor=c3",
     );
   });
 

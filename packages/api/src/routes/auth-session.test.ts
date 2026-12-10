@@ -13,6 +13,17 @@ await vi.hoisted(async () => {
   installTestCapabilities(false);
 });
 
+const { PrismaClientKnownRequestError } = vi.hoisted(() => {
+  class HoistedPrismaError extends Error {
+    code: string;
+    constructor(message: string, code: string) {
+      super(message);
+      this.code = code;
+    }
+  }
+  return { PrismaClientKnownRequestError: HoistedPrismaError };
+});
+
 const state = vi.hoisted(() => ({
   session: null as SessionUser | null,
   dbUser: null as {
@@ -21,33 +32,57 @@ const state = vi.hoisted(() => ({
     externalAuthId: string;
     name?: string | null;
   } | null,
+  /**
+   * Rows the reads after the first one find, in order (a row another
+   * request wrote in between). Unset: every read finds `dbUser`.
+   */
+  laterReads: [] as ({
+    id: string;
+    email: string;
+    externalAuthId: string;
+    name?: string | null;
+  } | null)[],
+  /** Errors the next upserts throw, in order, before they write. */
+  upsertErrors: [] as Error[],
   upserts: [] as Record<string, unknown>[],
   defaultWorkspace: null as { id: string; organizationId: string } | null,
   bootstraps: 0,
   /** What the bootstrap answers: made a new organization, or found one. */
   bootstrapCreated: true,
+  /** The person joined an organization and has no vault in it. */
+  memberWithNoVault: false,
   /** Every step that touches identity, in the order it ran. */
   order: [] as string[],
 }));
 
 vi.mock("@onecli/db", () => ({
-  Prisma: { JsonNull: null },
+  Prisma: { JsonNull: null, PrismaClientKnownRequestError },
   db: {
+    // The read of the oldest vault shared with a person who made none:
+    // nothing is shared with anyone here.
+    workspace: { findFirst: async () => null },
     user: {
       findUnique: async () => {
+        const later = state.order.includes("findUnique");
         state.order.push("findUnique");
-        return state.dbUser
+        const row =
+          later && state.laterReads.length > 0
+            ? state.laterReads.shift()
+            : state.dbUser;
+        return row
           ? {
-              id: state.dbUser.id,
-              email: state.dbUser.email,
-              externalAuthId: state.dbUser.externalAuthId,
-              name: state.dbUser.name ?? null,
+              id: row.id,
+              email: row.email,
+              externalAuthId: row.externalAuthId,
+              name: row.name ?? null,
             }
           : null;
       },
       upsert: async (args: Record<string, unknown>) => {
         state.order.push("upsert");
         state.upserts.push(args);
+        const error = state.upsertErrors.shift();
+        if (error) throw error;
         return { id: "user-1", email: "guy@acme.com", name: "Guy" };
       },
     },
@@ -59,8 +94,19 @@ vi.mock("@onecli/db", () => ({
 // drive the bootstrap decision.
 vi.mock("../services/organization-service", () => ({
   findUserDefaultWorkspace: async () => state.defaultWorkspace,
+  findUserFirstOrganizationId: async () =>
+    state.memberWithNoVault
+      ? "joined-org"
+      : (state.defaultWorkspace?.organizationId ?? null),
   ensureUserOrganization: async () => {
     state.bootstraps += 1;
+    if (state.memberWithNoVault) {
+      return {
+        workspace: null,
+        organization: { id: "joined-org" },
+        created: false,
+      };
+    }
     return {
       workspace: { id: "boot-proj", organizationId: "boot-org" },
       organization: { id: "boot-org" },
@@ -75,6 +121,8 @@ vi.mock("../services/organization-service", () => ({
 vi.mock("../providers/access-check", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../providers/access-check")>()),
   canUseVault: async () => true,
+  // Nothing is shared with a person who has no vault of their own here.
+  roleOf: async () => "member",
 }));
 
 import {
@@ -94,10 +142,13 @@ const app = authSessionRoutes();
 beforeEach(() => {
   state.session = null;
   state.dbUser = null;
+  state.laterReads = [];
+  state.upsertErrors = [];
   state.upserts = [];
   state.defaultWorkspace = { id: "proj-1", organizationId: "org-1" };
   state.bootstraps = 0;
   state.bootstrapCreated = true;
+  state.memberWithNoVault = false;
   state.order = [];
 });
 
@@ -513,6 +564,26 @@ describe("GET /auth/session says when it made the person's own organization", ()
     expect("workspaceId" in body).toBe(false);
   });
 
+  it("a member who joined and has no vault gets no workspace, and reads as in an organization", async () => {
+    // Joining makes no vault. The bootstrap finds their organization and
+    // makes nothing, and the dashboard opens that organization.
+    initSessionHooks({ shouldBootstrapOrg: () => true });
+    knownPerson();
+    state.defaultWorkspace = null;
+    state.memberWithNoVault = true;
+    const body = await answer();
+    expect(state.bootstraps).toBe(1);
+    expect(body).toMatchObject({ id: "user-1", hasOrg: true });
+    expect("workspaceId" in body).toBe(false);
+    expect("organizationId" in body).toBe(false);
+  });
+
+  it("a person in no organization reads as in none", async () => {
+    initSessionHooks({ shouldBootstrapOrg: () => false });
+    newPerson();
+    expect((await answer()).hasOrg).toBe(false);
+  });
+
   it("is never false: a client reads its presence only", async () => {
     knownPerson();
     expect((await answer()).madeOwnOrganization).toBeUndefined();
@@ -595,5 +666,124 @@ describe("GET /auth/session sessionThrottle seam", () => {
     const res = await app.request("/");
     expect(res.status).toBe(200);
     expect(state.upserts).toHaveLength(1);
+  });
+});
+
+describe("GET /auth/session: a first sign-in from two tabs at once", () => {
+  const clash = () => new PrismaClientKnownRequestError("duplicate", "P2002");
+  /** The row the other tab made, found by the read after the clash. */
+  const otherTabsRow = {
+    id: "user-1",
+    email: "new@acme.com",
+    externalAuthId: "new-sub",
+    name: "New Person",
+  };
+
+  /** What the build's hooks are told, per call. */
+  const record = () => {
+    const seen = { isNewUser: [] as boolean[], created: 0, conflicts: 0 };
+    initSessionHooks({
+      shouldBootstrapOrg: (_request, { isNewUser }) => {
+        seen.isNewUser.push(isNewUser);
+        return isNewUser;
+      },
+      onUserCreated: () => {
+        seen.created += 1;
+      },
+      resolveIdentityConflict: () => {
+        seen.conflicts += 1;
+        return "reject";
+      },
+    });
+    return seen;
+  };
+
+  beforeEach(() => {
+    state.session = { id: "new-sub", email: "new@acme.com" };
+    state.dbUser = null;
+    state.defaultWorkspace = null;
+  });
+
+  it("the tab whose insert lost writes once more onto the other tab's row, and lands in the organization", async () => {
+    const seen = record();
+    state.laterReads = [otherTabsRow];
+    state.upsertErrors = [clash()];
+    // The other tab made the organization; this bootstrap finds it.
+    state.bootstrapCreated = false;
+
+    const res = await app.request("/");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.workspaceId).toBe("boot-proj");
+    expect("madeOwnOrganization" in body).toBe(false);
+    expect(state.order).toEqual([
+      "findUnique",
+      "upsert",
+      "findUnique",
+      "upsert",
+    ]);
+    // The second write is onto the row it found: the name the other tab
+    // saved is kept.
+    expect(
+      (state.upserts[1] as { update: Record<string, unknown> }).update,
+    ).not.toHaveProperty("name");
+    // Still a first sign-in, so it asks for the person's organization.
+    expect(seen.isNewUser).toEqual([true]);
+    expect(state.bootstraps).toBe(1);
+    // It did not make the row, so it announces nothing.
+    expect(seen.created).toBe(0);
+    // The other tab's row has this identity: nothing to decide.
+    expect(seen.conflicts).toBe(0);
+  });
+
+  it("the second write decides on the row it found: another identity's row is still refused", async () => {
+    const seen = record();
+    state.laterReads = [{ ...otherTabsRow, externalAuthId: "someone-else" }];
+    state.upsertErrors = [clash()];
+
+    const res = await app.request("/");
+    expect(res.status).toBe(409);
+    expect(seen.conflicts).toBe(1);
+    expect(state.upserts).toHaveLength(1);
+  });
+
+  it("a clash with no row under this email is not retried", async () => {
+    record();
+    state.laterReads = [null];
+    state.upsertErrors = [clash()];
+
+    const res = await app.request("/");
+    expect(res.status).toBe(500);
+    expect(state.order).toEqual(["findUnique", "upsert", "findUnique"]);
+  });
+
+  it("a clash on a row this request already read is not retried", async () => {
+    record();
+    state.dbUser = { ...otherTabsRow };
+    state.upsertErrors = [clash()];
+
+    const res = await app.request("/");
+    expect(res.status).toBe(500);
+    expect(state.order).toEqual(["findUnique", "upsert"]);
+  });
+
+  it("any other failure of the first write is not retried", async () => {
+    record();
+    state.laterReads = [otherTabsRow];
+    state.upsertErrors = [new Error("connection lost")];
+
+    const res = await app.request("/");
+    expect(res.status).toBe(500);
+    expect(state.order).toEqual(["findUnique", "upsert"]);
+  });
+
+  it("a second clash is not retried again", async () => {
+    record();
+    state.laterReads = [otherTabsRow, otherTabsRow];
+    state.upsertErrors = [clash(), clash()];
+
+    const res = await app.request("/");
+    expect(res.status).toBe(500);
+    expect(state.upserts).toHaveLength(2);
   });
 });

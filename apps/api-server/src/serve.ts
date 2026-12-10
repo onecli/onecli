@@ -10,8 +10,9 @@ import {
   resolveOriginsFromEnv,
 } from "@onecli/api/lib/public-origins";
 import { startIdempotencyCleanup } from "@onecli/api/lib/openapi/idempotency";
-import { startSignupCleanup } from "@onecli/api/services/agent-signup-service";
-import { startItemRetention } from "@onecli/api/services/item-retention-service";
+import { startSessionRequestCleanup } from "@onecli/api/services/agent-session-request-service";
+import { startAgentSessionRetention } from "@onecli/api/services/agent-session-retention-service";
+import { startServiceRetention } from "@onecli/api/services/service-retention-service";
 import { apiHooks, startJobs } from "@private/server";
 import { createServerApp } from "./app";
 import { logger } from "./logger";
@@ -53,10 +54,13 @@ export const serveApiServer = (): void => {
   startJobs();
   // Nightly: delete /v2 idempotency keys older than 24 hours.
   startIdempotencyCleanup();
-  // Daily: destroy vault items deleted more than 30 days ago.
-  startItemRetention();
-  // Hourly: delete agent sign-ups whose 15 minutes are over.
-  startSignupCleanup();
+  // Daily: destroy vault services deleted more than 30 days ago.
+  startServiceRetention();
+  // Hourly: delete agent session requests whose 15 minutes are over.
+  startSessionRequestCleanup();
+  // Daily: delete agent sessions that ended or ran out more than 30 days
+  // ago, and close access requests nobody answered in their 24 hours.
+  startAgentSessionRetention();
 
   // Must exceed a fronting load balancer's idle timeout (commonly 60–65s) or it
   // reuses connections Node has already closed → sporadic 502s.

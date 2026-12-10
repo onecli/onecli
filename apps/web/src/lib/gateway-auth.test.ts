@@ -37,18 +37,15 @@ describe("getGatewayFetchOptions", () => {
   // Without the header the gateway falls back to the user's default
   // workspace, so approvals in any other workspace would be invisible from
   // that workspace's own pages.
-  it("cookie build: names the active workspace from the /w/<id>/ URL", async () => {
-    vi.stubGlobal("window", {
-      location: { pathname: "/w/ws-1/agents/ag-1/connections" },
-    });
+  it("cookie build: names the vault the call is about", async () => {
     const getGatewayFetchOptions = await loadGetGatewayFetchOptions(false);
-    await expect(getGatewayFetchOptions()).resolves.toEqual({
-      headers: { "X-Workspace-Id": "ws-1" },
+    await expect(getGatewayFetchOptions("vlt-9")).resolves.toEqual({
+      headers: { "X-Workspace-Id": "vlt-9" },
       credentials: "include",
     });
   });
 
-  it("bearer build: sends the token and the workspace, never the cookie", async () => {
+  it("bearer build: sends the token and the vault, never the cookie", async () => {
     const getGatewayFetchOptions = await loadGetGatewayFetchOptions(true);
     await expect(getGatewayFetchOptions("vlt-9")).resolves.toEqual({
       headers: { Authorization: "Bearer id-token", "X-Workspace-Id": "vlt-9" },

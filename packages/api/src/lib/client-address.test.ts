@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 /**
- * The address the sign-up limit counts a caller under when the build gives
+ * The address the request limit counts a caller under when the build gives
  * no reader of its own: the connection's, and a listed proxy's
  * forwarded-for.
  *
@@ -52,6 +52,39 @@ describe("clientAddress, self-hosted", () => {
       setting: "ONECLI_TRUSTED_PROXIES",
     });
     expect(String(warn.mock.calls[0]?.[1])).toContain("ONECLI_TRUSTED_PROXIES");
+    warn.mockRestore();
+  });
+
+  it("with no address at all answers unknown, and says why once", async () => {
+    // A fresh copy of the module: the line is written once for a process.
+    vi.resetModules();
+    const { logger } = await import("./logger");
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const fresh = await import("./client-address");
+    const app = new Hono();
+    app.get("/", (c) => c.text(fresh.clientAddress(c)));
+    const calls: Record<string, string>[] = [
+      {},
+      { "x-forwarded-for": "203.0.113.9" },
+      {},
+    ];
+    for (const headers of calls) {
+      expect(await (await app.request("/", { headers })).text()).toBe(
+        "unknown",
+      );
+    }
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]?.[0]).toEqual({ header: PEER_ADDRESS_HEADER });
+    expect(String(warn.mock.calls[0]?.[1])).toContain("counted together");
+    // A caller with an address is not part of it.
+    expect(
+      await (
+        await app.request("/", {
+          headers: { [PEER_ADDRESS_HEADER]: "198.51.100.7" },
+        })
+      ).text(),
+    ).toBe("198.51.100.7");
+    expect(warn).toHaveBeenCalledTimes(1);
     warn.mockRestore();
   });
 

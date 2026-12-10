@@ -1,9 +1,9 @@
 //! The PostgreSQL front door: one accepted TCP connection, from its first
 //! byte to the end of its session.
 //!
-//! 1. [`client::accept`] brings the agent's connection into TLS and reads its
+//! 1. [`client::accept`] brings the session's connection into TLS and reads its
 //!    startup packet (or handles a cancel request).
-//! 2. The agent's token and the connection id it named are authorized
+//! 2. The session's token and the connection id it named are authorized
 //!    ([`dbproxy::login::authorize`]); the database it asked for must be the
 //!    connection's own.
 //! 3. The gateway logs in to the real server ([`server::connect`]) with the
@@ -101,12 +101,12 @@ impl FrontDoor {
                 return;
             }
         };
-        if let Err(error) = self.session(*started).await {
+        if let Err(error) = self.session(*started, client).await {
             debug!(peer = %client, %error, "database session ended with an error");
         }
     }
 
-    async fn session(&self, started: Started) -> anyhow::Result<()> {
+    async fn session(&self, started: Started, client: std::net::SocketAddr) -> anyhow::Result<()> {
         let Started {
             mut conn,
             connection_id,
@@ -116,6 +116,18 @@ impl FrontDoor {
             unrecognized_options,
             wants_newer_minor,
         } = started;
+        // The same count of refused credentials by address as the proxy's
+        // door, so guessing tokens here is no cheaper than there. A blocked
+        // address is refused before its token is asked for.
+        let throttle = &dbproxy::throttle::THROTTLE;
+        let now = std::time::Instant::now();
+        if let Some(secs) = throttle.blocked(client.ip(), now) {
+            throttle.refused(client.ip(), dbproxy::throttle::Refusal::Throttled, now);
+            let message = format!(
+                "too many refused OneCLI tokens from this address; wait {secs} seconds, then retry with your agent session's token as the password"
+            );
+            return refuse(&mut conn, "53300", &message).await;
+        }
         let login = tokio::time::timeout(LOGIN_TIMEOUT, async {
             let token = client::read_token(&mut conn).await?;
             let login = login::authorize(
@@ -132,9 +144,22 @@ impl FrontDoor {
         let login = match login {
             Ok(Ok(Ok(login))) => login,
             Ok(Ok(Err(error))) => {
+                // Every refused token is written down by its kind, as at the
+                // proxy's door. A stopped session's own token is one of
+                // them, and is never counted toward the address's block.
+                let refused = match &error {
+                    LoginError::InvalidToken(kind) => Some(*kind),
+                    LoginError::Stopped(_) => Some(dbproxy::throttle::Refusal::Stopped),
+                    LoginError::NotInSession { .. }
+                    | LoginError::BadTarget(_)
+                    | LoginError::Unavailable => None,
+                };
+                if let Some(kind) = refused {
+                    throttle.refused(client.ip(), kind, std::time::Instant::now());
+                }
                 let sqlstate = match error {
-                    LoginError::InvalidToken => "28P01",
-                    LoginError::NotGranted { .. } => "28000",
+                    LoginError::InvalidToken(_) => "28P01",
+                    LoginError::NotInSession { .. } | LoginError::Stopped(_) => "28000",
                     LoginError::BadTarget(_) | LoginError::Unavailable => "08004",
                 };
                 return refuse(&mut conn, sqlstate, &error.to_string()).await;
@@ -153,8 +178,17 @@ impl FrontDoor {
             let message = format!("OneCLI refused a startup parameter: {why}");
             return refuse(&mut conn, "42501", &message).await;
         }
-        let agent_id = login.proxy_ctx.agent_id.clone().unwrap_or_default();
-        let _slot = match self.slots.claim(&agent_id) {
+        // A login always names its agent session: the slots are counted by
+        // it, so it is never made up.
+        let Some(session_id) = login.proxy_ctx.session_id.clone() else {
+            return refuse(
+                &mut conn,
+                "28000",
+                "OneCLI found no agent session for this login",
+            )
+            .await;
+        };
+        let _slot = match self.slots.claim(&session_id) {
             Ok(slot) => slot,
             Err(full) => return refuse(&mut conn, "53300", &full.to_string()).await,
         };
@@ -163,10 +197,9 @@ impl FrontDoor {
             "onecli:{}",
             login
                 .proxy_ctx
-                .agent_identifier
+                .session_name
                 .as_deref()
-                .or(login.proxy_ctx.agent_name.as_deref())
-                .unwrap_or(&agent_id)
+                .unwrap_or(&session_id)
         );
         let mut upstream_parameters: Vec<(&str, &str)> = parameters
             .iter()
@@ -222,7 +255,7 @@ impl FrontDoor {
                 warn!(connection_id = %login.connection_id, %error, "could not record the role's superuser flag");
             }
         }
-        let Some(registration) = self.cancels.register(&login.target, cancel_key) else {
+        let Some(registration) = self.cancels.register(&login.target, cancel_key.clone()) else {
             return refuse(
                 &mut conn,
                 "08004",
@@ -252,7 +285,7 @@ impl FrontDoor {
         wire::write_frames(conn.stream(), &greeting).await?;
         info!(
             connection_id = %login.connection_id,
-            agent_id = %agent_id,
+            session_id = %session_id,
             superuser = powers.superuser,
             "database session started"
         );
@@ -265,11 +298,13 @@ impl FrontDoor {
                 cache: self.cache.as_ref(),
                 approvals: &self.approvals,
                 pool: &self.policy_engine.pool,
+                policy_engine: &self.policy_engine,
             },
             policy_engine: &self.policy_engine,
             parse_pool: &self.parse_pool,
             client: conn,
             server: upstream,
+            cancel_key,
         }
         .run()
         .await;

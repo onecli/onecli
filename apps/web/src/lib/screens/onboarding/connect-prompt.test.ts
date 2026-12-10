@@ -7,7 +7,9 @@ describe("the manager prompt", () => {
     expect(text).toBe(
       `Use curl to read ${AGENT_QUICKSTART_URL}, then follow it to set up OneCLI for me.`,
     );
-    expect(text).not.toMatch(/oc_connect_|oc_agent_|Bearer |api\.onecli\.sh/);
+    expect(text).not.toMatch(
+      /oc_agent_|oc_key_|oc_poll_|Bearer |api\.onecli\.sh/,
+    );
     expect(text).toBe(buildConnectPrompt("https://api.onecli.sh/"));
   });
   it("reads the page over https from the docs site", () => {

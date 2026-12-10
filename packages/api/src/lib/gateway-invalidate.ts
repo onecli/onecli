@@ -115,13 +115,3 @@ export const flushGatewayCache = async (scope: FlushScope): Promise<void> => {
     logger.warn(scope, "gateway cache flush skipped: it could not be sent");
   }
 };
-
-/**
- * A change to an agent's `access_profile_agents` row: made, moved to
- * another profile, or removed. The gateway caches each agent's connect
- * response, with its vault profile, under the vault's prefix, so flushing
- * the vault drops that agent's entries and its next request resolves the
- * new link. Resolves when the flush settled and never rejects.
- */
-export const onAgentProfileChanged = (vaultId: string): Promise<void> =>
-  flushGatewayCache({ workspaceId: vaultId });

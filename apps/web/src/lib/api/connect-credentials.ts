@@ -27,7 +27,7 @@ export const saveCredentials = async ({
   body,
 }: SaveCredentialsRequest): Promise<ConnectResponse> => {
   const scopeId =
-    scope.kind === "organization" ? scope.organizationId : scope.workspaceId;
+    scope.kind === "organization" ? scope.organizationId : scope.vaultId;
   if (
     (scope.kind === "organization" || scopeId !== undefined) &&
     !scopeId?.trim()
@@ -54,7 +54,7 @@ export const saveCredentials = async ({
         ...(scopeId?.trim()
           ? {
               headers: {
-                "X-Workspace-Id": scope.kind === "workspace" ? scopeId : "",
+                "X-Workspace-Id": scope.kind === "vault" ? scopeId : "",
                 "X-Organization-Id":
                   scope.kind === "organization" ? scopeId : "",
               },

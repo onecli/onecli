@@ -17,9 +17,11 @@ export const CIPHERTEXT_COLUMNS = {
   appConnection: { table: "app_connections", column: "credentials" },
   appConfig: { table: "app_configs", column: "credentials" },
   cliAuthSession: { table: "cli_auth_sessions", column: "key_ciphertext" },
-  // A key's earlier value. Sealed for its version row, so it never opens
-  // as the item's value, and the item's never opens as a version.
-  itemVersion: { table: "item_versions", column: "encrypted_value" },
+  // A key's earlier value. The table name is the one sealed inside every
+  // stored version (frozen, see above), not the live table. Sealed for its
+  // version row, so it never opens
+  // as the service's value, and the service's never opens as a version.
+  serviceVersion: { table: "item_versions", column: "encrypted_value" },
 } as const;
 
 export type CiphertextColumn = keyof typeof CIPHERTEXT_COLUMNS;

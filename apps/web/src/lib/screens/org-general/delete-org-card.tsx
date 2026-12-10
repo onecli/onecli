@@ -55,8 +55,8 @@ export const DeleteOrgCard = ({ orgId, name }: DeleteOrgCardProps) => {
           Delete organization
         </h2>
         <p className="text-muted-foreground text-sm">
-          Deletes {name}, its vaults and every item in them. Agents in it are
-          disconnected. This cannot be undone.
+          Deletes {name}, its vaults and every service in them. Its agent
+          sessions end. This cannot be undone.
         </p>
       </div>
       <Button
@@ -71,8 +71,8 @@ export const DeleteOrgCard = ({ orgId, name }: DeleteOrgCardProps) => {
           <AlertDialogHeader>
             <AlertDialogTitle>Delete {name}?</AlertDialogTitle>
             <AlertDialogDescription>
-              Its vaults and every item in them are deleted, and its agents are
-              disconnected. This cannot be undone.
+              Its vaults and every service in them are deleted, and its agent
+              sessions end. This cannot be undone.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <div className="grid gap-2">

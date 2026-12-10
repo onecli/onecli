@@ -1,18 +1,15 @@
 import { Hono } from "hono";
 import { getSelfUrl } from "../providers";
 import { markOnboardingCompleteByApiKey } from "../services/onboarding-service";
-import { IDENTIFIER_REGEX } from "../validations/agent";
 import { installConnectRoutes } from "./install-connect";
-import { deviceAuthBlock } from "./shell-fragments";
+import { cliSignInBlock, deviceAuthBlock } from "./shell-fragments";
 
 const API_KEY_PATTERN = /^oc_[a-f0-9]{64}$/;
 const URL_PATTERN = /^https?:\/\/[a-zA-Z0-9._-]+(:\d+)?(\/[a-zA-Z0-9._/-]*)?$/;
 
-// Coding-tool frameworks the script can suggest an alias for. Distinct from
-// the dashboard agent identity: `tool=` names the framework, `agent=` names
-// the agent (see the legacy note in the handler). Mirrors the CLI's
-// `supportedAgents` table (cmd/onecli/run.go) — keep in lockstep with
-// CODING_TOOLS in the web's lib/install-command.ts.
+// Coding-tool frameworks the script can suggest an alias for. `tool=` names
+// the framework. Mirrors the CLI's `supportedAgents` table
+// (internal/cli/run.go in onecli-cli). Nothing in the dashboard lists them.
 const VALID_TOOLS = [
   "claude-code",
   "cursor",
@@ -54,20 +51,10 @@ export const installRoutes = () => {
   app.get("/cli", async (c) => {
     const key = c.req.query("key") ?? null;
     const url = c.req.query("url") ?? null;
-    let tool = c.req.query("tool") ?? null;
-    let agent = c.req.query("agent") ?? null;
+    const tool = c.req.query("tool") ?? null;
 
-    // Legacy contract: before `tool=` existed, `agent=` carried the coding-tool
-    // framework id. New URLs always send `tool=`, so when it's absent and
-    // `agent=` names a known tool, treat it as the tool — old copied commands
-    // keep working forever. When `tool=` is present, `agent=` is always a
-    // dashboard agent identifier (even one that happens to spell a tool name).
     const knownTool = (id: string) =>
       VALID_TOOLS.includes(id) || LEGACY_TOOLS.includes(id);
-    if (!tool && agent && knownTool(agent)) {
-      tool = agent;
-      agent = null;
-    }
 
     if (key && !API_KEY_PATTERN.test(key)) {
       return c.json({ error: "Invalid API key format" }, 400);
@@ -78,17 +65,14 @@ export const installRoutes = () => {
     if (tool && !knownTool(tool)) {
       return c.json({ error: "Invalid tool identifier" }, 400);
     }
-    if (agent && !IDENTIFIER_REGEX.test(agent)) {
-      return c.json({ error: "Invalid agent identifier" }, 400);
-    }
 
     // Running the script = leaving onboarding. Mark it the instant the curl is
-    // fetched (not when the agent later connects), so any agent exits onboarding
+    // fetched (not when a session later starts), so anyone exits onboarding
     // mode even if the install script errors out partway.
     if (key) await markOnboardingCompleteByApiKey(key).catch(() => {});
 
     const onecliUrl = url ?? getSelfUrl();
-    const script = buildScript(key, onecliUrl, tool, agent);
+    const script = buildScript(key, onecliUrl, tool);
 
     return new Response(script, {
       headers: {
@@ -98,7 +82,8 @@ export const installRoutes = () => {
     });
   });
 
-  // GET /connect: the script that connects a place, as one agent, to a vault.
+  // GET /connect: the script that connects a place with the agent session
+  // token it already holds.
   app.route("/connect", installConnectRoutes());
 
   return app;
@@ -108,7 +93,6 @@ const buildScript = (
   apiKey: string | null,
   onecliUrl: string,
   tool: string | null,
-  agent: string | null,
 ): string => {
   const parts: string[] = [
     "#!/bin/sh",
@@ -132,39 +116,45 @@ const buildScript = (
     parts.push(...deviceAuthBlock(onecliUrl));
   }
 
-  if (agent) {
-    parts.push(`AGENT="${agent}"`);
-  }
-
   parts.push(
     "",
     "# ── Install OneCLI CLI ──",
     'echo "  Installing OneCLI CLI..."',
-    "curl -fsSL https://onecli.sh/cli/install 2>/dev/null | sh >/dev/null 2>&1",
+    "# `|| true`: a failed install is told below, in words, not by set -e.",
+    "curl -fsSL https://onecli.sh/cli/install 2>/dev/null | sh >/dev/null 2>&1 || true",
     'export PATH="$HOME/.local/bin:$PATH"',
     "",
-    "# ── Configure and authenticate CLI ──",
-    'onecli config set api-host "$ONECLI_API_HOST" >/dev/null 2>&1 || true',
-    'onecli auth login --api-key "$ONECLI_API_KEY" >/dev/null 2>&1 || true',
+    "# ── Configure the CLI and sign it in ──",
+    "# Nothing here is silent: a step that fails says so and the script ends",
+    "# with 1, so nobody is told the CLI is ready when it is not.",
+    "if ! command -v onecli >/dev/null 2>&1; then",
+    '  echo "  The OneCLI CLI was not installed."',
+    '  echo "  Install it yourself, then sign in:"',
+    '  echo ""',
+    '  echo "    curl -fsSL https://onecli.sh/cli/install | sh"',
+    '  echo "    onecli login"',
+    '  echo ""',
+    "  exit 1",
+    "fi",
+    'if ! onecli config set api-host "$ONECLI_API_HOST" >/dev/null 2>&1; then',
+    '  echo "  The OneCLI CLI is installed, but it did not take the API address."',
+    '  echo "  Set it yourself, then sign in:"',
+    '  echo ""',
+    '  echo "    onecli config set api-host $ONECLI_API_HOST"',
+    '  echo "    onecli login"',
+    '  echo ""',
+    "  exit 1",
+    "fi",
+    ...cliSignInBlock(),
+    'if [ "$ONECLI_SIGNED_IN" != "1" ]; then',
+    '  echo "  The OneCLI CLI is installed, but it could not sign in with this key."',
+    '  echo "  Sign in yourself:"',
+    '  echo ""',
+    '  echo "    onecli login"',
+    '  echo ""',
+    "  exit 1",
+    "fi",
   );
-
-  if (agent) {
-    parts.push(
-      "",
-      "# ── Pin this machine to the chosen agent ──",
-      "# Loud on failure: an older CLI has no `agent` config key, and a silent",
-      "# skip would leave this machine unpinned — which a workspace without a",
-      "# legacy default agent refuses at run time.",
-      'if onecli config set agent "$AGENT" >/dev/null 2>&1; then',
-      '  echo "  This machine is pinned to agent \\"$AGENT\\"."',
-      "else",
-      '  echo ""',
-      '  echo "  ⚠ This CLI version cannot pin an agent. Update it, or launch with:"',
-      '  echo ""',
-      '  echo "      onecli run --agent $AGENT -- <command>"',
-      "fi",
-    );
-  }
 
   parts.push(
     "",

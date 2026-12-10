@@ -83,7 +83,6 @@ const crossMatches = (
             path: synthesizePath(v.pathPattern),
             method: v.method ?? "GET",
             body: synthesizeBody(tool),
-            agentId: "a",
             hasInjections: true,
             isLlmHost: false,
           }).kind === "rule",

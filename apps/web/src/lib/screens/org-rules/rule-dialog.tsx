@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Ban, Check, Hand } from "lucide-react";
+import { Ban, Check, Hand, Lock } from "lucide-react";
 import { Button } from "@onecli/ui/components/button";
 import {
   Dialog,
@@ -25,11 +25,12 @@ import {
   ToggleGroup,
   ToggleGroupItem,
 } from "@onecli/ui/components/toggle-group";
-import { useCreateOrgRule, useRuleVaults } from "@/hooks/use-v2-org-rules";
+import { useCreateOrgRule } from "@/hooks/use-v2-org-rules";
 import { useVaultNames } from "@/hooks/use-v2-activity";
 import { newIdempotencyKey } from "@/lib/api/idempotency-key";
 import type { OrgRule, OrgRuleUpdate } from "@/lib/api/v2-org-rules";
 import { RequestIdLine } from "@/lib/components/request-id-line";
+import { useFeatureGate } from "@/lib/feature-gate";
 import { AppSelect } from "@/lib/policy-editor/_components/app-select";
 import { AppToolsPicker } from "@/lib/policy-editor/_components/app-tools-picker";
 import {
@@ -58,10 +59,13 @@ import { VaultPicker } from "./vault-picker";
 
 const DOES_ICON = { allow: Check, ask: Hand, never: Ban } as const;
 
+/** The plan feature a rule's limit needs. */
+const LIMIT_FEATURE = "policy.rate_limit";
+
 /** Under the choice: what it does, and that Allow never opens more. */
 export const DOES_NOTE: Record<Does, string> = {
   allow:
-    "Allow only carries a rate limit. It never opens what an item's permission blocks.",
+    "Allow only carries a rate limit. It never opens what a service's permission blocks.",
   ask: "A person approves each matching request first.",
   never: "Matching requests are refused.",
 };
@@ -83,6 +87,10 @@ export const RuleDialog = ({
   onSave,
 }: RuleDialogProps) => {
   const createRule = useCreateOrgRule();
+  const featureGate = useFeatureGate();
+  // On a plan without limits a rule's limit can be kept or turned off, but
+  // not set or changed: the server refuses any limit it is sent.
+  const limitLocked = featureGate.isLocked(LIMIT_FEATURE);
   const [form, setForm] = useState<RuleForm>(() =>
     rule ? formOf(rule) : EMPTY_FORM,
   );
@@ -99,9 +107,6 @@ export const RuleDialog = ({
   const vaultNames = new Map(
     (vaults.data ?? []).map(({ id, name }) => [id, name]),
   );
-  // What "Chosen vaults" offers: never the person's personal vault, which
-  // a rule cannot name.
-  const choices = useRuleVaults();
   const shown = tried ? problems : {};
   const sendError = createRule.isError
     ? ruleWriteProblem(createRule.error, "create")
@@ -122,7 +127,7 @@ export const RuleDialog = ({
     if (Object.keys(problems).length > 0 || createRule.isPending) return;
     if (rule) {
       onOpenChange(false);
-      onSave(rule, updateBody(form, checks));
+      onSave(rule, updateBody(form, checks, rule));
       return;
     }
     createRule
@@ -142,7 +147,7 @@ export const RuleDialog = ({
         <DialogHeader>
           <DialogTitle>{rule ? "Edit rule" : "New rule"}</DialogTitle>
           <DialogDescription>
-            It applies on top of each item&apos;s permission.
+            It applies on top of each service&apos;s permission.
           </DialogDescription>
         </DialogHeader>
         <form noValidate onSubmit={submit} className="flex flex-col gap-5">
@@ -264,10 +269,10 @@ export const RuleDialog = ({
                 </ToggleGroup>
                 {form.appliesTo === "chosen" ? (
                   <VaultPicker
-                    vaults={choices.data ?? []}
+                    vaults={vaults.data ?? []}
                     value={form.vaultIds}
-                    loading={choices.isPending}
-                    failed={choices.isError}
+                    loading={vaults.isPending}
+                    failed={vaults.isError}
                     invalid={Boolean(shown.vaults)}
                     onChange={(vaultIds) => set({ vaultIds })}
                   />
@@ -322,10 +327,38 @@ export const RuleDialog = ({
                 <Switch
                   id="rule-limit"
                   checked={form.limitOn}
-                  onCheckedChange={(limitOn) => set({ limitOn })}
+                  aria-describedby={limitLocked ? "rule-limit-lock" : undefined}
+                  onCheckedChange={(limitOn) => {
+                    if (limitOn && featureGate.guard(LIMIT_FEATURE)) return;
+                    set({ limitOn });
+                  }}
                 />
-                <Label htmlFor="rule-limit">Limit how often</Label>
+                <Label htmlFor="rule-limit" className="gap-1.5">
+                  Limit how often
+                  {limitLocked ? (
+                    <Lock
+                      className="text-muted-foreground size-3.5"
+                      aria-hidden="true"
+                    />
+                  ) : null}
+                </Label>
               </div>
+              {limitLocked ? (
+                <p className="text-muted-foreground text-sm">
+                  <span id="rule-limit-lock">
+                    {form.limitOn
+                      ? featureGate.words.limitKept
+                      : featureGate.words.limitLocked}
+                  </span>{" "}
+                  <button
+                    type="button"
+                    className="text-foreground focus-visible:ring-ring decoration-foreground/30 hover:decoration-foreground rounded-sm underline underline-offset-4 transition-colors outline-none focus-visible:ring-2"
+                    onClick={() => featureGate.guard(LIMIT_FEATURE)}
+                  >
+                    {featureGate.words.seeOptions}
+                  </button>
+                </p>
+              ) : null}
               {form.limitOn ? (
                 <>
                   <div className="flex items-center gap-2">
@@ -337,12 +370,14 @@ export const RuleDialog = ({
                       step={1}
                       aria-label="Requests"
                       aria-invalid={shown.limit ? true : undefined}
+                      disabled={limitLocked}
                       className="w-32"
                       value={form.limit}
                       onChange={(e) => set({ limit: e.target.value })}
                     />
                     <Select
                       value={form.window}
+                      disabled={limitLocked}
                       onValueChange={(value) => {
                         const window = WINDOWS.find((one) => one === value);
                         if (window) set({ window });
@@ -365,7 +400,7 @@ export const RuleDialog = ({
                   ) : null}
                   <p className="text-muted-foreground text-sm">
                     Over the limit, a request is refused and costs no credit.
-                    Counted for each agent.
+                    Counted for each agent session.
                   </p>
                 </>
               ) : null}

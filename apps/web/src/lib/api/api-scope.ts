@@ -1,14 +1,12 @@
-import { ORG_PATH_RE, WORKSPACE_PATH_RE } from "@/lib/navigation";
+import { ORG_PATH_RE } from "@/lib/navigation";
 
 /**
  * The organization a read or a write belongs to, as the page's address
- * names it (`/o/<id>`, `/org/<id>`), and the workspace of an old `/w/<id>`
- * page. Query keys carry it, and the API client sends it as
- * `X-Organization-Id` / `X-Workspace-Id`.
+ * names it (`/o/<id>`, `/org/<id>`). Query keys carry it, and the API
+ * client sends it as `X-Organization-Id`.
  */
 export interface ApiScope {
   readonly organizationId?: string;
-  readonly workspaceId?: string;
 }
 
 /** A page whose address names no organization (`/account`, sign-in). */
@@ -17,7 +15,6 @@ export const NO_SCOPE: ApiScope = {};
 /** The scope `pathname` names. Null (outside the app router): none. */
 export const apiScopeOf = (pathname: string | null): ApiScope => ({
   organizationId: pathname?.match(ORG_PATH_RE)?.[1],
-  workspaceId: pathname?.match(WORKSPACE_PATH_RE)?.[1],
 });
 
 let committed: ApiScope | null = null;

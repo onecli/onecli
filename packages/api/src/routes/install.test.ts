@@ -1,9 +1,15 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 
-// The install-script endpoint's param contract and script shape: the
-// `tool=` / `agent=` split, the legacy `agent=<framework>` mapping, and the
-// loud (never silent) agent-pin block. The script itself is asserted as text —
-// it IS the product here.
+// The install-script endpoint's param contract and script shape: `tool=`,
+// and that `agent=` is not read. The script itself is asserted as text: it IS the product here.
 
 const onboardingService = vi.hoisted(() => ({
   markOnboardingCompleteByApiKey: vi.fn(async () => {}),
@@ -19,6 +25,18 @@ vi.mock("../providers", () => ({
 }));
 
 const { installRoutes } = await import("./install");
+const { ONECLI_COMMANDS, onecliCommandsIn } =
+  await import("../testing/onecli-commands");
+const {
+  prepareServedScriptStandIns,
+  removeServedScriptStandIns,
+  runServedScript,
+} = await import("../testing/run-served-script");
+
+// The stand-in tools are written and first run here, once for the file: a
+// new executable's first run is slow on macOS (see run-served-script.ts).
+beforeAll(prepareServedScriptStandIns, 30_000);
+afterAll(removeServedScriptStandIns);
 
 const app = installRoutes();
 const KEY = `oc_${"a".repeat(64)}`;
@@ -55,12 +73,6 @@ describe("GET /cli — param contract", () => {
     expect(await res.json()).toEqual({ error: "Invalid tool identifier" });
   });
 
-  it("rejects a malformed agent identifier", async () => {
-    const res = await app.request(`/cli?key=${KEY}&tool=codex&agent=Bad_Name`);
-    expect(res.status).toBe(400);
-    expect(await res.json()).toEqual({ error: "Invalid agent identifier" });
-  });
-
   it("marks onboarding complete when a key is present", async () => {
     await fetchScript(`key=${KEY}`);
     expect(
@@ -77,51 +89,27 @@ describe("GET /cli — param contract", () => {
   });
 });
 
-describe("GET /cli — legacy agent=<framework> mapping", () => {
-  it("treats a bare legacy framework id as the tool", async () => {
-    const script = await fetchScript(`key=${KEY}&agent=claude-code`);
-    // Alias tip proves it was consumed as a tool…
-    expect(script).toContain('alias claude=\\"onecli run -- claude\\"');
-    // …and no agent pin is written.
-    expect(script).not.toContain("config set agent");
-  });
-
-  it("never resurrects the rejected default-agent config key", async () => {
-    const legacy = await fetchScript(`key=${KEY}&agent=claude-code`);
-    const modern = await fetchScript(`key=${KEY}&tool=codex&agent=writer-bot`);
-    expect(legacy).not.toContain("default-agent");
-    expect(modern).not.toContain("default-agent");
-  });
-
-  it("with tool= present, agent= is an identifier even when it spells a tool", async () => {
-    const script = await fetchScript(
+describe("GET /cli: agent= is not read", () => {
+  it("is not a tool, pins nothing and is never refused", async () => {
+    for (const query of [
+      `key=${KEY}&agent=claude-code`,
       `key=${KEY}&tool=cursor&agent=claude-code`,
+      `key=${KEY}&agent=writer-bot`,
+      `key=${KEY}&tool=codex&agent=Bad_Name`,
+    ]) {
+      const script = await fetchScript(query);
+      expect(script, query).not.toContain("AGENT=");
+      expect(script, query).not.toContain("config set agent");
+      expect(script, query).not.toContain("--agent");
+      expect(script, query).not.toContain("alias claude");
+    }
+    expect(await fetchScript(`key=${KEY}&agent=claude-code`)).toBe(
+      await fetchScript(`key=${KEY}`),
     );
-    expect(script).toContain('AGENT="claude-code"');
-    expect(script).toContain('onecli config set agent "$AGENT"');
   });
 });
 
 describe("GET /cli — script shape", () => {
-  it("pins the chosen agent loudly, with the old-CLI fallback", async () => {
-    const script = await fetchScript(`key=${KEY}&tool=codex&agent=writer-bot`);
-    expect(script).toContain('AGENT="writer-bot"');
-    expect(script).toContain('if onecli config set agent "$AGENT"');
-    expect(script).toContain("onecli run --agent $AGENT -- <command>");
-    expect(script).toContain("alias codex");
-  });
-
-  it("an identifier-only request pins but suggests no alias", async () => {
-    const script = await fetchScript(`key=${KEY}&agent=writer-bot`);
-    expect(script).toContain('onecli config set agent "$AGENT"');
-    expect(script).not.toContain("Add a shortcut");
-  });
-
-  it("no agent param → no pin block at all", async () => {
-    const script = await fetchScript(`key=${KEY}&tool=claude-code`);
-    expect(script).not.toContain("config set agent");
-  });
-
   it("supports every CLI-table tool", async () => {
     for (const [tool, alias] of [
       ["claude-code", "claude"],
@@ -149,9 +137,6 @@ describe("GET /cli — script shape", () => {
     // command must never start failing.
     const asTool = await fetchScript(`key=${KEY}&tool=github-copilot`);
     expect(asTool).toContain("alias copilot");
-    const asLegacyAgent = await fetchScript(`key=${KEY}&agent=github-copilot`);
-    expect(asLegacyAgent).toContain("alias copilot");
-    expect(asLegacyAgent).not.toContain("config set agent");
   });
 
   it("keeps the install-complete notification", async () => {
@@ -177,5 +162,64 @@ describe("GET /cli — script shape", () => {
         0,
       );
     }
+  });
+});
+
+// The script installs the LATEST CLI and then drives it. A command the CLI
+// does not have fails at a person's terminal with its output thrown away,
+// so the script is held against the CLI's own command list, and then run.
+describe("GET /cli: the script drives the CLI that is installed", () => {
+  it("names only commands the CLI has", async () => {
+    for (const query of [
+      `key=${KEY}`,
+      "tool=opencode",
+      `key=${KEY}&tool=openclaw`,
+    ]) {
+      const named = onecliCommandsIn(await fetchScript(query));
+      expect(named.filter((word) => !ONECLI_COMMANDS.includes(word))).toEqual(
+        [],
+      );
+      expect(named).toContain("login");
+      expect(named).toContain("config");
+    }
+  });
+
+  it("gives the key on stdin, never as an argument", async () => {
+    const script = await fetchScript(`key=${KEY}`);
+    expect(script).toContain(
+      `printf '%s' "$ONECLI_API_KEY" | onecli login --api-key - >/dev/null 2>&1`,
+    );
+    expect(script).not.toMatch(/--api-key\s+"?\$/);
+  });
+
+  it("signs the CLI in and only then says it is ready", async () => {
+    const run = runServedScript(await fetchScript(`key=${KEY}`));
+    expect(run.output).toContain("OneCLI CLI is ready!");
+    expect(run.code).toBe(0);
+    expect(run.cli).toEqual([
+      "onecli config set api-host https://api.test.example",
+      "onecli login --api-key -",
+      `stdin ${KEY}`,
+    ]);
+  });
+
+  it("says so and ends with 1 when the sign-in fails", async () => {
+    const run = runServedScript(await fetchScript(`key=${KEY}`), {
+      refuseLogin: true,
+    });
+    expect(run.output).toContain("it could not sign in with this key");
+    expect(run.output).toContain("onecli login");
+    expect(run.output).not.toContain("is ready");
+    expect(run.code).toBe(1);
+  });
+
+  it("says so and ends with 1 when the CLI was not installed", async () => {
+    const run = runServedScript(await fetchScript(`key=${KEY}`), {
+      cliInstalled: false,
+    });
+    expect(run.output).toContain("The OneCLI CLI was not installed.");
+    expect(run.output).not.toContain("is ready");
+    expect(run.code).toBe(1);
+    expect(run.cli).toEqual([]);
   });
 });

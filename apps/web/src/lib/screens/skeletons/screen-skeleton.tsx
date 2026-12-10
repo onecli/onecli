@@ -8,7 +8,7 @@ export interface ScreenSkeletonProps extends React.ComponentProps<"div"> {
 /**
  * The frame every page skeleton draws in: the page column's own gap, busy
  * for assistive tech, with one spoken line saying what is on its way. The
- * shapes inside are the page's (`TrailSkeleton`, `TabBarSkeleton`,
+ * shapes inside are the page's (`TrailSkeleton`,
  * `TableSkeleton`, real titles), so the page lands without a jump.
  */
 export const ScreenSkeleton = ({

@@ -3,7 +3,6 @@ import { db } from "@onecli/db";
 import type { Prisma } from "@onecli/db";
 import { getAppPermissionDefinition } from "../apps/app-permissions";
 import { ServiceError } from "./errors";
-import { VAULT_NOT_MOVED } from "./vault-agent-rule";
 import { POLICY_RULE_ORDER } from "../lib/policy-rule-order";
 import {
   PERMISSION_SOURCE,
@@ -14,22 +13,31 @@ import {
 import { getRuleActionGate } from "../providers";
 
 /**
- * What agents may do with an item, read from the `policy_rules` rows on
+ * What agents may do with a service, read from the `policy_rules` rows on
  * the vault's hidden access record.
  *
  * A permission is a published, enabled rule on the vault (`scope =
  * 'workspace'`), with `source = 'permission'`, one identity on the vault's
- * access record, and a target on the item. A target with no tools is the
- * item's own switch. A target that names tools sets those tools.
+ * access record, and a target on the service. A target with no tools is the
+ * service's own switch. A target that names tools sets those tools.
  *
  * Levels map onto today's columns: `allow` is allow, `ask` is allow with
  * `require_approval`, `never` is block.
  *
- * Before the vault data move almost no item has a permission row. Such
- * an item reads `null`, never the defaults: the gateway still runs
- * each agent's old grants until then, and a computed "allow" could show
- * allowed for a request it refuses.
+ * A service may have no permission row (a level cleared, or old data).
+ * Such a service reads `null`, never the defaults: the gateway gives it to
+ * no session until a person sets a level, and a computed "allow" would
+ * show allowed for a request it refuses.
  */
+
+/**
+ * Why a vault with no access record refuses agent sessions and
+ * permissions. Every vault is made with one, and the migration refuses a
+ * database that holds a vault without, so this is a guard: no caller
+ * should meet it.
+ */
+export const VAULT_HAS_NO_ACCESS_RECORD =
+  "This vault has no access record, so nothing can be allowed on it. Make a new vault and add your services there.";
 
 export { PERMISSION_SOURCE };
 
@@ -39,8 +47,8 @@ export type PermissionLevel = (typeof PERMISSION_LEVELS)[number];
 export const TOOL_CLASSES = ["read", "write"] as const;
 export type ToolClass = (typeof TOOL_CLASSES)[number];
 
-/** Which item a permission is read for. */
-export type PermissionItem =
+/** Which service a permission is read for. */
+export type PermissionService =
   | { table: "secret"; id: string }
   | { table: "connection"; id: string; provider: string };
 
@@ -62,18 +70,18 @@ export interface ToolPermission {
   /** What the tool does, from the catalog. Empty when the catalog has none. */
   description: string;
   class: ToolClass;
-  /** null: nothing set for this tool or its item yet. */
+  /** null: nothing set for this tool or its service yet. */
   level: PermissionLevel | null;
 }
 
-export interface ItemPermissions {
-  /** The item's own switch. null: not set on this vault yet. */
-  item: PermissionLevel | null;
+export interface ServicePermissions {
+  /** The service's own switch. null: not set on this vault yet. */
+  service: PermissionLevel | null;
   tools: ToolPermission[];
 }
 
 export interface PermissionSummary {
-  item: PermissionLevel | null;
+  service: PermissionLevel | null;
   allow: number;
   ask: number;
   never: number;
@@ -91,7 +99,7 @@ export const levelOfRule = (rule: {
 
 /**
  * An app's tools with their class, in catalog order. A tool listed under
- * both classes is a write, as the grants code treats it.
+ * both classes is a write.
  */
 export const toolClassesOf = (provider: string): Map<string, ToolClass> => {
   const classes = new Map<string, ToolClass>();
@@ -129,50 +137,50 @@ export const toolLabelsOf = (provider: string): Map<string, ToolLabel> => {
   return labels;
 };
 
-const targetsItem = (
+const targetsService = (
   target: PermissionRuleRow["targets"][number],
-  item: PermissionItem,
+  service: PermissionService,
 ): boolean =>
-  item.table === "secret"
-    ? target.kind === "secret" && target.secretId === item.id
-    : target.kind === "connection" && target.appConnectionId === item.id;
+  service.table === "secret"
+    ? target.kind === "secret" && target.secretId === service.id
+    : target.kind === "connection" && target.appConnectionId === service.id;
 
 /**
- * The tools some permission rule on the item names itself, as opposed to a
- * tool that only reads at the item's level. An approval card names a tool
+ * The tools some permission rule on the service names itself, as opposed to a
+ * tool that only reads at the service's level. An approval card names a tool
  * only when the rule that held the request lists it.
  */
 export const toolsWithOwnRow = (
-  item: PermissionItem,
+  service: PermissionService,
   rules: PermissionRuleRow[],
 ): Set<string> =>
   new Set(
     rules.flatMap((rule) =>
       rule.targets.flatMap((target) =>
-        targetsItem(target, item) ? target.appTools : [],
+        targetsService(target, service) ? target.appTools : [],
       ),
     ),
   );
 
 /**
- * One item's permissions from the vault's permission rules, given in
+ * One service's permissions from the vault's permission rules, given in
  * priority order (first match wins, as the gateway reads them).
  */
-export const itemPermissionsFrom = (
-  item: PermissionItem,
+export const servicePermissionsFrom = (
+  service: PermissionService,
   rules: PermissionRuleRow[],
-): ItemPermissions => {
-  let itemLevel: PermissionLevel | null = null;
-  let itemSet = false;
+): ServicePermissions => {
+  let serviceLevel: PermissionLevel | null = null;
+  let serviceSet = false;
   const toolLevels = new Map<string, PermissionLevel | null>();
   for (const rule of rules) {
     const level = levelOfRule(rule);
     for (const target of rule.targets) {
-      if (!targetsItem(target, item)) continue;
+      if (!targetsService(target, service)) continue;
       if (target.appTools.length === 0) {
-        if (!itemSet) {
-          itemSet = true;
-          itemLevel = level;
+        if (!serviceSet) {
+          serviceSet = true;
+          serviceLevel = level;
         }
         continue;
       }
@@ -181,17 +189,17 @@ export const itemPermissionsFrom = (
       }
     }
   }
-  if (item.table === "secret") return { item: itemLevel, tools: [] };
+  if (service.table === "secret") return { service: serviceLevel, tools: [] };
   // Tools come from the app's catalog. A rule on a tool the catalog no
   // longer lists has no class to show, so it is left out.
   const tools: ToolPermission[] = [];
-  const labels = toolLabelsOf(item.provider);
-  for (const [tool, cls] of toolClassesOf(item.provider)) {
-    // A tool's own row first, then the item's base (first match, as the
+  const labels = toolLabelsOf(service.provider);
+  for (const [tool, cls] of toolClassesOf(service.provider)) {
+    // A tool's own row first, then the service's base (first match, as the
     // gateway reads them). A never base with no tool rows is the switch
     // off: never on every tool. A never base WITH tool rows is "the tools
-    // not listed: never", the shape an old grant maps to.
-    const level = toolLevels.get(tool) ?? itemLevel ?? null;
+    // not listed: never".
+    const level = toolLevels.get(tool) ?? serviceLevel ?? null;
     const label = labels.get(tool) ?? { name: tool, description: "" };
     tools.push({
       tool,
@@ -201,13 +209,15 @@ export const itemPermissionsFrom = (
       level,
     });
   }
-  return { item: itemLevel, tools };
+  return { service: serviceLevel, tools };
 };
 
-/** The short form the vault's item list shows. */
-export const summarize = (permissions: ItemPermissions): PermissionSummary => {
+/** The short form the vault's service list shows. */
+export const summarize = (
+  permissions: ServicePermissions,
+): PermissionSummary => {
   const summary: PermissionSummary = {
-    item: permissions.item,
+    service: permissions.service,
     allow: 0,
     ask: 0,
     never: 0,
@@ -273,21 +283,21 @@ export const loadVaultPermissionRules = async (
 
 // ── Writes ───────────────────────────────────────────────────────────────────
 //
-// Every write goes the grants way: it replaces the item's DRAFT permission
-// rules under the vault's scope lock, then publishes the whole draft. So
-// there is one writer of published rows, and every other policy write in
+// Every write replaces the service's DRAFT permission rules under the
+// vault's scope lock, then publishes the whole draft. So there is one
+// writer of published rows, and every other policy write in
 // the vault carries the permission rules forward (`publishDraftInTx`
 // copies the profile identity and keeps them in the tail band).
 //
-// The gateway matches a profile identity to the agents on that profile, so
-// these rows enforce, never and ask included, for every agent on the vault.
-// An agent with no profile row has no access.
+// The gateway matches a profile identity to the agent sessions of that
+// profile's vault, so these rows enforce, never and ask included, for every
+// session on the vault.
 
 type Tx = Prisma.TransactionClient;
 
-/** The levels to write for one item: its switch and any tool that differs. */
+/** The levels to write for one service: its switch and any tool that differs. */
 export interface PermissionWrite {
-  item: PermissionLevel | null;
+  service: PermissionLevel | null;
   tools: { tool: string; level: PermissionLevel }[];
 }
 
@@ -298,29 +308,29 @@ const ruleColumns = (
     ? { action: "block", requireApproval: false }
     : { action: "allow", requireApproval: level === "ask" };
 
-const targetsItemWhere = (
-  item: PermissionItem,
+const targetsServiceWhere = (
+  service: PermissionService,
 ): Prisma.PolicyRuleV2WhereInput =>
-  item.table === "secret"
-    ? { targets: { some: { secretId: item.id } } }
-    : { targets: { some: { appConnectionId: item.id } } };
+  service.table === "secret"
+    ? { targets: { some: { secretId: service.id } } }
+    : { targets: { some: { appConnectionId: service.id } } };
 
 /**
- * Checks a permission write against the item: a key has no tools, and an
+ * Checks a permission write against the service: a key has no tools, and an
  * app's tools must be in its catalog. `UNPROCESSABLE` otherwise.
  */
 export const assertPermissionWrite = (
-  item: PermissionItem,
+  service: PermissionService,
   write: PermissionWrite,
 ): void => {
-  if (item.table === "secret" && write.tools.length > 0) {
+  if (service.table === "secret" && write.tools.length > 0) {
     throw new ServiceError(
       "UNPROCESSABLE",
-      "A key has no tools. Set the item's level only.",
+      "A key has no tools. Set the service's level only.",
     );
   }
-  if (item.table === "connection") {
-    const known = toolClassesOf(item.provider);
+  if (service.table === "connection") {
+    const known = toolClassesOf(service.provider);
     const unknown = write.tools.filter((t) => !known.has(t.tool));
     if (unknown.length > 0) {
       throw new ServiceError(
@@ -339,8 +349,8 @@ export const assertPermissionWrite = (
 };
 
 /**
- * The plan gate for a write that needs approval, as grants and policy rules
- * call it (`grants-service`, `policy-service` `gatedActions`). Run before
+ * The plan gate for a write that needs approval, as policy rules call it
+ * (`policy-service` `gatedActions`). Run before
  * the lock: it reads the plan.
  */
 export const assertLevelsAllowed = async (
@@ -348,7 +358,7 @@ export const assertLevelsAllowed = async (
   write: PermissionWrite,
 ): Promise<void> => {
   const asks =
-    write.item === "ask" || write.tools.some((t) => t.level === "ask");
+    write.service === "ask" || write.tools.some((t) => t.level === "ask");
   if (!asks) return;
   await getRuleActionGate().assertAllowed(
     { workspaceId: vaultId },
@@ -369,20 +379,20 @@ const vaultRecord = async (
   if (!link) {
     // Every vault is created with one. A missing one is a broken vault,
     // and writing a rule with no identity would match every agent.
-    throw new ServiceError("CONFLICT", VAULT_NOT_MOVED);
+    throw new ServiceError("CONFLICT", VAULT_HAS_NO_ACCESS_RECORD);
   }
   return link.profileId;
 };
 
 /**
- * Deletes the item's draft permission rules on one vault. Rows of other
- * sources (custom, grant) that target the item are left alone. Callers hold
+ * Deletes the service's draft permission rules on one vault. Rows of other
+ * sources (custom, for one) that target the service are left alone. Callers hold
  * the scope lock and publish after.
  */
-export const deleteItemPermissionsInTx = async (
+export const deleteServicePermissionsInTx = async (
   tx: Tx,
   vaultId: string,
-  item: PermissionItem,
+  service: PermissionService,
 ): Promise<void> => {
   await tx.policyRuleV2.deleteMany({
     where: {
@@ -390,23 +400,23 @@ export const deleteItemPermissionsInTx = async (
       workspaceId: vaultId,
       status: "draft",
       source: PERMISSION_SOURCE,
-      ...targetsItemWhere(item),
+      ...targetsServiceWhere(service),
     },
   });
 };
 
 /**
- * Writes the item's draft permission rules on one vault: the switch rule
+ * Writes the service's draft permission rules on one vault: the switch rule
  * (no tools) and one rule per tool level, appended after every rule there.
  * Tool rules go first, so a tool's own level wins over the switch
- * (first match). Never an agent identity: the one identity is the vault's
+ * (first match). The one identity is the vault's
  * access record. Callers hold the scope lock and publish after.
  */
-export const writeItemPermissionsInTx = async (
+export const writeServicePermissionsInTx = async (
   tx: Tx,
   organizationId: string,
   vaultId: string,
-  item: PermissionItem,
+  service: PermissionService,
   write: PermissionWrite,
   userId: string | null,
 ): Promise<void> => {
@@ -423,9 +433,9 @@ export const writeItemPermissionsInTx = async (
       level: t.level,
       tools: [t.tool],
     })),
-    ...(write.item === null
+    ...(write.service === null
       ? []
-      : [{ name: "Permission", level: write.item, tools: [] }]),
+      : [{ name: "Permission", level: write.service, tools: [] }]),
   ].map((row, i) => ({ ...row, id: randomUUID(), priority: first + i }));
   if (rows.length === 0) return;
   // Three inserts however many tools the app has: a large catalog is a
@@ -451,12 +461,12 @@ export const writeItemPermissionsInTx = async (
   });
   await tx.policyRuleTarget.createMany({
     data: rows.map((row) =>
-      item.table === "secret"
-        ? { ruleId: row.id, kind: "secret", secretId: item.id }
+      service.table === "secret"
+        ? { ruleId: row.id, kind: "secret", secretId: service.id }
         : {
             ruleId: row.id,
             kind: "connection",
-            appConnectionId: item.id,
+            appConnectionId: service.id,
             appTools: row.tools,
           },
     ),
@@ -464,7 +474,7 @@ export const writeItemPermissionsInTx = async (
 };
 
 /**
- * The limits of a vault's policy transaction. It writes an item's rows one
+ * The limits of a vault's policy transaction. It writes a service's rows one
  * by one and then publishes, which copies the vault's whole draft row by
  * row, so its time grows with the vault. Prisma's default of five seconds
  * is too short for it: a connect of an app with a large catalog, or into a
@@ -507,23 +517,23 @@ export const withVaultPolicyTx = <T>(
     : db.$transaction(run, VAULT_POLICY_TX_OPTIONS);
 };
 
-/** The default of a new key item: always allow. */
-export const KEY_DEFAULT: PermissionWrite = { item: "allow", tools: [] };
+/** The default of a new key service: always allow. */
+export const KEY_DEFAULT: PermissionWrite = { service: "allow", tools: [] };
 
 /**
  * The default of a newly connected app: everything is allowed. One "allow"
- * row per tool of the app's catalog (reads and writes alike), and the item's
+ * row per tool of the app's catalog (reads and writes alike), and the service's
  * own level at "allow" for any request no tool describes. An app with no
- * catalog has no tools to name, so it gets the item's level alone.
+ * catalog has no tools to name, so it gets the service's level alone.
  *
- * Every tool is named, not only left at the item's level, because the
+ * Every tool is named, not only left at the service's level, because the
  * gateway names a tool on an approval card only when the rule that held the
- * request lists it (`grant_tool_of`), and a user who later turns a tool to
+ * request lists it (`always_allow_tool_of`), and a user who later turns a tool to
  * "ask" gets a card that names it. It holds no "ask", so it never needs
  * leave from the plan gate.
  */
 export const appDefaultWrite = (provider: string): PermissionWrite => ({
-  item: "allow",
+  service: "allow",
   tools: [...toolClassesOf(provider)].map(([tool]) => ({
     tool,
     level: "allow" as const,
@@ -539,7 +549,7 @@ export interface VaultAppDefault {
 
 /**
  * The default to write when an app is connected in `vaultId`, or `null` for
- * a vault with no access record (an older one that is not moved yet):
+ * a vault with no access record (a broken one, see the guard above):
  * such a vault gets no permission rule and stays as it was. Run before the
  * transaction, like the reads a connect makes there.
  */
@@ -573,7 +583,7 @@ export const writeAppDefaultInTx = async (
 ): Promise<void> => {
   const base = { scope: "workspace" as const, workspaceId: vaultId };
   await lockScope(tx, base);
-  await writeItemPermissionsInTx(
+  await writeServicePermissionsInTx(
     tx,
     appDefault.organizationId,
     vaultId,

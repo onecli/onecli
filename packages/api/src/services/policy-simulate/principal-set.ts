@@ -19,10 +19,9 @@ export interface PrincipalSet {
   userIds: string[];
   groupIds: string[];
   /**
-   * The agent's vault profile, when the caller asks about one agent: see
-   * `principalsForAgent`. A profile identity matches only this id, and a
-   * rule naming an agent itself matches nobody. Absent for a view that
-   * names no agent.
+   * The vault's profile, when the caller asks how an agent session on the
+   * vault is matched: see `principalsForVault`. A profile identity matches
+   * only this id. Absent for a view that names no vault's sessions.
    */
   profileId?: string;
 }
@@ -98,63 +97,48 @@ export const resolvePrincipalSet = async (
  * A profile id no rule can name (profile ids are uuids): what an agent
  * reads as when it has no `access_profile_agents` row, or a broken one.
  * With it the agent matches no user or group either (see
- * `principalsForAgent`) and no profile rule, so it reads as having no
+ * `principalsForVault`) and no profile rule, so it reads as having no
  * access, as the gateway refuses it at connect.
  */
 export const NO_ACCESS_PROFILE = "";
 
 /**
- * The vault profile of each agent, as the gateway resolves it at connect:
- * the profile id when the agent's row is in the organization and its
- * profile is linked to the agent's own vault, and `NO_ACCESS_PROFILE` when
- * the row is broken. An agent with no row is absent: `principalsForAgent`
- * reads it as `NO_ACCESS_PROFILE` too. Fenced by organization and vault.
+ * The vault's access profile, as the gateway resolves it for an agent
+ * session on the vault: the profile id when the vault's link and its
+ * profile are both in the organization, and `NO_ACCESS_PROFILE` when the
+ * vault has no link or a broken one. Fenced by organization and vault.
  */
-export const agentProfilesOf = async (
+export const vaultProfileOf = async (
   workspaceId: string,
   organizationId: string,
-  agentIds: string[],
-): Promise<Map<string, string>> => {
-  if (agentIds.length === 0) return new Map();
-  const rows = await db.agentProfile.findMany({
-    where: { agentId: { in: agentIds }, agent: { workspaceId } },
+): Promise<string> => {
+  const link = await db.accessProfileVault.findFirst({
+    where: { vaultId: workspaceId },
     select: {
-      agentId: true,
       organizationId: true,
-      profile: {
-        select: {
-          id: true,
-          organizationId: true,
-          vault: { select: { vaultId: true, organizationId: true } },
-        },
-      },
+      vault: { select: { organizationId: true } },
+      profile: { select: { id: true, organizationId: true } },
     },
   });
-  return new Map(
-    rows.map((r) => {
-      const ok =
-        r.organizationId === organizationId &&
-        r.profile.organizationId === organizationId &&
-        r.profile.vault?.organizationId === organizationId &&
-        r.profile.vault.vaultId === workspaceId;
-      return [r.agentId, ok ? r.profile.id : NO_ACCESS_PROFILE];
-    }),
-  );
+  const ok =
+    link !== null &&
+    link.organizationId === organizationId &&
+    link.vault.organizationId === organizationId &&
+    link.profile.organizationId === organizationId;
+  return ok ? link.profile.id : NO_ACCESS_PROFILE;
 };
 
 /**
- * The principal set as one agent is matched: with its vault profile. The
- * only way the readers build one, so an agent with no profile row or a
- * broken one reads the same in each: no users, no groups and a profile
- * nothing names, as the gateway refuses the agent at connect.
+ * The principal set as an agent session on the vault is matched: with the
+ * vault's profile. The only way the readers build one, so a vault with no
+ * profile or a broken one reads the same in each: no users, no groups and
+ * a profile nothing names, as the gateway refuses its sessions.
  */
-export const principalsForAgent = (
+export const principalsForVault = (
   principals: PrincipalSet,
-  profiles: Map<string, string>,
-  agentId: string,
+  profileId: string,
 ): PrincipalSet => {
-  const profileId = profiles.get(agentId);
-  if (profileId === undefined || profileId === NO_ACCESS_PROFILE) {
+  if (profileId === NO_ACCESS_PROFILE) {
     return { userIds: [], groupIds: [], profileId: NO_ACCESS_PROFILE };
   }
   return { ...principals, profileId };
@@ -163,8 +147,8 @@ export const principalsForAgent = (
 /**
  * Never outside the vault, the twin of the gateway's connect: an agent
  * draws only from its vault's own secrets and connections and the
- * organization's items shared with the vault. True for every agent's set
- * from `principalsForAgent`. False only for a view that names no agent.
+ * organization's services shared with the vault. True for every set from
+ * `principalsForVault`. False only for a view that names no vault's sessions.
  */
 export const vaultOnly = (principals: PrincipalSet): boolean =>
   principals.profileId !== undefined;
@@ -173,8 +157,8 @@ export const vaultOnly = (principals: PrincipalSet): boolean =>
  * The credential pool an agent may draw from, as a `where` that fits both
  * the secrets and the connections tables (both carry `workspaceId`,
  * `organizationId` and `scope`): the vault's own rows and, of the
- * organization's, only `linkedIds`, the items of this table shared with
- * the vault (the item link hook's answer). The gateway's fence keeps the
+ * organization's, only `linkedIds`, the services of this table shared with
+ * the vault (the service link hook's answer). The gateway's fence keeps the
  * same rows. Required, so no caller forgets to ask; an empty list adds
  * nothing.
  */

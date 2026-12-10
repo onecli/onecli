@@ -9,10 +9,10 @@
 //!
 //! When the gateway cannot decide, it refuses. A resolution-time load error
 //! refuses the CONNECT (it never reaches here), a rule row that fails to parse
-//! is a load error, and a request with no organization, workspace or agent id
+//! is a load error, and a request with no organization, workspace or session id
 //! blocks. An empty rule set means "no rules published" and decides `Allow`:
-//! the vault's item permissions are enforced before these rules, so no rule
-//! never means every item open.
+//! the vault's service permissions are enforced before these rules, so no rule
+//! never means every service open.
 
 use anyhow::Context;
 use sqlx::PgPool;
@@ -29,7 +29,7 @@ use inject::secret_inject::find_secret_hosts;
 use policy::{check_rate_limit, ConditionBody, MatchedRule, PolicyDecision};
 
 use super::assemble::assemble_v2;
-use super::evaluate::{evaluate_outcome, grant_tool_of, Outcome};
+use super::evaluate::{always_allow_tool_of, evaluate_outcome, Outcome};
 use super::secret_reads::secret_read;
 use super::types::{Action, NewRule, PolicyRequest, RateWindow, Scope};
 
@@ -60,7 +60,7 @@ pub fn needs_body_buffer(v2: &PolicyV2Rules, policy_host: &str, path: &str) -> b
     v2.org
         .iter()
         .chain(v2.workspace.iter())
-        .filter(|r| r.source != "equipment")
+        .filter(|r| !r.is_injection_only())
         .any(|r| {
             let has_conditions = r
                 .conditions
@@ -78,8 +78,8 @@ pub fn needs_body_buffer(v2: &PolicyV2Rules, policy_host: &str, path: &str) -> b
                             .is_some_and(|p| common::util::host_matches(host, p))
                 }
                 "app" | "connection" => {
-                    // The provider is direct on `kind=app` targets; a grant
-                    // stack's `kind=connection` target carries only the
+                    // The provider is direct on `kind=app` targets; a
+                    // `kind=connection` target carries only the
                     // connection id - resolve it through the loaded provider map
                     // (the same lookup `assemble_v2` uses). Unresolvable → no
                     // buffer, matching the target's own fail-closed inertness.
@@ -120,13 +120,13 @@ pub fn needs_body_buffer(v2: &PolicyV2Rules, policy_host: &str, path: &str) -> b
 /// resolution time — cached with `ConnectResponse`, off the per-request hot path.
 /// Resolution is all-or-nothing: any failed sub-query PROPAGATES, so the caller
 /// refuses the CONNECT rather than caching a policy-free state (which would both
-/// allow every request and leave a selective agent with no credentials) for the
+/// allow every request and leave a selective session with no credentials) for the
 /// ~60s cache cycle. A partially-resolved policy is never enforced.
 ///
 /// When some loaded rule targets a directory identity (user/group), the
 /// workspace's principal set is resolved here too (one extra query, cached with
 /// the rules) so the engine can match it DB-free per request; the common
-/// agent-only case skips it.
+/// profile-only case skips it.
 pub async fn load_connect_v2(
     pool: &PgPool,
     org_id: &str,
@@ -143,11 +143,11 @@ pub async fn load_connect_v2(
     // CONNECT is refused, never enforced on a partly read policy.
     super::assemble::check_rows(&org)?;
     super::assemble::check_rows(&workspace)?;
-    // Resolve the agent's principal set ONLY when a loaded rule targets a
-    // non-agent identity — the common agent-only case skips the query, keeping
+    // Resolve the workspace's principal set ONLY when a loaded rule targets a
+    // directory identity: the common profile-only case skips the query, keeping
     // connection resolution light.
     let identity = context::hooks::identity();
-    let principals = if has_non_agent_identity(&org, &workspace, identity.resolves_groups()) {
+    let principals = if has_directory_identity(&org, &workspace, identity.resolves_groups()) {
         // Rules naming a user always resolve the users the workspace names
         // directly. A build whose identity hook resolves more (groups, and
         // the users they bring in) answers instead; without one, group-bound
@@ -197,11 +197,11 @@ pub async fn load_connect_v2(
 
 /// Whether any loaded rule carries a directory identity the deployment can
 /// actually match — the signal that the principal set must be resolved.
-/// Agent-only and "any" (empty-identity) rules never need it. Group
+/// Profile and "any" (empty-identity) rules never need it. Group
 /// identities count only when `groups` (the identity hook resolves them), so
 /// without it a rule set whose only directory arm is groups skips the
 /// principal query entirely.
-fn has_non_agent_identity(
+fn has_directory_identity(
     org: &[PolicyRuleV2Row],
     workspace: &[PolicyRuleV2Row],
     groups: bool,
@@ -222,7 +222,7 @@ fn has_non_agent_identity(
 fn has_secret_target(org: &[PolicyRuleV2Row], workspace: &[PolicyRuleV2Row]) -> bool {
     org.iter()
         .chain(workspace.iter())
-        .filter(|r| r.source != "equipment")
+        .filter(|r| !r.is_injection_only())
         .any(|r| r.targets.0.iter().any(|t| t.kind == "secret"))
 }
 
@@ -234,7 +234,7 @@ fn has_secret_target(org: &[PolicyRuleV2Row], workspace: &[PolicyRuleV2Row]) -> 
 fn has_connection_target(org: &[PolicyRuleV2Row], workspace: &[PolicyRuleV2Row]) -> bool {
     org.iter()
         .chain(workspace.iter())
-        .filter(|r| r.source != "equipment")
+        .filter(|r| !r.is_injection_only())
         .any(|r| r.targets.0.iter().any(|t| t.kind == "connection"))
 }
 
@@ -244,7 +244,6 @@ async fn decision_for_rule(
     rule: &NewRule,
     org_id: &str,
     workspace_id: &str,
-    agent_id: &str,
     cache: &dyn CacheStore,
 ) -> PolicyDecision {
     if rule.action == Action::Block {
@@ -270,7 +269,6 @@ async fn decision_for_rule(
             &rule.name,
             limit,
             window_secs,
-            agent_id,
             cache,
         )
         .await
@@ -310,7 +308,9 @@ pub async fn evaluate(
     // scoped, and a request the gateway cannot decide is refused. A load error
     // never reaches here (it refuses the CONNECT), so an empty `v2` means no
     // rules are published, which `evaluate_outcome` decides `Allow`.
-    let Some((org_id, workspace_id, agent_id)) = full_identity(proxy_ctx) else {
+    // The session id is required and not used: a rate counter is the
+    // vault's, shared by its sessions.
+    let Some((org_id, workspace_id, _)) = full_identity(proxy_ctx) else {
         return (PolicyDecision::BlockedByDefaultPolicy, None);
     };
     let (rules, request) = policy_input(
@@ -331,9 +331,9 @@ pub async fn evaluate(
             Scope::Organization => "organization".to_string(),
             Scope::Workspace => "workspace".to_string(),
         },
-        // The grant tool a held request's card can flip to allowed: resolved
+        // The tool a held request's card can flip to allowed: resolved
         // here, where the winning rule and the request are both in hand.
-        grant_tool: grant_tool_of(rule, &request, body),
+        always_allow_tool: always_allow_tool_of(rule, &request, body),
     };
     let returns_secret = secret_read(host, path, has_injections).is_some();
     let held_for_secret = || {
@@ -352,7 +352,7 @@ pub async fn evaluate(
         }
         Outcome::Allow if returns_secret => held_for_secret(),
         Outcome::Rule(rule) => (
-            decision_for_rule(rule, org_id, workspace_id, agent_id, cache).await,
+            decision_for_rule(rule, org_id, workspace_id, cache).await,
             Some(matched_of(rule)),
         ),
         Outcome::DenyDefault(default_rule) => (
@@ -478,7 +478,7 @@ pub fn preview(
             Scope::Organization => "organization".to_string(),
             Scope::Workspace => "workspace".to_string(),
         },
-        grant_tool: grant_tool_of(rule, &request, ConditionBody::None),
+        always_allow_tool: always_allow_tool_of(rule, &request, ConditionBody::None),
     };
     let returns_secret = secret_read(host, path, has_injections).is_some();
     let held_for_secret = || {
@@ -531,20 +531,20 @@ fn preview_of_rule(rule: &NewRule) -> PreviewDecision {
     PreviewDecision::Allow
 }
 
-/// The organization, workspace and agent ids a decision is scoped by, or
+/// The organization, workspace and session ids a decision is scoped by, or
 /// `None` after one warn line naming each missing part (names only, no ids
 /// or tokens). Shared by [`evaluate`] and [`would_allow`], which both refuse.
 fn full_identity(proxy_ctx: &ProxyContext) -> Option<(&str, &str, &str)> {
     let org = proxy_ctx.organization_id.as_deref();
     let workspace = proxy_ctx.workspace_id.as_deref();
-    let agent = proxy_ctx.agent_id.as_deref();
-    if let (Some(o), Some(w), Some(a)) = (org, workspace, agent) {
-        return Some((o, w, a));
+    let session = proxy_ctx.session_id.as_deref();
+    if let (Some(o), Some(w), Some(s)) = (org, workspace, session) {
+        return Some((o, w, s));
     }
     let missing: Vec<&str> = [
         ("organization", org.is_none()),
         ("workspace", workspace.is_none()),
-        ("agent", agent.is_none()),
+        ("session", session.is_none()),
     ]
     .into_iter()
     .filter_map(|(name, absent)| absent.then_some(name))
@@ -620,24 +620,18 @@ mod entitlement_tests {
     // query entirely; USER identities keep it.
     #[test]
     fn principal_query_signal_follows_group_resolution() {
-        let agent_only = [row(
-            json!([{ "agentId": "a1", "userId": null, "groupId": null }]),
-        )];
-        let user = [row(
-            json!([{ "agentId": null, "userId": "u1", "groupId": null }]),
-        )];
-        let group = [row(
-            json!([{ "agentId": null, "userId": null, "groupId": "g1" }]),
-        )];
+        let no_directory = [row(json!([{ "userId": null, "groupId": null }]))];
+        let user = [row(json!([{ "userId": "u1", "groupId": null }]))];
+        let group = [row(json!([{ "userId": null, "groupId": "g1" }]))];
 
         for groups in [true, false] {
-            assert!(!has_non_agent_identity(&agent_only, &[], groups));
-            assert!(has_non_agent_identity(&user, &[], groups));
-            assert!(has_non_agent_identity(&[], &user, groups));
+            assert!(!has_directory_identity(&no_directory, &[], groups));
+            assert!(has_directory_identity(&user, &[], groups));
+            assert!(has_directory_identity(&[], &user, groups));
         }
-        assert!(has_non_agent_identity(&group, &[], true));
-        assert!(!has_non_agent_identity(&group, &[], false));
-        assert!(!has_non_agent_identity(&[], &group, false));
+        assert!(has_directory_identity(&group, &[], true));
+        assert!(!has_directory_identity(&group, &[], false));
+        assert!(!has_directory_identity(&[], &group, false));
     }
 }
 
@@ -655,7 +649,7 @@ mod body_buffer_tests {
             id: "r1".to_string(),
             logical_id: "lr1".to_string(),
             name: "rule".to_string(),
-            source: "grant".to_string(),
+            source: "permission".to_string(),
             priority: 1,
             is_default: false,
             action: "allow".to_string(),
@@ -691,7 +685,7 @@ mod body_buffer_tests {
     }
 
     // The buffer must arm for every rule shape that needs the body: a body
-    // condition, a graphql-discriminated `app` target, and a grant stack's
+    // condition, a graphql-discriminated `app` target, and a permission stack's
     // `connection` target (provider resolved via the loaded map) - and must
     // NOT arm for non-graphql tools, unresolvable connections, or (#999)
     // requests on hosts none of the body-needing rules could match, keeping
@@ -786,7 +780,7 @@ mod body_buffer_tests {
             "/graphql"
         ));
 
-        // A grant stack's `connection` target resolves its provider through
+        // A permission stack's `connection` target resolves its provider through
         // the loaded map (the shape `setConnectionGrant` writes).
         let mut conn = target("connection");
         conn.app_connection_id = Some("conn-1".to_string());
@@ -888,11 +882,9 @@ mod would_allow_tests {
         ProxyContext {
             workspace_id: Some("w1".into()),
             organization_id: Some("o1".into()),
-            agent_id: Some("a1".into()),
-            agent_name: None,
-            agent_identifier: None,
-            agent_token: "aoc_t".into(),
-            vault_id: None,
+            session_id: Some("s1".into()),
+            session_name: None,
+            session_token: "not-a-onecli-token".into(),
         }
     }
 
@@ -916,7 +908,6 @@ mod would_allow_tests {
             require_approval,
             conditions: None,
             identities: Json(vec![PolicyIdentityRow {
-                agent_id: None,
                 user_id: None,
                 group_id: None,
                 profile_id: Some("p1".into()),
@@ -975,7 +966,7 @@ mod would_allow_tests {
     #[test]
     fn a_context_without_identity_never_reads() {
         let mut c = ctx();
-        c.agent_id = None;
+        c.session_id = None;
         let v2 = PolicyV2Rules {
             workspace: vec![network_rule("allow", "allow", false, None, false)],
             ..Default::default()
@@ -1007,15 +998,13 @@ mod secret_read_floor_tests {
         ProxyContext {
             workspace_id: Some("w1".into()),
             organization_id: Some("o1".into()),
-            agent_id: Some("a1".into()),
-            agent_name: None,
-            agent_identifier: None,
-            agent_token: "aoc_t".into(),
-            vault_id: None,
+            session_id: Some("s1".into()),
+            session_name: None,
+            session_token: "not-a-onecli-token".into(),
         }
     }
 
-    /// One rule for the agent on every GitHub API path.
+    /// One rule for the session on every GitHub API path.
     fn rule(action: &str, require_approval: bool, rate_limit: Option<i32>) -> PolicyRuleV2Row {
         PolicyRuleV2Row {
             id: "r1".into(),
@@ -1030,7 +1019,6 @@ mod secret_read_floor_tests {
             require_approval,
             conditions: None,
             identities: Json(vec![PolicyIdentityRow {
-                agent_id: None,
                 user_id: None,
                 group_id: None,
                 profile_id: Some("p1".into()),
@@ -1159,12 +1147,12 @@ mod secret_read_floor_tests {
         no_org.organization_id = None;
         let mut no_workspace = ctx();
         no_workspace.workspace_id = None;
-        let mut no_agent = ctx();
-        no_agent.agent_id = None;
+        let mut no_session = ctx();
+        no_session.session_id = None;
         vec![
             ("organization", no_org),
             ("workspace", no_workspace),
-            ("agent", no_agent),
+            ("session", no_session),
         ]
     }
 

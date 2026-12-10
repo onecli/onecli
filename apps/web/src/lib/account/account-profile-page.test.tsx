@@ -3,7 +3,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Me } from "@/lib/api/me";
 
-/** `/account` on the 3.0 screens: a plain header, no banner or mascot, and
+/** `/account`: a plain header, no banner or mascot, and
  *  every fact from `GET /v2/me`. */
 
 const header = vi.hoisted(() => ({ props: [] as Record<string, unknown>[] }));

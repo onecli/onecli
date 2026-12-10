@@ -68,7 +68,7 @@ const LEVEL_WORDS: Record<PermissionLevel, string> = {
 export interface WhatAgentsMayDoProps {
   vault: string;
   groups?: ToolGroup[];
-  /** Agents may use the item at all. Off dims every row. */
+  /** Agents may use the service at all. Off dims every row. */
   enabled?: boolean;
   /** Start with a change made, to show the Save and Cancel footer. */
   dirty?: boolean;
@@ -79,8 +79,8 @@ export interface WhatAgentsMayDoProps {
 }
 
 /**
- * What agents may do with one item. The switch for the whole
- * item, one group menu and the rows per group, a tool search, the note
+ * What agents may do with one service. The switch for the whole
+ * service, one group menu and the rows per group, a tool search, the note
  * naming the vault, and Save and Cancel once something changed.
  */
 export const WhatAgentsMayDo = ({
@@ -121,11 +121,11 @@ export const WhatAgentsMayDo = ({
         <div className="min-w-0 flex-1">
           <h3 className="text-sm font-medium">What agents may do</h3>
           <p className="text-muted-foreground text-xs">
-            Applies to every agent connected to {vault}, on its next request.
+            Applies to every agent session on {vault}, on its next request.
           </p>
         </div>
         <Label className="text-muted-foreground gap-2 text-xs font-normal">
-          Agents may use this item
+          Agent sessions may use this service
           <Switch
             checked={enabled}
             disabled={readOnly || loading}

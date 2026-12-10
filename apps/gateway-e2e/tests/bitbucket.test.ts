@@ -30,7 +30,7 @@ const withRecorder = async (
   ) => Promise<void>,
 ): Promise<void> => {
   await cx.seed({
-    grantAll: true,
+    permitAll: true,
     appConnections: [
       {
         provider: "bitbucket",
@@ -54,7 +54,7 @@ const withRecorder = async (
           await throughProxy(gw.origin, {
             url,
             method,
-            token: cx.ids.agentToken,
+            token: cx.ids.sessionToken,
             timeoutMs: 30_000,
           })
         ).status,

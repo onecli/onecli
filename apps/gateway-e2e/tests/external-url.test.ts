@@ -26,7 +26,7 @@ describe("ONECLI_EXTERNAL_URL in agent-facing links", () => {
 
       const res = await throughProxy(gw.origin, {
         url: upstream.url("/v1/models"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
 
       expect(res.status).toBe(401);

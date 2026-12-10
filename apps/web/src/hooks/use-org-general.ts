@@ -26,10 +26,9 @@ import { orgHomePath, vaultPath } from "@/lib/navigation";
 
 /**
  * Makes an organization you own (`POST /v2/organizations`), makes it your
- * default, and answers where to go: its first vault's Agents tab, where the
- * first agent is made. Addressed by the ids the API returned, so the move
- * is one navigation (not the old `/w/` address, which looks the vault up
- * before it forwards). A refusal (the cap, a taken name) is the caller's to
+ * default, and answers where to go: its first vault's Agent sessions, where
+ * the first session is started. Addressed by the ids the API returned, so
+ * the move is one navigation. A refusal (the cap, a taken name) is the caller's to
  * show.
  */
 export const useCreateOrg = () => {
@@ -40,7 +39,7 @@ export const useCreateOrg = () => {
       const made = await createOrg(name);
       writeDefaultOrgCookie(made.organization.id);
       return {
-        redirectTo: vaultPath(made.organization.id, made.vaultId, "agents"),
+        redirectTo: vaultPath(made.organization.id, made.vaultId, "sessions"),
       };
     },
     onSuccess: async () => {

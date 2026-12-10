@@ -127,13 +127,13 @@ const pendingRow = z.object({
    * null for an organization rule (never named to every member) or when no
    * rule matched (the Default Rule held it). */
   ruleId: z.string().nullish().catch(undefined),
-  /** The connection grant's catalog tool the request hit, when a grant row
+  /** The app service's catalog tool the request hit, when a permission row
    * that asks for it is what held the request: what Always allow flips. */
-  grantTool: z
-    .object({ connectionId: z.string(), toolId: z.string() })
+  alwaysAllowTool: z
+    .object({ serviceId: z.string(), toolId: z.string() })
     .nullish()
     .catch(undefined),
-  agent: z
+  session: z
     .object({ id: z.string(), name: z.string().catch("") })
     .partial()
     .nullish(),
@@ -167,8 +167,17 @@ const pendingResponse = z.object({
   requests: z.array(z.unknown()),
 });
 
+/** The gateway refused the named person on the named vault. */
+export class GatewayRefusedPersonError extends Error {
+  constructor() {
+    super("gateway refused the person for this vault");
+    this.name = "GatewayRefusedPersonError";
+  }
+}
+
 /**
  * The vault's held approvals RIGHT NOW (the door has no idle long-poll).
+ * A person the gateway refuses is `GatewayRefusedPersonError`.
  */
 export const listPendingApprovalsAtGateway = async (
   input: ApprovalActor & { signal?: AbortSignal },
@@ -181,6 +190,8 @@ export const listPendingApprovalsAtGateway = async (
     `/internal/approvals/pending?${query.toString()}`,
     { method: "GET", ...(input.signal ? { signal: input.signal } : {}) },
   );
+  // The gateway's own check of the named person on the named vault.
+  if (response.status === 403) throw new GatewayRefusedPersonError();
   if (!response.ok) {
     throw new Error(`gateway pending list answered HTTP ${response.status}`);
   }

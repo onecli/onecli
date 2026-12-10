@@ -1,86 +1,74 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  agentConnectReturn,
   cliAuthReturn,
   isReturnPage,
   isSignInReturn,
   parkReturn,
   POST_AUTH_RETURN_KEY,
   takeParkedReturn,
+  vaultLinkReturn,
 } from "./post-auth-return";
 
 const q = (s: string) => new URLSearchParams(s);
 
 afterEach(() => localStorage.clear());
 
-describe("agentConnectReturn", () => {
-  it("keeps an agent's connect link, rebuilt", () => {
-    const back = agentConnectReturn(
-      "/w/copcsrsijyrrnlim/connections",
-      q(
-        "connect=resend&source=agent&agent_name=trilili&agent_id=fcbc14ce-ea05&x=1",
-      ),
+describe("vaultLinkReturn", () => {
+  it("keeps a vault's short link, rebuilt from what it asks for", () => {
+    const back = vaultLinkReturn(
+      "/v/copcsrsijyrrnlim",
+      q("add=resend&source=agent&session_name=trilili&x=1"),
     );
-    expect(back).toBe(
-      "/w/copcsrsijyrrnlim/connections?connect=resend&agent_id=fcbc14ce-ea05&agent_name=trilili",
-    );
+    expect(back).toBe("/v/copcsrsijyrrnlim?add=resend");
     expect(isReturnPage(back!)).toBe(true);
     expect(isSignInReturn(back!)).toBe(true);
   });
 
-  it("takes `onecli request`'s sorted query", () => {
-    expect(
-      agentConnectReturn(
-        "/w/glgoxzjqgjnfvalp/connections",
-        q(
-          "agent_id=14f267ce-bb45&agent_name=local-test-agent&connect=gmail&source=agent",
-        ),
-      ),
-    ).toBe(
-      "/w/glgoxzjqgjnfvalp/connections?connect=gmail&agent_id=14f267ce-bb45&agent_name=local-test-agent",
+  it.each([
+    ["add=github&org_access=acme", "?add=github&org_access=acme"],
+    ["add=api.example.com", "?add=api.example.com"],
+    ["session=ag-1", "?session=ag-1"],
+    ["service=sv-1", "?service=sv-1"],
+    ["reconnect=sv-1", "?reconnect=sv-1"],
+    ["request=rq-1", "?request=rq-1"],
+    ["", ""],
+    // An unknown query is dropped: the link is the vault's alone.
+    ["code=secret", ""],
+    ["add=//evil.example", ""],
+  ])("%s is parked as %s", (query, kept) => {
+    const back = vaultLinkReturn("/v/v1", q(query));
+    expect(back).toBe(`/v/v1${kept}`);
+    expect(isReturnPage(back!)).toBe(true);
+  });
+
+  // Every vault made before the 16-letter ids has a UUID.
+  it("keeps a link to an older vault", () => {
+    const back = vaultLinkReturn(
+      "/v/3f2a9c1e-7b4d-4e8a-9c0f-1a2b3c4d5e6f",
+      q("add=gmail"),
     );
+    expect(back).toBe("/v/3f2a9c1e-7b4d-4e8a-9c0f-1a2b3c4d5e6f?add=gmail");
+    expect(isReturnPage(back!)).toBe(true);
   });
 
-  // Every vault made before the 16-letter ids has a UUID, and an agent may
-  // be named anything up to 64 characters.
-  it("keeps a link to an older vault, for any agent name", () => {
-    for (const name of ["O'Brien (laptop)!", "a*b~c", "café bot", "x&y=z"]) {
-      const back = agentConnectReturn(
-        "/w/3f2a9c1e-7b4d-4e8a-9c0f-1a2b3c4d5e6f/connections",
-        q(`connect=gmail&agent_id=ag-1&agent_name=${encodeURIComponent(name)}`),
-      );
-      expect(back, name).not.toBeNull();
-      expect(isReturnPage(back!), name).toBe(true);
-      expect(new URL(back!, "https://x").searchParams.get("agent_name")).toBe(
-        name,
-      );
-    }
-  });
-
-  it("refuses anything else", () => {
-    expect(agentConnectReturn("/w/v1/connections", q(""))).toBeNull();
-    expect(agentConnectReturn("/w/v1/agents", q("connect=resend"))).toBeNull();
-    expect(
-      agentConnectReturn("/w/v1/connections", q("connect=//evil.example")),
-    ).toBeNull();
-    expect(
-      agentConnectReturn("//evil/w/v1/connections", q("connect=resend")),
-    ).toBeNull();
-    expect(
-      agentConnectReturn("/w/V1/connections", q("connect=resend")),
-    ).toBeNull();
+  it("refuses any other page", () => {
+    expect(vaultLinkReturn("/v/v1/services", q("add=resend"))).toBeNull();
+    expect(vaultLinkReturn("//evil/v/v1", q("add=resend"))).toBeNull();
+    expect(vaultLinkReturn("/v/V1", q("add=resend"))).toBeNull();
+    expect(vaultLinkReturn("/v/", q("add=resend"))).toBeNull();
   });
 
   it("is never fooled by a stored value of another shape", () => {
     for (const value of [
-      "/w/v1/connections?connect=resend&code=secret",
-      "/w/v1/connections?code=secret&connect=resend",
-      "/w/v1/connections?agent_id=a&connect=resend",
-      "/w/v1/connections?connect=resend?x",
-      "/w/v1/connections?connect=resend#frag",
-      "https://evil.example/w/v1/connections?connect=a",
-      "/w/v1/connections",
+      "/v/v1?add=resend&code=secret",
+      "/v/v1?code=secret&add=resend",
+      "/v/v1?code=secret",
+      "/v/v1?add=resend?x",
+      "/v/v1?add=resend#frag",
+      "/v/v1?",
+      "https://evil.example/v/v1?add=a",
+      "/o/o1/v/v1/services?add=resend",
     ]) {
       expect(isReturnPage(value), value).toBe(false);
     }
@@ -88,26 +76,19 @@ describe("agentConnectReturn", () => {
 });
 
 describe("parkReturn", () => {
-  it("parks an agent's connect link with its query, taken back once", () => {
-    parkReturn(
-      "/w/v1/connections",
-      q("connect=gmail&source=agent&agent_id=ag-1&agent_name=bot"),
-    );
-    expect(localStorage.getItem(POST_AUTH_RETURN_KEY)).toBe(
-      "/w/v1/connections?connect=gmail&agent_id=ag-1&agent_name=bot",
-    );
-    expect(takeParkedReturn()).toBe(
-      "/w/v1/connections?connect=gmail&agent_id=ag-1&agent_name=bot",
-    );
+  it("parks a vault's short link with its query, taken back once", () => {
+    parkReturn("/v/v1", q("add=gmail&source=agent&session_name=bot"));
+    expect(localStorage.getItem(POST_AUTH_RETURN_KEY)).toBe("/v/v1?add=gmail");
+    expect(takeParkedReturn()).toBe("/v/v1?add=gmail");
     expect(takeParkedReturn()).toBeNull();
   });
 
   it("parks a return page by its path alone, and nothing else", () => {
-    parkReturn("/connect-agent", q("code=secret"));
-    expect(localStorage.getItem(POST_AUTH_RETURN_KEY)).toBe("/connect-agent");
+    parkReturn("/start-session", q("code=secret"));
+    expect(localStorage.getItem(POST_AUTH_RETURN_KEY)).toBe("/start-session");
     localStorage.clear();
-    parkReturn("/o/o1/vaults", q("connect=gmail"));
-    parkReturn("/w/v1/agents", q("connect=gmail"));
+    parkReturn("/o/o1/vaults", q("add=gmail"));
+    parkReturn("/o/o1/v/v1/sessions", q("connect=gmail"));
     expect(localStorage.getItem(POST_AUTH_RETURN_KEY)).toBeNull();
   });
 });

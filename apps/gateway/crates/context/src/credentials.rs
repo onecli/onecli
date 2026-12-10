@@ -5,9 +5,9 @@
 //!
 //! | prefix        | family                  | accepted by the gateway        |
 //! |---------------|-------------------------|--------------------------------|
-//! | `oc_agent_`   | an agent's credential   | the proxy only                 |
-//! | `oc_connect_` | a vault's connect token | nowhere                        |
+//! | `oc_agent_`   | an agent session's token | the proxy only               |
 //! | `oc_key_`     | a person's managing key | nowhere                        |
+//! | `oc_auth_`    | an identity's auth key  | nowhere                        |
 //! | `oc_org_`     | an old organization key | the browser routes             |
 //! | `oc_`         | an old workspace key    | the browser routes             |
 //!
@@ -32,22 +32,23 @@ pub const PEPPER_MIN_LENGTH: usize = 32;
 
 const TOKEN_ID_LENGTH: usize = 12;
 const SECRET_LENGTH: usize = 43;
-const AGENT_PREFIX: &str = "oc_agent_";
+const SESSION_TOKEN_PREFIX: &str = "oc_agent_";
 
 /// What a token is, from its prefix alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
-    /// `oc_agent_`: an agent's credential.
-    Agent,
-    /// `oc_connect_`: a vault's connect token.
-    Connect,
+    /// `oc_agent_`: an agent session's token.
+    Session,
     /// `oc_key_`: a person's managing key.
     Key,
+    /// `oc_auth_`: an identity's auth key. It starts agent sessions at the
+    /// API and is never looked up here, so it has no parser and no hash.
+    AuthKey,
     /// `oc_org_`: an old organization key.
     OldOrgKey,
     /// `oc_`: an old workspace key.
     OldWorkspaceKey,
-    /// None of the above. Old agent tokens (`aoc_`, `oat_`) land here and
+    /// None of the above. A token of no known prefix lands here and
     /// are refused like any other unknown token.
     Unknown,
 }
@@ -57,12 +58,12 @@ impl Family {
     /// first: every `oc_agent_` token also starts with `oc_`.
     #[must_use]
     pub fn of(token: &str) -> Self {
-        if token.starts_with(AGENT_PREFIX) {
-            Self::Agent
-        } else if token.starts_with("oc_connect_") {
-            Self::Connect
+        if token.starts_with(SESSION_TOKEN_PREFIX) {
+            Self::Session
         } else if token.starts_with("oc_key_") {
             Self::Key
+        } else if token.starts_with("oc_auth_") {
+            Self::AuthKey
         } else if token.starts_with("oc_org_") {
             Self::OldOrgKey
         } else if token.starts_with("oc_") {
@@ -76,9 +77,9 @@ impl Family {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Agent => "agent_credential",
-            Self::Connect => "connect_token",
+            Self::Session => "session_token",
             Self::Key => "managing_key",
+            Self::AuthKey => "auth_key",
             Self::OldOrgKey => "old_org_key",
             Self::OldWorkspaceKey => "old_workspace_key",
             Self::Unknown => "unknown",
@@ -90,8 +91,8 @@ impl Family {
 /// `oc_agent_<12 of a-z2-7>_<43 of 0-9A-Za-z>`. `None` for any other shape:
 /// such a token is refused without a lookup.
 #[must_use]
-pub fn agent_token_id(token: &str) -> Option<&str> {
-    let rest = token.strip_prefix(AGENT_PREFIX)?;
+pub fn session_token_id(token: &str) -> Option<&str> {
+    let rest = token.strip_prefix(SESSION_TOKEN_PREFIX)?;
     let (id, secret) = rest.split_once('_')?;
     let id_ok = id.len() == TOKEN_ID_LENGTH
         && id
@@ -116,13 +117,6 @@ pub fn is_old_key_shape(token: &str) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
-}
-
-/// Where a connect response is cached for an agent that proved itself with
-/// an `oc_agent_` credential: by the credential's id, never by the token.
-#[must_use]
-pub fn credential_cache_segment(token_id: &str) -> String {
-    format!("cred.{token_id}")
 }
 
 /// Milliseconds since the epoch, by this process's clock.
@@ -304,12 +298,20 @@ impl CredentialHasher {
 mod tests {
     use super::*;
 
+    /// A token of no family OneCLI makes.
+    const NOT_A_ONECLI_TOKEN: &str = "not-a-onecli-token";
+
     const SOURCE: &str = "pepper-vector-source-0123456789abcdefghijklmnopq";
     const OTHER: &str = "another-pepper-source-0123456789abcdefghijklmnop";
-    /// A well-formed agent credential for these tests, built here from its
+    /// A well-formed session token for these tests, built here from its
     /// parts so the file holds no whole token. Not a real one.
-    static AGENT: std::sync::LazyLock<String> =
-        std::sync::LazyLock::new(|| format!("{AGENT_PREFIX}{}_{}", "z".repeat(12), "0".repeat(43)));
+    static SESSION_TOKEN: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "{SESSION_TOKEN_PREFIX}{}_{}",
+            "z".repeat(12),
+            "0".repeat(43)
+        )
+    });
 
     /// A text field of the vectors file: a string, or an array of parts
     /// joined in order (so a long token can be split across lines).
@@ -353,7 +355,7 @@ mod tests {
         let vectors = vectors();
         assert_eq!(text(&vectors["label"]), PEPPER_LABEL);
         let cases = vectors["cases"].as_array().expect("cases");
-        assert!(cases.len() >= 15, "the vectors file lost cases");
+        assert_eq!(cases.len(), 12, "the vectors file changed its cases");
         let mut kinds = std::collections::BTreeSet::new();
         let mut sources = std::collections::BTreeSet::new();
         let mut usable = 0;
@@ -385,10 +387,10 @@ mod tests {
             kinds.insert(text(&case["kind"]));
             sources.insert(source);
         }
-        assert!(usable >= 10, "too few cases went through the hasher");
+        assert_eq!(usable, 8, "cases that went through the hasher");
         assert_eq!(
             kinds.into_iter().collect::<Vec<_>>(),
-            ["agent", "connect", "key", "legacy"]
+            ["agentSession", "key", "legacy"]
         );
         assert_eq!(sources.len(), 3);
     }
@@ -396,22 +398,18 @@ mod tests {
     #[test]
     fn names_each_family_from_its_prefix() {
         for (token, family) in [
-            ("oc_agent_x", Family::Agent),
-            ("oc_connect_x", Family::Connect),
+            ("oc_agent_x", Family::Session),
             ("oc_key_x", Family::Key),
+            ("oc_auth_x", Family::AuthKey),
+            ("oc_auth_", Family::AuthKey),
             ("oc_org_x", Family::OldOrgKey),
             ("oc_x", Family::OldWorkspaceKey),
             ("oc_", Family::OldWorkspaceKey),
-            // Old agent tokens are no family of their own any more.
-            ("aoc_x", Family::Unknown),
-            ("oat_x", Family::Unknown),
+            (NOT_A_ONECLI_TOKEN, Family::Unknown),
             // Exact, not fuzzy.
             ("OC_AGENT_x", Family::Unknown),
             ("oc-agent-x", Family::Unknown),
             (" oc_agent_x", Family::Unknown),
-            ("Aoc_x", Family::Unknown),
-            ("OAT_x", Family::Unknown),
-            ("oat", Family::Unknown),
             ("", Family::Unknown),
             ("null", Family::Unknown),
         ] {
@@ -421,17 +419,17 @@ mod tests {
         // is then looked up as one, and only in the old keys' own table.
         assert_eq!(Family::of("oc_agent"), Family::OldWorkspaceKey);
         assert_eq!(Family::of("oc_keys_x"), Family::OldWorkspaceKey);
+        assert_eq!(Family::of("oc_auth"), Family::OldWorkspaceKey);
     }
 
     #[test]
-    fn reads_the_id_of_an_exact_agent_credential_only() {
-        assert_eq!(agent_token_id(&AGENT), Some("zzzzzzzzzzzz"));
+    fn reads_the_id_of_an_exact_session_token_only() {
+        assert_eq!(session_token_id(&SESSION_TOKEN), Some("zzzzzzzzzzzz"));
         let secret = "0".repeat(43);
         for bad in [
             // Another family with the same body.
             format!("oc_key_zzzzzzzzzzzz_{secret}"),
-            format!("oc_connect_zzzzzzzzzzzz_{secret}"),
-            format!("aoc_zzzzzzzzzzzz_{secret}"),
+            format!("{NOT_A_ONECLI_TOKEN}_zzzzzzzzzzzz_{secret}"),
             // The id: wrong length, wrong alphabet.
             format!("oc_agent_zzzzzzzzzzz_{secret}"),
             format!("oc_agent_zzzzzzzzzzzzz_{secret}"),
@@ -447,7 +445,7 @@ mod tests {
             "oc_agent_".to_string(),
             String::new(),
         ] {
-            assert_eq!(agent_token_id(&bad), None, "{bad:?}");
+            assert_eq!(session_token_id(&bad), None, "{bad:?}");
         }
     }
 
@@ -461,7 +459,7 @@ mod tests {
             format!("oc_{}", "ab".repeat(31)),
             format!("oc_{hex}0"),
             format!("oc_key_{hex}"),
-            format!("aoc_{hex}"),
+            format!("{NOT_A_ONECLI_TOKEN}_{hex}"),
             "oc_e2e_test".to_string(),
             String::new(),
         ] {
@@ -480,7 +478,7 @@ mod tests {
     #[test]
     fn no_usable_pepper_hashes_and_matches_nothing() {
         let good = CredentialHasher::new(SOURCE, "")
-            .hash(&AGENT)
+            .hash(&SESSION_TOKEN)
             .expect("a hash");
         for (current, old) in [
             ("", ""),
@@ -493,9 +491,9 @@ mod tests {
         ] {
             let hasher = CredentialHasher::new(current, old);
             assert!(!hasher.can_hash(), "{current:?} / {old:?}");
-            assert_eq!(hasher.hash(&AGENT), None);
-            assert!(hasher.hash_candidates(&AGENT).is_empty());
-            assert_eq!(hasher.matches(&AGENT, &good), None);
+            assert_eq!(hasher.hash(&SESSION_TOKEN), None);
+            assert!(hasher.hash_candidates(&SESSION_TOKEN).is_empty());
+            assert_eq!(hasher.matches(&SESSION_TOKEN, &good), None);
         }
         assert!(!CredentialHasher::disabled().can_hash());
         // 32 characters is enough.
@@ -505,19 +503,25 @@ mod tests {
     #[test]
     fn an_earlier_pepper_matches_only_while_it_is_listed() {
         let under_old = CredentialHasher::new(OTHER, "")
-            .hash(&AGENT)
+            .hash(&SESSION_TOKEN)
             .expect("a hash");
         let rotated = CredentialHasher::new(SOURCE, OTHER);
-        assert_eq!(rotated.matches(&AGENT, &under_old), Some(PepperMatch::Old));
         assert_eq!(
-            rotated.matches(&AGENT, &rotated.hash(&AGENT).expect("a hash")),
+            rotated.matches(&SESSION_TOKEN, &under_old),
+            Some(PepperMatch::Old)
+        );
+        assert_eq!(
+            rotated.matches(
+                &SESSION_TOKEN,
+                &rotated.hash(&SESSION_TOKEN).expect("a hash")
+            ),
             Some(PepperMatch::Current)
         );
-        assert_eq!(rotated.hash_candidates(&AGENT).len(), 2);
-        assert_eq!(rotated.hash_candidates(&AGENT)[1], under_old);
+        assert_eq!(rotated.hash_candidates(&SESSION_TOKEN).len(), 2);
+        assert_eq!(rotated.hash_candidates(&SESSION_TOKEN)[1], under_old);
         // Dropped from the list: the same stored hash no longer matches.
         assert_eq!(
-            CredentialHasher::new(SOURCE, "").matches(&AGENT, &under_old),
+            CredentialHasher::new(SOURCE, "").matches(&SESSION_TOKEN, &under_old),
             None
         );
     }
@@ -528,15 +532,18 @@ mod tests {
         let hasher = CredentialHasher::new(SOURCE, &listed);
         // The current one, then OTHER once. "short", the blank and the
         // repeats add nothing.
-        assert_eq!(hasher.hash_candidates(&AGENT).len(), 2);
+        assert_eq!(hasher.hash_candidates(&SESSION_TOKEN).len(), 2);
     }
 
     #[test]
     fn a_wrong_token_or_a_broken_stored_hash_never_matches() {
         let hasher = CredentialHasher::new(SOURCE, "");
-        let hash = hasher.hash(&AGENT).expect("a hash");
-        assert_eq!(hasher.matches(&AGENT, &hash), Some(PepperMatch::Current));
-        let mut other = AGENT.to_string();
+        let hash = hasher.hash(&SESSION_TOKEN).expect("a hash");
+        assert_eq!(
+            hasher.matches(&SESSION_TOKEN, &hash),
+            Some(PepperMatch::Current)
+        );
+        let mut other = SESSION_TOKEN.to_string();
         other.pop();
         other.push('2');
         assert_eq!(hasher.matches(&other, &hash), None);
@@ -546,9 +553,9 @@ mod tests {
             format!("{hash}00"),
             hash.to_uppercase(),
             format!("{}zz", &hash[..62]),
-            AGENT.to_string(),
+            SESSION_TOKEN.to_string(),
         ] {
-            assert_eq!(hasher.matches(&AGENT, &broken), None, "{broken:?}");
+            assert_eq!(hasher.matches(&SESSION_TOKEN, &broken), None, "{broken:?}");
         }
     }
 

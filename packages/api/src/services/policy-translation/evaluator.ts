@@ -17,13 +17,14 @@ import type {
 // evaluateNew(translatePolicy(state)) == evaluateOracle(state).
 //
 // Why two levels rather than one merged list: the gateway lets a WORKSPACE
-// agent-scoped rule shadow (loosen or tighten) a workspace all-agents rule, but
-// NEVER lets a workspace rule override an org rule. A single merged first-match
-// can honor at most one of "agent loosens all-agents" (needs identity to beat
+// rule that names a principal shadow (loosen or tighten) a workspace rule for
+// everyone, but NEVER lets a workspace rule override an org rule. A single
+// merged first-match can honor at most one of "a named rule loosens the rule
+// for everyone" (needs identity to beat
 // strictness) and "org is un-overridable" (needs strictness to beat identity).
 // Splitting org/workspace and combining by strictest honors both.
 
-/** The `source` of an item permission rule. */
+/** The `source` of a service permission rule. */
 const PERMISSION_SOURCE = "permission";
 
 const identityMatches = (rule: NewRule, request: PolicyRequest): boolean =>
@@ -116,7 +117,7 @@ const targetMatches = (
       // `app` target. Matches when the request host matches ANY resolved host
       // pattern (host-only, mirroring the connect-time injection filter — permit ⟺
       // inject). Empty patterns = unresolved/deleted secret → never matches.
-      // An item permission rule governs its ITEM, not the host: it matches only
+      // A service permission rule governs its SERVICE, not the host: it matches only
       // when this request carries that secret. A level-scope target (no id,
       // none is written) matches by host, failing closed. Mirrors evaluate.rs.
       if (rule.source === PERMISSION_SOURCE && target.secretId !== undefined) {
@@ -144,9 +145,9 @@ interface LevelMatch {
   rule: NewRule;
 }
 
-/** The item an item permission rule governs (its secret or connection
+/** The service a service permission rule governs (its secret or connection
  * target); a rule with neither is its own group. Mirrors `item_key`. */
-const itemKey = (rule: NewRule): string | NewRule => {
+const serviceKey = (rule: NewRule): string | NewRule => {
   for (const t of rule.targets) {
     if (t.kind === "secret" && t.secretId !== undefined) return t.secretId;
     if (t.kind === "connection") return t.connectionId;
@@ -156,9 +157,9 @@ const itemKey = (rule: NewRule): string | NewRule => {
 
 /**
  * One level's verdict, from two layers (mirrors `level_match`): the custom
- * layer is first-match over every rule that is not an item permission; the
- * item layer groups permission rules by item, first match inside an item (its
- * tool rows before its switch), strictest across items (earliest on a tie).
+ * layer is first-match over every rule that is not a service permission; the
+ * service layer groups permission rules by service, first match inside a service (its
+ * tool rows before its switch), strictest across services (earliest on a tie).
  * The stricter layer wins, the custom rule on a tie.
  */
 const levelMatch = (
@@ -173,18 +174,18 @@ const levelMatch = (
     ? { rank: strictnessRank(customRule), rule: customRule }
     : null;
   const decided = new Set<string | NewRule>();
-  let item: LevelMatch | null = null;
+  let service: LevelMatch | null = null;
   for (const rule of ordered) {
     if (rule.source !== PERMISSION_SOURCE) continue;
-    const key = itemKey(rule);
+    const key = serviceKey(rule);
     if (decided.has(key) || !ruleMatches(rule, request)) continue;
     decided.add(key);
     const rank = strictnessRank(rule);
-    if (item === null || rank < item.rank) item = { rank, rule };
+    if (service === null || rank < service.rank) service = { rank, rule };
   }
-  if (custom !== null && item !== null)
-    return item.rank < custom.rank ? item : custom;
-  return custom ?? item;
+  if (custom !== null && service !== null)
+    return service.rank < custom.rank ? service : custom;
+  return custom ?? service;
 };
 
 const inOrder = (rules: NewRule[]): NewRule[] => {

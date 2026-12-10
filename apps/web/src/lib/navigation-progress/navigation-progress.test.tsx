@@ -98,7 +98,7 @@ describe("NavigationProgress", () => {
     render(<NavigationProgress />);
     await start();
     await wait(SHOW_AFTER_MS);
-    await act(() => url.land("/o/o1", "tab=agents"));
+    await act(() => url.land("/o/o1", "tab=activity"));
     expect(phase()).toBe("finishing");
   });
 

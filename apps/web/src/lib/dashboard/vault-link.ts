@@ -1,0 +1,243 @@
+import { servicePath, sessionPath, vaultPath } from "@/lib/navigation";
+
+/**
+ * The short link `/v/<vaultId>`, with at most one query. The gateway and
+ * the API print it, and it does not name its organization, so the lookup
+ * below asks `/v2` for it, in the browser, with the person's own session.
+ *
+ * Everything here is pure: the caller passes the `/v2` reads in. An id
+ * read from the link is only ever a question put to the API. The address
+ * the link goes to is built from the ids the API answered with. An unknown
+ * query, or an id the person cannot see, opens the vault's Overview: the
+ * link never says what exists.
+ */
+
+/** An app id as the registry writes it: lower case words joined by `-`. */
+const APP_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+/** A host name: labels of letters, digits and `-`, joined by dots, with an
+ *  optional port. Never a path, a scheme or a space. */
+const HOST_RE =
+  /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?::\d{1,5})?$/i;
+
+/** A GitHub organization's login. */
+const GITHUB_ORG_RE = /^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i;
+
+/** An id of ours: letters, digits, `-` and `_`. */
+const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** What a short link asks for. The values are the link's, so untrusted. */
+export type VaultLinkAsk =
+  | { kind: "overview" }
+  /** `?add=<app id>`, with GitHub's `org_access=<org>` when it has one. */
+  | { kind: "add_app"; app: string; orgAccess: string | null }
+  /** `?add=<host>`: the custom key form, the host filled in. */
+  | { kind: "add_host"; host: string }
+  | { kind: "session"; id: string }
+  | { kind: "service"; id: string }
+  | { kind: "reconnect"; id: string }
+  | { kind: "request"; id: string };
+
+const idOf = (value: string | null): string | null =>
+  value !== null && ID_RE.test(value) ? value : null;
+
+/**
+ * Reads a short link's query. The first query of the table that is there
+ * decides, in the table's order. One that does not read as it should, and
+ * any other query, is the Overview.
+ */
+export const readVaultLink = (
+  params: Pick<URLSearchParams, "get">,
+): VaultLinkAsk => {
+  const add = params.get("add");
+  if (add !== null) {
+    if (APP_ID_RE.test(add)) {
+      const org = params.get("org_access");
+      const orgAccess =
+        add === "github" && org !== null && GITHUB_ORG_RE.test(org)
+          ? org
+          : null;
+      return { kind: "add_app", app: add, orgAccess };
+    }
+    if (HOST_RE.test(add)) return { kind: "add_host", host: add };
+    return { kind: "overview" };
+  }
+  for (const kind of ["session", "service", "reconnect", "request"] as const) {
+    const value = params.get(kind);
+    if (value === null) continue;
+    const id = idOf(value);
+    return id === null ? { kind: "overview" } : { kind, id };
+  }
+  return { kind: "overview" };
+};
+
+/**
+ * `ask` as a short link's query, in one fixed form, or "" for the
+ * Overview. What a parked return is rebuilt from, so nothing else of the
+ * address it came with survives.
+ */
+export const vaultLinkQuery = (ask: VaultLinkAsk): string => {
+  switch (ask.kind) {
+    case "overview":
+      return "";
+    case "add_app":
+      return new URLSearchParams({
+        add: ask.app,
+        ...(ask.orgAccess !== null && { org_access: ask.orgAccess }),
+      }).toString();
+    case "add_host":
+      return new URLSearchParams({ add: ask.host }).toString();
+    default:
+      return new URLSearchParams({ [ask.kind]: ask.id }).toString();
+  }
+};
+
+/** A session or a service as `/v2` answered: its id and its vault's. Null:
+ *  refused, missing, or the read failed. */
+export interface OwnedAnswer {
+  id: string;
+  vaultId: string;
+}
+
+/** The `/v2` reads the lookup needs, sent with the person's session. */
+export interface VaultLinkReads {
+  /** `GET /v2/me`: the ids of the person's organizations, the active one
+   *  named. Null when the call was refused or failed. */
+  me: () => Promise<{
+    organizationIds: readonly string[];
+    activeOrganizationId: string | null;
+  } | null>;
+  /** `GET /v2/vaults/{id}` in one organization: the status, and the
+   *  vault's id as the API returned it on a 200. */
+  vault: (
+    vaultId: string,
+    orgId: string,
+  ) => Promise<{ status: number; id?: string }>;
+  /** `GET /v2/agent-sessions/{id}` in one organization. */
+  session: (sessionId: string, orgId: string) => Promise<OwnedAnswer | null>;
+  /** `GET /v2/services/{id}` in one organization. */
+  service: (serviceId: string, orgId: string) => Promise<OwnedAnswer | null>;
+  /** The session a request of the vault belongs to: an access request
+   *  (`GET /v2/access-requests/{id}`), else a held call waiting there
+   *  (`GET /v2/approvals?vault=`). Null: the vault has no such request. */
+  requestSession: (
+    requestId: string,
+    vaultId: string,
+    orgId: string,
+  ) => Promise<string | null>;
+}
+
+export type VaultLinkTarget =
+  | { kind: "go"; href: string }
+  /** No organization of the person answered for the vault, or a read
+   *  failed. One picture for both. */
+  | { kind: "not_found" };
+
+/**
+ * Which of the person's organizations holds the vault. `/v2` decides: a
+ * vault the person cannot use answers 404 in every organization, the same
+ * as one that does not exist.
+ *
+ * At most one read per organization of the person, the active one first.
+ * A read that fails or answers anything but 200, 403 or 404 ends the
+ * lookup at once: no retry and no further read.
+ */
+const findVault = async (
+  askedVaultId: string,
+  reads: Pick<VaultLinkReads, "me" | "vault">,
+): Promise<{ orgId: string; vaultId: string } | null> => {
+  const me = await reads.me();
+  if (me === null) return null;
+  const ordered = [
+    ...new Set([me.activeOrganizationId, ...me.organizationIds]),
+  ].filter(
+    (id): id is string => id !== null && me.organizationIds.includes(id),
+  );
+  for (const orgId of ordered) {
+    const answer = await reads.vault(askedVaultId, orgId);
+    if (answer.status === 200) {
+      // A 200 with no id is not an answer a link can be built from.
+      return answer.id ? { orgId, vaultId: answer.id } : null;
+    }
+    if (answer.status !== 403 && answer.status !== 404) return null;
+  }
+  return null;
+};
+
+const withQuery = (path: string, query: Record<string, string>): string =>
+  `${path}?${new URLSearchParams(query)}`;
+
+/**
+ * Where a short link goes. The vault first: in none of the person's
+ * organizations, the answer is not found. Then the query: what it names
+ * must be in that vault, as the API says, or the link opens the Overview.
+ */
+export const resolveVaultLink = async (
+  askedVaultId: string,
+  ask: VaultLinkAsk,
+  reads: VaultLinkReads,
+): Promise<VaultLinkTarget> => {
+  try {
+    const found = await findVault(askedVaultId, reads);
+    if (found === null) return { kind: "not_found" };
+    const { orgId, vaultId } = found;
+    const overview = vaultPath(orgId, vaultId);
+    const go = (href: string): VaultLinkTarget => ({ kind: "go", href });
+    /** `answer`, when it is in this vault. */
+    const here = (answer: OwnedAnswer | null): OwnedAnswer | null =>
+      answer !== null && answer.vaultId === vaultId ? answer : null;
+
+    switch (ask.kind) {
+      case "overview":
+        return go(overview);
+      case "add_app":
+        return go(
+          withQuery(vaultPath(orgId, vaultId, "services"), {
+            add: ask.app,
+            ...(ask.orgAccess !== null && { org_access: ask.orgAccess }),
+          }),
+        );
+      case "add_host":
+        return go(
+          withQuery(vaultPath(orgId, vaultId, "services"), { add: ask.host }),
+        );
+      case "session": {
+        const session = here(await reads.session(ask.id, orgId));
+        return go(session ? sessionPath(orgId, vaultId, session.id) : overview);
+      }
+      case "service": {
+        const service = here(await reads.service(ask.id, orgId));
+        // With what agents may do with it open: what the link is for.
+        return go(
+          service
+            ? withQuery(servicePath(orgId, vaultId, service.id), {
+                permissions: "1",
+              })
+            : overview,
+        );
+      }
+      case "reconnect": {
+        const service = here(await reads.service(ask.id, orgId));
+        return go(
+          service
+            ? withQuery(servicePath(orgId, vaultId, service.id), {
+                reconnect: "1",
+              })
+            : overview,
+        );
+      }
+      case "request": {
+        const sessionId = await reads.requestSession(ask.id, vaultId, orgId);
+        return go(
+          sessionId
+            ? withQuery(sessionPath(orgId, vaultId, sessionId), {
+                request: ask.id,
+              })
+            : overview,
+        );
+      }
+    }
+  } catch {
+    return { kind: "not_found" };
+  }
+};

@@ -29,8 +29,8 @@ export interface ScreensAccountMenuProps {
  * The sidebar's bottom row: the signed-in person and the organization on
  * screen, from `GET /v2/me`. Its menu opens the account and settings, picks
  * the theme and signs out (the rows `AccountMenuItems` shares with the
- * header of org creation). Switching organization is not here: it belongs
- * under the logo, beside Search (`@private/org-search-row`).
+ * header of org creation). Switching organization is not here: it is the
+ * top bar's (`@private/org-switcher`).
  */
 export const ScreensAccountMenu = ({ orgId }: ScreensAccountMenuProps) => {
   const { data: me, isPending } = useMe();
@@ -67,11 +67,19 @@ export const ScreensAccountMenu = ({ orgId }: ScreensAccountMenuProps) => {
                 </AvatarFallback>
               </Avatar>
               <span className="grid min-w-0 flex-1 text-left leading-tight">
-                <span className="text-sidebar-accent-foreground truncate font-medium">
+                {/* Both lines are cut to the sidebar's width: each title
+                    carries all of it. */}
+                <span
+                  className="text-sidebar-accent-foreground truncate font-medium"
+                  title={name}
+                >
                   {name}
                 </span>
                 {current ? (
-                  <span className="text-muted-foreground truncate text-xs">
+                  <span
+                    className="text-muted-foreground truncate text-xs"
+                    title={current.name}
+                  >
                     {current.name}
                   </span>
                 ) : null}

@@ -1,7 +1,10 @@
 //! AWS STS AssumeRole — resolves temporary credentials via cross-account
 //! role assumption, then signs requests with SigV4.
 //!
-//! Temp credentials are cached in a DashMap with TTL-based expiry.
+//! Temporary credentials are cached per process, under every parameter
+//! that went into the AssumeRole call. The external id is one of them: it is
+//! what AWS checks to stop one customer's role being assumed for another, so
+//! a cached answer may only serve a caller that presents the same one.
 
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -22,7 +25,51 @@ struct CachedCredentials {
     expires_at: i64,
 }
 
-static CACHE: LazyLock<DashMap<String, CachedCredentials>> = LazyLock::new(DashMap::new);
+/// Everything an AssumeRole call was made with. Two calls that differ in
+/// any field may get different credentials, or a refusal, from AWS, so they
+/// never share a cached answer.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    role_arn: String,
+    external_id: String,
+    region: String,
+    organization_id: String,
+    workspace_id: String,
+    session_id: String,
+}
+
+/// Who a request is for, from the gateway's own context. Never read from
+/// the request: a header is the caller's to set.
+#[derive(Clone, Copy)]
+pub struct Caller<'a> {
+    pub organization_id: &'a str,
+    pub workspace_id: &'a str,
+    pub session_id: &'a str,
+}
+
+/// At most this many cached credentials per process. A full cache drops
+/// what has expired, and if it is still full the caller is not cached (it
+/// asks STS again next time) rather than the map growing.
+const MAX_ENTRIES: usize = 4096;
+
+static CACHE: LazyLock<DashMap<CacheKey, CachedCredentials>> = LazyLock::new(DashMap::new);
+
+/// Keep `creds` for `key`, within [`MAX_ENTRIES`].
+fn remember(
+    cache: &DashMap<CacheKey, CachedCredentials>,
+    max_entries: usize,
+    key: CacheKey,
+    creds: CachedCredentials,
+    now: i64,
+) {
+    if cache.len() >= max_entries && !cache.contains_key(&key) {
+        cache.retain(|_, entry| entry.expires_at > now);
+        if cache.len() >= max_entries {
+            return;
+        }
+    }
+    cache.insert(key, creds);
+}
 
 fn now_epoch() -> i64 {
     SystemTime::now()
@@ -39,10 +86,17 @@ pub async fn resolve_credentials(
     role_arn: &str,
     external_id: &str,
     region: &str,
-    session_policy: Option<&str>,
-    agent_id: &str,
+    caller: Caller<'_>,
 ) -> anyhow::Result<AwsCredentials> {
-    let cache_key = format!("{role_arn}:{agent_id}");
+    let session_id = caller.session_id;
+    let cache_key = CacheKey {
+        role_arn: role_arn.to_string(),
+        external_id: external_id.to_string(),
+        region: region.to_string(),
+        organization_id: caller.organization_id.to_string(),
+        workspace_id: caller.workspace_id.to_string(),
+        session_id: session_id.to_string(),
+    };
     let now = now_epoch();
 
     // Check cache — drop the guard before any .await
@@ -52,14 +106,18 @@ pub async fn resolve_credentials(
         }
     }
 
-    let creds = assume_role(role_arn, external_id, region, session_policy, agent_id).await?;
+    let creds = assume_role(role_arn, external_id, region, session_id).await?;
 
-    CACHE.insert(
+    let now = now_epoch();
+    remember(
+        &CACHE,
+        MAX_ENTRIES,
         cache_key,
         CachedCredentials {
             creds: creds.clone(),
-            expires_at: now_epoch() + 3600,
+            expires_at: now + 3600,
         },
+        now,
     );
 
     Ok(creds)
@@ -69,8 +127,7 @@ async fn assume_role(
     role_arn: &str,
     external_id: &str,
     region: &str,
-    session_policy: Option<&str>,
-    agent_id: &str,
+    session_id: &str,
 ) -> anyhow::Result<AwsCredentials> {
     let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
         .region(aws_config::Region::new(region.to_string()))
@@ -78,22 +135,14 @@ async fn assume_role(
         .await;
     let client = StsClient::new(&config);
 
-    let truncated_id: String = agent_id.chars().take(32).collect();
+    let truncated_id: String = session_id.chars().take(32).collect();
     let session_name = format!("onecli-{truncated_id}");
 
-    let mut req = client
+    let resp = client
         .assume_role()
         .role_arn(role_arn)
         .external_id(external_id)
-        .role_session_name(&session_name);
-
-    if let Some(policy) = session_policy {
-        if !policy.is_empty() {
-            req = req.policy(policy);
-        }
-    }
-
-    let resp = req
+        .role_session_name(&session_name)
         .send()
         .await
         .with_context(|| format!("STS AssumeRole failed for {role_arn}"))?;
@@ -104,7 +153,7 @@ async fn assume_role(
 
     info!(
         role_arn = %role_arn,
-        agent_id = %agent_id,
+        session_id = %session_id,
         "STS AssumeRole succeeded"
     );
 
@@ -118,27 +167,18 @@ async fn assume_role(
 
 /// The AssumeRole parameters carried on a request's internal headers.
 ///
-/// `Debug` is hand-written rather than derived: the session policy can carry
-/// customer policy text, so it is reported by presence only. The external ID
-/// is deliberately shown — AWS states it is not a secret (anyone who can read
-/// the role sees it), and having it in a failure log is what makes a
-/// misconfigured trust policy diagnosable.
+/// The external ID is shown by `Debug` on purpose. AWS states it is not a
+/// secret (anyone who can read the role sees it), and having it in a failure
+/// log is what makes a misconfigured trust policy diagnosable.
+///
+/// There is no session policy here. Nothing stored sets one, so the only
+/// source would be a header the agent sent, and the agent's `x-onecli-aws-*`
+/// headers are dropped before injection (`forward.rs`).
+#[derive(Debug)]
 pub struct AssumeRoleParams {
     pub role_arn: String,
     pub external_id: String,
     pub region: String,
-    pub session_policy: Option<String>,
-}
-
-impl std::fmt::Debug for AssumeRoleParams {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AssumeRoleParams")
-            .field("role_arn", &self.role_arn)
-            .field("external_id", &self.external_id)
-            .field("region", &self.region)
-            .field("session_policy", &self.session_policy.is_some())
-            .finish()
-    }
 }
 
 /// Read the AssumeRole parameters off the internal headers, removing them.
@@ -191,21 +231,16 @@ pub fn extract_assume_role_params(
         .get("x-onecli-aws-assume-region")
         .and_then(|v| v.to_str().ok().map(|s| s.to_string()))
         .unwrap_or_else(|| "us-east-1".to_string());
-    let session_policy = headers
-        .get("x-onecli-aws-session-policy")
-        .and_then(|v| v.to_str().ok().map(|s| s.to_string()));
 
     // Validated — now strip them, so none of ours reach the upstream.
     headers.remove("x-onecli-aws-role-arn");
     headers.remove("x-onecli-aws-external-id");
     headers.remove("x-onecli-aws-assume-region");
-    headers.remove("x-onecli-aws-session-policy");
 
     Ok(AssumeRoleParams {
         role_arn,
         external_id,
         region,
-        session_policy,
     })
 }
 
@@ -219,21 +254,15 @@ pub async fn finalize_request(
     path: &str,
     headers: &mut hyper::HeaderMap,
     body: reqwest::Body,
+    caller: Caller<'_>,
 ) -> anyhow::Result<reqwest::Body> {
     let params = extract_assume_role_params(headers)?;
-
-    let agent_id = headers
-        .get("x-onecli-agent-id")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("unknown")
-        .to_string();
 
     let creds = resolve_credentials(
         &params.role_arn,
         &params.external_id,
         &params.region,
-        params.session_policy.as_deref(),
-        &agent_id,
+        caller,
     )
     .await?;
 
@@ -279,7 +308,6 @@ mod tests {
             ("x-onecli-aws-role-arn", ARN),
             ("x-onecli-aws-external-id", "onecli-abc-123"),
             ("x-onecli-aws-assume-region", "eu-west-2"),
-            ("x-onecli-aws-session-policy", "{}"),
         ]);
 
         let p = extract_assume_role_params(&mut h).expect("params");
@@ -287,7 +315,6 @@ mod tests {
         assert_eq!(p.role_arn, ARN);
         assert_eq!(p.external_id, "onecli-abc-123");
         assert_eq!(p.region, "eu-west-2");
-        assert_eq!(p.session_policy.as_deref(), Some("{}"));
         // Our internal headers must never reach the upstream.
         assert!(h.is_empty(), "internal headers should be stripped");
     }
@@ -302,7 +329,6 @@ mod tests {
         let p = extract_assume_role_params(&mut h).expect("params");
 
         assert_eq!(p.region, "us-east-1");
-        assert_eq!(p.session_policy, None);
     }
 
     /// THE regression this guard exists for. The external ID is the
@@ -401,5 +427,77 @@ mod tests {
             h.get("content-type").and_then(|v| v.to_str().ok()),
             Some("application/json")
         );
+    }
+
+    fn key(external_id: &str, session: &str) -> CacheKey {
+        CacheKey {
+            role_arn: ARN.to_string(),
+            external_id: external_id.to_string(),
+            region: "us-east-1".to_string(),
+            organization_id: "org-a".to_string(),
+            workspace_id: "vault-a".to_string(),
+            session_id: session.to_string(),
+        }
+    }
+
+    fn cached(expires_at: i64) -> CachedCredentials {
+        CachedCredentials {
+            creds: AwsCredentials {
+                access_key_id: "AKIA".to_string(),
+                secret_access_key: "s".to_string(),
+                session_token: None,
+                region: "us-east-1".to_string(),
+            },
+            expires_at,
+        }
+    }
+
+    /// The same role under another external id, another region or
+    /// another session is another entry: a cached answer never serves a
+    /// caller AWS has not checked with its own parameters.
+    #[test]
+    fn a_cached_answer_serves_only_the_same_parameters() {
+        let cache = DashMap::new();
+        remember(&cache, 8, key("ext-a", "s1"), cached(100), 0);
+        assert!(cache.contains_key(&key("ext-a", "s1")));
+        for other in [
+            key("ext-b", "s1"),
+            key("ext-a", "s2"),
+            CacheKey {
+                region: "eu-west-1".to_string(),
+                ..key("ext-a", "s1")
+            },
+            // Equal parameters in another organization, or another vault.
+            CacheKey {
+                organization_id: "org-b".to_string(),
+                ..key("ext-a", "s1")
+            },
+            CacheKey {
+                workspace_id: "vault-b".to_string(),
+                ..key("ext-a", "s1")
+            },
+        ] {
+            assert!(!cache.contains_key(&other));
+        }
+    }
+
+    /// A full cache drops what has expired, and never grows past its bound.
+    #[test]
+    fn the_cache_is_bounded() {
+        let cache = DashMap::new();
+        remember(&cache, 2, key("a", "s1"), cached(10), 0);
+        remember(&cache, 2, key("a", "s2"), cached(100), 0);
+        // Full of live entries: a third is not kept.
+        remember(&cache, 2, key("a", "s3"), cached(100), 0);
+        assert_eq!(cache.len(), 2);
+        assert!(!cache.contains_key(&key("a", "s3")));
+        // Once one has expired it makes room.
+        remember(&cache, 2, key("a", "s3"), cached(100), 50);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains_key(&key("a", "s3")));
+        assert!(!cache.contains_key(&key("a", "s1")));
+        // A key already present is refreshed even when full.
+        remember(&cache, 2, key("a", "s3"), cached(200), 50);
+        assert_eq!(cache.get(&key("a", "s3")).map(|e| e.expires_at), Some(200));
     }
 }

@@ -6,7 +6,7 @@ import { isApiSurfacePath } from "@onecli/api/lib/api-surface";
 import { SECRET_ENCRYPTION_KEY } from "@/lib/env";
 import { localSignInPages, perRequestCsp } from "@private/request-policy";
 import { buildCsp, createCspNonce } from "@/lib/csp";
-import { WORKSPACE_PATH_RE, ORG_PATH_RE } from "@/lib/navigation";
+import { ORG_PATH_RE } from "@/lib/navigation";
 import { isGalleryEnabled } from "@/app/(dashboard)/design/_components/gallery-enabled";
 
 type SetupErrorCode = "missing-auth-secret" | "missing-encryption-key";
@@ -169,21 +169,20 @@ export const proxy = (request: NextRequest) => {
 
   const requestHeaders = new Headers(request.headers);
 
-  // Scope normally comes from the URL path (/w/<id>, /org/<id>). The app-connect
+  // Scope normally comes from the URL path (/o/<id>, /org/<id>). The app-connect
   // popup is a top-level window with no scoped path, so it carries scope in the
-  // query string instead — bridge that to the same headers; the popup's
-  // ?workspaceId must reach the downstream resolveWorkspaceContext (which validates
-  // membership before trusting either source), otherwise the connect page checks
-  // the viewer's default workspace and wrongly reports "Configuration required"
-  // for credentials stored on the popup's workspace.
+  // query string instead. Bridge that to the same headers: the popup's
+  // ?vaultId must reach the downstream resolveWorkspaceContext (which validates
+  // membership before trusting either source). Otherwise the connect page checks
+  // the viewer's default vault and wrongly reports "Configuration required"
+  // for credentials stored on the popup's vault. The header keeps its wire
+  // name, x-workspace-id.
   const { searchParams } = request.nextUrl;
   const fromQuery = pathname.startsWith("/app-connect");
 
-  const workspaceId =
-    pathname.match(WORKSPACE_PATH_RE)?.[1] ||
-    (fromQuery ? searchParams.get("workspaceId") : null);
-  if (workspaceId) {
-    requestHeaders.set("x-workspace-id", workspaceId);
+  const vaultId = fromQuery ? searchParams.get("vaultId") : null;
+  if (vaultId) {
+    requestHeaders.set("x-workspace-id", vaultId);
   }
 
   const orgId =

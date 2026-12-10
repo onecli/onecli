@@ -122,7 +122,7 @@ describe.skipIf(!url)("connection persistence on PostgreSQL", () => {
       otherWs,
     );
     await expect(
-      service.deleteConnection(scope, connection.id),
+      service.deleteConnection(scope, connection.id, undefined, { count: 0 }),
     ).rejects.toMatchObject({ code: "NOT_FOUND" });
     expect(await read(connection.id)).toEqual(connection);
   });
@@ -136,7 +136,7 @@ describe.skipIf(!url)("connection persistence on PostgreSQL", () => {
       { ...grant, private_key: otherKey },
       source.id,
     );
-    await service.deleteConnection(scope, source.id);
+    await service.deleteConnection(scope, source.id, undefined, { count: 0 });
     expect(await raw(copy.id)).toEqual({ ...grant, private_key: key });
     expect((await read(copy.id)).sourceConnectionId).toBeNull();
     expect((await read(copy.id)).metadata).toEqual(copy.metadata);
@@ -195,7 +195,7 @@ describe.skipIf(!url)("connection persistence on PostgreSQL", () => {
       { ...grant, private_key: key, repositories: null },
       { metadata: {} },
     );
-    await service.deleteConnection(scope, source.id);
+    await service.deleteConnection(scope, source.id, undefined, { count: 0 });
     expect(await raw(copy.id)).toEqual({
       ...grant,
       private_key: key,
@@ -218,7 +218,7 @@ describe.skipIf(!url)("connection persistence on PostgreSQL", () => {
       return encrypt(text, owner);
     });
     await expect(
-      service.deleteConnection(scope, source.id),
+      service.deleteConnection(scope, source.id, undefined, { count: 0 }),
     ).rejects.toMatchObject({ code: "P2034" });
     expect(await read(source.id)).toEqual(source);
     expect((await read(copy.id)).sourceConnectionId).toBe(source.id);
@@ -228,7 +228,7 @@ describe.skipIf(!url)("connection persistence on PostgreSQL", () => {
   it("detaches atomically and preserves each copy's pin, token and metadata", async () => {
     const source = await seed("source");
     const copy = await seed("copy", grant, source.id);
-    await service.deleteConnection(scope, source.id);
+    await service.deleteConnection(scope, source.id, undefined, { count: 0 });
     // A vault connection is deleted softly: the row stays, marked, and its
     // copies are detached first, so none borrows from a deleted row.
     expect(
@@ -274,7 +274,7 @@ describe.skipIf(!url)("connection persistence on PostgreSQL", () => {
         provider,
       );
       await expect(
-        service.deleteConnection(scope, source.id),
+        service.deleteConnection(scope, source.id, undefined, { count: 0 }),
       ).rejects.toMatchObject({ code: "UNPROCESSABLE" });
       expect(await read(source.id)).toEqual(source);
       expect(await read(good.id)).toEqual(good);
@@ -291,7 +291,7 @@ describe.skipIf(!url)("connection persistence on PostgreSQL", () => {
     );
     const copy = await seed("copy", grant, source.id);
     await expect(
-      service.deleteConnection(scope, source.id),
+      service.deleteConnection(scope, source.id, undefined, { count: 0 }),
     ).rejects.toMatchObject({ code: "UNPROCESSABLE" });
     expect(await read(copy.id)).toEqual(copy);
   });
@@ -300,7 +300,7 @@ describe.skipIf(!url)("connection persistence on PostgreSQL", () => {
     const source = await seed("source", { ...grant, private_key: "not-a-key" });
     const copy = await seed("copy", grant, source.id);
     await expect(
-      service.deleteConnection(scope, source.id),
+      service.deleteConnection(scope, source.id, undefined, { count: 0 }),
     ).rejects.toMatchObject({ code: "UNPROCESSABLE" });
     expect(await read(source.id)).toEqual(source);
     expect(await read(copy.id)).toEqual(copy);

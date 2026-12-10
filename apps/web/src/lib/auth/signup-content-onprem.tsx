@@ -168,8 +168,8 @@ export const OnpremSignupContent = ({
     >
       {adoptsExistingInstall && (
         <p className="border-border/60 bg-muted/40 text-muted-foreground mb-5 rounded-lg border px-4 py-3 text-sm">
-          Your existing organization, workspaces, agents and API keys move to
-          this account. There is nothing to migrate by hand.
+          Your existing organization, vaults, services and API keys move to this
+          account. There is nothing to migrate by hand.
         </p>
       )}
 
@@ -261,7 +261,7 @@ export const OnpremSignupContent = ({
           loading={submitting}
           disabled={!canSubmit}
         >
-          {submitting ? "Creating account..." : "Create account"}
+          {submitting ? "Creating account…" : "Create account"}
         </Button>
       </form>
 

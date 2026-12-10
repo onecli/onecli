@@ -1,4 +1,5 @@
 import { db } from "@onecli/db";
+import type { Prisma } from "@onecli/db";
 import { activeMembershipWhere } from "./organization-service";
 
 /**
@@ -23,7 +24,7 @@ const sessionUserSelect = {
     select: { organizationId: true },
     orderBy: { createdAt: "asc" as const },
   },
-};
+} satisfies Prisma.UserSelect;
 
 /** A signed-in user with their active memberships, oldest first. */
 export const findSessionUserByExternalId = (externalAuthId: string) =>

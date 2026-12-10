@@ -32,6 +32,7 @@ describe("what the keys screen may read", () => {
   it("a listed key has exactly these fields, none of them a key's text", () => {
     expect(Object.keys(keySchema.shape).sort()).toEqual([
       "agentKind",
+      "authKeyCount",
       "createdAt",
       "createdVia",
       "expiresAt",
@@ -112,7 +113,12 @@ describe("a key's row", () => {
   it("shows words where there is no day", () => {
     expect(dayOrWords(null, "Never")).toBe("Never");
     expect(dayOrWords("not a date", "No expiry")).toBe("No expiry");
-    expect(dayOrWords("2026-11-01T10:00:00.000Z", "Never")).toMatch(/2026/);
+    // The day as this machine writes it: the format is the browser's own.
+    expect(dayOrWords("2026-11-01T10:00:00.000Z", "Never")).toBe(
+      new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(
+        new Date("2026-11-01T10:00:00.000Z"),
+      ),
+    );
   });
 
   it("says how a key was made only when the person did not make it here", () => {
@@ -202,11 +208,10 @@ describe("a refused confirmation", () => {
   });
 
   it("asks for a wait after too many tries", () => {
-    expect(confirmProblem(refusal(429))).toMatchObject({ kind: "retry" });
-    expect(confirmProblem(refusal(429))).toHaveProperty(
-      "message",
-      expect.stringContaining("Wait"),
-    );
+    expect(confirmProblem(refusal(429))).toEqual({
+      kind: "retry",
+      message: "Too many wrong passwords. Wait a few minutes, then try again.",
+    });
   });
 
   it("knows a sign-in with no password to check", () => {

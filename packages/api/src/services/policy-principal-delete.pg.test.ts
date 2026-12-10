@@ -5,8 +5,7 @@ import { proofDatabaseUrl, waitForLockWaiters } from "../testing/pg-proof.js";
 /**
  * Deleting a USER or a GROUP on REAL PostgreSQL: the rules that named only
  * that principal go with it, so they never outlive it as identity-less
- * ("applies to everyone") rules. The agent half is
- * agent-connect-grant-service.pg.test.ts (#1167).
+ * ("applies to everyone") rules.
  *
  * Decisions are read through the reflections' path (published org rules →
  * toSimRule → evaluateNew), the TS mirror of the gateway's engine. The bug,
@@ -145,7 +144,6 @@ const decide = async (
       host,
       path: "/",
       method: "GET",
-      agentId: `${P}agent`,
       userIds: principals.userIds ?? [],
       groupIds: principals.groupIds ?? [],
       hasInjections: true,

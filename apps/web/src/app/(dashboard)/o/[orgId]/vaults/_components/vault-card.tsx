@@ -38,12 +38,7 @@ export const VaultCard = ({
   const intent = useVaultIntent();
   return (
     <li className="bg-card focus-within:ring-ring hover:border-border-strong relative flex flex-col rounded-lg border p-4 transition-colors focus-within:ring-2">
-      <VaultTile
-        name={vault.name}
-        personal={vault.personal}
-        logoUrl={vault.logoUrl}
-        size="lg"
-      />
+      <VaultTile name={vault.name} logoUrl={vault.logoUrl} size="lg" />
       <div className="mt-4 min-w-0">
         <h2 className="truncate text-base font-semibold" title={vault.name}>
           <Link
@@ -80,12 +75,14 @@ export const VaultCard = ({
           <div className="relative z-10 -my-1 -mr-1.5">
             <VaultRowMenu
               name={vault.name}
-              onRename={
-                vault.personal ? undefined : (opener) => onRename(vault, opener)
-              }
-              onDelete={
-                vault.personal ? undefined : (opener) => onDelete(vault, opener)
-              }
+              // Only who manages the vault is offered these. With neither,
+              // there is no menu.
+              {...(vault.canManage && {
+                onRename: (opener: HTMLElement | null) =>
+                  onRename(vault, opener),
+                onDelete: (opener: HTMLElement | null) =>
+                  onDelete(vault, opener),
+              })}
             />
           </div>
         </div>

@@ -36,7 +36,7 @@ export interface RewrapCell {
  * What a build adds to the re-encrypt pass: the encrypted cells of tables
  * only that build has. The shared pass never names such a table.
  *
- * A plain holder, like the data move's: every edition reads the same
+ * A plain holder: every edition reads the same
  * default when the build passes nothing, which is no extra cell.
  */
 export interface RewrapHooks {

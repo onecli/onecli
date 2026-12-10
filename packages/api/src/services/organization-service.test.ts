@@ -1,12 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
- * Owner-derived workspace naming. `workspaceNameForOwner` is the naming law
- * for a vault named after a person; what is pinned here is that its output
- * is ALWAYS a valid workspace name (the create path throws on invalid
- * names, so a bad derivation would turn an auto-create flow into a hard
- * failure). And `bootstrapOrganization` gives the owner their personal
- * vault, never a vault named after the org's display name.
+ * The name of a person's first vault. `firstVaultName` is the naming law;
+ * what is pinned here is the rule ("Dana's vault", a number when taken) and
+ * that its output is ALWAYS a valid vault name, so the person can rename
+ * around it. And `bootstrapOrganization` makes that one ordinary vault,
+ * never a vault named after the org's display name.
  */
 
 interface OrgCreateArgs {
@@ -18,7 +17,7 @@ interface VaultCreateArgs {
     name: string;
     slug: string;
     organizationId: string;
-    personalUserId?: string;
+    createdByUserId?: string;
   };
 }
 
@@ -28,8 +27,10 @@ const state = vi.hoisted(() => ({
   /** Each write in order, and whether it ran inside the transaction. */
   writes: [] as string[],
   inTransaction: false,
-  /** Whether the organization already holds the personal vault's slug. */
-  slugTaken: false,
+  /** The vaults the organization already has. */
+  vaults: [] as { name: string | null; slug: string | null }[],
+  /** The name on the person's user row. */
+  userName: null as string | null,
 }));
 
 // The bootstrap is two writes, the organization and then its vault, and its
@@ -45,9 +46,10 @@ vi.mock("@onecli/db", () => {
         return { id: args.data.id };
       },
     },
+    user: { findUnique: async () => ({ name: state.userName }) },
     workspace: {
-      // The slug probe of the personal vault.
-      findUnique: async () => (state.slugTaken ? { id: "other" } : null),
+      // The names and slugs the first vault's own must not repeat.
+      findMany: async () => state.vaults,
       create: async (args: VaultCreateArgs) => {
         state.vaultCreates.push(args);
         state.writes.push(`vault:${state.inTransaction}`);
@@ -80,92 +82,97 @@ vi.mock("../providers", () => ({
   getNewOrgPolicySeeder: () => ({ seed: async () => {} }),
 }));
 
+import { bootstrapOrganization, firstVaultName } from "./organization-service";
 import {
-  bootstrapOrganization,
-  workspaceNameForOwner,
-} from "./organization-service";
+  DISPLAY_NAME_MAX_LEN,
+  validateDisplayName,
+} from "../validations/display-name";
+
+// A bootstrap ends by seeding a first key, and it loads that seed (the
+// secret and service graph) lazily, on its first call. That one-time load
+// is paid here and never inside the first case that bootstraps.
+beforeAll(async () => {
+  await import("./test-key-seed");
+}, 30_000);
 
 beforeEach(() => {
   state.orgCreates.length = 0;
   state.vaultCreates.length = 0;
   state.writes.length = 0;
-  state.slugTaken = false;
+  state.vaults = [];
+  state.userName = null;
 });
 
-describe("workspaceNameForOwner", () => {
-  it("uses the owner's display name, trimmed", () => {
-    expect(workspaceNameForOwner("  John Smith  ", "j@x.com")).toBe(
-      "John Smith",
+describe("firstVaultName", () => {
+  it("is the first word of the person's name and 's vault", () => {
+    expect(firstVaultName("  Dana Cohen  ", "d@x.com", [])).toBe(
+      "Dana's vault",
     );
   });
 
-  it("falls back to the email when the name is null or undefined", () => {
-    expect(workspaceNameForOwner(null, "owner@example.com")).toBe(
-      "owner@example.com",
-    );
-    expect(workspaceNameForOwner(undefined, "owner@example.com")).toBe(
-      "owner@example.com",
+  it("falls back to the part of the email before the @", () => {
+    for (const name of [null, undefined, "   "]) {
+      expect(firstVaultName(name, "owner@example.com", [])).toBe(
+        "owner's vault",
+      );
+    }
+  });
+
+  it("reads a name that is an email address the same way", () => {
+    expect(firstVaultName("owner@example.com", "owner@example.com", [])).toBe(
+      "owner's vault",
     );
   });
 
-  it("rejects a whitespace-only name (validateDisplayName treats empty as valid)", () => {
-    expect(workspaceNameForOwner("   ", "owner@example.com")).toBe(
-      "owner@example.com",
+  it("adds a number when the organization has a vault of that name, compared without case", () => {
+    expect(firstVaultName("Dana", "d@x.com", ["DANA'S VAULT"])).toBe(
+      "Dana's vault 2",
     );
-  });
-
-  it("rejects a name below the 2-char minimum", () => {
-    expect(workspaceNameForOwner("J", "owner@example.com")).toBe(
-      "owner@example.com",
-    );
-  });
-
-  it("rejects a name above the 50-char maximum", () => {
-    expect(workspaceNameForOwner("x".repeat(51), "owner@example.com")).toBe(
-      "owner@example.com",
-    );
-  });
-
-  it("rejects a name without an ASCII letter or digit (platform rule)", () => {
-    expect(workspaceNameForOwner("田中太郎", "tanaka@example.jp")).toBe(
-      "tanaka@example.jp",
-    );
-  });
-
-  it("converges when the name IS the email (the hosted sign-in's claim fallback)", () => {
     expect(
-      workspaceNameForOwner("owner@example.com", "owner@example.com"),
-    ).toBe("owner@example.com");
+      firstVaultName("Dana", "d@x.com", ["Dana's vault", "dana's vault 2"]),
+    ).toBe("Dana's vault 3");
+    // Other names, and a vault with none, are not in the way.
+    expect(firstVaultName("Dana", "d@x.com", ["Ops", null])).toBe(
+      "Dana's vault",
+    );
   });
 
-  it("clamps an over-long email to the 50-char maximum", () => {
-    const longEmail = `${"a".repeat(60)}@example.com`;
-    expect(workspaceNameForOwner(null, longEmail)).toBe("a".repeat(50));
+  it("always passes the rules a vault's name is held to", () => {
+    const names = [
+      firstVaultName("x".repeat(80), "d@x.com", []),
+      firstVaultName(null, `${"a".repeat(60)}@example.com`, []),
+      firstVaultName("田中太郎", "tanaka@example.jp", []),
+      firstVaultName("\u{1F600}".repeat(60), "d@x.com", []),
+      firstVaultName(null, "   ", []),
+      firstVaultName(null, "@-.", []),
+    ];
+    for (const name of names) {
+      expect({ name, problem: validateDisplayName(name) }).toEqual({
+        name,
+        problem: null,
+      });
+      expect(name.length).toBeLessThanOrEqual(DISPLAY_NAME_MAX_LEN);
+      // No half of a split pair is left at the end.
+      expect(/[\uD800-\uDBFF]$/.test(name)).toBe(false);
+    }
   });
 
-  it("survives a pathological email with the final guard", () => {
-    expect(workspaceNameForOwner(null, "   ")).toBe("Personal");
-    expect(workspaceNameForOwner(null, "@-.")).toBe("Personal");
-  });
-
-  it("never splits a surrogate pair at the clamp boundary", () => {
-    // 49 ASCII chars put the emoji (2 UTF-16 units) astride index 50; the
-    // clamp must drop the orphaned high half, not emit an ill-formed string.
-    const email = `${"a".repeat(49)}\u{1F600}@example.com`;
-    expect(workspaceNameForOwner(null, email)).toBe("a".repeat(49));
+  it("survives a person with no name and no usable email", () => {
+    expect(firstVaultName(null, "@-.", [])).toBe("Vault");
+    expect(firstVaultName(null, "@-.", ["vault"])).toBe("Vault 2");
   });
 });
 
 describe("bootstrapOrganization's first vault", () => {
-  it("is the owner's personal vault, theirs alone", async () => {
+  it("is an ordinary vault named after its person", async () => {
+    state.userName = "Dana Cohen";
     await bootstrapOrganization("user-1", "john@x.com");
     expect(state.vaultCreates).toHaveLength(1);
     expect(state.vaultCreates[0]?.data).toMatchObject({
-      name: "Personal",
-      slug: "personal-user-1",
-      personalUserId: "user-1",
+      name: "Dana's vault",
+      slug: "dana-s-vault",
+      createdByUserId: "user-1",
     });
-    // The person's own row with it: organization-service.pg.test.ts.
   });
 
   it("writes the organization, then its vault, both in one transaction", async () => {
@@ -183,16 +190,17 @@ describe("bootstrapOrganization's first vault", () => {
 
   it("never names the vault after the org's display name", async () => {
     await bootstrapOrganization("user-1", "john@x.com", "Acme Inc");
-    // The org takes the typed display name; the vault is the owner's own.
+    // The org takes the typed display name; the vault is named after its person.
     expect(state.orgCreates[0]?.data.name).toBe("Acme Inc");
-    expect(state.vaultCreates[0]?.data.name).toBe("Personal");
+    expect(state.vaultCreates[0]?.data.name).toBe("john's vault");
   });
 
-  it("takes a random tail when a vault someone named that way holds the slug", async () => {
-    state.slugTaken = true;
+  it("takes a number and a random tail when a vault holds the name and the slug", async () => {
+    state.vaults = [{ name: "John's Vault", slug: "john-s-vault-2" }];
     await bootstrapOrganization("user-1", "john@x.com");
+    expect(state.vaultCreates[0]?.data.name).toBe("john's vault 2");
     expect(state.vaultCreates[0]?.data.slug).toMatch(
-      /^personal-user-1-[a-z0-9]{1,6}$/,
+      /^john-s-vault-2-[a-z0-9]{1,6}$/,
     );
   });
 });

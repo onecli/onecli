@@ -94,11 +94,6 @@ const nextConfig = {
   // `redirects()` carries MOVED routes only — never retired ones. The legacy
   // Rules page and the policyMode toggle still 404 like any other removed
   // route, because there is nowhere left to send them.
-  //
-  // The /p/ → /w/ rules exist only for the project→workspace rename
-  // (temporary — remove with the compat layer, see
-  // packages/api/src/lib/legacy-project-compat.ts): ids survived the rename
-  // migration verbatim, so old /p/ deep links map 1:1 onto /w/.
   redirects: async () => [
     // First: the old organization addresses onto the 3.0 screens
     // (`screens-redirects.js`). The rules below run on what they answer.
@@ -106,12 +101,6 @@ const nextConfig = {
     // Then the private build's own pages, when it has them
     // (`private-redirects.js`); none in a build without them.
     ...(await loadPrivateRedirects()),
-    // Every pre-rename deep link ever delivered (bookmarks, Slack approval
-    // notifications, gateway-minted connect URLs). Permanent: /p/ is never
-    // coming back, so a cached 308 stays correct even after this rule goes.
-    // `:path+` (not `*`): a bare /p never existed, so it stays a plain 404
-    // instead of a permanently-cached redirect to an equally-bare /w.
-    { source: "/p/:path+", destination: "/w/:path+", permanent: true },
     // The docs' two hardcoded pre-org dashboard links.
     { source: "/projects", destination: "/", permanent: false },
     // The retired invite-your-team step's slot MOVED into the create step's
@@ -124,10 +113,6 @@ const nextConfig = {
       destination: "/onboarding",
       permanent: false,
     },
-    // `/w/<id>/install` and every other old workspace address are a page
-    // now (`w/[workspaceId]/[...rest]`): it asks `/v2` for the vault's
-    // organization, which a redirect rule cannot. Old global connections
-    // are in `ORG_TO_SCREENS_REDIRECTS`.
   ],
   //
   // `rewrites()` exists for exactly one reason: to serve the whole DEV stack

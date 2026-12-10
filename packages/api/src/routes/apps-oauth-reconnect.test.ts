@@ -3,12 +3,10 @@ import type { Hono } from "hono";
 import type { ApiEnv } from "../types";
 
 /**
- * The OAuth callback, and who the connection it lands on is on for. The
- * connecting agent (`agent_id` at /authorize) rides the SIGNED state to the
- * callback, which turns a created connection on for it, and a fresh connect
- * that matches an existing account by name too. An explicit Reconnect of one
- * connection never grants anything: it only refreshes credentials. A foreign
- * agent is refused at /authorize, before any state is signed.
+ * The OAuth callback, and which account a consent lands on: a new one, an
+ * existing one matched by name, or the one an explicit Reconnect names. A
+ * connect adds the service to the vault and to no agent session: a person
+ * adds it to a session, or allows the request that asked for it.
  */
 
 const keys = await vi.hoisted(async () => {
@@ -52,17 +50,6 @@ vi.mock("@onecli/db", async () => {
       workspace: {
         findUnique: async () => ({ id: "ws-1", organizationId: "org-1" }),
         findFirst: async () => ({ id: "ws-1", organizationId: "org-1" }),
-      },
-      // The connecting-agent fence's lookup: only "agent-1" is ws-1's.
-      agent: {
-        findFirst: async ({
-          where,
-        }: {
-          where: { id: string; workspaceId: string };
-        }) =>
-          where.id === "agent-1" && where.workspaceId === "ws-1"
-            ? { id: "agent-1" }
-            : null,
       },
       user: {
         findUnique: async () => ({ email: "admin@example.com" }),
@@ -114,15 +101,14 @@ vi.mock("../apps/resolve-credentials", () => ({
 }));
 
 const calls = vi.hoisted(() => ({
-  existing: [] as { id: string; label: string }[],
+  existing: [] as {
+    id: string;
+    label: string;
+    status?: string;
+    connectedAt?: Date;
+  }[],
   reconnected: [] as string[],
   created: 0,
-  granted: [] as {
-    workspaceId: string;
-    connectionId: string;
-    agentId: string | undefined;
-    userId: string | null;
-  }[],
 }));
 
 vi.mock("../services/connection-service", () => ({
@@ -139,26 +125,6 @@ vi.mock("../services/connection-service", () => ({
   linkConnectionToAppConfig: async () => undefined,
   findInstallationConnection: async () => null,
 }));
-
-// The real fence (`resolveConnectingAgent`, over the db mock above); only the
-// grant itself is recorded.
-vi.mock("../services/agent-connect-grant-service", async (importOriginal) => {
-  const actual =
-    await importOriginal<
-      typeof import("../services/agent-connect-grant-service")
-    >();
-  return {
-    ...actual,
-    grantConnectingAgent: async (
-      workspaceId: string,
-      connectionId: string,
-      agentId: string | undefined,
-      userId: string | null,
-    ) => {
-      calls.granted.push({ workspaceId, connectionId, agentId, userId });
-    },
-  };
-});
 
 vi.mock("../lib/gateway-invalidate", () => ({
   flushGatewayCache: async () => undefined,
@@ -177,10 +143,10 @@ describe("OAuth callback onto an existing connection", () => {
     calls.existing = [];
     calls.reconnected.length = 0;
     calls.created = 0;
-    calls.granted.length = 0;
   });
 
-  const connect = async (query = "") => {
+  /** The signed state an authorize leg hands the provider. */
+  const authorized = async (query = "") => {
     const authorize = await app.request(`/v1/apps/mail/authorize${query}`, {
       headers: {
         authorization: `Bearer ${WORKSPACE_KEY}`,
@@ -188,17 +154,23 @@ describe("OAuth callback onto an existing connection", () => {
       },
     });
     expect(authorize.status).toBe(302);
-    const state = decodeURIComponent(
+    return decodeURIComponent(
       /oauth_state=([^;]+)/.exec(
         authorize.headers.get("set-cookie") ?? "",
       )![1]!,
     );
+  };
+
+  const connect = async (query = "") => {
+    const state = await authorized(query);
     const callback = await app.request(
       `/v1/apps/mail/callback?code=abc&state=${encodeURIComponent(state)}`,
       { headers: { host: "api.example.com" } },
     );
     expect(callback.status).toBe(302);
-    expect(callback.headers.get("location")).toContain("status=success");
+    const location = callback.headers.get("location") ?? "";
+    expect(location).toContain("status=success");
+    return new URL(location);
   };
 
   it.each([
@@ -229,7 +201,6 @@ describe("OAuth callback onto an existing connection", () => {
       });
       expect(calls.created).toBe(existing ? 0 : 1);
       expect(calls.reconnected).toEqual(existing ? ["conn-old"] : []);
-      if (reconnect) expect(calls.granted).toEqual([]);
     },
   );
 
@@ -251,84 +222,62 @@ describe("OAuth callback onto an existing connection", () => {
     expect(calls.reconnected).toEqual([]);
   });
 
-  it("a workspace connect creates the account and grants nobody", async () => {
+  it("a vault connect creates the account", async () => {
     calls.existing = [{ id: "conn-other", label: "sam@example.com" }];
-    await connect();
+    const back = await connect();
     expect(calls.created).toBe(1);
-    expect(calls.granted).toEqual([
-      {
-        workspaceId: "ws-1",
-        connectionId: "conn-new",
-        agentId: undefined,
-        userId: "user-1",
-      },
-    ]);
+    expect(calls.reconnected).toEqual([]);
+    // The dashboard's page reads the vault under this name, and no other.
+    expect(back.pathname).toBe("/app-connect/mail");
+    expect(back.searchParams.get("connected")).toBe("conn-new");
+    expect(back.searchParams.get("vaultId")).toBe("ws-1");
+    expect(back.searchParams.has("workspaceId")).toBe(false);
   });
 
-  it("a connect from an agent turns the new account on for that agent", async () => {
-    await connect("?agent_id=agent-1");
-    expect(calls.created).toBe(1);
-    expect(calls.granted).toEqual([
-      {
-        workspaceId: "ws-1",
-        connectionId: "conn-new",
-        agentId: "agent-1",
-        userId: "user-1",
-      },
-    ]);
-  });
-
-  it("a fresh connect matching an account by name turns it on for the connecting agent", async () => {
+  it("a fresh connect matching an account by name refreshes that account", async () => {
     calls.existing = [{ id: "conn-old", label: "alex@example.com" }];
-    await connect("?agent_id=agent-1");
+    await connect();
     expect(calls.reconnected).toEqual(["conn-old"]);
     expect(calls.created).toBe(0);
-    expect(calls.granted).toEqual([
-      {
-        workspaceId: "ws-1",
-        connectionId: "conn-old",
-        agentId: "agent-1",
-        userId: "user-1",
-      },
-    ]);
   });
 
   it("an explicit Reconnect only refreshes credentials", async () => {
     calls.existing = [{ id: "conn-old", label: "alex@example.com" }];
-    await connect("?connectionId=conn-old&agent_id=agent-1");
+    await connect("?connectionId=conn-old");
     expect(calls.reconnected).toEqual(["conn-old"]);
-    expect(calls.granted).toEqual([]);
+    expect(calls.created).toBe(0);
   });
 
-  it("refuses a connecting agent outside the workspace before signing a state", async () => {
-    const authorize = await app.request(
-      "/v1/apps/mail/authorize?agent_id=agent-of-another-workspace",
+  // A provider can call back twice: once with the code, which connects, and
+  // once with an error. The second is answered as the success it follows.
+  it("a second, failed callback after a connect names the new service and its vault", async () => {
+    const state = await authorized();
+    calls.existing = [
       {
-        headers: {
-          authorization: `Bearer ${WORKSPACE_KEY}`,
-          host: "api.example.com",
-        },
+        id: "conn-just",
+        label: "alex@example.com",
+        status: "connected",
+        connectedAt: new Date(),
       },
+    ];
+    const callback = await app.request(
+      `/v1/apps/mail/callback?error=server_error&state=${encodeURIComponent(state)}`,
+      { headers: { host: "api.example.com" } },
     );
-    expect(authorize.status).toBe(404);
-    expect(authorize.headers.get("set-cookie") ?? "").not.toContain(
-      "oauth_state=",
-    );
+    expect(callback.status).toBe(302);
+    const back = new URL(callback.headers.get("location") ?? "");
+    expect(back.pathname).toBe("/app-connect/mail");
+    expect(back.searchParams.get("status")).toBe("success");
+    expect(back.searchParams.get("connected")).toBe("conn-just");
+    expect(back.searchParams.get("vaultId")).toBe("ws-1");
+    expect(back.searchParams.has("workspaceId")).toBe(false);
+    expect(calls.created).toBe(0);
   });
 
-  it("refuses an organization connect that names an agent, like every connect door", async () => {
-    const authorize = await app.request(
-      "/v1/apps/mail/authorize?_org=org-1&agent_id=agent-1",
-      {
-        headers: {
-          authorization: `Bearer ${WORKSPACE_KEY}`,
-          host: "api.example.com",
-        },
-      },
-    );
-    expect(authorize.status).toBe(400);
-    expect(authorize.headers.get("set-cookie") ?? "").not.toContain(
-      "oauth_state=",
-    );
+  // The address once took `session_id`, to add the new account to an agent
+  // session. Nothing reads it now: a connect never changes a session.
+  it("session_id on the address is not read", async () => {
+    await connect("?session_id=session-of-another-vault");
+    expect(calls.created).toBe(1);
   });
 });

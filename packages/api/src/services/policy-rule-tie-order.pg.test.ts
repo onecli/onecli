@@ -14,8 +14,7 @@ import { proofDatabaseUrl } from "../testing/pg-proof.js";
  * Six draft rules share one priority here, planted with row ids in the
  * OPPOSITE order to their stable ids. Each read is checked after each of
  * three publishes: the list a screen shows, the rows the API's evaluator is
- * fed, and the gateway's own query. The data move's loader is checked too,
- * on the organization's rules and on a workspace's.
+ * fed, and the gateway's own query.
  */
 
 const PROOF_URL = proofDatabaseUrl();
@@ -25,12 +24,10 @@ type Db = typeof import("@onecli/db").db;
 let db: Db;
 let policy: typeof import("./policy-service");
 let loaders: typeof import("./policy-simulate/load-rules");
-let move: typeof import("./vault-move/load");
 
 const P = "rtie-";
 const ORG = `${P}org`;
 const OWNER = `${P}owner`;
-const WS = `${P}ws`;
 const SCOPE = { organizationId: ORG };
 const BASE = { scope: "organization", organizationId: ORG } as const;
 
@@ -39,9 +36,7 @@ const STABLE = ["a", "b", "c", "d", "e", "f"].map((s) => `${P}stable-${s}`);
 const TIED_PRIORITY = 5;
 
 const reset = async () => {
-  await db.policyRuleV2.deleteMany({ where: { workspaceId: WS } });
   await db.policyRuleV2.deleteMany({ where: { organizationId: ORG } });
-  await db.workspace.deleteMany({ where: { id: WS } });
   await db.organizationMember.deleteMany({ where: { organizationId: ORG } });
   await db.organization.deleteMany({ where: { id: ORG } });
   await db.auditLog.deleteMany({ where: { userId: OWNER } });
@@ -87,38 +82,6 @@ const gatewayOrder = async () =>
 const tied = (logicalIds: string[]) =>
   logicalIds.filter((l) => STABLE.includes(l));
 
-/** The stable ids of a workspace's tied rules, in the order they must be read. */
-const WS_STABLE = ["a", "b", "c"].map((s) => `${P}ws-stable-${s}`);
-
-/**
- * Three rules of one priority in the workspace, as a draft and as its
- * published copy, each with row ids in the OPPOSITE order to the stable ids.
- */
-const plantWorkspaceTie = async () => {
-  const rowIds = ["z", "y", "x"];
-  for (const status of ["draft", "published"] as const) {
-    for (const [i, logicalId] of WS_STABLE.entries()) {
-      await db.policyRuleV2.create({
-        data: {
-          id: `${P}ws-${status}-row-${rowIds[i]}`,
-          scope: "workspace",
-          workspaceId: WS,
-          status,
-          generation: status === "draft" ? 0 : 1,
-          priority: TIED_PRIORITY,
-          logicalId,
-          source: "custom",
-          name: logicalId,
-          action: "allow",
-          targets: {
-            create: { kind: "network", hostPattern: "api.example.com" },
-          },
-        },
-      });
-    }
-  }
-};
-
 beforeAll(async () => {
   if (!PROOF_URL) return;
   process.env.DATABASE_URL = PROOF_URL;
@@ -127,7 +90,6 @@ beforeAll(async () => {
   ensureEditionDefaults();
   policy = await import("./policy-service");
   loaders = await import("./policy-simulate/load-rules");
-  move = await import("./vault-move/load");
   await reset();
   await db.user.create({
     data: {
@@ -160,11 +122,6 @@ beforeAll(async () => {
   // ids would sort the other way: priority still comes first.
   await plantDraft(`${P}row-a`, `${P}zz-first`, 1);
   await plantDraft(`${P}row-b`, `${P}aa-last`, 9);
-  // A workspace with no vault link yet, which is what the data move loads.
-  await db.workspace.create({
-    data: { id: WS, name: WS, organizationId: ORG },
-  });
-  await plantWorkspaceTie();
 });
 
 afterAll(async () => {
@@ -221,26 +178,5 @@ describe.skipIf(!PROOF_URL)("rules that share a priority", () => {
     expect(published.map((r) => r.logicalId)).toEqual(
       draft.map((r) => r.logicalId),
     );
-  });
-
-  it("the data move loads every rule list in the same order", async () => {
-    const input = await move.loadOrganization(db, ORG);
-    const ids = (rules: { logicalId: string }[]) =>
-      rules.map((r) => r.logicalId);
-
-    // The organization's published rules and its draft.
-    expect(tied(ids(input.organizationRules))).toEqual(STABLE);
-    expect(tied(ids(input.organizationDraft))).toEqual(STABLE);
-
-    // The workspace the move would turn into a vault: draft and published.
-    const workspace = input.workspaces.find((w) => w.id === WS);
-    expect(workspace).toBeDefined();
-    expect(ids(workspace?.draft ?? [])).toEqual(WS_STABLE);
-    expect(ids(workspace?.published ?? [])).toEqual(WS_STABLE);
-
-    // The read of a vault's own rules.
-    const vault = await move.vaultRules(db, ORG, WS);
-    expect(ids(vault.draft)).toEqual(WS_STABLE);
-    expect(ids(vault.published)).toEqual(WS_STABLE);
   });
 });

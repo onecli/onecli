@@ -12,7 +12,6 @@ import {
   list,
   orgRuleKeys,
   remove,
-  ruleVaults,
   update,
   type OrgRule,
   type OrgRuleCreate,
@@ -32,16 +31,6 @@ export const useOrgRules = () => {
   return useQuery({
     queryKey: keys.list(),
     queryFn: list,
-    retry: retryUnlessRefused,
-  });
-};
-
-/** The vaults a rule may name: never the person's personal vault. */
-export const useRuleVaults = () => {
-  const keys = useOrgRuleKeys();
-  return useQuery({
-    queryKey: keys.ruleVaults(),
-    queryFn: ruleVaults,
     retry: retryUnlessRefused,
   });
 };

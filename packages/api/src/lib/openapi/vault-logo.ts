@@ -9,7 +9,7 @@ import {
 import { assertVaultLogoAccess } from "../../services/vault-service";
 import {
   AUDIT_ACTIONS,
-  AUDIT_SERVICES,
+  AUDIT_RESOURCES,
   AUDIT_SOURCE,
   withAuditTx,
 } from "../../services/audit-service";
@@ -48,7 +48,7 @@ export const setVaultLogoRoute = v2Route({
   auth: "user",
   authOptions: VAULT_LOGO_AUTH,
   summary: "Set a vault's image",
-  description: `Sets the image drawn for a vault, replacing the one it had: on a vault you may manage, or on your personal vault. The body is the image itself: a PNG, JPEG, WebP or GIF of at most ${MAX_LOGO_BYTES / (1024 * 1024)} MB, told by its bytes. SVG is refused. Signed in only.`,
+  description: `Sets the image drawn for a vault, replacing the one it had: on a vault you may manage. The body is the image itself: a PNG, JPEG, WebP or GIF of at most ${MAX_LOGO_BYTES / (1024 * 1024)} MB, told by its bytes. SVG is refused. Signed in only.`,
   request: {
     params: idParams("The vault's id."),
     body: { required: true, content: logoImageContent },
@@ -70,7 +70,7 @@ export const deleteVaultLogoRoute = v2Route({
   authOptions: VAULT_LOGO_AUTH,
   summary: "Remove a vault's image",
   description:
-    "Removes a vault's image, so its lock or initials are drawn again: on a vault you may manage, or on your personal vault. Signed in only. Answers 204 whether or not it had one.",
+    "Removes a vault's image, so its lock or initials are drawn again: on a vault you may manage. Signed in only. Answers 204 whether or not it had one.",
   request: { params: idParams("The vault's id.") },
   responses: {
     204: { description: "Removed." },
@@ -113,7 +113,7 @@ export const registerVaultLogoRoutes = (app: OpenAPIHono<ApiEnv>) => {
         userId: auth.userId,
         userEmail: auth.userEmail,
         action: AUDIT_ACTIONS.UPDATE,
-        service: AUDIT_SERVICES.WORKSPACE,
+        resource: AUDIT_RESOURCES.WORKSPACE,
         source: AUDIT_SOURCE.API,
         // Ids only: never the image, nor the key that serves it.
         metadata: { vaultId: id, field: "logo" },
@@ -134,7 +134,7 @@ export const registerVaultLogoRoutes = (app: OpenAPIHono<ApiEnv>) => {
         userId: auth.userId,
         userEmail: auth.userEmail,
         action: AUDIT_ACTIONS.DELETE,
-        service: AUDIT_SERVICES.WORKSPACE,
+        resource: AUDIT_RESOURCES.WORKSPACE,
         source: AUDIT_SOURCE.API,
         metadata: { vaultId: id, field: "logo" },
       }),

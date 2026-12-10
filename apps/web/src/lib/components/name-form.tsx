@@ -40,7 +40,7 @@ export interface NameFormProps {
 }
 
 /**
- * The one field of "New vault", "Rename vault" and "Rename item". It sits
+ * The one field of "New vault", "Rename vault" and "Rename service". It sits
  * inside a dialog's content, which is mounted only while open, so each
  * opening starts from `initialName` again. A rename (a starting name) has
  * the name selected and cannot be saved unchanged.

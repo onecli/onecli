@@ -104,4 +104,18 @@ describe("a new key's draft, kept over a sign-in", () => {
     );
     expect(takeKeyDraft("o1")?.permissions).toEqual(["manage", "approve"]);
   });
+
+  // A draft parked before the use permission was removed.
+  it("drops the use permission a draft was parked with", () => {
+    window.sessionStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        orgId: "o1",
+        name: "n",
+        permissions: ["use", "approve"],
+        expiry: "30",
+      }),
+    );
+    expect(takeKeyDraft("o1")?.permissions).toEqual(["approve"]);
+  });
 });

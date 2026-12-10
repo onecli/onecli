@@ -82,7 +82,7 @@ beforeEach(() => {
 });
 
 describe("resolveOrgContext fallback", () => {
-  it("a member with NO created workspace resolves to the oldest membership org", async () => {
+  it("a member with NO created vault resolves to the oldest membership org", async () => {
     // MUTATION-TESTED (the membership fallback): revert the last-resort arm
     // and every directory-provisioned member, deleted-default-workspace member,
     // and multi-org member without a created workspace in their oldest org
@@ -92,7 +92,7 @@ describe("resolveOrgContext fallback", () => {
     ).resolves.toMatchObject({ organizationId: "org-oldest", userId: "u1" });
   });
 
-  it("a created workspace still wins over the membership fallback", async () => {
+  it("a created vault still wins over the membership fallback", async () => {
     state.defaultWorkspace = { id: "p1", organizationId: "org-newer" };
     await expect(
       resolveOrgContext({ fallbackToDefault: true }),

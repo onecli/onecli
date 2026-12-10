@@ -15,8 +15,6 @@ import { testConnection } from "@/lib/api/connection-test";
 
 vi.mock("@/lib/api-fetch", () => ({
   apiFetch: vi.fn(),
-  getWorkspaceId: () => undefined,
-  getOrganizationId: () => undefined,
 }));
 vi.mock("@/lib/api/connection-test", () => ({ testConnection: vi.fn() }));
 const save = vi.mocked(apiFetch);
@@ -73,7 +71,7 @@ const setup = (connectionId?: string, orgId?: string, stalled = false) => {
           },
         ]}
         connectionId={connectionId}
-        workspaceId="w"
+        vaultId="w"
         orgId={orgId}
         onSuccess={onSuccess}
         onError={onError}
@@ -105,7 +103,7 @@ const setup = (connectionId?: string, orgId?: string, stalled = false) => {
 describe("verified database credentials", () => {
   it.each([undefined, "", " "])(
     "fails closed before saving when the database has no nonempty explicit scope %j",
-    async (workspaceId) => {
+    async (vaultId) => {
       render(
         <QueryClientProvider client={new QueryClient()}>
           <DatabaseCredentialsFlow
@@ -123,7 +121,7 @@ describe("verified database credentials", () => {
                 secret: true,
               },
             ]}
-            workspaceId={workspaceId}
+            vaultId={vaultId}
             onSuccess={vi.fn()}
             onError={vi.fn()}
           />
@@ -156,7 +154,7 @@ describe("verified database credentials", () => {
             connectionType: "api_key",
           }}
           fields={postgres.connectionMethod.fields}
-          workspaceId="w"
+          vaultId="w"
           onSuccess={() => {}}
           onError={() => {}}
         />
@@ -180,7 +178,7 @@ describe("verified database credentials", () => {
     );
   });
   it.each([undefined, "existing"])(
-    "retries workspace duplicate/reconnect %s against the returned record without creating an attach marker",
+    "retries vault duplicate/reconnect %s against the returned record without creating an attach marker",
     async (connectionId) => {
       save
         .mockResolvedValueOnce(response("stored", false))
@@ -197,8 +195,8 @@ describe("verified database credentials", () => {
         JSON.parse(String(save.mock.calls[1]?.[1]?.body)).connectionId,
       ).toBe("stored");
       expect(test.mock.calls[1]?.[0].scope).toEqual({
-        kind: "workspace",
-        workspaceId: "w",
+        kind: "vault",
+        vaultId: "w",
       });
       fireEvent.click(screen.getByRole("button", { name: "Continue" }));
       expect(onSuccess).toHaveBeenCalledWith(undefined);
@@ -304,7 +302,7 @@ describe("verified database credentials", () => {
     checked({ ok: true, superuser: false });
     await screen.findByText("Connection verified");
   });
-  it.each(["refused", "malformed", "timeout"])(
+  it.each(["refused", "malformed", "failed"])(
     "does not verify or finish on %s save",
     async (failure) => {
       if (failure === "refused")
@@ -315,7 +313,9 @@ describe("verified database credentials", () => {
         );
       if (failure === "malformed")
         save.mockResolvedValue(new Response(JSON.stringify({ success: true })));
-      if (failure === "timeout")
+      // Any failed call. The real 25 second deadline is held by
+      // lib/api/connect-credentials.test.ts.
+      if (failure === "failed")
         save.mockRejectedValue(new Error("Saving timed out. Try again."));
       const { submit, onSuccess, onError } = setup();
       submit();
@@ -408,7 +408,7 @@ describe("SSL-off message", () => {
               defaultValue: "require",
             },
           ]}
-          workspaceId="w"
+          vaultId="w"
           onSuccess={vi.fn()}
           onError={vi.fn()}
         />

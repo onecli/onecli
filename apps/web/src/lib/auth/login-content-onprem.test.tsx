@@ -63,8 +63,8 @@ const renderScreen = (
   );
 
 const signIntoForm = async (user: ReturnType<typeof userEvent.setup>) => {
-  await user.type(screen.getByPlaceholderText("Email"), "op@example.test");
-  await user.type(screen.getByPlaceholderText("Password"), "hunter22hunter");
+  await user.type(screen.getByLabelText("Email"), "op@example.test");
+  await user.type(screen.getByLabelText("Password"), "hunter22hunter");
   await user.click(screen.getByRole("button", { name: "Sign in" }));
 };
 
@@ -114,12 +114,12 @@ describe("self-hosted sign-in screen", () => {
     // A password-only install is the normal shape, not a misconfiguration.
     renderScreen();
     expect(screen.queryByRole("button", { name: /Google/ })).toBeNull();
-    expect(screen.getByPlaceholderText("Password")).toBeTruthy();
+    expect(screen.getByLabelText("Password")).toBeTruthy();
 
     cleanup();
     renderScreen({ googleConfigured: true });
     expect(screen.getByRole("button", { name: /Google/ })).toBeTruthy();
-    expect(screen.getByPlaceholderText("Password")).toBeTruthy();
+    expect(screen.getByLabelText("Password")).toBeTruthy();
   });
 
   it("explains a refused social sign-in that redirected back here", () => {

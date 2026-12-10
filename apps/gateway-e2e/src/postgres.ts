@@ -47,19 +47,28 @@ printf 'local all all trust\\nhostssl all md5u all md5\\nhostssl all all all scr
   > "$PGDATA/pg_hba.conf"
 SQL
 exec docker-entrypoint.sh postgres -c ssl=on \\
-  -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key
+  -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key "$@"
 `;
 
 /** A running target server. */
 export interface PostgresTarget {
   /** The host port its 5432 is published on (127.0.0.1). */
   readonly port: number;
+  /**
+   * Run `sql` on the server itself as its superuser, not through the
+   * gateway: what another client of the same database does, or a look at
+   * the server's own state. Resolves with what psql printed.
+   */
+  exec(sql: string): Promise<string>;
   stop(): Promise<void>;
 }
 
 /** Start a TLS PostgreSQL server on a free host port; resolves once it
- *  accepts TLS logins. */
-export const startPostgresTarget = async (): Promise<PostgresTarget> => {
+ *  accepts TLS logins. `settings` are further server settings, each
+ *  `name=value` (`ssl_groups=...` for the key exchange it accepts). */
+export const startPostgresTarget = async (
+  settings: ReadonlyArray<string> = [],
+): Promise<PostgresTarget> => {
   const name = `onecli-e2e-pg-${String(process.pid)}-${String(Date.now())}`;
   // No `--rm`: a server that fails to start keeps its logs for the error.
   await run("docker", [
@@ -76,6 +85,9 @@ export const startPostgresTarget = async (): Promise<PostgresTarget> => {
     SERVER_IMAGE,
     "-c",
     SERVER_SCRIPT,
+    // `$0` of the script, then what it hands on to the server as "$@".
+    "sh",
+    ...settings.flatMap((setting) => ["-c", setting]),
   ]);
   const stop = async () => {
     await run("docker", ["rm", "-f", name]).catch(() => undefined);
@@ -87,7 +99,21 @@ export const startPostgresTarget = async (): Promise<PostgresTarget> => {
     if (!Number.isInteger(port)) {
       throw new Error(`no published port: ${stdout}`);
     }
-    return { port, stop };
+    const exec = async (sql: string): Promise<string> => {
+      const { stdout } = await run("docker", [
+        "exec",
+        name,
+        "psql",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-U",
+        "postgres",
+        "-XAtc",
+        sql,
+      ]);
+      return stdout.trim();
+    };
+    return { port, exec, stop };
   } catch (error) {
     const logs = await run("docker", ["logs", name]).then(
       ({ stdout, stderr }) => `${stdout}${stderr}`,

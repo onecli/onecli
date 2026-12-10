@@ -1,4 +1,5 @@
 import { db } from "@onecli/db";
+import type { Prisma } from "@onecli/db";
 import { NO_VAULT } from "../providers/access-check";
 import type { AccessCheck } from "../providers/access-check";
 import type { OrgRole } from "../providers";
@@ -98,3 +99,10 @@ export const membershipAccessCheck: AccessCheck = {
   vaultsManagedBy: async (userId, role, vaultIds) =>
     isAdmin(role) ? new Set(vaultIds) : ownedIds(userId, vaultIds),
 };
+
+/**
+ * Shares vaults with members, for a test that runs the stand-in above: a
+ * member row lets a person use the vault, an owner row lets them manage it.
+ */
+export const shareVaults = (rows: Prisma.WorkspaceAccessCreateManyInput[]) =>
+  db.workspaceAccess.createMany({ data: rows });

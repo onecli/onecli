@@ -1,38 +1,19 @@
 /**
- * Matches `/w/<workspaceId>` at the start of a pathname and captures the id.
- * Shared across sidebar, header, and navigation helpers so the pattern stays
- * consistent.
- */
-export const WORKSPACE_PATH_RE = /^\/w\/([^/]+)(?=\/|$)/;
-
-/**
- * Whether `pathname` is inside a workspace scope for workspace-scoped UI (the
- * approvals bell + pending-approvals poll). Only `/w/<id>` routes are —
- * workspace context comes from the URL, identically in both editions (the
- * whole dashboard is org-scoped).
- *
- * Distinct from `getWorkspaceId()` (`@/lib/api-fetch`), which answers "which
- * workspace id does the URL carry" — `undefined` in flat editions by design.
- */
-export const hasWorkspaceContext = (pathname: string): boolean =>
-  WORKSPACE_PATH_RE.test(pathname);
-
-/**
  * Matches `/org/<orgId>` or the short `/o/<orgId>` at the start of a
- * pathname and captures the id. The 3.0 screens live under `/o/`; `/org/`
+ * pathname and captures the id. The dashboard's screens live under `/o/`; `/org/`
  * stays until its pages are removed.
  */
 export const ORG_PATH_RE = /^\/(?:org|o)\/([^/]+)(?=\/|$)/;
 
-/** Matches only the short `/o/<orgId>` form: the 3.0 screens. */
+/** Matches only the short `/o/<orgId>` form: the dashboard's screens. */
 export const SCREENS_PATH_RE = /^\/o\/([^/]+)(?=\/|$)/;
 
-/** Whether `pathname` is one of the 3.0 screens, which draw the new shell. */
+/** Whether `pathname` is one of the dashboard's screens, which draw the shell. */
 export const isScreensPath = (pathname: string): boolean =>
   SCREENS_PATH_RE.test(pathname);
 
 /**
- * The organization a 3.0 screen's URL names, decoded, or null off those
+ * The organization a screen's URL names, decoded, or null off those
  * screens. Decoded because the builders below encode what they are given.
  */
 export const screensOrgId = (pathname: string): string | null => {
@@ -46,14 +27,6 @@ export const screensOrgId = (pathname: string): string | null => {
 };
 
 /**
- * Whether `pathname` names an org for the scoped reads (the proxy turns
- * `/w/<id>` and `/org/<id>` into the scope headers): every dashboard URL
- * but the account's, which belongs to the person and names none.
- */
-export const isOrgScopedPath = (pathname: string): boolean =>
-  hasWorkspaceContext(pathname) || ORG_PATH_RE.test(pathname);
-
-/**
  * The first-run steps of a new account: `/o/<orgId>/onboarding`. Under the
  * organization, so every call the steps make is scoped by the address like
  * any other screen's. Outside the dashboard: they draw their own page.
@@ -65,12 +38,12 @@ export const isOnboardingPath = (pathname: string): boolean =>
 
 /**
  * Whether `pathname` draws the dashboard: the home page (which forwards
- * into it), and every workspace, org and account URL. What a wait on one
+ * into it), and every short link, org and account URL. What a wait on one
  * of them should look like is the dashboard's own skeleton; any other
  * page (sign-in, onboarding, a join link) has its own look.
  */
 export const isDashboardPath = (pathname: string): boolean =>
-  (pathname === "/" || /^\/(w|org|o|account)(\/|$)/.test(pathname)) &&
+  (pathname === "/" || /^\/(v|org|o|account)(\/|$)/.test(pathname)) &&
   !isOnboardingPath(pathname);
 
 // ── Route builders ──────────────────────────────────────────────────────
@@ -85,15 +58,14 @@ export const isDashboardPath = (pathname: string): boolean =>
 const seg = (id: string) => encodeURIComponent(id);
 
 /**
- * The named pages under `/o/<orgId>/`. `""` is the overview. A page that
- * shows one thing has a letter and its own builder below (`v`, `i`, `a`).
+ * The named pages under `/o/<orgId>/`. `""` forwards to the vault the
+ * person last opened. A vault's own pages have their builder below
+ * (`vaultPath`).
  */
 export type ScreenPage =
   | ""
   | "vaults"
-  | "agents"
   | "usage"
-  | "activity"
   | "settings"
   | "settings/general"
   | "settings/api-keys"
@@ -102,7 +74,7 @@ export type ScreenPage =
   | "settings/plan"
   | "settings/members"
   | "settings/groups"
-  | "settings/shared-items"
+  | "settings/shared-services"
   | "settings/sign-in";
 
 export const screenPath = (orgId: string, page: ScreenPage = ""): string =>
@@ -152,32 +124,9 @@ export const vaultsPath = (
   return qs ? `${base}?${qs}` : base;
 };
 
-/**
- * `/o/<orgId>/agents`: every agent on the vaults the person can use, with
- * the list's place: `?vault=` the Vault filter's pick, `?q=` the search,
- * `?cursor=` the API's own `nextCursor`. Each is left out when empty, so
- * the first page of the whole list is the bare URL.
- */
-export const agentsPath = (
-  orgId: string,
-  {
-    vault,
-    q,
-    cursor,
-  }: { vault?: string | null; q?: string; cursor?: string | null } = {},
-): string => {
-  const query = new URLSearchParams();
-  if (vault) query.set("vault", vault);
-  if (q) query.set("q", q);
-  if (cursor) query.set("cursor", cursor);
-  const qs = query.toString();
-  const base = screenPath(orgId, "agents");
-  return qs ? `${base}?${qs}` : base;
-};
-
 const SCREENS_VAULT_RE = /^\/o\/[^/]+\/v\/([^/]+)(?=\/|$)/;
 
-/** The vault a 3.0 screen's URL names, decoded, or null on any other page. */
+/** The vault a screen's URL names, decoded, or null on any other page. */
 export const screensVaultId = (pathname: string): string | null => {
   const raw = pathname.match(SCREENS_VAULT_RE)?.[1];
   if (raw === undefined) return null;
@@ -189,228 +138,191 @@ export const screensVaultId = (pathname: string): string | null => {
 };
 
 /**
- * The tabs of a vault, in order. The first is the one a bare URL shows.
- * Recently deleted is not a tab: it is a dialog from the vault's menu, so
- * an old `?tab=deleted` link reads as the first tab.
+ * The pages of a vault, in the sidebar's order. `""` is its Overview, the
+ * page a bare vault URL shows.
  */
-export const VAULT_TABS = ["items", "agents", "people", "activity"] as const;
-export type VaultTab = (typeof VAULT_TABS)[number];
+export const VAULT_PAGES = [
+  "",
+  "sessions",
+  "services",
+  "identities",
+  "activity",
+] as const;
+export type VaultPage = (typeof VAULT_PAGES)[number];
 
-/** Reads `?tab=`: an unknown or missing value is the first tab. */
-export const vaultTabFrom = (value: string | null | undefined): VaultTab =>
-  VAULT_TABS.find((tab) => tab === value) ?? VAULT_TABS[0];
+const SCREENS_VAULT_PAGE_RE = /^\/o\/[^/]+\/v\/[^/]+(?:\/([^/]+))?/;
 
 /**
- * `/o/<orgId>/v/<vaultId>`, with `?tab=` for any tab but the first, and the
- * place in the tab's list: `?cursor=` for a later page (the API's
+ * The vault page a screen's URL is on or under (a service is under
+ * Services, a session under Agent sessions, an identity under Identities),
+ * or null off a vault.
+ */
+export const screensVaultPage = (pathname: string): VaultPage | null => {
+  const match = pathname.match(SCREENS_VAULT_PAGE_RE);
+  if (!match) return null;
+  const page = match[1] ?? "";
+  return VAULT_PAGES.find((known) => known === page) ?? null;
+};
+
+/** Where a list of a page stands: `?status=`, `?cursor=` and `?q=`. Each
+ *  is left out when empty. */
+interface ListPlaceQuery {
+  status?: string | null;
+  cursor?: string | null;
+  q?: string;
+}
+
+/** `base` with the list's place as its query. */
+const withListPlace = (
+  base: string,
+  { status, cursor, q }: ListPlaceQuery,
+): string => {
+  const query = new URLSearchParams();
+  if (status) query.set("status", status);
+  if (cursor) query.set("cursor", cursor);
+  if (q) query.set("q", q);
+  const qs = query.toString();
+  return qs ? `${base}?${qs}` : base;
+};
+
+/**
+ * `/o/<orgId>/v/<vaultId>` and the pages under it, with the place in a
+ * page's list: `?status=` for the half of a list that has two (the agent
+ * sessions that are over), `?cursor=` for a later page (the API's
  * `nextCursor`), `?q=` for its search.
  */
 export const vaultPath = (
   orgId: string,
   vaultId: string,
-  tab: VaultTab = VAULT_TABS[0],
-  { cursor, q }: { cursor?: string | null; q?: string } = {},
+  page: VaultPage = "",
+  place: ListPlaceQuery = {},
 ): string => {
-  const query = new URLSearchParams();
-  if (tab !== VAULT_TABS[0]) query.set("tab", tab);
-  if (cursor) query.set("cursor", cursor);
-  if (q) query.set("q", q);
-  const qs = query.toString();
-  const base = `/o/${seg(orgId)}/v/${seg(vaultId)}`;
-  return qs ? `${base}?${qs}` : base;
+  const vault = `/o/${seg(orgId)}/v/${seg(vaultId)}`;
+  return withListPlace(page === "" ? vault : `${vault}/${page}`, place);
 };
+
+/** `/o/<orgId>/v/<vaultId>/services/<serviceId>`: one service of a vault. */
+export const servicePath = (
+  orgId: string,
+  vaultId: string,
+  serviceId: string,
+): string => `${vaultPath(orgId, vaultId, "services")}/${seg(serviceId)}`;
+
+/** `/o/<orgId>/v/<vaultId>/sessions/<sessionId>`: one agent session of a
+ *  vault. */
+export const sessionPath = (
+  orgId: string,
+  vaultId: string,
+  sessionId: string,
+): string => `${vaultPath(orgId, vaultId, "sessions")}/${seg(sessionId)}`;
+
+/** `/o/<orgId>/v/<vaultId>/identities/<identityId>`: one identity of a
+ *  vault, with the place of its agent sessions list. */
+export const identityPath = (
+  orgId: string,
+  vaultId: string,
+  identityId: string,
+  place: ListPlaceQuery = {},
+): string =>
+  withListPlace(
+    `${vaultPath(orgId, vaultId, "identities")}/${seg(identityId)}`,
+    place,
+  );
 
 /** `/o/<orgId>/settings/apps/<provider>`: the organization's own OAuth
  *  app for one app. */
 export const orgAppPath = (orgId: string, provider: string): string =>
   `${screenPath(orgId, "settings/apps")}/${seg(provider)}`;
 
-/** `/o/<orgId>/i/<itemId>`. */
-export const itemPath = (orgId: string, itemId: string): string =>
-  `/o/${seg(orgId)}/i/${seg(itemId)}`;
-
-/** `/o/<orgId>/settings/shared-items`, with `?cursor=` for a later page of
+/** `/o/<orgId>/settings/shared-services`, with `?cursor=` for a later page of
  *  the list (the API's `nextCursor`). */
-export const sharedItemsPath = (
+export const sharedServicesPath = (
   orgId: string,
   { cursor }: { cursor?: string | null } = {},
 ): string => {
-  const base = screenPath(orgId, "settings/shared-items");
+  const base = screenPath(orgId, "settings/shared-services");
   return cursor
     ? `${base}?${new URLSearchParams({ cursor }).toString()}`
     : base;
 };
 
-/** `/o/<orgId>/settings/shared-items/<itemId>`: one shared item, with the
+/** `/o/<orgId>/settings/shared-services/<serviceId>`: one shared service, with the
  *  search (`?q=`) and the page (`?cursor=`) of the vaults it is shared
  *  with. Both are left out when empty. */
-export const sharedItemPath = (
+export const sharedServicePath = (
   orgId: string,
-  itemId: string,
+  serviceId: string,
   { q, cursor }: { q?: string; cursor?: string | null } = {},
 ): string => {
   const query = new URLSearchParams();
   if (q) query.set("q", q);
   if (cursor) query.set("cursor", cursor);
   const qs = query.toString();
-  const base = `${sharedItemsPath(orgId)}/${seg(itemId)}`;
+  const base = `${sharedServicesPath(orgId)}/${seg(serviceId)}`;
   return qs ? `${base}?${qs}` : base;
 };
 
-/** `/o/<orgId>/a/<agentId>`: an agent connected to a vault. Not the old
- *  `/w/` agent page, which `agentPagePath` builds. */
-export const connectedAgentPath = (orgId: string, agentId: string): string =>
-  `/o/${seg(orgId)}/a/${seg(agentId)}`;
+/** What a service's link needs to know of it. */
+export interface LinkedService {
+  id: string;
+  /** One of the organization's shared services, not the vault's own. */
+  shared: boolean;
+}
+
+/**
+ * Where a service's name links to, from a vault's pages. The vault's own
+ * service: its page in the vault. A shared service has no page there (the
+ * vault cannot read it as its own, 404): it links to the organization's
+ * page for it when this person may open that (`canOpenShared`), and to
+ * nothing when they may not, so the name is drawn as text. Every list
+ * that names a service builds its link here.
+ */
+export const serviceLink = (
+  orgId: string,
+  vaultId: string,
+  service: LinkedService,
+  canOpenShared: boolean,
+): string | null => {
+  if (!service.shared) return servicePath(orgId, vaultId, service.id);
+  return canOpenShared ? sharedServicePath(orgId, service.id) : null;
+};
+
+/**
+ * Where what agents may do with a service is set, for a vault.
+ * The vault's own service: its page. A shared service: the vault's
+ * Services page, whose "Shared by your organization" list sets it for this
+ * vault, and which everyone who can use the vault can open.
+ */
+export const servicePermissionPath = (
+  orgId: string,
+  vaultId: string,
+  service: LinkedService,
+): string =>
+  service.shared
+    ? vaultPath(orgId, vaultId, "services")
+    : servicePath(orgId, vaultId, service.id);
 
 /**
  * Where "go to this org" lands: the org switcher, every post-join /
  * post-create redirect, and the fallbacks that need SOME page
- * of the org. The 3.0 overview, `/o/<orgId>`, which turns away a person
- * who is not a member. One helper, so the landing moves for all of them at
- * once.
+ * of the org. `/o/<orgId>`, which forwards to the vault the person last
+ * opened there and turns away a person who is not a member. One helper,
+ * so the landing moves for all of them at once.
  */
 export const orgHomePath = (orgId: string): string => screenPath(orgId);
 
-/** The pages under `/w/<workspaceId>/`. `""` is the workspace root: the
- *  catch-all that sends an old address on to its vault. */
-export type WorkspacePage =
-  | ""
-  | "agents"
-  | "activity"
-  | "connections"
-  | "settings"
-  | "settings/general"
-  | "settings/install"
-  | "settings/api-key";
-
-export const workspacePath = (
-  workspaceId: string,
-  page: WorkspacePage = "",
-): string =>
-  page === "" ? `/w/${seg(workspaceId)}` : `/w/${seg(workspaceId)}/${page}`;
-
 /**
- * `/w/<workspaceId>/agents/<agentId>[/<section>]`, addressed by ids rather
- * than by the current pathname (contrast `agentSectionPath`, which derives
- * the workspace from the URL the caller is on). `section` is one of our own
- * literals (`AgentSection.section`), never user input; `""` is the index,
- * which redirects to the agent's first section.
+ * `/v/<vaultId>`: the short link to a vault. It names no organization: the
+ * page finds it and forwards into the vault (`VaultLinkForward`). For a
+ * caller that knows the vault and not its organization (a landing after
+ * sign-in, the page an app's connect returns to).
  */
-export const agentPagePath = (
-  workspaceId: string,
-  agentId: string,
-  section = "",
-): string => {
-  const base = `${workspacePath(workspaceId, "agents")}/${seg(agentId)}`;
-  return section === "" ? base : `${base}/${section}`;
-};
-
-/** `/w/<workspaceId>/agents/<agentId>[/<section>]` — the agent page and the
- *  section under it. */
-const AGENT_PAGE_RE = /^\/w\/[^/]+\/agents\/([^/]+)(?:\/([^/]*))?/;
-
-export interface AgentPageMatch {
-  agentId: string;
-  /** The section under the agent page; `""` is the index (it redirects). */
-  section: string;
-}
-
-/**
- * Read an agent-page URL. One matcher, because several surfaces need the
- * same two facts (the dashboard chrome: is this the full-height agent page?
- * the sidebar and rail: which agent, which section?), and hand-rolled
- * copies of this shape drifted apart the last time they existed.
- */
-export const matchAgentPage = (pathname: string): AgentPageMatch | null => {
-  const [, agentId, section] = pathname.match(AGENT_PAGE_RE) ?? [];
-  return agentId === undefined ? null : { agentId, section: section ?? "" };
-};
-
-/**
- * Whether `pathname` is inside an agent's own page. The one workspace surface
- * that owns its full height and scroll (its sections bring their own
- * `SectionShell`), so the dashboard chrome hands the whole detail subtree its frame.
- */
-export const isAgentPagePath = (pathname: string): boolean =>
-  matchAgentPage(pathname) !== null;
-
-/**
- * Prefix an absolute dashboard path with `/w/<workspaceId>` from the current
- * pathname. Used by shared dashboard components (connections tabs, settings
- * panes, app detail) so a "Secrets" tab click inside `/w/<id>/connections`
- * resolves to `/w/<id>/connections/secrets`.
- *
- * The whole dashboard is org-scoped — a bare `/agents`-style path 404s
- * everywhere — so outside a workspace scope this degrades to the org's workspaces
- * list (or home when even the org is unknown) instead of returning the bare
- * `targetPath`. Callers rendered on org-level pages should pass explicit
- * org-scoped hrefs rather than rely on this degradation.
- */
-export const withWorkspacePrefix = (
-  currentPathname: string,
-  targetPath: string,
-): string => {
-  const match = currentPathname.match(WORKSPACE_PATH_RE);
-  if (match) return `/w/${match[1]}${targetPath}`;
-  const orgId = currentPathname.match(ORG_PATH_RE)?.[1];
-  return orgId ? orgHomePath(orgId) : "/";
-};
-
-/** The agent detail page. Agents are workspace-scoped
- * (`/w/<workspaceId>/agents/<id>`), so this only resolves fully inside a
- * workspace scope — elsewhere it degrades like `withWorkspacePrefix`. The id is
- * percent-encoded: ids normally come from our API, but a crafted value would
- * otherwise splice extra path segments into the link. */
-export const agentPath = (currentPathname: string, agentId: string): string =>
-  withWorkspacePrefix(
-    currentPathname,
-    `/agents/${encodeURIComponent(agentId)}`,
-  );
-
-/** A section of the agent page (`/connections`, `/settings`). `section` is
- * one of our own literals, never user input; `""` is the index, which
- * redirects to the agent's first section. */
-export const agentSectionPath = (
-  currentPathname: string,
-  agentId: string,
-  section: string,
-): string => {
-  const base = agentPath(currentPathname, agentId);
-  return section === "" ? base : `${base}/${section}`;
-};
+export const shortVaultPath = (vaultId: string): string => `/v/${seg(vaultId)}`;
 
 /** The last-visited org, written client-side on org pages and read by the
  * server's default-org resolution. One definition so writer and reader
  * can't drift. */
 export const DEFAULT_ORG_COOKIE = "onecli-default-org";
 
-/**
- * Where an org-scope connections link goes: organization credentials have
- * no screen, so the vaults list.
- */
-export const orgConnectionsPath = (orgId: string): string =>
-  screenPath(orgId, "vaults");
-
-/**
- * Resolve a path inside the connections section, scoped to the current page.
- * Single source of truth so callers never hardcode a bare `/connections...`
- * path (which 404s everywhere on the org-scoped surface).
- *
- * - Workspace page: `/w/<id>/connections{sub}`            (derived from `pathname`)
- * - Org page:     `<basePath>{sub}` when given, else
- *                 `/org/<id>/settings/global-connections{sub}`   (derived from `pathname`)
- *
- * `sub` is the path under the connections root, e.g. "" (root),
- * `/apps/<provider>`, or `/vaults/<provider>`.
- */
-export const connectionsPath = (
-  { pathname, basePath }: { pathname: string; basePath?: string },
-  sub = "",
-): string => {
-  if (basePath) return `${basePath}${sub}`;
-  const workspaceMatch = pathname.match(WORKSPACE_PATH_RE);
-  if (workspaceMatch) return `/w/${workspaceMatch[1]}/connections${sub}`;
-  const orgId = pathname.match(ORG_PATH_RE)?.[1];
-  if (orgId) return `${orgConnectionsPath(orgId)}${sub}`;
-  return "/";
-};
+/** The page where a person approves an agent's request for a session. */
+export const START_SESSION_PATH = "/start-session";

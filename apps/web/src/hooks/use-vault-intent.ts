@@ -3,9 +3,8 @@
 import { useCallback, useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useQueryKeys } from "@/hooks/use-query-keys";
-import { list as listItems } from "@/lib/api/v2-items";
+import { list as listServices } from "@/lib/api/v2-services";
 import { get as getVault } from "@/lib/api/v2-vaults";
-import { vaultItemsPageKey } from "./use-items";
 
 /** How long a pointer rests on a vault link before its reads start: a
  *  sweep across the grid asks for nothing. */
@@ -20,7 +19,7 @@ export interface VaultIntentProps {
 
 /**
  * Starts a vault's two first reads (the vault, and its first page of
- * items) when the person shows they are about to open it: a pointer that
+ * services) when the person shows they are about to open it: a pointer that
  * rests on its link, or the keyboard landing on it. Next has prefetched the
  * page itself; this fills the data the page asks for first, so it opens
  * with its rows instead of their skeleton.
@@ -46,8 +45,8 @@ export const useVaultIntent = () => {
         retry: false,
       });
       void queryClient.prefetchQuery({
-        queryKey: vaultItemsPageKey(queryKeys, vaultId, null),
-        queryFn: () => listItems(vaultId, null),
+        queryKey: queryKeys.v2.services.page(vaultId, null),
+        queryFn: () => listServices(vaultId, null),
         retry: false,
       });
     },

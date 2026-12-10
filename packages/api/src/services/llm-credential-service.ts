@@ -86,15 +86,15 @@ const byPrecedence = (
   return aScope - bScope || aProvider - bProvider || a.id.localeCompare(b.id);
 };
 
-export const resolveAgentLlmCredential = async (
-  agent: { id: string; workspaceId: string },
+export const resolveVaultLlmCredential = async (
+  workspaceId: string,
   organizationId: string,
   /** Pass a `where` you already computed — it costs three queries to build. */
   precomputedWhere?: Prisma.SecretWhereInput,
 ): Promise<ResolvedLlmCredential | null> => {
   const where =
     precomputedWhere ??
-    (await injectableSecretWhere(agent, agent.workspaceId, organizationId));
+    (await injectableSecretWhere(workspaceId, organizationId));
   const candidates = await db.secret.findMany({
     where: {
       deletedAt: null,

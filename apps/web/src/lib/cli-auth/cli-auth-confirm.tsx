@@ -31,7 +31,7 @@ interface CliAuthConfirmProps {
 }
 
 export const CliAuthConfirm = ({ code }: CliAuthConfirmProps) => {
-  const { data, isPending, isError } = useCliConnectOptions();
+  const { data, isPending, isError } = useCliConnectOptions(code);
   // Who the key is made for. A failed read only hides the line.
   const email = useMe().data?.user.email ?? null;
   const confirm = useConfirmCliSession();
@@ -255,8 +255,9 @@ export const CliAuthConfirm = ({ code }: CliAuthConfirmProps) => {
       </div>
 
       <p className="text-muted-foreground mt-6 max-w-xs text-center text-xs">
-        This makes a key for your terminal. It acts as you, in the vaults you
-        can use. You can revoke it in Settings.
+        {data?.useOnly
+          ? "This signs this computer in as an identity. It can start agent sessions on the vaults you can use, and nothing else. You can remove it in Settings."
+          : "This makes a key for your terminal and signs this computer in as an identity. The key acts as you, in the vaults you can use. You can revoke both in Settings."}
       </p>
     </Layout>
   );

@@ -1,3 +1,4 @@
+import { noRequestsClosedYet } from "../services/access-request-expiry";
 import { Hono, type Context } from "hono";
 import { setCookie, getCookie, deleteCookie } from "hono/cookie";
 import { z } from "zod";
@@ -39,7 +40,7 @@ import {
   oauthStateCookieOptions,
   type OAuthStatePayload,
 } from "../lib/oauth-state";
-import { dashboardUrl } from "../lib/dashboard-url";
+import { addServiceUrl } from "../lib/dashboard-url";
 import {
   getApiCallbackOrigin,
   getAppOrigin,
@@ -73,7 +74,7 @@ import { parseConfigBody } from "../validations/app-config";
 import {
   withAudit,
   AUDIT_ACTIONS,
-  AUDIT_SERVICES,
+  AUDIT_RESOURCES,
   AUDIT_SOURCE,
 } from "../services/audit-service";
 import {
@@ -85,10 +86,6 @@ import {
 } from "../services/app-blocklist-service";
 import { logger } from "../lib/logger";
 import { setPartialGrantParams } from "../apps/missing-permissions";
-import {
-  grantConnectingAgent,
-  resolveConnectingAgent,
-} from "../services/agent-connect-grant-service";
 import { registerGitHubAppShareRoutes } from "./github-app-share";
 
 const docsBaseURL = "https://onecli.sh/docs/guides/credential-stubs";
@@ -356,9 +353,9 @@ export const appRoutes = () => {
       : // The caller's origin is the fallback so an unconfigured self-hosted
         // instance hands out a link that actually resolves for them, rather
         // than the localhost default nobody but a local dev can open.
-        `This app is not configured yet. Go to ${dashboardUrl(
-          `/connections?connect=${provider}`,
-          { workspaceId },
+        `This app is not configured yet. Go to ${addServiceUrl(
+          workspaceId,
+          provider,
           getRequestOrigin(c.req.raw),
         )} to set up your credentials.`;
 
@@ -404,16 +401,6 @@ export const appRoutes = () => {
     async (c) => {
       const provider = c.req.param("provider")!;
       const auth = c.get("auth");
-      // The agent this connect started from (its Connections section, the
-      // chat, an agent's connect link): a created or re-added connection is
-      // switched on for it. Resolved here, at the authenticated end and
-      // before any org interceptor, so an org connect naming one is refused
-      // like every other door, and the id the state signs is already fenced.
-      const rawAgentId = c.req.query("agent_id");
-      if (c.req.query("_org") && rawAgentId) {
-        await resolveConnectingAgent(null, rawAgentId);
-      }
-
       const orgResponse = await getOAuthOrg().tryHandleOrgAuthorize(
         auth,
         c,
@@ -444,9 +431,6 @@ export const appRoutes = () => {
       }
 
       const connectionId = c.req.query("connectionId");
-      const rawAgentName = c.req.query("agent_name");
-      const agentName = rawAgentName ? rawAgentName.slice(0, 128) : undefined;
-      const agentId = await resolveConnectingAgent(workspaceId, rawAgentId);
 
       const accessLevel = resolveAccessLevel(
         appDef.connectionMethod,
@@ -486,13 +470,11 @@ export const appRoutes = () => {
         // The token exchange must send the exact redirect_uri used here.
         redirectPath,
         ...(connectionId ? { connectionId } : {}),
-        ...(agentName ? { agentName } : {}),
-        ...(agentId ? { agentId } : {}),
         // The token level the provider is asked for. Signed so the callback
         // exchanges the code the same way the consent screen issued it.
         ...(accessLevel.value ? { accessLevel: accessLevel.value } : {}),
         // Who started the connect: the callback is unauthenticated, so this is
-        // the only way the grant it makes for the connecting agent can be
+        // the only way the service it adds to the connecting session can be
         // attributed in the audit log. Signed with the rest of the state, so
         // not forgeable.
         ...(auth.userId ? { userId: auth.userId } : {}),
@@ -605,14 +587,14 @@ export const appRoutes = () => {
       }
 
       if (!state.workspaceId) {
-        return errorRedirect("Missing workspace in state");
+        return errorRedirect("Missing vault in state");
       }
 
       const stateWorkspace = await db.workspace.findUnique({
         where: { id: state.workspaceId },
         select: { organizationId: true },
       });
-      if (!stateWorkspace) return errorRedirect("Workspace not found");
+      if (!stateWorkspace) return errorRedirect("Vault not found");
       const stateOrgId = stateWorkspace.organizationId;
 
       // Microsoft can send duplicate callbacks -- the first with a valid code
@@ -631,13 +613,10 @@ export const appRoutes = () => {
         );
         if (justCreated) {
           const successParams = new URLSearchParams({ status: "success" });
-          if (state.agentName) {
-            successParams.set("agent_name", state.agentName as string);
-          }
-          // Same attach-step params as the primary success path — this IS the
-          // success redirect for the connection the first callback created.
+          // The same params as the primary success path: this IS the success
+          // redirect for the connection the first callback created.
           successParams.set("connected", justCreated.id);
-          successParams.set("workspaceId", state.workspaceId);
+          successParams.set("vaultId", state.workspaceId);
           return c.redirect(
             `${appOrigin}/app-connect/${provider}?${successParams}`,
           );
@@ -706,18 +685,15 @@ export const appRoutes = () => {
         }
       }
 
-      // The freshly-CREATED connection id rides the success redirect so the
-      // popup can offer the post-connect attach step. A consent that landed on
-      // an existing connection doesn't: its grants stay as they are (a fresh
-      // connect only adds the connecting agent, below).
+      // The freshly-CREATED connection id rides the success redirect, so the
+      // connect window can tell the dashboard which service was added. A
+      // consent that landed on an existing connection adds none. Either way
+      // no agent session changes: a person adds a service to a session.
       let createdId: string | null = null;
       // The connection this consent landed on, created or re-authenticated.
       let connectionId: string;
-      // The agent the connect started from (signed at /authorize, fenced
-      // there), and the actor: the callback is unauthenticated, so both come
-      // from the signed state.
-      const connectingAgentId =
-        typeof state.agentId === "string" ? state.agentId : undefined;
+      // The actor: the callback is unauthenticated, so it comes from the
+      // signed state.
       const actorId = typeof state.userId === "string" ? state.userId : null;
 
       if (provider === "github-app") {
@@ -742,14 +718,6 @@ export const appRoutes = () => {
         }
         connectionId = result.connection.id;
         if (result.status === "created") createdId = connectionId;
-        if (!state.connectionId) {
-          await grantConnectingAgent(
-            state.workspaceId,
-            connectionId,
-            connectingAgentId,
-            actorId,
-          );
-        }
       } else if (reconnectId) {
         const updated = await reconnectConnection(
           { workspaceId: state.workspaceId },
@@ -762,17 +730,6 @@ export const appRoutes = () => {
           },
         );
         connectionId = updated.id;
-        // A fresh connect (no reconnect asked for) that landed on this
-        // account by name: on for the connecting agent too. An explicit
-        // Reconnect only refreshes credentials and grants nothing.
-        if (!state.connectionId) {
-          await grantConnectingAgent(
-            state.workspaceId,
-            updated.id,
-            connectingAgentId,
-            actorId,
-          );
-        }
       } else {
         await getConnectionHooks().beforeCreate(stateOrgId);
         const fresh = await createConnection(
@@ -787,16 +744,9 @@ export const appRoutes = () => {
           },
         );
         createdId = fresh.id;
+        // A new connection is in the vault, and in no agent session until a
+        // person adds it to one.
         connectionId = fresh.id;
-        // A new workspace connection is on for no agent, except the one the
-        // connect started from; the post-connect dialog is where the user
-        // turns others on.
-        await grantConnectingAgent(
-          state.workspaceId,
-          fresh.id,
-          connectingAgentId,
-          actorId,
-        );
       }
 
       if (appDef.blocklist?.length) {
@@ -810,15 +760,12 @@ export const appRoutes = () => {
       flushGatewayCache({ workspaceId: state.workspaceId });
 
       const successParams = new URLSearchParams({ status: "success" });
-      if (state.agentName) {
-        successParams.set("agent_name", state.agentName as string);
-      }
-      // `connected` (NOT `connectionId` — that param means "re-authenticate
-      // this connection" on the popup page) + the workspace, so the popup can
-      // offer grants for the brand-new connection.
+      // `connected` (NOT `connectionId`: that param means "re-authenticate
+      // this connection" on the connect page) and the vault, so the window
+      // can tell the dashboard which service was added, and where.
       if (createdId) {
         successParams.set("connected", createdId);
-        successParams.set("workspaceId", state.workspaceId);
+        successParams.set("vaultId", state.workspaceId);
       }
       // Permissions the user unticked on the consent screen: the popup warns
       // and offers to try again on this same connection.
@@ -920,14 +867,6 @@ export const appRoutes = () => {
       const body = (await c.req
         .json()
         .catch(() => null)) as ConnectRequestBody | null;
-      // An org connect (`X-Organization-Id`) naming an agent is refused here,
-      // before the org interceptor takes the request: agents live in
-      // workspaces. The workspace arm resolves it below, once the workspace
-      // is known.
-      if (c.req.header("x-organization-id")) {
-        await resolveConnectingAgent(null, body?.agentId);
-      }
-
       // The org this connect actually lands in. The legacy `X-Organization-Id`
       // interceptor (`tryHandleOrgConnect`, below) re-scopes the request to the
       // named org, which need NOT be the workspace-derived
@@ -987,13 +926,6 @@ export const appRoutes = () => {
       }
 
       const workspaceId = requireWorkspaceId(auth);
-      // The agent this connect started from: a created or re-added
-      // connection is switched on for it. Fenced before anything is stored,
-      // so a foreign or unknown id is a 404 and leaves no connection behind.
-      const connectingAgentId = await resolveConnectingAgent(
-        workspaceId,
-        body?.agentId,
-      );
 
       // Workspace-scoped connect starts with no config link — body-provided
       // credentials have no minting config. The credentials-import branch below
@@ -1005,10 +937,9 @@ export const appRoutes = () => {
       };
 
       let connection: { id: string };
-      // The freshly-CREATED connection (never a reconnect/duplicate): the popup's
-      // post-connect attach step only offers grants for brand-new connections.
-      // An existing one keeps its grants (a re-add only adds the connecting
-      // agent).
+      // The freshly-CREATED connection (never a reconnect or a duplicate):
+      // the answer names it, so the dashboard knows a service was added. No
+      // agent session changes on either path.
       let created: { id: string; label: string | null } | null = null;
 
       if (body?.connectionId) {
@@ -1039,14 +970,8 @@ export const appRoutes = () => {
             credentials,
             workspaceConnectionOpts,
           );
-          // Connecting an account that is already here: every grant stays as
-          // it is, and it is on for the connecting agent too.
-          await grantConnectingAgent(
-            workspaceId,
-            duplicate.id,
-            connectingAgentId,
-            auth.userId,
-          );
+          // Connecting an account that is already here: its permissions and
+          // the sessions that have it stay as they are.
         } else {
           await getConnectionHooks().beforeCreate(auth.organizationId);
           const fresh = await createConnection(
@@ -1057,13 +982,6 @@ export const appRoutes = () => {
           );
           connection = fresh;
           created = { id: fresh.id, label: fresh.label };
-          // On for no agent, except the one the connect started from.
-          await grantConnectingAgent(
-            workspaceId,
-            fresh.id,
-            connectingAgentId,
-            auth.userId,
-          );
         }
       }
 
@@ -1098,9 +1016,9 @@ export const appRoutes = () => {
 
       await flushGatewayCache({ workspaceId });
 
-      // `connection` is present only for a brand-new connection: the popup's
-      // attach step keys on it (an existing one keeps its grants, plus the
-      // connecting agent on a re-add).
+      // `connection` is present only for a brand-new connection: the
+      // dashboard reads it as "a service was added". A reconnect or a
+      // duplicate answers only the id.
       return c.json({
         success: true,
         connectionId: connection.id,
@@ -1181,6 +1099,7 @@ export const appRoutes = () => {
     }
 
     const workspaceId = requireWorkspaceId(auth);
+    const closed = noRequestsClosedYet();
     await withAudit(
       () =>
         upsertAppConfig(
@@ -1188,15 +1107,16 @@ export const appRoutes = () => {
           provider,
           values,
           appDef.configurable!.fields,
+          closed,
         ),
       () => ({
         workspaceId,
         userId: auth.userId,
         userEmail: auth.userEmail,
         action: AUDIT_ACTIONS.UPDATE,
-        service: AUDIT_SERVICES.APP_CONFIG,
+        resource: AUDIT_RESOURCES.APP_CONFIG,
         source: AUDIT_SOURCE.API,
-        metadata: { provider },
+        metadata: { provider, closedRequests: closed.count },
       }),
     );
 
@@ -1208,16 +1128,17 @@ export const appRoutes = () => {
     const auth = c.get("auth");
     const provider = c.req.param("provider")!;
     const workspaceId = requireWorkspaceId(auth);
+    const closed = noRequestsClosedYet();
     await withAudit(
-      () => deleteAppConfig({ workspaceId }, provider),
+      () => deleteAppConfig({ workspaceId }, provider, closed),
       () => ({
         workspaceId,
         userId: auth.userId,
         userEmail: auth.userEmail,
         action: AUDIT_ACTIONS.DELETE,
-        service: AUDIT_SERVICES.APP_CONFIG,
+        resource: AUDIT_RESOURCES.APP_CONFIG,
         source: AUDIT_SOURCE.API,
-        metadata: { provider },
+        metadata: { provider, closedRequests: closed.count },
       }),
     );
     return c.body(null, 204);
@@ -1236,17 +1157,27 @@ export const appRoutes = () => {
       );
     }
     const workspaceId = requireWorkspaceId(auth);
+    const closed = noRequestsClosedYet();
     await withAudit(
       () =>
-        toggleAppConfigEnabled({ workspaceId }, provider, parsed.data.enabled),
+        toggleAppConfigEnabled(
+          { workspaceId },
+          provider,
+          parsed.data.enabled,
+          closed,
+        ),
       () => ({
         workspaceId,
         userId: auth.userId,
         userEmail: auth.userEmail,
         action: AUDIT_ACTIONS.UPDATE,
-        service: AUDIT_SERVICES.APP_CONFIG,
+        resource: AUDIT_RESOURCES.APP_CONFIG,
         source: AUDIT_SOURCE.API,
-        metadata: { provider, enabled: parsed.data.enabled },
+        metadata: {
+          provider,
+          enabled: parsed.data.enabled,
+          closedRequests: closed.count,
+        },
       }),
     );
     return c.json({ success: true });

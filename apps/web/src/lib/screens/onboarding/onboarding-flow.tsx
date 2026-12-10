@@ -3,11 +3,9 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import {
-  ARRIVAL_GIVE_UP_MS,
-  useVaultAgentPresence,
-} from "@/hooks/use-connected-agents";
-import { useCliLoginArrival } from "@/hooks/use-keys";
+import { useFirstLiveSession } from "@/hooks/use-agent-sessions";
+import { useComputerArrival } from "@/hooks/use-identities";
+import { ARRIVAL_GIVE_UP_MS } from "@/hooks/use-poll-until-found";
 import { useFirstTestCall } from "@/hooks/use-v2-activity";
 import { useVault } from "@/hooks/use-vaults";
 import { screenPath } from "@/lib/navigation";
@@ -15,7 +13,7 @@ import { useAuth } from "@/providers/auth-provider";
 import { isNotYours, requestIdOf } from "@/lib/screens/refusals";
 import { ScreenNotFound } from "@/lib/screens/screen-not-found";
 import { ScreenError } from "@/lib/screens/screen-error";
-import { AddItemDialog } from "@/lib/screens/add-item/add-item-dialog";
+import { AddServiceDialog } from "@/lib/screens/add-service/add-service-dialog";
 import { ClosedTerminalPrompt } from "./closed-terminal-prompt";
 import { ConnectStep } from "./connect-step";
 import { OnboardingChecklist } from "./onboarding-checklist";
@@ -33,8 +31,8 @@ export interface OnboardingFlowProps {
 
 /**
  * The first-run page: a prompt with no secret to paste into an agent, then
- * a checklist that follows the agent's sign-in, its connection and its
- * first call through the gateway, until all three are done. A page left
+ * a checklist that follows the agent's sign-in, its first live agent
+ * session and its first call through the gateway, until all three are done. A page left
  * alone stops asking after 10 minutes, and asks again when the person
  * comes back to it. Once the terminal has signed in, the page sends the
  * person back to it, with the prompt only behind a link.
@@ -79,8 +77,8 @@ export const OnboardingFlow = ({
     };
   }, [timedOut]);
   const watching = signedIn && vault.isSuccess && !timedOut;
-  const login = useCliLoginArrival(watching);
-  const arrival = useVaultAgentPresence(vaultId, watching);
+  const login = useComputerArrival(watching);
+  const session = useFirstLiveSession(vaultId, watching);
   const firstCall = useFirstTestCall(vaultId, watching);
 
   if (vaultId === "" || (vault.isError && isNotYours(vault.error))) {
@@ -134,10 +132,10 @@ export const OnboardingFlow = ({
             orgId={orgId}
             vaultId={vaultId}
             signedIn={signedInAlready}
-            agentName={arrival.data?.name ?? null}
+            sessionName={session.data?.name ?? null}
             call={firstCall.data ?? null}
             timedOut={timedOut}
-            isError={login.isError || arrival.isError || firstCall.isError}
+            isError={login.isError || session.isError || firstCall.isError}
             onAddApp={() => setAddOpen(true)}
           />
         )}
@@ -146,11 +144,10 @@ export const OnboardingFlow = ({
         ) : null}
       </div>
       {vault.data ? (
-        <AddItemDialog
+        <AddServiceDialog
           vault={{
             id: vaultId,
             name: vault.data.name,
-            personal: vault.data.personal,
             logoUrl: vault.data.logoUrl,
           }}
           open={addOpen}

@@ -6,13 +6,14 @@ import { Button } from "@onecli/ui/components/button";
 import { useSourceStatus } from "@/hooks/use-sources";
 import type { SourceProvider } from "@/lib/api/gateway-sources";
 import type { VaultSource } from "@/lib/api/v2-sources";
-import { AppIcon } from "@/lib/screens/add-item/app-icon";
+import { AppIcon } from "@/lib/screens/add-service/app-icon";
 import { ConnectSourceForm } from "./connect-source-form";
 import { DisconnectSourceDialog } from "./disconnect-source-dialog";
 import {
   SOURCE_ICONS,
   SOURCE_NAMES,
   STANDING_WORDS,
+  sourceUse,
   standingOf,
   statusLine,
 } from "./source-words";
@@ -49,6 +50,11 @@ export const SourceRow = ({ vault, provider, source }: SourceRowProps) => {
           <span className="text-muted-foreground block truncate text-xs">
             {statusLine(source ? source.createdAt : null)}
           </span>
+          {source ? (
+            <span className="text-muted-foreground block text-xs break-words">
+              {sourceUse(source.sessionsCanList)}
+            </span>
+          ) : null}
         </span>
         {standing === "not_connected" ? (
           connecting ? null : (
@@ -100,7 +106,7 @@ export const SourceRow = ({ vault, provider, source }: SourceRowProps) => {
               aria-label={`Check ${name} again`}
               onClick={() => void status.refetch()}
             >
-              {status.isFetching ? "Checking..." : "Check again"}
+              {status.isFetching ? "Checking…" : "Check again"}
             </Button>
           ) : null}
           <Button
@@ -117,6 +123,7 @@ export const SourceRow = ({ vault, provider, source }: SourceRowProps) => {
       <DisconnectSourceDialog
         vault={vault}
         provider={provider}
+        sessionsCanList={source?.sessionsCanList}
         open={disconnectOpen}
         onOpenChange={setDisconnectOpen}
       />

@@ -9,6 +9,7 @@ import {
   formOf,
   formProblems,
   keptLimit,
+  limitChanged,
   limitText,
   targetEditable,
   targetsText,
@@ -64,7 +65,7 @@ describe("rule words", () => {
   it("says every vault, and owns up to an older rule that names people", () => {
     expect(appliesTo({ identities: [] })).toBe("Every vault");
     expect(appliesTo({ identities: [{ type: "user", id: "u1" }] })).toBe(
-      "Every vault, for 1 named person or agent",
+      "Every vault, for 1 named person or group",
     );
   });
 
@@ -79,7 +80,7 @@ describe("rule words", () => {
     expect(appliesTo(chosen, names)).toBe("Prod, 1 more vault");
     expect(vaultIdsOf(chosen)).toEqual(["v1", "v2"]);
     expect(appliesEditable(chosen)).toBe(true);
-    expect(appliesEditable({ identities: [{ type: "agent", id: "a1" }] })).toBe(
+    expect(appliesEditable({ identities: [{ type: "user", id: "u1" }] })).toBe(
       false,
     );
   });
@@ -103,7 +104,7 @@ describe("rule words", () => {
       createBody({ ...form, appliesTo: "every", vaultIds: ["v1"] }),
     ).not.toHaveProperty("identities");
     expect(
-      updateBody({ ...form, appliesTo: "every", vaultIds: ["v1"] }, ALL)
+      updateBody({ ...form, appliesTo: "every", vaultIds: ["v1"] }, ALL, rule())
         .identities,
     ).toEqual([]);
   });
@@ -133,12 +134,19 @@ describe("rule words", () => {
       rateLimit: 60,
       rateLimitWindow: "minute",
     });
-    expect(updateBody(sixty, NONE)).toMatchObject({
+    expect(updateBody(sixty, NONE, rule())).toMatchObject({
       rateLimit: 60,
       rateLimitWindow: "minute",
     });
     // Switched off, an edit clears it; a create sends none.
-    expect(updateBody({ ...sixty, limitOn: false }, NONE)).toMatchObject({
+    const limited = rule({
+      action: "allow",
+      rateLimit: 60,
+      rateLimitWindow: "minute",
+    });
+    expect(
+      updateBody({ ...sixty, limitOn: false }, NONE, limited),
+    ).toMatchObject({
       rateLimit: null,
       rateLimitWindow: null,
     });
@@ -149,8 +157,36 @@ describe("rule words", () => {
     const ask = { ...sixty, does: "ask" as const, limit: "0" };
     expect(formProblems(ask, ALL)).toEqual({});
     expect(createBody(ask)).not.toHaveProperty("rateLimit");
-    expect(updateBody(ask, NONE)).not.toHaveProperty("rateLimit");
+    expect(updateBody(ask, NONE, limited)).not.toHaveProperty("rateLimit");
     expect(keptLimit({ ...ask, limit: "1200" })).toBe("1,200 per minute");
+  });
+
+  it("sends an Allow rule's limit on edit only when it changes", () => {
+    const limited = rule({
+      action: "allow",
+      rateLimit: 600,
+      rateLimitWindow: "hour",
+    });
+    const form = formOf(limited);
+    // A rename keeps the limit without sending it: a plan without limits
+    // refuses any limit it is sent.
+    expect(limitChanged({ ...form, name: "Renamed" }, limited)).toBe(false);
+    const renamed = updateBody({ ...form, name: "Renamed" }, NONE, limited);
+    expect(renamed).not.toHaveProperty("rateLimit");
+    expect(renamed).not.toHaveProperty("rateLimitWindow");
+    // A new number or a new window sends both.
+    expect(updateBody({ ...form, limit: "700" }, NONE, limited)).toMatchObject({
+      rateLimit: 700,
+      rateLimitWindow: "hour",
+    });
+    expect(updateBody({ ...form, window: "day" }, NONE, limited)).toMatchObject(
+      { rateLimit: 600, rateLimitWindow: "day" },
+    );
+    // A rule with no limit, edited without one, sends none.
+    const open = rule({ action: "allow" });
+    expect(updateBody(formOf(open), NONE, open)).not.toHaveProperty(
+      "rateLimit",
+    );
   });
 
   it("shows each target kind in short words", () => {
@@ -241,10 +277,13 @@ describe("rule words", () => {
   });
 
   it("clears approval and limit when an edit makes the rule Never", () => {
-    const form = formOf(
-      rule({ action: "allow", rateLimit: 5, rateLimitWindow: "minute" }),
-    );
-    expect(updateBody({ ...form, does: "never" }, ALL)).toEqual({
+    const limited = rule({
+      action: "allow",
+      rateLimit: 5,
+      rateLimitWindow: "minute",
+    });
+    const form = formOf(limited);
+    expect(updateBody({ ...form, does: "never" }, ALL, limited)).toEqual({
       name: "No deletes",
       action: "block",
       requireApproval: false,
@@ -262,7 +301,7 @@ describe("rule words", () => {
   });
 
   it("never sends who the rule names, nor a target it could not draw", () => {
-    const body = updateBody(formOf(rule()), NONE);
+    const body = updateBody(formOf(rule()), NONE, rule());
     expect(body).not.toHaveProperty("targets");
     expect(body).not.toHaveProperty("identities");
     expect(body).not.toHaveProperty("conditions");

@@ -40,7 +40,7 @@ const USES_KEYS = /\bqueryKey\b|\bQueryKeys\b|\buseQueryKeys\b/;
 
 /** Code that reads the scope off the address or the request's headers. */
 const READS_ADDRESS_SCOPE =
-  /window\.location\.pathname|\bgetOrganizationId\b|\bgetWorkspaceId\b|\bcommittedApiScope\b/;
+  /window\.location\.pathname|\bgetOrganizationId\b|\bcommittedApiScope\b/;
 
 describe("the scope of query keys", () => {
   it("is built in one place, from the route being drawn", () => {
