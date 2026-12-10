@@ -16,7 +16,7 @@
 
 ### <img alt="" src="assets/icons/logo.svg" width="24" height="29" align="absmiddle"> OneCLI
 
-<a href="https://onecli.sh">Website</a> · <a href="https://onecli.sh/docs">Docs</a> · <a href="https://onecli.sh/pricing">Pricing</a>
+<a href="https://onecli.sh">Website</a> · <a href="https://onecli.sh/docs">Docs</a>
 
 **OneCLI is an open-source vault for the keys your AI agents use.**
 
