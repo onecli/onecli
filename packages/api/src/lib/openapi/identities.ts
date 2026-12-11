@@ -43,7 +43,13 @@ import {
   canHashCredentials,
   CREDENTIAL_PEPPER_MISSING_MESSAGE,
 } from "../credentials";
-import { pageArgs, pageQuerySchema, pageSchema, toPage } from "./cursor";
+import {
+  pageArgs,
+  pageQuerySchema,
+  pageSchema,
+  toPage,
+  type PageScope,
+} from "./cursor";
 import { errorJson, errorResponse, idParams } from "./errors";
 import { identityOf } from "./caller";
 import { v2Route } from "./route";
@@ -487,10 +493,10 @@ export const registerIdentityRoutes = (app: OpenAPIHono<ApiEnv>) => {
     const auth = c.get("auth");
     const { id } = c.req.valid("param");
     const query = c.req.valid("query");
-    const scope = {
+    const scope: PageScope = {
       list: `vault-identities:${query.kind}`,
       organizationId: auth.organizationId,
-      vaultId: id,
+      filters: { vault: id },
     };
     const rows = await listVaultIdentities(
       auth,
@@ -609,10 +615,10 @@ export const registerIdentityRoutes = (app: OpenAPIHono<ApiEnv>) => {
     const { id } = c.req.valid("param");
     const query = c.req.valid("query");
     const identity = await readableIdentity(auth, id);
-    const scope = {
+    const scope: PageScope = {
       list: "auth-keys",
       organizationId: auth.organizationId,
-      identityId: identity.id,
+      filters: { identity: identity.id },
     };
     const rows = await listAuthKeys(identity, pageArgs(query, scope));
     const page = toPage(rows, query, scope);
@@ -702,10 +708,10 @@ export const registerIdentityRoutes = (app: OpenAPIHono<ApiEnv>) => {
   app.openapi(listComputersRoute, async (c) => {
     const auth = c.get("auth");
     const query = c.req.valid("query");
-    const scope = {
+    const scope: PageScope = {
       list: "computers",
       organizationId: auth.organizationId,
-      userId: auth.userId,
+      filters: { user: auth.userId },
     };
     const rows = await listOwnComputers(auth, pageArgs(query, scope));
     const page = toPage(rows, query, scope);
