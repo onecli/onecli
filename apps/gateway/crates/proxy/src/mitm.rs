@@ -717,7 +717,6 @@ async fn resolve_rules(
             not_in_session: resp.not_in_session,
             withheld: resp.withheld,
             credential_unavailable: resp.credential_unavailable,
-            credential_unavailable_vault: resp.credential_unavailable_vault,
             credential_skipped: resp.credential_skipped,
             intercept_token,
             plan: resp.plan,

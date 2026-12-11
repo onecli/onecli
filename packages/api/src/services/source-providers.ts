@@ -15,6 +15,7 @@
 export const SOURCE_PROVIDERS = {
   bitwarden: { name: "Bitwarden", sessionsCanList: true },
   onepassword: { name: "1Password", sessionsCanList: false },
+  keepersecurity: { name: "Keeper Security", sessionsCanList: false },
 } as const satisfies Record<string, { name: string; sessionsCanList: boolean }>;
 
 const knownProvider = (

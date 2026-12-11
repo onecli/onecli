@@ -158,7 +158,9 @@ export const pairProblem = (
     case "not_yours":
       return "You cannot change this vault's external sources.";
     case "no_answer":
-      return `${name} did not answer. Check that it is running and try again.`;
+      return provider === "keepersecurity"
+        ? `${name} did not answer. Try again in a moment.`
+        : `${name} did not answer. Check that it is running and try again.`;
     case "unreachable":
       return "Could not reach the gateway. Nothing changed. Try again.";
     case "failed":

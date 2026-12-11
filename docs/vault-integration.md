@@ -1,6 +1,6 @@
 # Vault Integration
 
-Connect an external password manager to a OneCLI vault so the gateway can inject credentials on demand, without storing them on the server. Each vault has its own connections: connect a password manager to every vault whose agent sessions should use it. The two providers reach a session in different ways. Bitwarden serves only a session that lists it. 1Password needs no listing: a session that has a key that points at 1Password gets its value. Two providers are supported, with different models:
+Connect an external password manager to a OneCLI vault so the gateway can inject credentials on demand, without storing them on the server. Each vault has its own connections: connect a password manager to every vault whose agent sessions should use it. The providers reach a session in different ways. Bitwarden serves only a session that lists it. 1Password and Keeper Security need no listing: a session that has a key that points at one of them gets its value. Three providers are supported, with different models:
 
 - **[Bitwarden](https://bitwarden.com)** (via the [Agent Access SDK](https://github.com/bitwarden/agent-access)): an on-demand fallback. When no service in the OneCLI vault matches a request's host, and the session lists Bitwarden, the gateway asks your Bitwarden vault for a credential by domain.
 - **[1Password](https://1password.com)** (via a Service Account): a value source for explicit keys. A key can reference `op://vault/item/field` instead of storing an encrypted value, and the gateway resolves the reference at request time.
@@ -86,7 +86,7 @@ Setup: on the vault's **Services** page, open the **...** menu, choose **Externa
 
 Keeper Security connects with a [Secrets Manager](https://docs.keeper.io/keeperpam/secrets-manager/overview) application instead of app pairing, and it is not a hostname-matched fallback: it supplies values for keys you explicitly point at it. A key with a `keeper://<record-uid>/field/<name>` reference ([Keeper notation](https://docs.keeper.io/en/keeperpam/secrets-manager/about/keeper-notation)) is resolved through the Keeper Secrets Manager SDK at request time, so the value never sits in the OneCLI database. Only the connection's configuration is stored, encrypted, per vault.
 
-Setup: share the records to use with a Secrets Manager application in Keeper. Then, in the vault's **...** menu choose **External sources**, click **Connect** on **Keeper Security** and paste the application's one-time access token, or its configuration (JSON or base64). A one-time token is single-use: OneCLI binds it to a reusable configuration, stores only that, and discards the token. Keys that reference Keeper records are created through the API: `POST /v1/secrets` with `valueSource: "keepersecurity"` and a `keepersecurityRef`, for the vault named in `X-Workspace-Id`. The gateway lists the application's records and their fields at `GET /v1/vault/keepersecurity/{records,records/{recordUid}/fields}`.
+Setup: share the records to use with a Secrets Manager application in Keeper. Then, on the vault's **Services** page, open the **...** menu, choose **External sources** and click **Connect** on **Keeper Security**. Pick the **Configuration method** (one-time access token, base64 configuration or JSON configuration) and paste the application's token or configuration. A one-time token is single-use: OneCLI binds it to a reusable configuration, stores only that, and discards the token. Keys that reference Keeper records are created through the API: `POST /v1/secrets` with `valueSource: "keepersecurity"` and a `keepersecurityRef`, for the vault named in `X-Workspace-Id`. The gateway lists the application's records and their fields at `GET /v1/vault/keepersecurity/{records,records/{recordUid}/fields}`.
 
 ## Architecture
 
@@ -96,7 +96,7 @@ The integration is provider-agnostic: each provider implements the `ExternalSour
 Browser ──► Gateway /v1/vault/:provider/pair   (pairing / connecting)
 Agent   ──► Gateway CONNECT host:443            (credential injection)
               │
-              ├─ Service matched? ──► inject it (op:// values resolve via 1Password)
+              ├─ Service matched? ──► inject it (op:// and keeper:// values resolve via 1Password and Keeper)
               └─ No match + the session lists Bitwarden? ──► ask Bitwarden ──► inject
 ```
 

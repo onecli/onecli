@@ -2069,7 +2069,6 @@ async fn serve_proxied(
         not_in_session: resolved.not_in_session,
         withheld: resolved.withheld,
         credential_unavailable: resolved.credential_unavailable,
-        credential_unavailable_vault: resolved.credential_unavailable_vault,
         credential_skipped: resolved.credential_skipped,
         intercept_token: None,
         plan: resolved.plan,

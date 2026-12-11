@@ -2815,7 +2815,6 @@ pub(crate) mod tests {
             not_in_session: None,
             withheld: Vec::new(),
             credential_unavailable: None,
-            credential_unavailable_vault: None,
             credential_skipped: false,
             intercept_token: None,
             plan: "free".to_string(),

@@ -2244,7 +2244,6 @@ impl PolicyEngineExt for PolicyEngine {
         let SecretInjections {
             rules: injection_rules,
             unavailable: secret_unavailable,
-            unavailable_vault: secret_unavailable_vault,
         } = self
             .resolve_secret_injections(session, hostname, &inject_selection)
             .await?;
@@ -2386,7 +2385,6 @@ impl PolicyEngineExt for PolicyEngine {
 
         let mut rules = Vec::with_capacity(injectable.len());
         let mut unavailable = None;
-        let mut unavailable_vault = None;
         for secret in injectable {
             // Resolve the value from its source (inline column, or a live
             // 1Password / Keeper reference); a failure skips the secret, exactly as a decrypt
@@ -2425,11 +2423,7 @@ impl PolicyEngineExt for PolicyEngine {
             rules.push(secret_injection_rule(secret, effective_value.expose()));
         }
 
-        Ok(SecretInjections {
-            rules,
-            unavailable,
-            unavailable_vault,
-        })
+        Ok(SecretInjections { rules, unavailable })
     }
     /// Produce a secret's plaintext value from its source — the encrypted column
     /// (inline) or a live 1Password / Keeper reference. Returns `None` (after logging) when
@@ -4100,7 +4094,6 @@ mod tests {
             not_in_session: None,
             withheld: Vec::new(),
             credential_unavailable: None,
-            credential_unavailable_vault: None,
             credential_skipped: false,
             plan: "pro".to_string(),
             policy_rules_v2: db::PolicyV2Rules::default(),
@@ -4152,7 +4145,6 @@ mod tests {
             not_in_session: None,
             withheld: Vec::new(),
             credential_unavailable: None,
-            credential_unavailable_vault: None,
             credential_skipped: false,
             plan: "pro".to_string(),
             policy_rules_v2: db::PolicyV2Rules::default(),

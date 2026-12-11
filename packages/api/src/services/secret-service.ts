@@ -426,11 +426,10 @@ export const buildSecretCreate = async (
 
   // ── Value resolved from Keeper Secrets Manager at request time ──
   if (valueSource === "keepersecurity") {
-    // Like 1Password, the Keeper connection is per-workspace.
     if (!scope.workspaceId) {
       throw new ServiceError(
         "BAD_REQUEST",
-        "keepersecurity is only available for workspace-scoped secrets",
+        "Keeper Security is only available for secrets in a vault",
       );
     }
     if (!input.keepersecurityRef) {
@@ -588,11 +587,14 @@ export const deleteSecret = async (
 };
 
 /**
- * Whether an update sets a new value (an inline value, or a 1Password
- * reference): a rotation, audited as `rotate`, which moves `rotated_at`.
+ * Whether an update sets a new value (an inline value, or a 1Password or
+ * Keeper Security reference): a rotation, audited as `rotate`, which moves
+ * `rotated_at`.
  */
 export const isRotation = (input: UpdateSecretInput): boolean =>
-  input.valueSource === "onepassword" || input.value !== undefined;
+  input.valueSource === "onepassword" ||
+  input.valueSource === "keepersecurity" ||
+  input.value !== undefined;
 
 export const updateSecret = async (
   scope: TenantScope,
@@ -655,7 +657,7 @@ export const updateSecret = async (
     if (!scope.workspaceId) {
       throw new ServiceError(
         "BAD_REQUEST",
-        "keepersecurity is only available for workspace-scoped secrets",
+        "Keeper Security is only available for secrets in a vault",
       );
     }
     if (!input.keepersecurityRef)
