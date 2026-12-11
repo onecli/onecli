@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.3.0](https://github.com/onecli/onecli/compare/v3.2.0...v3.3.0) (2026-12-11)
+
+
+### Features
+
+* devices and machines, the vault Access page, and access requests removed ([#675](https://github.com/onecli/onecli/issues/675)) ([9aabc7b](https://github.com/onecli/onecli/commit/9aabc7b2b59f63bfbca536ae47e952fd7c19deca))
+
 ## [3.2.0](https://github.com/onecli/onecli/compare/v3.1.0...v3.2.0) (2026-12-10)
 
 
