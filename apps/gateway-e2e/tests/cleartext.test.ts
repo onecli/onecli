@@ -39,14 +39,14 @@ const expectRefused = (
   expect(res.status).toBe(403);
   expect(res.header("x-should-retry")).toBe("false");
   expect(res.json()).toMatchObject({ error: "cleartext_refused", host });
-  // The body never names the item or the value.
+  // The body never names the service or the value.
   expect(res.body).not.toContain(SECRET);
   expect(res.body).not.toContain(OTHER);
 };
 
 const rowsOf = async (cx: Cx) =>
   cx.db.prisma.requestLog.findMany({
-    where: { agentId: cx.ids.agent },
+    where: { agentSessionId: cx.ids.session },
     orderBy: { createdAt: "asc" },
   });
 
@@ -55,12 +55,12 @@ describe("no credential over plain http", () => {
     "a secret not allowed over http is refused, nothing dialed, one blocked row",
     async (cx) => {
       const upstream = await cx.upstream();
-      await cx.seed({ grantAll: true, secrets: [secretOn(false)] });
+      await cx.seed({ permitAll: true, secrets: [secretOn(false)] });
       const gw = await cx.startGateway();
 
       const res = await throughProxy(gw.origin, {
         url: upstream.url("/v1/models"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
 
       expectRefused(res, "127.0.0.1");
@@ -86,17 +86,17 @@ describe("no credential over plain http", () => {
     "the shipping default: a row left at the database default refuses",
     async (cx) => {
       const upstream = await cx.upstream();
-      await cx.seed({ grantAll: true, secrets: [secretOn(true)] });
+      await cx.seed({ permitAll: true, secrets: [secretOn(true)] });
       // Reset the column to the migration's own DEFAULT, so the flag comes
       // from the database, not from the suite's fixture default.
       await cx.db.prisma.$executeRawUnsafe(
-        `UPDATE secrets SET allow_plain_http = DEFAULT WHERE id = '${cx.ids.workspace}-sec-0'`,
+        `UPDATE secrets SET allow_plain_http = DEFAULT WHERE id = '${cx.ids.vault}-sec-0'`,
       );
       const gw = await cx.startGateway();
 
       const res = await throughProxy(gw.origin, {
         url: upstream.url("/v1/models"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
 
       expectRefused(res, "127.0.0.1");
@@ -106,12 +106,12 @@ describe("no credential over plain http", () => {
 
   scenario("the same secret allowed over http is sent", async (cx) => {
     const upstream = await cx.upstream();
-    await cx.seed({ grantAll: true, secrets: [secretOn(true)] });
+    await cx.seed({ permitAll: true, secrets: [secretOn(true)] });
     const gw = await cx.startGateway();
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/v1/models"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     expect(res.status).toBe(200);
@@ -123,14 +123,14 @@ describe("no credential over plain http", () => {
     const upstream = await cx.upstream();
     // A secret for another host: nothing injects on the stub's host.
     await cx.seed({
-      grantAll: true,
+      permitAll: true,
       secrets: [{ ...secretOn(false), hostPattern: "api.example.com" }],
     });
     const gw = await cx.startGateway();
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/open"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     expect(res.status).toBe(200);
@@ -143,14 +143,14 @@ describe("no credential over plain http", () => {
     async (cx) => {
       const upstream = await cx.upstream();
       await cx.seed({
-        grantAll: true,
+        permitAll: true,
         secrets: [secretOn(true), secretOn(false, OTHER, "x-other")],
       });
       const gw = await cx.startGateway();
 
       const res = await throughProxy(gw.origin, {
         url: upstream.url("/v1/models"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
 
       expectRefused(res, "127.0.0.1");
@@ -163,12 +163,12 @@ describe("no credential over plain http", () => {
     "the query never reaches the body, the row or the warn line",
     async (cx) => {
       const upstream = await cx.upstream();
-      await cx.seed({ grantAll: true, secrets: [secretOn(false)] });
+      await cx.seed({ permitAll: true, secrets: [secretOn(false)] });
       const gw = await cx.startGateway();
 
       const res = await throughProxy(gw.origin, {
         url: upstream.url("/v1/models?key=secret&page=2"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
 
       expectRefused(res, "127.0.0.1");
@@ -199,14 +199,14 @@ describe("no credential over plain http", () => {
     "a websocket upgrade over http:// takes the same refusal",
     async (cx) => {
       const upstream = await cx.upstreamWs();
-      await cx.seed({ grantAll: true, secrets: [secretOn(false)] });
+      await cx.seed({ permitAll: true, secrets: [secretOn(false)] });
       const gw = await cx.startGateway();
 
       // Absolute-form, with the upgrade headers: the plain-http leg of a
       // websocket (ws://), which the CONNECT path never sees.
       const res = await throughProxy(gw.origin, {
         url: `http://${upstream.authority}/socket`,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         headers: {
           connection: "Upgrade",
           upgrade: "websocket",
@@ -231,7 +231,7 @@ describe("no credential over plain http", () => {
     "an app connection (heyreach): refused when not allowed",
     async (cx) => {
       await cx.seed({
-        grantAll: true,
+        permitAll: true,
         appConnections: [
           {
             provider: "heyreach",
@@ -244,7 +244,7 @@ describe("no credential over plain http", () => {
 
       const res = await throughProxy(gw.origin, {
         url: "http://api.heyreach.io/api/public/auth/CheckApiKey",
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
 
       expectRefused(res, "api.heyreach.io");

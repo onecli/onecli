@@ -1,6 +1,7 @@
 export type ServiceErrorCode =
   | "NOT_FOUND"
   | "BAD_REQUEST"
+  | "UNAUTHENTICATED"
   | "UNPROCESSABLE"
   | "CONFLICT"
   | "FORBIDDEN"
@@ -34,3 +35,12 @@ export class ServiceError extends Error {
     this.name = "ServiceError";
   }
 }
+
+/** The reason a 409 carries when a live row already holds the name. */
+export const NAME_TAKEN_ISSUE = "name_taken";
+
+/** The 409 for a name a live row already holds, said with `message`. */
+export const nameTakenError = (message: string): ServiceError =>
+  new ServiceError("CONFLICT", message, [
+    { field: "name", issue: NAME_TAKEN_ISSUE, message },
+  ]);

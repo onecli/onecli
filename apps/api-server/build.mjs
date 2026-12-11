@@ -31,7 +31,5 @@ const bundle = (entry, outfile) =>
   });
 
 await bundle("src/index.ts", "dist/index.mjs");
-// The vault data move, a one-shot command run from the same image.
-await bundle("src/vault-move.ts", "dist/vault-move.mjs");
 // The ciphertext re-encrypt pass, a one-shot command run from the same image.
 await bundle("src/ciphertext-rewrap.ts", "dist/ciphertext-rewrap.mjs");

@@ -89,10 +89,10 @@ export const COLOR_GROUPS: { title: string; tokens: ColorToken[] }[] = [
       { name: "brand-ink", light: "#0b5530", dark: "#56d18d", use: "links" },
       { name: "brand-wash", light: "#e2f4e7", dark: "#16301f", use: "tint" },
       {
-        name: "vault-shared",
+        name: "vault",
         light: "#1f6f66",
         dark: "#237b71",
-        use: "shared vault tile",
+        use: "vault tile",
       },
     ],
   },

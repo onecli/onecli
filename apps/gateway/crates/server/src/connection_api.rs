@@ -61,6 +61,12 @@ const PRIVATE_HOST: Failure = (
     "The host resolves to a private or reserved address, which this OneCLI gateway does not connect to. Use the server's public address, or ask your OneCLI administrator to allow it.",
 );
 
+const OWN_STORE: Failure = (
+    StatusCode::UNPROCESSABLE_ENTITY,
+    "PRIVATE_DESTINATION",
+    "The host is this OneCLI gateway's own database or cache, which it never connects to for a service. Use the address of the database you want to reach.",
+);
+
 const LOOKUP_TIMED_OUT: Failure = (
     StatusCode::GATEWAY_TIMEOUT,
     "DESTINATION_LOOKUP_TIMEOUT",
@@ -77,7 +83,12 @@ fn login_failure(error: &dbproxy_postgres::server::UpstreamError) -> Failure {
         UpstreamError::Tls(_) => TLS_HANDSHAKE,
         UpstreamError::Rejected(_) => LOGIN_REJECTED,
         UpstreamError::Dial(dbproxy::upstream::DialError::Unreachable) => UNREACHABLE,
-        UpstreamError::Dial(dbproxy::upstream::DialError::Refused { .. }) => PRIVATE_HOST,
+        UpstreamError::Dial(dbproxy::upstream::DialError::Refused {
+            own_store: false, ..
+        }) => PRIVATE_HOST,
+        UpstreamError::Dial(dbproxy::upstream::DialError::Refused {
+            own_store: true, ..
+        }) => OWN_STORE,
         UpstreamError::Dial(dbproxy::upstream::DialError::LookupTimedOut { .. }) => {
             LOOKUP_TIMED_OUT
         }
@@ -140,7 +151,7 @@ pub async fn test_connection(
             (
                 StatusCode::BAD_REQUEST,
                 "INVALID_SCOPE",
-                "Specify exactly one workspace or organization scope.",
+                "Specify exactly one vault or organization scope.",
             )
         };
         let auth = if parts.headers.contains_key("x-organization-id") {
@@ -285,6 +296,7 @@ mod tests {
             (
                 UpstreamError::Dial(DialError::Refused {
                     host: secret.into(),
+                    own_store: false,
                 }),
                 "PRIVATE_DESTINATION",
             ),

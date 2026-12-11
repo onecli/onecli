@@ -89,7 +89,7 @@ const logoOf = (org: string) =>
 
 const auditOf = (org: string) =>
   db.auditLog.findMany({
-    where: { organizationId: org, service: "organization" },
+    where: { organizationId: org, resource: "organization" },
     select: { action: true, userId: true, metadata: true },
     orderBy: { createdAt: "asc" },
   });

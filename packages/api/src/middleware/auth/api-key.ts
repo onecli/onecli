@@ -7,7 +7,8 @@ import {
   defaultWorkspaceIn,
 } from "../../services/managing-key-service";
 import type { ManagingKeyPrincipal } from "../../services/managing-key-service";
-import { authenticateAgentCredential } from "../../services/agent-auth";
+import { authenticateAgentSession } from "../../services/agent-session-auth";
+import { checkAuthKey } from "../../services/auth-key-check";
 import { hasActiveMembership, resolveUserEmail } from "./resolve";
 
 /**
@@ -21,9 +22,13 @@ import { hasActiveMembership, resolveUserEmail } from "./resolve";
  *   fires only after a successful key lookup.
  * - `"invalid-key"` — an `oc_` bearer was presented but failed authentication
  *   (unknown/revoked key, demoted holder, workspace outside the key's org, …).
- * - `"agent-credential"`: a live agent credential (`oc_agent_`), which is
- *   never a person's key. Strict mode answers 403, so its holder is not told
+ * - `"agent-session-token"`: a live agent session's token (`oc_agent_`),
+ *   which is never a person's key. Strict mode answers 403, so its holder is not told
  *   to sign in again.
+ * - `"auth-key"`: an identity's auth key (`oc_auth_`) that checks out, on a
+ *   route that is not for an identity. Strict mode answers 403.
+ * - `AuthKeyTriesBlocked`: an auth key from an address that failed too
+ *   often. The key was not looked up. Answered 429 in every mode.
  * - `null` — the request carried no `oc_` bearer at all (no header, another
  *   scheme, or a non-OneCLI token) — nothing here to authenticate.
  *
@@ -34,8 +39,22 @@ export type ApiKeyAuthResult =
   | AuthContext
   | "missing-workspace"
   | "invalid-key"
-  | "agent-credential"
+  | "agent-session-token"
+  | "auth-key"
+  | AuthKeyTriesBlocked
   | null;
+
+/** An auth key was sent from an address that must wait before it tries. */
+export interface AuthKeyTriesBlocked {
+  authKeyRetryAfterSeconds: number;
+}
+
+export const isAuthKeyTriesBlocked = (
+  result: ApiKeyAuthResult,
+): result is AuthKeyTriesBlocked =>
+  typeof result === "object" &&
+  result !== null &&
+  "authKeyRetryAfterSeconds" in result;
 
 /**
  * The `oc_` bearer a request carries, or `null` when it presents none (no
@@ -122,6 +141,8 @@ const managingKeyContext = async (
 export const authenticateApiKey = async (
   request: Request,
   requireWorkspace: boolean,
+  /** The caller's address. Read only for an auth key, where tries count. */
+  address: () => string,
 ): Promise<ApiKeyAuthResult> => {
   const token = apiKeyBearer(request);
   if (!token) return null;
@@ -136,16 +157,26 @@ export const authenticateApiKey = async (
       ? managingKeyContext(principal, request, requireWorkspace)
       : "invalid-key";
   }
-  if (parsed?.kind === "agent") {
-    // An agent's own credential is never a person's key. One that checks
+  if (parsed?.kind === "agentSession") {
+    // An agent session's token is never a person's key. One that checks
     // out is told so (a 403 upstream): signing in again would not help its
     // holder, and the answer says only what the holder already holds. One
     // that does not check out is a bad key like any other.
-    return (await authenticateAgentCredential(token))
-      ? "agent-credential"
+    return (await authenticateAgentSession(token))
+      ? "agent-session-token"
       : "invalid-key";
   }
-  // A connect token, or an `oc_` token of no known shape: never a person's
+  if (parsed?.kind === "authKey") {
+    // An identity's auth key is never a person's key either. One that
+    // checks out, paused or not, is told this call is not for it. One that
+    // does not is a bad key like any other, and counts as a failed try.
+    const checked = await checkAuthKey(token, address);
+    if (checked?.is === "blocked") {
+      return { authKeyRetryAfterSeconds: checked.retryAfterSeconds };
+    }
+    return checked ? "auth-key" : "invalid-key";
+  }
+  // An `oc_` token of no known shape: never a person's
   // key.
   return "invalid-key";
 };

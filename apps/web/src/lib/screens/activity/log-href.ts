@@ -1,14 +1,13 @@
-import { screenPath, vaultPath } from "@/lib/navigation";
+import { vaultPath } from "@/lib/navigation";
 import { daysBounds, fromOf, type TimeSpan } from "./activity-words";
 
 /**
  * The log's place in the URL: its filters and its page. The same keys on
- * the Activity page and on a vault's Activity tab, whose other params
- * (`?tab=`) are kept as they are.
+ * a vault's Activity tab and a session's page, whose other params (`?tab=`)
+ * are kept as they are. The vault is in the path, never a param.
  */
 export const LOG_PARAMS = [
-  "vault",
-  "agent",
+  "session",
   "result",
   "time",
   "from",
@@ -20,6 +19,10 @@ export type LogParam = (typeof LOG_PARAMS)[number];
 
 export type LogChanges = Partial<Record<LogParam, string | null>>;
 
+/** Usage's filters move the same way. Its page is no one vault's, so it
+ *  has the one param the log does not: the vault. */
+export type UsageChanges = Partial<Record<"vault" | "session", string | null>>;
+
 /**
  * `pathname` with `current`'s params and `changes` applied. A null or empty
  * change removes its key. A change to a filter starts the list over, so it
@@ -28,7 +31,7 @@ export type LogChanges = Partial<Record<LogParam, string | null>>;
 export const logHref = (
   pathname: string,
   current: URLSearchParams,
-  changes: LogChanges,
+  changes: LogChanges | UsageChanges,
 ): string => {
   const query = new URLSearchParams(current);
   const filterChanged = Object.keys(changes).some((key) => key !== "cursor");
@@ -45,7 +48,7 @@ export const logHref = (
  *  `now`; `days` (UTC, first and last) is a range of whole days. */
 export interface ActivityLinkFilters {
   vault?: string | null;
-  agent?: string | null;
+  session?: string | null;
   result?: string | null;
   time?: Exclude<TimeSpan, "any" | "range">;
   days?: { first: string; last?: string };
@@ -54,10 +57,12 @@ export interface ActivityLinkFilters {
 /** The URL changes that narrow a log to `filters`. A time filter always
  *  carries its `from` (and a range its `to`): the log reads its span from
  *  them, so `?time=` alone would name a span while showing all time. */
-const linkChanges = (filters: ActivityLinkFilters, now: number): LogChanges => {
+const linkChanges = (
+  filters: Omit<ActivityLinkFilters, "vault">,
+  now: number,
+): LogChanges => {
   const changes: LogChanges = {
-    vault: filters.vault,
-    agent: filters.agent,
+    session: filters.session,
     result: filters.result,
   };
   if (filters.days) {
@@ -70,20 +75,21 @@ const linkChanges = (filters: ActivityLinkFilters, now: number): LogChanges => {
   return changes;
 };
 
-/** `/o/<orgId>/activity` narrowed to `filters`: the one way to link into
- *  the Activity page. `now` is given so a test can fix it. */
+/**
+ * The log over `filters`. Activity is a vault's page, so the link needs a
+ * vault: with none in `filters` (a count over every vault) there is no log
+ * to open, and the answer is undefined. `now` is given so a test can fix it.
+ */
 export const activityHref = (
   orgId: string,
   filters: ActivityLinkFilters = {},
   now: number = Date.now(),
-): string =>
-  logHref(
-    screenPath(orgId, "activity"),
-    new URLSearchParams(),
-    linkChanges(filters, now),
-  );
+): string | undefined => {
+  const { vault, ...rest } = filters;
+  return vault ? vaultActivityHref(orgId, vault, rest, now) : undefined;
+};
 
-/** A vault's Activity tab narrowed the same way (the vault is the page's). */
+/** A vault's Activity narrowed the same way (the vault is the page's). */
 export const vaultActivityHref = (
   orgId: string,
   vaultId: string,

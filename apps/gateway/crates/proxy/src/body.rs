@@ -39,28 +39,60 @@ pub struct Head {
     pub complete: bool,
 }
 
-/// Read whole chunks of `stream` until at least `limit` bytes are held or the
-/// body ends. The last chunk is kept whole, so `bytes` can exceed `limit`.
+/// How long [`read_head`] waits for the head of a body, all of it. The
+/// upstream's response line has come by then, so the limit on that wait is
+/// spent, and the client has not been sent a byte yet. An upstream that
+/// sends a few bytes and then holds would otherwise keep the request
+/// waiting for ever.
+pub const HEAD_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Read whole chunks of `stream` until at least `limit` bytes are held, the
+/// body ends, or [`HEAD_WAIT`] has passed. The last chunk is kept whole, so
+/// `bytes` can exceed `limit` by one chunk of the transport. On the time
+/// limit the head is what was read, not complete: the caller judges that
+/// and goes on streaming, as for a body longer than `limit`.
 pub async fn read_head<S>(stream: &mut S, limit: usize) -> anyhow::Result<Head>
 where
     S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
 {
+    let until = tokio::time::Instant::now() + HEAD_WAIT;
     let mut bytes = Vec::new();
     while bytes.len() < limit {
-        match stream.next().await {
-            Some(chunk) => bytes.extend_from_slice(&chunk.context("reading the response body")?),
-            None => {
+        // Dropping `next()` at the limit loses nothing: the chunk it would
+        // have given is still the stream's next.
+        match tokio::time::timeout_at(until, stream.next()).await {
+            Ok(Some(chunk)) => {
+                bytes.extend_from_slice(&chunk.context("reading the response body")?);
+            }
+            Ok(None) => {
                 return Ok(Head {
                     bytes,
                     complete: true,
                 })
             }
+            Err(_waited) => break,
         }
     }
     Ok(Head {
         bytes,
         complete: false,
     })
+}
+
+/// `head` and then the rest of `stream`: a body whose start was read to
+/// judge it, as the upstream sent it. An empty head adds no chunk.
+pub fn with_head<S>(
+    head: Vec<u8>,
+    stream: S,
+) -> futures_util::stream::BoxStream<'static, Result<Bytes, reqwest::Error>>
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+{
+    if head.is_empty() {
+        return Box::pin(stream);
+    }
+    let head = Bytes::from(head);
+    Box::pin(futures_util::stream::once(async move { Ok(head) }).chain(stream))
 }
 
 /// `body` as the upstream meant it, at most `limit` bytes. Providers gzip
@@ -144,6 +176,49 @@ mod tests {
         assert_eq!((small.bytes.len(), small.complete), (2, true));
         let large = read_head(&mut chunks(100), 64).await.expect("read");
         assert_eq!((large.bytes.len(), large.complete), (100, false));
+    }
+
+    /// An upstream that sends a few bytes and then holds: the head is what
+    /// came, at the time limit, and the rest is still the stream's. The
+    /// outer limit turns a read with no limit into a failure, not a hang.
+    #[tokio::test(start_paused = true)]
+    async fn the_head_is_what_came_when_the_upstream_holds() {
+        let sent = futures_util::stream::iter(vec![Ok::<_, reqwest::Error>(Bytes::from_static(
+            b"{\"err",
+        ))]);
+        let later = futures_util::stream::once(async {
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            Ok::<_, reqwest::Error>(Bytes::from_static(b"or\":1}"))
+        });
+        let mut stream = Box::pin(sent.chain(later));
+        let started = tokio::time::Instant::now();
+        let head = tokio::time::timeout(HEAD_WAIT * 6, read_head(&mut stream, 64))
+            .await
+            .expect("the read returns at its limit")
+            .expect("read");
+        assert_eq!(started.elapsed(), HEAD_WAIT);
+        assert_eq!(
+            (head.bytes.as_slice(), head.complete),
+            (&b"{\"err"[..], false)
+        );
+        // Nothing was lost: the head, then the rest when it comes.
+        let all: Vec<Bytes> = with_head(head.bytes, stream)
+            .map(|chunk| chunk.expect("chunk"))
+            .collect()
+            .await;
+        assert_eq!(all.concat(), b"{\"error\":1}");
+    }
+
+    /// A head that is empty (nothing came before the limit) adds no chunk.
+    #[tokio::test]
+    async fn an_empty_head_adds_no_chunk() {
+        let rest =
+            futures_util::stream::iter(vec![Ok::<_, reqwest::Error>(Bytes::from_static(b"rest"))]);
+        let all: Vec<Bytes> = with_head(Vec::new(), rest)
+            .map(|chunk| chunk.expect("chunk"))
+            .collect()
+            .await;
+        assert_eq!(all, vec![Bytes::from_static(b"rest")]);
     }
 
     #[tokio::test]

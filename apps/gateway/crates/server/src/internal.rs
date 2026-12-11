@@ -1,10 +1,10 @@
 //! The routes only the API calls: a cache flush for a scope the API names,
-//! a check of what the gateway would decide for one agent's request, and
+//! a check of what the gateway would decide for one session's request, and
 //! the held approvals of a workspace, read and decided in the name of a
 //! person the API names.
 //!
 //! The caller is the API itself, proven by the shared secret
-//! ([`InternalCaller`]). No key, session or agent token is read here, so a
+//! ([`InternalCaller`]). No key, session or session token is read here, so a
 //! person's credential never has to travel from the API to the gateway.
 //!
 //! A flush names a scope the API already checked the person against. The
@@ -138,14 +138,14 @@ const MAX_METHOD_LENGTH: usize = 16;
 /// The longest address a check reads.
 const MAX_URL_LENGTH: usize = 8192;
 
-/// The agent the API already proved, by id, and the request it asks about.
-/// Never the agent's credential: the API holds its hash only, and the
+/// The agent session the API already proved, by id, and the request it asks about.
+/// Never the session's token: the API holds its hash only, and the
 /// check needs none.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct CheckBody {
     organization_id: String,
-    agent_id: String,
+    session_id: String,
     method: String,
     url: String,
 }
@@ -160,18 +160,19 @@ fn undecided(reason: &str) -> Response {
         .into_response()
 }
 
-/// `POST /internal/check`, body `{ organizationId, agentId, method, url }`.
+/// `POST /internal/check`, body `{ organizationId, sessionId, method, url }`.
 /// Answers what the gateway would decide for that request of that agent:
-/// `{ decision, item?, rule?, reason, code? }`. `code` is there only when
+/// `{ decision, service?, rule?, reason, code? }`. `code` is there only when
 /// the build's usage meter refuses, and is the code the real request would
 /// be answered with. Nothing is sent, no credential is read, nothing is
 /// cached, no rate limit is counted and no usage is counted
 /// ([`proxy::connect::check`]). An agent's checks have a budget of their
 /// own ([`proxy::connect::check::budget_spent`]): past it the answer is 429.
 ///
-/// The agent is read by its id inside the organization the API names, in
-/// one query. An id of another organization's agent answers 404, as an
-/// unknown one does.
+/// The session is read by its id inside the organization the API names, in
+/// one query. An id of another organization's session answers 404, as an
+/// unknown, ended or expired one does, and one whose starter may no longer
+/// use the vault.
 pub(crate) async fn check(
     _caller: InternalCaller,
     State(state): State<GatewayState>,
@@ -181,14 +182,14 @@ pub(crate) async fn check(
         return failure(
             StatusCode::BAD_REQUEST,
             "INVALID_BODY",
-            "Send organizationId, agentId, method and url.",
+            "Send organizationId, sessionId, method and url.",
         );
     };
     let method_usable = !body.method.is_empty()
         && body.method.len() <= MAX_METHOD_LENGTH
         && body.method.bytes().all(|b| b.is_ascii_alphabetic());
     if !usable_id(&body.organization_id)
-        || !usable_id(&body.agent_id)
+        || !usable_id(&body.session_id)
         || !method_usable
         || body.url.len() > MAX_URL_LENGTH
     {
@@ -203,29 +204,34 @@ pub(crate) async fn check(
         "check",
         auth_method = "internal",
         organization_id = %body.organization_id,
-        agent_id = %body.agent_id,
+        session_id = %body.session_id,
     );
     async move {
         let engine = &state.policy_engine;
-        let agent = match db::find_agent_by_id_in_organization(
+        // As at CONNECT: a session works only while its starter may use the
+        // vault. One that does not is answered like one that is not there.
+        let session = match proxy::connect::live_session_by_id(
             &engine.pool,
             &body.organization_id,
-            &body.agent_id,
+            &body.session_id,
         )
         .await
         {
-            Ok(Some(agent)) => agent,
+            Ok(Some(session)) => session,
             Ok(None) => {
-                return failure(StatusCode::NOT_FOUND, "NOT_FOUND", "No such agent.");
+                return failure(StatusCode::NOT_FOUND, "NOT_FOUND", "No such agent session.");
             }
             Err(e) => {
-                warn!(error = %e, "internal check: could not read the agent");
-                return undecided("The agent could not be read.");
+                warn!(error = %e, "internal check: could not read the session");
+                return undecided("The agent session could not be read.");
             }
         };
-        if let Some(retry_after_secs) =
-            proxy::connect::check::budget_spent(&*state.cache, &agent.organization_id, &agent.id)
-                .await
+        if let Some(retry_after_secs) = proxy::connect::check::budget_spent(
+            &*state.cache,
+            &session.organization_id,
+            &session.id,
+        )
+        .await
         {
             let mut refused = failure(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -242,15 +248,15 @@ pub(crate) async fn check(
             method: &body.method,
             url: &body.url,
         };
-        match proxy::connect::check::check(engine, &agent, &request).await {
+        match proxy::connect::check::check(engine, &session, &request).await {
             Ok(answer) => {
                 info!(decision = answer.decision.as_str(), "checked");
                 let mut out = serde_json::json!({
                     "decision": answer.decision.as_str(),
                     "reason": answer.reason,
                 });
-                if let Some(item) = answer.item {
-                    out["item"] = serde_json::json!(item);
+                if let Some(service) = answer.service {
+                    out["service"] = serde_json::json!(service);
                 }
                 if let Some(rule) = answer.rule {
                     out["rule"] = serde_json::json!({ "id": rule.id, "name": rule.name });
@@ -327,7 +333,7 @@ fn refused() -> Response {
     failure(
         StatusCode::FORBIDDEN,
         "FORBIDDEN",
-        "This person may not act on this workspace.",
+        "This person may not act on this vault.",
     )
 }
 
@@ -456,12 +462,13 @@ mod tests {
 
     #[test]
     fn a_check_body_takes_the_four_fields_and_no_other() {
-        let good = r#"{"organizationId":"o","agentId":"a","method":"GET","url":"https://x.test/"}"#;
+        let good =
+            r#"{"organizationId":"o","sessionId":"a","method":"GET","url":"https://x.test/"}"#;
         assert!(serde_json::from_str::<CheckBody>(good).is_ok());
         for bad in [
-            r#"{"agentId":"a","method":"GET","url":"https://x.test/"}"#,
-            r#"{"organizationId":"o","agentId":"a","method":"GET","url":"https://x.test/","token":"t"}"#,
-            r#"{"organizationId":"o","agentId":"a","method":"GET","url":"https://x.test/","workspaceId":"w"}"#,
+            r#"{"sessionId":"a","method":"GET","url":"https://x.test/"}"#,
+            r#"{"organizationId":"o","sessionId":"a","method":"GET","url":"https://x.test/","token":"t"}"#,
+            r#"{"organizationId":"o","sessionId":"a","method":"GET","url":"https://x.test/","workspaceId":"w"}"#,
         ] {
             assert!(serde_json::from_str::<CheckBody>(bad).is_err(), "{bad}");
         }
@@ -469,13 +476,16 @@ mod tests {
 
     #[tokio::test]
     async fn an_undecided_check_is_503_and_never_a_decision_word() {
-        let response = undecided("The agent's rules could not be read.");
+        let response = undecided("This agent session's rules could not be read.");
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         let bytes = axum::body::to_bytes(response.into_body(), 4096)
             .await
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["decision"], "unknown");
-        assert_eq!(body["reason"], "The agent's rules could not be read.");
+        assert_eq!(
+            body["reason"],
+            "This agent session's rules could not be read."
+        );
     }
 }

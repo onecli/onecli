@@ -11,7 +11,7 @@ export type RecentSignInResult =
 /**
  * Whether the caller is a person in a browser who confirmed it's them in
  * the last `maxAgeSeconds`. A call made with any key never passes, so a key
- * can never make a key or approve a sign-up.
+ * can never make a key.
  */
 export const requireRecentSignIn = async (
   auth: Pick<AuthContext, "scope">,

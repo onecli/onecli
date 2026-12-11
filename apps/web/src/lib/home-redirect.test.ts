@@ -34,15 +34,13 @@ const NEW_ACCOUNT = {
 
 beforeEach(() => {
   apiFetch.mockReset();
-  defaultLandingAction
-    .mockReset()
-    .mockResolvedValue("/w/ws-1/agents/a/connections");
+  defaultLandingAction.mockReset().mockResolvedValue("/v/ws-1");
   clearHandoff.mockReset();
   takeParkedHandoff.mockReset().mockReturnValue(null);
   localStorage.clear();
 });
 
-describe("the home page's landing for a brand-new account", () => {
+describe("the home page's landing", () => {
   it("never sends a failed session sync to org creation", async () => {
     apiFetch.mockResolvedValue(response(500, {}));
     expect(await resolveHomeRedirect()).toBe("/org");
@@ -58,13 +56,60 @@ describe("the home page's landing for a brand-new account", () => {
     apiFetch.mockResolvedValue(
       response(200, { workspaceId: "ws-1", organizationId: "org-1" }),
     );
-    expect(await resolveHomeRedirect()).toBe("/w/ws-1/agents/a/connections");
+    expect(await resolveHomeRedirect()).toBe("/v/ws-1");
+  });
+
+  it("goes to the session's vault when its organization's home would only forward there", async () => {
+    defaultLandingAction.mockResolvedValue("/o/org-1");
+    apiFetch.mockResolvedValue(
+      response(200, { workspaceId: "ws-1", organizationId: "org-1" }),
+    );
+    expect(await resolveHomeRedirect()).toBe("/o/org-1/v/ws-1");
+  });
+
+  it("leaves the pick to the organization's home when this browser remembers a vault there", async () => {
+    defaultLandingAction.mockResolvedValue("/o/org-1");
+    localStorage.setItem("onecli:last-vault:org-1", "v-9");
+    apiFetch.mockResolvedValue(
+      response(200, { workspaceId: "ws-1", organizationId: "org-1" }),
+    );
+    expect(await resolveHomeRedirect()).toBe("/o/org-1");
+  });
+
+  it("keeps another organization's home when it is the default", async () => {
+    defaultLandingAction.mockResolvedValue("/o/org-2");
+    apiFetch.mockResolvedValue(
+      response(200, { workspaceId: "ws-1", organizationId: "org-1" }),
+    );
+    expect(await resolveHomeRedirect()).toBe("/o/org-2");
+  });
+
+  it("takes the session's vault at its own address when no default is found", async () => {
+    defaultLandingAction.mockResolvedValue(null);
+    apiFetch.mockResolvedValue(
+      response(200, { workspaceId: "ws-1", organizationId: "org-1" }),
+    );
+    expect(await resolveHomeRedirect()).toBe("/o/org-1/v/ws-1");
+  });
+
+  it("a default-home lookup that throws lands on /org, which picks the same default", async () => {
+    defaultLandingAction.mockRejectedValue(new Error("offline"));
+    apiFetch.mockResolvedValue(
+      response(200, { workspaceId: "ws-1", organizationId: "org-1" }),
+    );
+    expect(await resolveHomeRedirect()).toBe("/org");
+  });
+
+  it("with no default and no vault of the session's, goes to make an organization", async () => {
+    defaultLandingAction.mockResolvedValue(null);
+    apiFetch.mockResolvedValue(response(200, {}));
+    expect(await resolveHomeRedirect()).toBe("/create-org");
   });
 
   it("a parked return address still wins", async () => {
-    localStorage.setItem("postAuthCallbackUrl", "/connect-agent");
+    localStorage.setItem("postAuthCallbackUrl", "/start-session");
     apiFetch.mockResolvedValue(response(200, NEW_ACCOUNT));
-    expect(await resolveHomeRedirect()).toBe("/connect-agent");
+    expect(await resolveHomeRedirect()).toBe("/start-session");
     expect(localStorage.getItem("postAuthCallbackUrl")).toBeNull();
   });
 

@@ -69,7 +69,7 @@ describe("generic approval cards over the wire", () => {
         {
           method: "POST",
           url: "http://api.zoom.us/v2/users/me/meetings",
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ topic: "Hermetic review", duration: 30 }),
         },
@@ -99,7 +99,7 @@ describe("generic approval cards over the wire", () => {
         {
           method: "POST",
           url: upstream.url("/v1/uploads"),
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           headers: { "content-type": "multipart/form-data; boundary=E2E" },
           body,
         },
@@ -150,7 +150,7 @@ describe("generic approval cards over the wire", () => {
       const injected = "injected-query-sentinel";
       await cx.seed({
         ...approvalWorld("127.0.0.1"),
-        grantAll: true,
+        permitAll: true,
         secrets: [
           {
             hostPattern: "127.0.0.1",
@@ -165,7 +165,7 @@ describe("generic approval cards over the wire", () => {
         {
           method: "POST",
           url: upstream.url("/v1/notes?topic=e2e"),
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           headers: { "content-type": "application/json" },
           body: "{}",
         },
@@ -204,7 +204,7 @@ describe("generic approval cards over the wire", () => {
           url: upstream.url(
             "/v1/search?password=query-password-sentinel&api_key=query-key-sentinel&query=red%20shoes",
           ),
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           headers: { "content-type": "application/json" },
           body: "{}",
         },

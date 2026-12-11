@@ -8,7 +8,7 @@ import {
 import { renameOrganization } from "../../services/organization-service";
 import {
   AUDIT_ACTIONS,
-  AUDIT_SERVICES,
+  AUDIT_RESOURCES,
   AUDIT_SOURCE,
   withAudit,
 } from "../../services/audit-service";
@@ -83,7 +83,7 @@ export const deleteOrgRoute = v2Route({
   authOptions: ORG_AUTH,
   summary: "Delete the organization",
   description:
-    "Deletes the organization this call is scoped to, with its vaults, items, agents and audit log. Its owner only, signed in. Cannot be undone.",
+    "Deletes the organization this call is scoped to, with its vaults, services, agent sessions and audit log. Its owner only, signed in. Cannot be undone.",
   responses: {
     204: { description: "Deleted." },
     403: errorJson("Only the organization's owner can delete it."),
@@ -110,7 +110,7 @@ export const createOrgRoute = v2Route({
   method: "post",
   path: "/organizations",
   auth: "person",
-  idempotency: "refuse",
+  idempotency: "refuse-not-stored",
   summary: "Make an organization",
   description:
     "Makes an organization you own, with its first vault. A signed-in session only. Refused when you are at this deployment's cap.",
@@ -142,7 +142,7 @@ export const registerOrgRoutes = (app: OpenAPIHono<ApiEnv>) => {
         userId,
         userEmail,
         action: AUDIT_ACTIONS.CREATE,
-        service: AUDIT_SERVICES.ORGANIZATION,
+        resource: AUDIT_RESOURCES.ORGANIZATION,
         source: AUDIT_SOURCE.API,
         metadata: {
           organizationId: result.organization.id,
@@ -163,7 +163,7 @@ export const registerOrgRoutes = (app: OpenAPIHono<ApiEnv>) => {
         userId: auth.userId,
         userEmail: auth.userEmail,
         action: AUDIT_ACTIONS.UPDATE,
-        service: AUDIT_SERVICES.ORGANIZATION,
+        resource: AUDIT_RESOURCES.ORGANIZATION,
         source: AUDIT_SOURCE.API,
         metadata: { organizationId: renamed.id, name: renamed.name },
       }),

@@ -5,6 +5,7 @@ import type { ApiEnv } from "../types";
 import { auth } from "../middleware/auth";
 import { getSessionProvider } from "../providers";
 import {
+  cliAuthAsksUseOnly,
   createCliAuthSession,
   pollCliAuthSession,
   confirmCliAuthSession,
@@ -25,21 +26,36 @@ import {
 } from "../lib/credentials";
 import {
   AUDIT_ACTIONS,
-  AUDIT_SERVICES,
+  AUDIT_RESOURCES,
   AUDIT_SOURCE,
+  AUDIT_STATUS,
   withAuditTx,
+  writeAuditRowOrThrow,
 } from "../services/audit-service";
 import { getUserOrgsWithWorkspaces } from "../services/workspace-service";
-import { AGENT_LABEL_REGEX } from "../validations/agent";
+import { KIND_LABEL_REGEX } from "../validations/identifier";
+import { sessionNameSchema } from "../lib/openapi/agent-sessions";
+import { MAX_IDENTITY_NAME_LENGTH } from "../services/identity-service";
 
 const confirmBodySchema = z.object({ code: z.string().min(1).max(128) });
 
 /** Which agent runs `onecli login`: the CLI's short label (claude, codex,
  *  ...), checked as an agent's kind is. Optional, and a label only. An odd
  *  one is dropped, not refused, so an older or newer CLI always gets its
- *  sign-in link. */
+ *  sign-in link. `use_only` (`onecli login --use-only`): the computer gets
+ *  no API key. Anything but `true` reads as false, for the same reason.
+ *  `computer_name` is a label too, shown to people as a session's name is,
+ *  so it is checked as one, within an identity's length. `identity_id` is
+ *  the computer the terminal says it already is: a hint the confirm checks
+ *  against the person, so here it only has to be an id's size. */
 const sessionBodySchema = z.object({
-  kind: z.string().regex(AGENT_LABEL_REGEX).optional().catch(undefined),
+  kind: z.string().regex(KIND_LABEL_REGEX).optional().catch(undefined),
+  use_only: z.boolean().optional().catch(undefined),
+  computer_name: sessionNameSchema
+    .max(MAX_IDENTITY_NAME_LENGTH)
+    .optional()
+    .catch(undefined),
+  identity_id: z.string().min(1).max(64).optional().catch(undefined),
 });
 
 /**
@@ -64,8 +80,13 @@ export const cliAuthRoutes = () => {
     try {
       const body: unknown = await c.req.json().catch(() => ({}));
       const parsed = sessionBodySchema.safeParse(body ?? {});
-      const kind = parsed.success ? (parsed.data.kind ?? null) : null;
-      const result = await createCliAuthSession(appOrigin(), kind);
+      const asked = parsed.success ? parsed.data : {};
+      const result = await createCliAuthSession(appOrigin(), {
+        agentKind: asked.kind ?? null,
+        useOnly: asked.use_only === true,
+        computerName: asked.computer_name ?? null,
+        identityId: asked.identity_id ?? null,
+      });
       return c.json(result);
     } catch (err) {
       logger.error({ err }, "cli auth session creation failed");
@@ -92,9 +113,11 @@ export const cliAuthRoutes = () => {
   });
 
   // GET /options — the user's orgs + workspaces, so the confirm screen can let
-  // them choose which workspace to connect the CLI to. Authenticates the user
-  // inline: no workspace/org context exists yet, so the shared auth() middleware
-  // (which requires one) can't be used here.
+  // them choose which workspace to connect the CLI to, and with `?code=`
+  // whether that terminal asked for no API key, so the screen says so
+  // before they confirm. Authenticates the user inline: no workspace/org
+  // context exists yet, so the shared auth() middleware (which requires one)
+  // can't be used here.
   app.get("/options", async (c) => {
     const sessionUser = await getSessionProvider().getSession(c.req.raw);
     if (!sessionUser) return c.json({ error: "Unauthorized" }, 401);
@@ -105,17 +128,24 @@ export const cliAuthRoutes = () => {
     });
     if (!dbUser) return c.json({ error: "Unauthorized" }, 401);
 
+    const code = confirmBodySchema.shape.code.safeParse(c.req.query("code"));
+    const [organizations, useOnly] = await Promise.all([
+      getUserOrgsWithWorkspaces(dbUser.id),
+      code.success ? cliAuthAsksUseOnly(code.data) : false,
+    ]);
     // `withLegacyProjectLists` dual-emits each org's workspaces under the
     // legacy `projects` key (rename compat, temporary).
-    const organizations = await getUserOrgsWithWorkspaces(dbUser.id);
-    return c.json({ organizations: withLegacyProjectLists(organizations) });
+    return c.json({
+      organizations: withLegacyProjectLists(organizations),
+      useOnly,
+    });
   });
 
-  // POST /confirm: make a new managing key for the person in the chosen
-  // organization (X-Organization-Id) and hand it to the terminal on its
-  // first poll. Needs a session that confirmed it's them in the last 10
-  // minutes, since it makes a key. No key may confirm: a key never makes a
-  // key.
+  // POST /confirm: keep or make the person's computer in the chosen
+  // organization (X-Organization-Id), make its auth key and, for a plain
+  // sign-in, an API key, and hand both to the terminal on its first poll.
+  // Needs a session that confirmed it's them in the last 10 minutes, since
+  // it makes keys. No key may confirm: a key never makes a key.
   app.post(
     "/confirm",
     auth({ requireWorkspace: false, keys: false }),
@@ -156,34 +186,71 @@ export const cliAuthRoutes = () => {
           return c.json({ error: CREDENTIAL_PEPPER_MISSING_MESSAGE }, 503);
         }
 
-        // Fail closed: the key, the session hand-off and the audit row
-        // commit together.
+        // Fail closed: the computer, the keys, the session hand-off and
+        // their audit rows commit together.
         const confirm = {
           code: parsed.data.code,
           organizationId: authCtx.organizationId,
           userId: authCtx.userId,
         };
         try {
+          // One row for each thing made. A computer has no vault, so its
+          // rows name the organization only. Ids and names: never a token.
+          const made = {
+            organizationId: authCtx.organizationId,
+            userId: authCtx.userId,
+            userEmail: authCtx.userEmail,
+            action: AUDIT_ACTIONS.CREATE,
+            source: AUDIT_SOURCE.API,
+          };
           await withAuditTx(
-            (tx) => confirmCliAuthSession(confirm, tx),
-            (key) => ({
-              organizationId: authCtx.organizationId,
-              userId: authCtx.userId,
-              userEmail: authCtx.userEmail,
-              action: AUDIT_ACTIONS.CREATE,
-              service: AUDIT_SERVICES.API_KEY,
-              source: AUDIT_SOURCE.API,
+            async (tx) => {
+              const confirmed = await confirmCliAuthSession(confirm, tx);
+              const { computer, apiKey } = confirmed;
+              if (computer.made) {
+                await writeAuditRowOrThrow(tx, {
+                  ...made,
+                  status: AUDIT_STATUS.SUCCESS,
+                  resource: AUDIT_RESOURCES.IDENTITY,
+                  metadata: {
+                    identityId: computer.id,
+                    name: computer.name,
+                    kind: "computer",
+                    createdVia: "cli_login",
+                  },
+                });
+              }
+              if (apiKey) {
+                await writeAuditRowOrThrow(tx, {
+                  ...made,
+                  status: AUDIT_STATUS.SUCCESS,
+                  resource: AUDIT_RESOURCES.API_KEY,
+                  metadata: {
+                    keyId: apiKey.id,
+                    name: apiKey.name,
+                    createdVia: "cli_login",
+                  },
+                });
+              }
+              return confirmed;
+            },
+            ({ computer, authKey, revokedAuthKeyCount }) => ({
+              ...made,
+              resource: AUDIT_RESOURCES.AUTH_KEY,
               metadata: {
-                keyId: key.id,
-                name: key.name,
+                authKeyId: authKey.id,
+                name: authKey.name,
+                identityId: computer.id,
                 createdVia: "cli_login",
+                // The computer's earlier auth keys, which this one replaced.
+                ...(revokedAuthKeyCount > 0 ? { revokedAuthKeyCount } : {}),
               },
             }),
           );
         } catch (err) {
           // Confirmed already by this person, for this organization (a
-          // second click, a reload): the same success, with no second key
-          // and no second audit row. Any other conflict stays a refusal.
+          // second click, a reload): the same success, with no second
+          // computer, key or audit row. Any other conflict stays a refusal.
           const replay =
             err instanceof ServiceError &&
             err.code === "CONFLICT" &&

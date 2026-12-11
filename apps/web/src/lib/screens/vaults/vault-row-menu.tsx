@@ -3,6 +3,8 @@
 import { useRef } from "react";
 import {
   History,
+  ImageOff,
+  ImageUp,
   KeyRound,
   MoreHorizontal,
   Pencil,
@@ -21,14 +23,19 @@ export interface VaultRowMenuProps {
   name: string;
   /** Each is given the menu's own button: the dialog that opens next
    *  gives the keyboard back to it when it closes. Left out, the menu does
-   *  not offer it: a personal vault is never renamed or deleted. */
+   *  not offer it. */
   onRename?: (opener: HTMLElement | null) => void;
   onDelete?: (opener: HTMLElement | null) => void;
+  /** Given, the menu offers "Change image": it opens the file picker, so
+   *  no dialog gives the keyboard back. */
+  onChangeImage?: () => void;
+  /** Given, the menu offers "Remove image": the vault has one. */
+  onRemoveImage?: () => void;
   /** Given, the menu offers "External sources". Left out, it does not:
    *  a list of vaults has no panel to open. */
   onSources?: (opener: HTMLElement | null) => void;
   /** Given, the menu offers "Recently deleted": the dialog of the vault's
-   *  deleted items, given the menu's button like the others. */
+   *  deleted services, given the menu's button like the others. */
   onRecentlyDeleted?: (opener: HTMLElement | null) => void;
 }
 
@@ -42,20 +49,30 @@ const DESTRUCTIVE_ROW =
   "text-destructive focus:text-destructive [&_svg]:!text-destructive";
 
 /**
- * A vault's "more actions" menu. The list does not say who may manage a
- * vault, so the actions given are offered to everyone who can see it, and
- * the API decides: a refusal is explained in the dialog. With no action
- * given there is no menu at all.
+ * A vault's "more actions" menu. Rename and Delete are given only for a
+ * vault the person manages (the vault's `canManage`). The API still
+ * decides: a refusal is explained in the dialog. With no action given
+ * there is no menu at all.
  */
 export const VaultRowMenu = ({
   name,
   onRename,
   onDelete,
+  onChangeImage,
+  onRemoveImage,
   onSources,
   onRecentlyDeleted,
 }: VaultRowMenuProps) => {
   const button = useRef<HTMLButtonElement>(null);
-  if (!onRename && !onDelete && !onSources && !onRecentlyDeleted) return null;
+  if (
+    !onRename &&
+    !onDelete &&
+    !onChangeImage &&
+    !onRemoveImage &&
+    !onSources &&
+    !onRecentlyDeleted
+  )
+    return null;
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -73,6 +90,18 @@ export const VaultRowMenu = ({
           <DropdownMenuItem onSelect={() => onRename(button.current)}>
             <Pencil aria-hidden="true" />
             Rename
+          </DropdownMenuItem>
+        ) : null}
+        {onChangeImage ? (
+          <DropdownMenuItem onSelect={onChangeImage}>
+            <ImageUp aria-hidden="true" />
+            Change image
+          </DropdownMenuItem>
+        ) : null}
+        {onRemoveImage ? (
+          <DropdownMenuItem onSelect={onRemoveImage}>
+            <ImageOff aria-hidden="true" />
+            Remove image
           </DropdownMenuItem>
         ) : null}
         {onSources ? (

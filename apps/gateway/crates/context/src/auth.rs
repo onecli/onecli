@@ -306,8 +306,8 @@ impl FromRequestParts<GatewayState> for AuthUser {
                             AuthError("internal error".to_string())
                         })?
                         .ok_or_else(|| {
-                            warn!(user_id = %session.user_id, "auth: no workspace found for user");
-                            AuthError("no workspace found".to_string())
+                            warn!(user_id = %session.user_id, "auth: no vault found for user");
+                            AuthError("no vault found".to_string())
                         })?
                 }
             };
@@ -427,7 +427,7 @@ async fn optional_workspace_header(
             "auth: user is not a member of the workspace's organization"
         );
         // Don't disclose whether the workspace exists.
-        return Err(AuthError("workspace not found".to_string()));
+        return Err(AuthError("vault not found".to_string()));
     }
 
     // ROLE, where a resolver is installed: the same per-workspace check a
@@ -446,7 +446,7 @@ async fn optional_workspace_header(
             workspace_id = %workspace_id,
             "auth: user has no access to the workspace"
         );
-        return Err(AuthError("workspace not found".to_string()));
+        return Err(AuthError("vault not found".to_string()));
     }
 
     Ok(Some(workspace_id.to_string()))
@@ -485,8 +485,8 @@ enum BearerDisposition<'a> {
     /// `Authorization: Bearer oc_…` of an old key's family: commit to
     /// API-key validation.
     ApiKey(&'a str),
-    /// An `oc_` bearer of a family these routes never accept: an
-    /// agent's credential, a connect token, a managing key. A hard 401 with
+    /// An `oc_` bearer of a family these routes never accept: a
+    /// session's token, a managing key, an auth key. A hard 401 with
     /// NO lookup of any kind, and never session auth.
     Refused(Family),
     /// No bearer token, or a non-`oc_` bearer (e.g. a JWT): proceed
@@ -502,13 +502,18 @@ fn classify_bearer(token: Option<&str>) -> BearerDisposition<'_> {
         return BearerDisposition::Session;
     };
     match Family::of(token) {
-        // An agent's credential reaches the proxy only. A connect token
-        // makes one agent, at the API. A managing key manages, at the API:
-        // this gateway refuses it on every route.
-        family @ (Family::Agent | Family::Connect | Family::Key) => {
+        // A session's token reaches the proxy only. A managing key
+        // manages, and an auth key starts sessions, at the API. This
+        // gateway refuses all three on every route.
+        family @ (Family::Session | Family::Key | Family::AuthKey) => {
             BearerDisposition::Refused(family)
         }
-        _ => BearerDisposition::ApiKey(token),
+        // Named one by one, with no catch-all: a family added later does
+        // not compile until its place here is decided. `Unknown` cannot
+        // arrive, since only an `oc_` bearer gets this far.
+        Family::OldOrgKey | Family::OldWorkspaceKey | Family::Unknown => {
+            BearerDisposition::ApiKey(token)
+        }
     }
 }
 
@@ -755,8 +760,8 @@ async fn validate_api_key(
                     );
                     invalid_api_key()
                 })?;
-            // An org key acts as its person, so it never reaches another
-            // person's personal vault. The same one answer as any refusal.
+            // An org key acts as its person, so it never reaches a vault that
+            // person cannot use. The same one answer as any refusal.
             let usable = in_org
                 && db::user_can_access_workspace(pool, &org_key.user_id, workspace_id)
                     .await
@@ -1075,7 +1080,7 @@ fn is_internal_secret(expected: Option<&str>, provided: Option<&str>) -> bool {
 
 /// The API itself, proven by `GATEWAY_INTERNAL_SECRET` in
 /// [`INTERNAL_SECRET_HEADER`]. Not a person and not an agent: a route that
-/// takes this takes no key, no session and no agent token, and reads none.
+/// takes this takes no key, no session and no session token, and reads none.
 /// The secret proves the caller only. What it may act on comes from the
 /// request, which the API fills from a scope it already checked.
 pub struct InternalCaller;
@@ -1102,7 +1107,8 @@ impl FromRequestParts<GatewayState> for InternalCaller {
 }
 
 /// Whether `user_id` may act on `workspace_id` right now, for a route the
-/// API calls in a person's name ([`InternalCaller`]).
+/// API calls in a person's name ([`InternalCaller`]) and for the person
+/// behind an agent session ([`starter_may_use_vault`]).
 ///
 /// The API's secret proves the API. It does not prove the person, so the
 /// gateway asks for itself on every call, with the two checks a workspace key
@@ -1120,6 +1126,33 @@ pub async fn person_may_use_workspace(
         return Ok(false);
     }
     role_allows_workspace(role_resolver(), pool, user_id, workspace_id).await
+}
+
+/// Whether what started `session` may use the session's vault right now.
+/// The one place the gateway decides a starter's reach, and the twin of the
+/// API's `starterMayUseVault`. It is asked on every new connection of the
+/// session, on every cache miss, and by the open-connection and
+/// held-request watches. Inside an open tunnel the cached answer holds
+/// until a flush, at most 60 seconds.
+///
+/// It takes the session as the lookup read it, never a starter and a vault
+/// apart: a vault's identity is tied to its vault by that lookup, so the
+/// two cannot be paired any other way. Such an identity reaches its vault
+/// while it is not paused, with no query. A person's computer reaches what
+/// its person can use now, while it is not paused. A person is asked as for
+/// any call made in their name. An error is the caller's to refuse: it is
+/// never a yes.
+pub async fn starter_may_use_vault(
+    pool: &PgPool,
+    session: &db::SessionRow,
+) -> anyhow::Result<bool> {
+    match &session.starter {
+        db::Starter::VaultIdentity { paused, .. } => Ok(!paused),
+        db::Starter::Computer { paused: true, .. } => Ok(false),
+        db::Starter::Computer { user_id, .. } | db::Starter::Person { user_id } => {
+            person_may_use_workspace(pool, user_id, &session.workspace_id).await
+        }
+    }
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────
@@ -1365,19 +1398,19 @@ mod tests {
         );
     }
 
-    /// The three new families are refused from the prefix alone.
+    /// These three families are refused from the prefix alone.
     /// Never key validation (no lookup), and never session auth.
     #[test]
     fn new_family_bearers_are_refused_not_validated_and_not_sessions() {
         let body = "0".repeat(43);
         for (token, family) in [
-            (format!("oc_agent_abcdefgh2345_{body}"), Family::Agent),
-            (format!("oc_connect_abcdefgh2345_{body}"), Family::Connect),
+            (format!("oc_agent_abcdefgh2345_{body}"), Family::Session),
             (format!("oc_key_abcdefgh2345_{body}"), Family::Key),
+            (format!("oc_auth_abcdefgh2345_{body}"), Family::AuthKey),
             // By prefix, whatever follows it.
-            ("oc_agent_".to_string(), Family::Agent),
-            ("oc_connect_x".to_string(), Family::Connect),
+            ("oc_agent_".to_string(), Family::Session),
             ("oc_key_".to_string(), Family::Key),
+            ("oc_auth_".to_string(), Family::AuthKey),
         ] {
             assert_eq!(
                 classify_bearer(Some(&token)),
@@ -1386,16 +1419,18 @@ mod tests {
                 family.as_str()
             );
         }
-        // An old agent token (`aoc_`, `oat_`) is not an `oc_` bearer at all:
+        // A token of an unknown prefix is not an `oc_` bearer at all:
         // session auth, where it fails as a bad session. It is never a key.
-        assert_eq!(classify_bearer(Some("aoc_abc")), BearerDisposition::Session);
-        assert_eq!(classify_bearer(Some("oat_abc")), BearerDisposition::Session);
+        assert_eq!(
+            classify_bearer(Some("not-a-onecli-token")),
+            BearerDisposition::Session
+        );
     }
 
     /// The refusal is the same 401 body as any other bad key.
     #[test]
     fn a_refused_family_reads_like_any_invalid_key() {
-        for family in [Family::Agent, Family::Connect, Family::Key] {
+        for family in [Family::Session, Family::Key, Family::AuthKey] {
             assert_eq!(refuse_family(family).0, invalid_api_key().0);
         }
     }
@@ -1611,6 +1646,67 @@ mod tests {
             .acquire_timeout(std::time::Duration::from_millis(200))
             .connect_lazy("postgres://unused:unused@127.0.0.1:9/unused")
             .expect("lazy pool")
+    }
+
+    /// A session on vault `v`, as the lookup reads one, with this starter.
+    fn session_started_by(starter: db::Starter) -> db::SessionRow {
+        db::SessionRow {
+            workspace_id: "v".to_string(),
+            starter,
+            ..Default::default()
+        }
+    }
+
+    /// An identity's own pause, and a vault's identity that is on, are
+    /// answered from the session's row: no query is made, so a pool that
+    /// reaches nothing still answers.
+    #[tokio::test]
+    async fn an_identitys_reach_is_answered_without_the_database_where_the_row_decides() {
+        let pool = unreachable_pool();
+        let of_vault_identity = |paused| {
+            session_started_by(db::Starter::VaultIdentity {
+                identity_id: "i".to_string(),
+                paused,
+            })
+        };
+        assert!(starter_may_use_vault(&pool, &of_vault_identity(false))
+            .await
+            .unwrap());
+        assert!(!starter_may_use_vault(&pool, &of_vault_identity(true))
+            .await
+            .unwrap());
+        let of_paused_computer = session_started_by(db::Starter::Computer {
+            identity_id: "i".to_string(),
+            user_id: "u".to_string(),
+            paused: true,
+        });
+        assert!(!starter_may_use_vault(&pool, &of_paused_computer)
+            .await
+            .unwrap());
+    }
+
+    /// A person, and the person behind a computer that is on, are asked of
+    /// the database: with none to ask, the answer is an error, never a yes.
+    #[tokio::test]
+    async fn a_persons_reach_is_asked_of_the_database_and_an_error_is_never_a_yes() {
+        let pool = unreachable_pool();
+        for starter in [
+            db::Starter::Person {
+                user_id: "u".to_string(),
+            },
+            db::Starter::Computer {
+                identity_id: "i".to_string(),
+                user_id: "u".to_string(),
+                paused: false,
+            },
+        ] {
+            let session = session_started_by(starter);
+            assert!(
+                starter_may_use_vault(&pool, &session).await.is_err(),
+                "{}",
+                session.starter.kind()
+            );
+        }
     }
 
     #[tokio::test]

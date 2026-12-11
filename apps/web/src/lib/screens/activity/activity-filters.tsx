@@ -13,6 +13,7 @@ import {
   RESULT_WORDS,
   TIME_SPANS,
   TIME_SPAN_ORDER,
+  shortId,
   timeSpanFrom,
   type TimeSpan,
 } from "./activity-words";
@@ -21,8 +22,7 @@ import {
 export const ALL = "all";
 
 export interface ActivityFiltersValue {
-  vault: string | null;
-  agent: string | null;
+  session: string | null;
   result: ActivityResult | null;
   time: TimeSpan;
 }
@@ -30,10 +30,8 @@ export interface ActivityFiltersValue {
 export interface ActivityFiltersProps {
   value: ActivityFiltersValue;
   onChange: (next: Partial<ActivityFiltersValue>) => void;
-  /** The first vaults, for the Vault filter. Null hides it (a vault tab). */
-  vaults: Named[] | null;
-  /** The first agents, for the Agent filter. Null hides it (an agent tab). */
-  agents: Named[] | null;
+  /** The first sessions, for the Session filter. Null hides it (a session page). */
+  sessions: Named[] | null;
   /** How the Time filter names a range of days from a link: "26 Nov". */
   rangeLabel?: string;
 }
@@ -41,18 +39,17 @@ export interface ActivityFiltersProps {
 const isResult = (value: string): value is ActivityResult =>
   ACTIVITY_RESULTS.some((result) => result === value);
 
-/** A picked id that is not in the first page still shows, by its id. */
+/** A picked id that is not in the first page still shows, by its short id. */
 export const withPicked = (list: Named[], picked: string | null): Named[] =>
   picked && !list.some(({ id }) => id === picked)
-    ? [...list, { id: picked, name: picked }]
+    ? [...list, { id: picked, name: shortId(picked) }]
     : list;
 
-/** Vault, agent, result and time, for the request log. */
+/** Agent session, result and time, for the request log. */
 export const ActivityFilters = ({
   value,
   onChange,
-  vaults,
-  agents,
+  sessions,
   rangeLabel = TIME_SPANS.range.label,
 }: ActivityFiltersProps) => (
   <div
@@ -60,39 +57,19 @@ export const ActivityFilters = ({
     role="group"
     aria-label="Filters"
   >
-    {vaults ? (
+    {sessions ? (
       <Select
-        value={value.vault ?? ALL}
+        value={value.session ?? ALL}
         onValueChange={(next) =>
-          onChange({ vault: next === ALL ? null : next })
+          onChange({ session: next === ALL ? null : next })
         }
       >
-        <SelectTrigger className="w-44" aria-label="Vault">
+        <SelectTrigger className="w-44" aria-label="Agent session">
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
-          <SelectItem value={ALL}>All vaults</SelectItem>
-          {withPicked(vaults, value.vault).map(({ id, name }) => (
-            <SelectItem key={id} value={id}>
-              {name}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
-    ) : null}
-    {agents ? (
-      <Select
-        value={value.agent ?? ALL}
-        onValueChange={(next) =>
-          onChange({ agent: next === ALL ? null : next })
-        }
-      >
-        <SelectTrigger className="w-44" aria-label="Agent">
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          <SelectItem value={ALL}>All agents</SelectItem>
-          {withPicked(agents, value.agent).map(({ id, name }) => (
+          <SelectItem value={ALL}>All sessions</SelectItem>
+          {withPicked(sessions, value.session).map(({ id, name }) => (
             <SelectItem key={id} value={id}>
               {name}
             </SelectItem>

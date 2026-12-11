@@ -33,9 +33,9 @@ const approvalFor = (connectionIndex: number, tools: string[]) => ({
   name: `writes need approval ${connectionIndex}`,
   action: "allow" as const,
   requireApproval: true,
-  source: "grant" as const,
+  source: "permission" as const,
   priority: connectionIndex + 1,
-  identities: ["agent"] as const,
+  identities: ["vault"] as const,
   targets: [{ kind: "connection" as const, connectionIndex, tools }],
 });
 
@@ -121,7 +121,7 @@ describe("zoom, sheets and drive approval cards (wire-level)", () => {
         {
           method: c.method,
           url: c.url,
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           headers: { "content-type": "application/json" },
           body: c.body === undefined ? undefined : JSON.stringify(c.body),
         },

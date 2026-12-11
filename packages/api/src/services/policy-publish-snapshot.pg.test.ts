@@ -23,7 +23,6 @@ const VAULT = `${P}vault`;
 const OTHER_VAULT = `${P}vault-2`;
 const VAULTS = [VAULT, OTHER_VAULT];
 const OWNER = `${P}owner`;
-const AGENT = `${P}agent`;
 const GROUP = `${P}group`;
 const SECRET = `${P}secret`;
 const CONNECTION = `${P}connection`;
@@ -34,7 +33,6 @@ const reset = async () => {
   });
   await db.secret.deleteMany({ where: { id: SECRET } });
   await db.appConnection.deleteMany({ where: { id: CONNECTION } });
-  await db.agent.deleteMany({ where: { workspaceId: { in: VAULTS } } });
   await db.group.deleteMany({ where: { id: GROUP } });
   await db.workspace.deleteMany({ where: { id: { in: VAULTS } } });
   await db.accessProfile.deleteMany({ where: { organizationId: ORG } });
@@ -54,7 +52,6 @@ const shapeOf = (rule: {
   rateLimit: number | null;
   conditions: unknown;
   identities: {
-    agentId: string | null;
     userId: string | null;
     groupId: string | null;
     profileId: string | null;
@@ -70,7 +67,7 @@ const shapeOf = (rule: {
   rateLimit: rule.rateLimit,
   conditions: rule.conditions,
   identities: rule.identities
-    .map((i) => [i.agentId, i.userId, i.groupId, i.profileId].join("|"))
+    .map((i) => [i.userId, i.groupId, i.profileId].join("|"))
     .sort(),
   targets: rule.targets
     .map((t) => {
@@ -125,14 +122,6 @@ describe.skipIf(!PROOF_URL)("publish snapshot (real PostgreSQL)", () => {
         },
       });
     }
-    await db.agent.create({
-      data: {
-        id: AGENT,
-        name: AGENT,
-        identifier: AGENT,
-        workspaceId: VAULT,
-      },
-    });
     await db.group.create({
       data: { id: GROUP, name: GROUP, organizationId: ORG },
     });
@@ -174,14 +163,14 @@ describe.skipIf(!PROOF_URL)("publish snapshot (real PostgreSQL)", () => {
       data: {
         ...base,
         priority: 1,
-        name: "agent and group",
+        name: "group and user",
         action: "allow",
         requireApproval: true,
         rateLimit: 5,
         rateLimitWindow: "hour",
         conditions: [{ target: "path", operator: "starts_with", value: "/a" }],
         identities: {
-          create: [{ agentId: AGENT }, { groupId: GROUP }, { userId: OWNER }],
+          create: [{ groupId: GROUP }, { userId: OWNER }],
         },
         targets: {
           create: [
@@ -268,6 +257,8 @@ describe.skipIf(!PROOF_URL)("publish snapshot (real PostgreSQL)", () => {
   });
 
   it("publishes 200 rules as the per-rule copy did", async () => {
+    // 200 rules made one by one, then copied one by one: about 3 s alone,
+    // over the 5 s default when the lane runs other files beside it.
     const profileId = (
       await db.accessProfileVault.findFirstOrThrow({
         where: { vaultId: VAULT },
@@ -286,7 +277,7 @@ describe.skipIf(!PROOF_URL)("publish snapshot (real PostgreSQL)", () => {
           action: i % 3 === 0 ? "block" : "allow",
           requireApproval: i % 5 === 0,
           identities: {
-            create: [i % 2 === 0 ? { profileId } : { agentId: AGENT }],
+            create: [i % 2 === 0 ? { profileId } : { groupId: GROUP }],
           },
           targets: {
             create: [
@@ -330,7 +321,6 @@ describe.skipIf(!PROOF_URL)("publish snapshot (real PostgreSQL)", () => {
               createdByUserId: OWNER,
               identities: {
                 create: r.identities.map((i) => ({
-                  agentId: i.agentId,
                   userId: i.userId,
                   groupId: i.groupId,
                   profileId: i.profileId,
@@ -378,5 +368,5 @@ describe.skipIf(!PROOF_URL)("publish snapshot (real PostgreSQL)", () => {
     expect(published.map(shapeOf)).toEqual(
       (await rulesOf("draft")).map(shapeOf),
     );
-  });
+  }, 60_000);
 });

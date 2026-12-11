@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { everyCallInSpec } from "./spec-for-tests";
 
 const apiFetch = vi.hoisted(() =>
   vi.fn<(path: string, init?: RequestInit) => Promise<Response>>(),
@@ -37,7 +38,7 @@ const APP = {
   enabled: true,
   settings: { clientId: "Iv1.abc" },
   hasClientSecret: true,
-  dependents: { orgConnections: 0, workspaceConnections: 2 },
+  dependents: { orgConnections: 0, vaultConnections: 2 },
 };
 const PLANTED = "planted-client-secret-0123456789";
 
@@ -50,6 +51,8 @@ const call = (n = 0) => ({
 });
 
 afterEach(() => {
+  // Every call a case made is one the spec has, under the spec's names.
+  everyCallInSpec(apiFetch.mock.calls);
   apiFetch.mockReset();
 });
 

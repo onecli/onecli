@@ -59,7 +59,6 @@ const rows = async (where: Record<string, unknown> = {}) =>
 const cleanup = async () => {
   await db.auditLog.deleteMany({ where: { userId: { startsWith: P } } });
   await db.managingKey.deleteMany({ where: { userId: { startsWith: P } } });
-  await db.agent.deleteMany({ where: { workspaceId: { in: [WS, OTHER_WS] } } });
   await db.workspace.deleteMany({ where: { id: { startsWith: P } } });
   await db.organizationMember.deleteMany({
     where: { organizationId: { in: [ORG, OTHER_ORG] } },
@@ -109,7 +108,7 @@ const row = (
   userId,
   userEmail: email(userId),
   action: "update" as const,
-  service: "secret" as const,
+  resource: "secret" as const,
   metadata: { probe: true },
 });
 
@@ -243,7 +242,7 @@ describe.skipIf(!PROOF_URL)("audit ownership (real PostgreSQL)", () => {
       userId: OUTSIDER,
       userEmail: email(OUTSIDER),
       action: "update",
-      service: "auth",
+      resource: "auth",
       status: "failure",
     });
     expect(await rows()).toMatchObject([
@@ -275,7 +274,7 @@ describe.skipIf(!PROOF_URL)("audit ownership (real PostgreSQL)", () => {
       userId: leaver,
       userEmail: email(leaver),
       action: "delete" as const,
-      service: "workspace" as const,
+      resource: "workspace" as const,
       metadata: { leftOrganization: true },
     };
     const leave = () =>
@@ -306,8 +305,8 @@ describe.skipIf(!PROOF_URL)("audit ownership (real PostgreSQL)", () => {
   });
 
   it("writes one failure row on a 404 with a path id, in the caller's own org", async () => {
-    const res = await app.request(`/v1/connections/${P}missing-conn/promote`, {
-      method: "POST",
+    const res = await app.request(`/v1/connections/${P}missing-conn`, {
+      method: "DELETE",
       headers: {
         authorization: SESSION,
         "x-workspace-id": WS,
@@ -324,21 +323,21 @@ describe.skipIf(!PROOF_URL)("audit ownership (real PostgreSQL)", () => {
       organizationId: ORG,
       workspaceId: null,
       status: "failure",
-      action: "create",
-      service: "api-request",
+      action: "delete",
+      resource: "api-request",
       source: "api",
       metadata: {
         reason: "not_found",
         status: 404,
-        method: "POST",
-        route: "/v1/connections/:connectionId/promote",
+        method: "DELETE",
+        route: "/v1/connections/:connectionId",
         params: { connectionId: `${P}missing-conn` },
       },
     });
   });
 
   it("never stores body, header or query text in a failure row", async () => {
-    const res = await app.request(`/v1/agents/${P}nope?planted=${PLANTED}`, {
+    const res = await app.request(`/v1/secrets/${P}nope?planted=${PLANTED}`, {
       method: "PATCH",
       headers: {
         authorization: SESSION,
@@ -368,7 +367,7 @@ describe.skipIf(!PROOF_URL)("audit ownership (real PostgreSQL)", () => {
       createdVia: "dashboard",
     });
     try {
-      const res = await app.request(`/v1/agents/${P}any-agent`, {
+      const res = await app.request(`/v1/secrets/${P}any-secret`, {
         method: "DELETE",
         headers: { authorization: `Bearer ${token}`, "x-workspace-id": WS },
       });
@@ -382,7 +381,7 @@ describe.skipIf(!PROOF_URL)("audit ownership (real PostgreSQL)", () => {
           metadata: {
             reason: "forbidden",
             status: 403,
-            route: "/v1/agents/:agentId",
+            route: "/v1/secrets/:secretId",
           },
         },
       ]);
@@ -410,7 +409,7 @@ describe.skipIf(!PROOF_URL)("audit ownership (real PostgreSQL)", () => {
       headers: { authorization: SESSION, "x-workspace-id": WS },
     });
     expect(noRoute.status).toBe(404);
-    const anon = await app.request(`/v1/agents/${P}a`, {
+    const anon = await app.request(`/v1/secrets/${P}a`, {
       method: "DELETE",
     });
     expect(anon.status).toBe(401);
@@ -418,20 +417,9 @@ describe.skipIf(!PROOF_URL)("audit ownership (real PostgreSQL)", () => {
     expect(failure.unidentifiedFailureCount()).toBe(before + 1);
   });
 
-  it("writes no row for the removed regenerate call's 404", async () => {
-    // The call names an agent id, but no route matches it any more, so it
-    // is a path nothing answers: no row, as for any unknown path.
-    const res = await app.request(`/v1/agents/${P}missing/regenerate-token`, {
-      method: "POST",
-      headers: { authorization: SESSION, "x-workspace-id": WS },
-    });
-    expect(res.status).toBe(404);
-    expect(await rows()).toEqual([]);
-  });
-
   it("stops at 60 failure rows per caller per minute", async () => {
     for (let i = 0; i < failure.FAILURE_ROWS_PER_WINDOW + 5; i++) {
-      const res = await app.request(`/v1/agents/${P}gone-${i}`, {
+      const res = await app.request(`/v1/secrets/${P}gone-${i}`, {
         method: "DELETE",
         headers: { authorization: SESSION, "x-workspace-id": WS },
       });

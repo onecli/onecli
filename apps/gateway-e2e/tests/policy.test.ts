@@ -2,6 +2,7 @@ import { describe, expect } from "vitest";
 
 import { throughProxy } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
+import { startSession } from "../src/session.js";
 
 /** One world shared by the block/allow pair, so they visibly test one rule. */
 const BLOCK_WORLD = {
@@ -22,7 +23,7 @@ describe("policy enforcement", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/blocked/thing"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     expect(res.status).toBe(403);
@@ -43,7 +44,7 @@ describe("policy enforcement", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/allowed/thing"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     expect(res.status).toBe(200);
@@ -74,11 +75,11 @@ describe("policy enforcement", () => {
     const [disabled, firing] = await Promise.all([
       throughProxy(gw.origin, {
         url: upstream.url("/anything"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       }),
       throughProxy(gw.origin, {
         url: upstream.url("/blocked/thing"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       }),
     ]);
 
@@ -87,6 +88,42 @@ describe("policy enforcement", () => {
     expect(disabled.status).toBe(200);
     expect(firing.status).toBe(403);
   });
+
+  scenario(
+    "a rate limit is the vault's: a second session does not get its own",
+    async (cx) => {
+      const upstream = await cx.upstream();
+      await cx.seed({
+        rules: [
+          {
+            name: "one-per-hour",
+            action: "allow",
+            rateLimit: 1,
+            rateLimitWindow: "hour",
+            targets: [{ hostPattern: "127.0.0.1" }],
+          },
+        ],
+      });
+      const other = await startSession(cx, "other");
+      const gw = await cx.startGateway();
+
+      const first = await throughProxy(gw.origin, {
+        url: upstream.url("/v1/models"),
+        token: cx.ids.sessionToken,
+      });
+      // Another session of the same vault. A person who set one call an
+      // hour gets one, however many sessions are started.
+      const second = await throughProxy(gw.origin, {
+        url: upstream.url("/v1/models"),
+        token: other.token,
+      });
+
+      expect(first.status).toBe(200);
+      expect(second.status).toBe(429);
+      expect(second.json()).toMatchObject({ error: "rate_limited", limit: 1 });
+      expect(upstream.requests()).toHaveLength(1);
+    },
+  );
 
   scenario("rate-limits once the allowance is spent", async (cx) => {
     const upstream = await cx.upstream();
@@ -107,11 +144,11 @@ describe("policy enforcement", () => {
 
     const first = await throughProxy(gw.origin, {
       url: upstream.url("/v1/models"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
     const second = await throughProxy(gw.origin, {
       url: upstream.url("/v1/models"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     // The trigger is count > limit, so the first request passes.
@@ -145,9 +182,9 @@ const DEFAULT_DENY_RULE = {
   action: "block" as const,
   isDefault: true,
   // ORG scope (the name always said so; now the row does too). Load-bearing
-  // since step 7: the grant that injects the credential is a WORKSPACE allow
+  // since the permission that injects the credential is a WORKSPACE allow
   // rule, and only the org default's hard floor survives it — a workspace
-  // default would lose first-match to the grant and never fire.
+  // default would lose first-match to the permission and never fire.
   scope: "organization" as const,
 };
 
@@ -155,7 +192,7 @@ describe("deny-by-default", () => {
   scenario("blocks credentialed traffic under the Default Rule", async (cx) => {
     const upstream = await cx.upstream();
     await cx.seed({
-      grantAll: true,
+      permitAll: true,
       secrets: [
         { hostPattern: "127.0.0.1", headerName: "x-test-key", value: SECRET },
       ],
@@ -165,7 +202,7 @@ describe("deny-by-default", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/v1/models"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     expect(res.status).toBe(403);
@@ -183,7 +220,7 @@ describe("deny-by-default", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/v1/models"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     expect(res.status).toBe(200);
@@ -226,7 +263,7 @@ describe("body conditions", () => {
     const res = await throughProxy(gw.origin, {
       method: "POST",
       url: upstream.url("/v1/messages"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ instruction: "initiate a WIRE-TRANSFER now" }),
     });
@@ -249,7 +286,7 @@ describe("body conditions", () => {
     const res = await throughProxy(gw.origin, {
       method: "POST",
       url: upstream.url("/v1/messages"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       headers: { "content-type": "application/json" },
       body,
     });
@@ -285,7 +322,7 @@ describe("body conditions", () => {
       const res = await throughProxy(gw.origin, {
         method: "POST",
         url: upstream.url("/v1/messages"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         headers: { "content-type": "application/json" },
         body,
       });
@@ -316,7 +353,7 @@ describe("body conditions", () => {
       const res = await throughProxy(gw.origin, {
         method: "POST",
         url: upstream.url("/v1/messages"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         headers: { "content-type": "application/json" },
         body,
       });
@@ -358,7 +395,7 @@ describe("body conditions", () => {
       const res = await throughProxy(gw.origin, {
         method: "POST",
         url: upstream.url("/v1/messages"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         headers: { "content-type": "application/json" },
         body,
       });
@@ -387,7 +424,7 @@ describe("body conditions", () => {
       const res = await throughProxy(gw.origin, {
         method: "POST",
         url: upstream.url("/v1/messages"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         headers: { "content-type": "application/json" },
         body,
       });
@@ -419,7 +456,7 @@ describe("body conditions", () => {
       const res = await throughProxy(gw.origin, {
         method: "POST",
         url: upstream.url("/v1/messages"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         headers: { "content-type": "application/json" },
         body,
       });
@@ -463,7 +500,7 @@ describe("rule loading", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/anything"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     // The `status = 'published'` predicate lives only in the loader's SQL.
@@ -488,7 +525,7 @@ describe("rule loading", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/anything"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     // Org rules load through their own query, so a workspace-only regression
@@ -519,7 +556,7 @@ describe("rule loading", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/anything"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     // Cross-scope combine is deny-wins: a workspace cannot vote itself out of an
@@ -557,7 +594,7 @@ describe("rule loading", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/anything"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     // Both rules match. Within one scope the higher-priority rule shadows the
@@ -585,11 +622,11 @@ describe("rule loading", () => {
     const [inert, firing] = await Promise.all([
       throughProxy(gw.origin, {
         url: upstream.url("/anything"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       }),
       throughProxy(gw.origin, {
         url: upstream.url("/blocked/thing"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       }),
     ]);
 
@@ -603,14 +640,14 @@ describe("rule loading", () => {
 });
 
 describe("rule identities", () => {
-  scenario("applies a rule bound to the calling agent", async (cx) => {
+  scenario("applies a rule bound to the session's vault", async (cx) => {
     const upstream = await cx.upstream();
     await cx.seed({
       rules: [
         {
-          name: "agent-block",
+          name: "vault-block",
           action: "block",
-          identities: ["agent"],
+          identities: ["vault"],
           targets: [{ hostPattern: "127.0.0.1" }],
         },
       ],
@@ -619,7 +656,7 @@ describe("rule identities", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/anything"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     expect(res.status).toBe(403);
@@ -642,23 +679,24 @@ describe("rule identities", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/anything"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
-    // The user reaches the agent only through a group grant, so this
+    // The user reaches the session only through a group's access to its
+    // vault, so this
     // drives the connect-time principal-set resolution (`find_principal_set`)
     // against a real database — the only automated coverage of that SQL.
     expect(res.status).toBe(403);
   });
 
-  scenario("ignores a rule bound to a different agent", async (cx) => {
+  scenario("ignores a rule bound to another vault", async (cx) => {
     const upstream = await cx.upstream();
     await cx.seed({
       rules: [
         {
-          name: "other-agent-block",
+          name: "other-vault-block",
           action: "block",
-          identities: ["other-agent"],
+          identities: ["other-vault"],
           targets: [{ hostPattern: "127.0.0.1" }],
         },
       ],
@@ -667,7 +705,7 @@ describe("rule identities", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/anything"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     // The negative control for the two above: a bound rule that names someone
@@ -695,7 +733,7 @@ describe("non-network targets", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/v1/models"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     // A secret target carries no host of its own — it resolves to the hosts of

@@ -1,0 +1,595 @@
+// @vitest-environment jsdom
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  AgentSession,
+  AgentSessionListQuery,
+  AgentSessionSummary,
+  ChangeAgentSession,
+  StartAgentSession,
+  StartedAgentSession,
+} from "@/lib/api/v2-agent-sessions";
+import type { App } from "@/lib/api/v2-apps";
+import type { V2Page } from "@/lib/api/v2-client";
+import type { Service } from "@/lib/api/v2-services";
+import { aService } from "@/lib/screens/services/service-fixtures";
+import type { Vault } from "@/lib/api/v2-vaults";
+import { stubMatchMedia } from "@/test/match-media";
+
+// The address the screen reads and moves. Its two ways to move are kept
+// apart: the router loads a page, the shallow pair moves in place.
+const nav = await vi.hoisted(async () =>
+  (await import("@/test/url-stand-in")).urlStandIn(),
+);
+vi.mock("next/navigation", async () =>
+  (await import("@/test/url-stand-in")).navigationOf(
+    nav,
+    "/o/o1/v/v1/sessions",
+  ),
+);
+vi.mock("@/lib/shallow-url", async () =>
+  (await import("@/test/url-stand-in")).shallowUrlOf(nav),
+);
+vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+
+// The build's shared services, as the seam gives them. Empty: what the
+// open-source build's stand-in answers, a build with no shared services.
+const sharedSeam = vi.hoisted(() => ({
+  options:
+    [] as import("@/lib/screens/sessions/session-service-words").PickableService[],
+  failed: false,
+  canOpen: false,
+}));
+vi.mock("@private/vault-shared-services", () => ({
+  VaultSharedServices: () => null,
+  useSharedServiceOptions: () => ({
+    data: sharedSeam.failed ? undefined : sharedSeam.options,
+    isError: sharedSeam.failed,
+    error: null,
+  }),
+  useCanOpenSharedServices: () => sharedSeam.canOpen,
+}));
+const vaultsApi = vi.hoisted(() => ({
+  get: vi.fn<(id: string) => Promise<Vault>>(),
+}));
+vi.mock("@/lib/api/v2-vaults", () => vaultsApi);
+const sessionsApi = vi.hoisted(() => ({
+  list: vi.fn<
+    (query: AgentSessionListQuery) => Promise<V2Page<AgentSessionSummary>>
+  >(),
+  get: vi.fn<(id: string) => Promise<AgentSession>>(),
+  start: vi.fn<(body: StartAgentSession) => Promise<StartedAgentSession>>(),
+  change:
+    vi.fn<(id: string, body: ChangeAgentSession) => Promise<AgentSession>>(),
+  end: vi.fn<(id: string) => Promise<void>>(),
+}));
+vi.mock("@/lib/api/v2-agent-sessions", async (original) => ({
+  ...(await original<typeof import("@/lib/api/v2-agent-sessions")>()),
+  ...sessionsApi,
+}));
+// The vault's paired password managers. None, unless a test pairs one.
+const sourcesApi = vi.hoisted(() => ({
+  list: vi.fn(
+    async (): Promise<
+      import("@/lib/api/v2-client").V2Page<
+        import("@/lib/api/v2-sources").VaultSource
+      >
+    > => ({ data: [], nextCursor: null }),
+  ),
+}));
+vi.mock("@/lib/api/v2-sources", () => sourcesApi);
+const servicesApi = vi.hoisted(() => ({
+  list: vi.fn<
+    (vaultId: string, cursor?: string | null) => Promise<V2Page<Service>>
+  >(),
+}));
+vi.mock("@/lib/api/v2-services", async (original) => ({
+  ...(await original<typeof import("@/lib/api/v2-services")>()),
+  ...servicesApi,
+}));
+vi.mock("@/lib/api/v2-apps", async (original) => ({
+  ...(await original<typeof import("@/lib/api/v2-apps")>()),
+  list: vi.fn(
+    async (): Promise<V2Page<App>> => ({ data: [], nextCursor: null }),
+  ),
+}));
+
+const { VaultSessionsScreen } = await import("./vault-sessions-screen");
+const { V2ApiError } = await import("@/lib/api/v2-client");
+const { aSession, aSessionSummary } =
+  await import("@/lib/screens/sessions/session-fixtures");
+const { aVault } = await import("@/lib/screens/vaults/vault-fixtures");
+
+// Built from parts: a scanner reads the shape, not the word "planted".
+const TOKEN = ["oc", "agent", "PLANTED-do-not-keep-0000000000"].join("_");
+
+const ENGINEERING: Vault = aVault({
+  serviceCount: 2,
+});
+
+const service = (n: number, over: Partial<Service> = {}): Service =>
+  aService({ id: `svc${n}`, name: `Service ${n}`, ...over });
+
+const refusal = (status: number, message = "from the api") =>
+  new V2ApiError({
+    status,
+    code: null,
+    message,
+    details: [],
+    requestId: "req-7",
+  });
+
+const page = <T,>(data: T[], nextCursor: string | null = null) => ({
+  data,
+  nextCursor,
+});
+
+const show = (search = "") => {
+  nav.start(search);
+  const client = new QueryClient({
+    // The list tries a server error once more, by its own rule: at once.
+    defaultOptions: { queries: { retry: false, retryDelay: 0 } },
+  });
+  const view = render(
+    <QueryClientProvider client={client}>
+      <VaultSessionsScreen orgId="o1" vaultId="v1" />
+    </QueryClientProvider>,
+  );
+  return { client, ...view };
+};
+
+beforeEach(() => {
+  stubMatchMedia();
+  for (const fn of Object.values(sessionsApi)) fn.mockReset();
+  sessionsApi.list.mockResolvedValue(page<AgentSessionSummary>([]));
+  servicesApi.list
+    .mockReset()
+    .mockResolvedValue(page([service(1), service(2)]));
+  vaultsApi.get.mockReset().mockResolvedValue(ENGINEERING);
+  nav.reset();
+  sharedSeam.options = [];
+  sharedSeam.failed = false;
+  sharedSeam.canOpen = false;
+  window.localStorage.clear();
+  window.sessionStorage.clear();
+});
+
+describe("a vault's Agent sessions", () => {
+  it("shows a skeleton, then this vault's live sessions from the URL's place", async () => {
+    sessionsApi.list.mockResolvedValue(
+      page([aSessionSummary({ id: "s1", name: "qa-7f3a" })]),
+    );
+    show("?q=qa&cursor=c2");
+    expect(screen.getByText("Loading agent sessions")).toBeInTheDocument();
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Agent sessions" }),
+    ).toBeInTheDocument();
+    // The vault is the page's, never a filter. Live unless the URL says
+    // ended. The search and the page of the list come from the URL.
+    await waitFor(() =>
+      expect(sessionsApi.list).toHaveBeenCalledWith(
+        expect.objectContaining({
+          vaultId: "v1",
+          status: "live",
+          q: "qa",
+          cursor: "c2",
+        }),
+      ),
+    );
+    expect(
+      await screen.findByRole("link", { name: "qa-7f3a" }),
+    ).toHaveAttribute("href", "/o/o1/v/v1/sessions/s1");
+    expect(screen.queryByRole("combobox", { name: "Vault" })).toBeNull();
+  });
+
+  it("is Not found for a vault the API will not answer for, and asks for no session", async () => {
+    vaultsApi.get.mockRejectedValue(refusal(404, "Vault not found."));
+    show();
+    expect(
+      await screen.findByRole("heading", { name: "Not found" }),
+    ).toBeInTheDocument();
+    expect(sessionsApi.list).not.toHaveBeenCalled();
+  });
+
+  it("says who started each session and how, its services, and when it ends", async () => {
+    sessionsApi.list.mockResolvedValue(
+      page([
+        aSessionSummary({ id: "s1", name: "release-bot", serviceCount: 1 }),
+        aSessionSummary({
+          id: "s2",
+          name: "night-run",
+          startedBy: {
+            via: "key",
+            person: "Dana Levi",
+            keyName: "CI key",
+            yourKey: null,
+            identity: null,
+          },
+        }),
+      ]),
+    );
+    show();
+    const row = (
+      await screen.findByRole("link", { name: "release-bot" })
+    ).closest("tr");
+    if (!row) throw new Error("no row");
+    expect(
+      within(row).getByText("Dana Levi, in the dashboard"),
+    ).toBeInTheDocument();
+    expect(within(row).getByText("1 service")).toBeInTheDocument();
+    expect(within(row).getByText("Never used")).toBeInTheDocument();
+    expect(within(row).getByText("Until ended")).toBeInTheDocument();
+    expect(
+      screen.getByText("Dana Levi, with the key CI key"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: "Ends" })).toBeVisible();
+  });
+
+  it("draws a session's name as text, never as markup or a link's address", async () => {
+    const name = '<img src=x onerror="alert(1)">';
+    sessionsApi.list.mockResolvedValue(
+      page([aSessionSummary({ id: "s1", name })]),
+    );
+    show();
+    const link = await screen.findByRole("link", { name });
+    expect(link).toHaveAttribute("href", "/o/o1/v/v1/sessions/s1");
+    expect(document.querySelector("img[src='x']")).toBeNull();
+  });
+
+  it("a paused session is in the live half with a Paused badge and its menu", async () => {
+    sessionsApi.list.mockResolvedValue(
+      page([aSessionSummary({ id: "s1", name: "qa-7f3a", status: "paused" })]),
+    );
+    show();
+    const row = (await screen.findByRole("link", { name: "qa-7f3a" })).closest(
+      "tr",
+    );
+    if (!row) throw new Error("no row");
+    expect(within(row).getByText("Paused")).toBeInTheDocument();
+    expect(within(row).getByText("Until ended")).toBeInTheDocument();
+    expect(
+      within(row).getByRole("button", { name: "More actions for qa-7f3a" }),
+    ).toBeInTheDocument();
+    expect(
+      within(row).queryByRole("button", { name: /Start again/ }),
+    ).toBeNull();
+  });
+
+  it("Ended is the other half: its own history entry, on the first page", async () => {
+    sessionsApi.list.mockResolvedValue(page([aSessionSummary()]));
+    show("?q=qa&cursor=c2");
+    await screen.findByRole("link", { name: "qa-7f3a" });
+    await userEvent.click(screen.getByRole("radio", { name: "Ended" }));
+    expect(nav.shallow.push.mock.calls).toEqual([
+      ["/o/o1/v/v1/sessions?status=ended&q=qa"],
+    ]);
+    expect(nav.shallow.replace).not.toHaveBeenCalled();
+    // In place: a navigation would fetch the page's server render again.
+    expect(nav.router.push).not.toHaveBeenCalled();
+    expect(nav.router.replace).not.toHaveBeenCalled();
+  });
+
+  // The search is asked for a moment after the typing stops. A half chosen
+  // inside that moment takes the words in the box, cut as the search cuts
+  // them, and not the address's older ones.
+  it("the other half takes a search still being typed, trimmed, and not the address's older one", async () => {
+    sessionsApi.list.mockResolvedValue(page([aSessionSummary()]));
+    show("?q=qa");
+    await screen.findByRole("link", { name: "qa-7f3a" });
+    const box = screen.getByRole("searchbox");
+    await userEvent.clear(box);
+    await userEvent.type(box, "dep ");
+    await userEvent.click(screen.getByRole("radio", { name: "Ended" }));
+    expect(nav.shallow.push).toHaveBeenCalledWith(
+      "/o/o1/v/v1/sessions?status=ended&q=dep",
+    );
+  });
+
+  it("Live, from Ended, takes it the same way", async () => {
+    sessionsApi.list.mockResolvedValue(
+      page([aSessionSummary({ status: "ended" })]),
+    );
+    show("?status=ended&q=qa");
+    await screen.findByRole("link", { name: "qa-7f3a" });
+    const box = screen.getByRole("searchbox");
+    await userEvent.clear(box);
+    await userEvent.type(box, "dep ");
+    await userEvent.click(screen.getByRole("radio", { name: "Live" }));
+    expect(nav.shallow.push).toHaveBeenCalledWith("/o/o1/v/v1/sessions?q=dep");
+  });
+
+  it("lists the ended half with why each stopped, and offers Start again", async () => {
+    sessionsApi.list.mockResolvedValue(
+      page([
+        aSessionSummary({
+          id: "s9",
+          name: "old-run",
+          status: "ended",
+          endedAt: "2026-11-20T10:00:00.000Z",
+        }),
+        aSessionSummary({
+          id: "s8",
+          name: "timed-out",
+          status: "expired",
+          expiresAt: "2026-11-19T10:00:00.000Z",
+        }),
+      ]),
+    );
+    show("?status=ended");
+    const rowOf = async (name: string) => {
+      const row = (await screen.findByRole("link", { name })).closest("tr");
+      if (!row) throw new Error(`no row for ${name}`);
+      return within(row);
+    };
+    // Why each stopped: someone ended one, the other's end date passed.
+    expect((await rowOf("old-run")).getByText("Ended")).toBeInTheDocument();
+    expect((await rowOf("old-run")).queryByText("Expired")).toBeNull();
+    expect((await rowOf("timed-out")).getByText("Expired")).toBeInTheDocument();
+    expect((await rowOf("timed-out")).queryByText("Ended")).toBeNull();
+    expect(sessionsApi.list).toHaveBeenCalledWith(
+      expect.objectContaining({ vaultId: "v1", status: "ended" }),
+    );
+    expect(screen.getByRole("columnheader", { name: "Ended" })).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Start again: old-run" }),
+    ).toBeInTheDocument();
+    // A session that is over has nothing to change or end.
+    expect(
+      screen.queryByRole("button", { name: "More actions for old-run" }),
+    ).toBeNull();
+  });
+
+  it("with no live session: says what a session is and offers to start one", async () => {
+    show();
+    expect(
+      await screen.findByText("No live agent sessions"),
+    ).toBeInTheDocument();
+    // One button only: the empty block's own.
+    expect(
+      screen.getAllByRole("button", { name: "New agent session" }),
+    ).toHaveLength(1);
+    expect(screen.queryByRole("searchbox")).toBeNull();
+  });
+
+  it("with no ended session: says how long they stay listed", async () => {
+    show("?status=ended");
+    expect(await screen.findByText("No ended sessions")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "A session that ended or expired is listed here for 30 days.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("a search with no match says so, and can be cleared", async () => {
+    show("?q=zzz");
+    expect(await screen.findByText("No session matches")).toBeInTheDocument();
+    await userEvent.click(
+      screen.getByRole("button", { name: "Show all sessions" }),
+    );
+    await waitFor(() =>
+      expect(nav.shallow.replace).toHaveBeenCalledWith("/o/o1/v/v1/sessions"),
+    );
+  });
+
+  it("keeps the page when the list fails, with the request id and a retry", async () => {
+    sessionsApi.list.mockRejectedValue(refusal(500));
+    show();
+    expect(
+      await screen.findByText("Could not load this vault's agent sessions"),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/req-7/)).toBeInTheDocument();
+    // The page around the list is still there, and the retry reads again.
+    expect(
+      screen.getByRole("button", { name: "New agent session" }),
+    ).toBeInTheDocument();
+    sessionsApi.list.mockResolvedValue(page([aSessionSummary()]));
+    await userEvent.click(screen.getByRole("button", { name: /Try again/ }));
+    expect(
+      await screen.findByRole("link", { name: "qa-7f3a" }),
+    ).toBeInTheDocument();
+  });
+
+  it("a page link the API no longer takes is a dead link, not a failure", async () => {
+    sessionsApi.list.mockRejectedValue(refusal(400));
+    show("?cursor=gone");
+    expect(await screen.findByText("Nothing on this page")).toBeInTheDocument();
+    expect(
+      screen.getByRole("link", { name: "Go to the first page" }),
+    ).toHaveAttribute("href", "/o/o1/v/v1/sessions");
+  });
+});
+
+describe("ending a session from the list", () => {
+  const openEnd = async (session: AgentSessionSummary) => {
+    sessionsApi.list.mockResolvedValue(page([session]));
+    show();
+    await userEvent.click(
+      await screen.findByRole("button", {
+        name: `More actions for ${session.name}`,
+      }),
+    );
+    await userEvent.click(
+      await screen.findByRole("menuitem", { name: "End session" }),
+    );
+    return within(await screen.findByRole("alertdialog"));
+  };
+
+  it("asks first, ends it and reads the list again", async () => {
+    sessionsApi.end.mockResolvedValue();
+    const dialog = await openEnd(aSessionSummary());
+    expect(
+      dialog.getByRole("heading", { name: "End qa-7f3a?" }),
+    ).toBeInTheDocument();
+    expect(sessionsApi.end).not.toHaveBeenCalled();
+    await userEvent.click(dialog.getByRole("button", { name: "End session" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(sessionsApi.end.mock.calls).toEqual([["s1"]]);
+    await waitFor(() => expect(sessionsApi.list).toHaveBeenCalledTimes(2));
+  });
+
+  it("says a key can start another, when a key started it", async () => {
+    const dialog = await openEnd(
+      aSessionSummary({
+        startedBy: {
+          via: "key",
+          person: "Dana Levi",
+          keyName: "CI key",
+          yourKey: null,
+          identity: null,
+        },
+      }),
+    );
+    expect(
+      dialog.getByText(
+        "It was started with Dana Levi's key “CI key”. Whoever holds that key can start another session. To stop that, revoke the key.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("stays open on a refusal and says why, with the request id", async () => {
+    sessionsApi.end.mockRejectedValue(refusal(500));
+    const dialog = await openEnd(aSessionSummary());
+    await userEvent.click(dialog.getByRole("button", { name: "End session" }));
+    const alert = await dialog.findByRole("alert");
+    expect(alert).toHaveTextContent("Could not end the session. Try again.");
+    expect(alert).toHaveTextContent("req-7");
+    expect(alert).not.toHaveTextContent("from the api");
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+  });
+
+  it("offers Change end to every live session, with an end or without", async () => {
+    sessionsApi.list.mockResolvedValue(
+      page([
+        aSessionSummary({ id: "s1", name: "no-end" }),
+        aSessionSummary({
+          id: "s2",
+          name: "has-end",
+          expiresAt: "2099-01-01T00:00:00.000Z",
+        }),
+      ]),
+    );
+    show();
+    await userEvent.click(
+      await screen.findByRole("button", { name: "More actions for no-end" }),
+    );
+    expect(
+      await screen.findByRole("menuitem", { name: "Change end" }),
+    ).toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    await userEvent.click(
+      screen.getByRole("button", { name: "More actions for has-end" }),
+    );
+    expect(
+      await screen.findByRole("menuitem", { name: "Change end" }),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("New agent session, opened from the list", () => {
+  // The list has answered first: the button that is clicked is the one
+  // that stays.
+  const clickNew = async () => {
+    await screen.findByText("No live agent sessions");
+    await userEvent.click(
+      screen.getByRole("button", { name: "New agent session" }),
+    );
+  };
+  const openDialog = async () => {
+    show();
+    await clickNew();
+    const dialog = await screen.findByRole("dialog");
+    await within(dialog).findByRole("checkbox", { name: /Service 1/ });
+    return within(dialog);
+  };
+  const started = (): StartedAgentSession => ({
+    ...aSession({ id: "s5", name: "release-bot" }),
+    token: TOKEN,
+    gateway: { address: "gw.example.test:10255", scheme: "https" },
+  });
+
+  it("stays open when the list arrives empty under it", async () => {
+    let answer: (page: V2Page<AgentSessionSummary>) => void = () => {};
+    sessionsApi.list.mockReturnValue(
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+    );
+    show();
+    // Opened from the toolbar while the list is still loading.
+    await userEvent.click(
+      await screen.findByRole("button", { name: "New agent session" }),
+    );
+    await screen.findByRole("dialog");
+    answer(page<AgentSessionSummary>([]));
+    await screen.findByText("No live agent sessions");
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
+
+  it("Done puts the keyboard back on the button that opened it", async () => {
+    sessionsApi.start.mockResolvedValue(started());
+    const dialog = await openDialog();
+    await userEvent.click(dialog.getByRole("checkbox", { name: /Service 1/ }));
+    await userEvent.click(
+      dialog.getByRole("button", { name: "Start session" }),
+    );
+    await screen.findByRole("heading", { name: "Copy the token now" });
+    await userEvent.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "New agent session" }),
+      ).toHaveFocus(),
+    );
+  });
+
+  it("Done closes it while the list is still being read again", async () => {
+    // The read of the list that follows a start never comes back.
+    sessionsApi.start.mockImplementation(async () => {
+      sessionsApi.list.mockReturnValue(new Promise(() => undefined));
+      return started();
+    });
+    const dialog = await openDialog();
+    await userEvent.click(dialog.getByRole("checkbox", { name: /Service 1/ }));
+    await userEvent.click(
+      dialog.getByRole("button", { name: "Start session" }),
+    );
+    await screen.findByRole("heading", { name: "Copy the token now" });
+    await userEvent.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("closing drops the token: opening again starts from empty fields", async () => {
+    sessionsApi.start.mockResolvedValue(started());
+    sessionsApi.list.mockResolvedValue(page([aSessionSummary()]));
+    show();
+    await screen.findByRole("link", { name: "qa-7f3a" });
+    await userEvent.click(
+      await screen.findByRole("button", { name: "New agent session" }),
+    );
+    const dialog = within(await screen.findByRole("dialog"));
+    await userEvent.click(
+      await dialog.findByRole("checkbox", { name: /Service 1/ }),
+    );
+    await userEvent.click(
+      dialog.getByRole("button", { name: "Start session" }),
+    );
+    // Shown first: a field that never held it would pass what follows.
+    expect(await screen.findByLabelText("The session's token")).toHaveValue(
+      TOKEN,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(document.body.innerHTML).not.toContain(TOKEN);
+    await userEvent.click(
+      screen.getByRole("button", { name: "New agent session" }),
+    );
+    const again = within(await screen.findByRole("dialog"));
+    expect(
+      again.getByRole("heading", { name: "New agent session" }),
+    ).toBeInTheDocument();
+    expect(document.body.innerHTML).not.toContain(TOKEN);
+  });
+});

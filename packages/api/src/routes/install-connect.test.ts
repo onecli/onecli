@@ -1,5 +1,4 @@
 import { execFile, execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -56,9 +55,8 @@ const { installRoutes } = await import("./install");
 // Built here: no token-shaped literal sits in the file.
 const ID = "abcdefghijkl";
 const part = (seed: string) => seed.repeat(43).slice(0, 43);
-const CONNECT_TOKEN = `oc_connect_${ID}_${part("Tk9")}`;
-const CREDENTIAL = `oc_agent_${ID}_${part("Cr7")}`;
-const OTHER_CREDENTIAL = `oc_agent_${ID}_${part("Zq4")}`;
+const TOKEN = `oc_agent_${ID}_${part("Cr7")}`;
+const OTHER_TOKEN = `oc_agent_${ID}_${part("Zq4")}`;
 const PEM = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
 
 interface Seen {
@@ -71,21 +69,7 @@ interface Seen {
 let server: Server;
 let origin = "";
 const seen: Seen[] = [];
-/** What `POST /v2/agents` answers next. */
-let answer: { status: number; body: unknown } = { status: 201, body: {} };
 let caAnswer: { status: number; body: string } = { status: 200, body: PEM };
-
-const created = (over: Record<string, unknown> = {}) => ({
-  id: "agent-1",
-  name: "linux-ab12",
-  vaultId: "vault-1",
-  runtime: "linux",
-  createdAt: "2026-01-01T00:00:00.000Z",
-  expiresAt: null,
-  gateway: { address: "gw.example.test:10255", scheme: "http" },
-  credential: CREDENTIAL,
-  ...over,
-});
 
 beforeAll(async () => {
   server = createServer((req, res) => {
@@ -103,8 +87,9 @@ beforeAll(async () => {
         res.end(caAnswer.body);
         return;
       }
-      res.writeHead(answer.status, { "content-type": "application/json" });
-      res.end(JSON.stringify(answer.body));
+      // The script asks for the certificate and nothing else.
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end("{}");
     });
   });
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
@@ -119,6 +104,61 @@ afterAll(async () => {
   await new Promise<void>((done) => server.close(() => done()));
 });
 
+// ── Stand-in tools ─────────────────────────────────────────────────────────
+//
+// A few cases give the script a `curl` or a `getent` of their own. Those
+// are written ONCE for the file, here, and a case links to them.
+//
+// Why not one a case: macOS checks an executable file the first time it is
+// run, and a file written a moment ago is new every time. Measured on a
+// Mac, 150 runs each: the first run of a new two-line `#!/bin/sh` file took
+// 423 ms at the median, 1787 ms at the 95th and 3043 ms at most. The same
+// file run again took 7 ms, and so does a new symlink to it. A case with a
+// new `curl` and a new `getent` paid that twice, and went past the 5 s a
+// test has. So the check is paid once, in `beforeAll`, and never in a case.
+//
+// What differs between cases goes in through the environment:
+//   TEST_CURL_ARGS     more arguments for the real curl (`--resolve ...`)
+//   TEST_CURL_URL_LOG  a file the urls it was called with are added to
+//   TEST_CURL_ENV_LOG  a file its CURL_CA_BUNDLE and SSL_CERT_FILE are added to
+const STAND_INS = {
+  curl: [
+    "#!/bin/sh",
+    'if [ -n "${TEST_CURL_ENV_LOG:-}" ]; then',
+    `  printf '%s|%s\\n' "\${CURL_CA_BUNDLE:-}" "\${SSL_CERT_FILE:-}" >>"$TEST_CURL_ENV_LOG"`,
+    "fi",
+    'if [ -n "${TEST_CURL_URL_LOG:-}" ]; then',
+    `  for a in "$@"; do case "$a" in http*) printf '%s\\n' "$a" >>"$TEST_CURL_URL_LOG" ;; esac; done`,
+    "fi",
+    "# Not quoted: it holds several arguments.",
+    'exec /usr/bin/curl ${TEST_CURL_ARGS:-} "$@"',
+    "",
+  ].join("\n"),
+  // A container that knows host.docker.internal, and one that does not.
+  "getent-knows": '#!/bin/sh\necho "192.168.65.254 host.docker.internal"\n',
+  "getent-unknown": "#!/bin/sh\nexit 2\n",
+};
+type StandIn = keyof typeof STAND_INS;
+let standIns = "";
+
+beforeAll(() => {
+  standIns = mkdtempSync(join(tmpdir(), "onecli-connect-tools-"));
+  for (const [name, text] of Object.entries(STAND_INS)) {
+    const file = join(standIns, name);
+    writeFileSync(file, text, { mode: 0o755 });
+    // The first run, where the system's check of a new file is paid.
+    try {
+      execFileSync(file, ["--version"], { stdio: "ignore" });
+    } catch {
+      // `getent-unknown` answers 2 on purpose.
+    }
+  }
+}, 30_000);
+
+afterAll(() => {
+  rmSync(standIns, { recursive: true, force: true });
+});
+
 const homes: string[] = [];
 afterEach(() => {
   served.gateway = { address: "gateway.test.example:10255", scheme: "http" };
@@ -126,7 +166,6 @@ afterEach(() => {
     rmSync(home, { recursive: true, force: true });
   }
   seen.length = 0;
-  answer = { status: 201, body: created() };
   caAnswer = { status: 200, body: PEM };
 });
 
@@ -136,11 +175,21 @@ interface Place {
   envFile: string;
   profile: string;
   script: string;
+  /** What this place's stand-in tools are told, through the environment. */
+  toolEnv: Record<string, string>;
 }
+
+/** Puts a stand-in tool first on this place's PATH, under `as`. */
+const standIn = (p: Place, tool: StandIn, as: "curl" | "getent") => {
+  const bin = join(p.home, "bin");
+  mkdirSync(bin, { recursive: true });
+  symlinkSync(join(standIns, tool), join(bin, as));
+};
 
 const place = (
   opts: {
     scheme?: "http" | "https";
+    address?: string;
     /** Where the script looks for system roots; inside the scratch folder. */
     roots?: (home: string) => string[];
   } = {},
@@ -153,7 +202,7 @@ const place = (
     buildConnectScript({
       apiUrl: origin,
       gateway: {
-        address: "default.example.test:10255",
+        address: opts.address ?? "default.example.test:10255",
         scheme: opts.scheme ?? "http",
       },
       ...(opts.roots ? { systemRoots: opts.roots(home) } : {}),
@@ -167,14 +216,20 @@ const place = (
     envFile: join(dir, "agent.env"),
     profile: join(home, "profile"),
     script,
+    toolEnv: {},
   };
 };
 
+/**
+ * Runs the script as a place that holds `token` does: the token in
+ * ONECLI_AGENT_TOKEN, and no arguments. `null`: the variable is not set.
+ */
 const run = (
   p: Place,
-  args: string[],
+  token: string | null = TOKEN,
   stateDir = p.dir,
   extraEnv: Record<string, string> = {},
+  args: string[] = [],
 ) =>
   new Promise<{ status: number; stdout: string; stderr: string }>((done) => {
     execFile(
@@ -191,6 +246,8 @@ const run = (
           HOME: p.home,
           ONECLI_HOME: stateDir,
           ONECLI_PROFILE: p.profile,
+          ...(token === null ? {} : { ONECLI_AGENT_TOKEN: token }),
+          ...p.toolEnv,
           ...extraEnv,
         },
         encoding: "utf8",
@@ -211,7 +268,8 @@ const allText = (folder: string): string =>
     })
     .join("\n");
 
-const posts = () => seen.filter((r) => r.method === "POST");
+/** The calls that were not for the gateway's certificate. There are none. */
+const otherCalls = () => seen.filter((r) => r.url !== "/v1/gateway/ca");
 const mode = (file: string) => (statSync(file).mode & 0o777).toString(8);
 
 describe("the connect script's text", () => {
@@ -236,13 +294,30 @@ describe("the connect script's text", () => {
     }
   });
 
-  it("holds no token, and never puts one on a command line", () => {
+  it("holds no token, and sends none anywhere", () => {
     expect(text).not.toMatch(/oc_(connect|agent|key)_[a-z2-7]{12}_/);
-    // The token reaches curl on its standard input.
-    expect(text).toContain("curl --noproxy '*' -sS -K -");
-    expect(text).not.toMatch(/-H ["']Authorization/);
-    // It is forgotten once sent.
-    expect(text).toContain("unset TOKEN");
+    // Its one call is for the gateway's certificate, and carries no header.
+    expect(text.match(/\bcurl --noproxy/g)).toHaveLength(1);
+    expect(text).toContain('"$ONECLI_API_HOST/v1/gateway/ca"');
+    expect(text).not.toMatch(/Authorization|OneCLI-Agent|-H |--data|-X POST/);
+    // The token is read from the environment, and forgotten once written.
+    expect(text).toContain("TOKEN=${ONECLI_AGENT_TOKEN:-}");
+    expect(text).toContain('TOKEN=""\n');
+  });
+
+  it("knows nothing of what was cut from it", () => {
+    for (const gone of [
+      "oc_connect_",
+      "--name",
+      "--replace",
+      "--credential",
+      "ONECLI_AGENT_CREDENTIAL",
+      "ONECLI_AGENT_ID",
+      "/v2/",
+      "hostname",
+    ]) {
+      expect(text, gone).not.toContain(gone);
+    }
   });
 
   it("bakes in the api's address, with no trailing slash", () => {
@@ -287,10 +362,10 @@ describe("GET /install/connect", () => {
     expect(res.headers.get("cache-control")).toBe("no-cache");
     const text = await res.text();
     expect(text).toContain("ONECLI_API_HOST='https://api.test.example'");
-    expect(text).toContain("DEFAULT_ADDRESS='gateway.test.example:10255'");
+    expect(text).toContain("ADDRESS='gateway.test.example:10255'");
     // A query changes nothing: no value of the caller's is ever in the text.
     const other = await installConnectRoutes().request(
-      `/?token=${CONNECT_TOKEN}&name=x`,
+      `/?token=${TOKEN}&name=x`,
     );
     expect(await other.text()).toBe(text);
   });
@@ -303,32 +378,25 @@ describe("GET /install/connect", () => {
 });
 
 describe("running the connect script", () => {
-  it("trades the connect token for an agent and writes agent.env, mode 0600", async () => {
+  it("writes agent.env, mode 0600, for the token in its environment", async () => {
     const p = place();
-    answer = { status: 201, body: created() };
-    const res = await run(p, [CONNECT_TOKEN]);
+    const res = await run(p);
     expect(res.stderr).toBe("");
     expect(res.status).toBe(0);
-    expect(res.stdout).toContain("Connected as linux-ab12 to vault vault-1.");
+    expect(res.stdout).toContain(
+      `Wrote ${p.envFile} for the agent session's token.`,
+    );
 
-    // One trade, with the token as a bearer and no held credential.
-    expect(posts()).toHaveLength(1);
-    const post = posts()[0];
-    expect(post?.url).toBe("/v2/agents");
-    expect(post?.headers.authorization).toBe(`Bearer ${CONNECT_TOKEN}`);
-    expect(post?.headers["onecli-agent-credential"]).toBeUndefined();
-    const sent: unknown = JSON.parse(post?.body ?? "null");
-    expect(sent).toMatchObject({ replace: false });
-    expect(sent).not.toHaveProperty("name");
-    expect(sent).not.toHaveProperty("vaultId");
-    expect(sent).toMatchObject({
-      runtime: expect.stringMatching(/^(linux|docker|macos|windows)$/),
-    });
+    // One call, for the certificate. The token is sent nowhere.
+    expect(seen).toHaveLength(1);
+    expect(otherCalls()).toHaveLength(0);
+    expect(seen[0]?.method).toBe("GET");
+    expect(JSON.stringify(seen[0]?.headers)).not.toContain(TOKEN);
 
     expect(mode(p.envFile)).toBe("600");
     const env = readFileSync(p.envFile, "utf8");
-    // The scheme and address are the api's answer, never the script's own.
-    const proxy = `http://x:${CREDENTIAL}@gw.example.test:10255`;
+    // The gateway is the one the script was served with.
+    const proxy = `http://x:${TOKEN}@default.example.test:10255`;
     for (const name of [
       "HTTPS_PROXY",
       "HTTP_PROXY",
@@ -337,8 +405,6 @@ describe("running the connect script", () => {
     ]) {
       expect(env).toContain(`export ${name}='${proxy}'\n`);
     }
-    expect(env).toContain("export ONECLI_AGENT_ID='agent-1'\n");
-    expect(env).toContain("export ONECLI_VAULT_ID='vault-1'\n");
     const ca = join(p.dir, "gateway-ca.pem");
     const bundle = join(p.dir, "ca-bundle.pem");
     // Node adds to its own roots: the gateway's CA alone.
@@ -350,6 +416,8 @@ describe("running the connect script", () => {
       "REQUESTS_CA_BUNDLE",
       "GIT_SSL_CAINFO",
       "PGSSLROOTCERT",
+      "AWS_CA_BUNDLE",
+      "DENO_CERT",
     ]) {
       expect(env).toContain(`export ${name}='${bundle}'\n`);
     }
@@ -359,13 +427,11 @@ describe("running the connect script", () => {
       `[ -r '${p.envFile}' ] && . '${p.envFile}'\n`,
     );
 
-    // The connect token is on no disk, and in nothing the script printed.
-    expect(allText(p.home)).not.toContain(CONNECT_TOKEN);
-    expect(allText(p.home)).not.toContain(CONNECT_TOKEN.split("_")[3]);
-    expect(res.stdout + res.stderr).not.toContain(CONNECT_TOKEN);
-    // The credential is in agent.env only, and is not printed.
-    expect(res.stdout + res.stderr).not.toContain(CREDENTIAL);
-    expect(readFileSync(p.profile, "utf8")).not.toContain(CREDENTIAL);
+    // The token is in agent.env only, and is not printed.
+    expect(res.stdout + res.stderr).not.toContain(TOKEN);
+    expect(readFileSync(p.profile, "utf8")).not.toContain(TOKEN);
+    // Its own line and the four proxy lines, and nowhere else.
+    expect(allText(p.home).split(TOKEN).length - 1).toBe(5);
 
     // A shell can read the file, and gets exactly the proxy URL.
     const read = execFileSync(
@@ -376,271 +442,246 @@ describe("running the connect script", () => {
     expect(read).toBe(proxy);
   });
 
-  it("a shell that reads agent.env has the credential under its own name", async () => {
+  it("agent.env is exactly these lines, and never the old names", async () => {
     const p = place();
-    answer = { status: 201, body: created() };
-    const res = await run(p, [CONNECT_TOKEN]);
-    expect(res.stderr).toBe("");
-    expect(res.status).toBe(0);
-    // Quoted as the other lines are.
-    expect(readFileSync(p.envFile, "utf8")).toContain(
-      `export ONECLI_AGENT_CREDENTIAL='${CREDENTIAL}'\n`,
+    expect((await run(p)).status).toBe(0);
+    const proxy = `http://x:${TOKEN}@default.example.test:10255`;
+    expect(readFileSync(p.envFile, "utf8").split(p.dir).join("<dir>")).toBe(
+      [
+        "# Written by the OneCLI connect script. Holds this agent session's token.",
+        `export ONECLI_AGENT_TOKEN='${TOKEN}'`,
+        `export ONECLI_API_HOST='${origin}'`,
+        `export HTTPS_PROXY='${proxy}'`,
+        `export HTTP_PROXY='${proxy}'`,
+        `export https_proxy='${proxy}'`,
+        `export http_proxy='${proxy}'`,
+        "export NO_PROXY='localhost,127.0.0.1'",
+        "export no_proxy='localhost,127.0.0.1'",
+        "export NODE_EXTRA_CA_CERTS='<dir>/gateway-ca.pem'",
+        "export NODE_USE_ENV_PROXY='1'",
+        "export SSL_CERT_FILE='<dir>/ca-bundle.pem'",
+        "export CURL_CA_BUNDLE='<dir>/ca-bundle.pem'",
+        "export REQUESTS_CA_BUNDLE='<dir>/ca-bundle.pem'",
+        "export GIT_SSL_CAINFO='<dir>/ca-bundle.pem'",
+        "export PGSSLROOTCERT='<dir>/ca-bundle.pem'",
+        "export AWS_CA_BUNDLE='<dir>/ca-bundle.pem'",
+        "export DENO_CERT='<dir>/ca-bundle.pem'",
+        "",
+      ].join("\n"),
     );
-    // Sourced with the name unset before, so the value is the file's own.
-    const sourced = (file: string) =>
-      execFileSync(
-        "sh",
-        [
-          "-c",
-          `unset ONECLI_AGENT_CREDENTIAL; . "${file}" && printf %s "$ONECLI_AGENT_CREDENTIAL"`,
-        ],
-        { encoding: "utf8" },
-      );
-    expect(sourced(p.envFile)).toBe(CREDENTIAL);
-    expect(mode(p.envFile)).toBe("600");
-
-    // The same with a credential handed in and no trade.
-    const handed = place();
-    const given = await run(handed, ["--credential", CREDENTIAL]);
-    expect(given.stderr).toBe("");
-    expect(given.status).toBe(0);
-    expect(sourced(handed.envFile)).toBe(CREDENTIAL);
-    expect(mode(handed.envFile)).toBe("600");
   });
 
-  it("a second run sends the held credential, and changes nothing when already connected", async () => {
+  it("a shell that reads agent.env has the token under its own name", async () => {
     const p = place();
-    expect((await run(p, [CONNECT_TOKEN])).status).toBe(0);
-    const before = readFileSync(p.envFile, "utf8");
-
-    // The answer for an agent that is kept carries no credential.
-    answer = { status: 200, body: created({ credential: undefined }) };
-    const res = await run(p, [CONNECT_TOKEN]);
+    const res = await run(p);
+    expect(res.stderr).toBe("");
     expect(res.status).toBe(0);
-    expect(res.stdout).toContain(
-      "Already connected to vault vault-1 as linux-ab12.",
+    // Sourced with the name unset before, so the value is the file's own.
+    const read = execFileSync(
+      "sh",
+      [
+        "-c",
+        `unset ONECLI_AGENT_TOKEN; . "${p.envFile}" && printf %s "$ONECLI_AGENT_TOKEN"`,
+      ],
+      { encoding: "utf8" },
     );
-    expect(posts()).toHaveLength(2);
-    expect(posts()[1]?.headers["onecli-agent-credential"]).toBe(CREDENTIAL);
-    expect(readFileSync(p.envFile, "utf8")).toBe(before);
-    // The profile line is there once.
+    expect(read).toBe(TOKEN);
+  });
+
+  it("a second run with another token replaces the file, and adds no second profile line", async () => {
+    const p = place();
+    expect((await run(p)).status).toBe(0);
+    const again = await run(p, OTHER_TOKEN);
+    expect(again.stderr).toBe("");
+    expect(again.status).toBe(0);
+    const env = readFileSync(p.envFile, "utf8");
+    expect(env).toContain(OTHER_TOKEN);
+    expect(env).not.toContain(TOKEN);
+    expect(mode(p.envFile)).toBe("600");
     expect(
       readFileSync(p.profile, "utf8").split("\n").filter(Boolean),
     ).toHaveLength(1);
-    expect(res.stdout + res.stderr).not.toContain(CREDENTIAL);
   });
 
-  it("another vault: says to run again with --replace, exits 1, and changes nothing", async () => {
+  it("writes the session's id and its vault's id when both are given, and the same file without them", async () => {
+    const without = place();
+    expect((await run(without)).status).toBe(0);
     const p = place();
-    expect((await run(p, [CONNECT_TOKEN])).status).toBe(0);
-    const before = readFileSync(p.envFile, "utf8");
-    answer = {
-      status: 409,
-      body: {
-        error: {
-          code: "conflict",
-          message: "This agent is connected to another vault.",
-          details: [
-            {
-              field: "OneCLI-Agent-Credential",
-              issue: "agent_on_other_vault",
-              message:
-                "This agent is connected to Alpha Room. Send replace: true to move it to this vault.",
-            },
-          ],
-          requestId: null,
-        },
-      },
+    const ids = {
+      ONECLI_AGENT_SESSION_ID: "0b9f3c1e-7a52-4d0e-9c11-5a2f6e0d4b77",
+      ONECLI_VAULT_ID: "cmf1x2y3z0001abcd_efgh",
     };
-    const res = await run(p, [CONNECT_TOKEN]);
-    expect(res.status).toBe(1);
-    expect(res.stderr).toContain(
-      "This agent is connected to Alpha Room. Run again with --replace to move it to this vault.",
-    );
-    expect(readFileSync(p.envFile, "utf8")).toBe(before);
-    expect(JSON.parse(posts()[1]?.body ?? "null")).toMatchObject({
-      replace: false,
-    });
-
-    // With --replace the flag is sent, and the new credential is written.
-    answer = {
-      status: 201,
-      body: created({ id: "agent-2", credential: OTHER_CREDENTIAL }),
-    };
-    const again = await run(p, [CONNECT_TOKEN, "--replace"]);
-    expect(again.status).toBe(0);
-    expect(JSON.parse(posts()[2]?.body ?? "null")).toMatchObject({
-      replace: true,
-    });
-    expect(posts()[2]?.headers["onecli-agent-credential"]).toBe(CREDENTIAL);
-    const env = readFileSync(p.envFile, "utf8");
-    expect(env).toContain(OTHER_CREDENTIAL);
-    expect(env).not.toContain(CREDENTIAL);
+    const res = await run(p, TOKEN, p.dir, ids);
+    expect(res.stderr).toBe("");
+    expect(res.status).toBe(0);
+    const lines = readFileSync(p.envFile, "utf8").split("\n");
+    // The CLI's order: the two ids, then the token.
+    expect(lines.slice(1, 4)).toEqual([
+      `export ONECLI_AGENT_SESSION_ID='${ids.ONECLI_AGENT_SESSION_ID}'`,
+      `export ONECLI_VAULT_ID='${ids.ONECLI_VAULT_ID}'`,
+      `export ONECLI_AGENT_TOKEN='${TOKEN}'`,
+    ]);
+    // Two lines more, and nothing else differs.
+    const bare = readFileSync(without.envFile, "utf8")
+      .split(without.dir)
+      .join(p.dir)
+      .split("\n");
+    expect(lines.filter((_, i) => i !== 1 && i !== 2)).toEqual(bare);
+    // Still one call, for the certificate, and no id in it.
+    expect(seen.map((r) => r.url)).toEqual([
+      "/v1/gateway/ca",
+      "/v1/gateway/ca",
+    ]);
+    expect(JSON.stringify(seen)).not.toContain(ids.ONECLI_AGENT_SESSION_ID);
     expect(mode(p.envFile)).toBe("600");
+    const read = execFileSync(
+      "sh",
+      [
+        "-c",
+        `. "${p.envFile}" && printf %s "$ONECLI_AGENT_SESSION_ID $ONECLI_VAULT_ID"`,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(read).toBe(`${ids.ONECLI_AGENT_SESSION_ID} ${ids.ONECLI_VAULT_ID}`);
   });
 
-  it("sends --name, and refuses a name that could break the request", async () => {
-    const p = place();
-    expect(
-      (await run(p, [CONNECT_TOKEN, "--name", "build box 7"])).status,
-    ).toBe(0);
-    expect(JSON.parse(posts()[0]?.body ?? "null")).toMatchObject({
-      name: "build box 7",
-    });
-
-    const q = place();
-    for (const name of ['a","vaultId":"other', "back\\slash", "line\nbreak"]) {
-      const res = await run(q, [CONNECT_TOKEN, "--name", name]);
-      expect(res.status, name).toBe(1);
-    }
-    // Refused before anything was asked of the api or written.
-    expect(seen.filter((r) => r.headers.authorization)).toHaveLength(1);
-    expect(existsSync(q.envFile)).toBe(false);
-  });
-
-  it("a refused token writes nothing", async () => {
-    const p = place();
-    answer = {
-      status: 401,
-      body: {
-        error: {
-          code: "unauthenticated",
-          message: "Invalid API key or token.",
-          details: [],
-          requestId: null,
+  it("refuses one id without the other, and an id that is not plain, before anything is asked or written", async () => {
+    const marker = "pwned-by-an-id";
+    const good = "0b9f3c1e-7a52-4d0e-9c11-5a2f6e0d4b77";
+    const cases: [Record<string, string>, string][] = [
+      [{ ONECLI_AGENT_SESSION_ID: good }, "go together"],
+      [{ ONECLI_VAULT_ID: good }, "go together"],
+      [
+        {
+          ONECLI_AGENT_SESSION_ID: `x'; touch ${marker}; '`,
+          ONECLI_VAULT_ID: good,
         },
-      },
-    };
-    const res = await run(p, [CONNECT_TOKEN]);
-    expect(res.status).toBe(1);
-    expect(res.stderr).toContain("The connect token was not accepted.");
-    expect(existsSync(p.envFile)).toBe(false);
-    expect(existsSync(p.profile)).toBe(false);
-    expect(allText(p.home)).not.toContain(CONNECT_TOKEN);
-    expect(res.stdout + res.stderr).not.toContain(CONNECT_TOKEN);
-  });
-
-  it("an answer that is not safe to put in a file a shell reads is refused, and nothing is written", async () => {
-    const marker = "pwned-by-the-answer";
-    const hostile: Record<string, unknown>[] = [
-      { credential: `oc_agent_x'; touch ${marker}; '` },
-      { credential: "not-a-credential" },
-      { credential: "" },
-      { gateway: { address: `gw:1'; touch ${marker}; '`, scheme: "http" } },
-      { gateway: { address: "gw.example.test:10255", scheme: "file" } },
-      { gateway: { address: "", scheme: "http" } },
-      { id: `a'; touch ${marker}; '` },
-      { vaultId: "$(touch pwned)" },
+        "ONECLI_AGENT_SESSION_ID does not hold an id.",
+      ],
+      [
+        {
+          ONECLI_AGENT_SESSION_ID: good,
+          ONECLI_VAULT_ID: `$(touch ${marker})`,
+        },
+        "ONECLI_VAULT_ID does not hold an id.",
+      ],
+      [
+        { ONECLI_AGENT_SESSION_ID: good, ONECLI_VAULT_ID: "a\nexport X=1" },
+        "ONECLI_VAULT_ID does not hold an id.",
+      ],
+      [
+        { ONECLI_AGENT_SESSION_ID: "a".repeat(65), ONECLI_VAULT_ID: good },
+        "ONECLI_AGENT_SESSION_ID does not hold an id.",
+      ],
     ];
-    for (const over of hostile) {
+    for (const [ids, words] of cases) {
       const p = place();
-      answer = { status: 201, body: created(over) };
-      const res = await run(p, [CONNECT_TOKEN]);
-      expect(res.status, JSON.stringify(over)).toBe(1);
-      expect(res.stderr).toContain("Nothing was written.");
-      expect(existsSync(p.envFile), JSON.stringify(over)).toBe(false);
-      expect(existsSync(p.profile)).toBe(false);
-      expect(readdirSync(p.home)).not.toContain(marker);
+      const res = await run(p, TOKEN, p.dir, ids);
+      expect(res.status, JSON.stringify(ids)).toBe(1);
+      expect(res.stderr, JSON.stringify(ids)).toContain(words);
+      expect(res.stderr).not.toContain(marker);
+      expect(seen).toHaveLength(0);
+      expect(readdirSync(p.home)).toEqual(["connect.sh"]);
       expect(readdirSync(process.cwd())).not.toContain(marker);
     }
   });
 
-  it("with no certificate to fetch, no agent is made", async () => {
-    const p = place();
-    caAnswer = { status: 503, body: '{"error":"none"}' };
-    const res = await run(p, [CONNECT_TOKEN]);
-    expect(res.status).toBe(1);
-    expect(res.stderr).toContain("Could not fetch the gateway's certificate");
-    expect(posts()).toHaveLength(0);
-    expect(existsSync(p.envFile)).toBe(false);
-
-    caAnswer = { status: 200, body: "<html>not a certificate</html>" };
-    const other = await run(p, [CONNECT_TOKEN]);
-    expect(other.status).toBe(1);
-    expect(other.stderr).toContain("did not look like one");
-    expect(posts()).toHaveLength(0);
-    expect(existsSync(join(p.dir, "gateway-ca.pem"))).toBe(false);
+  it("refuses a token that is missing or not an agent session's, and prints none back", async () => {
+    const marker = "pwned-by-the-token";
+    const cases: (string | null)[] = [
+      null,
+      "",
+      "oc_key_nope",
+      `oc_connect_${ID}_${part("Tk9")}`,
+      "not-a-token",
+      `${TOKEN}'; touch ${marker}; '`,
+      `${TOKEN} $(touch ${marker})`,
+      `oc_agent_x\ny`,
+    ];
+    for (const token of cases) {
+      const p = place();
+      const res = await run(p, token);
+      expect(res.status, JSON.stringify(token)).toBe(1);
+      expect(res.stderr, JSON.stringify(token)).toContain("ONECLI_AGENT_TOKEN");
+      // Refused before anything at all was asked of the api or written.
+      expect(seen).toHaveLength(0);
+      expect(readdirSync(p.home)).toEqual(["connect.sh"]);
+      expect(readdirSync(process.cwd())).not.toContain(marker);
+      if (token) expect(res.stdout + res.stderr).not.toContain(token);
+    }
   });
 
-  it("--credential writes agent.env with no trade", async () => {
-    const p = place();
-    const res = await run(p, ["--credential", CREDENTIAL]);
-    expect(res.stderr).toBe("");
-    expect(res.status).toBe(0);
-    expect(posts()).toHaveLength(0);
-    expect(mode(p.envFile)).toBe("600");
-    const env = readFileSync(p.envFile, "utf8");
-    // No trade, so the address is the one the script was served with.
-    expect(env).toContain(
-      `export HTTPS_PROXY='http://x:${CREDENTIAL}@default.example.test:10255'\n`,
-    );
-    expect(env).not.toContain("ONECLI_AGENT_ID");
-    expect(res.stdout + res.stderr).not.toContain(CREDENTIAL);
-  });
-
-  it("refuses what it was not given properly, and prints no argument back", async () => {
+  it("takes no arguments: not a token, not a flag it once had", async () => {
     const cases: string[][] = [
-      [],
-      ["--credential", "oc_key_nope"],
-      ["--credential", `${CREDENTIAL}'; id; '`],
-      [CONNECT_TOKEN, "--credential", CREDENTIAL],
-      [CONNECT_TOKEN, CONNECT_TOKEN],
-      [`${CONNECT_TOKEN}'; id; '`],
-      ["oc_connet_typo_of_a_token"],
-      ["--name"],
+      [TOKEN],
+      [`oc_connect_${ID}_${part("Tk9")}`],
+      ["--credential", TOKEN],
+      ["--name", "build box"],
+      ["--replace"],
+      ["--help"],
     ];
     for (const args of cases) {
       const p = place();
-      const res = await run(p, args);
+      // Even with a good token in the environment.
+      const res = await run(p, TOKEN, p.dir, {}, args);
       expect(res.status, JSON.stringify(args)).toBe(1);
-      // Refused before anything at all was asked of the api.
+      expect(res.stderr).toContain("This script takes no arguments.");
       expect(seen).toHaveLength(0);
       expect(existsSync(p.envFile)).toBe(false);
-      for (const arg of args.filter((a) => a.startsWith("oc_"))) {
+      for (const arg of args) {
         expect(res.stdout + res.stderr).not.toContain(arg);
       }
     }
   });
 
-  it("its own calls to the api are not held to the gateway's certificate alone", async () => {
+  it("with no certificate to fetch, nothing is written", async () => {
+    const p = place();
+    caAnswer = { status: 503, body: '{"error":"none"}' };
+    const res = await run(p);
+    expect(res.status).toBe(1);
+    expect(res.stderr).toContain("Could not fetch the gateway's certificate");
+    expect(existsSync(p.envFile)).toBe(false);
+    expect(existsSync(p.profile)).toBe(false);
+
+    caAnswer = { status: 200, body: "<html>not a certificate</html>" };
+    const other = await run(p);
+    expect(other.status).toBe(1);
+    expect(other.stderr).toContain("did not look like one");
+    expect(existsSync(p.envFile)).toBe(false);
+    expect(existsSync(join(p.dir, "gateway-ca.pem"))).toBe(false);
+  });
+
+  it("its own call to the api is not held to the gateway's certificate alone", async () => {
     const p = place();
     // A curl that writes down the two settings it was run with, then runs
     // the real one.
     const seenByCurl = join(p.home, "curl-env.log");
-    mkdirSync(join(p.home, "bin"));
-    writeFileSync(
-      join(p.home, "bin", "curl"),
-      [
-        "#!/bin/sh",
-        `printf '%s|%s\\n' "\${CURL_CA_BUNDLE:-}" "\${SSL_CERT_FILE:-}" >>'${seenByCurl}'`,
-        'exec /usr/bin/curl "$@"',
-        "",
-      ].join("\n"),
-      { mode: 0o755 },
-    );
-    // As in a shell that read agent.env: only the gateway's certificate.
-    const ca = join(p.dir, "gateway-ca.pem");
-    const res = await run(p, [CONNECT_TOKEN], p.dir, {
-      CURL_CA_BUNDLE: ca,
-      SSL_CERT_FILE: ca,
-    });
-    expect(res.stderr).toBe("");
-    expect(res.status).toBe(0);
-    // Two calls, the certificate and the trade: neither was held to it.
-    expect(readFileSync(seenByCurl, "utf8")).toBe("|\n|\n");
+    standIn(p, "curl", "curl");
+    p.toolEnv = { TEST_CURL_ENV_LOG: seenByCurl };
+    // As in a shell that read agent.env: the files written here.
+    for (const file of ["gateway-ca.pem", "ca-bundle.pem"]) {
+      writeFileSync(seenByCurl, "");
+      const trusted = join(p.dir, file);
+      const res = await run(p, TOKEN, p.dir, {
+        CURL_CA_BUNDLE: trusted,
+        SSL_CERT_FILE: trusted,
+      });
+      expect(res.stderr).toBe("");
+      expect(res.status).toBe(0);
+      // One call, the certificate: it was not held to them.
+      expect(readFileSync(seenByCurl, "utf8")).toBe("|\n");
+    }
 
     // A bundle of the person's own is left as it is.
     const own = join(p.home, "own.pem");
     writeFileSync(own, PEM);
     writeFileSync(seenByCurl, "");
-    const again = await run(p, [CONNECT_TOKEN], p.dir, {
+    const again = await run(p, TOKEN, p.dir, {
       CURL_CA_BUNDLE: own,
       SSL_CERT_FILE: own,
     });
     expect(again.status).toBe(0);
-    expect(readFileSync(seenByCurl, "utf8")).toBe(
-      `${own}|${own}\n${own}|${own}\n`,
-    );
+    expect(readFileSync(seenByCurl, "utf8")).toBe(`${own}|${own}\n`);
   });
 
   it("a link planted where a file is first written carries nothing away", async () => {
@@ -650,18 +691,18 @@ describe("running the connect script", () => {
     const stolenCa = join(p.home, "stolen-ca");
     symlinkSync(stolen, `${p.envFile}.new`);
     symlinkSync(stolenCa, join(p.dir, "gateway-ca.pem.new"));
-    const res = await run(p, [CONNECT_TOKEN]);
+    const res = await run(p);
     expect(res.stderr).toBe("");
     expect(res.status).toBe(0);
     // Nothing was written through either link.
     expect(existsSync(stolen)).toBe(false);
     expect(existsSync(stolenCa)).toBe(false);
-    // agent.env is a file of its own, with the credential, for its owner only.
+    // agent.env is a file of its own, with the token, for its owner only.
     expect(lstatSync(p.envFile).isFile()).toBe(true);
-    expect(readFileSync(p.envFile, "utf8")).toContain(CREDENTIAL);
+    expect(readFileSync(p.envFile, "utf8")).toContain(TOKEN);
     expect(mode(p.envFile)).toBe("600");
     // Its own line and the four proxy lines, and nowhere else.
-    expect(allText(p.home).split(CREDENTIAL).length - 1).toBe(5);
+    expect(allText(p.home).split(TOKEN).length - 1).toBe(5);
   });
 
   it("refuses a state folder that is not a plain absolute path", async () => {
@@ -674,25 +715,25 @@ describe("running the connect script", () => {
       `${p.home}/$(id)`,
       `${p.home}/a;b`,
     ]) {
-      const res = await run(p, [CONNECT_TOKEN], dir);
+      const res = await run(p, TOKEN, dir);
       expect(res.status, dir).toBe(1);
       expect(res.stderr, dir).toContain("The folder for agent.env");
-      expect(posts(), dir).toHaveLength(0);
+      expect(seen, dir).toHaveLength(0);
       // Only the script itself is in the scratch folder: nothing was made.
       expect(readdirSync(p.home), dir).toEqual(["connect.sh"]);
     }
   });
 });
 
-describe("the gateway's scheme, as the deployment sets it", () => {
-  it("the served script's DEFAULT_SCHEME is the reader's: http, then https", async () => {
+describe("the gateway, as the deployment sets it", () => {
+  it("the served script holds the reader's scheme and address: http, then https", async () => {
     const plainText = await (await installConnectRoutes().request("/")).text();
-    expect(plainText).toContain("DEFAULT_SCHEME='http'\n");
+    expect(plainText).toContain("SCHEME='http'\n");
 
     served.gateway = { address: "gateway.test.example:443", scheme: "https" };
     const tlsText = await (await installConnectRoutes().request("/")).text();
-    expect(tlsText).toContain("DEFAULT_SCHEME='https'\n");
-    expect(tlsText).toContain("DEFAULT_ADDRESS='gateway.test.example:443'\n");
+    expect(tlsText).toContain("SCHEME='https'\n");
+    expect(tlsText).toContain("ADDRESS='gateway.test.example:443'\n");
   });
 
   it("looks for system roots in the CLI's places, in its order", () => {
@@ -728,19 +769,17 @@ describe("the gateway's scheme, as the deployment sets it", () => {
   };
 
   it("over https: the store-replacing settings point at roots plus the gateway's CA", async () => {
-    const p = place({ scheme: "https", roots: withRoots });
-    answer = {
-      status: 201,
-      body: created({
-        gateway: { address: "gw.example.test:443", scheme: "https" },
-      }),
-    };
-    const res = await run(p, [CONNECT_TOKEN]);
+    const p = place({
+      scheme: "https",
+      address: "gw.example.test:443",
+      roots: withRoots,
+    });
+    const res = await run(p);
     expect(res.stderr).toBe("");
     expect(res.status).toBe(0);
 
     const env = readFileSync(p.envFile, "utf8");
-    const proxy = `https://x:${CREDENTIAL}@gw.example.test:443`;
+    const proxy = `https://x:${TOKEN}@gw.example.test:443`;
     for (const name of [
       "HTTPS_PROXY",
       "HTTP_PROXY",
@@ -756,80 +795,59 @@ describe("the gateway's scheme, as the deployment sets it", () => {
       "CURL_CA_BUNDLE",
       "REQUESTS_CA_BUNDLE",
       "GIT_SSL_CAINFO",
+      "PGSSLROOTCERT",
+      "AWS_CA_BUNDLE",
+      "DENO_CERT",
     ]) {
       expect(env).toContain(`export ${name}='${bundle}'\n`);
     }
-    expect(env).toContain(`export PGSSLROOTCERT='${bundle}'\n`);
     // Node adds to its own roots: the gateway's CA alone.
     expect(env).toContain(`export NODE_EXTRA_CA_CERTS='${ca}'\n`);
     expect(readFileSync(ca, "utf8")).toBe(PEM);
     expect(readFileSync(bundle, "utf8")).toBe(`${ROOTS_PEM}\n${PEM}`);
     expect(mode(bundle)).toBe("644");
-    expect(readFileSync(bundle, "utf8")).not.toContain(CREDENTIAL);
+    expect(readFileSync(bundle, "utf8")).not.toContain(TOKEN);
   });
 
   it("over http too, the bundle is written: the agent may call hosts past the proxy", async () => {
     const p = place({ roots: withRoots });
-    const res = await run(p, [CONNECT_TOKEN]);
+    const res = await run(p);
     expect(res.status).toBe(0);
     const env = readFileSync(p.envFile, "utf8");
     expect(env).toContain(
-      `export HTTPS_PROXY='http://x:${CREDENTIAL}@gw.example.test:10255'\n`,
+      `export HTTPS_PROXY='http://x:${TOKEN}@default.example.test:10255'\n`,
     );
     expect(env).toContain(
       `export SSL_CERT_FILE='${join(p.dir, "ca-bundle.pem")}'\n`,
     );
   });
 
-  it("refuses a folder others can write, before the trade", async () => {
+  it("refuses a folder others can write, before anything is fetched", async () => {
     const p = place({ roots: withRoots });
     mkdirSync(p.dir, { mode: 0o777 });
     chmodSync(p.dir, 0o777);
-    const res = await run(p, [CONNECT_TOKEN]);
+    const res = await run(p);
     expect(res.status).not.toBe(0);
     expect(res.stderr).toContain("can be written by others");
-    expect(posts()).toHaveLength(0);
-    expect(existsSync(p.envFile)).toBe(false);
-  });
-
-  it("over https with no system roots: fails loud and writes no agent.env", async () => {
-    const p = place({
-      scheme: "https",
-      roots: (home) => [join(home, "none-a.pem"), join(home, "none-b.pem")],
-    });
-    answer = {
-      status: 201,
-      body: created({
-        gateway: { address: "gw.example.test:443", scheme: "https" },
-      }),
-    };
-    const res = await run(p, [CONNECT_TOKEN]);
-    expect(res.status).not.toBe(0);
-    expect(res.stderr).toContain("No system root certificates were found");
-    // Said before the trade: no agent was asked for.
-    expect(posts()).toHaveLength(0);
-    expect(seen).toHaveLength(0);
-    expect(existsSync(p.envFile)).toBe(false);
-    expect(existsSync(join(p.dir, "ca-bundle.pem"))).toBe(false);
-  });
-
-  it("with no system roots on an http deployment: the same, never a CA-only bundle", async () => {
-    const p = place({
-      scheme: "http",
-      roots: (home) => [join(home, "none.pem")],
-    });
-    answer = {
-      status: 201,
-      body: created({
-        gateway: { address: "gw.example.test:443", scheme: "https" },
-      }),
-    };
-    const res = await run(p, [CONNECT_TOKEN]);
-    expect(res.status).not.toBe(0);
-    expect(res.stderr).toContain("No system root certificates were found");
     expect(seen).toHaveLength(0);
     expect(existsSync(p.envFile)).toBe(false);
   });
+
+  it.each(["https", "http"] as const)(
+    "over %s with no system roots: fails loud and writes nothing, never a CA-only bundle",
+    async (scheme) => {
+      const p = place({
+        scheme,
+        roots: (home) => [join(home, "none-a.pem"), join(home, "none-b.pem")],
+      });
+      const res = await run(p);
+      expect(res.status).not.toBe(0);
+      expect(res.stderr).toContain("No system root certificates were found");
+      expect(seen).toHaveLength(0);
+      expect(existsSync(p.envFile)).toBe(false);
+      expect(existsSync(join(p.dir, "ca-bundle.pem"))).toBe(false);
+    },
+  );
 });
 
 describe("a loopback install, run inside a container", () => {
@@ -838,98 +856,56 @@ describe("a loopback install, run inside a container", () => {
   const container = (p: Place, resolves: boolean) => {
     const port = new URL(origin).port;
     const calledWith = join(p.home, "curl-urls.log");
-    mkdirSync(join(p.home, "bin"));
-    writeFileSync(
-      join(p.home, "bin", "getent"),
-      `#!/bin/sh\n${resolves ? 'echo "192.168.65.254 host.docker.internal"' : "exit 2"}\n`,
-      { mode: 0o755 },
-    );
-    writeFileSync(
-      join(p.home, "bin", "curl"),
-      [
-        "#!/bin/sh",
-        `for a in "$@"; do case "$a" in http*) printf '%s\\n' "$a" >>'${calledWith}' ;; esac; done`,
-        `exec /usr/bin/curl --resolve host.docker.internal:${port}:127.0.0.1 "$@"`,
-        "",
-      ].join("\n"),
-      { mode: 0o755 },
-    );
+    standIn(p, resolves ? "getent-knows" : "getent-unknown", "getent");
+    standIn(p, "curl", "curl");
+    p.toolEnv = {
+      TEST_CURL_URL_LOG: calledWith,
+      TEST_CURL_ARGS: `--resolve host.docker.internal:${port}:127.0.0.1`,
+    };
     return calledWith;
   };
   const proxyOf = (p: Place) =>
     readFileSync(p.envFile, "utf8").match(/^export HTTPS_PROXY='(.*)'$/m)?.[1];
+  const inDocker = { ONECLI_RUNTIME: "docker" };
 
   it("reaches the api and the gateway through host.docker.internal", async () => {
-    const p = place();
+    const p = place({ address: "127.0.0.1:10255" });
     const urls = container(p, true);
-    answer = {
-      status: 201,
-      body: created({
-        gateway: { address: "127.0.0.1:10255", scheme: "http" },
-      }),
-    };
-    const res = await run(p, [CONNECT_TOKEN], p.dir, {
-      ONECLI_RUNTIME: "docker",
-    });
+    const res = await run(p, TOKEN, p.dir, inDocker);
     expect(res.stderr).toBe("");
     expect(res.status).toBe(0);
     const called = readFileSync(urls, "utf8").trim().split("\n");
-    expect(called).toHaveLength(2);
-    for (const url of called)
-      expect(url).toMatch(/^http:\/\/host\.docker\.internal:\d+\//);
-    expect(proxyOf(p)).toBe(
-      `http://x:${CREDENTIAL}@host.docker.internal:10255`,
-    );
+    expect(called).toHaveLength(1);
+    expect(called[0]).toMatch(/^http:\/\/host\.docker\.internal:\d+\//);
+    expect(proxyOf(p)).toBe(`http://x:${TOKEN}@host.docker.internal:10255`);
   });
 
   it("says how to start the container when host.docker.internal is unknown", async () => {
-    const p = place();
+    const p = place({ address: "127.0.0.1:10255" });
     const urls = container(p, false);
-    answer = {
-      status: 201,
-      body: created({
-        gateway: { address: "127.0.0.1:10255", scheme: "http" },
-      }),
-    };
-    const res = await run(p, [CONNECT_TOKEN], p.dir, {
-      ONECLI_RUNTIME: "docker",
-    });
+    const res = await run(p, TOKEN, p.dir, inDocker);
     expect(res.stdout).toContain(
       "--add-host=host.docker.internal:host-gateway",
     );
     for (const url of readFileSync(urls, "utf8").trim().split("\n"))
       expect(url.startsWith(origin)).toBe(true);
-    expect(proxyOf(p)).toBe(`http://x:${CREDENTIAL}@127.0.0.1:10255`);
+    expect(proxyOf(p)).toBe(`http://x:${TOKEN}@127.0.0.1:10255`);
   });
 
   it("leaves the host itself, and a non-loopback gateway, as they are", async () => {
-    const host = place();
+    const host = place({ address: "127.0.0.1:10255" });
     container(host, true);
-    answer = {
-      status: 201,
-      body: created({
-        gateway: { address: "127.0.0.1:10255", scheme: "http" },
-      }),
-    };
-    const onHost = await run(host, [CONNECT_TOKEN], host.dir, {
+    const onHost = await run(host, TOKEN, host.dir, {
       ONECLI_RUNTIME: "linux",
     });
     expect(onHost.status).toBe(0);
-    expect(proxyOf(host)).toBe(`http://x:${CREDENTIAL}@127.0.0.1:10255`);
+    expect(proxyOf(host)).toBe(`http://x:${TOKEN}@127.0.0.1:10255`);
 
-    const bridge = place();
+    const bridge = place({ address: "172.17.0.1:10255" });
     container(bridge, true);
-    answer = {
-      status: 201,
-      body: created({
-        gateway: { address: "172.17.0.1:10255", scheme: "http" },
-      }),
-    };
-    const inDocker = await run(bridge, [CONNECT_TOKEN], bridge.dir, {
-      ONECLI_RUNTIME: "docker",
-    });
-    expect(inDocker.status).toBe(0);
-    expect(proxyOf(bridge)).toBe(`http://x:${CREDENTIAL}@172.17.0.1:10255`);
+    const inside = await run(bridge, TOKEN, bridge.dir, inDocker);
+    expect(inside.status).toBe(0);
+    expect(proxyOf(bridge)).toBe(`http://x:${TOKEN}@172.17.0.1:10255`);
   });
 });
 
@@ -948,21 +924,11 @@ describe("NO_PROXY names a self-hosted api, and only that", () => {
         apiSkipsGateway,
       }),
     );
-    mkdirSync(join(p.home, "bin"));
-    writeFileSync(
-      join(p.home, "bin", "getent"),
-      '#!/bin/sh\necho "192.168.65.254 host.docker.internal"\n',
-      { mode: 0o755 },
-    );
-    writeFileSync(
-      join(p.home, "bin", "curl"),
-      [
-        "#!/bin/sh",
-        `exec /usr/bin/curl --resolve ${host}:${port()}:127.0.0.1 --resolve host.docker.internal:${port()}:127.0.0.1 "$@"`,
-        "",
-      ].join("\n"),
-      { mode: 0o755 },
-    );
+    standIn(p, "getent-knows", "getent");
+    standIn(p, "curl", "curl");
+    p.toolEnv = {
+      TEST_CURL_ARGS: `--resolve ${host}:${port()}:127.0.0.1 --resolve host.docker.internal:${port()}:127.0.0.1`,
+    };
     return p;
   };
   const noProxy = (p: Place) => {
@@ -972,9 +938,6 @@ describe("NO_PROXY names a self-hosted api, and only that", () => {
     expect(lower).toBe(upper);
     return upper;
   };
-  /** agent.env with this run's own folder put back as a fixed word. */
-  const envText = (p: Place) =>
-    readFileSync(p.envFile, "utf8").split(p.dir).join("<dir>");
 
   it.each([
     ["10.0.0.5", false],
@@ -988,7 +951,7 @@ describe("NO_PROXY names a self-hosted api, and only that", () => {
     "a private or single-label api host (%s) is added (skips gateway: %s)",
     async (host, skips) => {
       const p = apiAt(host, skips);
-      const res = await run(p, [CONNECT_TOKEN]);
+      const res = await run(p);
       expect(res.stderr).toBe("");
       expect(res.status).toBe(0);
       expect(noProxy(p)).toBe(`localhost,127.0.0.1,${host}`);
@@ -996,34 +959,21 @@ describe("NO_PROXY names a self-hosted api, and only that", () => {
   );
 
   it.each(["onecli-live.test", "onecli.corp", "onecli.example.com", "8.8.8.8"])(
-    "when the agent's api calls skip the gateway, any api host (%s) is added",
+    "when the session's api calls skip the gateway, any api host (%s) is added",
     async (host) => {
       const p = apiAt(host, true);
-      const res = await run(p, [CONNECT_TOKEN]);
+      const res = await run(p);
       expect(res.stderr).toBe("");
       expect(res.status).toBe(0);
       expect(noProxy(p)).toBe(`localhost,127.0.0.1,${host}`);
     },
   );
 
-  it("the hosted script is the same text as before, byte for byte", () => {
-    const text = buildConnectScript({
-      apiUrl: "https://api.onecli.sh",
-      gateway: { address: "gateway.onecli.sh:443", scheme: "https" },
-      apiSkipsGateway: false,
-    });
-    expect(createHash("sha256").update(text).digest("hex")).toBe(
-      "5e0c05d083c974ce471256d6e75ddb98ac5480f68631d3e89efa68ddb090346a",
-    );
-  });
-
   it.each(["127.0.0.1", "localhost"])(
     "a loopback api (%s) adds nothing: loopback is already there",
     async (host) => {
       const p = apiAt(host);
-      const res = await run(p, [CONNECT_TOKEN], p.dir, {
-        ONECLI_RUNTIME: "linux",
-      });
+      const res = await run(p, TOKEN, p.dir, { ONECLI_RUNTIME: "linux" });
       expect(res.status).toBe(0);
       expect(noProxy(p)).toBe("localhost,127.0.0.1");
     },
@@ -1031,9 +981,7 @@ describe("NO_PROXY names a self-hosted api, and only that", () => {
 
   it("in a container, a loopback api becomes host.docker.internal, and that is added", async () => {
     const p = apiAt("127.0.0.1");
-    const res = await run(p, [CONNECT_TOKEN], p.dir, {
-      ONECLI_RUNTIME: "docker",
-    });
+    const res = await run(p, TOKEN, p.dir, { ONECLI_RUNTIME: "docker" });
     expect(res.status).toBe(0);
     expect(noProxy(p)).toBe("localhost,127.0.0.1,host.docker.internal");
   });
@@ -1049,11 +997,11 @@ describe("NO_PROXY names a self-hosted api, and only that", () => {
         { encoding: "utf8" },
       );
     const onHost = apiAt("10.0.0.5");
-    expect((await run(onHost, [CONNECT_TOKEN])).status).toBe(0);
+    expect((await run(onHost)).status).toBe(0);
     expect(apiHost(onHost)).toBe(`http://10.0.0.5:${port()}`);
 
     const inContainer = apiAt("127.0.0.1");
-    const res = await run(inContainer, [CONNECT_TOKEN], inContainer.dir, {
+    const res = await run(inContainer, TOKEN, inContainer.dir, {
       ONECLI_RUNTIME: "docker",
     });
     expect(res.status).toBe(0);
@@ -1064,35 +1012,9 @@ describe("NO_PROXY names a self-hosted api, and only that", () => {
     "a public api host (%s) leaves NO_PROXY as it was",
     async (host) => {
       const p = apiAt(host);
-      const res = await run(p, [CONNECT_TOKEN]);
+      const res = await run(p);
       expect(res.status).toBe(0);
       expect(noProxy(p)).toBe("localhost,127.0.0.1");
-      const bundle = `<dir>/${readFileSync(p.envFile, "utf8").match(/SSL_CERT_FILE='[^']*\/([^/']+)'/)?.[1] ?? ""}`;
-      const ca = `<dir>/${readFileSync(p.envFile, "utf8").match(/NODE_EXTRA_CA_CERTS='[^']*\/([^/']+)'/)?.[1] ?? ""}`;
-      const proxy = `http://x:${CREDENTIAL}@gw.example.test:10255`;
-      expect(envText(p)).toBe(
-        [
-          "# Written by the OneCLI connect script. Holds this agent's credential.",
-          "export ONECLI_AGENT_ID='agent-1'",
-          "export ONECLI_VAULT_ID='vault-1'",
-          `export ONECLI_AGENT_CREDENTIAL='${CREDENTIAL}'`,
-          `export ONECLI_API_HOST='http://${host}:${port()}'`,
-          `export HTTPS_PROXY='${proxy}'`,
-          `export HTTP_PROXY='${proxy}'`,
-          `export https_proxy='${proxy}'`,
-          `export http_proxy='${proxy}'`,
-          "export NO_PROXY='localhost,127.0.0.1'",
-          "export no_proxy='localhost,127.0.0.1'",
-          `export NODE_EXTRA_CA_CERTS='${ca}'`,
-          "export NODE_USE_ENV_PROXY='1'",
-          `export SSL_CERT_FILE='${bundle}'`,
-          `export CURL_CA_BUNDLE='${bundle}'`,
-          `export REQUESTS_CA_BUNDLE='${bundle}'`,
-          `export GIT_SSL_CAINFO='${bundle}'`,
-          `export PGSSLROOTCERT='${bundle}'`,
-          "",
-        ].join("\n"),
-      );
     },
   );
 });

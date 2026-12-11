@@ -78,14 +78,8 @@ fn default_data_dir() -> &'static str {
 /// modes (`--healthcheck`, `--generate-ca`, which exit), the startup checks,
 /// the wiring, the listener and the drain. A binary's `main` is this call.
 pub async fn run(mut hooks: Hooks) -> Result<()> {
-    // Install ring as the default rustls CryptoProvider (required by reqwest)
-    if rustls::crypto::ring::default_provider()
-        .install_default()
-        .is_err()
-    {
-        eprintln!("fatal: failed to install rustls CryptoProvider");
-        std::process::exit(1);
-    }
+    // First: every TLS config built below, and reqwest, read this provider.
+    ca::install_crypto_provider();
 
     let cli = Cli::parse();
 
@@ -173,7 +167,7 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
     // the web app it has no incoming browser request to derive its own address
     // from. The configured external URL is the only thing that can tell it.
     // Say so once, loudly, rather than emitting links that look real and go
-    // nowhere. All three warnings derive from the cached resolution, so they
+    // nowhere. Both warnings derive from the cached resolution, so they
     // describe the value actually in use.
     {
         use context::DashboardUrlSource;
@@ -186,13 +180,6 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
                  anyone reaching OneCLI on a different address. Set \
                  ONECLI_EXTERNAL_URL (the legacy APP_URL alias also works) to \
                  the URL users browse to."
-            ),
-            DashboardUrlSource::LegacyBind => warn!(
-                url = resolved.url.as_str(),
-                "ONECLI_BIND_HOST is seeding the dashboard URL (deprecated, \
-                 removed next major). Pin it: add ONECLI_EXTERNAL_URL={} to \
-                 the .env beside docker-compose.yml.",
-                resolved.url
             ),
             DashboardUrlSource::Canonical => {
                 if let Some(alias) = resolved.alias_conflict.as_deref() {
@@ -593,7 +580,7 @@ fn credential_hasher() -> context::credentials::CredentialHasher {
     if !hasher.can_hash() {
         warn!(
             "CREDENTIAL_PEPPER_SECRET is not set, or is shorter than 32 characters: \
-             agents connected with a connect token and keys moved to hashed storage \
+             agent sessions and keys moved to hashed storage \
              are refused until it is set. Give the gateway the same value as the api."
         );
     }

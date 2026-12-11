@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { flattenHeaders } from "./http.js";
+import type { TlsLimits } from "./tls-limits.js";
 
 /**
  * A stub origin server the gateway forwards to.
@@ -64,6 +65,8 @@ export interface RecordedUpgrade {
   header(name: string): string | undefined;
   /** Everything the client has sent through the pipe since the upgrade. */
   received(): string;
+  /** Whether the peer has ended this upgraded socket. */
+  ended(): boolean;
 }
 
 /** How the stub answers an upgrade. Defaults to a well-formed 101. */
@@ -108,6 +111,9 @@ export interface StubUpstream {
    */
   respondStream(stream: StubStream): void;
   requests(): ReadonlyArray<RecordedRequest>;
+  /** The connections to the stub open right now: an end the gateway
+   * closed is no longer counted. */
+  openConnections(): number;
   waitForRequests(
     count: number,
     timeoutMs?: number,
@@ -218,7 +224,11 @@ const record = (req: IncomingMessage, body: string): RecordedRequest => {
  * for 127.0.0.1), but issuing a correct cert keeps the stub honest for anything
  * that does verify.
  */
-const selfSignedCert = (): { key: string; cert: string; dir: string } => {
+export const selfSignedCert = (): {
+  key: string;
+  cert: string;
+  dir: string;
+} => {
   const dir = mkdtempSync(join(tmpdir(), "onecli-e2e-tls-"));
   const keyPath = join(dir, "key.pem");
   const certPath = join(dir, "cert.pem");
@@ -255,6 +265,9 @@ export interface StubOptions {
   /** Serve HTTPS. Required for anything reaching the gateway's MITM path,
    *  which always dials upstreams over TLS. */
   readonly tls?: boolean;
+  /** With `tls`: the key-exchange groups or versions the stub accepts, to
+   *  stand in for an origin that knows only some of them. */
+  readonly limits?: TlsLimits;
   /**
    * Accept WebSocket upgrades.
    *
@@ -334,7 +347,18 @@ export const startStubUpstream = async (
   const server: Server =
     tls === undefined
       ? createServer(handle)
-      : createTlsServer({ key: tls.key, cert: tls.cert }, handle);
+      : createTlsServer(
+          { key: tls.key, cert: tls.cert, ...options.limits },
+          handle,
+        );
+
+  let open = 0;
+  server.on("connection", (socket: Duplex) => {
+    open += 1;
+    socket.once("close", () => {
+      open -= 1;
+    });
+  });
 
   // ── WebSocket upgrades ────────────────────────────────────────────────
   const upgraded: RecordedUpgrade[] = [];
@@ -362,6 +386,12 @@ export const startStubUpstream = async (
         socket.on("data", (chunk: Buffer) => {
           inbound += chunk.toString("utf8");
         });
+        let peerEnded = false;
+        const markEnded = (): void => {
+          peerEnded = true;
+        };
+        socket.on("end", markEnded);
+        socket.on("close", markEnded);
 
         // Recorded before the response is written, so a test that awaits the
         // handshake can read upgrades() without racing it.
@@ -372,6 +402,7 @@ export const startStubUpstream = async (
           rawHeaders: [...req.rawHeaders],
           header: (name: string) => headers[name.toLowerCase()],
           received: () => inbound,
+          ended: () => peerEnded,
         });
         for (const w of upgradeWaiters) {
           if (upgraded.length >= w.count) {
@@ -436,6 +467,7 @@ export const startStubUpstream = async (
       streamed = stream;
     },
     requests: () => received,
+    openConnections: () => open,
     waitForRequests: (count, timeoutMs) =>
       waitForCount(received, waiters, count, "request", timeoutMs),
     respondUpgrade: (response: StubUpgradeResponse) => {

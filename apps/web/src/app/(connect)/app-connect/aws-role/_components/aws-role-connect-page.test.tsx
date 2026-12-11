@@ -8,7 +8,7 @@ import AwsRoleConnectPage from "./aws-role-connect-page";
 /**
  * The regression this suite exists for: the External ID box used to be filled
  * only when the popup URL carried `?orgId=`, so opening AWS Role from a
- * WORKSPACE Connections page (which passes `workspaceId` and no `orgId`)
+ * WORKSPACE Connections page (which passes `vaultId` and no `orgId`)
  * rendered a permanently blank field and a connect that failed server-side.
  *
  * The id now comes from an org-scoped endpoint the server resolves from the
@@ -34,21 +34,18 @@ vi.mock("next/navigation", () => ({
 vi.mock("@/app/(connect)/app-connect/_components/connect-flow", () => ({
   ConnectFlow: ({
     preContent,
-    workspaceId,
+    vaultId,
     orgId,
-    agentId,
   }: {
     preContent?: ReactNode;
-    workspaceId?: string;
+    vaultId?: string;
     orgId?: string;
-    agentId?: string;
   }) => (
     <div>
       {/* The connect POST authenticates with these; without them the submit
           401s on cloud exactly like the read did. */}
-      <span data-testid="flow-workspace">{workspaceId ?? "-"}</span>
+      <span data-testid="flow-vault">{vaultId ?? "-"}</span>
       <span data-testid="flow-org">{orgId ?? "-"}</span>
-      <span data-testid="flow-agent">{agentId ?? "-"}</span>
       {preContent}
     </div>
   ),
@@ -84,31 +81,18 @@ describe("AwsRoleConnectPage", () => {
     // /app-connect/aws-role, so apiFetch derives no tenancy header and a cloud
     // session resolves to no tenant at all (401). The scope has to be read
     // from the query string and passed explicitly.
-    search.params = new URLSearchParams({ workspaceId: "ws-1" });
+    search.params = new URLSearchParams({ vaultId: "v1" });
     mocks.getExternalId.mockResolvedValue({ externalId: "onecli-abc-123" });
 
     renderPage();
 
     await screen.findByText("onecli-abc-123");
     expect(mocks.getExternalId).toHaveBeenCalledWith({
-      workspaceId: "ws-1",
+      vaultId: "v1",
       orgId: undefined,
     });
     // …and onward to the connect POST, which needs the same scope.
-    expect(screen.getByTestId("flow-workspace").textContent).toBe("ws-1");
-  });
-
-  it("passes the connecting agent on, so the new role lands on for it", async () => {
-    search.params = new URLSearchParams({
-      workspaceId: "ws-1",
-      agent_id: "agent-7",
-    });
-    mocks.getExternalId.mockResolvedValue({ externalId: "onecli-abc-123" });
-
-    renderPage();
-
-    await screen.findByText("onecli-abc-123");
-    expect(screen.getByTestId("flow-agent").textContent).toBe("agent-7");
+    expect(screen.getByTestId("flow-vault").textContent).toBe("v1");
   });
 
   it("passes the ORG scope from the query string", async () => {
@@ -119,7 +103,7 @@ describe("AwsRoleConnectPage", () => {
 
     await screen.findByText("onecli-abc-123");
     expect(mocks.getExternalId).toHaveBeenCalledWith({
-      workspaceId: undefined,
+      vaultId: undefined,
       orgId: "org-1",
     });
     expect(screen.getByTestId("flow-org").textContent).toBe("org-1");

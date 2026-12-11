@@ -27,14 +27,14 @@ export const FeedbackBlock = () => (
         <Info />
         <AlertTitle>Applies on the next request</AlertTitle>
         <AlertDescription>
-          Every agent connected to Engineering picks this up at once.
+          Every agent session on Engineering picks this up at once.
         </AlertDescription>
       </Alert>
     </StateCell>
     <StateCell state="alert: error" wide>
       <Alert variant="destructive">
         <CircleAlert />
-        <AlertTitle>Could not move the item</AlertTitle>
+        <AlertTitle>Could not move the service</AlertTitle>
         <AlertDescription>Nothing changed. Try again.</AlertDescription>
       </Alert>
     </StateCell>
@@ -53,16 +53,16 @@ export const FeedbackBlock = () => (
           <EmptyMedia variant="icon">
             <KeyRound />
           </EmptyMedia>
-          <EmptyTitle>No items yet</EmptyTitle>
+          <EmptyTitle>No services yet</EmptyTitle>
           <EmptyDescription>
-            Add a connected app, an API key or an LLM key. Agents on this vault
-            can use it at once.
+            Add a connected app, an API key or an LLM key. Agent sessions on
+            this vault can use it at once.
           </EmptyDescription>
         </EmptyHeader>
         <EmptyContent>
           <Button variant="brand">
             <Plus />
-            Add item
+            Add service
           </Button>
         </EmptyContent>
       </Empty>

@@ -28,17 +28,18 @@ export const approvalSchema = z
   .object({
     id: z.string(),
     vaultId: z.string(),
-    agentId: z.string().nullable(),
-    agentName: z.string().nullable(),
+    sessionId: z.string().nullable(),
+    sessionName: z.string().nullable(),
     app: z.string().nullable().openapi({
       description: "The app the request is for. null: not a known app.",
     }),
-    itemId: z.string().nullable().openapi({
+    serviceId: z.string().nullable().openapi({
       description:
-        "The item whose permission held the request. null: no single permission did, and always_allow is refused.",
+        "The service an Always allow would change. Set only when the held call uses a tool of an app. null: the call is held by a key service's own level or by a rule, and always_allow is then refused.",
     }),
     tool: z.string().nullable().openapi({
-      description: "The tool of that item the request uses. null with itemId.",
+      description:
+        "The tool an Always allow would set to allow: the tool of that app the held call uses. Set with serviceId, and null with it.",
     }),
     request: z.object({
       method: z.string(),
@@ -87,7 +88,7 @@ export const approvalDecisionBodySchema = z
   .object({
     decision: z.enum(["approve", "deny", "always_allow"]).openapi({
       description:
-        "approve: let this request through. deny: refuse it. always_allow: let it through and stop asking for this tool on this item.",
+        "approve: let this request through. deny: refuse it. always_allow: let it through and stop asking for this tool on this service (admins and the owner only).",
     }),
     vault: vaultId("The vault the request waits on: its vaultId in the list."),
   })
@@ -148,8 +149,18 @@ export const decideApprovalRoute = v2Route({
     403: errorJson(
       "You cannot use this vault, or you may not always allow a request.",
     ),
-    404: errorJson("No such vault, or no such request waiting on it."),
-    410: errorJson("The request was already answered, or its time ran out."),
+    404: errorJson(
+      "No such vault, or no such request waiting on it: it never existed, waits on another vault, or was already answered or ran out.",
+    ),
+    409: errorJson(
+      "The agent session that made the request is over (ended, run out, its key revoked, or its starter's account is gone), is paused (its starter is suspended or can no longer use the vault), or the request uses a tool of an app that was since taken out of the session. Nothing is released, whatever the decision. For a session that is over, or an app taken out, the held call was dropped. A paused session's held call cannot be answered: the gateway drops it within seconds, unless the session works again first. A request held by a key's own level names no service here, so a key taken out of the session is not seen by this call: it answers 200, and the gateway refuses the call at release with approval_no_longer_valid.",
+    ),
+    410: errorJson(
+      "The request was answered, or ran out, while this call was on its way.",
+    ),
+    422: errorJson(
+      "Not valid, or always_allow is not offered for this request: it has no single service, it reaches another person, or the permission changed since it was held. Approve it once instead.",
+    ),
     503: UNAVAILABLE,
   },
 });

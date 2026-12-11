@@ -10,12 +10,12 @@ vi.mock("@/lib/api-fetch", async (original) => ({
 }));
 
 describe("the prompt step", () => {
-  it("sends no prompt text from the server, so the browser's address never contradicts it", () => {
+  it("sends a placeholder from the server, never its address, so the browser's address never contradicts it", () => {
     const html = renderToString(<ConnectStep />);
-    expect(html).not.toContain("agent-quickstart");
     expect(html).not.toContain("api.example.test");
-    // Its placeholder: the box, with no button to press before it works.
+    // Its placeholder: the box, hidden, with no button to press before it works.
     expect(html).toContain("Prompt");
+    expect(html).toContain('aria-hidden="true"');
     expect(html).not.toContain("<button");
   });
 

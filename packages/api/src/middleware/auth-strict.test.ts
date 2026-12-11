@@ -39,12 +39,12 @@ const ORG_KEY = keys.org;
 // A workspace key (oc_, not oc_org_) authenticates to its own workspace.
 const WORKSPACE_USER_KEY = keys.workspace;
 
-vi.mock("../services/agent-auth", () => ({
-  authenticateAgentCredential: async (token: string) =>
+vi.mock("../services/agent-session-auth", () => ({
+  authenticateAgentSession: async (token: string) =>
     token === LIVE_AGENT
       ? {
-          agentId: "agent-1",
-          credentialId: "a".repeat(12),
+          sessionId: "session-1",
+          tokenId: "a".repeat(12),
           organizationId: ORG,
           vaultId: TARGET_WORKSPACE,
           expiresAt: null,
@@ -97,9 +97,10 @@ vi.mock("@onecli/db", async () => {
 });
 
 import { auth, personAuth } from "./auth";
+import { skillRoutes } from "../routes/skill";
 import { initSession, initStrictApiKeyAuth } from "../providers";
 
-// Well formed, so `parseCredential` reads them as an agent's credential.
+// Well formed, so `parseCredential` reads them as an agent session's token.
 const LIVE_AGENT = `oc_agent_${"a".repeat(12)}_${"A".repeat(43)}`;
 const DEAD_AGENT = `oc_agent_${"b".repeat(12)}_${"B".repeat(43)}`;
 
@@ -167,7 +168,7 @@ describe("auth middleware — strict API-key mode", () => {
       }
     });
 
-    it("a live agent credential → 403 person_required on every person route, naming nothing", async () => {
+    it("a live agent session token → 403 person_required on every person route, naming nothing", async () => {
       for (const path of ["/scoped", "/org-level", "/person"]) {
         const res = await makeApp().request(path, bearer(LIVE_AGENT));
         expect({ path, status: res.status }).toEqual({ path, status: 403 });
@@ -181,7 +182,7 @@ describe("auth middleware — strict API-key mode", () => {
       }
     });
 
-    it("an agent credential that does not check out → 401, never the 403", async () => {
+    it("an agent session token that does not check out → 401, never the 403", async () => {
       for (const path of ["/scoped", "/org-level", "/person"]) {
         const res = await makeApp().request(path, bearer(DEAD_AGENT));
         expect({ path, status: res.status }).toEqual({ path, status: 401 });
@@ -265,5 +266,61 @@ describe("the shipped default", () => {
     const { getStrictApiKeyAuth } =
       await import("../providers/strict-api-keys");
     expect(getStrictApiKeyAuth()).toBe(true);
+  });
+});
+
+describe("GET /skill/gateway: the text an agent reads", () => {
+  const app = () => new Hono<ApiEnv>().route("/skill", skillRoutes());
+  const signedIn = (on: boolean) =>
+    initSession({
+      getSession: async () =>
+        on ? { id: "session-sub-1", email: "owner@example.test" } : null,
+    });
+
+  beforeEach(() => {
+    initStrictApiKeyAuth(true);
+    signedIn(false);
+  });
+
+  it("a live agent session's token reads it", async () => {
+    const res = await app().request("/skill/gateway", bearer(LIVE_AGENT));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/markdown");
+    expect((await res.text()).length).toBeGreaterThan(100);
+  });
+
+  it("a token that does not check out is 401, signed in or not", async () => {
+    for (const on of [false, true]) {
+      signedIn(on);
+      const res = await app().request("/skill/gateway", bearer(DEAD_AGENT));
+      expect(res.status).toBe(401);
+      expect(await res.json()).toEqual({
+        error: {
+          message: "Invalid API key or token.",
+          type: "authentication_error",
+        },
+      });
+    }
+  });
+
+  it("a person's key reads it with no workspace header", async () => {
+    for (const key of [ORG_KEY, WORKSPACE_USER_KEY]) {
+      const res = await app().request("/skill/gateway", bearer(key));
+      expect(res.status).toBe(200);
+    }
+  });
+
+  it("a sign-in reads it, and no credential at all is 401", async () => {
+    expect((await app().request("/skill/gateway")).status).toBe(401);
+    signedIn(true);
+    expect((await app().request("/skill/gateway")).status).toBe(200);
+  });
+
+  it("a key no row holds is 401", async () => {
+    const res = await app().request(
+      "/skill/gateway",
+      bearer(keys.orgWithNoRow),
+    );
+    expect(res.status).toBe(401);
   });
 });

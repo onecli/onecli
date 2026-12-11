@@ -26,19 +26,30 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("@/lib/api/v2-approvals", () => api);
 
-const { WaitingBox, waitingTitle } = await import("./waiting-box");
+const servicesApi = vi.hoisted(() => ({
+  permissions: vi.fn<(serviceId: string) => Promise<unknown>>(),
+}));
+vi.mock("@/lib/api/v2-services", () => servicesApi);
+
+// Who may always allow: an admin or the owner. True unless a case says not.
+const role = vi.hoisted(() => ({ useCanAlwaysAllow: vi.fn(() => true) }));
+vi.mock("./use-can-always-allow", () => role);
+
+const { WaitingBox } = await import("./waiting-box");
+const { waitingTitle } = await import("./activity-words");
 const { queryKeysFor } = await import("@/lib/api/keys");
 // Rendered without `ApiScopeProvider`: the keys of a page naming no scope.
 const queryKeys = queryKeysFor({});
 const { V2ApiError } = await import("@/lib/api/v2-client");
+const { toast } = await import("sonner");
 
 const approval = (n: number, over: Partial<V2Approval> = {}): V2Approval => ({
   id: `ap${n}`,
   vaultId: "v1",
-  agentId: `agent_${n}_0123456`,
-  agentName: `Agent ${n}`,
+  sessionId: `agent_${n}_0123456`,
+  sessionName: `Agent ${n}`,
   app: "stripe",
-  itemId: "i1",
+  serviceId: "svc1",
   tool: null,
   request: {
     method: "POST",
@@ -59,14 +70,14 @@ const listOf = (data: V2Approval[]): V2ApprovalList => ({
   truncated: false,
 });
 
-const show = (vault: string | null = null, agent: string | null = null) => {
+const show = (vault: string | null = null, session: string | null = null) => {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   const spy = vi.spyOn(client, "invalidateQueries");
   render(
     <QueryClientProvider client={client}>
-      <WaitingBox vault={vault} agent={agent} />
+      <WaitingBox vault={vault} session={session} />
     </QueryClientProvider>,
   );
   return { spy };
@@ -74,6 +85,7 @@ const show = (vault: string | null = null, agent: string | null = null) => {
 
 afterEach(() => {
   vi.clearAllMocks();
+  role.useCanAlwaysAllow.mockReturnValue(true);
 });
 
 describe("the requests waiting on you", () => {
@@ -106,11 +118,11 @@ describe("the requests waiting on you", () => {
     expect(screen.queryByRole("region")).toBeNull();
   });
 
-  it("asks for the page's vault, and keeps only the page's agent", async () => {
+  it("asks for the page's vault, and keeps only the page's session", async () => {
     api.list.mockResolvedValue(
       listOf([
-        approval(1, { agentId: "a1" }),
-        approval(2, { agentId: "a2", agentName: "Other" }),
+        approval(1, { sessionId: "a1" }),
+        approval(2, { sessionId: "a2", sessionName: "Other" }),
       ]),
     );
     show("v1", "a1");
@@ -139,7 +151,6 @@ describe("the requests waiting on you", () => {
     await waitFor(() => {
       const keys = spy.mock.calls.map(([filters]) => filters?.queryKey);
       expect(keys).toContainEqual(queryKeys.v2.approvals.root());
-      expect(keys).toContainEqual(queryKeys.approvals.all());
     });
     await userEvent.click(screen.getByRole("button", { name: "Deny" }));
     await waitFor(() =>
@@ -166,8 +177,188 @@ describe("the requests waiting on you", () => {
     await waitFor(() => {
       const keys = spy.mock.calls.map(([filters]) => filters?.queryKey);
       expect(keys).toContainEqual(queryKeys.v2.approvals.root());
-      expect(keys).toContainEqual(queryKeys.approvals.all());
     });
+  });
+
+  describe("Always allow", () => {
+    const SEND = {
+      tool: "gmail_send",
+      name: "Send message",
+      description: "Sends an email.",
+      class: "write",
+      level: "ask",
+    };
+
+    const refusal = (status: number) =>
+      new V2ApiError({
+        status,
+        code: null,
+        message: "No.",
+        details: [],
+        requestId: "req-9",
+      });
+
+    it("is not offered for a request that names no tool", async () => {
+      api.list.mockResolvedValue(listOf([approval(1)]));
+      show();
+      await screen.findByRole("button", { name: "Approve" });
+      expect(screen.queryByRole("button", { name: /Always allow/ })).toBeNull();
+      // Nothing to name, so the service's permissions are not read.
+      expect(servicesApi.permissions).not.toHaveBeenCalled();
+    });
+
+    it("is not drawn for a member, and the service's permissions are not read", async () => {
+      role.useCanAlwaysAllow.mockReturnValue(false);
+      api.list.mockResolvedValue(
+        listOf([approval(1, { app: "gmail", tool: "gmail_send" })]),
+      );
+      show();
+      await screen.findByRole("button", { name: "Approve" });
+      expect(screen.queryByRole("button", { name: /Always allow/ })).toBeNull();
+      expect(servicesApi.permissions).not.toHaveBeenCalled();
+    });
+
+    it("is offered by the tool's name when the request names its tool", async () => {
+      servicesApi.permissions.mockResolvedValue({
+        service: "ask",
+        tools: [SEND],
+      });
+      api.list.mockResolvedValue(
+        listOf([approval(1, { app: "gmail", tool: "gmail_send" })]),
+      );
+      show();
+      expect(
+        await screen.findByRole("button", {
+          name: "Always allow Send message",
+        }),
+      ).toBeVisible();
+      expect(servicesApi.permissions).toHaveBeenCalledWith("svc1");
+    });
+
+    it("is drawn once: no button while the tool's name is read, then the named one", async () => {
+      let answer: (value: unknown) => void = () => undefined;
+      servicesApi.permissions.mockReturnValue(
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+      );
+      api.list.mockResolvedValue(listOf([approval(1, { tool: "gmail_send" })]));
+      show();
+      // The other two answers do not wait for it.
+      await screen.findByRole("button", { name: "Approve" });
+      expect(
+        screen.getByRole("status", { name: "Loading the third answer" }),
+      ).toBeVisible();
+      expect(screen.queryByRole("button", { name: /Always allow/ })).toBeNull();
+      answer({ service: "ask", tools: [SEND] });
+      expect(
+        await screen.findByRole("button", {
+          name: "Always allow Send message",
+        }),
+      ).toBeVisible();
+      expect(screen.queryByRole("status")).toBeNull();
+    });
+
+    it("keeps plain words when the tool's name cannot be read", async () => {
+      servicesApi.permissions.mockRejectedValue(refusal(404));
+      api.list.mockResolvedValue(listOf([approval(1, { tool: "gmail_send" })]));
+      show();
+      expect(
+        await screen.findByRole("button", { name: "Always allow this tool" }),
+      ).toBeVisible();
+    });
+
+    it("answers always_allow on the request's vault, and reads the permissions and services again", async () => {
+      servicesApi.permissions.mockResolvedValue({
+        service: "ask",
+        tools: [SEND],
+      });
+      api.list.mockResolvedValue(listOf([approval(1, { tool: "gmail_send" })]));
+      api.decide.mockResolvedValue({
+        id: "ap1",
+        vaultId: "v1",
+        status: "approved",
+      });
+      const { spy } = show();
+      await userEvent.click(
+        await screen.findByRole("button", {
+          name: "Always allow Send message",
+        }),
+      );
+      await waitFor(() =>
+        expect(api.decide).toHaveBeenCalledWith(
+          expect.objectContaining({ id: "ap1", vaultId: "v1" }),
+          "always_allow",
+        ),
+      );
+      await waitFor(() => {
+        const keys = spy.mock.calls.map(([filters]) => filters?.queryKey);
+        expect(keys).toContainEqual(queryKeys.v2.approvals.root());
+        expect(keys).toContainEqual(queryKeys.v2.permissions.root());
+        expect(keys).toContainEqual(queryKeys.v2.services.root());
+      });
+      expect(toast.success).toHaveBeenCalledWith(
+        "Approved. This tool is now always allowed.",
+      );
+    });
+
+    it("a plain Approve does not read the permissions again", async () => {
+      api.list.mockResolvedValue(listOf([approval(1)]));
+      api.decide.mockResolvedValue({
+        id: "ap1",
+        vaultId: "v1",
+        status: "approved",
+      });
+      const { spy } = show();
+      await userEvent.click(
+        await screen.findByRole("button", { name: "Approve" }),
+      );
+      await waitFor(() => expect(api.decide).toHaveBeenCalled());
+      await waitFor(() =>
+        expect(
+          spy.mock.calls.map(([filters]) => filters?.queryKey),
+        ).toContainEqual(queryKeys.v2.approvals.root()),
+      );
+      expect(
+        spy.mock.calls.map(([filters]) => filters?.queryKey),
+      ).not.toContainEqual(queryKeys.v2.permissions.root());
+    });
+
+    it.each([
+      [
+        403,
+        "Only an admin or the owner can always allow. Approve it once instead.",
+      ],
+      [
+        422,
+        "Always allow is not offered for this request any more. Approve it once instead.",
+      ],
+    ])(
+      "says why on a %i, and that Approve still works",
+      async (status, words) => {
+        servicesApi.permissions.mockResolvedValue({
+          service: "ask",
+          tools: [SEND],
+        });
+        api.list.mockResolvedValue(
+          listOf([approval(1, { tool: "gmail_send" })]),
+        );
+        api.decide.mockRejectedValue(refusal(status));
+        show();
+        await userEvent.click(
+          await screen.findByRole("button", {
+            name: "Always allow Send message",
+          }),
+        );
+        await waitFor(() =>
+          expect(toast.error).toHaveBeenCalledWith(words, {
+            description: "Request id req-9",
+          }),
+        );
+        // The row is still there to approve once.
+        expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+      },
+    );
   });
 
   it("says when it could not look, with Try again", async () => {

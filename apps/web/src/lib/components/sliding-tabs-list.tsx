@@ -63,6 +63,8 @@ export interface SlidingNavLink {
   key: string;
   href: string;
   label: string;
+  /** Drawn after the label, inside the link: a count, a lock. */
+  trailing?: React.ReactNode;
 }
 
 export interface SlidingNavProps {
@@ -104,6 +106,7 @@ export const SlidingNav = ({
             )}
           >
             {link.label}
+            {link.trailing}
           </Link>
         ))}
       </nav>

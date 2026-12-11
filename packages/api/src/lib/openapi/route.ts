@@ -8,10 +8,19 @@ import { logger } from "../logger";
 import { BUSY_MESSAGE, isTransactionTimeout } from "../transaction-timeout";
 import { auth, personAuth } from "../../middleware/auth";
 import type { AuthOptions } from "../../middleware/auth";
-import type { OrgRole } from "../../providers/types";
+import type { KeyPermission, OrgRole } from "../../providers/types";
 import { apiKeyBearer } from "../../middleware/auth/api-key";
-import { authenticateConnectToken } from "../../services/connect-token-auth";
-import { authenticateAgentCredential } from "../../services/agent-auth";
+import { agentSessionTokenStanding } from "../../services/agent-session-auth";
+import {
+  DEAD_AUTH_KEY_MESSAGE,
+  identityPausedError,
+  recordAuthKeyUse,
+} from "../../services/identity-auth";
+import {
+  AUTH_KEY_TRIES_MESSAGE,
+  checkAuthKey,
+} from "../../services/auth-key-check";
+import { clientAddress } from "../client-address";
 import { parseCredential } from "../credentials";
 import { recordRequestOrg } from "../request-log";
 import { ServiceError } from "../../services/errors";
@@ -25,7 +34,11 @@ import {
   zodDetails,
 } from "./errors";
 import type { ErrorCode, ErrorDetail } from "./errors";
-import { IDEMPOTENCY_HEADER, idempotency } from "./idempotency";
+import {
+  IDEMPOTENCY_HEADER,
+  idempotency,
+  refusalDescription,
+} from "./idempotency";
 import type { IdempotencyMode } from "./idempotency";
 import { z } from "@hono/zod-openapi";
 
@@ -42,10 +55,31 @@ import { z } from "@hono/zod-openapi";
  * `person-route-use.test.ts` (shared routes: none) and the private OpenAPI
  * test (one: taking up an invite).
  *
- * `connect`: a vault's connect token, or a person (as `user`). Only
- * connecting an agent uses it.
+ * `agentSession`: an agent session's own token and nothing else.
+ *
+ * `agentSessionOrUser`: an agent session's own token, or a person (as
+ * `user`). Only reading one access request uses it: the session that asked
+ * reads its own, and a person reads those of the vaults they can use.
+ *
+ * `identity`: an identity's auth key and nothing else.
+ *
+ * `userOrIdentity`: a person (as `user`), or an identity's auth key. The
+ * whole list of what an identity may call is the routes in these two
+ * modes: every other route answers an auth key with 403.
  */
-export type V2Auth = "user" | "agent" | "person" | "connect" | "none";
+const V2_AUTH_MODES = [
+  "user",
+  "agentSession",
+  "agentSessionOrUser",
+  "identity",
+  "userOrIdentity",
+  "person",
+  "none",
+] as const;
+export type V2Auth = (typeof V2_AUTH_MODES)[number];
+
+const isV2Auth = (mode: unknown): mode is V2Auth =>
+  V2_AUTH_MODES.some((known) => known === mode);
 
 export const SECURITY_SCHEMES = {
   userBearer: {
@@ -54,11 +88,17 @@ export const SECURITY_SCHEMES = {
     description:
       "A managing key (oc_key_...), an older API key (oc_...), or a signed-in session.",
   },
-  agentBearer: {
+  agentSessionBearer: {
     type: "http",
     scheme: "bearer",
     description:
-      "An agent's own credential (oc_agent_...). It reads what that agent can use and nothing else.",
+      "An agent session's own token (oc_agent_...). It reads what that session can use and nothing else.",
+  },
+  identityBearer: {
+    type: "http",
+    scheme: "bearer",
+    description:
+      "An identity's auth key (oc_auth_...). It starts agent sessions on the vaults its identity reaches, changes and ends the ones it started, and nothing else.",
   },
   personSession: {
     type: "http",
@@ -66,20 +106,76 @@ export const SECURITY_SCHEMES = {
     description:
       "A signed-in session, for a call that belongs to the person and to no organization. No key is accepted.",
   },
-  connectBearer: {
-    type: "http",
-    scheme: "bearer",
-    description:
-      "A vault's connect token (oc_connect_...). It connects one agent to its own vault and does nothing else.",
-  },
 } as const;
 
 const SECURITY_FOR: Record<V2Auth, RouteConfig["security"]> = {
   user: [{ userBearer: [] }],
-  agent: [{ agentBearer: [] }],
+  agentSession: [{ agentSessionBearer: [] }],
+  agentSessionOrUser: [{ agentSessionBearer: [] }, { userBearer: [] }],
+  identity: [{ identityBearer: [] }],
+  userOrIdentity: [{ userBearer: [] }, { identityBearer: [] }],
   person: [{ personSession: [] }],
-  connect: [{ connectBearer: [] }, { userBearer: [] }],
   none: [],
+};
+
+/** A credential a route takes, as `x-onecli-access` names it. */
+export type V2Credential =
+  | "key"
+  /** A signed-in person. Never a bare "session": that word is the agent's. */
+  | "personSession"
+  /** An agent session's own token. */
+  | "agentSession"
+  /** An identity's auth key. */
+  | "identity";
+
+/**
+ * Who may call one route, written into the OpenAPI file as the operation's
+ * `x-onecli-access`, so the reference says it without anyone writing it by
+ * hand. It is read from the same `auth`, `role` and `authOptions` that pick
+ * the middleware, so it cannot say anything the route does not do.
+ *
+ * It is the route's own minimum. A handler may refuse more on its own (for
+ * example, always allowing a held request needs an admin): the route's
+ * description says so.
+ */
+export type V2Access = {
+  /** The credentials it takes. Empty: none is needed. */
+  credentials: V2Credential[];
+  /**
+   * The least standing in the organization a person needs, with a key or
+   * a session. Left out where standing is not asked: an agent, an identity
+   * alone, no credential, or a person who may belong to no organization.
+   */
+  role?: OrgRole;
+  /** What a managing key must carry. Only where a key is taken. */
+  keyPermission?: KeyPermission;
+};
+
+/** The `x-onecli-access` of a route, from the same inputs as its middleware. */
+const accessFor = (
+  mode: V2Auth,
+  role: OrgRole,
+  options?: V2AuthOptions,
+): V2Access => {
+  if (mode === "none") return { credentials: [] };
+  if (mode === "agentSession") {
+    return { credentials: ["agentSession"] };
+  }
+  if (mode === "identity") return { credentials: ["identity"] };
+  if (mode === "person") return { credentials: ["personSession"] };
+  const keys = options?.keys !== false;
+  return {
+    credentials: [
+      ...(mode === "agentSessionOrUser" ? ["agentSession" as const] : []),
+      ...(keys ? ["key" as const] : []),
+      "personSession",
+      ...(mode === "userOrIdentity" ? ["identity" as const] : []),
+    ],
+    // A session that names no organization is answered as the person
+    // alone, with no standing asked (`requireOrganization: false`).
+    ...(options?.requireOrganization === false ? {} : { role }),
+    ...(keys ? { keyPermission: options?.permission ?? "manage" } : {}),
+  };
 };
 
 const statusToCode = (status: number): ErrorCode =>
@@ -87,7 +183,9 @@ const statusToCode = (status: number): ErrorCode =>
     ? "unauthenticated"
     : status === 403
       ? "forbidden"
-      : "internal";
+      : status === 429
+        ? "rate_limited"
+        : "internal";
 
 /** The parts of the shared `auth()` error body `/v2` passes on. */
 const authErrorBodySchema = z.object({
@@ -105,7 +203,7 @@ export type V2AuthDenial = {
 };
 
 /**
- * Rewrites an early 401 or 403 from the shared `auth()` middleware into the
+ * Rewrites an early 401, 403 or 429 from the shared `auth()` middleware into the
  * `/v2` shape. Its `error.message` is kept (for example the missing
  * workspace header), and its `error.code` becomes one detail so a client can
  * branch on it (for example a session the sign-in policy refused). Nothing
@@ -115,7 +213,11 @@ export type V2AuthDenial = {
 export const v2AuthDenial = async (early: Response): Promise<V2AuthDenial> => {
   const code = statusToCode(early.status);
   const fallback =
-    early.status === 401 ? "Invalid API key or token." : "Not allowed.";
+    early.status === 401
+      ? "Invalid API key or token."
+      : early.status === 429
+        ? AUTH_KEY_TRIES_MESSAGE
+        : "Not allowed.";
   let raw: unknown = null;
   try {
     raw = await early.clone().json();
@@ -157,25 +259,130 @@ export const v2PersonAuth = (): MiddlewareHandler<ApiEnv> =>
   inV2Shape(personAuth());
 
 /**
- * An agent's own credential (`oc_agent_...`) and nothing else. A managing
- * key, a connect token, an old agent token, a signed-in session or no
- * bearer at all is 401, with the same words as a credential that does not
- * check out, so none can be told apart. No other path is tried: a route
- * marked `agent` is never open to a person.
+ * An agent session's own token (`oc_agent_...`) and nothing else. A
+ * managing key, a signed-in session or no bearer at all is 401, with the
+ * same words as a token of an unknown id or a wrong secret, so none of
+ * those can be told apart. A token whose id and secret check out but
+ * that does not work is told why, since only its holder can ask:
+ * `session_over` or `session_paused`. No other path is tried: a route
+ * marked `agentSession` is never open to a person.
  */
-const v2AgentAuth = createMiddleware<ApiEnv>(async (c, next) => {
+export const SESSION_OVER_MESSAGE =
+  "This agent session is over: it ended or ran out. Start a new one.";
+export const SESSION_PAUSED_MESSAGE =
+  "This agent session is paused: what started it cannot use its vault now. Nothing was sent. It works again when it can. Tell your person.";
+
+const v2AgentSessionAuth = createMiddleware<ApiEnv>(async (c, next) => {
   const token = apiKeyBearer(c.req.raw);
-  const principal =
-    token && parseCredential(token)?.kind === "agent"
-      ? await authenticateAgentCredential(token)
+  const standing =
+    token && parseCredential(token)?.kind === "agentSession"
+      ? await agentSessionTokenStanding(token)
       : null;
-  if (!principal) {
+  if (standing?.is === "over") {
+    return errorResponse(c, "session_over", SESSION_OVER_MESSAGE);
+  }
+  if (standing?.is === "paused") {
+    return errorResponse(c, "session_paused", SESSION_PAUSED_MESSAGE);
+  }
+  if (!standing) {
     return errorResponse(c, "unauthenticated", "Invalid API key or token.");
   }
-  c.set("agent", principal);
+  const { principal } = standing;
+  c.set("agentSession", principal);
   recordRequestOrg(c.req.raw, principal.organizationId);
   return next();
 });
+
+/**
+ * An agent session's token, or a person. A bearer shaped like a session's
+ * token is checked as one and never as anything else: one that does not
+ * check out is 401 and never falls through to a signed-in session. Every
+ * other caller takes the `user` path. The handler reads `agentSession`
+ * when the session called, else `auth`.
+ */
+const v2AgentSessionOrUserAuth = (
+  options?: AuthOptions,
+): MiddlewareHandler<ApiEnv> => {
+  const user = v2UserAuth(options);
+  return createMiddleware<ApiEnv>(async (c, next) => {
+    const token = apiKeyBearer(c.req.raw);
+    if (!token || parseCredential(token)?.kind !== "agentSession") {
+      return user(c, next);
+    }
+    return v2AgentSessionAuth(c, next);
+  });
+};
+
+/**
+ * An identity's auth key (`oc_auth_...`) and nothing else. Anything that
+ * does not check out is 401, with the same words whatever the reason: no
+ * bearer, another kind of credential, an unknown id, a wrong secret, a key
+ * that was revoked or ran out, a deleted identity, a computer whose person
+ * left. A key that is right but whose identity is paused is told so, since
+ * only its holder can ask. No other path is tried: a route marked
+ * `identity` is never open to a person.
+ *
+ * A live agent session's token is 403, as on every route that is not a
+ * session's own: the token is good, it is just not an identity's, and a
+ * 401 would tell an agent its token is not one.
+ *
+ * Where the build counts failed tries, an address that failed too often is
+ * refused before the key is looked up (`checkAuthKey`, the same door the
+ * routes for a person send an auth key through).
+ */
+const v2IdentityAuth = createMiddleware<ApiEnv>(async (c, next) => {
+  const token = apiKeyBearer(c.req.raw);
+  const standing = token
+    ? await checkAuthKey(token, () => clientAddress(c))
+    : null;
+  if (!standing) {
+    if (
+      token &&
+      parseCredential(token)?.kind === "agentSession" &&
+      (await agentSessionTokenStanding(token))?.is === "works"
+    ) {
+      return errorResponse(
+        c,
+        "forbidden",
+        "This call is for an identity, not an agent.",
+      );
+    }
+    return errorResponse(c, "unauthenticated", DEAD_AUTH_KEY_MESSAGE);
+  }
+  if (standing.is === "blocked") {
+    c.header("Retry-After", String(standing.retryAfterSeconds));
+    return errorResponse(c, "rate_limited", AUTH_KEY_TRIES_MESSAGE);
+  }
+  if (standing.is === "paused") {
+    const paused = identityPausedError();
+    return errorResponse(c, "forbidden", paused.message, [...paused.details]);
+  }
+  const { principal } = standing;
+  recordAuthKeyUse(principal);
+  c.set("identity", principal);
+  recordRequestOrg(c.req.raw, principal.organizationId);
+  return next();
+});
+
+/**
+ * A person, or an identity's auth key. A bearer shaped like an auth key is
+ * checked as one and never as anything else: one that does not check out
+ * is 401 and never falls through to a signed-in session. Every other
+ * caller takes the `user` path. The handler reads `identity` when an
+ * identity called, else `auth`.
+ */
+const v2UserOrIdentityAuth = (
+  options?: AuthOptions,
+): MiddlewareHandler<ApiEnv> => {
+  const user = v2UserAuth(options);
+  return createMiddleware<ApiEnv>(async (c, next) => {
+    const token = apiKeyBearer(c.req.raw);
+    if (!token || parseCredential(token)?.kind !== "authKey") {
+      return user(c, next);
+    }
+    return v2IdentityAuth(c, next);
+  });
+};
 
 /** The `auth()` options a `/v2` route may set. Its minimum is `role`. */
 export type V2AuthOptions = Omit<AuthOptions, "role">;
@@ -199,29 +406,6 @@ export const isV2Route = (route: object): boolean =>
 /** What a `user` route asks for when it names no minimum. */
 export const DEFAULT_V2_ROLE: OrgRole = "member";
 
-/**
- * A vault's connect token, or a person. A bearer shaped like a connect
- * token is checked as one and never as anything else: a token that does
- * not check out is 401, with the same words as a bad key, and never falls
- * through to a session. Every other caller takes the `user` path.
- */
-const v2ConnectAuth = (options?: AuthOptions): MiddlewareHandler<ApiEnv> => {
-  const user = v2UserAuth(options);
-  return createMiddleware<ApiEnv>(async (c, next) => {
-    const token = apiKeyBearer(c.req.raw);
-    if (!token || parseCredential(token)?.kind !== "connect") {
-      return user(c, next);
-    }
-    const principal = await authenticateConnectToken(token);
-    if (!principal) {
-      return errorResponse(c, "unauthenticated", "Invalid API key or token.");
-    }
-    c.set("connectToken", principal);
-    recordRequestOrg(c.req.raw, principal.organizationId);
-    return next();
-  });
-};
-
 const middlewareFor = (
   mode: V2Auth,
   role: OrgRole,
@@ -230,11 +414,15 @@ const middlewareFor = (
   // Every `user` route passes a minimum, so `auth()` asks the access check
   // on each call and refuses a person with no standing in the organization.
   if (mode === "user") return [v2UserAuth({ ...options, role })];
-  if (mode === "agent") return [v2AgentAuth];
+  if (mode === "agentSession") return [v2AgentSessionAuth];
+  if (mode === "agentSessionOrUser") {
+    return [v2AgentSessionOrUserAuth({ ...options, role })];
+  }
+  if (mode === "identity") return [v2IdentityAuth];
+  if (mode === "userOrIdentity") {
+    return [v2UserOrIdentityAuth({ ...options, role })];
+  }
   if (mode === "person") return [v2PersonAuth()];
-  // A person on a connect route takes the `user` path, with the same
-  // minimum, so one with no standing in the organization is refused.
-  if (mode === "connect") return [v2ConnectAuth({ ...options, role })];
   return [];
 };
 
@@ -245,6 +433,7 @@ type SharedErrors = {
   400: ErrorContent;
   401?: ErrorContent;
   403?: ErrorContent;
+  429?: ErrorContent;
   422: ErrorContent;
   500: ErrorContent;
 };
@@ -256,8 +445,27 @@ const sharedErrors = (mode: V2Auth): SharedErrors => ({
   ...(mode === "none"
     ? {}
     : {
-        401: errorJson("Not signed in."),
-        403: errorJson("Not allowed."),
+        401: errorJson(
+          mode === "agentSession" || mode === "agentSessionOrUser"
+            ? "Not signed in. An agent session's own token that is right but does not work is told why: session_over when the session ended or ran out (start a new one), session_paused when what started it cannot use its vault now (it works again by itself when it can: do not start a new one)."
+            : "Not signed in.",
+        ),
+        // A session's own token is right or it is not: such a route gives
+        // no 403 of its own, so none is declared for it.
+        // Every such route but a session's own checks an auth key that is
+        // sent to it, so each can refuse an address that failed too often.
+        ...(mode === "agentSession"
+          ? {}
+          : {
+              403: errorJson(
+                mode === "identity" || mode === "userOrIdentity"
+                  ? "Not allowed. An auth key that is right but whose identity is paused is told so: the first detail's issue is identity_paused."
+                  : "Not allowed.",
+              ),
+              429: errorJson(
+                "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this.",
+              ),
+            }),
       }),
 });
 
@@ -270,7 +478,7 @@ const idempotencyParameter = (mode: IdempotencyMode) => ({
   description:
     mode === "accept"
       ? "Optional. 1 to 255 visible characters. A retry with the same key, path and body returns the first answer (with Idempotent-Replayed: true) for 24 hours. The same key with another path or body is 422 idempotency_conflict."
-      : "Not accepted on this call. Sending it is 400 bad_request.",
+      : refusalDescription(mode),
 });
 
 type V2RouteInput<P extends string> = Omit<
@@ -280,7 +488,7 @@ type V2RouteInput<P extends string> = Omit<
   path: P;
   /** Required: who may call this route. */
   auth: V2Auth;
-  /** Options for the `user` path (workspace header, keys). `user` only. */
+  /** Options for the `user` path (workspace header, keys). */
   authOptions?: V2AuthOptions;
   /**
    * The least standing a person needs in the organization to call a `user`
@@ -290,14 +498,20 @@ type V2RouteInput<P extends string> = Omit<
   role?: OrgRole;
   /**
    * Creates (`POST`) only. `accept` (the default) takes an optional
-   * `Idempotency-Key`. `refuse` answers 400 when it is sent: for a call
-   * whose answer shows a secret once, which must never be stored. A route
-   * with `auth: "none"` has no principal to scope a key to, so it refuses.
-   * So do `agent`, `connect` and `person`: a stored answer is keyed on the
-   * `user` path's organization and caller. Asking any of them to `accept`
-   * is refused at startup.
+   * `Idempotency-Key`. The two others answer 400 when it is sent, each
+   * with its own reason. `refuse`: the answer shows a secret once, which
+   * must never be stored. `refuse-not-stored`: no secret is shown, and the
+   * answer is still never stored. A route with `auth: "none"` has no
+   * principal to scope a key to, so it refuses, and so does `person`: a
+   * stored answer is keyed on the `user` path's organization and caller.
+   * Both are `refuse-not-stored` unless the route says `refuse`. Asking
+   * any of them to `accept` is refused at startup, and so is a route an
+   * identity may call: a stored answer is keyed on a person. An
+   * `agentSession` route refuses with a reason of its own
+   * (`refuse-own-call`), set here and never by the route: a session's own
+   * calls show no secret and are safe to send again.
    */
-  idempotency?: IdempotencyMode;
+  idempotency?: "accept" | "refuse" | "refuse-not-stored";
 };
 
 /** What `v2Route` gives back: a `createRoute` result with auth applied. */
@@ -319,16 +533,9 @@ export type V2RouteConfig<R extends V2RouteInput<string>> = Omit<
 export const v2Route = <P extends string, R extends V2RouteInput<P>>(
   config: R,
 ): V2RouteConfig<R> => {
-  const mode: unknown = config.auth;
-  if (
-    mode !== "user" &&
-    mode !== "agent" &&
-    mode !== "person" &&
-    mode !== "connect" &&
-    mode !== "none"
-  ) {
+  if (!isV2Auth(config.auth)) {
     throw new Error(
-      `v2Route ${config.method.toUpperCase()} ${config.path}: auth must be "user", "agent", "person", "connect" or "none"`,
+      `v2Route ${config.method.toUpperCase()} ${config.path}: auth must be one of ${V2_AUTH_MODES.map((mode) => `"${mode}"`).join(", ")}`,
     );
   }
   const {
@@ -344,16 +551,17 @@ export const v2Route = <P extends string, R extends V2RouteInput<P>>(
       `v2Route ${config.method.toUpperCase()} ${config.path}: role needs auth "user"`,
     );
   }
-  if (authMode === "person") {
-    // Nothing of an organization applies to a call that has none.
-    if (authOptions !== undefined) {
-      throw new Error(
-        `v2Route ${config.method.toUpperCase()} ${config.path}: authOptions needs auth "user"`,
-      );
-    }
+  // Nothing of an organization's person applies to a call that has none.
+  if (
+    authOptions !== undefined &&
+    (authMode === "person" || authMode === "identity")
+  ) {
+    throw new Error(
+      `v2Route ${config.method.toUpperCase()} ${config.path}: authOptions needs auth "user"`,
+    );
   }
   // Stored answers are keyed on the `user` path's auth context, which the
-  // agent, connect and person paths never set.
+  // agent session and person paths never set.
   if (
     idempotencyOption === "accept" &&
     authMode !== "user" &&
@@ -368,10 +576,12 @@ export const v2Route = <P extends string, R extends V2RouteInput<P>>(
     role ?? DEFAULT_V2_ROLE,
     authOptions,
   );
+  const access = accessFor(authMode, role ?? DEFAULT_V2_ROLE, authOptions);
   if (rest.method !== "post") {
     return marked(
       createRoute({
         ...rest,
+        "x-onecli-access": access,
         security: SECURITY_FOR[authMode],
         middleware,
         responses: { ...sharedErrors(authMode), ...responses },
@@ -379,10 +589,17 @@ export const v2Route = <P extends string, R extends V2RouteInput<P>>(
     );
   }
   const keyMode: IdempotencyMode =
-    authMode === "user" ? (idempotencyOption ?? "accept") : "refuse";
+    authMode === "user"
+      ? (idempotencyOption ?? "accept")
+      : authMode === "agentSession"
+        ? "refuse-own-call"
+        : idempotencyOption === "refuse"
+          ? "refuse"
+          : "refuse-not-stored";
   return marked(
     createRoute({
       ...rest,
+      "x-onecli-access": access,
       parameters: [...(rest.parameters ?? []), idempotencyParameter(keyMode)],
       security: SECURITY_FOR[authMode],
       middleware: [...middleware, idempotency(rest.method, rest.path, keyMode)],

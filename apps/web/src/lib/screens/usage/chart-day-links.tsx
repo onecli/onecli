@@ -41,7 +41,7 @@ export const ChartDayLinks = ({ days, dayHref, inset }: ChartDayLinksProps) => (
         <li key={date} className="flex-1">
           <Link
             href={dayHref(date)}
-            aria-label={`${label}, ${count.toLocaleString()} requests`}
+            aria-label={`${label}, ${count.toLocaleString()} ${count === 1 ? "request" : "requests"}`}
             className="focus-visible:ring-ring block h-full rounded-sm outline-none focus-visible:ring-2"
           />
         </li>

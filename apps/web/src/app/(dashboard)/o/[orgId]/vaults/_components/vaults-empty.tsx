@@ -52,7 +52,7 @@ export const VaultsEmpty = ({
             <span className="text-foreground font-medium break-all">{q}</span>.
           </>
         ) : kind === "none" ? (
-          "You cannot use any vault in this organization yet. Make one to hold the items your agents use."
+          "You cannot use any vault in this organization yet. Make one to hold the services your agents use."
         ) : (
           "This link points to a page of the list that is no longer there."
         )}

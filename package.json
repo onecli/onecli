@@ -36,9 +36,9 @@
   },
   "packageManager": "pnpm@9.0.0",
   "engines": {
-    "node": ">=22"
+    "node": "^22.20.0 || >=24.5.0"
   },
-  "version": "3.0.0",
+  "version": "3.2.0",
   "license": "Apache-2.0",
   "lint-staged": {
     "*.{ts,tsx,js,jsx,md,css,json}": [

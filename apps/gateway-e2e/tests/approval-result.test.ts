@@ -1,7 +1,7 @@
 import { describe, expect } from "vitest";
 
 import { decideApproval, waitForApproval } from "../src/control.js";
-import { compiledGrantStack } from "../src/fixtures.js";
+import { chooseTools } from "../src/fixtures.js";
 import { startForwardProxy } from "../src/forward-proxy.js";
 import { startHeldRequest } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
@@ -55,7 +55,7 @@ const approveOne = async (
   await cx.seed({
     ...WORLD,
     ...(answer.withSecret && {
-      grantAll: true,
+      permitAll: true,
       secrets: [
         { hostPattern: "127.0.0.1", headerName: "x-test-key", value: "k-1" },
       ],
@@ -67,7 +67,7 @@ const approveOne = async (
     {
       method: "POST",
       url: upstream.url("/v1/accounts"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       body: "{}",
     },
     HOLD_MS,
@@ -173,9 +173,11 @@ describe("an approved request's real result", () => {
         await cx.seed({
           withApiKey: true,
           appConnections: [{ provider: "github-app", label: "acme" }],
-          // An unlisted write: "All other writes" holds it for approval.
-          rules: compiledGrantStack("github-app", ["get_repo"], {
+          // An unlisted write: the rule for other writes holds it.
+          ...chooseTools("github-app", {
+            allow: ["get_repo"],
             otherReads: "allow",
+            otherWrites: "ask",
           }),
         });
         const gw = await cx.startGateway({
@@ -190,7 +192,7 @@ describe("an approved request's real result", () => {
           {
             method: "POST",
             url: "http://api.github.com/user/repos",
-            token: cx.ids.agentToken,
+            token: cx.ids.sessionToken,
             headers: { "content-type": "application/json" },
             body: JSON.stringify({ name: "e2e" }),
           },

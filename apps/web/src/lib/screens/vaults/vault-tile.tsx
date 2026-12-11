@@ -1,4 +1,8 @@
-import { Lock } from "lucide-react";
+import {
+  Avatar,
+  AvatarFallback,
+  AvatarImage,
+} from "@onecli/ui/components/avatar";
 import { cn } from "@onecli/ui/lib/utils";
 
 /**
@@ -21,49 +25,55 @@ export const vaultInitials = (name: string): string => {
 
 export interface VaultTileProps extends React.ComponentProps<"span"> {
   name: string;
-  /** The person's own personal vault: a lock on the brand green. Others:
-   *  initials on teal. */
-  personal?: boolean;
-  size?: "sm" | "md" | "lg";
+  /** The vault's image (`logoUrl`), drawn in place of the initials. Null
+   *  or left out: the initials. */
+  logoUrl?: string | null;
+  /** `row`: a list row's tile, as tall as an agent's or a service's. */
+  size?: "sm" | "row" | "md" | "lg";
 }
 
 const SIZES = {
   sm: "size-5 rounded-none text-[10px]",
+  row: "size-8 rounded-none text-xs",
   md: "size-9 rounded-md text-sm",
   lg: "size-12 rounded-lg text-lg",
 } as const;
 
-const LOCK_SIZES = {
-  sm: "size-3",
-  md: "size-4",
-  lg: "size-6",
-} as const;
-
 /**
- * A vault's square. Two looks, and only two: the person's own vault is a
- * lock on the brand green, every shared vault is its initials on teal. The
- * name always stands beside it, so the tile says nothing to a screen reader.
+ * A vault's square. Its image when it has one, else its initials on teal.
+ * The initials also stand in while the image loads, and for good if it
+ * cannot. The name always stands beside it, so the tile says nothing to a
+ * screen reader.
  */
 export const VaultTile = ({
   name,
-  personal = false,
+  logoUrl = null,
   size = "md",
   className,
   ...props
-}: VaultTileProps) => (
-  <span
-    aria-hidden="true"
-    data-kind={personal ? "personal" : "shared"}
-    className={cn(
-      "flex shrink-0 items-center justify-center font-medium",
-      personal
-        ? "bg-brand text-brand-foreground"
-        : "bg-vault-shared text-vault-shared-foreground",
-      SIZES[size],
-      className,
-    )}
-    {...props}
-  >
-    {personal ? <Lock className={LOCK_SIZES[size]} /> : vaultInitials(name)}
-  </span>
-);
+}: VaultTileProps) => {
+  const look = cn(
+    "flex shrink-0 items-center justify-center font-medium select-none",
+    "bg-vault text-vault-foreground",
+    SIZES[size],
+  );
+  const mark = vaultInitials(name);
+  if (!logoUrl) {
+    return (
+      <span aria-hidden="true" className={cn(look, className)} {...props}>
+        {mark}
+      </span>
+    );
+  }
+  return (
+    <Avatar
+      aria-hidden="true"
+      className={cn(SIZES[size], className)}
+      {...props}
+    >
+      {/* Cropped to the square: an image fills its tile. */}
+      <AvatarImage src={logoUrl} alt="" className="object-cover" />
+      <AvatarFallback className={cn(look, "size-full")}>{mark}</AvatarFallback>
+    </Avatar>
+  );
+};

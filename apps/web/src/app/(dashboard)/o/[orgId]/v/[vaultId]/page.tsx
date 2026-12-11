@@ -1,20 +1,13 @@
-import { Suspense } from "react";
 import type { Metadata } from "next";
-import { VaultScreen } from "./_components/vault-screen";
-import { VaultScreenSkeleton } from "./_components/vault-screen-skeleton";
+import { VaultOverviewScreen } from "./_components/vault-overview-screen";
 
-export const metadata: Metadata = { title: "Vault" };
+export const metadata: Metadata = { title: "Overview" };
 
 interface Props {
   params: Promise<{ orgId: string; vaultId: string }>;
 }
 
-export default async function VaultPage({ params }: Props) {
+export default async function VaultOverviewPage({ params }: Props) {
   const { orgId, vaultId } = await params;
-  return (
-    // The screen reads `?tab=` and `?cursor=` in the browser.
-    <Suspense fallback={<VaultScreenSkeleton />}>
-      <VaultScreen orgId={orgId} vaultId={vaultId} />
-    </Suspense>
-  );
+  return <VaultOverviewScreen orgId={orgId} vaultId={vaultId} />;
 }

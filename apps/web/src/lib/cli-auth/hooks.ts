@@ -7,10 +7,12 @@ import {
   confirmIdentity,
 } from "./api";
 
-export const useCliConnectOptions = () =>
+/** The connect screen's organizations, and what the terminal behind `code`
+ *  asked for. */
+export const useCliConnectOptions = (code?: string) =>
   useQuery({
-    queryKey: ["cli-connect-options"],
-    queryFn: getCliConnectOptions,
+    queryKey: ["cli-connect-options", code ?? null],
+    queryFn: () => getCliConnectOptions(code),
   });
 
 /**

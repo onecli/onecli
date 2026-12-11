@@ -25,11 +25,11 @@ describe("old organization URLs", () => {
     ["/org/o1/settings/global-connections/apps/github", "/o/o1/vaults"],
     ["/org/o1/global-connections", "/o/o1/vaults"],
     ["/org/o1/global-connections/apps/github", "/o/o1/vaults"],
-    // People and sign-in moved to their 3.0 Settings pages.
+    // People and sign-in moved to their Settings pages.
     ["/org/o1/team", "/o/o1/settings/members"],
     ["/org/o1/groups", "/o/o1/settings/groups"],
     ["/org/o1/settings/domains", "/o/o1/settings/sign-in"],
-    // Organization rules have their 3.0 page.
+    // Organization rules have their page.
     ["/org/o1/settings/policy", "/o/o1/settings/rules"],
     ["/org/o1/policy", "/o/o1/settings/rules"],
     ["/org/o1/settings/policy?tab=x", "/o/o1/settings/rules?tab=x"],
@@ -39,11 +39,7 @@ describe("old organization URLs", () => {
 
   it("leaves every other modal page open where it is", async () => {
     const rules = await liveRedirects();
-    for (const path of [
-      "/o/o1?settings=",
-      "/o/o1?settings=membersx",
-      "/w/w1?settings=members",
-    ]) {
+    for (const path of ["/o/o1?settings=", "/o/o1?settings=membersx"]) {
       expect(land(rules, path)).toBe(path);
     }
   });
@@ -64,8 +60,6 @@ describe("old organization URLs", () => {
       "/o/o1/settings/api-keys",
       "/org",
       "/organic/o1",
-      "/w/w1",
-      "/w/w1/install",
       "/account",
     ]) {
       expect(land(rules, path)).toBe(path);

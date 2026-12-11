@@ -10,6 +10,7 @@ import { PasswordInput } from "@/components/password-input";
 import { useAuth } from "@/providers/auth-provider";
 import { AuthDivider } from "@/lib/auth/_components/auth-divider";
 import { AuthFormError } from "@/lib/auth/_components/auth-form-error";
+import { AgentAuthLink } from "@/lib/auth/_components/agent-auth-link";
 import { AuthSyncError } from "@/lib/auth/_components/auth-sync-error";
 import { GoogleButton } from "@/lib/auth/_components/google-button";
 import { redirectErrorMessage } from "@/lib/auth/auth-errors";
@@ -33,6 +34,12 @@ export interface OnpremSignupContentProps {
   firstAccount: boolean;
   /** Whether this registration takes over an existing pre-2.0 install. */
   adoptsExistingInstall: boolean;
+  /**
+   * Where this install serves `auth.md`, for an agent that reached the
+   * screen. Absent or null draws no line, and a purposed sign-up never
+   * draws it: it stays single-purpose.
+   */
+  authMdUrl?: string | null;
   /**
    * A sign-up for a purpose the server already resolved (a build with
    * members has one). Each slot is optional: an email the account must use
@@ -63,6 +70,7 @@ export const OnpremSignupContent = ({
   googleConfigured,
   firstAccount,
   adoptsExistingInstall,
+  authMdUrl,
   purpose,
 }: OnpremSignupContentProps) => {
   const { isAuthenticated, signIn, signUpWithPassword } = useAuth();
@@ -160,8 +168,8 @@ export const OnpremSignupContent = ({
     >
       {adoptsExistingInstall && (
         <p className="border-border/60 bg-muted/40 text-muted-foreground mb-5 rounded-lg border px-4 py-3 text-sm">
-          Your existing organization, workspaces, agents and API keys move to
-          this account. There is nothing to migrate by hand.
+          Your existing organization, vaults, services and API keys move to this
+          account. There is nothing to migrate by hand.
         </p>
       )}
 
@@ -253,7 +261,7 @@ export const OnpremSignupContent = ({
           loading={submitting}
           disabled={!canSubmit}
         >
-          {submitting ? "Creating account..." : "Create account"}
+          {submitting ? "Creating account…" : "Create account"}
         </Button>
       </form>
 
@@ -273,6 +281,8 @@ export const OnpremSignupContent = ({
           </a>
         </p>
       )}
+
+      {!purpose && <AgentAuthLink href={authMdUrl} className="mt-2.5" />}
 
       <p className="text-muted-foreground mt-2.5 text-center text-xs">
         By continuing, you acknowledge OneCLI&apos;s{" "}

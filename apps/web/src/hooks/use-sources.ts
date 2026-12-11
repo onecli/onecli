@@ -2,7 +2,6 @@
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { invalidateGatewayCache } from "@/lib/api/cache";
 import {
   pair,
   status,
@@ -57,8 +56,8 @@ export const useSourceStatus = (
 };
 
 /**
- * After a pairing or an unpairing: this vault's reads are asked again, and
- * the gateway drops what it cached for this vault, named by its id.
+ * After a pairing or an unpairing this vault's reads are asked again. The
+ * gateway, which did the write, drops what it cached for the vault itself.
  */
 const useRefreshSources = (vaultId: string) => {
   const queryKeys = useQueryKeys();
@@ -67,7 +66,6 @@ const useRefreshSources = (vaultId: string) => {
     await queryClient.invalidateQueries({
       queryKey: queryKeys.v2.sources.vault(vaultId),
     });
-    await invalidateGatewayCache(vaultId);
   };
 };
 

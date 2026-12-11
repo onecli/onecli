@@ -91,7 +91,7 @@ const KNOWN_REFUSALS: readonly (readonly [string, SourceFailure])[] = [
   ["missing ", "malformed"],
   ["invalid PSK", "malformed"],
   ["invalid fingerprint", "malformed"],
-  ["workspace not found", "not_yours"],
+  ["vault not found", "not_yours"],
 ];
 
 const kindOf = async (resp: Response): Promise<SourceFailure> => {
@@ -112,6 +112,9 @@ const send = async (
   url: string,
   init: { method: "GET" | "POST" | "DELETE"; body?: string },
 ): Promise<Response> => {
+  // The options builder reads an empty vault as none given, and the gateway
+  // would then answer for the person's default vault. Nothing is sent.
+  if (vaultId.trim() === "") throw new Error("No vault to ask about.");
   let resp: Response;
   try {
     const { headers, credentials } = await getGatewayFetchOptions(vaultId);

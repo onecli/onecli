@@ -97,7 +97,7 @@ export const appliesTo = (
         })();
   return others === 0
     ? where
-    : `${where}, for ${counted(others, "named person or agent", "named people or agents")}`;
+    : `${where}, for ${counted(others, "named person or group", "named people or groups")}`;
 };
 
 type Target = OrgRule["targets"][number];
@@ -118,7 +118,7 @@ export const targetText = (target: Target): string => {
         ? `connection: ${target.tools.join(", ")}`
         : "connection: every tool";
     case "secret":
-      return target.secretId ? "one item" : "every item";
+      return target.secretId ? "one service" : "every service";
   }
 };
 
@@ -165,7 +165,7 @@ export const EMPTY_FORM: RuleForm = {
 
 /**
  * Whether the dialog can show and write this rule's target. A rule made
- * elsewhere may hold a shape it does not draw (an item, a connection,
+ * elsewhere may hold a shape it does not draw (a service, a connection,
  * several targets, a method): its target is then shown as text and never
  * sent, so saving keeps it as it is.
  */
@@ -178,7 +178,7 @@ export const targetEditable = (rule: Pick<OrgRule, "targets">): boolean => {
 
 /**
  * Whether the dialog may write this rule's identities. It writes vaults
- * only, so a rule that also names people, groups or an agent keeps all of
+ * only, so a rule that also names people or groups keeps all of
  * them: its "Applies to" is shown, not sent.
  */
 export const appliesEditable = (rule: Pick<OrgRule, "identities">): boolean =>
@@ -247,6 +247,22 @@ const limitFields = (form: RuleForm) =>
     ? { rateLimit: Number(form.limit.trim()), rateLimitWindow: form.window }
     : { rateLimit: null, rateLimitWindow: null };
 
+/**
+ * Whether the form changes the limit `before` holds. An edit sends the
+ * limit only then: the server checks the plan for any limit it is sent, so
+ * renaming a rule on a plan without limits keeps the limit it has.
+ */
+export const limitChanged = (
+  form: RuleForm,
+  before: Pick<OrgRule, "rateLimit" | "rateLimitWindow">,
+): boolean => {
+  const after = limitFields(form);
+  return (
+    after.rateLimit !== before.rateLimit ||
+    after.rateLimitWindow !== before.rateLimitWindow
+  );
+};
+
 const targetOf = (form: RuleForm) =>
   form.requestsTo === "app"
     ? { kind: "app" as const, provider: form.provider, tools: form.tools }
@@ -288,16 +304,20 @@ export const keptLimit = (form: RuleForm): string | null =>
 /**
  * An edit sends name and action, the vaults when the dialog may write
  * them, and the target only when it could draw it. Conditions are never
- * sent, so they stay as they are. Allow sends its limit (or none), Never
- * clears it, and Ask keeps whatever limit the rule has.
+ * sent, so they stay as they are. Allow sends its limit (or none) when it
+ * differs from the rule's, Never clears it, and Ask keeps whatever limit
+ * the rule has.
  */
 export const updateBody = (
   form: RuleForm,
   send: { target: boolean; applies: boolean },
+  before: Pick<OrgRule, "rateLimit" | "rateLimitWindow">,
 ): OrgRuleUpdate => ({
   name: form.name.trim(),
   ...actionFields(form.does),
-  ...(limitShown(form.does) ? limitFields(form) : {}),
+  ...(limitShown(form.does) && limitChanged(form, before)
+    ? limitFields(form)
+    : {}),
   ...(send.applies ? { identities: identitiesOf(form) } : {}),
   ...(send.target ? { targets: [targetOf(form)] } : {}),
 });

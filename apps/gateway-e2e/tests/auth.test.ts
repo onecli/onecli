@@ -5,7 +5,7 @@ import { scenario } from "../src/scenario.js";
 
 describe("proxy authentication", () => {
   scenario(
-    "rejects an unknown agent token on the absolute-form path",
+    "rejects an unknown session token on the absolute-form path",
     async (cx) => {
       const upstream = await cx.upstream();
       await cx.seed();
@@ -13,7 +13,7 @@ describe("proxy authentication", () => {
 
       const res = await throughProxy(gw.origin, {
         url: upstream.url("/v1/models"),
-        token: "aoc_not_a_real_token",
+        token: "tok_not_a_real_token",
       });
 
       expect(res.status).toBe(407);
@@ -24,7 +24,7 @@ describe("proxy authentication", () => {
     },
   );
 
-  scenario("rejects an unknown agent token on CONNECT", async (cx) => {
+  scenario("rejects an unknown session token on CONNECT", async (cx) => {
     const upstream = await cx.upstream();
     await cx.seed();
     const gw = await cx.startGateway();
@@ -32,7 +32,7 @@ describe("proxy authentication", () => {
     // CONNECT resolves separately from the absolute-form path, and the two have
     // drifted before — pin them independently so a future unification is visible.
     const res = await connectThroughProxy(gw.origin, upstream.authority, {
-      token: "aoc_not_a_real_token",
+      token: "tok_not_a_real_token",
     });
 
     expect(res.status).toBe(407);
@@ -66,34 +66,25 @@ describe("proxy authentication", () => {
     // And a TOKENED request still opens — the guard gates anonymity, not
     // agents (the whole hosted path depends on this arm staying open).
     const tokened = await connectThroughProxy(gw.origin, upstream.authority, {
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
     expect(tokened.status).toBe(200);
   });
 
   scenario(
-    "an empty or null-looking token never resolves to an agent that holds no token",
+    "an empty or null-looking token never resolves to a session",
     async (cx) => {
-      // An agent connected the new way has no old token, so its
-      // `access_token` is NULL. Nothing a caller can put in the token slot
-      // may reach it, on either proxy path.
+      // A session is found by its token and by nothing else. Nothing else a
+      // caller can put in the token slot may reach it, on either proxy
+      // path: not an empty value, not its id, not its name.
       const upstream = await cx.upstream();
       await cx.seed();
-      const tokenless = `${cx.ids.agent}-tokenless`;
-      await cx.db.prisma.agent.create({
-        data: {
-          id: tokenless,
-          workspaceId: cx.ids.workspace,
-          name: tokenless,
-          identifier: tokenless,
-        },
-      });
       const gw = await cx.startGateway();
 
-      // The agent from before, in the same vault, still gets through. Asked
+      // The session itself still gets through. Asked
       // first: the 20 refusals below block this address (the throttle).
       const tokened = await connectThroughProxy(gw.origin, upstream.authority, {
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
       expect(tokened.status).toBe(200);
 
@@ -102,8 +93,8 @@ describe("proxy authentication", () => {
       // No token at all, in each shape the gateway parses. The front door
       // refuses these itself, before any lookup.
       const empty = [basic(":"), basic(""), "Basic", "Bearer "];
-      // A token that is not one. These reach the lookup, which finds no
-      // agent: a NULL column matches nothing.
+      // A token that is not one. None has the shape of a session's token,
+      // so none is looked up.
       const guesses = [
         // The older shape: the token in the username slot.
         basic("x:"),
@@ -112,8 +103,10 @@ describe("proxy authentication", () => {
         basic("x:null"),
         basic("x:NULL"),
         basic("x:undefined"),
-        // The agent's own id and name are not a token.
-        basic(`x:${tokenless}`),
+        // The session's own id is not a token. (Its token's id alone is
+        // refused in token-families.test.ts: one more refusal here would
+        // be the twenty-first, which the throttle answers.)
+        basic(`x:${cx.ids.session}`),
       ];
       for (const proxyAuthorization of [...empty, ...guesses]) {
         const connect = await connectThroughProxy(
@@ -131,19 +124,19 @@ describe("proxy authentication", () => {
       expect(upstream.requests()).toHaveLength(0);
 
       // Each guard alone. The gateway logs which one refused: the front
-      // door ("no agent token") or the lookup ("invalid agent token").
+      // door ("no session token") or the lookup ("invalid session token").
       // An empty token that reached the lookup would be counted there, so
       // removing the front door check fails here by itself. The lookup by
-      // itself is pinned in the gateway's tokenless_agent_pg_test.
+      // itself is pinned in the gateway's session_pg_test.
       const count = (needle: string): number =>
         gw.logs().split(needle).length - 1;
       await vi.waitFor(
         () => {
           expect({
-            connectNoToken: count("CONNECT rejected: no agent token"),
-            proxyNoToken: count("HTTP proxy rejected: no agent token"),
-            connectInvalid: count("CONNECT rejected: invalid agent token"),
-            proxyInvalid: count("HTTP proxy rejected: invalid agent token"),
+            connectNoToken: count("CONNECT rejected: no session token"),
+            proxyNoToken: count("HTTP proxy rejected: no session token"),
+            connectInvalid: count("CONNECT rejected: invalid session token"),
+            proxyInvalid: count("HTTP proxy rejected: invalid session token"),
           }).toEqual({
             connectNoToken: empty.length,
             proxyNoToken: empty.length,

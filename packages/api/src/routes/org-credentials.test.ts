@@ -107,6 +107,16 @@ vi.mock("@onecli/db", async () => {
         if (query.join("?").includes("FROM secrets")) {
           return [{ current_version: 0 }];
         }
+        // The close of waiting requests holds the connection's row, so no
+        // ask is between its read and its insert. Asked again after the
+        // commit, when the row is gone.
+        if (
+          query.join("?") ===
+          "SELECT id FROM app_connections WHERE id = ANY(?) AND deleted_at IS NULL ORDER BY id FOR NO KEY UPDATE"
+        ) {
+          store.deleteTransactionEvents.push(`hold:${String(id)}`);
+          return [];
+        }
         expect(store.inTransaction).toBe(true);
         expect(query.join("?")).toBe(
           "SELECT id FROM app_connections WHERE id = ? AND scope = 'organization' AND organization_id = ? FOR UPDATE",
@@ -121,6 +131,25 @@ vi.mock("@onecli/db", async () => {
               row.organizationId === organizationId,
           )
           .map(({ id }) => ({ id }));
+      },
+      // The delete closes the access requests that wait for the connection,
+      // in its transaction, fenced by the organization.
+      accessRequest: {
+        updateMany: async ({
+          where,
+        }: {
+          where: { organizationId: string; appConnectionId: string };
+        }) => {
+          // In the delete's transaction, and once more after its commit:
+          // that transaction is serializable, so it cannot see a request
+          // an ask committed while the delete waited for it.
+          if (!store.inTransaction) {
+            expect(store.deleteTransactionEvents).toContain("commit");
+          }
+          expect(where.organizationId).toBe("org-1");
+          store.deleteTransactionEvents.push(`expire:${where.appConnectionId}`);
+          return { count: 0 };
+        },
       },
       user: {
         findUnique: async () => ({ id: "user-1", email: "admin@example.com" }),
@@ -201,7 +230,7 @@ vi.mock("@onecli/db", async () => {
         },
         update: async () => ({}),
       },
-      itemVersion: {
+      serviceVersion: {
         create: async () => {
           store.versions += 1;
           return {};
@@ -246,7 +275,7 @@ initCrypto({
   decrypt: async (encrypted: string) => encrypted.slice(4),
 });
 initResourceHooks({
-  beforeCreateAgent: async () => {},
+  beforeStartAgentSession: async () => {},
   beforeCreateSecret,
   beforeCreateWorkspace: async () => {},
   workspaceLimit: async () => ({ current: 0, limit: Infinity, plan: "free" }),
@@ -312,8 +341,12 @@ describe("/v1/org/connections (free, org-fenced)", () => {
     expect(store.deleteTransactionEvents).toEqual([
       "begin",
       "lock:conn-1",
+      "hold:conn-1",
+      "expire:conn-1",
       "delete:conn-1",
       "commit",
+      "hold:conn-1",
+      "expire:conn-1",
     ]);
   });
 

@@ -170,7 +170,7 @@ pub fn build_injections(
 /// The host-match patterns a secret of `secret_type` injects its credential on,
 /// given its stored `host_pattern` and `metadata`. Single source of truth shared
 /// by the connect-time injection filter (`secret_injects_on_host`) AND policy
-/// enforcement (`db::find_secret_hosts` → v2 `Target::Secret`), so injection
+/// enforcement ([`find_secret_hosts`] → v2 `Target::Secret`), so injection
 /// coverage ⊆ enforcement coverage BY CONSTRUCTION — the secret analog of the
 /// provider-registry host fix. Every secret covers its own stored `host_pattern`;
 /// only an OAuth-mode `openai` secret (`metadata.authMode == "oauth"`) adds the
@@ -242,7 +242,7 @@ const OPENAI_AUTH_HOST: &str = "auth.openai.com";
 /// Whether a secret's credential is injected on `hostname` — the metadata-aware
 /// pattern match minus the `auth.openai.com` carve-out. The connect-time
 /// injection filter (`connect::resolve_secret_injections`) and the availability
-/// probe (`connect::restricted_secret_kind`) both go through here, so "would
+/// probe (`connect::out_of_session_secret`) both go through here, so "would
 /// inject" and "counts as an available credential" can never disagree.
 #[must_use]
 pub fn secret_injects_on_host(
@@ -273,13 +273,11 @@ pub fn is_llm_provider_type(secret_type: &str) -> bool {
 /// type, preferring a workspace-scoped credential over an organization-scoped
 /// one. Non-LLM secrets pass through untouched.
 ///
-/// Two credentials of the same provider reach one agent whenever the org and
+/// Two credentials of the same provider reach one session whenever the org and
 /// the workspace each hold one: `connect::resolve_secret_injections` fetches
 /// both pools and concatenates them, org first. The intended contract is that
-/// the workspace one wins (`findInjectableSecretOfType` on the API side
-/// promises exactly that to the container config), and while both credentials
-/// write the same header it holds incidentally: the workspace rule runs later
-/// and overwrites.
+/// the workspace one wins, and while both credentials write the same header
+/// it holds incidentally: the workspace rule runs later and overwrites.
 ///
 /// Anthropic breaks that assumption. An API key emits `SetHeader(x-api-key)`
 /// plus `RemoveHeader(authorization)`; an OAuth token emits
@@ -293,11 +291,11 @@ pub fn is_llm_provider_type(secret_type: &str) -> bool {
 ///
 /// Within one scope, two secrets of the same LLM type resolve to the lower
 /// `id`. The pool queries have no `ORDER BY`, so keeping "the first in pool
-/// order" left the choice to Postgres row order, and the API side
-/// (`findInjectableSecretOfType`) could advertise the OTHER key's auth mode to
-/// the container. An Anthropic API-key request then met an OAuth rule that had
-/// no `authorization` header to replace, and went upstream with no credential
-/// at all. Both sides now break the tie on the id, so they always agree.
+/// order" left the choice to Postgres row order, and a caller set up for one
+/// key's auth mode could meet the other's rule. An Anthropic API-key request
+/// then met an OAuth rule that had no `authorization` header to replace, and
+/// went upstream with no credential at all. The tie is broken on the id, so
+/// the choice is the same every time.
 ///
 /// The chosen credential is the only one for its provider: if its value
 /// cannot be resolved, nothing is injected for that provider. The
@@ -573,7 +571,7 @@ mod tests {
     }
 
     // The regression guard for a production bug: an org API key and a workspace
-    // OAuth token both reached one agent. The org rule ran first, set
+    // OAuth token both reached one session. The org rule ran first, set
     // `x-api-key` and removed `authorization`, and the workspace OAuth rule
     // (a ReplaceHeader) then had nothing to replace, so the ORG credential went
     // upstream and "workspace wins" silently became "org wins".
@@ -590,10 +588,7 @@ mod tests {
             1,
             "one credential per provider reaches the wire"
         );
-        assert_eq!(
-            kept[0].id, "ws-key",
-            "workspace beats organization, matching findInjectableSecretOfType"
-        );
+        assert_eq!(kept[0].id, "ws-key", "workspace beats organization");
     }
 
     // Order must not decide the winner: the pools are concatenated org-first

@@ -1,5 +1,19 @@
 # Changelog
 
+## [3.2.0](https://github.com/onecli/onecli/compare/v3.1.0...v3.2.0) (2026-12-10)
+
+
+### Features
+
+* agent sessions and services replace agents and items, identities and post-quantum TLS ([#670](https://github.com/onecli/onecli/issues/670)) ([e459039](https://github.com/onecli/onecli/commit/e459039cccc6ea0615a7778ef51fe8b0d5b1f0ac))
+
+## [3.1.0](https://github.com/onecli/onecli/compare/v3.0.0...v3.1.0) (2026-12-04)
+
+
+### Features
+
+* vault images, auth.md for agents, and request details in Activity ([#663](https://github.com/onecli/onecli/issues/663)) ([f58bfdb](https://github.com/onecli/onecli/commit/f58bfdb0406e877903ff3b46fac963f9ccd05fe8))
+
 ## [3.0.0](https://github.com/onecli/onecli/compare/v2.20.0...v3.0.0) (2026-12-02)
 
 

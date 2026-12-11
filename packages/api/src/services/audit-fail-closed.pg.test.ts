@@ -30,7 +30,7 @@ import { CAN_SEAL } from "../testing/crypto-stand-in.js";
  *
  * Moved actions covered: managing key create and revoke (`/v2/keys`), the
  * onecli login key (cli-auth confirm), policy rule create, update, delete,
- * reorder, default and publish, and grant set and remove (secret). The
+ * reorder, default and publish, and a vault permission set and removed (a key). The
  * join flow has its own proof under `private/services/`. Role changes, directory
  * tokens, member removal and the web org key are private or web code; each
  * has its own unit test.
@@ -50,7 +50,6 @@ const FOREIGN_ORG = `${P}foreign-org`;
 const WS = `${P}ws`;
 const OWNER = `${P}owner`;
 const OUTSIDER = `${P}outsider`;
-const AGENT = `${P}agent`;
 const SECRET = `${P}secret`;
 const email = (id: string) => `${id}@example.com`;
 
@@ -60,7 +59,7 @@ const refused = {
   userId: OWNER,
   userEmail: email(OWNER),
   action: "update" as const,
-  service: "secret" as const,
+  resource: "secret" as const,
   metadata: { probe: "refused" },
 };
 
@@ -68,7 +67,6 @@ const refused = {
 const owned = { ...refused, organizationId: ORG, metadata: { probe: "ok" } };
 
 const orgScope = { organizationId: ORG } as const;
-const grantScope = { workspaceId: WS, organizationId: ORG } as const;
 
 const cleanup = async () => {
   await db.auditLog.deleteMany({ where: { userId: { startsWith: P } } });
@@ -79,7 +77,6 @@ const cleanup = async () => {
   await db.cliAuthSession.deleteMany({ where: { code: { startsWith: P } } });
   await db.managingKey.deleteMany({ where: { userId: { startsWith: P } } });
   await db.secret.deleteMany({ where: { workspaceId: { startsWith: P } } });
-  await db.agent.deleteMany({ where: { workspaceId: { startsWith: P } } });
   await db.accessProfile.deleteMany({
     where: { organizationId: { in: [ORG, FOREIGN_ORG] } },
   });
@@ -167,21 +164,6 @@ beforeAll(async () => {
       createdByUserId: OWNER,
       accessProfile: vaultAccessProfileCreate(ORG),
     },
-  });
-  await db.agent.create({
-    data: {
-      id: AGENT,
-      workspaceId: WS,
-      name: "Agent",
-      identifier: `${P}agent`,
-    },
-  });
-  // On its vault's profile: an agent with no row has no access.
-  const link = await db.accessProfileVault.findFirstOrThrow({
-    where: { vaultId: WS, organizationId: ORG },
-  });
-  await db.agentProfile.create({
-    data: { agentId: AGENT, profileId: link.profileId, organizationId: ORG },
   });
   await db.secret.create({
     data: {
@@ -467,68 +449,89 @@ describe.skipIf(!PROOF_URL)("withAuditTx (real PostgreSQL)", () => {
     expect((await drafts()).map((r) => r.name)).toEqual(["beta"]);
   });
 
-  it("keeps Prisma's five seconds unless a caller passes other limits", async () => {
-    // A grant write takes its vault's lock. Another writer holds it, so
-    // the write waits inside its own transaction for longer than the
-    // default limit.
-    const grants = await import("./grants-service");
-    const { VAULT_POLICY_TX_OPTIONS } = await import("./permission-service");
-    const attached = async () =>
-      (await grants.getAgentGrants(grantScope, AGENT)).secrets.map(
-        (s) => s.secretId,
+  /** The vault's permission for the key, written and removed as the
+   * permission routes do: under the vault's lock, then published. */
+  const permissionWrites = async () => {
+    const perm = await import("./permission-service");
+    const service = { table: "secret" as const, id: SECRET };
+    type Tx = Parameters<Parameters<typeof audit.withAuditTx>[0]>[0];
+    /** The key's level on the vault. null: not set. */
+    const levelOf = async (tx?: Tx) =>
+      perm.servicePermissionsFrom(
+        service,
+        await perm.loadVaultPermissionRules(ORG, WS, tx),
+      ).service;
+    const set = (tx?: Tx) =>
+      perm.withVaultPolicyTx(
+        WS,
+        OWNER,
+        (inner) =>
+          perm.writeServicePermissionsInTx(
+            inner,
+            ORG,
+            WS,
+            service,
+            perm.KEY_DEFAULT,
+            OWNER,
+          ),
+        [],
+        tx,
       );
-    const row = { ...owned, workspaceId: WS };
-    const set = (tx: Parameters<Parameters<typeof audit.withAuditTx>[0]>[0]) =>
-      grants.setSecretGrant(grantScope, AGENT, SECRET, OWNER, tx);
+    const remove = (tx?: Tx) =>
+      perm.withVaultPolicyTx(
+        WS,
+        OWNER,
+        (inner) => perm.deleteServicePermissionsInTx(inner, WS, service),
+        [],
+        tx,
+      );
+    return { perm, levelOf, set, remove };
+  };
 
-    // With no limits passed: rolled back, no grant and no audit row.
+  it("keeps Prisma's five seconds unless a caller passes other limits", async () => {
+    // A permission write takes its vault's lock. Another writer holds it,
+    // so the write waits inside its own transaction for longer than the
+    // default limit.
+    const { perm, levelOf, set, remove } = await permissionWrites();
+    const row = { ...owned, workspaceId: WS };
+
+    // With no limits passed: rolled back, no permission and no audit row.
     const first = await holdVaultLock(db, WS, 7_000);
     await expect(audit.withAuditTx(set, () => row)).rejects.toThrow();
     await first.released;
-    expect(await attached()).toEqual([]);
+    expect(await levelOf()).toBeNull();
     expect(await auditRows()).toEqual([]);
 
-    // With the vault policy limits, as the grant routes and the "Always
-    // allow" click pass them: committed, with its row.
+    // With the vault policy limits, as the permission routes and the
+    // "Always allow" click pass them: committed, with its row.
     const second = await holdVaultLock(db, WS, 7_000);
-    await audit.withAuditTx(set, () => row, VAULT_POLICY_TX_OPTIONS);
+    await audit.withAuditTx(set, () => row, perm.VAULT_POLICY_TX_OPTIONS);
     await second.released;
-    expect(await attached()).toEqual([SECRET]);
+    expect(await levelOf()).toBe("allow");
     expect(await auditRows()).toHaveLength(1);
-    await grants.removeSecretGrant(grantScope, AGENT, SECRET, OWNER);
+    await remove();
   }, 60_000);
 
-  it("grant set and remove roll back (control: withAudit attaches)", async () => {
-    const grants = await import("./grants-service");
-    const attached = async () =>
-      (await grants.getAgentGrants(grantScope, AGENT)).secrets.map(
-        (s) => s.secretId,
-      );
-    await expectRefused(() =>
-      audit.withAuditTx(
-        (tx) => grants.setSecretGrant(grantScope, AGENT, SECRET, OWNER, tx),
-        () => refused,
-      ),
-    );
-    expect(await attached()).toEqual([]);
+  it("a permission set and removed roll back (control: withAudit sets it)", async () => {
+    const { levelOf, set, remove } = await permissionWrites();
+    await expectRefused(() => audit.withAuditTx(set, () => refused));
+    expect(await levelOf()).toBeNull();
     await audit.withAudit(
-      () => grants.setSecretGrant(grantScope, AGENT, SECRET, OWNER),
+      () => set(),
       () => refused,
     );
-    expect(await attached()).toEqual([SECRET]);
-    await expectRefused(() =>
-      audit.withAuditTx(
-        (tx) => grants.removeSecretGrant(grantScope, AGENT, SECRET, OWNER, tx),
-        () => refused,
-      ),
-    );
-    expect(await attached()).toEqual([SECRET]);
+    expect(await levelOf()).toBe("allow");
+    await expectRefused(() => audit.withAuditTx(remove, () => refused));
+    expect(await levelOf()).toBe("allow");
     // The happy path, inside the transaction, reads its own write back.
-    const removed = await audit.withAuditTx(
-      (tx) => grants.removeSecretGrant(grantScope, AGENT, SECRET, OWNER, tx),
+    const after = await audit.withAuditTx(
+      async (tx) => {
+        await remove(tx);
+        return levelOf(tx);
+      },
       () => ({ ...owned, workspaceId: WS }),
     );
-    expect(removed.grants.secrets).toEqual([]);
-    expect(await attached()).toEqual([]);
+    expect(after).toBeNull();
+    expect(await levelOf()).toBeNull();
   });
 });

@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 //
 // Pinned to the real stand-in: a build that has no join links answers not
 // found, whatever the address holds, and resolves no token. The join flow
-// itself is in src/private/team/join-page.onprem.test.tsx.
+// itself is tested with the build that has it.
 
 vi.mock(
   "@private/sharing-server",

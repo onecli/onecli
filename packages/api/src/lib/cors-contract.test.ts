@@ -64,11 +64,15 @@ const selfHostApp = () => {
         "Idempotency-Key",
         "If-Match",
       ],
-      exposeHeaders: ["X-Request-Id", "Idempotent-Replayed"],
+      exposeHeaders: ["X-Request-Id", "Idempotent-Replayed", "Retry-After"],
       credentials: true,
     }),
   );
-  app.get("/v1/agents", (c) => c.json({ agents: [] }));
+  app.get("/v2/vaults", (c) => c.json({ data: [] }));
+  app.get("/v2/held", (c) => {
+    c.header("Retry-After", "42");
+    return c.json({ error: { code: "rate_limited" } }, 429);
+  });
   return app;
 };
 
@@ -84,7 +88,7 @@ const request = async (
     headers["access-control-request-method"] = "GET";
     headers["access-control-request-headers"] = requestHeaders;
   }
-  const res = await selfHostApp().request("http://api.test/v1/agents", {
+  const res = await selfHostApp().request("http://api.test/v2/vaults", {
     method,
     headers,
   });
@@ -275,6 +279,22 @@ describe("/v2 headers through CORS", () => {
     expect(res.exposeHeaders).toContain("X-Request-Id");
     expect(res.exposeHeaders).toContain("Idempotent-Replayed");
   });
+
+  // The dashboard is on another origin than the API on the hosted service.
+  // A browser hands a script only the headers this list names, so without
+  // it every screen that shows a wait falls back to its default.
+  it("an answer with Retry-After names it among the exposed headers", async () => {
+    clearAll();
+    process.env.ONECLI_EXTERNAL_URL = "https://onecli.acme.com";
+    const res = await selfHostApp().request("/v2/held", {
+      headers: { Origin: "https://onecli.acme.com" },
+    });
+    expect(res.status).toBe(429);
+    expect(res.headers.get("retry-after")).toBe("42");
+    expect(res.headers.get("access-control-expose-headers")).toContain(
+      "Retry-After",
+    );
+  });
 });
 
 // The behavioral suite above proves the RULE; these pin that the api-server is
@@ -321,7 +341,7 @@ describe("api-server CORS wiring", () => {
     expect(source).toMatch(/allowHeaders:\s*\[[^\]]*"Idempotency-Key"/);
     expect(source).toMatch(/allowHeaders:\s*\[[^\]]*"If-Match"/);
     expect(source).toMatch(
-      /exposeHeaders:\s*\[\s*"X-Request-Id",\s*"Idempotent-Replayed"\s*\]/,
+      /exposeHeaders:\s*\[\s*"X-Request-Id",\s*"Idempotent-Replayed",\s*"Retry-After",?\s*\]/,
     );
   });
 });

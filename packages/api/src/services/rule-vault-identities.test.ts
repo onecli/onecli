@@ -1,36 +1,32 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
- * Which vaults an organization rule may name. Another person's personal
- * vault answers like an unknown one, so a refusal never tells which id is
- * one. The caller's own personal vault is refused in its own words.
+ * Which vaults an organization rule may name: every vault of the
+ * organization, and no other. The read is fenced by the organization, so
+ * another organization's vault answers like an unknown one.
  */
 
 const links = vi.hoisted(() => ({
-  rows: [] as {
-    vaultId: string;
-    profileId: string;
-    vault: { personalUserId: string | null };
-  }[],
+  rows: [] as { vaultId: string; profileId: string }[],
+  where: undefined as unknown,
 }));
 vi.mock("@onecli/db", () => ({
   db: {
     accessProfileVault: {
-      findMany: vi.fn(async () => links.rows),
+      findMany: vi.fn(async (args: { where: unknown }) => {
+        links.where = args.where;
+        return links.rows;
+      }),
     },
   },
 }));
 
-const {
-  FOREIGN_VAULT_MESSAGE,
-  PERSONAL_VAULT_RULE_MESSAGE,
-  profileIdsOfVaults,
-} = await import("./rule-vault-identities");
+const { FOREIGN_VAULT_MESSAGE, profileIdsOfVaults } =
+  await import("./rule-vault-identities");
 
-const link = (vaultId: string, personalUserId: string | null = null) => ({
+const link = (vaultId: string) => ({
   vaultId,
   profileId: `profile-${vaultId}`,
-  vault: { personalUserId },
 });
 
 const refusal = (promise: Promise<unknown>) =>
@@ -41,38 +37,35 @@ const refusal = (promise: Promise<unknown>) =>
 
 beforeEach(() => {
   links.rows = [];
+  links.where = undefined;
 });
 
 describe("profileIdsOfVaults", () => {
   it("answers each vault's profile, in the order given", async () => {
     links.rows = [link("v2"), link("v1")];
-    expect(await profileIdsOfVaults("org", "me", ["v1", "v2", "v1"])).toEqual([
+    expect(await profileIdsOfVaults("org", ["v1", "v2", "v1"])).toEqual([
       "profile-v1",
       "profile-v2",
     ]);
   });
 
-  it("refuses another person's personal vault exactly as an unknown id", async () => {
-    links.rows = [link("v1"), link("anns", "ann")];
-    const theirs = await refusal(
-      profileIdsOfVaults("org", "me", ["v1", "anns"]),
-    );
+  it("reads the links inside the organization only", async () => {
     links.rows = [link("v1")];
-    const unknown = await refusal(
-      profileIdsOfVaults("org", "me", ["v1", "nope"]),
-    );
-    expect(theirs).toBe(FOREIGN_VAULT_MESSAGE);
-    expect(unknown).toBe(theirs);
+    await profileIdsOfVaults("org", ["v1"]);
+    expect(links.where).toEqual({
+      vaultId: { in: ["v1"] },
+      organizationId: "org",
+    });
   });
 
-  it("refuses the caller's own personal vault, saying why", async () => {
-    links.rows = [link("mine", "me")];
-    expect(await refusal(profileIdsOfVaults("org", "me", ["mine"]))).toBe(
-      PERSONAL_VAULT_RULE_MESSAGE,
+  it("refuses the whole write when one id is no vault of the organization", async () => {
+    links.rows = [link("v1")];
+    expect(await refusal(profileIdsOfVaults("org", ["v1", "nope"]))).toBe(
+      FOREIGN_VAULT_MESSAGE,
     );
   });
 
   it("asks nothing for no vault", async () => {
-    expect(await profileIdsOfVaults("org", "me", [])).toEqual([]);
+    expect(await profileIdsOfVaults("org", [])).toEqual([]);
   });
 });

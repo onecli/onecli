@@ -3,9 +3,13 @@
 //! Handles generation, persistence, and caching of CA and leaf certificates.
 //! The CA signs per-hostname leaf certs on the fly so the gateway can terminate
 //! TLS with clients while forwarding to the real upstream server. Also home to
-//! the one "verify nothing" upstream verifier every lane shares.
+//! the one "verify nothing" upstream verifier every lane shares, and to the
+//! rustls provider they all run on.
 
+mod provider;
 pub mod public;
+
+pub use provider::install_crypto_provider;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -476,21 +480,10 @@ fn der_to_pem(der: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Once;
-
-    static INIT_CRYPTO: Once = Once::new();
-
-    fn ensure_crypto_provider() {
-        INIT_CRYPTO.call_once(|| {
-            rustls::crypto::ring::default_provider()
-                .install_default()
-                .expect("install CryptoProvider");
-        });
-    }
 
     /// Helper: generate a fresh CA for testing (no disk I/O).
     fn test_ca() -> CertificateAuthority {
-        ensure_crypto_provider();
+        install_crypto_provider();
         let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("generate CA key pair");
         let params = CertificateAuthority::build_ca_params();
         let ca_cert = params.self_signed(&ca_key).expect("self-sign CA");

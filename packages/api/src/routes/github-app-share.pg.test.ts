@@ -19,11 +19,8 @@ import { proofDatabaseUrl } from "../testing/pg-proof.js";
  *
  *   1. GET /v1/org/membership answers the caller's real role.
  *   2. Members are refused 403 on every share route, at both mounts.
- *   3. An admin shares an installation with the org: the connection moves up
- *      (same id, no copy), audited. Shared from an agent's page, it is on
- *      for that agent; a foreign agent is refused before anything moves.
- *   4. Another tenant's installation is invisible (404).
- *   5. The old capabilities route is gone.
+ *   3. Another tenant's installation is invisible (404).
+ *   4. The old capabilities route is gone.
  *
  * GitHub's HTTP API is the only stub. Env-gated like the other proof suites.
  */
@@ -44,8 +41,6 @@ const WS_B = `${P}ws-b`;
 const WS_OTHER = `${P}ws-other`;
 const ADMIN = `${P}admin`;
 const MEMBER = `${P}member`;
-const AGENT_1 = `${P}agent-1`;
-const AGENT_2 = `${P}agent-2`;
 const GRANTED = ["acme/api", "acme/web"];
 
 const session = (user: string, workspaceId?: string) => ({
@@ -54,18 +49,6 @@ const session = (user: string, workspaceId?: string) => ({
   ...(workspaceId && { "x-workspace-id": workspaceId }),
   "content-type": "application/json",
 });
-
-/** The agents holding a grant on `connectionId`, read through the real
- * grants route the post-connect dialog reads. */
-const grantedAgents = async (connectionId: string) => {
-  const res = await app.request(`/v1/connections/${connectionId}/grants`, {
-    headers: session(ADMIN, WS_B),
-  });
-  expect(res.status).toBe(200);
-  return ((await res.json()) as { agents: { agentId: string }[] }).agents
-    .map((a) => a.agentId)
-    .sort();
-};
 
 const mockGitHub = () =>
   vi.stubGlobal(
@@ -151,7 +134,6 @@ const cleanup = async () => {
       ],
     },
   });
-  await db.agent.deleteMany({ where: { workspaceId: { in: wss } } });
   await db.auditLog.deleteMany({ where: { userId: { in: [ADMIN, MEMBER] } } });
   await db.workspaceAccess.deleteMany({ where: { workspaceId: { in: wss } } });
   await db.workspace.deleteMany({ where: { id: { in: wss } } });
@@ -252,25 +234,6 @@ describe.skipIf(!PROOF_URL)(
       await db.workspaceAccess.create({
         data: { workspaceId: WS_B, userId: MEMBER, role: "owner" },
       });
-      await db.agent.createMany({
-        data: [AGENT_1, AGENT_2].map((id) => ({
-          id,
-          name: id,
-          identifier: id,
-          workspaceId: WS_B,
-        })),
-      });
-      // Both on WS_B's profile: an agent with no row has no access.
-      const link = await db.accessProfileVault.findFirstOrThrow({
-        where: { vaultId: WS_B, organizationId: ORG },
-      });
-      await db.agentProfile.createMany({
-        data: [AGENT_1, AGENT_2].map((agentId) => ({
-          agentId,
-          profileId: link.profileId,
-          organizationId: ORG,
-        })),
-      });
       mockGitHub();
     });
 
@@ -299,17 +262,7 @@ describe.skipIf(!PROOF_URL)(
       const source = await seedOriginal({ workspaceId: WS_A }, "111");
       const calls: [string, string, RequestInit][] = [
         ["GET", "/v1/apps/github-app/installations", {}],
-        [
-          "POST",
-          "/v1/apps/github-app/connections",
-          { body: JSON.stringify({ sourceConnectionId: source.id }) },
-        ],
         ["GET", "/v1/org/apps/github-app/installations", {}],
-        [
-          "POST",
-          "/v1/org/apps/github-app/connections",
-          { body: JSON.stringify({ sourceConnectionId: source.id }) },
-        ],
       ];
       for (const [method, path, init] of calls) {
         const res = await app.request(path, {
@@ -323,82 +276,6 @@ describe.skipIf(!PROOF_URL)(
         (await db.appConnection.findUniqueOrThrow({ where: { id: source.id } }))
           .scope,
       ).toBe("workspace");
-    });
-
-    it("an admin shares an installation with the org: it moves up, audited, no copy", async () => {
-      const source = await seedOriginal({ workspaceId: WS_A }, "111");
-
-      const list = await app.request("/v1/apps/github-app/installations", {
-        headers: session(ADMIN, WS_B),
-      });
-      expect(list.status).toBe(200);
-      expect(await list.json()).toMatchObject([
-        {
-          sourceConnectionId: source.id,
-          connectedHere: 0,
-          connectedHereIds: [],
-        },
-      ]);
-
-      const shared = await app.request("/v1/apps/github-app/connections", {
-        method: "POST",
-        headers: session(ADMIN, WS_B),
-        body: JSON.stringify({ sourceConnectionId: source.id }),
-      });
-      expect(shared.status).toBe(200);
-      expect(((await shared.json()) as { id: string }).id).toBe(source.id);
-
-      const row = await db.appConnection.findUniqueOrThrow({
-        where: { id: source.id },
-      });
-      expect(row).toMatchObject({
-        scope: "organization",
-        organizationId: ORG,
-        workspaceId: null,
-      });
-      expect(
-        await db.appConnection.count({
-          where: {
-            provider: "github-app",
-            OR: [
-              { organizationId: ORG },
-              { workspaceId: { in: [WS_A, WS_B] } },
-            ],
-          },
-        }),
-      ).toBe(1);
-
-      const audit = await db.auditLog.findFirst({
-        where: { userId: ADMIN, action: "update" },
-        orderBy: { createdAt: "desc" },
-      });
-      expect(audit?.metadata).toEqual({
-        connectionId: source.id,
-        provider: "github-app",
-        change: "promoted_to_organization",
-      });
-      expect(JSON.stringify(audit?.metadata)).not.toMatch(/ghs_|PRIVATE KEY/);
-      // Shared from the Connections page: on for no new agent.
-      expect(await grantedAgents(source.id)).toEqual([]);
-      const again = await app.request("/v1/apps/github-app/connections", {
-        method: "POST",
-        headers: session(ADMIN, WS_B),
-        body: JSON.stringify({ sourceConnectionId: source.id }),
-      });
-      expect(again.status).toBe(409);
-
-      // Shared, it now reaches WS_B: the listing names that connection, which
-      // an agent page in WS_B turns on instead of connecting it again.
-      const after = await app.request("/v1/apps/github-app/installations", {
-        headers: session(ADMIN, WS_B),
-      });
-      expect(await after.json()).toMatchObject([
-        {
-          sourceConnectionId: source.id,
-          connectedHere: 1,
-          connectedHereIds: [source.id],
-        },
-      ]);
     });
 
     it("edit a connection's repositories over HTTP: audited without secrets; members refused", async () => {
@@ -468,31 +345,6 @@ describe.skipIf(!PROOF_URL)(
         },
       );
       expect(crossed.status).toBe(404);
-    });
-
-    it("shared from an agent's page: the share lands, and grants nothing outside the vault", async () => {
-      const source = await seedOriginal({ workspaceId: WS_A }, "111");
-
-      const created = await app.request("/v1/apps/github-app/connections", {
-        method: "POST",
-        headers: session(ADMIN, WS_B),
-        body: JSON.stringify({
-          sourceConnectionId: source.id,
-          agentId: AGENT_1,
-        }),
-      });
-      expect(created.status).toBe(200);
-      const body = (await created.json()) as { id: string };
-
-      const grants = await app.request(`/v1/connections/${body.id}/grants`, {
-        headers: session(ADMIN, WS_B),
-      });
-      const grantBody = (await grants.json()) as {
-        agents: { agentId: string; resources: unknown }[];
-      };
-      // An org-shared connection is in no vault, so the connect grants
-      // nothing. The share itself succeeds (the grant is best-effort).
-      expect(grantBody.agents).toEqual([]);
     });
 
     it("GET is read-only, PATCH requires repositories and POST refresh persists with a safe audit", async () => {
@@ -582,32 +434,6 @@ describe.skipIf(!PROOF_URL)(
           auditsBefore + 1,
         );
       }
-    });
-
-    it("refuses an agent of another workspace before creating anything", async () => {
-      const source = await seedOriginal({ workspaceId: WS_A }, "111");
-      await db.agent.create({
-        data: {
-          id: `${P}agent-ws-a`,
-          name: "Other workspace agent",
-          identifier: `${P}agent-ws-a`,
-          workspaceId: WS_A,
-        },
-      });
-
-      const res = await app.request("/v1/apps/github-app/connections", {
-        method: "POST",
-        headers: session(ADMIN, WS_B),
-        body: JSON.stringify({
-          sourceConnectionId: source.id,
-          agentId: `${P}agent-ws-a`,
-        }),
-      });
-      expect(res.status).toBe(404);
-      expect(
-        (await db.appConnection.findUniqueOrThrow({ where: { id: source.id } }))
-          .scope,
-      ).toBe("workspace");
     });
 
     it("another tenant's installation is invisible, even by id", async () => {

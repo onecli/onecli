@@ -78,7 +78,7 @@ const networkRule = {
   rateLimitWindow: null,
   requireApproval: false,
   conditions: null,
-  identities: [{ type: "agent" as const, id: "agent-1" }],
+  identities: [{ type: "group" as const, id: "group-1" }],
   targets: [
     {
       kind: "network" as const,
@@ -226,7 +226,7 @@ describe("assertAccessLimitValid", () => {
       "allow",
     );
     expect(state.connectionWheres[0]).toEqual({
-      deletedAt: null, // a deleted item is never a valid target
+      deletedAt: null, // a deleted service is never a valid target
       id: { in: ["c1", "c2"] }, // deduped
       workspaceId: "p1", // fenced to the acting workspace
     });

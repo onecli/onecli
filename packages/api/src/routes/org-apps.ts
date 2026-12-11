@@ -1,3 +1,4 @@
+import { noRequestsClosedYet } from "../services/access-request-expiry";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import type { ApiEnv } from "../types";
@@ -30,7 +31,7 @@ import { flushGatewayCache } from "../lib/gateway-invalidate";
 import {
   withAudit,
   AUDIT_ACTIONS,
-  AUDIT_SERVICES,
+  AUDIT_RESOURCES,
   AUDIT_SOURCE,
 } from "../services/audit-service";
 
@@ -160,6 +161,7 @@ export const orgAppRoutes = () => {
       return c.json({ error: "Invalid request body" }, 400);
     }
 
+    const closed = noRequestsClosedYet();
     await withAudit(
       () =>
         upsertAppConfig(
@@ -167,15 +169,20 @@ export const orgAppRoutes = () => {
           provider,
           values,
           appDef.configurable!.fields,
+          closed,
         ),
       () => ({
         organizationId: authCtx.organizationId,
         userId: authCtx.userId,
         userEmail: authCtx.userEmail,
         action: AUDIT_ACTIONS.UPDATE,
-        service: AUDIT_SERVICES.APP_CONFIG,
+        resource: AUDIT_RESOURCES.APP_CONFIG,
         source: AUDIT_SOURCE.API,
-        metadata: { provider, scope: "organization" },
+        metadata: {
+          provider,
+          scope: "organization",
+          closedRequests: closed.count,
+        },
       }),
     );
     return c.json({ success: true }, 201);
@@ -184,17 +191,26 @@ export const orgAppRoutes = () => {
   app.delete("/:provider/config", admin, async (c) => {
     const authCtx = c.get("auth");
     const provider = c.req.param("provider");
+    const closed = noRequestsClosedYet();
     await withAudit(
       () =>
-        deleteAppConfig({ organizationId: authCtx.organizationId }, provider),
+        deleteAppConfig(
+          { organizationId: authCtx.organizationId },
+          provider,
+          closed,
+        ),
       () => ({
         organizationId: authCtx.organizationId,
         userId: authCtx.userId,
         userEmail: authCtx.userEmail,
         action: AUDIT_ACTIONS.DELETE,
-        service: AUDIT_SERVICES.APP_CONFIG,
+        resource: AUDIT_RESOURCES.APP_CONFIG,
         source: AUDIT_SOURCE.API,
-        metadata: { provider, scope: "organization" },
+        metadata: {
+          provider,
+          scope: "organization",
+          closedRequests: closed.count,
+        },
       }),
     );
     return c.body(null, 204);
@@ -212,24 +228,27 @@ export const orgAppRoutes = () => {
       );
     }
 
+    const closed = noRequestsClosedYet();
     await withAudit(
       () =>
         toggleAppConfigEnabled(
           { organizationId: authCtx.organizationId },
           provider,
           parsed.data.enabled,
+          closed,
         ),
       () => ({
         organizationId: authCtx.organizationId,
         userId: authCtx.userId,
         userEmail: authCtx.userEmail,
         action: AUDIT_ACTIONS.UPDATE,
-        service: AUDIT_SERVICES.APP_CONFIG,
+        resource: AUDIT_RESOURCES.APP_CONFIG,
         source: AUDIT_SOURCE.API,
         metadata: {
           provider,
           enabled: parsed.data.enabled,
           scope: "organization",
+          closedRequests: closed.count,
         },
       }),
     );

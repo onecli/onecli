@@ -140,15 +140,24 @@ impl ExternalSourceService {
         Self { providers, pool }
     }
 
-    /// Try each provider in order until one returns a credential.
+    /// Ask the vault's paired password managers for a credential, in order,
+    /// until one answers. Only the providers in `listed` are asked: the ones
+    /// the agent session lists. An empty list asks nobody. The answer comes
+    /// with the name of the manager that gave it, so a caller that keeps
+    /// the credential can drop it when the session stops listing that one.
     pub async fn request_credential(
         &self,
         workspace_id: &str,
         hostname: &str,
-    ) -> Option<ExternalSourceCredential> {
-        for provider in &self.providers {
+        listed: &[String],
+    ) -> Option<(&'static str, ExternalSourceCredential)> {
+        let asked = self
+            .providers
+            .iter()
+            .filter(|p| listed.iter().any(|name| name == p.provider_name()));
+        for provider in asked {
             if let Some(cred) = provider.request_credential(workspace_id, hostname).await {
-                return Some(cred);
+                return Some((provider.provider_name(), cred));
             }
         }
         None
@@ -271,6 +280,84 @@ mod tests {
         assert!(shown.contains("bot"), "{shown}");
         assert!(shown.contains("<redacted>"), "{shown}");
         assert!(!shown.contains("sk-live-secret"), "{shown}");
+    }
+
+    /// A provider that answers every host, and counts how often it is asked.
+    struct Answers {
+        name: &'static str,
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ExternalSourceProvider for Answers {
+        fn provider_name(&self) -> &'static str {
+            self.name
+        }
+        async fn pair(&self, _: &str, _: &serde_json::Value) -> Result<PairResult> {
+            anyhow::bail!("not paired in this test")
+        }
+        async fn request_credential(&self, _: &str, _: &str) -> Option<ExternalSourceCredential> {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(ExternalSourceCredential {
+                username: Some(self.name.to_string()),
+                password: None,
+            })
+        }
+        async fn status(&self, _: &str) -> ProviderStatus {
+            ProviderStatus {
+                connected: true,
+                name: None,
+                status_data: None,
+            }
+        }
+        async fn disconnect(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A password manager is asked only when the session lists it. One the
+    /// session does not list is never called, even though it would answer.
+    #[tokio::test]
+    async fn only_a_listed_password_manager_is_asked() {
+        // Named after no real password manager: the real ones differ in
+        // what they answer by host (1Password answers nothing).
+        let provider = |name| {
+            Arc::new(Answers {
+                name,
+                asked: std::sync::atomic::AtomicUsize::new(0),
+            })
+        };
+        let (first, second) = (provider("first"), provider("second"));
+        // Nothing is read from the pool here: it never connects.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+            .expect("a lazy pool");
+        let service = ExternalSourceService::new(vec![first.clone(), second.clone()], pool);
+        let asked = |p: &Arc<Answers>| p.asked.load(std::sync::atomic::Ordering::SeqCst);
+
+        // Nothing listed: nobody is asked.
+        assert!(service
+            .request_credential("v1", "api.example.com", &[])
+            .await
+            .is_none());
+        assert_eq!((asked(&first), asked(&second)), (0, 0));
+
+        // The second one listed: only it is asked, though the first would
+        // have answered.
+        let (from, cred) = service
+            .request_credential("v1", "api.example.com", &["second".to_string()])
+            .await
+            .expect("the listed one answers");
+        assert_eq!(from, "second");
+        assert_eq!(cred.username.as_deref(), Some("second"));
+        assert_eq!((asked(&first), asked(&second)), (0, 1));
+
+        // A name no provider has asks nobody.
+        assert!(service
+            .request_credential("v1", "api.example.com", &["third".to_string()])
+            .await
+            .is_none());
+        assert_eq!((asked(&first), asked(&second)), (0, 1));
     }
 
     #[test]

@@ -17,7 +17,7 @@ import { proofDatabaseUrl } from "../testing/pg-proof.js";
  * A newly connected app's default permission, on REAL PostgreSQL.
  *
  * Connecting an app in a vault that has an access record writes "everything
- * allowed" for it (the item and every tool of its catalog), in the same
+ * allowed" for it (the service and every tool of its catalog), in the same
  * transaction as the connection row, and publishes the vault. Read back here
  * through the reader the gateway mirrors (`loadVaultPermissionRules`, the
  * newest published generation), never from the draft.
@@ -29,9 +29,10 @@ import { proofDatabaseUrl } from "../testing/pg-proof.js";
  *   - a vault with no access record, and an organization connection, get
  *     the row alone;
  *   - add-only: a reconnect writes nothing and what was set stays;
- *   - no rule names an agent, and every rule is on the vault's record;
+ *   - every rule is on the vault's record, and names no one else;
  *   - the GitHub installation connect, which runs its own transaction;
- *   - the connecting agent's grant, kept, does not rewrite the default.
+ *   - a connect started from an agent session adds the app to the session
+ *     and does not rewrite the default.
  *
  * Env-gated like the other proof suites (POLICY_PROOF_DATABASE_URL).
  */
@@ -53,7 +54,7 @@ const OTHER_ORG = `${P}other-org`;
 const VAULT = `${P}vault`;
 const BARE = `${P}bare`;
 const USER = `${P}user`;
-const AGENT = `${P}agent`;
+const SESSION = `${P}session`;
 
 const CREDS = { access_token: "tok-app-default" };
 // The gateway's door for the api: an address and a secret of 32 characters
@@ -69,8 +70,7 @@ const reset = async () => {
       OR: [{ workspaceId: { in: vaults } }, { organizationId: ORG }],
     },
   });
-  await db.agentProfile.deleteMany({ where: { organizationId: ORG } });
-  await db.agent.deleteMany({ where: { workspaceId: { in: vaults } } });
+  await db.agentSession.deleteMany({ where: { vaultId: { in: vaults } } });
   await db.appConnection.deleteMany({
     where: {
       OR: [{ workspaceId: { in: vaults } }, { organizationId: ORG }],
@@ -131,36 +131,25 @@ const writeToolsOf = (provider: string): string[] =>
     .filter(([, c]) => c === "write")
     .map(([t]) => t);
 
-/** The tools a live rule names for the connection, whatever its level. */
-const namedTools = (
-  rules: Awaited<ReturnType<typeof liveRules>>,
-  connectionId: string,
-): string[] =>
-  rules.flatMap((r) =>
-    r.targets.flatMap((t) =>
-      t.appConnectionId === connectionId ? t.appTools : [],
-    ),
-  );
-
-/** Every level the default writes: the item's and each tool's. */
-const ALL_ALLOW = { item: "allow", read: ["allow"], write: ["allow"] };
+/** Every level the default writes: the service's and each tool's. */
+const ALL_ALLOW = { service: "allow", read: ["allow"], write: ["allow"] };
 
 /**
  * Puts an app in the shape the default had before everything was allowed:
- * reads allowed, the item and each write tool held for approval under its
+ * reads allowed, the service and each write tool held for approval under its
  * own name. The "Always allow" tests below need a held tool to flip.
  */
 const holdWrites = async (connection: { id: string; provider: string }) => {
-  const item = { table: "connection" as const, ...connection };
+  const service = { table: "connection" as const, ...connection };
   await permissions.withVaultPolicyTx(VAULT, USER, async (tx) => {
-    await permissions.deleteItemPermissionsInTx(tx, VAULT, item);
-    await permissions.writeItemPermissionsInTx(
+    await permissions.deleteServicePermissionsInTx(tx, VAULT, service);
+    await permissions.writeServicePermissionsInTx(
       tx,
       ORG,
       VAULT,
-      item,
+      service,
       {
-        item: "ask",
+        service: "ask",
         tools: [...permissions.toolClassesOf(connection.provider)].map(
           ([tool, c]) => ({ tool, level: c === "read" ? "allow" : "ask" }),
         ),
@@ -170,15 +159,29 @@ const holdWrites = async (connection: { id: string; provider: string }) => {
   });
 };
 
-/** What the item reads as, through the reader the gateway mirrors. */
+/** A live agent session on the vault. */
+const startSession = () =>
+  db.agentSession.create({
+    data: {
+      id: SESSION,
+      organizationId: ORG,
+      vaultId: VAULT,
+      name: SESSION,
+      tokenId: "appdefsessn1",
+      secretHash: `${SESSION}-hash`,
+      startedVia: "dashboard",
+    },
+  });
+
+/** What the service reads as, through the reader the gateway mirrors. */
 const read = async (connection: { id: string; provider: string }) =>
-  permissions.itemPermissionsFrom(
+  permissions.servicePermissionsFrom(
     { table: "connection", ...connection },
     await permissions.loadVaultPermissionRules(ORG, VAULT),
   );
 
 const levelsByClass = (p: Awaited<ReturnType<typeof read>>) => ({
-  item: p.item,
+  service: p.service,
   read: [
     ...new Set(p.tools.filter((t) => t.class === "read").map((t) => t.level)),
   ],
@@ -218,7 +221,7 @@ describe.skipIf(!PROOF_URL)(
       ({ db } = await import("@onecli/db"));
       (await import("../edition-defaults")).ensureEditionDefaults();
       // No build hooks in a bare test process: bring an access check, so
-      // "Always allow" can ask who may change an agent's permissions.
+      // "Always allow" can ask who may change a vault's permissions.
       (await import("../providers/access-check")).initAccessCheck(
         (await import("../testing/membership-access-check"))
           .membershipAccessCheck,
@@ -276,7 +279,7 @@ describe.skipIf(!PROOF_URL)(
 
       const rules = await liveRules();
       const classes = [...permissions.toolClassesOf("attio")];
-      // One row per tool, in catalog order, then the item's own row, last:
+      // One row per tool, in catalog order, then the service's own row, last:
       // every one allowed, each tool under its own name.
       expect(rules).toHaveLength(classes.length + 1);
       expect(
@@ -288,7 +291,7 @@ describe.skipIf(!PROOF_URL)(
       const last = rules.at(-1);
       expect(last?.targets[0]?.appTools).toEqual([]);
       expect([last?.action, last?.requireApproval]).toEqual(["allow", false]);
-      // On the vault's record, never on an agent, a person or a group.
+      // On the vault's record, never on a person or a group.
       const { profileId } = await db.accessProfileVault.findFirstOrThrow({
         where: { vaultId: VAULT },
       });
@@ -298,7 +301,6 @@ describe.skipIf(!PROOF_URL)(
         expect(rule.targets[0]?.appConnectionId).toBe(created.id);
         expect(rule.identities).toHaveLength(1);
         expect(rule.identities[0]?.profileId).toBe(profileId);
-        expect(rule.identities[0]?.agentId).toBeNull();
         expect(rule.identities[0]?.userId).toBeNull();
         expect(rule.identities[0]?.groupId).toBeNull();
       }
@@ -361,7 +363,7 @@ describe.skipIf(!PROOF_URL)(
           "attio",
           CREDS,
         );
-        expect((await read(created)).item).toBe("allow");
+        expect((await read(created)).service).toBe("allow");
       },
     );
 
@@ -420,7 +422,7 @@ describe.skipIf(!PROOF_URL)(
       ).toBe(0);
     });
 
-    it("gives an app with no catalog the item's level alone", async () => {
+    it("gives an app with no catalog the service's level alone", async () => {
       expect(permissions.toolClassesOf("appdef-no-catalog").size).toBe(0);
       const created = await connections.createConnection(
         { workspaceId: VAULT },
@@ -434,7 +436,7 @@ describe.skipIf(!PROOF_URL)(
         "allow",
         false,
       ]);
-      expect((await read(created)).item).toBe("allow");
+      expect((await read(created)).service).toBe("allow");
     });
 
     it("is add-only: a reconnect writes nothing, and what was set stays", async () => {
@@ -445,14 +447,14 @@ describe.skipIf(!PROOF_URL)(
       );
       // Someone turns the app off.
       await permissions.withVaultPolicyTx(VAULT, USER, async (tx) => {
-        const item = { table: "connection" as const, ...first };
-        await permissions.deleteItemPermissionsInTx(tx, VAULT, item);
-        await permissions.writeItemPermissionsInTx(
+        const service = { table: "connection" as const, ...first };
+        await permissions.deleteServicePermissionsInTx(tx, VAULT, service);
+        await permissions.writeServicePermissionsInTx(
           tx,
           ORG,
           VAULT,
-          item,
-          { item: "never", tools: [] },
+          service,
+          { service: "never", tools: [] },
           USER,
         );
       });
@@ -465,7 +467,7 @@ describe.skipIf(!PROOF_URL)(
       expect(await generationOf()).toBe(generation);
       expect(await ruleCount(VAULT)).toBe(rows);
       expect(levelsByClass(await read(first))).toEqual({
-        item: "never",
+        service: "never",
         read: ["never"],
         write: ["never"],
       });
@@ -476,8 +478,8 @@ describe.skipIf(!PROOF_URL)(
         "linear",
         CREDS,
       );
-      expect((await read(first)).item).toBe("never");
-      expect((await read(second)).item).toBe("allow");
+      expect((await read(first)).service).toBe("never");
+      expect((await read(second)).service).toBe("allow");
     });
 
     it("writes the largest catalog's default inside the transaction's limit", async () => {
@@ -515,20 +517,20 @@ describe.skipIf(!PROOF_URL)(
         "attio",
         CREDS,
       );
-      const item = { table: "connection" as const, ...created };
+      const service = { table: "connection" as const, ...created };
       await permissions.withVaultPolicyTx(VAULT, USER, async (tx) => {
         await new Promise((resolve) => setTimeout(resolve, 5_500));
-        await permissions.deleteItemPermissionsInTx(tx, VAULT, item);
-        await permissions.writeItemPermissionsInTx(
+        await permissions.deleteServicePermissionsInTx(tx, VAULT, service);
+        await permissions.writeServicePermissionsInTx(
           tx,
           ORG,
           VAULT,
-          item,
-          { item: "never", tools: [] },
+          service,
+          { service: "never", tools: [] },
           USER,
         );
       });
-      expect((await read(created)).item).toBe("never");
+      expect((await read(created)).service).toBe("never");
     }, 20_000);
 
     it("refuses a caller's transaction that did not settle the default first", async () => {
@@ -570,18 +572,18 @@ describe.skipIf(!PROOF_URL)(
       });
 
       it("writes the default with the row in a vault, and nothing on reconnect", async () => {
-        const service = await import("./github-installation-connect-service");
-        const first = await service.connectGitHubInstallation(
+        const connect = await import("./github-installation-connect-service");
+        const first = await connect.connectGitHubInstallation(
           github({ workspaceId: VAULT }),
         );
         if (first.status !== "created") throw new Error(first.status);
-        const item = { id: first.connection.id, provider: "github-app" };
-        expect(levelsByClass(await read(item))).toEqual(ALL_ALLOW);
+        const service = { id: first.connection.id, provider: "github-app" };
+        expect(levelsByClass(await read(service))).toEqual(ALL_ALLOW);
         const generation = await generationOf();
         const rows = await ruleCount(VAULT);
 
         // The same installation again lands on the same row.
-        const again = await service.connectGitHubInstallation(
+        const again = await connect.connectGitHubInstallation(
           github({ workspaceId: VAULT }),
         );
         expect(again.status).toBe("reconnected");
@@ -629,110 +631,18 @@ describe.skipIf(!PROOF_URL)(
       });
     });
 
-    it("the connecting agent's grant, kept, does not rewrite the default", async () => {
-      const { profileId } = await db.accessProfileVault.findFirstOrThrow({
-        where: { vaultId: VAULT },
-      });
-      await db.agent.create({
-        data: {
-          id: AGENT,
-          workspaceId: VAULT,
-          name: AGENT,
-          identifier: AGENT,
-        },
-      });
-      await db.agentProfile.create({
-        data: { agentId: AGENT, profileId, organizationId: ORG },
-      });
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(async () => new Response("{}")),
-      );
-      try {
-        const created = await connections.createConnection(
-          { workspaceId: VAULT },
-          "appdef-no-catalog",
-          CREDS,
-        );
-        const generation = await generationOf();
-        const { grantConnectingAgent } =
-          await import("./agent-connect-grant-service");
-        await grantConnectingAgent(VAULT, created.id, AGENT, USER);
-        // Its old answer for an app with no catalog was full access. The
-        // default is already there, so it adds nothing.
-        expect(await generationOf()).toBe(generation);
-        expect((await read(created)).item).toBe("allow");
-        expect(
-          await db.policyRuleIdentity.count({ where: { agentId: AGENT } }),
-        ).toBe(0);
-      } finally {
-        vi.unstubAllGlobals();
-      }
-    });
-
-    it("the connecting agent's grant leaves every tool's own row", async () => {
-      // The grant's old default names no write tool. Written over the
-      // default it would take those rows away, and with them the name a
-      // card shows once a tool is turned to "ask". Two checks each stop
-      // it: the grant is add-only, and a vault that already has
-      // permissions on the item keeps them.
-      const { profileId } = await db.accessProfileVault.findFirstOrThrow({
-        where: { vaultId: VAULT },
-      });
-      await db.agent.create({
-        data: {
-          id: AGENT,
-          workspaceId: VAULT,
-          name: AGENT,
-          identifier: AGENT,
-        },
-      });
-      await db.agentProfile.create({
-        data: { agentId: AGENT, profileId, organizationId: ORG },
-      });
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(async () => new Response("{}")),
-      );
-      try {
-        const attio = await connections.createConnection(
-          { workspaceId: VAULT },
-          "attio",
-          CREDS,
-        );
-        const before = (await liveRules()).map((r) => r.logicalId);
-        const generation = await generationOf();
-        const { grantConnectingAgent } =
-          await import("./agent-connect-grant-service");
-        await grantConnectingAgent(VAULT, attio.id, AGENT, USER);
-        expect(await generationOf()).toBe(generation);
-        expect((await liveRules()).map((r) => r.logicalId)).toEqual(before);
-        expect(namedTools(await liveRules(), attio.id)).toEqual([
-          ...permissions.toolClassesOf("attio").keys(),
-        ]);
-      } finally {
-        vi.unstubAllGlobals();
-      }
-    });
-
-    it("a person's grant write replaces that app's own rows and no other item's", async () => {
-      // A grant save writes that app's rows anew: the item's level, a row
+    it("a person's permission save replaces that app's own rows and no other service's", async () => {
+      // A save writes that app's rows anew: the service's level, a row
       // for each allowed tool, and a row for each tool the person leaves
       // at "needs approval". Nothing of another app or of a key is
       // touched.
-      const { profileId } = await db.accessProfileVault.findFirstOrThrow({
-        where: { vaultId: VAULT },
-      });
-      await db.agent.create({
+      await db.organizationMember.create({
         data: {
-          id: AGENT,
-          workspaceId: VAULT,
-          name: AGENT,
-          identifier: AGENT,
+          organizationId: ORG,
+          userId: USER,
+          userEmail: `${USER}@x.test`,
+          role: "owner",
         },
-      });
-      await db.agentProfile.create({
-        data: { agentId: AGENT, profileId, organizationId: ORG },
       });
       vi.stubGlobal(
         "fetch",
@@ -759,7 +669,7 @@ describe.skipIf(!PROOF_URL)(
           },
         });
         await permissions.withVaultPolicyTx(VAULT, USER, (tx) =>
-          permissions.writeItemPermissionsInTx(
+          permissions.writeServicePermissionsInTx(
             tx,
             ORG,
             VAULT,
@@ -768,7 +678,7 @@ describe.skipIf(!PROOF_URL)(
             USER,
           ),
         );
-        /** The draft rows of one item, in priority order. The place in
+        /** The draft rows of one service, in priority order. The place in
          * the vault's order and the time of the last write are left out:
          * a publish renumbers the whole draft. */
         const draftOf = async (where: {
@@ -811,15 +721,27 @@ describe.skipIf(!PROOF_URL)(
           .filter((r) => r.targets.some((t) => t.appConnectionId === linear.id))
           .map((r) => r.logicalId);
 
-        const grants = await import("./grants-service");
-        const result = await grants.setConnectionGrant(
-          { workspaceId: VAULT, organizationId: ORG },
-          AGENT,
+        const services = await import("./service-service");
+        const saved = await services.putServicePermissions(
+          {
+            userId: USER,
+            organizationId: ORG,
+            scope: "organization",
+            workspaceId: undefined,
+          },
           attio.id,
-          { access: "custom", allow: [...reads, kept ?? ""], ask: left },
-          USER,
+          {
+            service: "ask",
+            tools: [
+              ...[...reads, kept ?? ""].map((tool) => ({
+                tool,
+                level: "allow" as const,
+              })),
+              ...left.map((tool) => ({ tool, level: "ask" as const })),
+            ],
+          },
         );
-        expect(result.changed).toBe(true);
+        expect(saved.vaultId).toBe(VAULT);
 
         // The other app's rows and the key's row: the same rows, in the
         // same order among themselves, with every field but their place.
@@ -838,7 +760,7 @@ describe.skipIf(!PROOF_URL)(
         ).toEqual(linearLive);
 
         // This app's rows: every one written anew. A row of its own for
-        // each allowed tool, the item's row, and one for each tool left
+        // each allowed tool, the service's row, and one for each tool left
         // at "needs approval".
         const attioAfter = await draftOf({ appConnectionId: attio.id });
         const oldIds = new Set(attioBefore.map((r) => r.id));
@@ -864,36 +786,25 @@ describe.skipIf(!PROOF_URL)(
       } finally {
         vi.unstubAllGlobals();
       }
-      // Three connects and a grant save, each a publish: past the test
+      // Two connects, a key and a save, each a publish: past the test
       // runner's five seconds on a busy machine.
     }, 40_000);
 
     describe("Always allow on the vault's record", () => {
+      /** A session on the vault and a gateway that answers, then the
+       * writer of the click. */
       const onRecord = async () => {
-        const { profileId } = await db.accessProfileVault.findFirstOrThrow({
-          where: { vaultId: VAULT },
-        });
-        await db.agent.create({
-          data: {
-            id: AGENT,
-            workspaceId: VAULT,
-            name: AGENT,
-            identifier: AGENT,
-          },
-        });
-        await db.agentProfile.create({
-          data: { agentId: AGENT, profileId, organizationId: ORG },
-        });
+        await startSession();
         vi.stubGlobal(
           "fetch",
           vi.fn(async () => new Response("{}")),
         );
-        return import("./grants-service");
+        return import("./vault-tool-allow");
       };
       const scope = { workspaceId: VAULT, organizationId: ORG };
 
       it("flips the one tool and keeps every other write tool's own row", async () => {
-        const grants = await onRecord();
+        const toolAllow = await onRecord();
         try {
           const created = await connections.createConnection(
             { workspaceId: VAULT },
@@ -901,9 +812,8 @@ describe.skipIf(!PROOF_URL)(
             CREDS,
           );
           await holdWrites(created);
-          await grants.allowToolsOnProfile(
+          await toolAllow.allowToolsOnVault(
             scope,
-            AGENT,
             created.id,
             ["update_record"],
             USER,
@@ -918,9 +828,8 @@ describe.skipIf(!PROOF_URL)(
           expect(levels.get("update_record")).toBe("allow");
           expect(levels.get("create_record")).toBe("ask");
           // A second click, on another tool, still finds its row.
-          await grants.allowToolsOnProfile(
+          await toolAllow.allowToolsOnVault(
             scope,
-            AGENT,
             created.id,
             ["create_record"],
             USER,
@@ -955,6 +864,19 @@ describe.skipIf(!PROOF_URL)(
             CREDS,
           );
           await holdWrites(created);
+          // The held call's session works and has the app: a call of a
+          // session that is over cannot be answered.
+          await db.agentSession.update({
+            where: { id: SESSION },
+            data: { startedByUserId: USER },
+          });
+          await db.agentSessionAccess.create({
+            data: {
+              organizationId: ORG,
+              sessionId: SESSION,
+              appConnectionId: created.id,
+            },
+          });
           const holder = await db.policyRuleV2.findFirstOrThrow({
             where: {
               workspaceId: VAULT,
@@ -979,11 +901,11 @@ describe.skipIf(!PROOF_URL)(
                         path: "/v2/objects/people/records/4f9c2d1e-8b7a-4c3d-9e2f-1a2b3c4d5e6f",
                         app: "attio",
                         ruleId: holder.logicalId,
-                        grantTool: {
-                          connectionId: created.id,
+                        alwaysAllowTool: {
+                          serviceId: created.id,
                           toolId: "update_record",
                         },
-                        agent: { id: AGENT },
+                        session: { id: SESSION },
                       },
                     ],
                   }),
@@ -1022,8 +944,8 @@ describe.skipIf(!PROOF_URL)(
         }
       }, 40_000);
 
-      it("keeps the offer on an approval-gated tool after a grant save", async () => {
-        const grants = await onRecord();
+      it("keeps the offer on an approval-gated tool after a permission save", async () => {
+        const toolAllow = await onRecord();
         try {
           const created = await connections.createConnection(
             { workspaceId: VAULT },
@@ -1037,28 +959,37 @@ describe.skipIf(!PROOF_URL)(
           const [granted, clicked, ...rest] = writes;
           if (!granted || !clicked) throw new Error("attio has two writes");
           expect(rest.length).toBeGreaterThan(0);
-          const save = () =>
-            grants.setConnectionGrant(
-              scope,
-              AGENT,
-              created.id,
+          // The save: the service needs approval, and every tool has a row
+          // of its own at its level.
+          const service = { table: "connection" as const, ...created };
+          await permissions.withVaultPolicyTx(VAULT, USER, async (tx) => {
+            await permissions.deleteServicePermissionsInTx(tx, VAULT, service);
+            await permissions.writeServicePermissionsInTx(
+              tx,
+              ORG,
+              VAULT,
+              service,
               {
-                access: "custom",
-                allow: [...reads, granted],
-                ask: [clicked, ...rest],
+                service: "ask",
+                tools: [
+                  ...[...reads, granted].map((tool) => ({
+                    tool,
+                    level: "allow" as const,
+                  })),
+                  ...[clicked, ...rest].map((tool) => ({
+                    tool,
+                    level: "ask" as const,
+                  })),
+                ],
               },
               USER,
             );
-          expect((await save()).changed).toBe(true);
+          });
           // The offer: a card names a tool only when a rule that holds it
           // for approval lists it.
           expect(namedAsk(await liveRules(), created.id).sort()).toEqual(
             [clicked, ...rest].sort(),
           );
-          // The same save again writes nothing.
-          const generation = await generationOf();
-          expect((await save()).changed).toBe(false);
-          expect(await generationOf()).toBe(generation);
 
           const rowsOf = async () =>
             (await liveRules()).flatMap((r) =>
@@ -1073,13 +1004,7 @@ describe.skipIf(!PROOF_URL)(
               ),
             );
           const before = await rowsOf();
-          await grants.allowToolsOnProfile(
-            scope,
-            AGENT,
-            created.id,
-            [clicked],
-            USER,
-          );
+          await toolAllow.allowToolsOnVault(scope, created.id, [clicked], USER);
           const after = await rowsOf();
           // One row changed, the clicked tool's, from ask to allow. No
           // tool gained a row and none lost one.
@@ -1104,75 +1029,26 @@ describe.skipIf(!PROOF_URL)(
         }
       }, 40_000);
 
-      it("a grant save that reads the same writes nothing, also where a tool has no row of its own", async () => {
-        // The short form: the item needs approval and no write tool has
-        // a row. The same grant saved again reads the same, so nothing
-        // is written and no row is added.
-        const grants = await onRecord();
-        try {
-          const created = await connections.createConnection(
-            { workspaceId: VAULT },
-            "attio",
-            CREDS,
-          );
-          const writes = writeToolsOf("attio");
-          const reads = [...permissions.toolClassesOf("attio")]
-            .filter(([, c]) => c === "read")
-            .map(([t]) => t);
-          const item = { table: "connection" as const, ...created };
-          await permissions.withVaultPolicyTx(VAULT, USER, async (tx) => {
-            await permissions.deleteItemPermissionsInTx(tx, VAULT, item);
-            await permissions.writeItemPermissionsInTx(
-              tx,
-              ORG,
-              VAULT,
-              item,
-              {
-                item: "ask",
-                tools: reads.map((tool) => ({ tool, level: "allow" })),
-              },
-              USER,
-            );
-          });
-          expect(namedAsk(await liveRules(), created.id)).toEqual([]);
-          const levelsBefore = JSON.stringify(await read(created));
-          const generation = await generationOf();
-          const result = await grants.setConnectionGrant(
-            scope,
-            AGENT,
-            created.id,
-            { access: "custom", allow: reads, ask: writes },
-            USER,
-          );
-          expect(result.changed).toBe(false);
-          expect(await generationOf()).toBe(generation);
-          expect(JSON.stringify(await read(created))).toBe(levelsBefore);
-          expect(namedAsk(await liveRules(), created.id)).toEqual([]);
-        } finally {
-          vi.unstubAllGlobals();
-        }
-      }, 40_000);
-
       it("adds no row for a tool that had none of its own", async () => {
-        // The shape a person's PUT or an old grant leaves: the item needs
+        // The shape a person's PUT can leave: the service needs
         // approval, one write tool is named, the rest only read as "ask".
-        const grants = await onRecord();
+        const toolAllow = await onRecord();
         try {
           const created = await connections.createConnection(
             { workspaceId: VAULT },
             "attio",
             CREDS,
           );
-          const item = { table: "connection" as const, ...created };
+          const service = { table: "connection" as const, ...created };
           await permissions.withVaultPolicyTx(VAULT, USER, async (tx) => {
-            await permissions.deleteItemPermissionsInTx(tx, VAULT, item);
-            await permissions.writeItemPermissionsInTx(
+            await permissions.deleteServicePermissionsInTx(tx, VAULT, service);
+            await permissions.writeServicePermissionsInTx(
               tx,
               ORG,
               VAULT,
-              item,
+              service,
               {
-                item: "ask",
+                service: "ask",
                 tools: [
                   { tool: "update_record", level: "ask" },
                   { tool: "delete_record", level: "ask" },
@@ -1181,9 +1057,8 @@ describe.skipIf(!PROOF_URL)(
               USER,
             );
           });
-          await grants.allowToolsOnProfile(
+          await toolAllow.allowToolsOnVault(
             scope,
-            AGENT,
             created.id,
             ["update_record"],
             USER,

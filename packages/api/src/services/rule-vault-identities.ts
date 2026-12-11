@@ -15,46 +15,23 @@ export const FOREIGN_VAULT_MESSAGE =
   "A referenced identity does not belong to this organization.";
 
 /**
- * Said for the caller's own personal vault. An organization rule never names
- * a personal vault: only its person and their agents use it, so the
- * organization does not pick it out. The organization's rules for every
- * vault still reach it.
- */
-export const PERSONAL_VAULT_RULE_MESSAGE =
-  "An organization rule cannot name a personal vault.";
-
-/**
  * The profile of each vault id, in the order given. Every id must be a
  * vault of this organization: one that is not (unknown, or another
  * organization's) refuses the whole write with the message every other
- * identity reference uses. Another person's personal vault gets that same
- * answer, so the refusal never tells which id is one. The caller's own
- * personal vault is refused in its own words.
+ * identity reference uses.
  */
 export const profileIdsOfVaults = async (
   organizationId: string,
-  callerId: string,
   vaultIds: string[],
 ): Promise<string[]> => {
   const unique = [...new Set(vaultIds)];
   if (unique.length === 0) return [];
   const links = await db.accessProfileVault.findMany({
     where: { vaultId: { in: unique }, organizationId },
-    select: {
-      vaultId: true,
-      profileId: true,
-      vault: { select: { personalUserId: true } },
-    },
+    select: { vaultId: true, profileId: true },
   });
-  const personOf = links.map((l) => l.vault.personalUserId);
-  if (
-    links.length !== unique.length ||
-    personOf.some((person) => person !== null && person !== callerId)
-  ) {
+  if (links.length !== unique.length) {
     throw new ServiceError("UNPROCESSABLE", FOREIGN_VAULT_MESSAGE);
-  }
-  if (personOf.includes(callerId)) {
-    throw new ServiceError("UNPROCESSABLE", PERSONAL_VAULT_RULE_MESSAGE);
   }
   const byVault = new Map(links.map((l) => [l.vaultId, l.profileId]));
   return unique.map((id) => {

@@ -41,8 +41,6 @@ async fn exec(pool: &PgPool, sql: &str, binds: &[&str]) {
 async fn reset(pool: &PgPool, p: &str) {
     let like = format!("{p}%");
     for sql in [
-        // A personal vault's person key is RESTRICT: free the users first.
-        "UPDATE vaults SET personal_user_id = NULL WHERE id LIKE $1",
         "DELETE FROM managing_keys WHERE id LIKE $1",
         "DELETE FROM organization_members WHERE organization_id LIKE $1",
         "DELETE FROM users WHERE id LIKE $1",
@@ -188,12 +186,12 @@ async fn stored_hash(pool: &PgPool, id: &str) -> String {
     hash
 }
 
-/// An agent's credential, a connect token and a managing key are refused on
+/// A session's token and a managing key are refused on
 /// the browser routes BEFORE any lookup. The database here holds a row for
 /// each that a lookup by hash WOULD find: an old key's row with the very
 /// token's hash. So the refusal does not come from a missing row.
 #[tokio::test]
-async fn key_pg_refuses_agent_connect_and_managing_families_before_any_lookup() {
+async fn key_pg_refuses_session_and_managing_families_before_any_lookup() {
     let Some(pool) = test_pool().await else {
         return;
     };
@@ -203,8 +201,7 @@ async fn key_pg_refuses_agent_connect_and_managing_families_before_any_lookup() 
     let hasher = CredentialHasher::new(PEPPER, "");
 
     let families = [
-        ("agent", format!("oc_agent_famagentaaaa_{BODY}")),
-        ("connect", format!("oc_connect_famconnectaa_{BODY}")),
+        ("session", format!("oc_agent_famsessionaa_{BODY}")),
         ("key", format!("oc_key_famkeyaaaaaa_{BODY}")),
     ];
     for (name, token) in &families {
@@ -632,13 +629,8 @@ async fn refused_with_no_query(prefix: &str) {
 }
 
 #[tokio::test]
-async fn key_pg_an_agent_credential_is_refused_with_no_query() {
+async fn key_pg_a_session_token_is_refused_with_no_query() {
     refused_with_no_query("oc_agent_").await;
-}
-
-#[tokio::test]
-async fn key_pg_a_connect_token_is_refused_with_no_query() {
-    refused_with_no_query("oc_connect_").await;
 }
 
 #[tokio::test]
@@ -715,100 +707,6 @@ async fn key_pg_a_token_with_no_hashed_row_is_refused() {
             Ok(None)
         ));
     }
-
-    reset(&pool, p).await;
-}
-
-/// A personal vault (`vaults.personal_user_id`) is its person's alone.
-/// An old organization key acts as its person, so with `X-Workspace-Id` it
-/// reaches that person's own personal vault and any vault that is no one's,
-/// and never another person's: the same one refusal as an unknown key. The
-/// liveness gate and the header-less pick answer the same way.
-#[tokio::test]
-async fn key_pg_an_org_key_never_reaches_another_persons_personal_vault() {
-    let Some(pool) = test_pool().await else {
-        return;
-    };
-    let p = "gwkey-pv-";
-    reset(&pool, p).await;
-    let (org, shared, user) = world(&pool, p).await;
-    // A second owner of the same organization, with their own personal vault.
-    let other = format!("{p}other");
-    exec(
-        &pool,
-        "INSERT INTO users (id, email, external_auth_id, updated_at)
-         VALUES ($1, $1 || '@example.test', $1, now())",
-        &[&other],
-    )
-    .await;
-    member(&pool, &org, &other).await;
-    let (mine, theirs) = (format!("{p}v-mine"), format!("{p}v-theirs"));
-    for (vault, person) in [(&mine, &user), (&theirs, &other)] {
-        exec(
-            &pool,
-            "INSERT INTO vaults (id, name, organization_id, personal_user_id, updated_at)
-             VALUES ($1, 'Personal', $2, $3, now())",
-            &[vault, &org, person],
-        )
-        .await;
-    }
-    let key = old_org_key("pvorg");
-    hashed_key(
-        &pool,
-        &format!("{p}org-key"),
-        &key,
-        PEPPER,
-        &org,
-        &user,
-        "migrated",
-        None,
-    )
-    .await;
-    let hasher = CredentialHasher::new(PEPPER, "");
-
-    // The key's person's own personal vault, and a vault that is no one's.
-    for vault in [&mine, &shared] {
-        let auth = ok(&pool, &hasher, &with_workspace(bearer(&key), vault)).await;
-        assert_eq!(auth.workspace_id.as_deref(), Some(vault.as_str()));
-    }
-    // Another person's: refused, though the key's person owns the
-    // organization and the vault is in it.
-    assert!(db::verify_workspace_in_org(&pool, &theirs, &org)
-        .await
-        .unwrap());
-    assert!(refused(&pool, &hasher, &with_workspace(bearer(&key), &theirs)).await);
-
-    // The liveness gate itself: each person reaches their own and the
-    // vault that is no one's, never the other's.
-    for (person, own, foreign) in [(&user, &mine, &theirs), (&other, &theirs, &mine)] {
-        assert!(db::user_can_access_workspace(&pool, person, own)
-            .await
-            .unwrap());
-        assert!(db::user_can_access_workspace(&pool, person, &shared)
-            .await
-            .unwrap());
-        assert!(!db::user_can_access_workspace(&pool, person, foreign)
-            .await
-            .unwrap());
-    }
-    // The internal routes ask the same gate.
-    assert!(!person_may_use_workspace(&pool, &user, &theirs)
-        .await
-        .unwrap());
-
-    // The header-less pick never lands on another person's personal vault,
-    // even when it is the organization's oldest.
-    exec(
-        &pool,
-        "UPDATE vaults SET created_at = now() - interval '1 day' WHERE id = $1",
-        &[&theirs],
-    )
-    .await;
-    let picked = db::find_default_workspace_id_by_user(&pool, &user)
-        .await
-        .unwrap()
-        .expect("a pick");
-    assert_ne!(picked, theirs);
 
     reset(&pool, p).await;
 }

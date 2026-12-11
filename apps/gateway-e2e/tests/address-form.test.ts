@@ -2,7 +2,7 @@ import { readFileSync, rmSync } from "node:fs";
 import { Agent, request } from "undici";
 import { afterAll, beforeAll, describe, expect } from "vitest";
 
-import { PEPPER, agentCredential } from "../src/agent-credential.js";
+import { PEPPER } from "../src/session.js";
 import { e2eConfig } from "../src/env.js";
 import { freePort } from "../src/ports.js";
 import { plainProxyGet, rawExchange } from "../src/proxy-protocol.js";
@@ -11,7 +11,7 @@ import { scenario } from "../src/scenario.js";
 
 /**
  * The address form: `/r/<host>/<path>` on the gateway's own port, with the
- * agent's credential as `Authorization: Bearer oc_agent_…`. The same rules
+ * session's token as `Authorization: Bearer oc_agent_…`. The same rules
  * as the proxy, then the answer's links rewritten and its cookies dropped.
  *
  * The harness upstream records every header it receives, so a credential
@@ -55,17 +55,17 @@ const bearer = (token: string): Record<string, string> => ({
 
 describe("the address form", () => {
   scenario(
-    "injects the item's credential, and the agent's own never reaches the upstream",
+    "injects the service's credential, and the agent's own never reaches the upstream",
     async (cx) => {
       const upstream = await cx.upstreamTls();
       await cx.seed({
-        grantAll: true,
+        permitAll: true,
         secrets: [
           { hostPattern: "127.0.0.1", headerName: "x-test-key", value: SECRET },
         ],
       });
       const gw = await cx.startGateway({ env: PEPPER });
-      const token = await agentCredential(cx);
+      const token = cx.ids.sessionToken;
 
       const res = await call(
         gw.origin,
@@ -94,13 +94,13 @@ describe("the address form", () => {
     async (cx) => {
       const upstream = await cx.upstreamTls();
       await cx.seed({
-        grantAll: true,
+        permitAll: true,
         secrets: [
           { hostPattern: "127.0.0.1", headerName: "x-test-key", value: SECRET },
         ],
       });
       const gw = await cx.startGateway({ env: PEPPER });
-      const token = await agentCredential(cx);
+      const token = cx.ids.sessionToken;
       upstream.respond({
         status: 302,
         headers: {
@@ -130,7 +130,7 @@ describe("the address form", () => {
   );
 
   scenario(
-    "no credential, an old aoc_ token, a proxy credential or a bad one: the same 401",
+    "no credential, a token of an unknown prefix, a proxy credential or a bad one: the same 401",
     async (cx) => {
       const upstream = await cx.upstreamTls();
       await cx.seed();
@@ -139,11 +139,11 @@ describe("the address form", () => {
 
       const answers = await Promise.all([
         call(gw.origin, path),
-        call(gw.origin, path, bearer(`aoc_${cx.ids.nonce}`)),
+        call(gw.origin, path, bearer(`tok_${cx.ids.nonce}`)),
         call(gw.origin, path, bearer("oc_agent_nosuchid_00000000000000000000")),
         call(gw.origin, path, bearer("oc_key_somebody_0000000000000000")),
         call(gw.origin, path, {
-          "proxy-authorization": `Basic ${Buffer.from(`x:${cx.ids.agentToken}`).toString("base64")}`,
+          "proxy-authorization": `Basic ${Buffer.from(`x:${cx.ids.sessionToken}`).toString("base64")}`,
         }),
       ]);
       const first = answers[0];
@@ -158,12 +158,12 @@ describe("the address form", () => {
   );
 
   scenario(
-    "a host the agent has no item for is refused, and nothing is sent",
+    "a host the agent has no service for is refused, and nothing is sent",
     async (cx) => {
       const upstream = await cx.upstreamTls();
       await cx.seed();
       const gw = await cx.startGateway({ env: PEPPER });
-      const token = await agentCredential(cx);
+      const token = cx.ids.sessionToken;
 
       const res = await call(
         gw.origin,
@@ -172,7 +172,7 @@ describe("the address form", () => {
       );
       expect(res.status).toBe(403);
       expect(res.header("x-onecli-decision")).toBe("no_credential");
-      expect(res.body).toContain("credential_not_found");
+      expect(res.body).toContain("no_service");
       expect(upstream.requests()).toHaveLength(0);
     },
   );
@@ -183,7 +183,7 @@ describe("the address form", () => {
       const upstream = await cx.upstreamTls();
       await cx.seed();
       const gw = await cx.startGateway({ env: PEPPER });
-      const token = await agentCredential(cx);
+      const token = cx.ids.sessionToken;
 
       for (const path of [
         "/r/",
@@ -206,7 +206,7 @@ describe("the address form", () => {
     async (cx) => {
       const upstream = await cx.upstreamTls();
       await cx.seed({
-        grantAll: true,
+        permitAll: true,
         secrets: [
           { hostPattern: "127.0.0.1", headerName: "x-test-key", value: SECRET },
           { hostPattern: "localhost", headerName: "x-test-key", value: SECRET },
@@ -215,7 +215,7 @@ describe("the address form", () => {
       const gw = await cx.startGateway({
         env: { ...PEPPER, GATEWAY_ALLOW_PRIVATE_DESTINATIONS: "" },
       });
-      const token = await agentCredential(cx);
+      const token = cx.ids.sessionToken;
 
       for (const host of [
         `127.0.0.1:${String(upstream.port)}`,
@@ -251,13 +251,13 @@ describe("the address form and the plain port", () => {
     async (cx) => {
       const upstream = await cx.upstreamTls();
       await cx.seed({
-        grantAll: true,
+        permitAll: true,
         secrets: [
           { hostPattern: "127.0.0.1", headerName: "x-test-key", value: SECRET },
         ],
       });
       const gw = await cx.startGateway({ env: { ...PEPPER, ...tlsEnv(pair) } });
-      const token = await agentCredential(cx);
+      const token = cx.ids.sessionToken;
       const path = `/r/${upstream.authority}/v1/models`;
 
       // Plain: the credential already crossed in clear; it is refused.
@@ -307,7 +307,7 @@ describe("the forwarded port", () => {
     async (cx) => {
       const upstream = await cx.upstreamTls();
       await cx.seed({
-        grantAll: true,
+        permitAll: true,
         secrets: [
           { hostPattern: "127.0.0.1", headerName: "x-test-key", value: SECRET },
         ],
@@ -320,7 +320,7 @@ describe("the forwarded port", () => {
           GATEWAY_FORWARDED_PORT: String(fwd),
         },
       });
-      const token = await agentCredential(cx);
+      const token = cx.ids.sessionToken;
       const path = `/r/${upstream.authority}/v1/models`;
       const balancer = {
         ...bearer(token),

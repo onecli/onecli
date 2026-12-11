@@ -27,8 +27,9 @@ export interface ListPagerProps {
   /** The first page, offered when the page before is not known. */
   firstHref: string | null;
   nextHref: string | null;
-  /** The person asked for the next page: remember where it starts. */
-  onNext: () => void;
+  /** The person asked for the next page: for a list that remembers where
+   *  each page starts. */
+  onNext?: () => void;
 }
 
 /**

@@ -1,30 +1,34 @@
 import { db } from "@onecli/db";
-import { getItemLinkHooks } from "../../providers/hooks/item-link-hooks";
+import { getServiceLinkHooks } from "../../providers/hooks/service-link-hooks";
 
 /**
- * What an agent on its vault's profile may draw on, as the gateway loads
+ * What a session of a vault may draw on, as the gateway loads
  * it (`db::within_vault`): the vault's own secrets and
- * connections, and the organization's items shared with the vault. Every
+ * connections, and the organization's services shared with the vault. Every
  * reflection reads its vault-only pool from here, so they all keep the
  * same rows the gateway keeps.
  */
 
-/** The organization items shared with one vault, by table. */
-export interface SharedItems {
+/** The organization services shared with one vault, by table. */
+export interface SharedServices {
   secretIds: string[];
   connectionIds: string[];
 }
 
-/** The organization's items this vault may use, as the build's item link
+/** The organization's services this vault may use, as the build's service link
  * hook answers. A build without the hook shares none. */
-export const sharedWithVault = async (
+const sharedWithVault = async (
   organizationId: string,
   vaultId: string,
-): Promise<SharedItems> => {
-  const hooks = getItemLinkHooks();
+): Promise<SharedServices> => {
+  const hooks = getServiceLinkHooks();
   const [secretIds, connectionIds] = await Promise.all([
-    hooks.linkedItemIds(db, { organizationId, vaultId, table: "secret" }),
-    hooks.linkedItemIds(db, { organizationId, vaultId, table: "connection" }),
+    hooks.linkedServiceIds(db, { organizationId, vaultId, table: "secret" }),
+    hooks.linkedServiceIds(db, {
+      organizationId,
+      vaultId,
+      table: "connection",
+    }),
   ]);
   return { secretIds, connectionIds };
 };
@@ -34,9 +38,9 @@ export interface VaultPool {
   secretIds: Set<string>;
   /** The vault's own connections and the organization's shared with it. */
   connectionIds: Set<string>;
-  /** Only the organization's items shared with the vault: what an
+  /** Only the organization's services shared with the vault: what an
    * organization-level rule may still reach. */
-  shared: SharedItems;
+  shared: SharedServices;
 }
 
 /**
@@ -70,7 +74,7 @@ export const loadVaultPool = async (
   };
 };
 
-/** No vault: nothing to draw on. The agent-less baseline uses it. */
+/** No vault: nothing to draw on. The baseline with no session uses it. */
 export const EMPTY_VAULT_POOL: VaultPool = {
   secretIds: new Set(),
   connectionIds: new Set(),

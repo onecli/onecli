@@ -6,7 +6,7 @@ import { AccountProfileSections } from "@/lib/account/_components/account-profil
 export const SHOWS_PASSWORD = showsPasswordSignIn();
 
 /**
- * `/account`: the person's own account on the 3.0 screens. A plain header
+ * `/account`: the person's own account. A plain header
  * (no banner, no mascot) and the cards, grouped like Settings > General:
  * who you are, how you sign in, and the danger zone. Every
  * fact on it comes from `GET /v2/me` in the browser

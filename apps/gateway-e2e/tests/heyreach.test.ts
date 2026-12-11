@@ -26,7 +26,7 @@ describe("heyreach", () => {
     "injects the key as X-API-KEY on the public API only",
     async (cx) => {
       await cx.seed({
-        grantAll: true,
+        permitAll: true,
         appConnections: [
           {
             provider: "heyreach",
@@ -48,7 +48,7 @@ describe("heyreach", () => {
           (
             await throughProxy(gw.origin, {
               url,
-              token: cx.ids.agentToken,
+              token: cx.ids.sessionToken,
               timeoutMs: 30_000,
             })
           ).status;
@@ -96,9 +96,9 @@ describe("heyreach", () => {
           name: "heyreach writes need approval",
           action: "allow" as const,
           requireApproval: true,
-          source: "grant" as const,
+          source: "permission" as const,
           priority: 1,
-          identities: ["agent"] as const,
+          identities: ["vault"] as const,
           targets: [
             {
               kind: "connection" as const,
@@ -155,7 +155,7 @@ describe("heyreach", () => {
         {
           method: "POST",
           url: c.url,
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           headers: { "content-type": "application/json" },
           body: JSON.stringify(c.body),
         },

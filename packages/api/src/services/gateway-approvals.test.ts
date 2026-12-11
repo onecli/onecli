@@ -22,6 +22,7 @@ vi.mock("../lib/env", () => ({
 const {
   NO_GATEWAY_DOOR_MESSAGE,
   decideApprovalAtGateway,
+  GatewayRefusedPersonError,
   listPendingApprovalsAtGateway,
   requireGatewayDoor,
 } = await import("./gateway-approvals");
@@ -184,7 +185,15 @@ describe("with a door for the api at the gateway", () => {
     },
   );
 
-  it.each([401, 403, 302, 503])(
+  it("a list answered 403 is the gateway refusing the person, and it is not tried again", async () => {
+    answer(403);
+    await expect(listPendingApprovalsAtGateway(actor())).rejects.toBeInstanceOf(
+      GatewayRefusedPersonError,
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([401, 302, 503])(
     "a list answered %i fails, and it is not tried again",
     async (status) => {
       answer(status);

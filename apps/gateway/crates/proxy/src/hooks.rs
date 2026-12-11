@@ -122,8 +122,8 @@ pub fn record_call(
     };
     meter.record(MeteredCall {
         organization_id,
-        vault_id: proxy_ctx.vault_id.clone(),
-        agent_id: proxy_ctx.agent_id.clone(),
+        vault_id: proxy_ctx.workspace_id.clone(),
+        session_id: proxy_ctx.session_id.clone(),
         request_id: request_id.to_string(),
         plan: rules.plan.clone(),
     });
@@ -135,7 +135,16 @@ pub fn track_and_wrap(
     stream: impl futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
 ) -> BodyStream {
     telemetry::on_request(meta.into_event());
-    Box::pin(stream.map_ok(Frame::data))
+    Box::pin(untracked(stream))
+}
+
+/// The upstream body as the frames the client is sent.
+pub fn untracked(
+    stream: impl futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+) -> impl futures_util::Stream<Item = Result<Frame<Bytes>, context::BodyError>> + Send + 'static {
+    stream
+        .map_ok(Frame::data)
+        .map_err(context::BodyError::Upstream)
 }
 
 // ── Request telemetry ───────────────────────────────────────────────────
@@ -169,7 +178,7 @@ pub fn request_meta(
     latency_ms: u32,
 ) -> Option<RequestMeta> {
     let workspace_id = proxy_ctx.workspace_id.as_deref()?;
-    let agent_id = proxy_ctx.agent_id.as_deref()?;
+    let session_id = proxy_ctx.session_id.as_deref()?;
     let hostname = common::util::strip_port(host);
     let (provider, _) = apps::guidance_provider_for(hostname, path).unwrap_or((hostname, hostname));
     let telemetry_path = path.split('?').next().unwrap_or(path);
@@ -180,9 +189,9 @@ pub fn request_meta(
             .unwrap_or("")
             .to_string(),
         workspace_id: workspace_id.to_string(),
-        agent_id: agent_id.to_string(),
-        agent_name: proxy_ctx
-            .agent_name
+        session_id: session_id.to_string(),
+        session_name: proxy_ctx
+            .session_name
             .as_deref()
             .unwrap_or("unknown")
             .to_string(),
@@ -200,11 +209,7 @@ pub fn request_meta(
         decision: None,
         matched_rule: None,
         statement: None,
-        item_refs: Vec::new(),
-        // No agent credential carries its own id on this path yet, so the
-        // agent id stands in. Never the token.
-        credential_id: Some(agent_id.to_string()),
-        vault_id: proxy_ctx.vault_id.clone(),
+        service_refs: Vec::new(),
         credential_unavailable: false,
     })
 }
@@ -214,7 +219,7 @@ pub fn request_meta(
 /// apps on one host apart: every GitHub App request resolved to `github`, so
 /// the app was invisible in the activity feed. Uncredentialed rows keep the
 /// host's provider. Every caller records a request that was really sent, so
-/// this also flags a granted secret that was skipped
+/// this also flags a selected secret that was skipped
 /// (`ResolvedRules::credential_skipped`).
 pub(crate) fn attribute_to_connection(
     meta: &mut RequestMeta,
@@ -256,7 +261,7 @@ pub(crate) fn emit_block_telemetry(
 
 /// Records a request the gateway answered with its own guidance instead of
 /// an upstream response (`error` is the guidance code in the body, e.g.
-/// `connection_host_mismatch`). Its own decision, `NeedsConnection`, because
+/// `service_host_mismatch`). Its own decision, `NeedsConnection`, because
 /// an un-injected `Allowed` row is never persisted: without it the failure
 /// an agent hit (the Salesforce and Snowflake incidents) was visible only in
 /// server logs, never in the activity feed.
@@ -306,7 +311,7 @@ pub fn record_cleartext_refused(proxy_ctx: &ProxyContext, host: &str, method: &s
     telemetry::on_request(meta.into_event());
 }
 
-/// Records the `connection_host_mismatch` answer to a request that never
+/// Records the `service_host_mismatch` answer to a request that never
 /// reached its upstream (the host did not resolve or refused): the
 /// transport-failure twin of the guidance answers in `forward.rs`, shared by
 /// the CONNECT (MITM) and absolute-form HTTP proxy paths. The Snowflake
@@ -325,11 +330,11 @@ pub fn record_host_mismatch_failure(
         path,
         start,
         hyper::StatusCode::MISDIRECTED_REQUEST,
-        super::response::ERROR_CONNECTION_HOST_MISMATCH,
+        super::response::ERROR_SERVICE_HOST_MISMATCH,
     );
 }
 
-/// Records the `connection_needs_reconnect` answer to a request resolution
+/// Records the `service_needs_reconnect` answer to a request resolution
 /// refused before policy (its connection's provider refused the stored
 /// credential for good), shared by the CONNECT (MITM) and absolute-form HTTP
 /// proxy paths. Without it the request, which used to show as an injected
@@ -348,7 +353,7 @@ pub fn record_needs_reconnect(
         path,
         start,
         hyper::StatusCode::UNAUTHORIZED,
-        super::response::ERROR_CONNECTION_NEEDS_RECONNECT,
+        super::response::ERROR_SERVICE_NEEDS_RECONNECT,
     );
 }
 
@@ -380,15 +385,13 @@ fn record_unforwarded_guidance(
 mod tests {
     use super::*;
 
-    fn agent_ctx() -> ProxyContext {
+    fn session_ctx() -> ProxyContext {
         ProxyContext {
             workspace_id: Some("ws".into()),
             organization_id: Some("org".into()),
-            agent_id: Some("agent".into()),
-            agent_name: None,
-            agent_identifier: None,
-            agent_token: "aoc_test".into(),
-            vault_id: None,
+            session_id: Some("session".into()),
+            session_name: None,
+            session_token: "not-a-onecli-token".into(),
         }
     }
 
@@ -398,12 +401,12 @@ mod tests {
     /// for its emitter to qualify.
     #[test]
     fn request_meta_is_the_shared_row_contract() {
-        let mut anonymous = agent_ctx();
-        anonymous.agent_id = None;
+        let mut anonymous = session_ctx();
+        anonymous.session_id = None;
         assert!(request_meta(&anonymous, "api.github.com", "GET", "/user", 200, 1).is_none());
 
         let meta = request_meta(
-            &agent_ctx(),
+            &session_ctx(),
             "api.github.com:443",
             "GET",
             "/user?access_token=leak",
@@ -414,22 +417,16 @@ mod tests {
         assert_eq!(meta.path, "/user", "the query never reaches the log");
         assert_eq!(meta.host, "api.github.com:443");
         assert_eq!(meta.provider, "github");
-        assert_eq!(meta.agent_name, "unknown");
+        assert_eq!(meta.session_name, "unknown");
         assert_eq!((meta.status, meta.latency_ms), (200, 7));
         assert!(!meta.injected && meta.injection_count == 0);
         assert!(meta.decision.is_none() && meta.existing_log_id.is_none());
-        assert_eq!(meta.vault_id, None, "no profile row, no vault on the row");
-        let mut on_profile = agent_ctx();
-        on_profile.vault_id = Some("ws".into());
-        let meta = request_meta(&on_profile, "api.github.com", "GET", "/user", 200, 1)
-            .expect("authenticated request");
-        assert_eq!(meta.vault_id.as_deref(), Some("ws"));
 
         // A non-injecting alias host is attributed to the provider that owns
         // it; an unknown host to itself (port stripped).
-        let alias = request_meta(&agent_ctx(), "login.salesforce.com", "GET", "/", 401, 0);
+        let alias = request_meta(&session_ctx(), "login.salesforce.com", "GET", "/", 401, 0);
         assert_eq!(alias.expect("row").provider, "salesforce");
-        let unknown = request_meta(&agent_ctx(), "example.com:8443", "GET", "/", 200, 0);
+        let unknown = request_meta(&session_ctx(), "example.com:8443", "GET", "/", 200, 0);
         assert_eq!(unknown.expect("row").provider, "example.com");
     }
 }

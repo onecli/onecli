@@ -4,7 +4,7 @@ import {
   isLlmProvider,
   LLM_PROVIDERS,
   type LlmProvider,
-} from "@/lib/screens/add-item/add-item-words";
+} from "@/lib/screens/add-service/add-service-words";
 import { dayLabel } from "@/lib/screens/usage/day-series";
 
 const MINUTE_MS = 60_000;
@@ -31,6 +31,15 @@ export const RESULT_WORDS: Record<ActivityResult, string> = {
 export const resultWords = (result: ActivityRow["result"]): string =>
   result === null ? "Not recorded" : RESULT_WORDS[result];
 
+/** A result where the gateway stepped in: blocked, held or rate limited. */
+export type SteppedInResult = Exclude<ActivityResult, "allowed">;
+
+/** Whether the gateway did more than pass the request. An allowed row, and
+ *  an older row with no result, did not. */
+export const steppedIn = (
+  result: ActivityRow["result"],
+): result is SteppedInResult => result !== null && result !== "allowed";
+
 /** The request, without its query string: "GET api.github.com/user". */
 export const requestWords = ({
   method,
@@ -42,16 +51,16 @@ export const requestWords = ({
 /** How many characters of an id stand in for a name that is not known. */
 const SHORT_ID_LENGTH = 8;
 
-/** An id's short form, for a vault, agent or item whose name is not known. */
+/** An id's short form, for a vault, agent or service whose name is not known. */
 export const shortId = (id: string): string =>
   id.length > SHORT_ID_LENGTH ? `${id.slice(0, SHORT_ID_LENGTH)}…` : id;
 
 /** The agent's name, or its short id when the agent was removed since. */
-export const agentWords = ({
-  agentName,
-  agentId,
-}: Pick<ActivityRow, "agentName" | "agentId">): string =>
-  agentName ?? `Removed agent ${shortId(agentId)}`;
+export const sessionWords = ({
+  sessionName,
+  sessionId,
+}: Pick<ActivityRow, "sessionName" | "sessionId">): string =>
+  sessionName ?? `Removed session ${shortId(sessionId)}`;
 
 export interface ProviderWords {
   name: string;
@@ -60,7 +69,7 @@ export interface ProviderWords {
 }
 
 /** The LLM providers' own domains, for a request the gateway names by
- *  host. Their names and marks are the Add item dialog's. */
+ *  host. Their names and marks are the Add service dialog's. */
 const LLM_DOMAINS: Record<string, LlmProvider> = {
   "anthropic.com": "anthropic",
   "openai.com": "openai",
@@ -165,3 +174,13 @@ export const rangeLabel = (from: string | null, to: string | null): string => {
   const last = dayLabel(to.slice(0, 10));
   return first === last ? first : `${first} to ${last}`;
 };
+
+/** "1 request waiting on you", "3 requests waiting on you". */
+export const waitingTitle = (count: number): string =>
+  `${count} ${count === 1 ? "request" : "requests"} waiting on you`;
+
+/** "Always allow Send message", or the plain words when the tool has no
+ *  name to give (the service's permissions could not be read, or do not
+ *  list it). */
+export const alwaysAllowLabel = (toolName: string | undefined): string =>
+  toolName ? `Always allow ${toolName}` : "Always allow this tool";

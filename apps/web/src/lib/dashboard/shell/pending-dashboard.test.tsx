@@ -5,7 +5,7 @@ import { cleanup, render } from "@testing-library/react";
 /**
  * The dashboard's waiting screen takes the shape of the URL being opened,
  * so a first load fills in where the page will be: the landing's picture on
- * an address that only forwards, the 3.0 shell under `/o`, the generic
+ * an address that only forwards, the shell under `/o`, the generic
  * shell elsewhere. Never the old centred spinner or "Loading..." text.
  */
 
@@ -37,16 +37,11 @@ describe("PendingDashboard", () => {
     expect(page.querySelector(".max-w-6xl [aria-busy]")).not.toBeNull();
   });
 
-  // An old address forwards to a page nobody can name yet (a Settings
-  // modal page, or a vault the `/v2` lookup has not found yet): the
-  // landing's picture, not the old org scope or a guessed page of blocks.
-  it("draws the landing skeleton on an old address that only forwards", () => {
-    for (const path of [
-      "/org",
-      "/w/ws1",
-      "/w/ws1/connections/llms",
-      "/w/ws1/agents/ag1/connections",
-    ]) {
+  // An address that only forwards leads to a page nobody can name yet (a
+  // vault the `/v2` lookup has not found yet): the landing's picture, not
+  // a guessed page of blocks.
+  it("draws the landing skeleton on an address that only forwards", () => {
+    for (const path of ["/org", "/v/v1", "/o/o1/settings"]) {
       const page = view(path);
       expect(page.querySelector("[data-pending-landing]"), path).not.toBeNull();
       expect(page.querySelectorAll("[aria-busy]"), path).toHaveLength(1);
@@ -54,7 +49,7 @@ describe("PendingDashboard", () => {
     }
   });
 
-  it("draws the new shell's frame on a 3.0 screen and the profile, with no old rail", () => {
+  it("draws the new shell's frame on a screen and the profile, with no old rail", () => {
     for (const path of [
       "/o/o1",
       "/o/o1/vaults",
@@ -72,12 +67,7 @@ describe("PendingDashboard", () => {
   });
 
   it("never falls back to a spinner or loading text", () => {
-    for (const path of [
-      "/",
-      "/w/ws1/agents/ag1/connections",
-      "/org/o1",
-      "/o/o1",
-    ]) {
+    for (const path of ["/", "/v/v1", "/org/o1", "/o/o1"]) {
       const page = view(path);
       expect(page.querySelector(".animate-spin")).toBeNull();
       expect(page.textContent).not.toContain("Loading...");

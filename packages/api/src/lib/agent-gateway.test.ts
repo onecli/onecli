@@ -18,7 +18,7 @@ describe("agentGateway", () => {
     });
   });
 
-  // The hosted shape: the gateway refuses an agent credential in plain, so
+  // The hosted shape: the gateway refuses an agent session's token in plain, so
   // the answer must name the TLS listener.
   it("https when ONECLI_AGENT_PROXY_SCHEME says so", () => {
     vi.stubEnv("ONECLI_AGENT_PROXY_ADDRESS", "gateway.example.test:10255");

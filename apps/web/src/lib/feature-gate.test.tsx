@@ -1,142 +1,146 @@
 // @vitest-environment jsdom
-import { describe, expect, it, vi } from "vitest";
-import { render, screen, cleanup } from "@testing-library/react";
-import { BUILD_FEATURE_LABELS } from "@onecli/api/lib/build-feature-labels";
+import { describe, expect, it, vi, afterEach } from "vitest";
+import { act, cleanup, render, screen } from "@testing-library/react";
 
-// ── THE client gate of a build without the private features ──────────────────
+// ── The plan lock every gated control leans on ───────────────────────────────
 //
-// feature-gate is the single choke point every such control leans on
-// (sharing, identity pickers, access limits).
-// Three contracts, each mutation-detectable:
-//   1. entitled:false (the open-source build) locks EXACTLY the feature keys, and
-//      guard() opens the "Available on OneCLI Cloud" dialog (delete
-//      `!instance.entitled` → arm 1 fails);
-//   2. instance null (in flight) locks NOTHING — the documented
-//      never-falsely-gate contract (invert the null check → arm 2 fails);
-//   3. entitled:true (every build that has them) locks nothing.
-// The tier lock is disarmed here (useOrgUsage → null, the self-host state);
-// its hosted behavior belongs to the private suites.
+// Four contracts, each mutation-detectable:
+//   1. outside the provider, nothing locks and guard() lets every click on;
+//   2. inside it, a feature the plan lacks locks, and guard() opens the one
+//      upgrade dialog for that feature and tells the caller to stop;
+//   3. with no plan known (still loading, or a build without plans) nothing
+//      locks: nobody is gated on a guess, and the server stays the judge;
+//   4. a lock says what the build's words say, inside the provider and out.
 
 const state = vi.hoisted(() => ({
-  instance: null as {
-    edition: string;
-    entitled: boolean;
-    version: string;
-  } | null,
-  // What the build adds to the lock table (`@private/plans`).
-  buildLabels: {} as Record<string, string>,
+  plan: null as string | null,
+  /** The features the plan in `state.plan` lacks. */
+  above: [] as string[],
+}));
+// Made-up words: this also runs in the open-source build.
+const WORDS = vi.hoisted(() => ({
+  tab: "tab-word",
+  limitLocked: "limit-locked-word",
+  limitKept: "limit-kept-word",
+  seeOptions: "options-word",
 }));
 
 vi.mock("@private/plans", () => ({
-  get buildFeatureLabels() {
-    return state.buildLabels;
-  },
-  useOrgUsage: () => null,
-  isFeatureAbovePlan: () => false,
-  FeatureUpgradeDialog: () => <div data-testid="upgrade-dialog" />,
-}));
-vi.mock("@/hooks/use-instance", () => ({
-  useInstance: () => state.instance,
-}));
-vi.mock("@/lib/components/available-on-cloud-dialog", () => ({
-  AvailableOnCloudDialog: ({
-    title,
+  useOrgUsage: () => (state.plan === null ? null : { plan: state.plan }),
+  isFeatureAbovePlan: (feature: string, plan: string | null) =>
+    plan !== null && state.above.includes(feature),
+  lockWords: WORDS,
+  FeatureUpgradeDialog: ({
     open,
+    feature,
   }: {
-    title: string;
     open: boolean;
-  }) => (open ? <div data-testid="cloud-dialog">{title}</div> : null),
+    feature: string | null;
+  }) => (open ? <div data-testid="upgrade-dialog">{feature}</div> : null),
 }));
+// The dialog is loaded lazily in the app; a test renders the stand-in at once.
+vi.mock("next/dynamic", async () => {
+  const plans = await import("@private/plans");
+  return { default: () => plans.FeatureUpgradeDialog };
+});
 
 import { FeatureGateProvider, useFeatureGate } from "./feature-gate";
 
-const FEATURES = Object.keys(BUILD_FEATURE_LABELS);
+/** What a gated control sees, and what its click is told. */
+const answers: boolean[] = [];
 
 const Probe = () => {
   const gate = useFeatureGate();
   return (
     <div>
-      {FEATURES.map((f) => (
-        <span key={f} data-testid={`lock-${f}`}>
-          {String(gate.isLocked(f))}
-        </span>
-      ))}
-      <span data-testid="lock-added">{String(gate.isLocked("added"))}</span>
-      <button data-testid="guard-added" onClick={() => gate.guard("added")}>
-        guard added
-      </button>
-      <span data-testid="lock-nonfeature">
-        {String(gate.isLocked("agents"))}
+      <span data-testid="lock-groups">{String(gate.isLocked("groups"))}</span>
+      <span data-testid="lock-limit">
+        {String(gate.isLocked("policy.rate_limit"))}
       </span>
-      <button data-testid="guard" onClick={() => gate.guard("groups")}>
-        guard
+      <button onClick={() => answers.push(gate.guard("groups"))}>groups</button>
+      <button onClick={() => answers.push(gate.guard("policy.rate_limit"))}>
+        limit
       </button>
+      <span data-testid="words">{gate.words.limitLocked}</span>
     </div>
   );
 };
 
-const renderGate = () =>
-  render(
-    <FeatureGateProvider>
-      <Probe />
-    </FeatureGateProvider>,
-  );
+const lock = (feature: string) =>
+  screen.getByTestId(`lock-${feature}`).textContent;
+const click = (name: string) =>
+  act(() => screen.getByRole("button", { name }).click());
 
-describe("feature-gate build lock", () => {
-  it("entitled:false locks exactly the feature keys, and guard opens the cloud dialog", async () => {
-    state.instance = { edition: "onprem", entitled: false, version: "t" };
-    renderGate();
-    for (const f of FEATURES) {
-      expect(screen.getByTestId(`lock-${f}`).textContent, f).toBe("true");
-    }
-    expect(screen.getByTestId("lock-nonfeature").textContent).toBe("false");
+afterEach(() => {
+  cleanup();
+  state.plan = null;
+  state.above = [];
+  answers.length = 0;
+});
 
-    screen.getByTestId("guard").click();
-    expect((await screen.findByTestId("cloud-dialog")).textContent).toBe(
-      BUILD_FEATURE_LABELS.groups,
+describe("the feature gate", () => {
+  it("outside the provider: nothing locks and every click goes on", () => {
+    state.plan = "free";
+    state.above = ["groups"];
+    render(<Probe />);
+    expect(lock("groups")).toBe("false");
+    click("groups");
+    expect(answers).toEqual([false]);
+    expect(screen.queryByTestId("upgrade-dialog")).toBeNull();
+  });
+
+  it("locks what the plan lacks, and only that", () => {
+    state.plan = "free";
+    state.above = ["groups"];
+    render(
+      <FeatureGateProvider>
+        <Probe />
+      </FeatureGateProvider>,
     );
-    cleanup();
+    expect(lock("groups")).toBe("true");
+    expect(lock("limit")).toBe("false");
   });
 
-  it("instance still loading (null) locks NOTHING — never falsely gate", () => {
-    state.instance = null;
-    renderGate();
-    for (const f of FEATURES) {
-      expect(screen.getByTestId(`lock-${f}`).textContent, f).toBe("false");
-    }
-    screen.getByTestId("guard").click();
-    expect(screen.queryByTestId("cloud-dialog")).toBeNull();
-    cleanup();
-  });
-
-  it("locks a build-added key with its label", async () => {
-    state.instance = { edition: "onprem", entitled: false, version: "t" };
-    state.buildLabels = { added: "A feature of this build" };
-    renderGate();
-    expect(screen.getByTestId("lock-added").textContent).toBe("true");
-    screen.getByTestId("guard-added").click();
-    expect((await screen.findByTestId("cloud-dialog")).textContent).toBe(
-      "A feature of this build",
+  it("guard() on a locked feature opens its upgrade dialog and stops the click", () => {
+    state.plan = "free";
+    state.above = ["groups"];
+    render(
+      <FeatureGateProvider>
+        <Probe />
+      </FeatureGateProvider>,
     );
-    cleanup();
-    state.buildLabels = {};
+    expect(screen.queryByTestId("upgrade-dialog")).toBeNull();
+    click("limit");
+    expect(answers).toEqual([false]);
+    expect(screen.queryByTestId("upgrade-dialog")).toBeNull();
+    click("groups");
+    expect(answers).toEqual([false, true]);
+    expect(screen.getByTestId("upgrade-dialog").textContent).toBe("groups");
   });
 
-  it("ignores that key when the build lacks it", () => {
-    state.instance = { edition: "onprem", entitled: false, version: "t" };
-    renderGate();
-    expect(screen.getByTestId("lock-added").textContent).toBe("false");
-    cleanup();
+  it("locks nothing while no plan is known", () => {
+    state.above = ["groups", "policy.rate_limit"];
+    render(
+      <FeatureGateProvider>
+        <Probe />
+      </FeatureGateProvider>,
+    );
+    expect(lock("groups")).toBe("false");
+    expect(lock("limit")).toBe("false");
+    click("groups");
+    expect(answers).toEqual([false]);
+    expect(screen.queryByTestId("upgrade-dialog")).toBeNull();
   });
 
-  it("entitled:true locks nothing", () => {
-    state.instance = { edition: "onprem", entitled: true, version: "t" };
-    renderGate();
-    for (const f of FEATURES) {
-      expect(screen.getByTestId(`lock-${f}`).textContent, f).toBe("false");
-    }
-    screen.getByTestId("guard").click();
-    expect(screen.queryByTestId("cloud-dialog")).toBeNull();
+  it("says the build's lock words, inside the provider and out", () => {
+    render(<Probe />);
+    expect(screen.getByTestId("words").textContent).toBe(WORDS.limitLocked);
     cleanup();
+    render(
+      <FeatureGateProvider>
+        <Probe />
+      </FeatureGateProvider>,
+    );
+    expect(screen.getByTestId("words").textContent).toBe(WORDS.limitLocked);
   });
 });

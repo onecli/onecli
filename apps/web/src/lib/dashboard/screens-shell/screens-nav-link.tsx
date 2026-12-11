@@ -25,7 +25,7 @@ export interface ScreensNavLinkProps {
 }
 
 /**
- * One row of the 3.0 sidebar. Collapsed to icons, its title is the
+ * One row of the sidebar. Collapsed to icons, its title is the
  * tooltip. Hovering plays the icon's loop, where the icon has one. A tap
  * closes the sidebar's sheet on a small screen: the page it opened is
  * behind it.
@@ -50,7 +50,6 @@ export const ScreensNavLink = ({
           <NavLinkLabel
             icon={row.icon}
             title={row.title}
-            loop={hover?.loop}
             iconRef={hover?.svgRef}
           />
         </Link>

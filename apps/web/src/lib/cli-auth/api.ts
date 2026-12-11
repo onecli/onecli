@@ -1,25 +1,29 @@
 import { apiGet, refusalMessage } from "@/lib/api/client";
+import { inOrganization } from "@/lib/api/in-organization";
 import { v2Post } from "@/lib/api/v2-client";
 import { apiFetch } from "@/lib/api-fetch";
-
-export interface CliConnectWorkspace {
-  id: string;
-  name: string | null;
-}
 
 export interface CliConnectOrg {
   id: string;
   name: string;
-  workspaces: CliConnectWorkspace[];
 }
 
 export interface CliConnectOptions {
   organizations: CliConnectOrg[];
+  /** The terminal asked for an auth key only, with no API key (`--use-only`). */
+  useOnly: boolean;
 }
 
-/** Lists the user's organizations for the CLI connect screen. */
-export const getCliConnectOptions = () =>
-  apiGet<CliConnectOptions>("/v1/auth/cli/options");
+/**
+ * Lists the user's organizations for the CLI connect screen, and whether the
+ * terminal behind `code` asked for a use-only key.
+ */
+export const getCliConnectOptions = (code?: string) =>
+  apiGet<CliConnectOptions>(
+    code
+      ? `/v1/auth/cli/options?${new URLSearchParams({ code })}`
+      : "/v1/auth/cli/options",
+  );
 
 /** A refusal the confirm screen acts on: confirm it's you, then retry. */
 export class ReauthenticationRequiredError extends Error {
@@ -48,16 +52,17 @@ const refusalError = async (res: Response, fallback: string) => {
 };
 
 /**
- * The header for a call that names its organization. An empty id is never
- * sent: the API reads a missing organization as the person's active one, so
- * the call would land in an organization they did not pick. The screens
- * show `error.message`, so it is a sentence.
+ * The header for a call that names its organization. The rule is
+ * `inOrganization`'s: an empty id is never sent. These screens show
+ * `error.message`, so its refusal is said here as a sentence a person can
+ * act on.
  */
 const organizationHeader = (organizationId: string) => {
-  if (organizationId.trim() === "") {
+  try {
+    return inOrganization(organizationId).headers;
+  } catch {
     throw new Error("Pick an organization, then try again.");
   }
-  return { "X-Organization-Id": organizationId };
 };
 
 /**

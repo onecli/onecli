@@ -12,6 +12,7 @@ import {
   disconnectTitle,
   pairProblem,
   sheetIntro,
+  sourceUse,
   standingOf,
   statusLine,
   unpairProblem,
@@ -41,9 +42,20 @@ describe("the names and fields", () => {
     }
   });
 
-  it("says whose agents use them, in the vault's name", () => {
+  // The API says which kind a pairing is (`sessionsCanList`): the words
+  // name no password manager, so a third one reads right.
+  it("says how a pairing is used, by the API's word for it", () => {
+    expect(sourceUse(true)).toBe(
+      "An agent session uses it only when it was started with it, or given it after.",
+    );
+    expect(sourceUse(false)).toBe(
+      "A key that points at it works for every agent session that has the key.",
+    );
+  });
+
+  it("names the vault, and says nothing of how each one is used", () => {
     expect(sheetIntro("Engineering")).toBe(
-      "Agents on Engineering can use credentials fetched from these, on demand. Nothing is stored in OneCLI.",
+      "The password managers Engineering can fetch credentials from. They are fetched on demand. Nothing is stored in OneCLI.",
     );
   });
 });
@@ -90,7 +102,7 @@ describe("statusLine", () => {
 });
 
 describe("pairProblem", () => {
-  it.each([
+  const SAYS = [
     [
       "onepassword",
       "rejected",
@@ -108,9 +120,19 @@ describe("pairProblem", () => {
       "This is not a whole pairing code. Paste all of it.",
     ],
     [
+      "onepassword",
+      "not_yours",
+      "You cannot change this vault's external sources.",
+    ],
+    [
       "bitwarden",
       "not_yours",
       "You cannot change this vault's external sources.",
+    ],
+    [
+      "onepassword",
+      "no_answer",
+      "1Password did not answer. Check that it is running and try again.",
     ],
     [
       "bitwarden",
@@ -123,22 +145,32 @@ describe("pairProblem", () => {
       "Could not reach the gateway. Nothing changed. Try again.",
     ],
     [
+      "bitwarden",
+      "unreachable",
+      "Could not reach the gateway. Nothing changed. Try again.",
+    ],
+    [
       "onepassword",
       "failed",
       "Could not connect 1Password. Nothing changed. Try again.",
     ],
-  ] as const)("%s, %s", (provider, kind, says) => {
+    [
+      "bitwarden",
+      "failed",
+      "Could not connect Bitwarden. Nothing changed. Try again.",
+    ],
+  ] as const;
+
+  it.each(SAYS)("%s, %s", (provider, kind, says) => {
     expect(pairProblem(provider, new GatewaySourceError(kind))).toBe(says);
   });
 
-  it("has a sentence for every kind and both password managers", () => {
-    for (const provider of SOURCE_PROVIDERS) {
-      for (const kind of KINDS) {
-        expect(
-          pairProblem(provider, new GatewaySourceError(kind)).length,
-        ).toBeGreaterThan(10);
-      }
-    }
+  it("the table above holds every kind for both password managers", () => {
+    const pinned = SAYS.map(([provider, kind]) => `${provider} ${kind}`);
+    const every = SOURCE_PROVIDERS.flatMap((provider) =>
+      KINDS.map((kind) => `${provider} ${kind}`),
+    );
+    expect([...pinned].sort()).toEqual([...every].sort());
   });
 
   it("says its one fallback for an error that is not the client's, with none of its words", () => {
@@ -185,11 +217,18 @@ describe("the disconnect dialog's words", () => {
     expect(disconnectTitle("bitwarden", "Engineering")).toBe(
       "Disconnect Bitwarden from Engineering?",
     );
-    expect(disconnectTitle("onepassword", "Personal")).toBe(
-      "Disconnect 1Password from Personal?",
+    expect(disconnectTitle("onepassword", "Engineering")).toBe(
+      "Disconnect 1Password from Engineering?",
     );
-    expect(disconnectEffect("Engineering")).toBe(
-      "Agents on Engineering stop getting credentials from it on their next request.",
+    expect(disconnectEffect("Engineering", true)).toBe(
+      "The agent sessions on Engineering that were given it stop getting credentials from it on their next request.",
+    );
+    expect(disconnectEffect("Engineering", false)).toBe(
+      "The keys on Engineering that point at it stop working on the next request.",
+    );
+    // Its row was not read: the words true of both kinds.
+    expect(disconnectEffect("Engineering", undefined)).toBe(
+      "Agent sessions on Engineering stop getting credentials from it on their next request.",
     );
   });
 });

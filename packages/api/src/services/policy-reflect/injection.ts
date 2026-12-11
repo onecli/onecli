@@ -24,7 +24,6 @@ export const injectionIdentityMatches = (
 ): boolean =>
   identities.length > 0 &&
   identities.some((i) => {
-    if (i.agentId != null) return false;
     if (i.userId != null) return principals.userIds.includes(i.userId);
     if (i.groupId != null) return principals.groupIds.includes(i.groupId);
     if (i.profileId != null)
@@ -94,7 +93,8 @@ export const grantedSecretSelection = (
  *    contributes nothing (fail-closed).
  */
 export const buildInjectionProbe = (params: {
-  agent: { id: string } | null;
+  /** As an agent session on the vault. false: the baseline. */
+  asSession: boolean;
   poolSecretHostPatterns: string[];
   poolProviders: string[];
   rules: SimRuleRow[];
@@ -102,7 +102,7 @@ export const buildInjectionProbe = (params: {
   secretHosts: SecretHostSet;
   connectionProviders: Map<string, string>;
   /** Set for an agent: never outside the vault, as the gateway loads its
-   * credentials. Only the vault's own items and the organization's shared
+   * credentials. Only the vault's own services and the organization's shared
    * with it count (`loadVaultPool`). */
   vault?: VaultPool;
 }): ((host: string) => boolean) => {
@@ -114,7 +114,7 @@ export const buildInjectionProbe = (params: {
       const host = params.secretHosts.byId.get(id);
       return host === undefined ? [] : [host];
     });
-  // An organization-level rule reaches only the shared items, as the
+  // An organization-level rule reaches only the shared services, as the
   // gateway's `within_vault` keeps them.
   const orgSecretHosts = vault
     ? hostsOf(vault.shared.secretIds)
@@ -128,7 +128,7 @@ export const buildInjectionProbe = (params: {
       : [],
   );
 
-  if (params.agent) {
+  if (params.asSession) {
     for (const row of params.rules) {
       if (row.isDefault || row.action !== "allow") continue;
       if (!injectionIdentityMatches(row.identities, params.principals))
@@ -181,7 +181,7 @@ export const buildInjectionProbe = (params: {
 
 /**
  * The secrets an agent's rules name that inject on a host: what a request
- * there carries, by id. An item permission rule decides only for a secret a
+ * there carries, by id. A service permission rule decides only for a secret a
  * request carries, so the reflections pass this as `injectedSecretIds`.
  * Specific ids only (a permission row always names its one key); resolved
  * through the already-fenced `secretHosts`, so a foreign id names nothing.

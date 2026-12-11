@@ -8,10 +8,10 @@ import { loadPrivateRedirects } from "./private-redirects.js";
 // .ts module. next-config-bake.test.ts pins the two rules equal.
 export const isHostedSetting = (raw) =>
   (raw ?? "").trim().toLowerCase() === "cloud";
-// Two build-time switches, set by the build that needs them (the cloud
-// image sets both in its Dockerfile, so it cannot be built without them).
-// Unset keeps the self-host behaviour. Any other value fails the build: a
-// typo must never quietly turn https into http.
+// A build-time switch, set by the build that needs it (the cloud image sets
+// it in its Dockerfile, so it cannot be built without it). Unset keeps the
+// self-host behaviour. Any other value fails the build: a typo must never
+// quietly change it.
 const buildFlag = (name, unset) => {
   const raw = process.env[name];
   if (raw === undefined || raw === "") return unset;
@@ -19,9 +19,6 @@ const buildFlag = (name, unset) => {
   if (raw === "0" || raw === "false") return false;
   throw new Error(`${name} must be 1, 0, true or false, not "${raw}"`);
 };
-// The bare-domain fallbacks below become https URLs (the deployment
-// terminates TLS in front of the web app).
-const httpsRewrites = buildFlag("ONECLI_HTTPS_REWRITES", false);
 // Next.js compresses its own responses (off when an edge in front does).
 const compressResponses = buildFlag("ONECLI_COMPRESS", true);
 
@@ -78,11 +75,8 @@ const nextConfig = {
     // from the build flags above, never from this value.
     NEXT_PUBLIC_EDITION: process.env.NEXT_PUBLIC_EDITION || "onprem",
     NEXT_PUBLIC_APP_VERSION: appVersion,
-    // Baked ONLY when a value was actually provided — full URLs first (what
-    // CI passes), the bare-domain vars as a DEPRECATED fallback for
-    // older build invocations. LEGACY(next-major): delete the fallback here
-    // and the API_DOMAIN/GATEWAY_API_DOMAIN rows in turbo.json together
-    // (ledger: packages/api/src/lib/public-origins.ts).
+    // Baked ONLY when a value was actually provided (the full URLs the cloud
+    // build passes).
     //
     // No localhost fallback here, deliberately: an env{} key is INLINED into
     // the SERVER bundle too, where a baked localhost would read as a
@@ -90,30 +84,16 @@ const nextConfig = {
     // prebuilt self-host image would advertise localhost regardless of
     // ONECLI_EXTERNAL_URL). Left un-baked, the server reads runtime env and
     // the browser bottoms out at the resolver's identical code default.
-    ...(process.env.NEXT_PUBLIC_API_URL || process.env.API_DOMAIN
-      ? {
-          NEXT_PUBLIC_API_URL:
-            process.env.NEXT_PUBLIC_API_URL ||
-            `${httpsRewrites && process.env.NODE_ENV !== "development" ? "https" : "http"}://${process.env.API_DOMAIN}`,
-        }
+    ...(process.env.NEXT_PUBLIC_API_URL
+      ? { NEXT_PUBLIC_API_URL: process.env.NEXT_PUBLIC_API_URL }
       : {}),
-    ...(process.env.NEXT_PUBLIC_GATEWAY_API_URL ||
-    process.env.GATEWAY_API_DOMAIN
-      ? {
-          NEXT_PUBLIC_GATEWAY_API_URL:
-            process.env.NEXT_PUBLIC_GATEWAY_API_URL ||
-            `${httpsRewrites && process.env.NODE_ENV !== "development" ? "https" : "http"}://${process.env.GATEWAY_API_DOMAIN}`,
-        }
+    ...(process.env.NEXT_PUBLIC_GATEWAY_API_URL
+      ? { NEXT_PUBLIC_GATEWAY_API_URL: process.env.NEXT_PUBLIC_GATEWAY_API_URL }
       : {}),
   },
   // `redirects()` carries MOVED routes only — never retired ones. The legacy
   // Rules page and the policyMode toggle still 404 like any other removed
   // route, because there is nowhere left to send them.
-  //
-  // The /p/ → /w/ rules exist only for the project→workspace rename
-  // (temporary — remove with the compat layer, see
-  // packages/api/src/lib/legacy-project-compat.ts): ids survived the rename
-  // migration verbatim, so old /p/ deep links map 1:1 onto /w/.
   redirects: async () => [
     // First: the old organization addresses onto the 3.0 screens
     // (`screens-redirects.js`). The rules below run on what they answer.
@@ -121,12 +101,6 @@ const nextConfig = {
     // Then the private build's own pages, when it has them
     // (`private-redirects.js`); none in a build without them.
     ...(await loadPrivateRedirects()),
-    // Every pre-rename deep link ever delivered (bookmarks, Slack approval
-    // notifications, gateway-minted connect URLs). Permanent: /p/ is never
-    // coming back, so a cached 308 stays correct even after this rule goes.
-    // `:path+` (not `*`): a bare /p never existed, so it stays a plain 404
-    // instead of a permanently-cached redirect to an equally-bare /w.
-    { source: "/p/:path+", destination: "/w/:path+", permanent: true },
     // The docs' two hardcoded pre-org dashboard links.
     { source: "/projects", destination: "/", permanent: false },
     // The retired invite-your-team step's slot MOVED into the create step's
@@ -139,10 +113,6 @@ const nextConfig = {
       destination: "/onboarding",
       permanent: false,
     },
-    // `/w/<id>/install` and every other old workspace address are a page
-    // now (`w/[workspaceId]/[...rest]`): it asks `/v2` for the vault's
-    // organization, which a redirect rule cannot. Old global connections
-    // are in `ORG_TO_SCREENS_REDIRECTS`.
   ],
   //
   // `rewrites()` exists for exactly one reason: to serve the whole DEV stack

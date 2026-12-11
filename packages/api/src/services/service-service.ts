@@ -1,0 +1,1472 @@
+import { db } from "@onecli/db";
+import type { Prisma } from "@onecli/db";
+import { getApp } from "../apps/registry";
+import { hostPatternsOf } from "../apps/app-permissions";
+import { getAppPermissionDefinition } from "../apps/app-permissions";
+import { isLlmProviderId } from "../llm/registry";
+import {
+  expireServiceRequestsInTx,
+  type ClosedRequests,
+} from "./access-request-expiry";
+import { ServiceError } from "./errors";
+import { getServiceLinkHooks } from "../providers/hooks/service-link-hooks";
+import {
+  KEY_DEFAULT,
+  assertLevelsAllowed,
+  PERMISSION_SOURCE,
+  assertPermissionWrite,
+  deleteServicePermissionsInTx,
+  servicePermissionsFrom,
+  loadVaultPermissionRules,
+  summarize,
+  withVaultPolicyTx,
+  writeServicePermissionsInTx,
+} from "./permission-service";
+import type {
+  ServicePermissions,
+  PermissionService,
+  PermissionSummary,
+  PermissionWrite,
+} from "./permission-service";
+import { buildSecretCreate, updateSecret } from "./secret-service";
+import { lockScope } from "./policy-service";
+import { isPathInjection, isPathSafeValue } from "../validations/secret";
+import {
+  listVersions,
+  restoreVersionInTx,
+  versionConfigOf,
+  writeVersionInTx,
+} from "./service-version-service";
+import type { VersionView } from "./service-version-service";
+import { deleteConnection } from "./connection-service";
+import { getConnectionHooks, getResourceHooks } from "../providers";
+import { destroyDeletedService } from "./service-retention-service";
+import { assertLlmKeyWorks } from "./llm-key-check";
+import type { DeletedServiceRef } from "./service-retention-service";
+import type { CreateSecretInput } from "../validations/secret";
+import { assertVaultAccess } from "./vault-service";
+import { firstFreeName, llmKeyName } from "./free-name";
+import type { VaultCaller, VaultReader } from "./vault-service";
+
+/**
+ * Services: a view over today's `Secret` and `AppConnection` rows with one id
+ * space. The `/v2` id is the row's own
+ * uuid, and a lookup tries both tables inside the organization fence.
+ *
+ * Zero credentials: the selects below are the only columns these reads
+ * ever load. They never name `encryptedValue`, `credentials`, `opRef`,
+ * `injectionConfig` or `metadata`, so no value, ciphertext or reference to
+ * one can reach an answer, whatever a caller does with the view.
+ *
+ * Only rows of a vault are services. An organization credential (`scope =
+ * 'organization'`, no vault) is in no vault, so the reads for a person do
+ * not show it, and its id answers `NOT_FOUND`. One read does show some:
+ * `readUsableServices`, for an agent session, adds the organization services
+ * the build says are shared with the session's vault.
+ */
+
+export const SERVICE_KINDS = ["app", "api_key", "llm_key"] as const;
+export type ServiceKind = (typeof SERVICE_KINDS)[number];
+
+export const SERVICE_STATES = [
+  "ready",
+  "reauth_required",
+  "disconnected",
+] as const;
+export type ServiceState = (typeof SERVICE_STATES)[number];
+
+export interface ServiceView {
+  id: string;
+  vaultId: string;
+  kind: ServiceKind;
+  name: string;
+  app: string | null;
+  hosts: string[];
+  state: ServiceState;
+  permissionSummary: PermissionSummary;
+  /** The gateway may send it over plain http://. Off by default. */
+  allowPlainHttp: boolean;
+  createdAt: Date;
+  /** When its value was last set (create, a new value, a token refresh). */
+  rotatedAt: Date;
+  /** When the gateway last injected it, to the hour. Null: never used. */
+  lastUsedAt: Date | null;
+  /** Off: the gateway ignores it, whatever its permission says. */
+  enabled: boolean;
+  /** A key's current version (0 for an app, which has none). */
+  version: number;
+  /** When it was deleted. Null for a live service. */
+  deletedAt: Date | null;
+}
+
+const secretSelect = {
+  id: true,
+  workspaceId: true,
+  name: true,
+  type: true,
+  hostPattern: true,
+  allowPlainHttp: true,
+  createdAt: true,
+  rotatedAt: true,
+  lastUsedAt: true,
+  enabled: true,
+  currentVersion: true,
+  deletedAt: true,
+} satisfies Prisma.SecretSelect;
+
+const connectionSelect = {
+  id: true,
+  workspaceId: true,
+  provider: true,
+  label: true,
+  status: true,
+  reauthRequiredAt: true,
+  allowPlainHttp: true,
+  connectedAt: true,
+  rotatedAt: true,
+  lastUsedAt: true,
+  enabled: true,
+  deletedAt: true,
+} satisfies Prisma.AppConnectionSelect;
+
+export type SecretServiceRow = Prisma.SecretGetPayload<{
+  select: typeof secretSelect;
+}>;
+export type ConnectionServiceRow = Prisma.AppConnectionGetPayload<{
+  select: typeof connectionSelect;
+}>;
+
+/** A known LLM provider's key is an `llm_key`. Every other secret type is an `api_key`. */
+export const secretKind = (type: string): ServiceKind =>
+  isLlmProviderId(type) ? "llm_key" : "api_key";
+
+/** An app's hosts: every host its catalog's tools answer on, sorted. */
+export const appHosts = (provider: string): string[] => {
+  const hosts = new Set<string>();
+  for (const group of getAppPermissionDefinition(provider)?.groups ?? []) {
+    for (const tool of group.tools) {
+      for (const host of hostPatternsOf(tool)) hosts.add(host);
+    }
+  }
+  return [...hosts].sort();
+};
+
+/** A connection that must sign in again, or that was turned off, is not ready. */
+export const connectionState = (row: {
+  status: string;
+  reauthRequiredAt: Date | null;
+}): ServiceState => {
+  if (row.reauthRequiredAt !== null) return "reauth_required";
+  return row.status === "connected" ? "ready" : "disconnected";
+};
+
+export const secretServiceOf = (row: SecretServiceRow): PermissionService => ({
+  table: "secret",
+  id: row.id,
+});
+
+export const connectionServiceOf = (
+  row: ConnectionServiceRow,
+): PermissionService => ({
+  table: "connection",
+  id: row.id,
+  provider: row.provider,
+});
+
+export const secretToService = (
+  row: SecretServiceRow,
+  vaultId: string,
+  permissions: ServicePermissions,
+): ServiceView => ({
+  id: row.id,
+  vaultId,
+  kind: secretKind(row.type),
+  name: row.name,
+  // An LLM key names its provider. A plain API key has no service of its own.
+  app: isLlmProviderId(row.type) ? row.type : null,
+  hosts: [row.hostPattern],
+  // A secret has no sign-in to lose.
+  state: "ready",
+  permissionSummary: summarize(permissions),
+  allowPlainHttp: row.allowPlainHttp,
+  createdAt: row.createdAt,
+  rotatedAt: row.rotatedAt,
+  lastUsedAt: row.lastUsedAt,
+  enabled: row.enabled,
+  version: row.currentVersion,
+  deletedAt: row.deletedAt,
+});
+
+export const connectionToService = (
+  row: ConnectionServiceRow,
+  vaultId: string,
+  permissions: ServicePermissions,
+): ServiceView => ({
+  id: row.id,
+  vaultId,
+  kind: "app",
+  name: row.label ?? getApp(row.provider)?.name ?? row.provider,
+  app: row.provider,
+  hosts: appHosts(row.provider),
+  state: connectionState(row),
+  permissionSummary: summarize(permissions),
+  allowPlainHttp: row.allowPlainHttp,
+  // A connection's row has no createdAt: it is made when it connects.
+  createdAt: row.connectedAt,
+  rotatedAt: row.rotatedAt,
+  lastUsedAt: row.lastUsedAt,
+  enabled: row.enabled,
+  version: 0,
+  deletedAt: row.deletedAt,
+});
+
+/** Where a page starts, decoded from the cursor by the route. */
+export interface ServicePosition {
+  createdAt: Date;
+  id: string;
+}
+
+const secretAfter = (p: ServicePosition): Prisma.SecretWhereInput => ({
+  OR: [
+    { createdAt: { lt: p.createdAt } },
+    { createdAt: p.createdAt, id: { lt: p.id } },
+  ],
+});
+
+const connectionAfter = (
+  p: ServicePosition,
+): Prisma.AppConnectionWhereInput => ({
+  OR: [
+    { connectedAt: { lt: p.createdAt } },
+    { connectedAt: p.createdAt, id: { lt: p.id } },
+  ],
+});
+
+const newestFirst = (a: ServiceView, b: ServiceView): number =>
+  b.createdAt.getTime() - a.createdAt.getTime() ||
+  (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
+
+/** A service with its permissions in full, as the vault's rules give them. */
+export interface ServiceWithPermissions {
+  view: ServiceView;
+  permissions: ServicePermissions;
+}
+
+/**
+ * The organization services a vault may use besides its own, by table. The
+ * ids come from the build's service link hook, and are never trusted alone:
+ * each is read again with the organization and the organization scope.
+ */
+interface SharedIds {
+  secretIds: string[];
+  connectionIds: string[];
+}
+
+const readServices = async (
+  organizationId: string,
+  vaultId: string,
+  page: { after: ServicePosition | null; take: number },
+  shared: SharedIds | null,
+  only: SharedIds | null = null,
+): Promise<ServiceWithPermissions[]> => {
+  const own = {
+    workspaceId: vaultId,
+    scope: "workspace",
+    workspace: { organizationId },
+    deletedAt: null,
+  };
+  // A shared service is an organization's row with no vault of its own. One
+  // that is turned off or deleted is not usable: the gateway loads neither.
+  const sharedRow = (ids: string[]) => ({
+    id: { in: ids },
+    scope: "organization",
+    organizationId,
+    workspaceId: null,
+    enabled: true,
+    deletedAt: null,
+  });
+  const secretFence: Prisma.SecretWhereInput =
+    shared && shared.secretIds.length > 0
+      ? { OR: [own, sharedRow(shared.secretIds)] }
+      : own;
+  // A shared app is usable only while it is connected: the gateway loads
+  // no other. A vault's own app is shown in every state.
+  const connectionFence: Prisma.AppConnectionWhereInput =
+    shared && shared.connectionIds.length > 0
+      ? {
+          OR: [
+            own,
+            { ...sharedRow(shared.connectionIds), status: "connected" },
+          ],
+        }
+      : own;
+  // `only`: nothing but these ids, still inside the fence above.
+  const secretWhere: Prisma.SecretWhereInput = only
+    ? { AND: [secretFence, { id: { in: only.secretIds } }] }
+    : secretFence;
+  const connectionWhere: Prisma.AppConnectionWhereInput = only
+    ? { AND: [connectionFence, { id: { in: only.connectionIds } }] }
+    : connectionFence;
+  const [secrets, connections, rules] = await Promise.all([
+    db.secret.findMany({
+      where: page.after
+        ? { AND: [secretWhere, secretAfter(page.after)] }
+        : secretWhere,
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: page.take,
+      select: secretSelect,
+    }),
+    db.appConnection.findMany({
+      where: page.after
+        ? { AND: [connectionWhere, connectionAfter(page.after)] }
+        : connectionWhere,
+      orderBy: [{ connectedAt: "desc" }, { id: "desc" }],
+      take: page.take,
+      select: connectionSelect,
+    }),
+    loadVaultPermissionRules(organizationId, vaultId),
+  ]);
+  const services: ServiceWithPermissions[] = [
+    ...secrets.map((row) => {
+      const permissions = servicePermissionsFrom(secretServiceOf(row), rules);
+      return { view: secretToService(row, vaultId, permissions), permissions };
+    }),
+    ...connections.map((row) => {
+      const permissions = servicePermissionsFrom(
+        connectionServiceOf(row),
+        rules,
+      );
+      return {
+        view: connectionToService(row, vaultId, permissions),
+        permissions,
+      };
+    }),
+  ];
+  return services
+    .sort((a, b) => newestFirst(a.view, b.view))
+    .slice(0, page.take);
+};
+
+/**
+ * One vault's own services with their permissions, newest first, `take` at
+ * most. Both tables are read from the same position and merged, so the
+ * order is total across them. Fenced by the organization in each query. It
+ * checks no caller: whoever calls it has already shown the vault is theirs
+ * to read.
+ */
+export const readVaultServices = (
+  organizationId: string,
+  vaultId: string,
+  page: { after: ServicePosition | null; take: number },
+): Promise<ServiceWithPermissions[]> =>
+  readServices(organizationId, vaultId, page, null);
+
+/**
+ * Everything a vault's agent sessions may use: the vault's own services, and the
+ * organization services shared with it, in one list and one order. Which
+ * services are shared is the build's answer (the service link hook). With no
+ * answer none is, and this reads what `readVaultServices` reads. The
+ * permissions are the vault's own for every service. It checks no caller.
+ * `only`: nothing but these ids, under the same fence and in the same
+ * order, so a reader that knows which services it wants reads those and
+ * not the whole vault.
+ */
+export const readUsableServices = async (
+  organizationId: string,
+  vaultId: string,
+  page: { after: ServicePosition | null; take: number },
+  only: { secretIds: string[]; connectionIds: string[] } | null = null,
+): Promise<ServiceWithPermissions[]> => {
+  const hooks = getServiceLinkHooks();
+  const ask = { organizationId, vaultId };
+  const [secretIds, connectionIds] = await Promise.all([
+    hooks.linkedServiceIds(db, {
+      ...ask,
+      table: "secret",
+      ...(only ? { ids: only.secretIds } : {}),
+    }),
+    hooks.linkedServiceIds(db, {
+      ...ask,
+      table: "connection",
+      ...(only ? { ids: only.connectionIds } : {}),
+    }),
+  ]);
+  return readServices(
+    organizationId,
+    vaultId,
+    page,
+    { secretIds, connectionIds },
+    only,
+  );
+};
+
+/**
+ * The organization's shared services that any of `vaultIds` may use, by
+ * table. The build answers (`getServiceLinkHooks`): none where it has no
+ * shared services. The gateway logs a shared service by its own id, so the
+ * request log's readers ask for these beside a vault's own.
+ */
+export const sharedServiceIdsOfVaults = async (
+  organizationId: string,
+  vaultIds: readonly string[],
+): Promise<{ secretIds: string[]; connectionIds: string[] }> => {
+  const linked = await getServiceLinkHooks().linkedServiceIdsOfVaults(db, {
+    organizationId,
+    vaultIds,
+  });
+  const all = [...linked.values()];
+  return {
+    secretIds: [...new Set(all.flatMap((l) => l.secretIds))],
+    connectionIds: [...new Set(all.flatMap((l) => l.connectionIds))],
+  };
+};
+
+/**
+ * The names of these services, for the request log: only services still live
+ * (not deleted) that the caller can use now. That is a service on one of
+ * `vaultIds` in `organizationId`, under the same fence as the service list,
+ * or an organization service shared with one of those vaults. An id outside
+ * that, or deleted, has no entry: the caller learns nothing about it.
+ */
+export const serviceNamesIn = async (
+  organizationId: string,
+  vaultIds: readonly string[],
+  serviceIds: readonly string[],
+): Promise<Map<string, string>> => {
+  const ids = [...new Set(serviceIds)];
+  if (ids.length === 0 || vaultIds.length === 0) return new Map();
+  const fence = {
+    id: { in: ids },
+    workspaceId: { in: [...vaultIds] },
+    scope: "workspace",
+    workspace: { organizationId },
+    deletedAt: null,
+  };
+  // A shared service is the organization's row, in no vault: named only when
+  // it is shared with a vault the caller can use, and is this organization's.
+  const linked = await sharedServiceIdsOfVaults(organizationId, vaultIds);
+  const asked = new Set(ids);
+  const withShared = (linkedIds: string[]) => {
+    const shared = linkedIds.filter((id) => asked.has(id));
+    return shared.length === 0
+      ? fence
+      : {
+          OR: [
+            fence,
+            {
+              id: { in: shared },
+              scope: "organization",
+              organizationId,
+              workspaceId: null,
+              deletedAt: null,
+            },
+          ],
+        };
+  };
+  const [secrets, connections] = await Promise.all([
+    db.secret.findMany({
+      where: withShared(linked.secretIds),
+      select: { id: true, name: true },
+    }),
+    db.appConnection.findMany({
+      where: withShared(linked.connectionIds),
+      select: { id: true, provider: true, label: true },
+    }),
+  ]);
+  return new Map([
+    ...secrets.map((row): [string, string] => [row.id, row.name]),
+    ...connections.map((row): [string, string] => [
+      row.id,
+      row.label ?? getApp(row.provider)?.name ?? row.provider,
+    ]),
+  ]);
+};
+
+/** One vault's services, for a person who may use the vault. */
+export const listVaultServices = async (
+  caller: VaultReader,
+  vaultId: string,
+  page: { after: ServicePosition | null; take: number },
+): Promise<ServiceView[]> => {
+  await assertVaultAccess(caller, vaultId);
+  const services = await readVaultServices(
+    caller.organizationId,
+    vaultId,
+    page,
+  );
+  return services.map((service) => service.view);
+};
+
+const lastDeletedFirst = (a: ServiceView, b: ServiceView): number =>
+  (b.deletedAt?.getTime() ?? 0) - (a.deletedAt?.getTime() ?? 0) ||
+  (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
+
+/** Where a page of deleted services starts: the last row's deletion, then id. */
+const deletedAfter = (p: ServicePosition) => ({
+  OR: [
+    { deletedAt: { lt: p.createdAt } },
+    { deletedAt: p.createdAt, id: { lt: p.id } },
+  ],
+});
+
+/**
+ * One vault's deleted services (Recently deleted), the last deleted first,
+ * `take` at most. Sees deleted rows on purpose: it reads only those. The
+ * page position is the deletion time, carried in the cursor's createdAt.
+ */
+export const listDeletedVaultServices = async (
+  caller: VaultCaller,
+  vaultId: string,
+  page: { after: ServicePosition | null; take: number },
+): Promise<ServiceView[]> => {
+  await assertVaultAccess(caller, vaultId);
+  const fence = {
+    workspaceId: vaultId,
+    scope: "workspace",
+    workspace: { organizationId: caller.organizationId },
+    deletedAt: { not: null },
+  };
+  const where = page.after ? { AND: [fence, deletedAfter(page.after)] } : fence;
+  const [secrets, connections, rules] = await Promise.all([
+    db.secret.findMany({
+      where,
+      orderBy: [{ deletedAt: "desc" }, { id: "desc" }],
+      take: page.take,
+      select: secretSelect,
+    }),
+    db.appConnection.findMany({
+      where,
+      orderBy: [{ deletedAt: "desc" }, { id: "desc" }],
+      take: page.take,
+      select: connectionSelect,
+    }),
+    loadVaultPermissionRules(caller.organizationId, vaultId),
+  ]);
+  const services = [
+    ...secrets.map((row) =>
+      secretToService(
+        row,
+        vaultId,
+        servicePermissionsFrom(secretServiceOf(row), rules),
+      ),
+    ),
+    ...connections.map((row) =>
+      connectionToService(
+        row,
+        vaultId,
+        servicePermissionsFrom(connectionServiceOf(row), rules),
+      ),
+    ),
+  ];
+  return services.sort(lastDeletedFirst).slice(0, page.take);
+};
+
+const serviceNotFound = () =>
+  new ServiceError("NOT_FOUND", "Service not found.");
+
+type FoundService =
+  | { table: "secret"; row: SecretServiceRow; vaultId: string }
+  | { table: "connection"; row: ConnectionServiceRow; vaultId: string };
+
+/**
+ * Finds a service by id in either table, inside the caller's organization,
+ * and checks they may use its vault. `NOT_FOUND` outside the organization
+ * or outside every vault, `FORBIDDEN` for a vault they cannot use.
+ */
+const findService = async (
+  caller: VaultCaller,
+  serviceId: string,
+): Promise<FoundService> => {
+  const fence = {
+    id: serviceId,
+    scope: "workspace",
+    workspace: { organizationId: caller.organizationId },
+    deletedAt: null,
+  };
+  const [secret, connection] = await Promise.all([
+    db.secret.findFirst({ where: fence, select: secretSelect }),
+    db.appConnection.findFirst({ where: fence, select: connectionSelect }),
+  ]);
+  let found: FoundService | null = null;
+  if (secret?.workspaceId) {
+    found = { table: "secret", row: secret, vaultId: secret.workspaceId };
+  } else if (connection?.workspaceId) {
+    found = {
+      table: "connection",
+      row: connection,
+      vaultId: connection.workspaceId,
+    };
+  }
+  if (!found) throw serviceNotFound();
+  await assertVaultAccess(caller, found.vaultId);
+  return found;
+};
+
+const permissionsOf = async (
+  caller: VaultCaller,
+  found: FoundService,
+): Promise<ServicePermissions> => {
+  const rules = await loadVaultPermissionRules(
+    caller.organizationId,
+    found.vaultId,
+  );
+  return servicePermissionsFrom(
+    found.table === "secret"
+      ? secretServiceOf(found.row)
+      : connectionServiceOf(found.row),
+    rules,
+  );
+};
+
+export const getService = async (
+  caller: VaultCaller,
+  serviceId: string,
+): Promise<ServiceView> => {
+  const found = await findService(caller, serviceId);
+  const permissions = await permissionsOf(caller, found);
+  return found.table === "secret"
+    ? secretToService(found.row, found.vaultId, permissions)
+    : connectionToService(found.row, found.vaultId, permissions);
+};
+
+export const getServicePermissions = async (
+  caller: VaultCaller,
+  serviceId: string,
+): Promise<ServicePermissions> =>
+  permissionsOf(caller, await findService(caller, serviceId));
+
+// ── Writes ───────────────────────────────────────────────────────────────────
+//
+// Keys only: an app is connected through its sign-in flow,
+// never by a value posted here. Every write that changes what the gateway
+// does runs under the vault's policy lock and republishes it
+// (`withVaultPolicyTx`). The caller flushes the gateway (`withAudit`).
+
+/** The keys `/v2` can make: an API key, or an LLM provider's key. */
+export type KeyServiceInput =
+  | {
+      kind: "api_key";
+      name: string;
+      value: string;
+      hostPattern: string;
+      pathPattern?: string;
+      injectionConfig?: CreateSecretInput["injectionConfig"];
+    }
+  | {
+      kind: "llm_key";
+      /** Left out, the API names it (`keyNameToPick`). */
+      name?: string;
+      value: string;
+      provider: "anthropic" | "openai";
+    };
+
+/**
+ * The name to start from when the API names a key itself: an LLM key sent
+ * without a name goes by its kind (`llmKeyName`: "Anthropic API key", then
+ * "Anthropic API key 2"...; "Claude account" for a sign-in). Null: the
+ * caller named it, and that name is the one checked.
+ */
+export const keyNameToPick = (input: KeyServiceInput): string | null =>
+  input.kind === "llm_key" && input.name === undefined
+    ? llmKeyName(input.provider, input.value)
+    : null;
+
+const LLM_HOSTS = {
+  anthropic: "api.anthropic.com",
+  openai: "api.openai.com",
+} as const;
+
+/** The stored form of a `/v2` key: the same for a vault's key and a shared key. */
+export const toSecretInput = (input: KeyServiceInput): CreateSecretInput =>
+  input.kind === "api_key"
+    ? {
+        name: input.name,
+        type: "generic",
+        valueSource: "inline",
+        value: input.value,
+        hostPattern: input.hostPattern,
+        pathPattern: input.pathPattern,
+        injectionConfig: input.injectionConfig,
+      }
+    : {
+        name: input.name ?? llmKeyName(input.provider, input.value),
+        type: input.provider,
+        valueSource: "inline",
+        value: input.value,
+        hostPattern: LLM_HOSTS[input.provider],
+        injectionConfig: null,
+      };
+
+/** Another service of this name in the vault (a key's name, an app's label). */
+const assertNameFree = async (
+  tx: Prisma.TransactionClient,
+  vaultId: string,
+  name: string,
+  except: string,
+): Promise<void> => {
+  // A deleted service holds no name.
+  const fence = { workspaceId: vaultId, scope: "workspace", deletedAt: null };
+  const [secret, connection] = await Promise.all([
+    tx.secret.findFirst({
+      where: { ...fence, name, NOT: { id: except } },
+      select: { id: true },
+    }),
+    tx.appConnection.findFirst({
+      where: { ...fence, label: name, NOT: { id: except } },
+      select: { id: true },
+    }),
+  ]);
+  if (secret || connection) {
+    throw new ServiceError(
+      "CONFLICT",
+      "The vault already holds a service with this name.",
+    );
+  }
+};
+
+/** The names in the vault that start with `base`, for `firstFreeName`. */
+const vaultNamesFrom = async (
+  tx: Prisma.TransactionClient,
+  vaultId: string,
+  base: string,
+): Promise<Set<string>> => {
+  const fence = { workspaceId: vaultId, scope: "workspace", deletedAt: null };
+  const [secrets, connections] = await Promise.all([
+    tx.secret.findMany({
+      where: { ...fence, name: { startsWith: base } },
+      select: { name: true },
+    }),
+    tx.appConnection.findMany({
+      where: { ...fence, label: { startsWith: base } },
+      select: { label: true },
+    }),
+  ]);
+  return new Set([
+    ...secrets.map((secret) => secret.name),
+    ...connections.flatMap((connection) =>
+      connection.label === null ? [] : [connection.label],
+    ),
+  ]);
+};
+
+/**
+ * What a sign-in adds to a new key's row, next to what the value gives
+ * it: its OAuth metadata and the sealed refresh token. Computed from the
+ * row's id (known before the insert, so a cell can be sealed for it) and
+ * written on the same insert.
+ */
+export type KeyServiceExtras = (
+  secretId: string,
+) => Promise<
+  Pick<Prisma.SecretUncheckedCreateInput, "metadata" | "refreshCiphertext">
+>;
+
+/**
+ * Writes a built key into a vault with its default permission (always
+ * allow) and its first version. The caller holds the vault's policy lock
+ * (`withVaultPolicyTx`) and has checked the vault. Returns the service's id.
+ * With `pickName`, the key's name is where the API starts (`keyNameToPick`)
+ * and the first free one is taken; without, its name must be free.
+ */
+export const insertKeyServiceInTx = async (
+  tx: Prisma.TransactionClient,
+  vault: { organizationId: string; vaultId: string },
+  key: Awaited<ReturnType<typeof buildSecretCreate>>,
+  userId: string,
+  { pickName = false }: { pickName?: boolean } = {},
+): Promise<string> => {
+  const { organizationId, vaultId } = vault;
+  const asked = String(key.data.name);
+  const name = pickName
+    ? firstFreeName(asked, await vaultNamesFrom(tx, vaultId, asked))
+    : asked;
+  if (!pickName) await assertNameFree(tx, vaultId, name, "");
+  const row = await tx.secret.create({
+    data: { ...key.data, name },
+    select: { id: true },
+  });
+  await writeServicePermissionsInTx(
+    tx,
+    organizationId,
+    vaultId,
+    { table: "secret", id: row.id },
+    KEY_DEFAULT,
+    userId,
+  );
+  await writeVersionInTx(
+    tx,
+    // Made in this transaction: nobody can have moved it yet.
+    { secretId: row.id, organizationId, fence: null },
+    key.plaintext,
+    versionConfigOf(key.data),
+    userId,
+  );
+  return row.id;
+};
+
+/**
+ * Makes a key in a vault the caller can use, and its default permission
+ * (always allow), in one transaction. The answer is the service,
+ * never the value.
+ */
+export const createKeyService = async (
+  caller: VaultCaller,
+  vaultId: string,
+  input: KeyServiceInput,
+  extras?: KeyServiceExtras,
+): Promise<ServiceView> => {
+  await assertVaultAccess(caller, vaultId);
+  // The create hook `/v1` and a restore ask, so a limit put there holds on
+  // every way to add a key. After the vault check: a caller who cannot use
+  // the vault learns nothing of the plan.
+  await getResourceHooks().beforeCreateSecret(caller.organizationId);
+  // Checked and encrypted before the transaction, by the same code `/v1`
+  // uses. Nothing is written until the transaction.
+  const built = await buildSecretCreate(
+    { workspaceId: vaultId },
+    toSecretInput(input),
+  );
+  // A pasted LLM key is asked of its provider before it is kept; a
+  // sign-in's token (`extras`) came from the provider just now.
+  if (input.kind === "llm_key" && !extras) {
+    await assertLlmKeyWorks(input.provider, input.value.trim());
+  }
+  const key = extras
+    ? {
+        ...built,
+        data: { ...built.data, ...(await extras(String(built.data.id))) },
+      }
+    : built;
+  const id = await withVaultPolicyTx(vaultId, caller.userId, (tx) =>
+    insertKeyServiceInTx(
+      tx,
+      { organizationId: caller.organizationId, vaultId },
+      key,
+      caller.userId,
+      { pickName: keyNameToPick(input) !== null },
+    ),
+  );
+  return getService(caller, id);
+};
+
+/**
+ * `If-Match` in a write's own `where`: a key whose version moved since the
+ * caller read it is not matched, so a value replaced after the first check
+ * still stops the write. An app has no versions, so it gets no clause.
+ */
+const atVersion = (ifVersion: number | undefined) =>
+  ifVersion === undefined ? {} : { currentVersion: ifVersion };
+
+/** Why a fenced write matched no row: the version moved (409), else gone. */
+const staleOrGone = async (
+  caller: VaultCaller,
+  serviceId: string,
+  ifVersion: number | undefined,
+): Promise<ServiceError> => {
+  if (ifVersion !== undefined) {
+    await assertServiceVersion(caller, serviceId, ifVersion);
+  }
+  return serviceNotFound();
+};
+
+/**
+ * Renames a service: a key's name, an app's label. Under the vault's lock,
+ * as a create, a restore and a move are: no index holds a name in a vault,
+ * so the check and the write must not run beside another writer of names.
+ * No rule changes, so nothing is published.
+ */
+export const renameService = async (
+  caller: VaultCaller,
+  serviceId: string,
+  name: string,
+  ifVersion?: number,
+): Promise<ServiceView> => {
+  const found = await findService(caller, serviceId);
+  await db.$transaction(async (tx) => {
+    await lockScope(tx, { scope: "workspace", workspaceId: found.vaultId });
+    await assertNameFree(tx, found.vaultId, name, serviceId);
+    // Fenced in the write too: the row must still be in the vault the
+    // caller was checked against, in the caller's organization.
+    const where = {
+      id: serviceId,
+      workspaceId: found.vaultId,
+      scope: "workspace",
+      workspace: { organizationId: caller.organizationId },
+    };
+    const { count } =
+      found.table === "secret"
+        ? await tx.secret.updateMany({
+            where: { ...where, ...atVersion(ifVersion) },
+            data: { name },
+          })
+        : await tx.appConnection.updateMany({ where, data: { label: name } });
+    if (count === 0) throw await staleOrGone(caller, serviceId, ifVersion);
+  });
+  return getService(caller, serviceId);
+};
+
+/**
+ * Turns the plain http setting on or off for a vault service: the
+ * gateway then may, or may not, send it over http://. Anyone who may use
+ * the vault may change it, as on `/v1` for a workspace's own row. Only
+ * vault services are reached here (the find is fenced on `scope: "workspace"`).
+ */
+export const setServicePlainHttp = async (
+  caller: VaultCaller,
+  serviceId: string,
+  allowPlainHttp: boolean,
+  ifVersion?: number,
+): Promise<ServiceView> => {
+  // A vault the caller cannot use reads as no such service: the answer never
+  // says that a service exists (403 would).
+  const found = await findService(caller, serviceId).catch((error: unknown) => {
+    if (error instanceof ServiceError && error.code === "FORBIDDEN")
+      throw serviceNotFound();
+    throw error;
+  });
+  // Fenced in the write too: the row must still be in the vault the
+  // caller was checked against, in the caller's organization.
+  const where = {
+    id: serviceId,
+    workspaceId: found.vaultId,
+    scope: "workspace",
+    workspace: { organizationId: caller.organizationId },
+  };
+  const { count } =
+    found.table === "secret"
+      ? await db.secret.updateMany({
+          where: { ...where, ...atVersion(ifVersion) },
+          data: { allowPlainHttp },
+        })
+      : await db.appConnection.updateMany({ where, data: { allowPlainHttp } });
+  if (count === 0) throw await staleOrGone(caller, serviceId, ifVersion);
+  return getService(caller, serviceId);
+};
+
+/**
+ * Turns a service on or off for agent sessions. Off is a pause, not a permission:
+ * the gateway ignores the service whatever its permission says, and requests
+ * to its hosts go out with no credential. Anyone who may use the vault may
+ * change it. A vault the caller cannot use reads as no such service.
+ */
+export const setServiceEnabled = async (
+  caller: VaultCaller,
+  serviceId: string,
+  enabled: boolean,
+  ifVersion?: number,
+): Promise<ServiceView> => {
+  const found = await findService(caller, serviceId).catch((error: unknown) => {
+    if (error instanceof ServiceError && error.code === "FORBIDDEN")
+      throw serviceNotFound();
+    throw error;
+  });
+  // Fenced in the write too: the row must still be in the vault the
+  // caller was checked against, in the caller's organization.
+  const where = {
+    id: serviceId,
+    workspaceId: found.vaultId,
+    scope: "workspace",
+    workspace: { organizationId: caller.organizationId },
+  };
+  const { count } =
+    found.table === "secret"
+      ? await db.secret.updateMany({
+          where: { ...where, ...atVersion(ifVersion) },
+          data: { enabled },
+        })
+      : await db.appConnection.updateMany({ where, data: { enabled } });
+  if (count === 0) throw await staleOrGone(caller, serviceId, ifVersion);
+  return getService(caller, serviceId);
+};
+
+/**
+ * Moves a key to another vault the caller can use: in one
+ * transaction under both vaults' locks, its permission rules on the old
+ * vault go, the row moves, and the defaults are written on the new vault.
+ * Both vaults republish. The caller flushes both from the gateway.
+ */
+export const moveService = async (
+  caller: VaultCaller,
+  serviceId: string,
+  toVaultId: string,
+  ifVersion: number | undefined,
+  /** Told how many waiting access requests the move closed. Required: a caller that forgot it would audit 0. */
+  closed: ClosedRequests,
+): Promise<{ service: ServiceView; fromVaultId: string }> => {
+  let closedInside = 0;
+  const found = await findService(caller, serviceId);
+  if (found.table === "connection") {
+    // A connection carries a sign-in, copies and app settings tied to its
+    // vault, so it cannot be moved.
+    throw new ServiceError(
+      "UNPROCESSABLE",
+      "Apps cannot be moved. Connect the app again in the other vault.",
+    );
+  }
+  // The target is checked like any vault: 404 outside the organization,
+  // 403 when the caller cannot use it.
+  await assertVaultAccess(caller, toVaultId);
+  const fromVaultId = found.vaultId;
+  if (toVaultId === fromVaultId) {
+    return { service: await getService(caller, serviceId), fromVaultId };
+  }
+  const service: PermissionService = { table: "secret", id: serviceId };
+  await withVaultPolicyTx(
+    toVaultId,
+    caller.userId,
+    async (tx) => {
+      await assertNameFree(tx, toVaultId, found.row.name, serviceId);
+      // A custom rule that names the key would follow it to a
+      // vault it does not belong to. Removing just its target would widen
+      // it (a rule with no target matches everything), so refuse instead.
+      const other = await tx.policyRuleV2.findFirst({
+        where: {
+          status: "draft",
+          NOT: { source: PERMISSION_SOURCE, workspaceId: fromVaultId },
+          // Fenced like every query, though the key is already fenced.
+          OR: [
+            { workspace: { organizationId: caller.organizationId } },
+            { organizationId: caller.organizationId },
+          ],
+          targets: { some: { secretId: serviceId } },
+        },
+        select: { id: true },
+      });
+      if (other) {
+        throw new ServiceError(
+          "CONFLICT",
+          "A policy rule names this key. Remove it from the rule first.",
+        );
+      }
+      await deleteServicePermissionsInTx(tx, fromVaultId, service);
+      const { count } = await tx.secret.updateMany({
+        where: {
+          id: serviceId,
+          workspaceId: fromVaultId,
+          scope: "workspace",
+          workspace: { organizationId: caller.organizationId },
+          ...atVersion(ifVersion),
+        },
+        data: { workspaceId: toVaultId },
+      });
+      if (count === 0) throw await staleOrGone(caller, serviceId, ifVersion);
+      // A session lists services of its own vault only. The key left that
+      // vault, so it leaves the lists of the sessions there, in this write.
+      // On the new vault no session has it until someone adds it.
+      await tx.agentSessionAccess.deleteMany({
+        where: { organizationId: caller.organizationId, secretId: serviceId },
+      });
+      // And a request that still waits for it there can no longer be
+      // allowed: it closes with the move.
+      closedInside = await expireServiceRequestsInTx(
+        tx,
+        { organizationId: caller.organizationId, vaultId: fromVaultId },
+        service,
+      );
+      await writeServicePermissionsInTx(
+        tx,
+        caller.organizationId,
+        toVaultId,
+        service,
+        KEY_DEFAULT,
+        caller.userId,
+      );
+    },
+    [fromVaultId],
+  );
+  closed.count += closedInside;
+  return { service: await getService(caller, serviceId), fromVaultId };
+};
+
+/**
+ * Deletes a service softly: it leaves every read at once (the gateway, lists,
+ * counts) and stays restorable until the daily job destroys it.
+ * Its permission rules stay: a rule naming a deleted service resolves to
+ * nothing, and a restore brings the service back with the access it had. A
+ * key is marked in its vault's policy transaction. An app goes through the
+ * connection delete (its copies get their own key first).
+ *
+ * An access request that still waits for the service is closed in the same
+ * transaction: nobody could allow it. A restore does not reopen it.
+ */
+export const deleteService = async (
+  caller: VaultCaller,
+  serviceId: string,
+  /** Told how many waiting access requests the delete closed. Required, as in `moveService`. */
+  closed: ClosedRequests,
+): Promise<{
+  id: string;
+  name: string;
+  vaultId: string;
+  kind: ServiceKind;
+}> => {
+  const found = await findService(caller, serviceId);
+  const vaultId = found.vaultId;
+  if (found.table === "secret") {
+    let closedInside = 0;
+    await withVaultPolicyTx(vaultId, caller.userId, async (tx) => {
+      const { count } = await tx.secret.updateMany({
+        where: {
+          id: serviceId,
+          workspaceId: vaultId,
+          scope: "workspace",
+          workspace: { organizationId: caller.organizationId },
+          deletedAt: null,
+        },
+        data: { deletedAt: new Date() },
+      });
+      if (count === 0) throw serviceNotFound();
+      closedInside = await expireServiceRequestsInTx(
+        tx,
+        { organizationId: caller.organizationId, vaultId },
+        { table: "secret", id: serviceId },
+      );
+    });
+    closed.count += closedInside;
+    return {
+      id: serviceId,
+      name: found.row.name,
+      vaultId,
+      kind: secretKind(found.row.type),
+    };
+  }
+  // The connection delete closes its waiting requests itself.
+  await deleteConnection(
+    { workspaceId: vaultId },
+    serviceId,
+    undefined,
+    closed,
+  );
+  return {
+    id: serviceId,
+    name: found.row.label ?? found.row.provider,
+    vaultId,
+    kind: "app",
+  };
+};
+
+/**
+ * A deleted service, by id, inside the caller's organization, in a vault they
+ * may use. Sees deleted rows on purpose: only a restore reads it.
+ */
+const findDeletedService = async (
+  caller: VaultCaller,
+  serviceId: string,
+): Promise<FoundService> => {
+  const fence = {
+    id: serviceId,
+    scope: "workspace",
+    workspace: { organizationId: caller.organizationId },
+    deletedAt: { not: null },
+  };
+  const [secret, connection] = await Promise.all([
+    db.secret.findFirst({ where: fence, select: secretSelect }),
+    db.appConnection.findFirst({ where: fence, select: connectionSelect }),
+  ]);
+  let found: FoundService | null = null;
+  if (secret?.workspaceId) {
+    found = { table: "secret", row: secret, vaultId: secret.workspaceId };
+  } else if (connection?.workspaceId) {
+    found = {
+      table: "connection",
+      row: connection,
+      vaultId: connection.workspaceId,
+    };
+  }
+  if (!found) throw serviceNotFound();
+  await assertVaultAccess(caller, found.vaultId);
+  return found;
+};
+
+/**
+ * Destroys a deleted service for good, with its versions and permission
+ * rules, audited DESTROY with its id and name by the caller. The caller
+ * must be able to use its vault. A live service answers 409: delete it first,
+ * so a destroy never skips "Recently deleted".
+ */
+export const destroyService = async (
+  caller: VaultCaller & { userEmail: string },
+  serviceId: string,
+): Promise<DeletedServiceRef> => {
+  let found: FoundService;
+  try {
+    found = await findDeletedService(caller, serviceId);
+  } catch (e) {
+    if (e instanceof ServiceError && e.code === "NOT_FOUND") {
+      // A live service of this organization: say so, never for another's.
+      await findService(caller, serviceId);
+      throw new ServiceError(
+        "CONFLICT",
+        "Delete this service first. It can then be destroyed from Recently deleted.",
+      );
+    }
+    throw e;
+  }
+  const ref: DeletedServiceRef = {
+    table: found.table,
+    id: serviceId,
+    vaultId: found.vaultId,
+    organizationId: caller.organizationId,
+    name:
+      found.table === "secret"
+        ? found.row.name
+        : (found.row.label ?? found.row.provider),
+  };
+  const done = await destroyDeletedService(ref, {
+    kind: "user",
+    userId: caller.userId,
+    userEmail: caller.userEmail,
+  });
+  // Gone between the read and the write: another destroy got there first.
+  if (!done) throw serviceNotFound();
+  return ref;
+};
+
+/**
+ * Brings a deleted service back, with the permissions it had (they were never
+ * removed). Refused with 409 when a live service of its vault took its name
+ * since, and by the plan's quota like a create. Answers the service.
+ */
+export const restoreService = async (
+  caller: VaultCaller,
+  serviceId: string,
+): Promise<ServiceView> => {
+  const found = await findDeletedService(caller, serviceId);
+  const vaultId = found.vaultId;
+  // A restore goes through the create hooks, so any later limit applies to
+  // it too.
+  if (found.table === "secret") {
+    await getResourceHooks().beforeCreateSecret(caller.organizationId);
+  } else {
+    await getConnectionHooks().beforeCreate(caller.organizationId);
+  }
+  await withVaultPolicyTx(vaultId, caller.userId, async (tx) => {
+    const name =
+      found.table === "secret"
+        ? found.row.name
+        : (found.row.label ?? found.row.provider);
+    await assertNameFree(tx, vaultId, name, serviceId).catch((e: unknown) => {
+      if (e instanceof ServiceError && e.code === "CONFLICT") {
+        throw new ServiceError(
+          "CONFLICT",
+          `This vault already holds a service named "${name}". Rename it, then restore.`,
+        );
+      }
+      throw e;
+    });
+    const where = {
+      id: serviceId,
+      workspaceId: vaultId,
+      scope: "workspace",
+      workspace: { organizationId: caller.organizationId },
+      deletedAt: { not: null },
+    };
+    const { count } =
+      found.table === "secret"
+        ? await tx.secret.updateMany({ where, data: { deletedAt: null } })
+        : await tx.appConnection.updateMany({
+            where,
+            data: { deletedAt: null },
+          });
+    if (count === 0) throw serviceNotFound();
+  });
+  return getService(caller, serviceId);
+};
+
+/**
+ * Replaces a service's permissions on its vault: every permission rule that
+ * targets it goes, and the new ones are written, then the vault
+ * republishes. `service: null` with no tools leaves none.
+ */
+export const putServicePermissions = async (
+  caller: VaultCaller,
+  serviceId: string,
+  write: PermissionWrite,
+): Promise<{ permissions: ServicePermissions; vaultId: string }> => {
+  const found = await findService(caller, serviceId);
+  const service =
+    found.table === "secret"
+      ? secretServiceOf(found.row)
+      : connectionServiceOf(found.row);
+  assertPermissionWrite(service, write);
+  await assertLevelsAllowed(found.vaultId, write);
+  await withVaultPolicyTx(found.vaultId, caller.userId, async (tx) => {
+    await deleteServicePermissionsInTx(tx, found.vaultId, service);
+    await writeServicePermissionsInTx(
+      tx,
+      caller.organizationId,
+      found.vaultId,
+      service,
+      write,
+      caller.userId,
+    );
+  });
+  return {
+    permissions: await getServicePermissions(caller, serviceId),
+    vaultId: found.vaultId,
+  };
+};
+
+/** A key the caller may edit, for its versions. An app has none (422). */
+const findKey = async (caller: VaultCaller, serviceId: string) => {
+  const found = await findService(caller, serviceId).catch((error: unknown) => {
+    if (error instanceof ServiceError && error.code === "FORBIDDEN")
+      throw serviceNotFound();
+    throw error;
+  });
+  if (found.table !== "secret") {
+    throw new ServiceError(
+      "UNPROCESSABLE",
+      "An app has no versions: its sign-in is renewed, not edited.",
+    );
+  }
+  return found;
+};
+
+/** A key's versions, newest first. Never a value. */
+export const listServiceVersions = async (
+  caller: VaultCaller,
+  serviceId: string,
+): Promise<VersionView[]> => {
+  await findKey(caller, serviceId);
+  return listVersions(caller.organizationId, serviceId);
+};
+
+/**
+ * Puts a key's version `n` back as a new version. The same rights as an
+ * edit: anyone who may use the vault. A 1Password version restores its
+ * reference, never a value read from 1Password.
+ */
+export const restoreServiceVersion = async (
+  caller: VaultCaller,
+  serviceId: string,
+  n: number,
+): Promise<{
+  service: ServiceView;
+  fromVersion: number;
+  version: number;
+  restoredCreatedAt: Date;
+}> => {
+  const found = await findKey(caller, serviceId);
+  const restored = await db.$transaction((tx) =>
+    restoreVersionInTx(
+      tx,
+      {
+        secretId: serviceId,
+        organizationId: caller.organizationId,
+        scope: { workspaceId: found.vaultId },
+      },
+      n,
+      caller.userId,
+    ),
+  );
+  return {
+    service: await getService(caller, serviceId),
+    fromVersion: n,
+    version: restored.version,
+    restoredCreatedAt: restored.restoredCreatedAt,
+  };
+};
+
+/**
+ * Sets a key's value: a new version, sealed for the key's own row and for
+ * the version row, and `rotatedAt` now. The same rights as an edit: anyone
+ * who may use the vault. `expected` is the version the caller read; a newer
+ * one answers 409 and nothing is written. Never logs or returns the value.
+ */
+export const replaceServiceValue = async (
+  caller: VaultCaller,
+  serviceId: string,
+  value: string,
+  expected: number,
+): Promise<{ vaultId: string; fromVersion: number; version: number }> => {
+  // Fences the organization, vault-scoped keys only, and the caller's
+  // vault: everything after this runs only for a key they may use.
+  const found = await findKey(caller, serviceId);
+  const owner = await db.secret.findFirst({
+    where: { id: serviceId, workspaceId: found.vaultId, deletedAt: null },
+    select: { valueSource: true, injectionConfig: true, workspaceId: true },
+  });
+  if (!owner?.workspaceId) throw serviceNotFound();
+  if (owner.valueSource === "onepassword") {
+    throw new ServiceError(
+      "UNPROCESSABLE",
+      "This key reads its value from 1Password. Change it there.",
+    );
+  }
+  if (owner.valueSource === "keepersecurity") {
+    throw new ServiceError(
+      "UNPROCESSABLE",
+      "This key reads its value from Keeper. Change it there.",
+    );
+  }
+  // updateSecret checks a path value only beside a new injection config.
+  // Fixed words: the value is never quoted back.
+  if (
+    isPathInjection(owner.injectionConfig) &&
+    !isPathSafeValue(value.trim())
+  ) {
+    throw new ServiceError(
+      "UNPROCESSABLE",
+      "This key is sent in the URL path, so its value cannot hold / ? # % spaces or control characters.",
+    );
+  }
+  try {
+    await updateSecret(
+      // The key's own owner, from its row, never a vault id from the URL.
+      { workspaceId: owner.workspaceId },
+      serviceId,
+      { value },
+      { userId: caller.userId, ifVersion: expected },
+    );
+  } catch (error) {
+    if (error instanceof ServiceError && error.code === "BAD_REQUEST") {
+      throw new ServiceError("UNPROCESSABLE", "Enter a value.");
+    }
+    if (error instanceof ServiceError && error.code === "NOT_FOUND") {
+      throw serviceNotFound();
+    }
+    throw error;
+  }
+  return {
+    vaultId: found.vaultId,
+    fromVersion: expected,
+    version: expected + 1,
+  };
+};
+
+/**
+ * Check and set: the caller read the service at version `expected`. A key
+ * that has a newer one answers 409. An app has no versions, so any value
+ * but 0 is stale for it.
+ */
+export const assertServiceVersion = async (
+  caller: VaultCaller,
+  serviceId: string,
+  expected: number,
+): Promise<void> => {
+  const found = await findService(caller, serviceId).catch((error: unknown) => {
+    if (error instanceof ServiceError && error.code === "FORBIDDEN")
+      throw serviceNotFound();
+    throw error;
+  });
+  const current =
+    found.table === "secret"
+      ? ((
+          await db.secret.findFirst({
+            where: {
+              deletedAt: null,
+              id: serviceId,
+              workspaceId: found.vaultId,
+            },
+            select: { currentVersion: true },
+          })
+        )?.currentVersion ?? 0)
+      : 0;
+  if (current !== expected) {
+    throw new ServiceError(
+      "CONFLICT",
+      `The service changed since you read it (now version ${current}). Read it again.`,
+    );
+  }
+};

@@ -16,7 +16,7 @@
 //!    ([`crate::refresh`]) as `rejected`, so it is replaced exactly once
 //!    across instances however many requests were refused with it. A
 //!    refresh-token refusal still flags the connection, and the agent is
-//!    answered `connection_needs_reconnect`;
+//!    answered `service_needs_reconnect`;
 //! 2. the cached injection rules and connect responses that still hold the
 //!    refused token are dropped, so the next request resolves the new one;
 //! 3. a request without a body is sent once more with the new token. The
@@ -31,7 +31,7 @@
 //! W-18029118). Unguarded, every request would spend the refresh token and be
 //! sent twice. So a refusal of the token a recovery just obtained is not
 //! recovered again for ten minutes: the agent is answered
-//! `connection_needs_reconnect` (without flagging the connection), so it asks
+//! `service_needs_reconnect` (without flagging the connection), so it asks
 //! the user instead of retrying into the same refusal.
 
 use tracing::{info, warn};
@@ -141,7 +141,7 @@ pub enum Recovery {
     /// Only the user can fix it: the refresh token was refused (the
     /// connection is flagged), or the provider refused even the token a
     /// refresh just obtained (a session policy, an admin revoking sessions).
-    /// The agent is answered `connection_needs_reconnect` instead of the
+    /// The agent is answered `service_needs_reconnect` instead of the
     /// provider's raw 401, so it asks the user rather than retrying. The
     /// connection is not flagged for the second case: a policy the org
     /// relaxes later fixes it without one.

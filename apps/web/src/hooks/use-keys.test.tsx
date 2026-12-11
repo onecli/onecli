@@ -1,6 +1,10 @@
 // @vitest-environment jsdom
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  QueryClient,
+  QueryClientProvider,
+  useQuery,
+} from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { queryKeysFor } from "@/lib/api/keys";
@@ -17,15 +21,13 @@ vi.mock("sonner", () => ({
 const api = vi.hoisted(() => ({
   list: vi.fn<(cursor?: string | null) => Promise<V2Page<Key>>>(),
   create: vi.fn<(key: NewKey) => Promise<CreatedKey>>(),
-  revoke: vi.fn<(id: string) => Promise<void>>(),
+  revoke:
+    vi.fn<
+      (id: string, options: { revokeAuthKeys: boolean }) => Promise<void>
+    >(),
   confirm: vi.fn<(password: string) => Promise<void>>(),
 }));
 vi.mock("@/lib/api/v2-keys", () => api);
-
-const gateway = vi.hoisted(() => ({
-  invalidateGatewayCache: vi.fn<() => Promise<void>>(),
-}));
-vi.mock("@/lib/api/cache", () => gateway);
 
 const { useApiKeys, useConfirmItsYou, useCreateApiKey, useRevokeApiKey } =
   await import("./use-keys");
@@ -41,10 +43,13 @@ const key = (n: number): Key => ({
   createdAt: "2026-11-01T10:00:00.000Z",
   expiresAt: null,
   lastUsedAt: null,
+  authKeyCount: 0,
 });
 
-const PLANTED = "oc_key_planted0123_planted0123456789";
+// Built from parts: a scanner reads the shape, not the word "planted".
+const PLANTED = ["oc", "key", "planted0123", "planted0123456789"].join("_");
 const PASSWORD = "planted-password-0123456789";
+const REVOKE = { id: "k1", revokeAuthKeys: true };
 const NEW: NewKey = {
   name: "Key 1",
   permissions: ["manage"],
@@ -89,7 +94,6 @@ const k = () => queryKeys.v2;
 
 afterEach(() => {
   for (const fn of Object.values(api)) fn.mockReset();
-  gateway.invalidateGatewayCache.mockReset();
   vi.mocked(toast.success).mockClear();
   vi.mocked(toast.error).mockClear();
 });
@@ -218,52 +222,96 @@ describe("useCreateApiKey", () => {
     expect(toast.error).not.toHaveBeenCalled();
     expect(toast.success).not.toHaveBeenCalled();
     expect(client.getQueryState(k().apiKeys.list())?.isInvalidated).toBe(false);
-    expect(gateway.invalidateGatewayCache).not.toHaveBeenCalled();
-  });
-
-  it("does not tell the gateway: a new key changes nothing it holds", async () => {
-    api.create.mockResolvedValue({ ...key(1), key: PLANTED });
-    const { wrapper } = setup();
-    const { result } = renderHook(() => useCreateApiKey(), { wrapper });
-    await act(async () => {
-      await result.current.mutateAsync({ key: NEW, reveal: () => undefined });
-    });
-    expect(gateway.invalidateGatewayCache).not.toHaveBeenCalled();
   });
 });
 
 describe("useRevokeApiKey", () => {
-  it("revokes by id, says so and marks the list stale, without telling the gateway", async () => {
+  it("revokes by id, says so and marks the list stale", async () => {
     api.revoke.mockResolvedValue(undefined);
     const { client, wrapper } = setup();
     client.setQueryData(k().apiKeys.list(), { seeded: 1 });
     client.setQueryData(k().vaults.list("", null), { seeded: 1 });
+    client.setQueryData(k().agentSessions.list(null, "live", "", null), {
+      seeded: 1,
+    });
+    client.setQueryData(k().identities.ownComputers(), { seeded: 1 });
     const { result } = renderHook(() => useRevokeApiKey(), { wrapper });
     await act(async () => {
-      await result.current.mutateAsync("k1");
+      await result.current.mutateAsync(REVOKE);
     });
-    expect(api.revoke.mock.calls).toEqual([["k1"]]);
+    // The auth keys it made may have gone with it.
+    expect(
+      client.getQueryState(k().identities.ownComputers())?.isInvalidated,
+    ).toBe(true);
+    expect(api.revoke.mock.calls).toEqual([["k1", { revokeAuthKeys: true }]]);
     expect(toast.success).toHaveBeenCalledWith("Key revoked");
     expect(client.getQueryState(k().apiKeys.list())?.isInvalidated).toBe(true);
+    // A session names the person's live key that started it.
+    expect(
+      client.getQueryState(k().agentSessions.list(null, "live", "", null))
+        ?.isInvalidated,
+    ).toBe(true);
     expect(client.getQueryState(k().vaults.list("", null))?.isInvalidated).toBe(
       false,
     );
-    expect(gateway.invalidateGatewayCache).not.toHaveBeenCalled();
   });
 
-  it("on a refusal: no toast, nothing stale, the gateway not told", async () => {
-    api.revoke.mockRejectedValue(refusal(404));
+  it("on a refusal: no toast, nothing stale", async () => {
+    api.revoke.mockRejectedValue(refusal(403));
     const { client, wrapper } = setup();
     client.setQueryData(k().apiKeys.list(), { seeded: 1 });
     const { result } = renderHook(() => useRevokeApiKey(), { wrapper });
     await act(async () => {
-      await result.current.mutateAsync("k1").catch(() => undefined);
+      await result.current.mutateAsync(REVOKE).catch(() => undefined);
     });
     await waitFor(() => expect(result.current.isError).toBe(true));
     expect(toast.success).not.toHaveBeenCalled();
     expect(toast.error).not.toHaveBeenCalled();
     expect(client.getQueryState(k().apiKeys.list())?.isInvalidated).toBe(false);
-    expect(gateway.invalidateGatewayCache).not.toHaveBeenCalled();
+  });
+
+  it("on a 404, revoked elsewhere since: asks the key and session lists again, with no toast", async () => {
+    api.revoke.mockRejectedValue(refusal(404));
+    const { client, wrapper } = setup();
+    client.setQueryData(k().apiKeys.list(), { seeded: 1 });
+    client.setQueryData(k().agentSessions.list(null, "live", "", null), {
+      seeded: 1,
+    });
+    const { result } = renderHook(() => useRevokeApiKey(), { wrapper });
+    await act(async () => {
+      await result.current.mutateAsync(REVOKE).catch(() => undefined);
+    });
+    expect(toast.success).not.toHaveBeenCalled();
+    // The list no longer shows the key as live.
+    expect(client.getQueryState(k().apiKeys.list())?.isInvalidated).toBe(true);
+    expect(
+      client.getQueryState(k().agentSessions.list(null, "live", "", null))
+        ?.isInvalidated,
+    ).toBe(true);
+  });
+});
+
+describe("useRevokeApiKey, and a session list on screen", () => {
+  // The sessions name the person's live keys, so they are stale. They are
+  // not read again at once: the Keys page shows none of them.
+  it("marks a session list stale without asking for it again", async () => {
+    api.revoke.mockResolvedValue(undefined);
+    const { client, wrapper } = setup();
+    const readSessions = vi.fn(async () => ({ seeded: 1 }));
+    const sessionsKey = k().agentSessions.list("v1", "live", "", null);
+    const shown = renderHook(
+      () => useQuery({ queryKey: sessionsKey, queryFn: readSessions }),
+      { wrapper },
+    );
+    await waitFor(() => expect(shown.result.current.isSuccess).toBe(true));
+    expect(readSessions).toHaveBeenCalledTimes(1);
+
+    const { result } = renderHook(() => useRevokeApiKey(), { wrapper });
+    await act(async () => {
+      await result.current.mutateAsync(REVOKE);
+    });
+    expect(client.getQueryState(sessionsKey)?.isInvalidated).toBe(true);
+    expect(readSessions).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -137,9 +137,7 @@ describe("self-hosted sign-up screen", () => {
     // think they are about to start over.
     renderScreen({ adoptsExistingInstall: true });
     expect(
-      screen.getByText(
-        /existing organization, workspaces, agents and API keys/i,
-      ),
+      screen.getByText(/existing organization, vaults, services and API keys/i),
     ).toBeTruthy();
   });
 
@@ -159,7 +157,7 @@ describe("self-hosted sign-up screen", () => {
       purpose: {
         lockedEmail: "fixed@example.test",
         title: "Finish setting up",
-        subtitle: "For the example workspace.",
+        subtitle: "For the example team.",
       },
     });
 
@@ -170,7 +168,7 @@ describe("self-hosted sign-up screen", () => {
     expect(
       screen.getByRole("heading", { name: "Finish setting up" }),
     ).toBeTruthy();
-    expect(screen.getByText("For the example workspace.")).toBeTruthy();
+    expect(screen.getByText("For the example team.")).toBeTruthy();
     // Drawn in the onboarding frame like every other sign-up, as the
     // page's one main and one heading.
     const mains = screen.getAllByRole("main");
@@ -232,6 +230,28 @@ describe("self-hosted sign-up screen", () => {
     cleanup();
     renderScreen({ firstAccount: true, adoptsExistingInstall: true });
     expect(screen.queryByRole("link", { name: "Log in" })).toBeNull();
+  });
+
+  it("points an agent to this install's own auth.md, except on a purposed screen", () => {
+    const authMdUrl = "https://onecli.example.test/auth.md";
+    renderScreen({ authMdUrl });
+    expect(
+      screen.getByRole("link", { name: "auth.md" }).getAttribute("href"),
+    ).toBe(authMdUrl);
+
+    // The first account too: an agent setting an install up for its person
+    // lands here first.
+    cleanup();
+    renderScreen({ authMdUrl, firstAccount: true });
+    expect(screen.getByRole("link", { name: "auth.md" })).toBeTruthy();
+
+    cleanup();
+    renderScreen({ authMdUrl, purpose: { title: "Finish setting up" } });
+    expect(screen.queryByText(/Are you an AI agent\?/)).toBeNull();
+
+    cleanup();
+    renderScreen();
+    expect(screen.queryByText(/Are you an AI agent\?/)).toBeNull();
   });
 
   it("a purpose that asks for it sends a Google signup back to this URL", async () => {

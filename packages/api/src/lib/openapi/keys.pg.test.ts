@@ -314,6 +314,40 @@ describe.skipIf(!PROOF_URL)("managing keys (real PostgreSQL)", () => {
     ).toBeNull();
   });
 
+  it("lists only the caller's own keys: another member's onecli login in the same organization is not there", async () => {
+    // The dashboard's "<first name> is connected" line reads this list, so
+    // one person's sign-in must never light it for another.
+    await db.organizationMember.create({
+      data: {
+        organizationId: ORG,
+        userId: OTHER_USER,
+        userEmail: `${OTHER_USER}@example.com`,
+        role: "member",
+      },
+    });
+    await db.managingKey.create({
+      data: {
+        organizationId: ORG,
+        userId: OTHER_USER,
+        tokenId: "yyyyyyyyyyyy",
+        secretHash: "e".repeat(64),
+        name: "onecli login on a terminal",
+        permissions: ["manage"],
+        createdVia: "cli_login",
+        agentKind: "claude",
+        expiresAt: new Date(Date.now() + 86_400_000),
+      },
+    });
+    const mine = await created(await makeKey({ name: "mine" }));
+    const res = await app.request("/v2/keys", { headers: sessionHeaders });
+    expect(res.status).toBe(200);
+    const { data } = (await res.json()) as {
+      data: { id: string; createdVia: string }[];
+    };
+    expect(data.map((k) => k.id)).toEqual([mine.id]);
+    expect(data.some((k) => k.createdVia === "cli_login")).toBe(false);
+  });
+
   it("an approve-only key reaches no manage route", async () => {
     const key = await created(
       await makeKey({ name: "approver", permissions: ["approve"] }),
@@ -324,6 +358,38 @@ describe.skipIf(!PROOF_URL)("managing keys (real PostgreSQL)", () => {
       headers: keyHeaders(key.key),
     });
     expect(list.status).toBe(403);
+  });
+
+  it("only an approve key reads access requests", async () => {
+    const manager = await created(
+      await makeKey({ name: "manage", permissions: ["manage"] }),
+    );
+    for (const path of ["/v2/access-requests", "/v2/access-requests/any"]) {
+      const res = await app.request(path, {
+        headers: keyHeaders(manager.key),
+      });
+      expect(res.status, path).toBe(403);
+    }
+    const answer = await app.request("/v2/access-requests/any", {
+      method: "PATCH",
+      headers: keyHeaders(manager.key),
+      body: JSON.stringify({ decision: "allow" }),
+    });
+    expect(answer.status).toBe(403);
+    const approver = await created(
+      await makeKey({ name: "answers", permissions: ["approve"] }),
+    );
+    // The approve key is let in: the list answers, and an id nobody has is
+    // not found (not refused).
+    for (const [path, status] of [
+      ["/v2/access-requests", 200],
+      ["/v2/access-requests/any", 404],
+    ] as const) {
+      const res = await app.request(path, {
+        headers: keyHeaders(approver.key),
+      });
+      expect(res.status, path).toBe(status);
+    }
   });
 
   it("an old oc_ key, stored as its hash, keeps its one workspace", async () => {

@@ -7,14 +7,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use futures_util::{StreamExt, TryStreamExt};
-use http_body_util::{BodyExt, Either, Full};
-use hyper::body::{Bytes, Frame, Incoming};
+use futures_util::StreamExt;
+use http_body_util::{BodyExt, Either};
+use hyper::body::{Bytes, Incoming};
 use hyper::header::HeaderName;
 use hyper::{Request, Response, StatusCode};
 use tracing::{info, warn};
 
-use crate::connect::{inactive_app_for, PolicyEngineExt as _, RestrictedCredential};
+use crate::connect::{unlisted_app_for, withheld_for, OutOfSession, PolicyEngineExt as _};
 use approval::hold::HoldOutcome;
 use approval::{ApprovalStore, PendingApproval, APPROVAL_TIMEOUT_SECS};
 use cache::CacheStore;
@@ -48,7 +48,7 @@ const HOP_BY_HOP_HEADERS: &[&str] = &[
 /// `content-length` (recalculated by reqwest from the body).
 fn is_forwarded_request_header(name: &HeaderName) -> bool {
     let s = name.as_str();
-    if s == "host" || s == "content-length" || s == crate::connect::CONNECTION_ID_HEADER {
+    if s == "host" || s == "content-length" || s == crate::connect::SERVICE_ID_HEADER {
         return false;
     }
     // The agent's batch-grouping headers are for OneCLI only: never leak
@@ -56,14 +56,24 @@ fn is_forwarded_request_header(name: &HeaderName) -> bool {
     if approval::BATCH_HEADERS.contains(&s) {
         return false;
     }
+    // The gateway's own AWS headers carry a stored credential's fields from
+    // injection to the signing step. Only injection may set one: a role, an
+    // external id or a key the agent sent is never signed with.
+    if s.starts_with(INTERNAL_AWS_HEADER_PREFIX) {
+        return false;
+    }
     !HOP_BY_HOP_HEADERS.contains(&s)
 }
+
+/// Every header the AWS finalizers read starts with this (`apps`'
+/// `credential_headers` for `aws` and `aws-role`).
+const INTERNAL_AWS_HEADER_PREFIX: &str = "x-onecli-aws-";
 
 /// Returns true if a response header should be forwarded back to the client.
 ///
 /// Strips hop-by-hop headers, and the gateway's own decision header: only an
 /// answer the gateway made may carry it (agents trust it, and act on the
-/// `connect_url` of a `no_credential` answer), so the API called can never
+/// `connect_url` of a `no_service` answer), so the API called can never
 /// pass one off as the gateway's. `content-length` is preserved: it is
 /// required for HEAD responses and correct HTTP/1.1 framing.
 fn is_forwarded_response_header(name: &HeaderName) -> bool {
@@ -251,7 +261,7 @@ fn param_is_url_realm(param: &str) -> bool {
 /// registry / OAuth2 token-exchange the client resolves ITSELF (the anonymous
 /// Docker Registry v2 token dance, or its own creds). In that case the gateway
 /// must forward the real 401 so the client can complete auth, NOT hijack it
-/// with the `credential_not_found` nudge (which would strip the challenge and
+/// with the `no_service` nudge (which would strip the challenge and
 /// break every `podman pull` / `docker pull` of a public image).
 ///
 /// Deliberately narrow: `Basic`, a label-realm `Bearer` (`realm="OpenAI API"`),
@@ -392,8 +402,8 @@ pub async fn materialize_injections<'a>(
                     path = %super::log_redact::redact_for_log(path),
                     "connection needs reconnect; the allowed request was not forwarded"
                 );
-                return Err(Box::new(response::connection_needs_reconnect(
-                    &crate::connect::ConnectionChoice::from_row(&pending.conn),
+                return Err(Box::new(response::service_needs_reconnect(
+                    &crate::connect::ServiceChoice::from_row(&pending.conn),
                     Some(pending.workspace_id.as_str()),
                 )));
             }
@@ -410,7 +420,7 @@ pub async fn materialize_injections<'a>(
                     serde_json::json!({
                         "error": response::ERROR_CREDENTIAL_UNAVAILABLE,
                         "message": format!(
-                            "OneCLI could not obtain a credential for the {} connection, \
+                            "OneCLI could not obtain a credential for the {} service, \
                              so the request was not forwarded.",
                             pending.conn.provider
                         ),
@@ -472,12 +482,13 @@ pub async fn forward_request(
         approval_store,
         engine,
         context::hooks::usage_meter(),
+        &crate::connect::FromDatabase,
     )
     .await
 }
 
-/// [`forward_request`] with the usage meter passed in: the build's own on
-/// the request path, a test's in a test.
+/// [`forward_request`] with the usage meter and the release check passed
+/// in: the build's own on the request path, a test's in a test.
 #[allow(clippy::too_many_arguments)]
 async fn forward_request_metered(
     req: Request<Incoming>,
@@ -491,6 +502,7 @@ async fn forward_request_metered(
     approval_store: &Arc<dyn ApprovalStore>,
     engine: &crate::connect::PolicyEngine,
     meter: &dyn context::hooks::UsageMeter,
+    release: &dyn crate::connect::ReleaseCheck,
 ) -> Result<Response<hooks::ForwardResponseBody>> {
     let start = std::time::Instant::now();
     let method = req.method().clone();
@@ -731,7 +743,7 @@ async fn forward_request_metered(
                 method.as_str(),
                 &path,
                 host,
-                proxy_ctx.agent_id.as_deref(),
+                proxy_ctx.session_id.as_deref(),
                 proxy_ctx.workspace_id.as_deref(),
             ));
         }
@@ -747,7 +759,7 @@ async fn forward_request_metered(
                 method.as_str(),
                 &path,
                 rule_name,
-                proxy_ctx.agent_id.as_deref(),
+                proxy_ctx.session_id.as_deref(),
                 proxy_ctx.workspace_id.as_deref(),
             ));
         }
@@ -797,7 +809,7 @@ async fn forward_request_metered(
     // Apply injection rules. `upstream_path` may gain query-param secrets, so
     // it is never logged; log lines name the masked `url` instead.
     let mut upstream_path = path.clone();
-    let (injection_count, item_refs) =
+    let (injection_count, service_refs) =
         inject::apply_injections_tracked(&mut headers, &mut upstream_path, &injection_rules);
     let upstream_url = format!("{scheme}://{host}{upstream_path}");
 
@@ -837,16 +849,20 @@ async fn forward_request_metered(
         if let PolicyDecision::ManualApproval { rule_id } = &decision {
             info!(method = %method, url = %url, rule_id = %rule_id, "MANUAL APPROVAL required");
 
-            let workspace_id = match proxy_ctx.workspace_id.as_deref() {
-                Some(id) => id,
-                None => {
-                    warn!(url = %url, "manual approval requires authenticated agent");
-                    return Ok(response::approval_store_unavailable());
-                }
+            // A request is held only for a known session of a known vault:
+            // its approval and its watch are found by these ids.
+            let (Some(workspace_id), Some(org_id), Some(session_id)) = (
+                proxy_ctx.workspace_id.as_deref(),
+                proxy_ctx.organization_id.as_deref(),
+                proxy_ctx.session_id.as_deref(),
+            ) else {
+                warn!(url = %url, "manual approval requires an agent session");
+                return Ok(response::approval_store_unavailable());
             };
-            let org_id = proxy_ctx.organization_id.as_deref().unwrap_or("");
-            let agent_id = proxy_ctx.agent_id.as_deref().unwrap_or("unknown");
-            let agent_name = proxy_ctx.agent_name.as_deref().unwrap_or("Unknown Agent");
+            let session_name = proxy_ctx
+                .session_name
+                .as_deref()
+                .unwrap_or("Unknown session");
 
             // Peek a bounded prefix of the body for the summary + preview, then
             // build the forwarding body. If condition buffering already captured
@@ -985,9 +1001,8 @@ async fn forward_request_metered(
                 id: approval_id.clone(),
                 organization_id: org_id.to_string(),
                 workspace_id: workspace_id.to_string(),
-                agent_id: agent_id.to_string(),
-                agent_name: agent_name.to_string(),
-                agent_identifier: proxy_ctx.agent_identifier.clone(),
+                session_id: session_id.to_string(),
+                session_name: session_name.to_string(),
                 method: method.to_string(),
                 scheme: scheme.to_string(),
                 host: host.to_string(),
@@ -1008,7 +1023,9 @@ async fn forward_request_metered(
                 rule_id: matched_rule
                     .as_ref()
                     .and_then(policy::MatchedRule::workspace_logical_id),
-                grant_tool: matched_rule.as_ref().and_then(|m| m.grant_tool.clone()),
+                always_allow_tool: matched_rule
+                    .as_ref()
+                    .and_then(|m| m.always_allow_tool.clone()),
                 created_at: now,
                 expires_at: now + APPROVAL_TIMEOUT_SECS,
             };
@@ -1044,6 +1061,8 @@ async fn forward_request_metered(
                 );
             };
 
+            // Why the session stopped, when that is what ends the hold.
+            let stopped = std::sync::OnceLock::new();
             let held = approval::hold::hold(
                 approval_store,
                 &approval,
@@ -1051,6 +1070,11 @@ async fn forward_request_metered(
                     log_id: log_id.clone(),
                     pool: engine.pool.clone(),
                 }),
+                async {
+                    let why =
+                        crate::connect::session_stopped(&engine.pool, org_id, session_id).await;
+                    let _ = stopped.set(why);
+                },
                 || {
                     emit_approval_telemetry(
                         approval_meta(202, 0),
@@ -1069,7 +1093,7 @@ async fn forward_request_metered(
                     info!(
                         url = %url,
                         approval_id = %approval_id,
-                        agent = %agent_name,
+                        session = %session_name,
                         injections = injection_count,
                         "holding request for approval"
                     );
@@ -1079,6 +1103,46 @@ async fn forward_request_metered(
 
             match held {
                 HoldOutcome::Approved { approved_by } => {
+                    // The approval says this call may run. Whether the
+                    // session may still make it is asked again, now.
+                    let release = release
+                        .release(
+                            engine,
+                            &crate::connect::HeldRequest {
+                                proxy_ctx,
+                                policy_host,
+                                method: method.as_str(),
+                                path: &path,
+                                has_injections,
+                                is_llm_host: policy::is_llm_host(host),
+                                winning_connection_id: rules.winning_connection_id.as_deref(),
+                                injected_secret_ids: &injected_secret_ids,
+                            },
+                        )
+                        .await;
+                    match release {
+                        crate::connect::Release::Go => {}
+                        crate::connect::Release::SessionOver => {
+                            warn!(url = %url, approval_id = %approval_id, "approved after its session was over; request not forwarded");
+                            emit_denied(401, "session_over", approved_by);
+                            return Ok(response::session_over());
+                        }
+                        crate::connect::Release::SessionPaused => {
+                            warn!(url = %url, approval_id = %approval_id, "approved while its session is paused; request not forwarded");
+                            emit_denied(401, "session_paused", approved_by);
+                            return Ok(response::session_paused());
+                        }
+                        crate::connect::Release::NoLongerAllowed => {
+                            warn!(url = %url, approval_id = %approval_id, "approved after its service or permission was taken away; request not forwarded");
+                            emit_denied(403, "no_longer_allowed", approved_by);
+                            return Ok(response::approval_no_longer_valid(&approval_id));
+                        }
+                        crate::connect::Release::Unavailable => {
+                            warn!(url = %url, approval_id = %approval_id, "approved, but the session could not be checked; request not forwarded");
+                            emit_denied(502, "release_check_unavailable", approved_by);
+                            return Ok(response::approval_wait_unavailable(&approval_id));
+                        }
+                    }
                     info!(url = %url, approval_id = %approval_id, "APPROVED — forwarding request");
                     approval_approved_by = approved_by;
                     (
@@ -1096,6 +1160,19 @@ async fn forward_request_metered(
                     warn!(url = %url, approval_id = %approval_id, reason, "MANUAL APPROVAL rejected");
                     emit_denied(403, reason, decided_by);
                     return Ok(response::manual_approval_denied(&approval_id, rejection));
+                }
+                HoldOutcome::Withdrawn => {
+                    let why = stopped
+                        .get()
+                        .copied()
+                        .unwrap_or(crate::connect::Stopped::Over);
+                    let reason = match why {
+                        crate::connect::Stopped::Over => "session_over",
+                        crate::connect::Stopped::Paused => "session_paused",
+                    };
+                    warn!(url = %url, approval_id = %approval_id, reason, "session stopped while held; request let go");
+                    emit_denied(401, reason, None);
+                    return Ok(response::session_stopped(why));
                 }
                 HoldOutcome::StoreUnavailable => {
                     return Ok(response::approval_store_unavailable());
@@ -1176,8 +1253,8 @@ async fn forward_request_metered(
     // ── Provider-specific body transformation ────────────────────
     let forward_body = match rules.body_transform {
         Some(apps::BodyTransform::GitHubCommitTrailer) => {
-            if let (Some(agent_name), Some(workspace_id)) = (
-                proxy_ctx.agent_name.as_deref(),
+            if let (Some(session_name), Some(workspace_id)) = (
+                proxy_ctx.session_name.as_deref(),
                 proxy_ctx.workspace_id.as_deref(),
             ) {
                 match super::transforms::github_commit_trailer::try_inject_trailer(
@@ -1185,7 +1262,7 @@ async fn forward_request_metered(
                     &method,
                     &path,
                     forward_body,
-                    agent_name,
+                    session_name,
                     workspace_id,
                 )
                 .await
@@ -1225,12 +1302,25 @@ async fn forward_request_metered(
             .await?
         }
         Some(apps::RequestFinalizer::AwsAssumeRole) => {
+            // A role is assumed only for a known session of a known vault.
+            let (Some(organization_id), Some(workspace_id), Some(session_id)) = (
+                proxy_ctx.organization_id.as_deref(),
+                proxy_ctx.workspace_id.as_deref(),
+                proxy_ctx.session_id.as_deref(),
+            ) else {
+                anyhow::bail!("no agent session to assume a role for");
+            };
             super::finalizers::aws_sts::finalize_request(
                 host,
                 method.as_str(),
                 &upstream_path,
                 &mut headers,
                 forward_body,
+                super::finalizers::aws_sts::Caller {
+                    organization_id,
+                    workspace_id,
+                    session_id,
+                },
             )
             .await?
         }
@@ -1279,8 +1369,9 @@ async fn forward_request_metered(
     // an error its caller may drop. A request to a host none of the agent's
     // host-bound connections serves is told the bound host instead.
     let undelivered = |e: reqwest::Error| {
+        let closed = closed_during_handshake(&e);
         let error = send_failure(e, &url);
-        warn!(method = %method, error = ?error, "upstream send failed");
+        warn!(method = %method, error = ?error, closed_during_handshake = closed, "upstream send failed");
         let hostname = common::util::strip_port(policy_host);
         match rules.host_mismatch.as_deref() {
             Some(connections) => {
@@ -1291,9 +1382,9 @@ async fn forward_request_metered(
                     &path,
                     start,
                 );
-                response::connection_host_mismatch(hostname, &path, connections)
+                response::service_host_mismatch(hostname, &path, connections)
             }
-            None => response::upstream_unreachable(hostname),
+            None => undelivered_response(closed, hostname),
         }
     };
 
@@ -1400,15 +1491,15 @@ async fn forward_request_metered(
                 // instead of the provider's raw 401, so it asks the user
                 // rather than retrying.
                 super::stale_token::Recovery::Reconnect => {
-                    let connection = super::connect::ConnectionChoice::for_connection(
+                    let connection = super::connect::ServiceChoice::for_connection(
                         target.connection_id,
                         target.provider,
                         rules.connection_label.clone(),
                     );
-                    info!(method = %method, url = %url, connection_id = %target.connection_id, "refusal no refresh fixes; answering connection_needs_reconnect");
+                    info!(method = %method, url = %url, connection_id = %target.connection_id, "refusal no refresh fixes; answering service_needs_reconnect");
                     return guidance(
-                        response::ERROR_CONNECTION_NEEDS_RECONNECT,
-                        response::connection_needs_reconnect(
+                        response::ERROR_SERVICE_NEEDS_RECONNECT,
+                        response::service_needs_reconnect(
                             &connection,
                             proxy_ctx.workspace_id.as_deref(),
                         ),
@@ -1450,9 +1541,7 @@ async fn forward_request_metered(
                 // Forward the provider's 401 byte for byte: the head read
                 // above, then whatever was not read.
                 None => {
-                    let head = Bytes::from(head.bytes);
-                    let replayed =
-                        futures_util::stream::once(async move { Ok(head) }).chain(stream);
+                    let replayed = super::body::with_head(head.bytes, stream);
                     let mut rebuilt = hyper::Response::new(reqwest::Body::wrap_stream(replayed));
                     *rebuilt.status_mut() = first_status;
                     *rebuilt.version_mut() = first_version;
@@ -1521,7 +1610,7 @@ async fn forward_request_metered(
         // A Bearer challenge with a URL realm is a container registry /
         // OAuth2 token exchange the client resolves ITSELF (the anonymous
         // Docker Registry v2 token dance). Hijacking it with the
-        // credential_not_found nudge strips the `WWW-Authenticate` challenge
+        // no_service nudge strips the `WWW-Authenticate` challenge
         // and breaks every `podman pull` / `docker run` of a public image from
         // inside a sandbox, so on an unknown host the real 401 is forwarded
         // instead. (Basic, label-realm Bearer, and header-less 401s do not
@@ -1542,16 +1631,22 @@ async fn forward_request_metered(
     }
 
     // Some APIs (e.g. Google) return 400 instead of 401 for invalid/missing API keys.
-    // Buffer the body and check for auth-related keywords before deciding.
-    // Real OAuth exchanges are exempt here too: a 400 `invalid_grant` from a
-    // token endpoint must reach the client verbatim.
-    if injection_count == 0 && !is_real_oauth_exchange && status == StatusCode::BAD_REQUEST {
-        let body_bytes = upstream_resp
-            .bytes()
+    // Read the head of the body, no more, and check it for auth-related
+    // keywords before deciding. Never the whole body: an upstream of the
+    // caller's choosing can answer 400 with a body that never ends, and the
+    // gateway would hold all of it. Real OAuth exchanges are exempt here
+    // too: a 400 `invalid_grant` from a token endpoint must reach the
+    // client verbatim.
+    let upstream_stream: UpstreamStream = Box::pin(upstream_resp.bytes_stream());
+    let upstream_stream: UpstreamStream = if injection_count == 0
+        && !is_real_oauth_exchange
+        && status == StatusCode::BAD_REQUEST
+    {
+        let mut stream = upstream_stream;
+        let head = super::body::read_head(&mut stream, AUTH_CHECK_BODY_LIMIT)
             .await
             .context("reading 400 response body for auth check")?;
-
-        let check_slice = &body_bytes[..body_bytes.len().min(AUTH_CHECK_BODY_LIMIT)];
+        let check_slice = &head.bytes[..head.bytes.len().min(AUTH_CHECK_BODY_LIMIT)];
 
         if body_indicates_auth_error(check_slice) {
             if let Some((error, resp)) =
@@ -1562,18 +1657,12 @@ async fn forward_request_metered(
             }
         }
 
-        // Not auth-related: forward the buffered 400 as-is. An approved
-        // request records what the upstream refused (its log row only).
-        if let Some(target) = &result_target {
-            target.record(status, &resp_headers, Some(&body_bytes));
-        }
-        let mut response = Response::new(Either::Left(Full::new(body_bytes)));
-        *response.status_mut() = status;
-        for (name, value) in forwarded_headers(&resp_headers, is_forwarded_response_header) {
-            response.headers_mut().append(name.clone(), value.clone());
-        }
-        return Ok(response);
-    }
+        // Not auth-related: the 400 goes on as any answer does, the head
+        // read here and then the rest, as a stream.
+        super::body::with_head(head.bytes, stream)
+    } else {
+        upstream_stream
+    };
 
     let content_type = resp_headers
         .get("content-type")
@@ -1595,7 +1684,7 @@ async fn forward_request_metered(
         )?;
         meta.injection_count = injection_count as u16;
         meta.injected = injection_count > 0;
-        meta.item_refs = item_refs;
+        meta.service_refs = service_refs;
         hooks::attribute_to_connection(&mut meta, rules, injection_count);
         meta.connection_label = rules.connection_label.clone();
         if let Some((log_id, approved)) = approval_decision() {
@@ -1611,7 +1700,6 @@ async fn forward_request_metered(
     // `github_org_access`: the refusal is answered with guidance instead of
     // GitHub's body and recorded on the connection; a later success of the
     // refused endpoint clears it. Every other response streams as before.
-    let upstream_stream: UpstreamStream = Box::pin(upstream_resp.bytes_stream());
     let upstream_stream = if super::github_org_access::applies(
         common::util::strip_port(host),
         rules.winning_provider.as_deref(),
@@ -1678,8 +1766,7 @@ async fn forward_request_metered(
                 &resp_headers,
                 head.complete.then_some(&head.bytes[..]),
             );
-            let head = Bytes::from(head.bytes);
-            Box::pin(futures_util::stream::once(async move { Ok(head) }).chain(stream))
+            super::body::with_head(head.bytes, stream)
         }
     };
 
@@ -1695,7 +1782,37 @@ async fn forward_request_metered(
     // Record every authenticated proxied request and stream the body back.
     let body_stream: hooks::BodyStream = match forwarded_meta(status.as_u16()) {
         Some(meta) => hooks::track_and_wrap(meta, upstream_stream),
-        None => Box::pin(upstream_stream.map_ok(Frame::data)),
+        None => Box::pin(hooks::untracked(upstream_stream)),
+    };
+    // "Ended" means ended for an answer in flight too: the body is cut,
+    // with an error, when its session stops (`session_stream`). All three
+    // ways in pass here.
+    let body_stream = match (
+        &proxy_ctx.organization_id,
+        &proxy_ctx.workspace_id,
+        &proxy_ctx.session_id,
+    ) {
+        (Some(organization_id), Some(vault_id), Some(session_id)) => {
+            let (pool, organization_id, vault_id, session_id) = (
+                engine.pool.clone(),
+                organization_id.clone(),
+                vault_id.clone(),
+                session_id.clone(),
+            );
+            let host = host.to_string();
+            super::session_stream::ends_with_its_session(body_stream, async move {
+                let why = crate::connect::open_connection_stopped(
+                    &pool,
+                    &organization_id,
+                    &vault_id,
+                    &session_id,
+                )
+                .await;
+                warn!(host = %host, session_id = %session_id, reason = ?why, "response cut: its session stopped");
+                why
+            })
+        }
+        _ => body_stream,
     };
 
     let body = http_body_util::StreamBody::new(body_stream);
@@ -1745,8 +1862,7 @@ async fn github_org_access_check(
             .context("reading GitHub 403 body")?;
         refusal = classify(status, headers, &head.bytes);
         if refusal.is_none() {
-            let head = Bytes::from(head.bytes);
-            stream = Box::pin(futures_util::stream::once(async move { Ok(head) }).chain(stream));
+            stream = super::body::with_head(head.bytes, stream);
         }
     }
 
@@ -1905,11 +2021,7 @@ pub(crate) fn mismatch_for_timed_out_lookup(
     let connections = rules.host_mismatch.as_deref()?;
     let hostname = common::util::strip_port(policy_host);
     hooks::record_host_mismatch_failure(proxy_ctx, hostname, method, path, start);
-    Some(response::connection_host_mismatch(
-        hostname,
-        path,
-        connections,
-    ))
+    Some(response::service_host_mismatch(hostname, path, connections))
 }
 
 /// The guidance that replaces an uncredentialed upstream auth failure, most
@@ -1927,108 +2039,81 @@ fn auth_failure_guidance(
 ) -> Option<(&'static str, Response<hooks::ForwardResponseBody>)> {
     let hostname = common::util::strip_port(host);
     let workspace_id = proxy_ctx.workspace_id.as_deref();
-    let agent_name = proxy_ctx.agent_name.as_deref();
-    let connecting_agent = proxy_ctx.connecting_agent();
+    let session_id = proxy_ctx.session_id.as_deref();
 
-    // 1. A granted host-gated connection on the wrong host: the agent HAS the
-    //    credential, the URL is what is wrong. Checked before
-    //    `access_restricted`, which is often also true here (the broad
-    //    suffix match) and would send the agent to switch on what it holds.
+    // 1. A host-gated service of the session on the wrong host: the session
+    //    HAS the credential, the URL is what is wrong. Checked before
+    //    `not_in_session`, which is often also true here (the broad suffix
+    //    match) and would send the agent to ask for what it holds.
     if let Some(connections) = rules.host_mismatch.as_deref() {
         return Some((
-            response::ERROR_CONNECTION_HOST_MISMATCH,
-            response::connection_host_mismatch(hostname, path, connections),
+            response::ERROR_SERVICE_HOST_MISMATCH,
+            response::service_host_mismatch(hostname, path, connections),
         ));
     }
 
-    // 2. A granted secret for this host whose value could not be produced:
-    //    the agent HAS the credential, so the fix is re-entering it (or, for a
-    //    vault-sourced value, fixing the vault), never attaching it
-    //    (`access_restricted` is not even resolved then).
-    if let Some(kind) = rules.credential_unavailable {
+    // 2. A secret of the session for this host whose value could not be
+    //    produced: the fix is entering it again, never asking for it
+    //    (`not_in_session` is not even resolved then).
+    if let Some(service_id) = rules.credential_unavailable.as_deref() {
         return Some((
             response::ERROR_CREDENTIAL_UNAVAILABLE,
-            response::credential_unavailable(
+            response::credential_unavailable(status, service_id, hostname, path, workspace_id),
+        ));
+    }
+
+    // 3. The vault has a service for this request that the session cannot
+    //    use: a secret for the host, or an account of THIS request's app.
+    //    Anything else (the accounts serve another app on this shared host,
+    //    or each one is waiting on a reconnect) falls through.
+    let out_of_session = match &rules.not_in_session {
+        Some(OutOfSession::Secret(id)) => Some((id.as_str(), None)),
+        Some(OutOfSession::AppConnections(unlisted)) => unlisted_app_for(unlisted, hostname, path)
+            .map(|app| (app.service_id.as_str(), Some(app.provider.as_str()))),
+        None => None,
+    };
+    if let Some((service_id, provider)) = out_of_session {
+        return Some((
+            response::ERROR_NOT_IN_SESSION,
+            response::not_in_session(
                 status,
-                kind,
-                rules.credential_unavailable_vault,
+                service_id,
+                provider,
                 hostname,
                 path,
                 workspace_id,
-                proxy_ctx.agent_id.as_deref(),
+                session_id,
             ),
         ));
     }
 
-    match &rules.access_restricted {
-        // 3. A secret exists for this host that the agent was not given.
-        Some(RestrictedCredential::Secret(kind)) => {
-            return Some((
-                response::ERROR_ACCESS_RESTRICTED,
-                response::secret_access_restricted(
-                    status,
-                    *kind,
-                    hostname,
-                    path,
-                    workspace_id,
-                    proxy_ctx.agent_id.as_deref(),
-                ),
-            ));
-        }
-        // 4. A connected account of THIS request's app is just off for the
-        //    agent: turning it on is the fix (connecting another stays the
-        //    alternative). Anything else (the accounts serve another app on
-        //    this shared host, or each one is waiting on a reconnect) falls
-        //    through to "connect it".
-        Some(RestrictedCredential::AppConnections(inactive)) => {
-            if let Some(app) = inactive_app_for(inactive, hostname, path) {
-                return Some((
-                    response::ERROR_ACCESS_RESTRICTED,
-                    response::app_access_restricted(
-                        status,
-                        app,
-                        proxy_ctx.agent_id.as_deref(),
-                        connecting_agent,
-                        workspace_id,
-                    ),
-                ));
-            }
-        }
-        None => {}
-    }
-
-    // 5. A known app host (or a provider's alias host): connect it.
-    if let Some((provider, display_name)) = apps::guidance_provider_for(hostname, path) {
+    // 4. The session lists a service for this request and the vault's
+    //    permissions withhold it (not set, or the whole service at never):
+    //    the fix is on the service's page, never adding what the vault
+    //    already has.
+    if let Some(service) = withheld_for(&rules.withheld, hostname, path) {
         return Some((
-            response::ERROR_APP_NOT_CONNECTED,
-            response::app_not_connected(
+            response::withheld_code(service.why),
+            response::withheld(
                 status,
-                provider,
-                display_name,
-                connecting_agent,
-                workspace_id,
-            ),
-        ));
-    }
-
-    // 6. A known host on a path no app serves: request the app.
-    if apps::provider_for_host(hostname).is_some() {
-        return Some((
-            response::ERROR_APP_NOT_CONNECTED,
-            response::app_not_connected_unknown_provider(
-                status,
+                service.why,
+                &service.service_id,
+                service.provider.as_deref(),
                 hostname,
-                agent_name,
+                path,
                 workspace_id,
             ),
         ));
     }
 
-    // 7. An unknown host: add a custom credential.
-    nudge_unknown_host.then(|| {
+    // 5. Nothing in the vault serves it. A host no app is known for keeps
+    //    the upstream's own challenge unless the caller asks for the nudge.
+    let known = apps::guidance_provider_for(hostname, path).is_some()
+        || apps::provider_for_host(hostname).is_some();
+    (known || nudge_unknown_host).then(|| {
         (
-            response::ERROR_CREDENTIAL_NOT_FOUND,
-            response::credential_not_found(status, hostname, path, workspace_id),
+            response::ERROR_NO_SERVICE,
+            response::no_service(status, hostname, path, workspace_id),
         )
     })
 }
@@ -2040,7 +2125,7 @@ fn auth_failure_guidance(
 ///   `api.snowflake.com`) only under the API surface that exists solely on
 ///   the tenant's own host (`/services/data/`, `/api/v2/`). The alias's own
 ///   APIs (Salesforce's Einstein models) keep their genuine 404s.
-/// - On any other host, when a granted host-bound connection of
+/// - On any other host, when a selected host-bound connection of
 ///   `mismatched_provider` refused this request for going to a sibling host
 ///   in its zone (`oauth2.snowflakecomputing.com` for a connection bound to
 ///   `acme.snowflakecomputing.com`), and that zone holds only tenant hosts
@@ -2114,6 +2199,57 @@ fn send_failure(e: reqwest::Error, url: &str) -> anyhow::Error {
     anyhow::Error::new(e.without_url()).context(format!("forwarding to {url}"))
 }
 
+/// Whether a failed send had reached the upstream and was cut off in the TLS
+/// handshake: the host took the connection, then reset or closed it. A name
+/// that does not resolve, or a dial that is refused, never gets that far.
+///
+/// Never behind an operator's environment proxy. There the gateway dials the
+/// proxy, and a close may be the proxy's own (one that resets a destination
+/// it does not allow), so it cannot be pinned on the host.
+pub(crate) fn closed_during_handshake(error: &reqwest::Error) -> bool {
+    error.is_connect() && !super::egress::env_proxy_configured() && peer_closed(error)
+}
+
+/// Whether a failure to connect holds the peer resetting or closing the
+/// connection. A dial that is refused or times out does not, so on a
+/// connection still being opened this is the TLS handshake cut off.
+pub(crate) fn peer_closed(error: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::ErrorKind;
+
+    std::iter::successors(Some(error), |&cause| cause.source())
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .flat_map(io_error_kinds)
+        .any(|kind| {
+            matches!(
+                kind,
+                ErrorKind::ConnectionReset | ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe
+            )
+        })
+}
+
+/// The kind of an I/O error, then of each I/O error it wraps. The client
+/// hands the TLS connector's error over inside one of kind `Other`, where
+/// `source()` does not look.
+fn io_error_kinds(error: &std::io::Error) -> impl Iterator<Item = std::io::ErrorKind> + '_ {
+    std::iter::successors(Some(error), |wrapper| {
+        wrapper.get_ref()?.downcast_ref::<std::io::Error>()
+    })
+    .map(std::io::Error::kind)
+}
+
+/// The 502 for a request that never reached the upstream, by how far it got
+/// ([`closed_during_handshake`]).
+pub(crate) fn undelivered_response<S>(
+    closed_during_handshake: bool,
+    host: &str,
+) -> Response<response::ForwardBody<S>> {
+    if closed_during_handshake {
+        response::upstream_closed_handshake(host)
+    } else {
+        response::upstream_unreachable(host)
+    }
+}
+
 // ── Tests ────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -2178,9 +2314,28 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn request_header_strips_connection_id() {
+    fn request_header_strips_the_service_id() {
         assert!(!is_forwarded_request_header(&HeaderName::from_static(
-            crate::connect::CONNECTION_ID_HEADER
+            crate::connect::SERVICE_ID_HEADER
+        )));
+    }
+
+    /// Every header an AWS finalizer reads is one the agent cannot send.
+    #[test]
+    fn request_header_strips_the_internal_aws_headers() {
+        for provider in ["aws", "aws-role"] {
+            let names = apps::credential_headers(provider);
+            assert!(!names.is_empty(), "{provider} has credential headers");
+            for header in names {
+                assert!(
+                    !is_forwarded_request_header(&HeaderName::from_static(header.header_name)),
+                    "{} should be stripped from requests",
+                    header.header_name
+                );
+            }
+        }
+        assert!(!is_forwarded_request_header(&HeaderName::from_static(
+            "x-onecli-aws-session-policy"
         )));
     }
 
@@ -2234,7 +2389,7 @@ pub(crate) mod tests {
     }
 
     // An API cannot pass its answer off as the gateway's: agents open the
-    // `connect_url` of a `no_credential` answer in the person's browser.
+    // `connect_url` of a `no_service` answer in the person's browser.
     #[test]
     fn response_header_never_passes_on_an_upstream_decision() {
         let mut h = hyper::HeaderMap::new();
@@ -2281,7 +2436,7 @@ pub(crate) mod tests {
     #[test]
     fn auth_error_detects_dropbox_invalid_authorization_400() {
         // Dropbox answers a missing credential with a plain-text 400, not a
-        // 401 — this exact phrase must keep routing to app_not_connected or
+        // 401: this exact phrase must keep routing to no_service or
         // the chat's connect card never shows for Dropbox.
         let body = br#"Error in call to API function "files/list_folder": Invalid authorization value in HTTP header/URL parameter"#;
         assert!(body_indicates_auth_error(body));
@@ -2657,7 +2812,8 @@ pub(crate) mod tests {
             pending_injections: Vec::new(),
             policy_rules_v2: db::PolicyV2Rules::default(),
             reachable_apps: db::ReachableApps::default(),
-            access_restricted: None,
+            not_in_session: None,
+            withheld: Vec::new(),
             credential_unavailable: None,
             credential_unavailable_vault: None,
             credential_skipped: false,
@@ -2737,11 +2893,9 @@ pub(crate) mod tests {
                     let proxy_ctx = ProxyContext {
                         workspace_id: Some("ws".into()),
                         organization_id: Some("org".into()),
-                        agent_id: Some("agent".into()),
-                        agent_name: None,
-                        agent_identifier: None,
-                        agent_token: "test-token".to_string(),
-                        vault_id: None,
+                        session_id: Some("session".into()),
+                        session_name: None,
+                        session_token: "test-token".to_string(),
                     };
 
                     forward_request(
@@ -2776,11 +2930,9 @@ pub(crate) mod tests {
         let ctx = ProxyContext {
             workspace_id: Some("ws".into()),
             organization_id: Some("org".into()),
-            agent_id: Some("agent".into()),
-            agent_name: None,
-            agent_identifier: None,
-            agent_token: "test-token".to_string(),
-            vault_id: None,
+            session_id: Some("session".into()),
+            session_name: None,
+            session_token: "test-token".to_string(),
         };
         let row = || {
             hooks::request_meta(&ctx, "api.github.com:443", "GET", "/repos/o/r", 200, 1)
@@ -2834,7 +2986,7 @@ pub(crate) mod tests {
     /// and this request went elsewhere.
     pub(crate) fn host_mismatch_rules() -> ResolvedRules {
         ResolvedRules {
-            host_mismatch: Some(vec![crate::connect::ConnectionChoice {
+            host_mismatch: Some(vec![crate::connect::ServiceChoice {
                 id: "conn_sf".to_string(),
                 label: Some("jane@acme.com".to_string()),
                 provider: "salesforce".to_string(),
@@ -2846,8 +2998,8 @@ pub(crate) mod tests {
     }
 
     /// An upstream 401 on a request that a recorded host mismatch explains
-    /// must come back as `connection_host_mismatch` (421) naming the bound
-    /// host — not as the generic `credential_not_found` the uncredentialed
+    /// must come back as `service_host_mismatch` (421) naming the bound
+    /// host, not as the generic `no_service` the uncredentialed
     /// 401 path would otherwise produce.
     #[tokio::test]
     async fn upstream_401_with_recorded_host_mismatch_becomes_421() {
@@ -2872,8 +3024,8 @@ pub(crate) mod tests {
             Some("false")
         );
         let json: serde_json::Value = response.json().await.expect("json body");
-        assert_eq!(json["error"], "connection_host_mismatch");
-        assert_eq!(json["connections"][0]["host"], "acme.my.salesforce.com");
+        assert_eq!(json["error"], "service_host_mismatch");
+        assert_eq!(json["services"][0]["host"], "acme.my.salesforce.com");
         assert!(json["message"]
             .as_str()
             .unwrap()
@@ -2881,14 +3033,14 @@ pub(crate) mod tests {
     }
 
     /// The guidance an uncredentialed auth failure on `host` + `path` gets
-    /// under `access_restricted`, as (error code, `manage_url`).
+    /// under `not_in_session`, as (error code, the service it names).
     async fn guidance_for(
-        access_restricted: Option<crate::connect::RestrictedCredential>,
+        not_in_session: Option<crate::connect::OutOfSession>,
         host: &str,
         path: &str,
     ) -> (String, Option<String>) {
         let rules = ResolvedRules {
-            access_restricted,
+            not_in_session,
             ..permissive_rules()
         };
         guidance_under(&rules, host, path).await
@@ -2903,11 +3055,9 @@ pub(crate) mod tests {
         let ctx = ProxyContext {
             workspace_id: Some("ws".into()),
             organization_id: Some("org".into()),
-            agent_id: Some("ag".into()),
-            agent_name: Some("Bot".into()),
-            agent_identifier: None,
-            agent_token: "test-token".to_string(),
-            vault_id: None,
+            session_id: Some("sess".into()),
+            session_name: Some("Bot".into()),
+            session_token: "test-token".to_string(),
         };
         let (error, resp) =
             auth_failure_guidance(StatusCode::UNAUTHORIZED, host, path, rules, &ctx, true)
@@ -2915,165 +3065,133 @@ pub(crate) mod tests {
         let body = resp.into_body().collect().await.expect("body").to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
         assert_eq!(json["error"], error);
-        let manage_url = json["manage_url"].as_str().map(|url| {
-            url.strip_prefix(response::dashboard_url())
-                .expect("dashboard link")
-                .to_string()
-        });
-        (error.to_string(), manage_url)
+        let service_id = json["service_id"].as_str().map(str::to_string);
+        (error.to_string(), service_id)
     }
 
-    /// A granted secret whose value could not be produced answers
-    /// `credential_unavailable` on its kind's page. It ranks above
-    /// `access_restricted` (resolution never sets both, but the order must not
-    /// depend on that) and below a host mismatch, which names a URL problem
-    /// the agent can fix itself.
+    /// A secret of the session whose value could not be produced answers
+    /// `credential_unavailable`, naming it. It ranks above `not_in_session`
+    /// (resolution never sets both, but the order must not depend on that)
+    /// and below a host mismatch, which names a URL problem the agent can
+    /// fix itself.
     #[tokio::test]
-    async fn auth_failure_guidance_puts_an_unreadable_grant_before_a_missing_one() {
-        use crate::connect::{RestrictedCredential, SecretKind};
+    async fn auth_failure_guidance_puts_an_unreadable_key_before_a_missing_one() {
+        use crate::connect::OutOfSession;
         let unreadable = ResolvedRules {
-            credential_unavailable: Some(SecretKind::LlmKey),
-            access_restricted: Some(RestrictedCredential::Secret(SecretKind::LlmKey)),
+            credential_unavailable: Some("sec_held".into()),
+            not_in_session: Some(OutOfSession::Secret("sec_other".into())),
             ..permissive_rules()
         };
         assert_eq!(
             guidance_under(&unreadable, "api.anthropic.com", "/v1/messages").await,
-            (
-                "credential_unavailable".into(),
-                Some("/w/ws/agents/ag/models".into())
-            )
-        );
-        let custom = ResolvedRules {
-            credential_unavailable: Some(SecretKind::Custom),
-            ..permissive_rules()
-        };
-        assert_eq!(
-            guidance_under(&custom, "api.unknown-service.test", "/v1").await,
-            (
-                "credential_unavailable".into(),
-                Some("/w/ws/agents/ag/connections?tab=custom".into())
-            )
+            ("credential_unavailable".into(), Some("sec_held".into()))
         );
         let mismatch = ResolvedRules {
-            credential_unavailable: Some(SecretKind::Custom),
+            credential_unavailable: Some("sec_held".into()),
             ..host_mismatch_rules()
         };
         assert_eq!(
             guidance_under(&mismatch, "login.salesforce.com", "/services/data/")
                 .await
                 .0,
-            "connection_host_mismatch"
+            "service_host_mismatch"
         );
     }
 
     /// The decision order, shared by the 401/403 and auth-shaped 400 paths:
-    /// an ungranted secret first, then an inactive account of THIS request's
-    /// app, else "connect it". Accounts of another app on a shared host, or an
-    /// app with every account granted or waiting on a reconnect, never turn a
-    /// "connect" into a "switch it on".
+    /// a secret the session lacks first, then an account of THIS request's
+    /// app, else `no_service`. Accounts of another app on a shared host, or
+    /// an app whose every account is usable or waiting on a reconnect, never
+    /// turn a `no_service` into a `not_in_session`.
     #[tokio::test]
-    async fn auth_failure_guidance_offers_the_switch_only_for_the_requested_app() {
-        use crate::connect::{InactiveApp, RestrictedCredential, SecretKind};
-        let inactive = |provider: &str| {
-            Some(RestrictedCredential::AppConnections(vec![InactiveApp {
+    async fn auth_failure_guidance_names_a_service_only_for_the_requested_app() {
+        use crate::connect::{OutOfSession, UnlistedApp};
+        let unlisted = |provider: &str| {
+            Some(OutOfSession::AppConnections(vec![UnlistedApp {
                 provider: provider.to_string(),
-                shared_by_organization: true,
+                service_id: format!("conn_{provider}"),
             }]))
         };
         let gmail = ("www.googleapis.com", "/gmail/v1/users/me/messages");
 
         assert_eq!(
-            guidance_for(inactive("resend"), "api.resend.com", "/emails").await,
-            (
-                "access_restricted".into(),
-                Some("/w/ws/agents/ag/connections?attach=resend".into())
-            )
+            guidance_for(unlisted("resend"), "api.resend.com", "/emails").await,
+            ("not_in_session".into(), Some("conn_resend".into()))
         );
         assert_eq!(
-            guidance_for(inactive("gmail"), gmail.0, gmail.1).await,
-            (
-                "access_restricted".into(),
-                Some("/w/ws/agents/ag/connections?attach=gmail".into())
-            )
+            guidance_for(unlisted("gmail"), gmail.0, gmail.1).await,
+            ("not_in_session".into(), Some("conn_gmail".into()))
         );
         // A Calendar account does not answer for a Gmail request.
         assert_eq!(
-            guidance_for(inactive("google-calendar"), gmail.0, gmail.1).await,
-            ("app_not_connected".into(), None)
+            guidance_for(unlisted("google-calendar"), gmail.0, gmail.1).await,
+            ("no_service".into(), None)
         );
-        // Accounts exist, but none can simply be switched on.
+        // Accounts exist, but none can simply be asked for.
         assert_eq!(
             guidance_for(
-                Some(RestrictedCredential::AppConnections(Vec::new())),
+                Some(OutOfSession::AppConnections(Vec::new())),
                 "api.resend.com",
                 "/emails"
             )
             .await,
-            ("app_not_connected".into(), None)
+            ("no_service".into(), None)
         );
         assert_eq!(
             guidance_for(None, "api.resend.com", "/emails").await,
-            ("app_not_connected".into(), None)
+            ("no_service".into(), None)
         );
-        // An ungranted secret keeps its own page, wherever the host belongs.
+        // A secret is named, wherever the host belongs.
         assert_eq!(
             guidance_for(
-                Some(RestrictedCredential::Secret(SecretKind::Custom)),
+                Some(OutOfSession::Secret("sec_1".into())),
                 "api.resend.com",
                 "/emails"
             )
             .await,
-            (
-                "access_restricted".into(),
-                Some("/w/ws/agents/ag/connections?tab=custom".into())
-            )
+            ("not_in_session".into(), Some("sec_1".into()))
         );
         assert_eq!(
             guidance_for(None, "api.unknown-service.test", "/v1").await,
-            ("credential_not_found".into(), None)
+            ("no_service".into(), None)
         );
     }
 
-    /// The "connect it" link names the session's agent, id included, so the
-    /// account the user connects through it lands on for that agent; a
-    /// session without an agent mints the plain workspace link.
+    /// A withheld service answers only after `not_in_session` finds
+    /// nothing, and before `no_service`, with the code of its own state.
     #[tokio::test]
-    async fn auth_failure_guidance_connect_link_names_the_sessions_agent() {
-        let connect_url = |agent: Option<(&str, &str)>| {
-            let ctx = ProxyContext {
-                workspace_id: Some("ws".into()),
-                organization_id: Some("org".into()),
-                agent_id: agent.map(|(id, _)| id.to_string()),
-                agent_name: agent.map(|(_, name)| name.to_string()),
-                agent_identifier: None,
-                agent_token: "test-token".to_string(),
-                vault_id: None,
-            };
-            let (_, resp) = auth_failure_guidance(
-                StatusCode::UNAUTHORIZED,
-                "api.resend.com",
-                "/emails",
-                &permissive_rules(),
-                &ctx,
-                true,
-            )
-            .expect("a known app host always gets guidance");
-            async move {
-                let body = resp.into_body().collect().await.expect("body").to_bytes();
-                let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
-                json["connect_url"]
-                    .as_str()
-                    .and_then(|url| url.strip_prefix(response::dashboard_url()))
-                    .expect("dashboard connect link")
-                    .to_string()
-            }
+    async fn auth_failure_guidance_names_a_listed_service_its_permission_withholds() {
+        use crate::connect::{OutOfSession, Withheld, Withholding};
+        let resend = |why| {
+            vec![Withheld {
+                service_id: "conn_resend".into(),
+                provider: Some("resend".into()),
+                why,
+            }]
         };
-
+        for (why, code) in [
+            (Withholding::NotSet, "permission_not_set"),
+            (Withholding::Never, "permission_never"),
+        ] {
+            let rules = ResolvedRules {
+                withheld: resend(why),
+                ..permissive_rules()
+            };
+            assert_eq!(
+                guidance_under(&rules, "api.resend.com", "/emails").await,
+                (code.into(), Some("conn_resend".into()))
+            );
+        }
+        // A service the session does not list is the one to ask for first.
+        let rules = ResolvedRules {
+            not_in_session: Some(OutOfSession::Secret("sec_other".into())),
+            withheld: resend(Withholding::NotSet),
+            ..permissive_rules()
+        };
         assert_eq!(
-            connect_url(Some(("ag-1", "Mail Bot"))).await,
-            "/w/ws/connections?connect=resend&source=agent&agent_name=Mail%20Bot&agent_id=ag%2D1"
+            guidance_under(&rules, "api.resend.com", "/emails").await,
+            ("not_in_session".into(), Some("sec_other".into()))
         );
-        assert_eq!(connect_url(None).await, "/w/ws/connections?connect=resend");
     }
 
     /// An unknown host whose upstream offers its own token challenge keeps
@@ -3083,11 +3201,9 @@ pub(crate) mod tests {
         let ctx = ProxyContext {
             workspace_id: None,
             organization_id: None,
-            agent_id: None,
-            agent_name: None,
-            agent_identifier: None,
-            agent_token: "test-token".to_string(),
-            vault_id: None,
+            session_id: None,
+            session_name: None,
+            session_token: "test-token".to_string(),
         };
         let rules = permissive_rules();
         assert!(auth_failure_guidance(
@@ -3373,7 +3489,7 @@ pub(crate) mod tests {
     // ── A send that never reaches the upstream ──────────────────────────────
 
     /// A port nothing listens on: the dial is refused at once.
-    fn closed_port() -> std::net::SocketAddr {
+    pub(crate) fn closed_port() -> std::net::SocketAddr {
         std::net::TcpListener::bind("127.0.0.1:0")
             .expect("bind")
             .local_addr()
@@ -3406,6 +3522,59 @@ pub(crate) mod tests {
         assert_unreachable(status, &body, "127.0.0.1");
     }
 
+    /// An upstream that takes the connection and drops it: at once, or with
+    /// the gateway's ClientHello arrived and unread, which the kernel turns
+    /// into a reset.
+    pub(crate) fn upstream_closing_in_the_handshake(
+        with_the_hello_unread: bool,
+    ) -> std::net::SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                if with_the_hello_unread {
+                    let _ = stream.peek(&mut [0u8; 1]);
+                }
+            }
+        });
+        addr
+    }
+
+    /// The message of the 502 that answers an `https` request to `upstream`.
+    async fn unreachable_message(upstream: std::net::SocketAddr) -> String {
+        pin_test_header_timeout();
+        ca::install_crypto_provider();
+        let gateway =
+            gateway_serving_one_request_to(upstream.to_string(), "https", permissive_rules).await;
+        let (status, body) = answer_of(gateway).await;
+        assert_unreachable(status, &body, "127.0.0.1");
+        body["message"].as_str().expect("a message").to_owned()
+    }
+
+    #[tokio::test]
+    async fn an_upstream_that_closes_in_the_tls_handshake_is_not_called_a_bad_hostname() {
+        for with_the_hello_unread in [false, true] {
+            let upstream = upstream_closing_in_the_handshake(with_the_hello_unread);
+            let message = unreachable_message(upstream).await;
+            assert!(message.contains("during the TLS handshake"), "{message}");
+            assert!(!message.contains("may not exist"), "{message}");
+        }
+
+        // A dial that is refused never reached a handshake.
+        let message = unreachable_message(closed_port()).await;
+        assert!(message.contains("may not exist"), "{message}");
+    }
+
+    /// Behind an environment proxy the gateway dials the proxy, and a close
+    /// may be the proxy's own, so the host is not said to have been reached.
+    #[tokio::test]
+    async fn behind_a_proxy_a_closed_handshake_is_not_pinned_on_the_host() {
+        let _proxy = BehindEnvProxy::enter();
+        let message = unreachable_message(upstream_closing_in_the_handshake(true)).await;
+        assert!(message.contains("may not exist"), "{message}");
+    }
+
     #[tokio::test]
     async fn a_name_that_does_not_resolve_is_a_typed_502() {
         pin_test_header_timeout();
@@ -3430,7 +3599,7 @@ pub(crate) mod tests {
         let gateway = gateway_serving_one_request_with(closed_port(), host_mismatch_rules).await;
         let (status, body) = answer_of(gateway).await;
         assert_eq!(status, StatusCode::MISDIRECTED_REQUEST);
-        assert_eq!(body["error"], "connection_host_mismatch");
+        assert_eq!(body["error"], "service_host_mismatch");
     }
 
     /// A commit whose body cannot be read whole is refused, never sent with
@@ -3453,11 +3622,9 @@ pub(crate) mod tests {
                 let proxy_ctx = ProxyContext {
                     workspace_id: Some("ws".into()),
                     organization_id: Some("org".into()),
-                    agent_id: Some("agent".into()),
-                    agent_name: Some("bot".into()),
-                    agent_identifier: None,
-                    agent_token: "test-token".to_string(),
-                    vault_id: None,
+                    session_id: Some("session".into()),
+                    session_name: Some("bot".into()),
+                    session_token: "test-token".to_string(),
                 };
                 let host = format!("api.github.com:{}", upstream.port());
                 forward_request(
@@ -3618,11 +3785,9 @@ pub(crate) mod tests {
                 let proxy_ctx = ProxyContext {
                     workspace_id: Some("ws".into()),
                     organization_id: Some("org".into()),
-                    agent_id: Some("agent".into()),
-                    agent_name: None,
-                    agent_identifier: None,
-                    agent_token: "test-token".to_string(),
-                    vault_id: None,
+                    session_id: Some("session".into()),
+                    session_name: None,
+                    session_token: "test-token".to_string(),
                 };
                 forward_request(
                     req,
@@ -3664,10 +3829,10 @@ pub(crate) mod tests {
             Some("false"),
             "the same request to the same host cannot succeed",
         );
-        assert_eq!(body["error"], "connection_host_mismatch");
+        assert_eq!(body["error"], "service_host_mismatch");
         assert_eq!(body["requested_host"], requested);
         assert_eq!(body["provider"], "salesforce");
-        assert_eq!(body["connections"][0]["host"], "acme.my.salesforce.com");
+        assert_eq!(body["services"][0]["host"], "acme.my.salesforce.com");
         assert!(
             body["message"]
                 .as_str()
@@ -3749,11 +3914,9 @@ pub(crate) mod tests {
         let ctx = ProxyContext {
             workspace_id: Some("ws".into()),
             organization_id: Some("org".into()),
-            agent_id: Some("agent".into()),
-            agent_name: None,
-            agent_identifier: None,
-            agent_token: "test-token".to_string(),
-            vault_id: None,
+            session_id: Some("session".into()),
+            session_name: None,
+            session_token: "test-token".to_string(),
         };
         let host = "your-domain.my.salesforce.com";
         let timed_out =
@@ -3763,6 +3926,7 @@ pub(crate) mod tests {
         let not_allowed =
             crate::egress::GuardRefusal::NotAllowed(crate::egress::DestinationNotAllowed {
                 host: host.to_string(),
+                own_store: false,
             });
         let answer = |rules: &ResolvedRules, refusal: &crate::egress::GuardRefusal| {
             mismatch_for_timed_out_lookup(
@@ -3828,7 +3992,7 @@ pub(crate) mod tests {
                     value: "Bearer test-token".to_string().into(),
                 }],
                 secret: None,
-                item: None,
+                service: None,
                 allow_plain_http: false,
             }],
             winning_connection_id: Some("conn_gh".into()),
@@ -3865,11 +4029,9 @@ pub(crate) mod tests {
                 let proxy_ctx = ProxyContext {
                     workspace_id: Some("ws_1".into()),
                     organization_id: Some("org_1".into()),
-                    agent_id: Some("agent_1".into()),
-                    agent_name: None,
-                    agent_identifier: None,
-                    agent_token: "test-token".to_string(),
-                    vault_id: None,
+                    session_id: Some("session_1".into()),
+                    session_name: None,
+                    session_token: "test-token".to_string(),
                 };
                 let host = format!("api.github.com:{}", upstream.port());
                 forward_request(
@@ -3924,10 +4086,7 @@ pub(crate) mod tests {
         assert_eq!(json["org"], "acme");
         assert_eq!(json["reason"], "sso_required");
         let url = json["connect_url"].as_str().expect("connect_url");
-        assert!(
-            url.ends_with("/w/ws_1/connections/apps/github?org_access=acme"),
-            "{url}"
-        );
+        assert!(url.ends_with("/v/ws_1?add=github&org_access=acme"), "{url}");
         // GitHub's own (per-call) SSO link never reaches the agent.
         assert!(!json.to_string().contains("authorization_request"));
     }
@@ -4102,6 +4261,25 @@ pub(crate) mod tests {
         }
     }
 
+    /// The session of a metered test request.
+    const SESSION: &str = "session_1";
+
+    /// These tests have no database behind them: an approved request is
+    /// released. What the real check decides is tested beside it, in
+    /// `connect`.
+    struct AlwaysGo;
+
+    #[async_trait::async_trait]
+    impl crate::connect::ReleaseCheck for AlwaysGo {
+        async fn release(
+            &self,
+            _engine: &crate::connect::PolicyEngine,
+            _held: &crate::connect::HeldRequest<'_>,
+        ) -> crate::connect::Release {
+            crate::connect::Release::Go
+        }
+    }
+
     /// [`github_gateway`] with the usage meter chosen by the test.
     async fn metered_gateway(
         upstream: std::net::SocketAddr,
@@ -4135,11 +4313,9 @@ pub(crate) mod tests {
                     let proxy_ctx = ProxyContext {
                         workspace_id: Some("ws_1".into()),
                         organization_id: Some("org_1".into()),
-                        agent_id: Some("agent_1".into()),
-                        agent_name: None,
-                        agent_identifier: None,
-                        agent_token: "test-token".to_string(),
-                        vault_id: Some("vault_1".into()),
+                        session_id: Some(SESSION.into()),
+                        session_name: None,
+                        session_token: "test-token".to_string(),
                     };
                     let host = format!("api.github.com:{}", upstream.port());
                     forward_request_metered(
@@ -4158,6 +4334,7 @@ pub(crate) mod tests {
                         &approvals,
                         &engine,
                         &*meter,
+                        &AlwaysGo,
                     )
                     .await
                 }
@@ -4396,8 +4573,8 @@ pub(crate) mod tests {
                 panic!("status {status}: the second call was not a record: {seen:?}");
             };
             assert_eq!(call.organization_id, "org_1");
-            assert_eq!(call.vault_id.as_deref(), Some("vault_1"));
-            assert_eq!(call.agent_id.as_deref(), Some("agent_1"));
+            assert_eq!(call.vault_id.as_deref(), Some("ws_1"));
+            assert_eq!(call.session_id.as_deref(), Some(SESSION));
             assert_eq!(call.plan, "free");
             assert!(
                 uuid::Uuid::parse_str(&call.request_id).is_ok(),

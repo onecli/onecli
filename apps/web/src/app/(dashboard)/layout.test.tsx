@@ -58,13 +58,8 @@ const open = async (pathname: string) => {
 };
 
 describe("DashboardLayout", () => {
-  it("keeps the landing skeleton up on an old address, the page in its panel", async () => {
-    for (const path of [
-      "/org",
-      "/w/ws1",
-      "/w/ws1/connections/llms",
-      "/w/ws1/agents/ag1/connections",
-    ]) {
+  it("keeps the landing skeleton up on an address that only forwards, the page in its panel", async () => {
+    for (const path of ["/org", "/v/v1", "/o/o1/settings"]) {
       const page = await open(path);
       expect(screen.queryByTestId("screens-shell"), path).toBeNull();
       const skeleton = page.querySelector("[aria-busy]");
@@ -90,8 +85,8 @@ describe("DashboardLayout", () => {
     }
   });
 
-  // The 3.0 screens draw the new shell, like every page that renders.
-  it("draws the new shell around every 3.0 screen", async () => {
+  // The organization's screens draw the new shell, like every page that renders.
+  it("draws the new shell around every screen", async () => {
     for (const path of ["/o/o1", "/o/o1/vaults", "/o/o1/v/v1", "/o/o1/a/a1"]) {
       const page = await open(path);
       expect(
@@ -105,7 +100,7 @@ describe("DashboardLayout", () => {
     }
   });
 
-  it("keeps a member with no workspace on a 3.0 screen", async () => {
+  it("keeps a member with no vault on a screen", async () => {
     state.session = { hasOrg: true };
     await open("/o/o1/vaults");
     expect(screen.getByTestId("screens-shell")).toBeTruthy();

@@ -22,7 +22,7 @@ const VAULT = `${P}v`;
 const OTHER_VAULT = `${P}ov`;
 const SECRET = `${P}s`;
 const CONN = `${P}c`;
-const AGENT = `${P}a`;
+const SESSION = `${P}a`;
 const PLANTED = "PLANTED-VALUE-public-3c2b1a-do-not-leak";
 
 type Db = typeof import("@onecli/db").db;
@@ -97,8 +97,8 @@ describe.skipIf(!PROOF_URL)(
       await db.requestLog.deleteMany({
         where: { workspaceId: { in: vaults } },
       });
-      await db.agent.deleteMany({ where: { workspaceId: { in: vaults } } });
-      await db.itemVersion.deleteMany({
+      // Deleting a vault below deletes its agent sessions with it.
+      await db.serviceVersion.deleteMany({
         where: { organizationId: { in: [ORG, OTHER_ORG] } },
       });
       await db.secret.deleteMany({ where: { workspaceId: { in: vaults } } });
@@ -178,12 +178,16 @@ describe.skipIf(!PROOF_URL)(
           metadata: { token: PLANTED },
         },
       });
-      await db.agent.create({
+      await db.agentSession.create({
         data: {
-          id: AGENT,
-          workspaceId: VAULT,
+          id: SESSION,
+          organizationId: ORG,
+          vaultId: VAULT,
           name: "bot",
-          identifier: AGENT,
+          tokenId: `${SESSION}-token`,
+          secretHash: `${SESSION}-hash`,
+          startedByUserId: USER,
+          startedVia: "dashboard",
         },
       });
     });
@@ -195,17 +199,23 @@ describe.skipIf(!PROOF_URL)(
 
     const paths = [
       `/vaults/${VAULT}`,
-      `/vaults/${VAULT}/items`,
-      `/items/${SECRET}`,
-      `/items/${CONN}`,
-      `/items/${SECRET}/permissions`,
-      `/items/${CONN}/permissions`,
-      `/agents/${AGENT}`,
-      `/agents?vault=${VAULT}`,
+      `/vaults/${VAULT}/services`,
+      `/services/${SECRET}`,
+      `/services/${CONN}`,
+      `/services/${SECRET}/permissions`,
+      `/services/${CONN}/permissions`,
+      `/agent-sessions/${SESSION}`,
     ];
+    /** A list with a filter: it answers a page, never a 404. */
+    const sessionsOnVault = `/agent-sessions?vault=${VAULT}`;
 
     it("the owner reads every route, and no answer carries a value", async () => {
-      for (const path of [...paths, "/vaults", "/agents"]) {
+      for (const path of [
+        ...paths,
+        sessionsOnVault,
+        "/vaults",
+        "/agent-sessions",
+      ]) {
         const res = await get(path);
         expect({ path, status: res.status }).toEqual({ path, status: 200 });
         const text = await res.text();
@@ -215,24 +225,26 @@ describe.skipIf(!PROOF_URL)(
       }
     });
 
-    it("an item answers when it was made, last rotated and last used", async () => {
+    it("a service answers when it was made, last rotated and last used", async () => {
       const used = new Date("2026-11-20T08:00:00.000Z");
       const rotated = new Date("2026-10-01T00:00:00.000Z");
       await db.secret.update({
         where: { id: SECRET },
         data: { lastUsedAt: used, rotatedAt: rotated },
       });
-      const { itemSchema } = await import("./items.js");
-      const key = itemSchema.parse(
-        await (await get(`/items/${SECRET}`)).json(),
+      const { serviceSchema } = await import("./services.js");
+      const key = serviceSchema.parse(
+        await (await get(`/services/${SECRET}`)).json(),
       );
       expect(key.rotatedAt).toBe(rotated.toISOString());
       expect(key.lastUsedAt).toBe(used.toISOString());
-      const app = itemSchema.parse(await (await get(`/items/${CONN}`)).json());
+      const app = serviceSchema.parse(
+        await (await get(`/services/${CONN}`)).json(),
+      );
       expect(app.lastUsedAt).toBeNull();
-      const list = itemSchema
+      const list = serviceSchema
         .array()
-        .parse((await (await get(`/vaults/${VAULT}/items`)).json()).data);
+        .parse((await (await get(`/vaults/${VAULT}/services`)).json()).data);
       expect(list.find((i) => i.id === SECRET)?.lastUsedAt).toBe(
         used.toISOString(),
       );
@@ -249,59 +261,52 @@ describe.skipIf(!PROOF_URL)(
         data: { id: string }[];
       };
       expect(vaults.data.map((v) => v.id)).toEqual([OTHER_VAULT]);
+      // The session list narrowed to this organization's vault answers the
+      // other organization 404: the same as a vault that names nothing,
+      // and never a row.
+      const own = await get(sessionsOnVault);
+      expect(
+        ((await own.json()) as { data: { id: string }[] }).data.map(
+          (s) => s.id,
+        ),
+      ).toEqual([SESSION]);
+      const narrowed = await get(sessionsOnVault, OTHER, OTHER_ORG);
+      expect(narrowed.status).toBe(404);
+      const nothing = await get(`/agent-sessions?vault=${P}no-such-vault`);
+      expect(nothing.status).toBe(404);
+      expect(await narrowed.json()).toEqual(await nothing.json());
     });
 
-    it("says a vault is one person's own from the vault row's person", async () => {
-      const read = async () =>
-        (
-          (await (await get(`/vaults/${VAULT}`)).json()) as {
-            personal: boolean;
-          }
-        ).personal;
+    it("a vault's answer has no personal field, and the list has no such filter", async () => {
+      const one = (await (await get(`/vaults/${VAULT}`)).json()) as Record<
+        string,
+        unknown
+      >;
+      expect(one).not.toHaveProperty("personal");
       const listed = async (query = "") =>
         (
           (await (await get(`/vaults${query}`)).json()) as {
-            data: { id: string; personal: boolean }[];
+            data: Record<string, unknown>[];
           }
-        ).data.map((v) => [v.id, v.personal]);
-
-      // No person on the row: not a personal vault.
-      expect(await read()).toBe(false);
-      expect(await listed()).toEqual([[VAULT, false]]);
-      expect(await listed("?personal=true")).toEqual([]);
-      expect(await listed("?personal=false")).toEqual([[VAULT, false]]);
-
-      await db.workspace.update({
-        where: { id: VAULT },
-        data: { personalUserId: USER },
-      });
-      expect(await read()).toBe(true);
-      expect(await listed()).toEqual([[VAULT, true]]);
-      expect(await listed("?personal=true")).toEqual([[VAULT, true]]);
-      expect(await listed("?personal=false")).toEqual([]);
-
-      // The other organization's vault has no person, and still says so.
-      const other = (await (
-        await get(`/vaults/${OTHER_VAULT}`, OTHER, OTHER_ORG)
-      ).json()) as { personal: boolean };
-      expect(other.personal).toBe(false);
+        ).data;
+      for (const vault of await listed()) {
+        expect(vault).not.toHaveProperty("personal");
+      }
+      // The old filter narrows nothing: both words list the same vaults.
+      const all = (await listed()).map((v) => v.id);
+      expect(all).toEqual([VAULT]);
+      expect((await listed("?personal=true")).map((v) => v.id)).toEqual(all);
+      expect((await listed("?personal=false")).map((v) => v.id)).toEqual(all);
     });
 
-    // The Agents page lists every agent the person can reach, with no
-    // vault named, so each row says which vault it is on.
-    it("lists agents across the caller's vaults, each with its vault's shown name, and never another organization's or another person's own", async () => {
+    // The sessions page lists every agent session the person can reach,
+    // with no vault named, so each row says which vault it is on.
+    it("lists agent sessions across the caller's vaults, each with its vault's shown name, and never another organization's", async () => {
       const SLUG_VAULT = `${P}v-slug`;
-      const SLUG_AGENT = `${P}a-slug`;
-      const FOREIGN_AGENT = `${P}a-foreign`;
-      const PEER = `${P}peer`;
-      const PEER_VAULT = `${P}v-peer`;
-      const PEER_AGENT = `${P}a-peer`;
+      const SLUG_SESSION = `${P}a-slug`;
+      const FOREIGN_SESSION = `${P}a-foreign`;
       const { vaultAccessProfileCreate } =
         await import("../../services/access-profile-service.js");
-      await db.workspace.update({
-        where: { id: VAULT },
-        data: { personalUserId: USER },
-      });
       // No name: the vault is shown by its slug, as the vaults list does.
       await db.workspace.create({
         data: {
@@ -312,79 +317,59 @@ describe.skipIf(!PROOF_URL)(
           accessProfile: vaultAccessProfileCreate(ORG),
         },
       });
-      // A teammate's own vault, in the same organization: never the
-      // caller's to see, its agents included.
-      await db.user.create({
-        data: {
-          id: PEER,
-          email: `${PEER}@example.com`,
-          externalAuthId: `${PEER}-auth`,
-        },
-      });
-      await db.organizationMember.create({
-        data: {
-          organizationId: ORG,
-          userId: PEER,
-          userEmail: `${PEER}@example.com`,
-          role: "member",
-        },
-      });
-      await db.workspace.create({
-        data: {
-          id: PEER_VAULT,
-          name: PEER_VAULT,
-          organizationId: ORG,
-          personalUserId: PEER,
-          accessProfile: vaultAccessProfileCreate(ORG),
-        },
-      });
-      for (const [id, workspaceId] of [
-        [SLUG_AGENT, SLUG_VAULT],
-        [FOREIGN_AGENT, OTHER_VAULT],
-        [PEER_AGENT, PEER_VAULT],
+      for (const [id, vaultId, organizationId] of [
+        [SLUG_SESSION, SLUG_VAULT, ORG],
+        [FOREIGN_SESSION, OTHER_VAULT, OTHER_ORG],
       ] as const) {
-        await db.agent.create({
+        await db.agentSession.create({
           data: {
             id,
-            workspaceId,
+            organizationId,
+            vaultId,
             name: id,
-            identifier: id,
+            tokenId: `${id}-token`,
+            secretHash: `${id}-hash`,
+            startedVia: "dashboard",
           },
         });
       }
-      const { agentSchema } = await import("./agents.js");
-      const page = agentSchema
+      const { agentSessionSummarySchema, agentSessionSchema } =
+        await import("./agent-sessions.js");
+      const page = agentSessionSummarySchema
         .array()
-        .parse((await (await get("/agents")).json()).data);
+        .parse((await (await get("/agent-sessions")).json()).data);
       expect(page.every((a) => a.vault.id === a.vaultId)).toBe(true);
       expect(Object.fromEntries(page.map((a) => [a.id, a.vault]))).toEqual({
-        [AGENT]: { id: VAULT, name: VAULT, personal: true },
-        [SLUG_AGENT]: { id: SLUG_VAULT, name: "by-its-slug", personal: false },
+        [SESSION]: { id: VAULT, name: VAULT, logoUrl: null },
+        [SLUG_SESSION]: {
+          id: SLUG_VAULT,
+          name: "by-its-slug",
+          logoUrl: null,
+        },
       });
 
-      // One agent's own read names its vault the same way.
-      const one = agentSchema.parse(
-        await (await get(`/agents/${SLUG_AGENT}`)).json(),
+      // One session's own read names its vault the same way.
+      const one = agentSessionSchema.parse(
+        await (await get(`/agent-sessions/${SLUG_SESSION}`)).json(),
       );
       expect(one.vault).toEqual({
         id: SLUG_VAULT,
         name: "by-its-slug",
-        personal: false,
+        logoUrl: null,
       });
 
-      // The other organization sees its own agent only, on its own vault.
-      const foreign = agentSchema
+      // The other organization sees its own session only, on its own vault.
+      const foreign = agentSessionSummarySchema
         .array()
-        .parse((await (await get("/agents", OTHER, OTHER_ORG)).json()).data);
+        .parse(
+          (await (await get("/agent-sessions", OTHER, OTHER_ORG)).json()).data,
+        );
       expect(foreign.map((a) => [a.id, a.vault.name])).toEqual([
-        [FOREIGN_AGENT, OTHER_VAULT],
+        [FOREIGN_SESSION, OTHER_VAULT],
       ]);
-      expect((await get(`/agents/${FOREIGN_AGENT}`)).status).toBe(404);
-      // The teammate's agent is refused by id too (403: the vault is in the
-      // caller's organization, but not theirs to use), its vault unnamed.
-      const peer = await get(`/agents/${PEER_AGENT}`);
-      expect(peer.status).toBe(403);
-      expect(await peer.text()).not.toContain(PEER_VAULT);
+      expect((await get(`/agent-sessions/${FOREIGN_SESSION}`)).status).toBe(
+        404,
+      );
     });
 
     // In the public build no setting limits apps: a vault named or not,
@@ -536,7 +521,7 @@ describe.skipIf(!PROOF_URL)(
       expect((await get(`/vaults?limit=1&cursor=${old}`)).status).toBe(400);
     });
 
-    it("a vault answers its items' newest use, and a deleted item's use does not count", async () => {
+    it("a vault answers its services' newest use, and a deleted service's use does not count", async () => {
       const lastUsed = async () => {
         const one = (await (await get(`/vaults/${VAULT}`)).json()) as {
           lastUsedAt: string | null;
@@ -549,7 +534,7 @@ describe.skipIf(!PROOF_URL)(
         );
         return one.lastUsedAt;
       };
-      // Control: no item used yet.
+      // Control: no service used yet.
       expect(await lastUsed()).toBeNull();
 
       const key = new Date("2026-11-20T08:00:00.000Z");
@@ -573,13 +558,13 @@ describe.skipIf(!PROOF_URL)(
       });
       expect(await lastUsed()).toBe(app.toISOString());
 
-      // A gateway request through the vault that names no item still uses
+      // A gateway request through the vault that names no service still uses
       // the vault.
       const request = new Date("2026-11-26T11:00:00.000Z");
       await db.requestLog.create({
         data: {
           workspaceId: VAULT,
-          agentId: AGENT,
+          agentSessionId: SESSION,
           method: "GET",
           host: "api.example.com",
           path: "/",
@@ -599,13 +584,13 @@ describe.skipIf(!PROOF_URL)(
     });
 
     it("a key answers how it is sent from its config, and no planted value reaches it", async () => {
-      const { itemDetailsSchema } = await import("./items.js");
+      const { serviceDetailsSchema } = await import("./services.js");
       const read = async (id: string) => {
-        const res = await get(`/items/${id}`);
+        const res = await get(`/services/${id}`);
         const text = await res.text();
         expect(text).not.toContain(PLANTED);
         expect(text).not.toContain("PLANTED");
-        return itemDetailsSchema.parse(JSON.parse(text));
+        return serviceDetailsSchema.parse(JSON.parse(text));
       };
       // The seed's format is the planted value itself: dots only.
       expect((await read(SECRET)).sentAs).toBe("x-key: ••••");
@@ -632,15 +617,16 @@ describe.skipIf(!PROOF_URL)(
     });
 
     it("a key answers who added it, and nobody once they left the organization", async () => {
-      const { itemDetailsSchema } = await import("./items.js");
+      const { serviceDetailsSchema } = await import("./services.js");
       const addedBy = async () =>
-        itemDetailsSchema.parse(await (await get(`/items/${SECRET}`)).json())
-          .addedBy;
+        serviceDetailsSchema.parse(
+          await (await get(`/services/${SECRET}`)).json(),
+        ).addedBy;
       // Control: a key from before versions names nobody.
       expect(await addedBy()).toBeNull();
 
       await db.user.update({ where: { id: USER }, data: { name: "Maya R." } });
-      await db.itemVersion.create({
+      await db.serviceVersion.create({
         data: {
           organizationId: ORG,
           secretId: SECRET,
@@ -653,7 +639,7 @@ describe.skipIf(!PROOF_URL)(
 
       // Added by someone of the other organization: not a member here, so
       // their name does not cross over.
-      await db.itemVersion.updateMany({
+      await db.serviceVersion.updateMany({
         where: { secretId: SECRET },
         data: { createdByUserId: OTHER },
       });
@@ -677,17 +663,17 @@ describe.skipIf(!PROOF_URL)(
           role: "member",
         },
       });
-      await db.itemVersion.updateMany({
+      await db.serviceVersion.updateMany({
         where: { secretId: SECRET },
         data: { createdByUserId: ADDER },
       });
       expect(await addedBy()).toEqual({ name: "Ari L." });
       // No name: "A member", never the email, whoever reads it.
       await db.user.update({ where: { id: ADDER }, data: { name: null } });
-      const res = await get(`/items/${SECRET}`);
+      const res = await get(`/services/${SECRET}`);
       const text = await res.text();
       expect(text).not.toContain("@example.com");
-      expect(itemDetailsSchema.parse(JSON.parse(text)).addedBy).toEqual({
+      expect(serviceDetailsSchema.parse(JSON.parse(text)).addedBy).toEqual({
         name: "A member",
       });
       await db.user.update({ where: { id: ADDER }, data: { name: "   " } });
@@ -701,7 +687,7 @@ describe.skipIf(!PROOF_URL)(
         where: { organizationId: ORG, userId: ADDER },
       });
       expect(await addedBy()).toBeNull();
-      await db.itemVersion.deleteMany({ where: { secretId: SECRET } });
+      await db.serviceVersion.deleteMany({ where: { secretId: SECRET } });
       await db.user.delete({ where: { id: ADDER } });
     });
   },

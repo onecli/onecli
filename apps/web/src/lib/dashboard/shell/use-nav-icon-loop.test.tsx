@@ -1,21 +1,13 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import {
-  Activity,
-  Ellipsis,
-  Plug,
-  Settings,
-  type LucideIcon,
-} from "lucide-react";
+import { Activity, type LucideIcon } from "lucide-react";
 import { navIconLoop } from "./nav-icon-loops";
 import {
   HOVER_INTENT_MS,
   REPLAY_FROM,
-  REWIND_RATE,
   useNavIconLoop,
 } from "./use-nav-icon-loop";
-import { NavIconExtras } from "./nav-icon-extras";
 
 /**
  * The hover rules, as Resend's sidebar plays them. jsdom has no Web
@@ -76,9 +68,7 @@ const Row = ({ icon }: { icon: LucideIcon }) => {
   const Icon = icon;
   return (
     <a href="#row" {...hover?.rowProps}>
-      <Icon ref={hover?.svgRef} aria-hidden>
-        {hover && <NavIconExtras loop={hover.loop} />}
-      </Icon>
+      <Icon ref={hover?.svgRef} aria-hidden />
       row
     </a>
   );
@@ -113,6 +103,7 @@ describe("a row's icon loop", () => {
     fireEvent.mouseEnter(row());
     act(() => vi.advanceTimersByTime(HOVER_INTENT_MS));
     fireEvent.mouseLeave(row());
+    expect(started.length).toBeGreaterThan(0);
     for (const a of started) {
       expect(a.cancel).not.toHaveBeenCalled();
       expect(a.updatePlaybackRate).not.toHaveBeenCalled();
@@ -164,44 +155,7 @@ describe("a row's icon loop", () => {
     fireEvent.mouseEnter(row());
     act(() => vi.advanceTimersByTime(HOVER_INTENT_MS));
     unmount();
+    expect(started.length).toBeGreaterThan(0);
     for (const a of started) expect(a.cancel).toHaveBeenCalled();
-  });
-
-  it("draws each icon exactly as Lucide does when it has no extras", () => {
-    render(<Row icon={Ellipsis} />);
-    expect(row().querySelectorAll("svg > *")).toHaveLength(3);
-  });
-
-  it("draws a loop's extra strokes hidden at rest", () => {
-    render(<Row icon={Plug} />);
-    const nodes = [...row().querySelectorAll("svg > *")];
-    // The plug's four strokes, then its cord nobody sees until the loop.
-    expect(nodes).toHaveLength(5);
-    expect(nodes[4]?.getAttribute("opacity")).toBe("0");
-  });
-});
-
-describe("the gear (a reversible loop)", () => {
-  it("turns from the first moment of the hover, with no intent delay", () => {
-    render(<Row icon={Settings} />);
-    fireEvent.mouseEnter(row());
-    expect(loopsStarted(Settings)).toBe(1);
-  });
-
-  it("runs back faster when the pointer leaves, and on again on return", () => {
-    render(<Row icon={Settings} />);
-    fireEvent.mouseEnter(row());
-    fireEvent.mouseLeave(row());
-    for (const a of started) {
-      expect(a.updatePlaybackRate).toHaveBeenLastCalledWith(-REWIND_RATE);
-      expect(a.play).toHaveBeenCalled();
-    }
-    fireEvent.mouseEnter(row());
-    for (const a of started) {
-      expect(a.updatePlaybackRate).toHaveBeenLastCalledWith(1);
-    }
-    // The same loop carries on: never a second start, never a snap.
-    expect(loopsStarted(Settings)).toBe(1);
-    for (const a of started) expect(a.cancel).not.toHaveBeenCalled();
   });
 });

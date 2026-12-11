@@ -200,7 +200,7 @@ beforeEach(() => {
 const validRule = {
   name: "Allow Gmail read",
   action: "allow",
-  identities: [{ type: "agent", id: "agent-1" }],
+  identities: [{ type: "user", id: "user-2" }],
   targets: [{ kind: "app", provider: "gmail", tools: ["read"] }],
 };
 
@@ -248,7 +248,7 @@ describe("POST /rules", () => {
   it("422s when an identity omits its type (discriminated union)", async () => {
     const res = await app.request(
       "/v1/org/policy/rules",
-      post("/", { ...validRule, identities: [{ id: "agent-1" }] }),
+      post("/", { ...validRule, identities: [{ id: "user-2" }] }),
     );
     expect(res.status).toBe(422);
     expect(calls.create).toBe(0);
@@ -288,7 +288,7 @@ describe("POST /rules", () => {
   });
 });
 
-describe("item ops", () => {
+describe("service ops", () => {
   it("404s an unknown rule", async () => {
     store.throwOnGet = "NOT_FOUND";
     const res = await app.request("/v1/org/policy/rules/nope", authed);

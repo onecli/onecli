@@ -1,7 +1,7 @@
 import { request } from "undici";
 import { describe, expect } from "vitest";
 
-import { PEPPER, agentCredential } from "../src/agent-credential.js";
+import { PEPPER } from "../src/session.js";
 import { freePort } from "../src/ports.js";
 import { plainProxyGet, rawExchange } from "../src/proxy-protocol.js";
 import { scenario } from "../src/scenario.js";
@@ -14,7 +14,7 @@ import { scenario } from "../src/scenario.js";
  * - A request with no PROXY header is served there, even when the main
  *   port requires one.
  * - Every route checks its own secret exactly as on the main port.
- * - A proxy request, and so any agent credential, is refused there.
+ * - A proxy request, and so any session's token, is refused there.
  * - A forwarded header there changes neither the logged nor the throttled
  *   address.
  * - Unset, nothing listens.
@@ -55,17 +55,17 @@ describe("the internal port", () => {
       const gw = await cx.startGateway({ env: ENV(port) });
 
       expect(
-        await flush(port, cx.ids.workspace, {
+        await flush(port, cx.ids.vault, {
           "x-gateway-secret": INTERNAL_SECRET,
         }),
       ).toBe(200);
       // The secret is still the door's own check.
       expect(
-        await flush(port, cx.ids.workspace, {
+        await flush(port, cx.ids.vault, {
           "x-gateway-secret": `${INTERNAL_SECRET}x`,
         }),
       ).toBe(401);
-      expect(await flush(port, cx.ids.workspace, {})).toBe(401);
+      expect(await flush(port, cx.ids.vault, {})).toBe(401);
 
       // The main port still requires the header: closed with no answer.
       const main = await rawExchange(
@@ -79,11 +79,11 @@ describe("the internal port", () => {
   );
 
   scenario(
-    "refuses CONNECT and an absolute-form proxy request, with an agent credential, before reading it",
+    "refuses CONNECT and an absolute-form proxy request, with a session's token, before reading it",
     async (cx) => {
       const upstream = await cx.upstream();
       await cx.seed({
-        grantAll: true,
+        permitAll: true,
         secrets: [
           {
             hostPattern: "127.0.0.1",
@@ -92,7 +92,7 @@ describe("the internal port", () => {
           },
         ],
       });
-      const token = await agentCredential(cx);
+      const token = cx.ids.sessionToken;
       const port = await freePort();
       await cx.startGateway({ env: ENV(port) });
 
@@ -142,7 +142,7 @@ describe("the internal port", () => {
         expect(res.statusCode).toBe(400);
       }
       expect(
-        await flush(port, cx.ids.workspace, {
+        await flush(port, cx.ids.vault, {
           "x-gateway-secret": INTERNAL_SECRET,
           "x-forwarded-for": spoofed,
         }),
@@ -167,7 +167,7 @@ describe("the internal port", () => {
       env: { ...PEPPER, GATEWAY_INTERNAL_SECRET: INTERNAL_SECRET },
     });
     await expect(
-      flush(port, cx.ids.workspace, { "x-gateway-secret": INTERNAL_SECRET }),
+      flush(port, cx.ids.vault, { "x-gateway-secret": INTERNAL_SECRET }),
     ).rejects.toThrow(/ECONNREFUSED/);
   });
 

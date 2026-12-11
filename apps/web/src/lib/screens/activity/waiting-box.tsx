@@ -2,18 +2,15 @@
 
 import { Button } from "@onecli/ui/components/button";
 import { useDecideV2Approval, useV2Approvals } from "@/hooks/use-v2-approvals";
+import { waitingTitle } from "./activity-words";
 import { WaitingRequestRow } from "./waiting-request-row";
 
 export interface WaitingBoxProps {
   /** The page's Vault filter: only that vault's waiting requests. */
   vault: string | null;
-  /** The page's Agent filter: only that agent's. */
-  agent: string | null;
+  /** The page's Session filter: only that session's. */
+  session: string | null;
 }
-
-/** "1 request waiting on you", "3 requests waiting on you". */
-export const waitingTitle = (count: number): string =>
-  `${count} ${count === 1 ? "request" : "requests"} waiting on you`;
 
 /**
  * The requests the gateway holds for this person's answer, above the log:
@@ -21,7 +18,7 @@ export const waitingTitle = (count: number): string =>
  * something waits, so it never sits empty. The bell draws the same rows; an
  * answer here refreshes both.
  */
-export const WaitingBox = ({ vault, agent }: WaitingBoxProps) => {
+export const WaitingBox = ({ vault, session }: WaitingBoxProps) => {
   const waiting = useV2Approvals(vault);
   const decide = useDecideV2Approval();
 
@@ -38,14 +35,14 @@ export const WaitingBox = ({ vault, agent }: WaitingBoxProps) => {
           onClick={() => void waiting.refetch()}
           loading={waiting.isFetching}
         >
-          {waiting.isFetching ? "Trying again..." : "Try again"}
+          {waiting.isFetching ? "Trying again…" : "Try again"}
         </Button>
       </section>
     );
   }
 
   const rows = (waiting.data?.data ?? []).filter(
-    (approval) => !agent || approval.agentId === agent,
+    (approval) => !session || approval.sessionId === session,
   );
   if (rows.length === 0) return null;
 

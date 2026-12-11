@@ -357,6 +357,7 @@ vi.mock("./registry", () => ({
 
 import { initCrypto } from "../providers";
 import { initAccessCheck } from "../providers/access-check";
+import { initServiceLinkHooks } from "../providers/hooks/service-link-hooks";
 import { membershipAccessCheck } from "../testing/membership-access-check";
 import {
   generateNonce,
@@ -392,6 +393,7 @@ beforeEach(() => {
   store.seq = 0;
   store.orgFlushes = [];
   store.audits = [];
+  initServiceLinkHooks(null);
   store.authUrlArgs = null;
   store.exchangeArgs = null;
   store.throwOnExchange = false;
@@ -412,7 +414,7 @@ describe("orgConnect", () => {
 
     expect(res.status).toBe(200);
     // A new connection rides the answer: the connect window hands it to the
-    // dashboard, which takes the new shared item on to its vaults.
+    // dashboard, which takes the new shared service on to its vaults.
     const created = store.connections[0];
     expect(await res.json()).toEqual({
       success: true,
@@ -674,6 +676,17 @@ describe("tryHandleOrgCallback (shared-callback interceptor)", () => {
   });
 
   it("connecting at the org level an installation a workspace holds moves that connection up: one connection, same id", async () => {
+    // A build that records that the vault keeps the connection. What it
+    // records, and the refusal of a build that records nothing, are proved
+    // on real rows (service-link-hooks.pg and
+    // github-installation-connect-service.pg): here only the callback.
+    const moved: unknown[] = [];
+    initServiceLinkHooks({
+      vaultServiceMovedUp: async (_tx, up) => {
+        moved.push(up);
+        return true;
+      },
+    });
     store.connections.push({
       id: "conn-ws",
       workspaceId: "ws-1",
@@ -721,14 +734,23 @@ describe("tryHandleOrgCallback (shared-callback interceptor)", () => {
         userId: "user-1",
         userEmail: "admin@example.com",
         action: "update",
-        service: "app-connection",
+        resource: "app-connection",
         source: "api",
         status: "success",
         metadata: {
-          connectionId: "conn-ws",
+          serviceId: "conn-ws",
           provider: "github-app",
           change: "promoted_to_organization",
+          fromVaultId: "ws-1",
         },
+      },
+    ]);
+    expect(moved).toEqual([
+      {
+        organizationId: "org-1",
+        vaultId: "ws-1",
+        connectionId: "conn-ws",
+        userId: "user-1",
       },
     ]);
     // A subsequent same-scope re-auth is not another promotion.

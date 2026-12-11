@@ -179,12 +179,12 @@ describe.skipIf(!PROOF_URL)("/v2/org (real PostgreSQL)", () => {
       expect(await nameOf(ORG_B)).toBe(`${ORG_B}-name`);
       const audit = await db.auditLog.findMany({
         where: { organizationId: ORG_A },
-        select: { action: true, service: true, userId: true, metadata: true },
+        select: { action: true, resource: true, userId: true, metadata: true },
       });
       expect(audit).toEqual([
         {
           action: "update",
-          service: "organization",
+          resource: "organization",
           userId: OWNER,
           metadata: { organizationId: ORG_A, name: "Acme" },
         },
@@ -331,7 +331,7 @@ describe.skipIf(!PROOF_URL)("/v2/org (real PostgreSQL)", () => {
         const audit = await db.auditLog.findMany({
           where: {
             organizationId: body.organization.id,
-            service: "organization",
+            resource: "organization",
           },
           select: { action: true, userId: true },
         });

@@ -1,24 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // Unit tests for identity authz and the rule-action gate: the level restriction
-// (workspace → agent/any; org → user/group/any), the org-scoped
+// (a vault rule names no one; org → user/group/any), the org-scoped
 // ownership check (the IDOR guard), and the directory-identity plan token. Both
-// helpers are DB-light, so we mock @onecli/db with the workspace lookup + the
-// per-kind counts (each returns a fixed number the test sets to match/mismatch
-// the ids it passes).
+// helpers are DB-light, so we mock @onecli/db with the per-kind counts (each
+// returns a fixed number the test sets to match/mismatch the ids it passes).
 const state = vi.hoisted(() => ({
-  workspaceOrg: "org-1" as string | null,
-  counts: { agent: 0, user: 0, group: 0 },
+  counts: { user: 0, group: 0 },
 }));
 
 vi.mock("@onecli/db", () => ({
   Prisma: { JsonNull: "JsonNull" },
   db: {
-    workspace: {
-      findUnique: async () =>
-        state.workspaceOrg ? { organizationId: state.workspaceOrg } : null,
-    },
-    agent: { count: async () => state.counts.agent },
     organizationMember: { count: async () => state.counts.user },
     group: { count: async () => state.counts.group },
   },
@@ -37,7 +30,7 @@ describe("gatedActions", () => {
     ]);
   });
 
-  it("emits nothing for a plain agent / 'any' rule", () => {
+  it("emits nothing for an 'any' rule", () => {
     expect(gatedActions({ hasDirectoryIdentity: false })).toEqual([]);
     expect(gatedActions({})).toEqual([]);
   });
@@ -55,9 +48,8 @@ describe("gatedActions", () => {
 
 describe("assertIdentitiesValid — level restriction", () => {
   beforeEach(() => {
-    state.workspaceOrg = "org-1";
     // One owned row per kind so the ownership check passes for single-id cases.
-    state.counts = { agent: 1, user: 1, group: 1 };
+    state.counts = { user: 1, group: 1 };
   });
 
   it("allows 'any' (empty identities) at either level", async () => {
@@ -76,25 +68,7 @@ describe("assertIdentitiesValid — level restriction", () => {
     ).rejects.toMatchObject({ code: "UNPROCESSABLE" });
   });
 
-  it("rejects a mixed agent + directory identity on a workspace rule", async () => {
-    await expect(
-      assertIdentitiesValid(workspaceScope, [
-        { type: "agent", id: "a1" },
-        { type: "group", id: "g1" },
-      ]),
-    ).rejects.toMatchObject({ code: "UNPROCESSABLE" });
-  });
-
-  it("rejects a specific agent on an org rule", async () => {
-    await expect(
-      assertIdentitiesValid(orgScope, [{ type: "agent", id: "a1" }]),
-    ).rejects.toMatchObject({ code: "UNPROCESSABLE" });
-  });
-
-  it("allows an agent on a workspace rule and a group on an org rule", async () => {
-    await expect(
-      assertIdentitiesValid(workspaceScope, [{ type: "agent", id: "a1" }]),
-    ).resolves.toBeUndefined();
+  it("allows a group on an org rule", async () => {
     await expect(
       assertIdentitiesValid(orgScope, [{ type: "group", id: "g1" }]),
     ).resolves.toBeUndefined();
@@ -103,8 +77,7 @@ describe("assertIdentitiesValid — level restriction", () => {
 
 describe("assertIdentitiesValid — ownership (IDOR guard)", () => {
   beforeEach(() => {
-    state.workspaceOrg = "org-1";
-    state.counts = { agent: 0, user: 0, group: 0 };
+    state.counts = { user: 0, group: 0 };
   });
 
   it("rejects an identity that does not resolve in the acting org", async () => {
@@ -132,12 +105,5 @@ describe("assertIdentitiesValid — ownership (IDOR guard)", () => {
         { type: "group", id: "g2" },
       ]),
     ).rejects.toMatchObject({ code: "UNPROCESSABLE" });
-  });
-
-  it("fails BAD_REQUEST when the workspace's org can't be resolved", async () => {
-    state.workspaceOrg = null;
-    await expect(
-      assertIdentitiesValid(workspaceScope, [{ type: "agent", id: "a1" }]),
-    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
   });
 });

@@ -54,7 +54,6 @@ const store = vi.hoisted(() => ({
     createdByUserEmail: string;
     createdAt: Date;
   }[],
-  agents: [] as { workspaceId: string }[],
   // Old keys that were hashed, each tied to the one workspace it reached.
   hashedKeys: [] as { legacyWorkspaceId: string; revokedAt: Date | null }[],
   // Each flush of one workspace the gateway was asked for, in order.
@@ -72,8 +71,7 @@ vi.mock("@onecli/db", async () => {
     stored: (typeof store.workspaces)[number],
     select?: Record<string, boolean>,
   ) => {
-    // A real row always has the column: no one's personal vault unless set.
-    const row = { personalUserId: null, ...stored };
+    const row = { ...stored };
     if (!select) return row;
     return Object.fromEntries(
       Object.keys(select)
@@ -179,23 +177,6 @@ vi.mock("@onecli/db", async () => {
     },
   });
 
-  const agentModel = () => ({
-    findFirst: async ({ where }: { where: { workspaceId?: string } }) =>
-      store.agents.find(
-        (a) => !where.workspaceId || a.workspaceId === where.workspaceId,
-      ) ?? null,
-    create: async ({ data }: { data: { workspaceId: string } }) => {
-      store.agents.push({ workspaceId: data.workspaceId });
-      return data;
-    },
-    deleteMany: async ({ where }: { where: { workspaceId?: string } }) => {
-      store.agents = store.agents.filter(
-        (a) => where.workspaceId && a.workspaceId !== where.workspaceId,
-      );
-      return {};
-    },
-  });
-
   const noopDeleteMany = { deleteMany: async () => ({}) };
 
   // Sign-in finds the two keys by their hash. `updateMany` below stays the
@@ -218,18 +199,30 @@ vi.mock("@onecli/db", async () => {
         workspaceId: "ws-a",
       },
     ]),
+    // A deleted workspace's keys go off through the one write for it: it
+    // reads which keys are tied to the workspace, then turns those off by
+    // id. A stored key's id here is its place in the store.
+    findMany: async ({
+      where,
+    }: {
+      where: { legacyWorkspaceId: string; revokedAt: null };
+    }) =>
+      store.hashedKeys.flatMap((k, at) =>
+        k.legacyWorkspaceId === where.legacyWorkspaceId && k.revokedAt === null
+          ? [{ id: String(at), organizationId: "org-1" }]
+          : [],
+      ),
     updateMany: async ({
       where,
       data,
     }: {
-      where: { legacyWorkspaceId: string; revokedAt: null };
+      where: { id: { in: string[] }; revokedAt: null };
       data: { revokedAt: Date };
     }) => {
-      const rows = store.hashedKeys.filter(
-        (k) =>
-          k.legacyWorkspaceId === where.legacyWorkspaceId &&
-          k.revokedAt === null,
-      );
+      const rows = where.id.in.flatMap((at) => {
+        const row = store.hashedKeys[Number(at)];
+        return row && row.revokedAt === null ? [row] : [];
+      });
       for (const row of rows) row.revokedAt = data.revokedAt;
       return { count: rows.length };
     },
@@ -237,7 +230,6 @@ vi.mock("@onecli/db", async () => {
 
   const models = () => ({
     managingKey: hashedKeyModel(),
-    agent: agentModel(),
     workspace: workspaceModel(),
     organizationMember: {
       findUnique: async ({
@@ -278,9 +270,12 @@ vi.mock("@onecli/db", async () => {
     auditLog: { create: async () => ({}), ...noopDeleteMany },
     requestLog: noopDeleteMany,
     policyRule: noopDeleteMany,
-    agentSecret: noopDeleteMany,
     skill: noopDeleteMany,
-    agentAppConnection: noopDeleteMany,
+    agentSession: {
+      ...noopDeleteMany,
+      findMany: async () => [],
+      updateManyAndReturn: async () => [],
+    },
     appConnection: noopDeleteMany,
     secret: noopDeleteMany,
     appConfig: noopDeleteMany,
@@ -391,7 +386,6 @@ beforeEach(() => {
       createdAt: new Date("2026-01-02"),
     },
   ];
-  store.agents = [{ workspaceId: "ws-a" }];
   store.hashedKeys = [];
   store.flushes = [];
 });
@@ -432,11 +426,6 @@ describe("POST /v1/workspaces (org key)", () => {
     // The field stays, empty, for clients that read it.
     expect(workspace).toHaveProperty("apiKey", null);
     expect(JSON.stringify(workspace)).not.toContain("oc_");
-    // No agent is seeded — a workspace starts empty and the user creates the
-    // agents they want.
-    expect(store.agents.some((a) => a.workspaceId === workspace.id)).toBe(
-      false,
-    );
     // The creator's owner binding is seeded with the workspace (step 13c).
     const created = store.workspaces.find((p) => p.id === workspace.id) as {
       accessBindings?: unknown;
@@ -550,7 +539,7 @@ describe("PATCH + DELETE /v1/workspaces/:id (org key)", () => {
       headers: orgKeyHeaders,
     });
 
-    expect(res.status).toBe(400);
+    expect(res.status).toBe(409);
     expect(store.workspaces).toHaveLength(1);
   });
 

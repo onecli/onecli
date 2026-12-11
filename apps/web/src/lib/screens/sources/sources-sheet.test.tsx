@@ -15,9 +15,8 @@ import type { V2Page } from "@/lib/api/v2-client";
 import type { VaultSource } from "@/lib/api/v2-sources";
 
 // The "External sources" panel, down to the request it sends: the gateway
-// client, the options builder and the cache flush are the real ones. Only
-// the network, the session and the URL are faked. The URL names another
-// vault ("ws-url"), which no call may reach.
+// client and the options builder are the real ones. Only
+// the network and the session are faked.
 
 vi.mock("sonner", () => ({
   toast: { success: vi.fn(), error: vi.fn() },
@@ -28,7 +27,6 @@ vi.mock("@/lib/gateway-url", () => ({
 vi.mock("@/lib/api-fetch", () => ({
   apiFetch: vi.fn(),
   getAuthToken: async () => "session-token",
-  getWorkspaceId: () => "ws-url",
   getOrganizationId: () => "o1",
 }));
 
@@ -50,6 +48,7 @@ const ECHO = "echoed-back-by-the-gateway-9876543210";
 const source = (provider: string): VaultSource => ({
   id: `src-${provider}`,
   provider,
+  sessionsCanList: provider === "bitwarden",
   name: null,
   status: "paired",
   lastConnectedAt: null,
@@ -134,9 +133,9 @@ const show = (open = true) => {
 
 const row = async (name: string) => {
   const panel = within(await screen.findByRole("dialog"));
-  const item = (await panel.findByText(name)).closest("li");
-  if (!item) throw new Error(`no row for ${name}`);
-  return within(item);
+  const row = (await panel.findByText(name)).closest("li");
+  if (!row) throw new Error(`no row for ${name}`);
+  return within(row);
 };
 
 beforeAll(() => {
@@ -174,8 +173,9 @@ afterEach(() => {
 describe("the panel, closed and opening", () => {
   it("asks nothing of the API or the gateway while it is closed", async () => {
     api.list.mockResolvedValue(page([]));
-    show(false);
-    await new Promise((done) => setTimeout(done, 20));
+    const { client } = show(false);
+    // No read is on its way, so none can land later.
+    expect(client.isFetching()).toBe(0);
     expect(api.list).not.toHaveBeenCalled();
     expect(gatewayFetch).not.toHaveBeenCalled();
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -193,7 +193,7 @@ describe("the panel, closed and opening", () => {
     ).toBeInTheDocument();
     expect(
       panel.getByText(
-        "Agents on Engineering can use credentials fetched from these, on demand. Nothing is stored in OneCLI.",
+        "The password managers Engineering can fetch credentials from. They are fetched on demand. Nothing is stored in OneCLI.",
       ),
     ).toBeInTheDocument();
     expect(await panel.findAllByRole("listitem")).toHaveLength(3);
@@ -204,7 +204,7 @@ describe("the panel, closed and opening", () => {
 
   it("with none paired: both say so, offer Connect, and the gateway is not asked", async () => {
     api.list.mockResolvedValue(page([]));
-    show();
+    const { client } = show();
     const bitwarden = await row("Bitwarden");
     const onepassword = await row("1Password");
     expect(bitwarden.getByText("Not connected")).toBeInTheDocument();
@@ -216,12 +216,42 @@ describe("the panel, closed and opening", () => {
       onepassword.getByRole("button", { name: "Connect 1Password" }),
     ).toBeInTheDocument();
     expect(bitwarden.queryByRole("button", { name: /Disconnect/ })).toBeNull();
-    await new Promise((done) => setTimeout(done, 20));
+    // No status read is on its way, so none can reach the gateway later.
+    expect(client.isFetching()).toBe(0);
     expect(gatewayFetch).not.toHaveBeenCalled();
   });
 });
 
 describe("a paired password manager", () => {
+  // The two kinds are used differently, and the API says which a pairing
+  // is: each row says its own, so nobody pairs one and wonders why an
+  // agent gets nothing from it.
+  it("says on its row how it is used, by the API's word for it", async () => {
+    api.list.mockResolvedValue(
+      page([source("bitwarden"), source("onepassword")]),
+    );
+    show();
+    const bitwarden = await row("Bitwarden");
+    const onepassword = await row("1Password");
+    expect(
+      bitwarden.getByText(
+        "An agent session uses it only when it was started with it, or given it after.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      onepassword.getByText(
+        "A key that points at it works for every agent session that has the key.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("says nothing of its use while it is not paired", async () => {
+    api.list.mockResolvedValue(page([]));
+    show();
+    const bitwarden = await row("Bitwarden");
+    expect(bitwarden.queryByText(/agent session/)).toBeNull();
+  });
+
   it("says since when, and Connected once the gateway says it is reachable", async () => {
     api.list.mockResolvedValue(page([source("bitwarden")]));
     show();
@@ -243,7 +273,6 @@ describe("a paired password manager", () => {
   it("claims only Paired until the gateway has answered", async () => {
     api.list.mockResolvedValue(page([source("onepassword")]));
     let answer: (resp: Response) => void = () => {};
-    gateway.status = () => json({});
     gatewayFetch.mockImplementation(
       () => new Promise<Response>((resolve) => (answer = resolve)),
     );
@@ -335,7 +364,7 @@ describe("a list the API does not give", () => {
 });
 
 describe("connecting", () => {
-  it("pairs 1Password with this vault, then reads again, flushes this vault and keeps the token nowhere", async () => {
+  it("pairs 1Password with this vault, then reads again and keeps the token nowhere", async () => {
     api.list.mockResolvedValueOnce(page([]));
     api.list.mockResolvedValue(page([source("onepassword")]));
     const { user, client } = show();
@@ -363,11 +392,10 @@ describe("connecting", () => {
     expect(JSON.parse(posts[0]?.body ?? "null")).toEqual({
       service_account_token: TOKEN,
     });
-    await waitFor(() =>
-      expect(sentTo("/v1/cache/invalidate", "POST")).toHaveLength(1),
-    );
-    expect(sentTo("/v1/cache/invalidate", "POST")[0]?.vault).toBe("v1");
-    expect(api.list).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+    // The gateway did the write and drops its own cache: the browser asks
+    // for no flush.
+    expect(sentTo("/v1/cache/invalidate", "POST")).toHaveLength(0);
     expect(toast.success).toHaveBeenCalledWith("1Password connected");
 
     expect(onepassword.queryByLabelText("Service account token")).toBeNull();
@@ -524,7 +552,7 @@ describe("connecting", () => {
     expect(toast.error).not.toHaveBeenCalled();
     expect(JSON.stringify(logged.mock.calls)).not.toContain(TOKEN);
     expect(JSON.stringify(logged.mock.calls)).not.toContain(ECHO);
-    // Nothing was read again and nothing flushed: nothing changed.
+    // Nothing was read again: nothing changed.
     expect(api.list).toHaveBeenCalledTimes(1);
     expect(sentTo("/v1/cache/invalidate", "POST")).toHaveLength(0);
   });
@@ -598,7 +626,7 @@ describe("disconnecting", () => {
     ).toBeInTheDocument();
     expect(
       dialog.getByText(
-        "Agents on Engineering stop getting credentials from it on their next request.",
+        "The agent sessions on Engineering that were given it stop getting credentials from it on their next request.",
       ),
     ).toBeInTheDocument();
     expect(sentTo("/pair", "DELETE")).toHaveLength(0);
@@ -607,7 +635,7 @@ describe("disconnecting", () => {
     expect(sentTo("/pair", "DELETE")).toHaveLength(0);
   });
 
-  it("unpairs this vault, then reads again and flushes this vault", async () => {
+  it("unpairs this vault, then reads again", async () => {
     api.list.mockResolvedValue(page([]));
     const { dialog, user, bitwarden } = await openDialog();
     await user.click(dialog.getByRole("button", { name: "Disconnect" }));
@@ -616,16 +644,13 @@ describe("disconnecting", () => {
     expect(deletes).toHaveLength(1);
     expect(deletes[0]?.vault).toBe("v1");
     expect(deletes[0]?.body).toBeNull();
-    await waitFor(() =>
-      expect(sentTo("/v1/cache/invalidate", "POST")).toHaveLength(1),
-    );
-    expect(sentTo("/v1/cache/invalidate", "POST")[0]?.vault).toBe("v1");
+    expect(sentTo("/v1/cache/invalidate", "POST")).toHaveLength(0);
     expect(toast.success).toHaveBeenCalledWith("Bitwarden disconnected");
     expect(await bitwarden.findByText("Not connected")).toBeInTheDocument();
     expect(api.list).toHaveBeenCalledTimes(2);
   });
 
-  it("on a failure: stays open with one fixed sentence, nothing read again or flushed", async () => {
+  it("on a failure: stays open with one fixed sentence, nothing read again", async () => {
     api.list.mockResolvedValue(page([source("bitwarden")]));
     gateway.unpair = () => json({ error: ECHO }, 500);
     const { dialog, user } = await openDialog();
@@ -641,7 +666,7 @@ describe("disconnecting", () => {
 });
 
 describe("the vault every gateway call names", () => {
-  it("is this panel's vault for the status, the pairing, the unpairing and the flush, never the URL's", async () => {
+  it("is this panel's vault for the status, the pairing and the unpairing", async () => {
     api.list.mockResolvedValueOnce(page([source("bitwarden")]));
     api.list.mockResolvedValueOnce(page([source("bitwarden")]));
     api.list.mockResolvedValue(page([source("bitwarden")]));
@@ -654,18 +679,14 @@ describe("the vault every gateway call names", () => {
     await user.click(
       onepassword.getByRole("button", { name: "Connect 1Password" }),
     );
-    await waitFor(() =>
-      expect(sentTo("/v1/cache/invalidate", "POST")).toHaveLength(1),
-    );
+    await waitFor(() => expect(sentTo("/pair", "POST")).toHaveLength(1));
     const bitwarden = await row("Bitwarden");
     await user.click(
       bitwarden.getByRole("button", { name: "Disconnect Bitwarden" }),
     );
     const dialog = within(await screen.findByRole("alertdialog"));
     await user.click(dialog.getByRole("button", { name: "Disconnect" }));
-    await waitFor(() =>
-      expect(sentTo("/v1/cache/invalidate", "POST")).toHaveLength(2),
-    );
+    await waitFor(() => expect(sentTo("/pair", "DELETE")).toHaveLength(1));
 
     const calls = sent();
     expect(sentTo("/status", "GET").length).toBeGreaterThan(0);

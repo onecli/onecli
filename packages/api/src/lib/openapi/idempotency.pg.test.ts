@@ -88,6 +88,8 @@ const seedAbandoned = async (key: string, route = "/things") =>
 describe.skipIf(!PROOF_URL)("idempotency keys (real PostgreSQL)", () => {
   beforeAll(async () => {
     process.env.DATABASE_URL = PROOF_URL;
+    // The request hash is keyed from the server's secret.
+    process.env.OAUTH_STATE_SECRET = "pg-proof".repeat(4);
     ({ db } = await import("@onecli/db"));
     idem = await import("./idempotency.js");
     const { Hono } = await import("hono");
@@ -229,6 +231,17 @@ describe.skipIf(!PROOF_URL)("idempotency keys (real PostgreSQL)", () => {
     expect(row?.method).toBe("post");
     expect(row?.status).toBe(201);
     expect(row?.principalId).not.toContain(KEY_1);
+    // The stored hash is keyed: not the plain SHA-256 of the request, so
+    // the table alone cannot confirm a guessed body.
+    const { createHash } = await import("node:crypto");
+    const material = JSON.stringify({
+      target: "/v2/things",
+      body: JSON.stringify({ a: 1, b: 2 }),
+    });
+    expect(row?.requestHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(row?.requestHash).not.toBe(
+      createHash("sha256").update(material).digest("hex"),
+    );
   });
 
   it("stores a 4xx and replays it", async () => {

@@ -60,9 +60,6 @@ const storedIdentity = vi.hoisted(() => ({
   installationId: "111",
 }));
 const reconnects = vi.hoisted(() => [] as string[]);
-const granted = vi.hoisted(
-  () => [] as { connectionId: string; agentId: string | undefined }[],
-);
 
 vi.mock("@onecli/db", async () => {
   const { mockedOldKeys } = await import("../testing/old-key-mock");
@@ -119,15 +116,15 @@ vi.mock("@onecli/db", async () => {
       // A vault with no access record: the connect writes no default
       // permission (`appDefaultFor`). The default has its own pg tests.
       accessProfileVault: { findUnique: async () => null },
-      // The connecting-agent fence's lookup: only "agent-1" is ws-1's.
-      agent: {
+      // The connecting session's fence: only "session-1" is live on ws-1.
+      agentSession: {
         findFirst: async ({
           where,
         }: {
-          where: { id: string; workspaceId: string };
+          where: { id: string; vaultId: string };
         }) =>
-          where.id === "agent-1" && where.workspaceId === "ws-1"
-            ? { id: "agent-1" }
+          where.id === "session-1" && where.vaultId === "ws-1"
+            ? { id: "session-1" }
             : null,
       },
     },
@@ -163,20 +160,6 @@ vi.mock("../services/connection-service", () => ({
   },
   linkConnectionToAppConfig: async () => undefined,
   findInstallationConnection: async () => alreadyConnected.row,
-}));
-
-// The real fence; only the grant is recorded.
-vi.mock("../services/agent-connect-grant-service", async (importOriginal) => ({
-  ...(await importOriginal<
-    typeof import("../services/agent-connect-grant-service")
-  >()),
-  grantConnectingAgent: async (
-    _workspaceId: string,
-    connectionId: string,
-    agentId: string | undefined,
-  ) => {
-    granted.push({ connectionId, agentId });
-  },
 }));
 
 vi.mock("../lib/gateway-invalidate", () => ({
@@ -222,7 +205,6 @@ describe("GitHub App connect through /authorize and the callback (platform app)"
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
     created.length = 0;
-    granted.length = 0;
     alreadyConnected.row = null;
     storedIdentity.appId = PLATFORM_APP_ID;
     storedIdentity.installationId = "111";
@@ -278,9 +260,8 @@ describe("GitHub App connect through /authorize and the callback (platform app)"
 
   it("a setup redirect (install or update) stores nothing and detours through GitHub", async () => {
     configure();
-    await setupRedirect("111", "?agent_id=agent-1");
+    await setupRedirect("111");
     expect(created).toEqual([]);
-    expect(granted).toEqual([]);
   });
 
   it("GitHub's return connects the user's own installation", async () => {
@@ -297,8 +278,6 @@ describe("GitHub App connect through /authorize and the callback (platform app)"
         access_token: "ghs_111",
       }),
     ]);
-    // A workspace connect: on for nobody.
-    expect(granted).toEqual([{ connectionId: "conn-new", agentId: undefined }]);
   });
 
   it("never connects twice a GitHub account the org already has: back from GitHub it lands on 'updated'", async () => {
@@ -335,34 +314,26 @@ describe("GitHub App connect through /authorize and the callback (platform app)"
       scope: "organization",
       workspaceId: null,
     };
-    const next = await setupRedirect(
-      "111",
-      "?connectionId=conn-old&agent_id=agent-1",
-    );
+    const next = await setupRedirect("111", "?connectionId=conn-old");
     const res = await callback({ code: "user-code", state: next }, next);
     expect(res.headers.get("location")).toContain("status=updated");
     expect(res.headers.get("set-cookie")).toContain("Max-Age=0");
     expect(reconnects).toEqual([]);
     expect(created).toEqual([]);
-    expect(granted).toEqual([]);
   });
 
-  it("explicit reconnect refreshes only the same installation and never grants the connecting agent", async () => {
+  it("explicit reconnect refreshes only the same installation", async () => {
     configure();
     alreadyConnected.row = {
       id: "conn-old",
       scope: "workspace",
       workspaceId: "ws-1",
     };
-    const next = await setupRedirect(
-      "111",
-      "?connectionId=conn-old&agent_id=agent-1",
-    );
+    const next = await setupRedirect("111", "?connectionId=conn-old");
     const res = await callback({ code: "user-code", state: next }, next);
     expect(res.headers.get("location")).toContain("status=success");
     expect(reconnects).toEqual(["conn-old"]);
     expect(created).toEqual([]);
-    expect(granted).toEqual([]);
     expect(res.headers.get("location")).not.toContain("connected=");
   });
 
@@ -376,20 +347,8 @@ describe("GitHub App connect through /authorize and the callback (platform app)"
       expect(res.headers.get("location")).toContain("status=error");
       expect(reconnects).toEqual([]);
       expect(created).toEqual([]);
-      expect(granted).toEqual([]);
     },
   );
-
-  it("keeps the connecting agent across GitHub's two legs, so the installation lands on for it", async () => {
-    configure();
-    const next = await setupRedirect("111", "?agent_id=agent-1");
-
-    const res = await callback({ code: "user-code", state: next }, next);
-
-    expect(res.status).toBe(302);
-    expect(res.headers.get("location")).toContain("status=success");
-    expect(granted).toEqual([{ connectionId: "conn-new", agentId: "agent-1" }]);
-  });
 
   it("refuses another tenant's installation id", async () => {
     configure();

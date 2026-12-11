@@ -356,32 +356,3 @@ describe("flushGatewayCache", () => {
     expect(JSON.stringify(warn.mock.calls)).not.toContain("secret-in-text");
   });
 });
-
-describe("onAgentProfileChanged", () => {
-  it("flushes the agent's vault through the door", async () => {
-    const { onAgentProfileChanged } = await import("./gateway-invalidate");
-    await onAgentProfileChanged("vault-1");
-    expect(calls()).toEqual([
-      expect.objectContaining({
-        url: DOOR,
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-gateway-secret": SECRET,
-        },
-        body: { workspaceIds: ["vault-1"] },
-      }),
-    ]);
-  });
-
-  it("never rejects, with no door or a gateway that is down", async () => {
-    const { onAgentProfileChanged } = await import("./gateway-invalidate");
-    env.privateUrl = null;
-    await expect(onAgentProfileChanged("vault-1")).resolves.toBeUndefined();
-    expect(fetchMock).not.toHaveBeenCalled();
-    env.privateUrl = "http://gw-private";
-    fetchMock.mockRejectedValueOnce(new Error("down"));
-    await expect(onAgentProfileChanged("vault-1")).resolves.toBeUndefined();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-});

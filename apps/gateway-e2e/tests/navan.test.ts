@@ -25,7 +25,7 @@ const NAVAN_URL =
 const FAR_FUTURE = 4_102_444_800;
 
 const navanConnection = (tokenUrl: string, extra: Record<string, unknown>) => ({
-  grantAll: true,
+  permitAll: true,
   appConnections: [
     {
       provider: "navan",
@@ -60,7 +60,7 @@ describe("navan", () => {
 
       const res = await throughProxy(gw.origin, {
         url: NAVAN_URL,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         timeoutMs: 30_000,
       });
       expect(res.status).toBe(200);
@@ -91,7 +91,7 @@ describe("navan", () => {
 
       const res = await throughProxy(gw.origin, {
         url: NAVAN_URL,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         timeoutMs: 30_000,
       });
       expect(res.status).toBe(200);
@@ -131,7 +131,7 @@ describe("navan", () => {
 
       const res = await throughProxy(gw.origin, {
         url: NAVAN_URL,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         timeoutMs: 30_000,
       });
       expect(res.status).toBe(200);

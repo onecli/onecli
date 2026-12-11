@@ -22,7 +22,7 @@ export interface MoveFieldsProps {
 
 /**
  * The move form under the title: From (read only), To (a searchable
- * vault picker without the item's own vault), an error line, then Cancel
+ * vault picker without the service's own vault), an error line, then Cancel
  * and a button that names the target vault.
  */
 export const MoveFields = ({

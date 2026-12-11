@@ -68,6 +68,23 @@ pub enum RefusalKind {
     Invalid,
 }
 
+/// What a held statement is told when it was approved and OneCLI could not
+/// ask whether it may still run.
+const RELEASE_UNAVAILABLE: &str =
+    "This statement was approved, but OneCLI could not check that it may still run; nothing was run. Retry shortly.";
+
+/// What a held statement is told when its agent session is over.
+const SESSION_OVER: &str =
+    "This agent session has ended or run out; nothing was run. Ask your person to start a new session.";
+
+/// What a held statement is told when it was approved and what it was held
+/// with no longer holds. The HTTP door's `approval_no_longer_valid`.
+const NO_LONGER_VALID: &str =
+    "This statement was approved, but while it waited the agent session lost the service it uses, or the vault's permissions changed to refuse it. Nothing was run. Do not send it again on your own: tell your person.";
+
+/// What a held statement is told when its agent session is paused.
+const SESSION_PAUSED: &str = proxy::session_paused_text!("Nothing was run.");
+
 /// A unit the gate let through, carrying what its request-log row needs.
 pub struct Admitted {
     meta: Option<RequestMeta>,
@@ -118,6 +135,8 @@ pub struct Gate<'a> {
     pub cache: &'a dyn CacheStore,
     pub approvals: &'a Arc<dyn ApprovalStore>,
     pub pool: &'a sqlx::PgPool,
+    /// Asked again when a held statement is approved.
+    pub policy_engine: &'a proxy::connect::PolicyEngine,
 }
 
 impl Gate<'_> {
@@ -178,7 +197,7 @@ impl Gate<'_> {
             return refuse(
                 RefusalKind::Denied,
                 format!(
-                    "{} is not available to this workspace; an organization admin can make it available in the OneCLI dashboard.",
+                    "{} is not available to this vault. Tell your person: an organization admin can make it available in the OneCLI dashboard.",
                     self.engine.display_name
                 ),
             );
@@ -215,8 +234,8 @@ impl Gate<'_> {
                 refuse(
                     RefusalKind::Denied,
                     format!(
-                        "OneCLI blocked this {what} statement: this agent has no rule allowing it on this connection. \
-                         Ask the user to grant {what} access for this agent in the OneCLI dashboard.{}",
+                        "OneCLI blocked this {what} statement: the vault's permissions do not allow it on this service. \
+                         Ask your person to allow {what} for it in the OneCLI dashboard.{}",
                         rules_hint(ctx)
                     ),
                 )
@@ -277,9 +296,11 @@ impl Gate<'_> {
         start: Instant,
     ) -> Verdict {
         let ctx = &self.login.proxy_ctx;
-        let (Some(workspace_id), Some(org_id)) =
-            (ctx.workspace_id.as_deref(), ctx.organization_id.as_deref())
-        else {
+        let (Some(workspace_id), Some(org_id), Some(session_id)) = (
+            ctx.workspace_id.as_deref(),
+            ctx.organization_id.as_deref(),
+            ctx.session_id.as_deref(),
+        ) else {
             return refuse(RefusalKind::Unavailable, approval_unavailable());
         };
         let (method, path) = class.policy_request();
@@ -293,9 +314,8 @@ impl Gate<'_> {
             id: approval_id.clone(),
             organization_id: org_id.to_string(),
             workspace_id: workspace_id.to_string(),
-            agent_id: ctx.agent_id.clone().unwrap_or_default(),
-            agent_name: ctx.agent_name.clone().unwrap_or_default(),
-            agent_identifier: ctx.agent_identifier.clone(),
+            session_id: session_id.to_string(),
+            session_name: ctx.session_name.clone().unwrap_or_default(),
             method: method.to_string(),
             scheme: self.engine.scheme.to_string(),
             host: self.login.policy_host.clone(),
@@ -309,13 +329,17 @@ impl Gate<'_> {
             rule_id: matched_rule
                 .as_ref()
                 .and_then(MatchedRule::workspace_logical_id),
-            grant_tool: matched_rule.as_ref().and_then(|m| m.grant_tool.clone()),
+            always_allow_tool: matched_rule
+                .as_ref()
+                .and_then(|m| m.always_allow_tool.clone()),
             created_at: now,
             expires_at: now + APPROVAL_TIMEOUT_SECS,
         };
 
         let triggered_at = proxy::hooks::iso_now();
         let log_id = uuid::Uuid::new_v4().to_string();
+        // Why the session stopped, when that is what ends the hold.
+        let stopped = std::sync::OnceLock::new();
         let held = hold::hold(
             self.approvals,
             &approval,
@@ -323,6 +347,15 @@ impl Gate<'_> {
                 log_id: log_id.clone(),
                 pool: self.pool.clone(),
             }),
+            async {
+                let why = proxy::connect::session_stopped(
+                    self.pool,
+                    &approval.organization_id,
+                    &approval.session_id,
+                )
+                .await;
+                let _ = stopped.set(why);
+            },
             || {
                 if let Some(mut meta) = self.meta(unit, class, 202, 0) {
                     meta.decision = Some(RequestDecision::ApprovalPending {
@@ -356,6 +389,31 @@ impl Gate<'_> {
 
         match held {
             HoldOutcome::Approved { approved_by } => {
+                // The approval says this statement may run. Whether the
+                // session may still run it is asked again, now, with the
+                // question the HTTP door asks: the session live, the
+                // service still on its list, the rules not refusing it.
+                let release = proxy::connect::release_check(
+                    self.policy_engine,
+                    &proxy::connect::HeldRequest {
+                        proxy_ctx: ctx,
+                        policy_host: &self.login.policy_host,
+                        method,
+                        path,
+                        // As at the first judgement: the connection's
+                        // credential is what the session logs in with.
+                        has_injections: true,
+                        is_llm_host: false,
+                        winning_connection_id: Some(&self.login.connection_id),
+                        injected_secret_ids: &[],
+                    },
+                )
+                .await;
+                if let Some(held_back) = not_released(&release) {
+                    warn!(approval_id = %approval_id, "{}", held_back.log);
+                    denied(held_back.status, held_back.reason, approved_by);
+                    return refuse(held_back.kind, held_back.message.to_string());
+                }
                 info!(approval_id = %approval_id, "database statement approved");
                 Verdict::Run(self.admitted(
                     unit,
@@ -376,6 +434,16 @@ impl Gate<'_> {
                 denied(403, rejection.telemetry_reason(), decided_by);
                 refuse(RefusalKind::NotApproved, rejection_message(rejection))
             }
+            HoldOutcome::Withdrawn => match stopped.get() {
+                Some(proxy::connect::Stopped::Paused) => {
+                    denied(401, "session_paused", None);
+                    refuse(RefusalKind::NotApproved, SESSION_PAUSED.to_string())
+                }
+                Some(proxy::connect::Stopped::Over) | None => {
+                    denied(401, "session_over", None);
+                    refuse(RefusalKind::NotApproved, SESSION_OVER.to_string())
+                }
+            },
             HoldOutcome::StoreUnavailable => {
                 refuse(RefusalKind::Unavailable, approval_unavailable())
             }
@@ -466,7 +534,7 @@ impl Gate<'_> {
         meta.injected = true;
         meta.injection_count = 1;
         // The login is the connection's credential: name it.
-        meta.item_refs = vec![telemetry::core::ItemRef::app_connection(
+        meta.service_refs = vec![telemetry::core::ServiceRef::app_connection(
             &self.login.connection_id,
         )];
         meta.connection_label = self.login.connection_label.clone();
@@ -490,6 +558,55 @@ impl Gate<'_> {
     }
 }
 
+/// An approved statement that is not run after all: its activity row's
+/// status and reason, what the client is told, and the log line.
+struct NotReleased {
+    status: u16,
+    reason: &'static str,
+    kind: RefusalKind,
+    message: &'static str,
+    log: &'static str,
+}
+
+/// What the release check's answer means for an approved statement:
+/// `None` runs it, anything else runs nothing.
+fn not_released(release: &proxy::connect::Release) -> Option<NotReleased> {
+    use proxy::connect::Release;
+    match release {
+        Release::Go => None,
+        Release::SessionPaused => Some(NotReleased {
+            status: 401,
+            reason: "session_paused",
+            kind: RefusalKind::NotApproved,
+            message: SESSION_PAUSED,
+            log: "approved while its session is paused; statement not run",
+        }),
+        Release::SessionOver => Some(NotReleased {
+            status: 401,
+            reason: "session_over",
+            kind: RefusalKind::NotApproved,
+            message: SESSION_OVER,
+            log: "approved after its session was over; statement not run",
+        }),
+        Release::NoLongerAllowed => Some(NotReleased {
+            status: 403,
+            reason: "no_longer_allowed",
+            kind: RefusalKind::NotApproved,
+            message: NO_LONGER_VALID,
+            log: "approved after its service or permission was taken away; statement not run",
+        }),
+        // The question could not be asked. Nothing runs, and the agent is
+        // told that, not that its session ended: it may retry.
+        Release::Unavailable => Some(NotReleased {
+            status: 502,
+            reason: "release_check_unavailable",
+            kind: RefusalKind::Unavailable,
+            message: RELEASE_UNAVAILABLE,
+            log: "approved, but the session could not be checked; statement not run",
+        }),
+    }
+}
+
 fn refuse(kind: RefusalKind, message: String) -> Verdict {
     Verdict::Refuse(Refusal { kind, message })
 }
@@ -498,14 +615,10 @@ fn elapsed_ms(start: Instant) -> u32 {
     u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX)
 }
 
-/// Where the agent's rules are managed, appended to a policy refusal.
+/// Where the vault's permissions are managed, appended to a policy refusal.
 fn rules_hint(ctx: &context::ProxyContext) -> String {
-    let url = context::scoped_url(
-        context::dashboard_url(),
-        "/rules",
-        ctx.workspace_id.as_deref(),
-    );
-    format!(" Rules: {url}")
+    let url = context::vault_link(context::dashboard_url(), ctx.workspace_id.as_deref(), "");
+    format!(" Vault: {url}")
 }
 
 fn approval_unavailable() -> String {
@@ -516,10 +629,10 @@ fn approval_unavailable() -> String {
 fn rejection_message(rejection: Rejection) -> String {
     match rejection {
         Rejection::Declined => {
-            "The reviewer declined this statement; it was not run. Do not retry it without asking the user."
+            "The reviewer declined this statement; it was not run. Do not retry it without asking your person."
         }
         Rejection::Expired => {
-            "Nobody approved this statement in time; it was not run. Ask the user before retrying."
+            "Nobody approved this statement in time; it was not run. Ask your person before retrying."
         }
     }
     .to_string()
@@ -534,6 +647,50 @@ mod tests {
         for rejection in [Rejection::Declined, Rejection::Expired] {
             let message = rejection_message(rejection);
             assert!(message.contains("not run"), "{rejection:?}: {message}");
+        }
+    }
+
+    /// Approved, but OneCLI could not ask whether the statement may
+    /// still run: nothing runs, the client may retry, and it is told so in
+    /// these words.
+    #[test]
+    fn an_approval_that_could_not_be_checked_runs_nothing_and_may_be_retried() {
+        use proxy::connect::Release;
+        let held_back = not_released(&Release::Unavailable).expect("the statement must not run");
+        assert_eq!(held_back.kind, RefusalKind::Unavailable);
+        assert_eq!(
+            held_back.message,
+            "This statement was approved, but OneCLI could not check that it may still run; nothing was run. Retry shortly."
+        );
+        assert_eq!(
+            (held_back.status, held_back.reason),
+            (502, "release_check_unavailable")
+        );
+
+        // A paused session is told so in the words of every door, with what
+        // this door did about it.
+        assert_eq!(
+            not_released(&Release::SessionPaused).map(|held_back| held_back.message),
+            Some(
+                "This agent session is paused: what started it cannot use its vault now. Nothing was run. It works again when it can. Tell your person."
+            )
+        );
+
+        // Only a check that could not be asked may be retried. The others
+        // are answers, and Go alone runs the statement.
+        assert!(not_released(&Release::Go).is_none());
+        for answered in [
+            Release::SessionPaused,
+            Release::SessionOver,
+            Release::NoLongerAllowed,
+        ] {
+            let held_back = not_released(&answered).expect("the statement must not run");
+            assert_eq!(held_back.kind, RefusalKind::NotApproved);
+            assert!(
+                held_back.message.to_lowercase().contains("nothing was run"),
+                "{}",
+                held_back.message
+            );
         }
     }
 }

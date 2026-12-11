@@ -73,7 +73,6 @@ vi.mock("@onecli/db", async () => {
         findFirst: async ({ where }: { where: { id: string } }) =>
           where.id === "p1" ? { id: "p1", organizationId: "org-1" } : null,
         // The access check asks whether a vault is one person's own.
-        findUnique: async () => ({ personalUserId: null }),
       },
       auditLog: { create: auditCreate },
       $executeRaw: auditRawAsCreate(auditCreate),
@@ -102,7 +101,7 @@ const { initResourceHooks } = await import("../providers/hooks/resource-hooks");
 const { fixedAccessCheck } = await import("../testing/fixed-access-check");
 // The limits a plan sets before a create are not this suite's subject.
 initResourceHooks({
-  beforeCreateAgent: async () => {},
+  beforeStartAgentSession: async () => {},
   beforeCreateSecret: async () => {},
   beforeCreateWorkspace: async () => {},
   workspaceLimit: async () => ({ current: 0, limit: Infinity, plan: "none" }),
@@ -130,7 +129,7 @@ const send = (method: string, path: string, body?: unknown) =>
 const rows = () =>
   auditCreate.mock.calls.map(([arg]) => ({
     action: arg.data.action,
-    service: arg.data.service,
+    resource: arg.data.resource,
     workspaceId: arg.data.workspaceId,
     metadata: arg.data.metadata,
   }));
@@ -164,7 +163,7 @@ describe("a write to a vault's key is audited, then flushed by that vault", () =
     expect(rows()).toEqual([
       {
         action: "update",
-        service: "secret",
+        resource: "secret",
         workspaceId: "p1",
         metadata: { secretId: "s1" },
       },
@@ -233,9 +232,12 @@ describe("a write to a vault's key is audited, then flushed by that vault", () =
     flush.mockClear();
     const removed = await send("DELETE", "/v1/secrets/s1");
     expect(removed.status).toBe(204);
+    // The route hands the delete a count to fill: the access requests it
+    // closed, for the audit row.
     expect(services.deleteSecret).toHaveBeenCalledWith(
       { workspaceId: "p1" },
       "s1",
+      { count: 0 },
     );
     expect(flush.mock.calls).toEqual([[{ workspaceId: "p1" }]]);
   });

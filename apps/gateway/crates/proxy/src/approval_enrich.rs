@@ -12,7 +12,7 @@
 //! - **The agent could make this read itself.** It runs only when the agent's
 //!   rules PLAINLY allow the exact read (no approval, no rate limit, no block,
 //!   no deny-default), via the side-effect-free [`policy_engine::would_allow`].
-//!   The probe gates the cache too, so a name another agent's read cached
+//!   The probe gates the cache too, so a name another session's read cached
 //!   never reaches a card for an agent that could not read it.
 //! - **Same connection, same host, same credential.** Only for a request whose
 //!   winning connection injected its credential; the read goes to the held
@@ -623,7 +623,7 @@ mod tests {
                 );
             }
 
-            // A cached name from an allowed agent is not a grant to a denied one.
+            // A cached name from an allowed session gives nothing to a denied one.
             let mut denied = card();
             resolve_names(
                 &mut denied,
@@ -774,7 +774,7 @@ mod tests {
         assert_eq!(fx.cache.get::<String>(&planted).await, None);
     }
 
-    /// Another agent's read cached this name for the connection: the probe
+    /// Another session's read cached this name for the connection: the probe
     /// gates the cache, not just the upstream read.
     #[tokio::test]
     async fn the_policy_probe_gates_the_read_and_the_cache() {
@@ -1147,7 +1147,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_custom_record_is_named_through_enrich_with_one_guarded_read() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        ca::install_crypto_provider();
         const ID: &str = "a0BAA00000AbCdEFGH";
         let dir = std::env::temp_dir().join(format!("approval-name-{}", uuid::Uuid::new_v4()));
         let authority = ca::CertificateAuthority::load_or_generate(&dir)

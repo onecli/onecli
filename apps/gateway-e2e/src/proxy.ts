@@ -21,20 +21,43 @@ export interface ProxyResponse {
   json(): unknown;
 }
 
+/**
+ * The string fields of a JSON answer, read with no cast. A field that is
+ * not a string reads as missing. A body that is not an object fails the
+ * scene.
+ */
+export const stringFields = (
+  body: unknown,
+): Readonly<Record<string, string | undefined>> => {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new Error("the answer is not a JSON object");
+  }
+  return Object.fromEntries(
+    Object.entries(body).filter(
+      (field): field is [string, string] => typeof field[1] === "string",
+    ),
+  );
+};
+
 export interface ProxyRequestOptions {
   readonly method?: string;
   /** Absolute target URL, e.g. `http://127.0.0.1:41234/v1/models`. */
   readonly url: string;
-  /** Agent token. Omitted means an unauthenticated proxy request. */
+  /** The session's token. Omitted means an unauthenticated proxy request. */
   readonly token?: string;
+  /**
+   * Proxy username sent with `token`. Defaults to `x`, which names nothing;
+   * `service-<id>` names a service for the request.
+   */
+  readonly user?: string;
   readonly headers?: Readonly<Record<string, string>>;
   readonly body?: string;
   readonly timeoutMs?: number;
 }
 
-/** The convention the gateway parses: `Basic base64("x:<token>")`. */
-export const proxyAuthHeader = (token: string): string =>
-  `Basic ${Buffer.from(`x:${token}`).toString("base64")}`;
+/** The convention the gateway parses: `Basic base64("<user>:<token>")`, `x` by default. */
+export const proxyAuthHeader = (token: string, user = "x"): string =>
+  `Basic ${Buffer.from(`${user}:${token}`).toString("base64")}`;
 
 const sendOnce = (
   gatewayOrigin: string,
@@ -49,7 +72,10 @@ const sendOnce = (
     ...options.headers,
   };
   if (options.token !== undefined) {
-    headers["proxy-authorization"] = proxyAuthHeader(options.token);
+    headers["proxy-authorization"] = proxyAuthHeader(
+      options.token,
+      options.user,
+    );
   }
   if (options.body !== undefined) {
     headers["content-length"] = String(Buffer.byteLength(options.body));
@@ -159,7 +185,10 @@ export const streamThroughProxy = (
     ...options.headers,
   };
   if (options.token !== undefined) {
-    headers["proxy-authorization"] = proxyAuthHeader(options.token);
+    headers["proxy-authorization"] = proxyAuthHeader(
+      options.token,
+      options.user,
+    );
   }
 
   return new Promise<StreamedResponse>((resolve, reject) => {

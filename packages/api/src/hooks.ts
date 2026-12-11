@@ -9,7 +9,8 @@ import type {
   SessionEnforcer,
   SessionThrottle,
   SessionUser,
-  SignupThrottle,
+  AgentSessionRequestThrottle,
+  AuthKeyFailureLimit,
 } from "./providers/types";
 import type { ConnectionHooks } from "./providers/hooks/connection-hooks";
 import type { ResourceHooks } from "./providers/hooks/resource-hooks";
@@ -18,8 +19,7 @@ import type { OrganizationHooks } from "./providers/hooks/organization-hooks";
 import type { RuleActionGate } from "./providers/hooks/rule-action-gate";
 import type { PolicyValidator } from "./providers/hooks/policy-validator";
 import type { NewOrgPolicySeeder } from "./providers/hooks/new-org-policy-seeder";
-import type { VaultMoveHooks } from "./providers/hooks/vault-move-hooks";
-import type { ItemLinkHooks } from "./providers/hooks/item-link-hooks";
+import type { ServiceLinkHooks } from "./providers/hooks/service-link-hooks";
 import type { RewrapHooks } from "./providers/hooks/rewrap-hooks";
 import type { AccessLimits } from "./providers/hooks/access-limits";
 import type { UsageExtraCounts } from "./providers/hooks/usage-extra-counts";
@@ -73,10 +73,14 @@ export interface ApiHooks {
   /** A throttle on `/auth/session`. No hook: no throttle. */
   sessionThrottle?: SessionThrottle;
   /**
-   * A throttle on the `/v2/agent-signups` calls that need no sign-in. No
-   * hook: none (the sign-up's own limit per address still counts).
+   * A throttle on the `/v2/agent-session-requests` calls that need no sign-in. No
+   * hook: none (the request's own limit per address still counts).
    */
-  signupThrottle?: SignupThrottle;
+  agentSessionRequestThrottle?: AgentSessionRequestThrottle;
+  /**
+   * A limit on failed auth key tries, per address. No hook: none.
+   */
+  authKeyFailureLimit?: AuthKeyFailureLimit;
   /**
    * The access check: a person's standing in an organization, and whether
    * they may use a vault. No hook: a person is the owner of their own
@@ -85,7 +89,7 @@ export interface ApiHooks {
   accessCheck?: AccessCheck;
   /** Runs before a connection is made. No hook: nothing to check. */
   connectionHooks?: ConnectionHooks;
-  /** Runs before agents, secrets and workspaces are made. */
+  /** Runs before an agent session starts, or a secret or vault is made. */
   resourceHooks?: ResourceHooks;
   /** Runs when people join, change role or leave an organization. */
   teamHooks?: TeamHooks;
@@ -107,13 +111,11 @@ export interface ApiHooks {
   callerAddress?: CallerAddress;
   /** Checks the resource limits of a policy on a self-hosted install. */
   policyShapeCheck?: PolicyShapeCheck;
-  /** What the vault data move needs from this build. No hook: nothing. */
-  vaultMove?: VaultMoveHooks;
   /**
-   * Which organization items a vault may use, and what runs when a vault is
-   * made. No hook: no item is shared with any vault, and nothing runs.
+   * Which organization services a vault may use, and what runs when a vault is
+   * made. No hook: no service is shared with any vault, and nothing runs.
    */
-  itemLinks?: Partial<ItemLinkHooks>;
+  serviceLinks?: Partial<ServiceLinkHooks>;
   /** Encrypted cells of this build's own tables, for the re-encrypt pass. */
   rewrap?: RewrapHooks;
   /** More counts for the usage answer. No hook: none. */
@@ -133,7 +135,7 @@ export interface ApiHooks {
    */
   auditRetention?: AuditRetentionHooks;
   /**
-   * The audit service and source names this build writes, added to the
+   * The audit resource and source names this build writes, added to the
    * shared ones. No hook: only the shared names.
    */
   auditNames?: AuditNames;

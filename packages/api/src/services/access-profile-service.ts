@@ -1,13 +1,13 @@
-import { db, type Prisma } from "@onecli/db";
-import { getItemLinkHooks } from "../providers/hooks/item-link-hooks";
+import type { Prisma } from "@onecli/db";
+import { getServiceLinkHooks } from "../providers/hooks/service-link-hooks";
 
 /**
- * Access profiles: what a vault's agents may reach. The profile is hidden.
+ * Access profiles: what a vault's agent sessions may reach. The profile is hidden.
  * It never appears in a `/v2` name or answer.
  *
- * Every read here is fenced by `organizationId` in its own `WHERE`, with no
- * join to another table, so a caller from one organization can never read
- * another's rows.
+ * This file makes them, with their vault. A profile is read where it is
+ * needed, and each of those reads is fenced by `organizationId` in its own
+ * `WHERE`.
  */
 
 /**
@@ -33,7 +33,7 @@ export const vaultAccessProfileCreate = (
 /**
  * Tells the build a vault was made, in the transaction that made it, so
  * the vault and what the build writes for it land together or not at all
- * (a new vault gets the default permissions of every item open to all
+ * (a new vault gets the default permissions of every service open to all
  * vaults). The nested write above
  * cannot call anything, so the call follows it. Without a build that
  * answers, nothing happens. Only `createVaultInTx` calls it.
@@ -43,7 +43,7 @@ const vaultWasMade = (
   organizationId: string,
   vaultId: string,
 ): Promise<void> =>
-  getItemLinkHooks().vaultMade(tx, { organizationId, vaultId });
+  getServiceLinkHooks().vaultMade(tx, { organizationId, vaultId });
 
 /**
  * What a caller says about a new vault. The organization and the access
@@ -85,51 +85,3 @@ export const createVaultInTx = async (
   await vaultWasMade(tx, organizationId, vault.id);
   return vault;
 };
-
-/** The link between a vault and its profile, in the caller's organization. */
-export const findVaultProfileLink = async (
-  organizationId: string,
-  vaultId: string,
-) =>
-  db.accessProfileVault.findFirst({
-    where: { organizationId, vaultId },
-    select: { profileId: true, vaultId: true, organizationId: true },
-  });
-
-/** A profile by id, in the caller's organization. */
-export const findAccessProfile = async (
-  organizationId: string,
-  profileId: string,
-) =>
-  db.accessProfile.findFirst({
-    where: { organizationId, id: profileId },
-    select: { id: true, organizationId: true },
-  });
-
-/** The profile an agent is attached to, in the caller's organization. */
-export const findAgentProfile = async (
-  organizationId: string,
-  agentId: string,
-) =>
-  db.agentProfile.findFirst({
-    where: { organizationId, agentId },
-    select: { agentId: true, profileId: true, organizationId: true },
-  });
-
-/**
- * What a move record is about. The column is text; this is the closed set
- * the service reads and writes.
- */
-export type DataMoveKind = "vault" | "secret" | "app_connection" | "rule";
-
-/** What one old row became in the data move, in the caller's organization. */
-export const listDataMoveTargets = async (
-  organizationId: string,
-  kind: DataMoveKind,
-  sourceId: string,
-) =>
-  db.dataMoveOrigin.findMany({
-    where: { organizationId, kind, sourceId },
-    select: { targetId: true, runId: true },
-    orderBy: { targetId: "asc" },
-  });

@@ -1,10 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-// The build-time env bake in next.config.js: full URLs pass through first
-// (what a cloud build sends), the bare-domain vars remain a deprecated fallback,
-// and a var-less build (the published self-host images) bakes the localhost
-// last resorts. Nothing pinned this before — the only proof the cloud bundle
+// The build-time env bake in next.config.js: full URLs pass through (what a
+// cloud build sends), and a var-less build (the published self-host images)
+// bakes nothing. Nothing pinned this before — the only proof the cloud bundle
 // baked the right origins was a deployed image.
 //
 // Web has no hermetic-env setup, so every case deletes the ambient inputs
@@ -17,7 +16,6 @@ const INPUTS = [
   "GATEWAY_API_DOMAIN",
   "NEXT_PUBLIC_EDITION",
   "APP_VERSION",
-  "ONECLI_HTTPS_REWRITES",
   "ONECLI_COMPRESS",
 ] as const;
 
@@ -63,29 +61,15 @@ describe("next.config.js env bake", () => {
     expect(env.NEXT_PUBLIC_GATEWAY_API_URL).toBe("https://api.onecli.sh");
   });
 
-  it("keeps the deprecated bare-domain fallback, https when the build asks for it", async () => {
+  // The old bare-domain vars are gone: a build that still passes only them
+  // bakes nothing, and the runtime resolver answers instead.
+  it("ignores the removed API_DOMAIN and GATEWAY_API_DOMAIN", async () => {
     const env = await loadBake({
       API_DOMAIN: "api.onecli.sh",
       GATEWAY_API_DOMAIN: "api.onecli.sh",
-      ONECLI_HTTPS_REWRITES: "1",
     });
-    // NODE_ENV is not "development" under vitest run.
-    expect(env.NEXT_PUBLIC_API_URL).toBe("https://api.onecli.sh");
-    expect(env.NEXT_PUBLIC_GATEWAY_API_URL).toBe("https://api.onecli.sh");
-  });
-
-  it("keeps http for a bare domain when the build sets no flag (self-host)", async () => {
-    const env = await loadBake({ API_DOMAIN: "api.local" });
-    expect(env.NEXT_PUBLIC_API_URL).toBe("http://api.local");
-  });
-
-  it("full URL beats the deprecated domain var", async () => {
-    const env = await loadBake({
-      NEXT_PUBLIC_API_URL: "https://full.example",
-      API_DOMAIN: "domain.example",
-      NEXT_PUBLIC_EDITION: "cloud",
-    });
-    expect(env.NEXT_PUBLIC_API_URL).toBe("https://full.example");
+    expect(env).not.toHaveProperty("NEXT_PUBLIC_API_URL");
+    expect(env).not.toHaveProperty("NEXT_PUBLIC_GATEWAY_API_URL");
   });
 });
 
@@ -104,18 +88,15 @@ describe("next.config.js build flags", () => {
     expect((await load({ ONECLI_COMPRESS: "0" })).compress).toBe(false);
   });
 
-  it("fails the build on a value it does not know, never falling back to http", async () => {
-    await expect(
-      load({ ONECLI_HTTPS_REWRITES: "yes", API_DOMAIN: "api.onecli.sh" }),
-    ).rejects.toThrow(/ONECLI_HTTPS_REWRITES must be/);
+  it("fails the build on a value it does not know", async () => {
     await expect(load({ ONECLI_COMPRESS: "off" })).rejects.toThrow(
       /ONECLI_COMPRESS must be/,
     );
   });
 
-  // The cloud image is the only build that needs https and no compression.
-  // It sets both as fixed ENV in its builder stage, so the config it builds
-  // is the one below. Dropping either line fails here, not in production.
+  // The cloud image is the only build that turns compression off. It sets
+  // that as fixed ENV in its builder stage, so the config it builds is the
+  // one below. Dropping the line fails here, not in production.
   // A build without Dockerfile.cloud skips the case.
   const cloudDockerfile = new URL("../Dockerfile.cloud", import.meta.url);
   it.skipIf(!existsSync(cloudDockerfile))(
@@ -130,11 +111,11 @@ describe("next.config.js build flags", () => {
           (m) => [m[1], m[2]],
         ),
       );
-      expect(set).toEqual({ ONECLI_HTTPS_REWRITES: "1", ONECLI_COMPRESS: "0" });
+      expect(set).toEqual({ ONECLI_COMPRESS: "0" });
       const config = await load({
         ...set,
-        API_DOMAIN: "api.onecli.sh",
-        GATEWAY_API_DOMAIN: "api.onecli.sh",
+        NEXT_PUBLIC_API_URL: "https://api.onecli.sh",
+        NEXT_PUBLIC_GATEWAY_API_URL: "https://api.onecli.sh",
       });
       expect(config.compress).toBe(false);
       const env = config.env as Record<string, string>;

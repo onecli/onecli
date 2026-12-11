@@ -11,7 +11,7 @@ import {
   SelectValue,
 } from "@onecli/ui/components/select";
 import {
-  useAgentNames,
+  useSessionNames,
   useUsage,
   useVaultNames,
 } from "@/hooks/use-v2-activity";
@@ -19,7 +19,6 @@ import { ALL, withPicked } from "@/lib/screens/activity/activity-filters";
 import { logHref } from "@/lib/screens/activity/log-href";
 import { requestIdOf } from "@/lib/screens/refusals";
 import { ScreenError } from "@/lib/screens/screen-error";
-import { UsageNav } from "@/lib/screens/usage/usage-nav";
 import { pushUrl } from "@/lib/shallow-url";
 import { UsageBody } from "./usage-body";
 
@@ -31,37 +30,47 @@ export interface UsageScreenProps {
 export const USAGE_DAYS = 30;
 
 /**
- * Usage: the requests agents made over the last 30 days. Filters Vault and
- * Agent (in the URL), tiles, a chart a day, and the counts by vault, agent
- * and result. Counts only. `extra` is typed and not drawn: it is empty in
+ * Usage: the requests agent sessions made over the last 30 days. Filters Vault and
+ * Agent session (in the URL), tiles, a chart a day, and the counts by vault,
+ * session and result. Counts only. `extra` is typed and not drawn: it is empty in
  * both editions for now.
  */
 export const UsageScreen = ({ orgId }: UsageScreenProps) => {
   const pathname = usePathname();
   const params = useSearchParams();
   const vault = params.get("vault") || null;
-  const agent = params.get("agent") || null;
+  const session = params.get("session") || null;
 
-  const usage = useUsage(USAGE_DAYS, { vault, agent });
+  const usage = useUsage(USAGE_DAYS, { vault, session });
   const vaults = useVaultNames();
-  const agents = useAgentNames();
+  // With a vault picked, the Agent session filter lists that vault's own.
+  const sessions = useSessionNames(vault ?? undefined);
 
   // In place: the counts are read in the browser, so a pick starts the new
   // read at once (the last counts stay on screen until it lands).
-  const pick = (key: "vault" | "agent") => (next: string) =>
-    pushUrl(logHref(pathname, params, { [key]: next === ALL ? null : next }));
+  const pickSession = (next: string) =>
+    pushUrl(logHref(pathname, params, { session: next === ALL ? null : next }));
+  // A session is one vault's. Picking a vault drops a picked session in the
+  // same move: it may be another vault's, and would then count nothing.
+  const pickVault = (next: string) =>
+    pushUrl(
+      logHref(
+        pathname,
+        params,
+        next === ALL ? { vault: null } : { vault: next, session: null },
+      ),
+    );
 
   return (
     <div className="flex flex-col gap-6">
       <PageHeader title="Usage" />
-      <div className="-mt-2 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <UsageNav orgId={orgId} current="usage" filters={params} />
+      <div className="-mt-2 flex">
         <div
           className="flex flex-wrap items-center gap-2"
           role="group"
           aria-label="Filters"
         >
-          <Select value={vault ?? ALL} onValueChange={pick("vault")}>
+          <Select value={vault ?? ALL} onValueChange={pickVault}>
             <SelectTrigger className="w-40" aria-label="Vault">
               <SelectValue />
             </SelectTrigger>
@@ -74,13 +83,13 @@ export const UsageScreen = ({ orgId }: UsageScreenProps) => {
               ))}
             </SelectContent>
           </Select>
-          <Select value={agent ?? ALL} onValueChange={pick("agent")}>
-            <SelectTrigger className="w-40" aria-label="Agent">
+          <Select value={session ?? ALL} onValueChange={pickSession}>
+            <SelectTrigger className="w-40" aria-label="Agent session">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value={ALL}>All agents</SelectItem>
-              {withPicked(agents.data ?? [], agent).map(({ id, name }) => (
+              <SelectItem value={ALL}>All sessions</SelectItem>
+              {withPicked(sessions.data ?? [], session).map(({ id, name }) => (
                 <SelectItem key={id} value={id}>
                   {name}
                 </SelectItem>
@@ -117,10 +126,9 @@ export const UsageScreen = ({ orgId }: UsageScreenProps) => {
         <UsageBody
           orgId={orgId}
           usage={usage.data}
-          scope={{ vault, agent }}
+          scope={{ vault, session }}
           stale={usage.isPlaceholderData}
           vaults={vaults.data}
-          agents={agents.data}
         />
       )}
     </div>

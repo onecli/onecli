@@ -61,7 +61,7 @@ describe("destination guard", () => {
       for (const host of LOOPBACK_SPELLINGS) {
         const res = await throughProxy(gw.origin, {
           url: `http://${host}:${upstream.port}/api/agents`,
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
         });
         expectRefused(res);
       }
@@ -75,7 +75,7 @@ describe("destination guard", () => {
 
     const res = await throughProxy(gw.origin, {
       url: "http://169.254.169.254/latest/meta-data/",
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
     // Refused before any dial: no connect timeout, a clear 403.
     expectRefused(res);
@@ -90,7 +90,7 @@ describe("destination guard", () => {
       const res = await throughMitm(gw.origin, {
         authority: `${host}:${upstream.port}`,
         path: "/api/agents",
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         caPath: gw.caPath,
       });
       expectRefused(res);
@@ -106,7 +106,7 @@ describe("destination guard", () => {
     const res = await websocketUpgrade(gw.origin, {
       authority: `localhost:${upstream.port}`,
       path: "/ws",
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       caPath: gw.caPath,
     });
     expectRefused(res);
@@ -126,20 +126,20 @@ describe("destination guard", () => {
     expectRefused(
       await throughProxy(gw.origin, {
         url: `http://127.0.0.1:${http.port}/by-ip`,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       }),
     );
     expectRefused(
       await throughProxy(gw.origin, {
         url: `http://localhost:${http.port}/by-name`,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       }),
     );
     expectRefused(
       await websocketUpgrade(gw.origin, {
         authority: `localhost:${ws.port}`,
         path: "/ws",
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         caPath: gw.caPath,
       }),
     );
@@ -148,7 +148,7 @@ describe("destination guard", () => {
     // Postgres when the process exits.
     expect((await gw.terminate()).code).toBe(0);
     const rows = await cx.db.prisma.requestLog.findMany({
-      where: { agentId: cx.ids.agent },
+      where: { agentSessionId: cx.ids.session },
       orderBy: { path: "asc" },
     });
     expect(rows.map((r) => [r.path, r.status, r.injectionCount])).toEqual([
@@ -174,11 +174,11 @@ describe("destination guard", () => {
 
     const byName = await throughProxy(gw.origin, {
       url: `http://localhost:${upstream.port}/ok`,
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
     const byIp = await throughProxy(gw.origin, {
       url: `http://127.0.0.1:${upstream.port}/nope`,
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     expect(byName.status).toBe(200);
@@ -214,7 +214,7 @@ describe("destination guard", () => {
         // records it and answers) even though the proxy itself is on loopback.
         const viaProxy = await throughProxy(gw.origin, {
           url: "http://example.com/public",
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           timeoutMs: 30_000,
         });
         expect(viaProxy.status).toBe(200);
@@ -228,7 +228,7 @@ describe("destination guard", () => {
           expectRefused(
             await throughProxy(gw.origin, {
               url: `http://${host}:9/internal`,
-              token: cx.ids.agentToken,
+              token: cx.ids.sessionToken,
             }),
           );
         }

@@ -31,9 +31,18 @@ export const list = (cursor: string | null = null): Promise<V2Page<Key>> =>
 export const create = (key: NewKey): Promise<CreatedKey> =>
   v2Post<CreatedKey>("/keys", key);
 
-/** Turns a key off for good. */
-export const revoke = (id: string): Promise<void> =>
-  v2Delete(`/keys/${encodeURIComponent(id)}`);
+/**
+ * Turns a key off for good. The auth keys it made keep working, unless
+ * `revokeAuthKeys`: the API's own default leaves them, and the dashboard
+ * asks, with the box ticked.
+ */
+export const revoke = (
+  id: string,
+  { revokeAuthKeys }: { revokeAuthKeys: boolean },
+): Promise<void> =>
+  v2Delete(
+    `/keys/${encodeURIComponent(id)}${revokeAuthKeys ? "?revokeAuthKeys=true" : ""}`,
+  );
 
 /**
  * "Confirm it's you": checks the person's password again, so for 10

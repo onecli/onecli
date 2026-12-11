@@ -19,7 +19,7 @@ export interface AuditReadFence {
 
 export interface AuditReadFilters {
   action?: string;
-  service?: string;
+  resource?: string;
   actor?: string;
   since?: Date;
   until?: Date;
@@ -35,11 +35,12 @@ const auditRowSelect = {
   id: true,
   createdAt: true,
   action: true,
-  service: true,
+  resource: true,
   status: true,
   source: true,
   actorKind: true,
-  serviceActor: true,
+  systemActor: true,
+  identityId: true,
   userId: true,
   userEmail: true,
   workspaceId: true,
@@ -48,7 +49,27 @@ const auditRowSelect = {
 
 export type AuditRow = Prisma.AuditLogGetPayload<{
   select: typeof auditRowSelect;
-}>;
+}> & {
+  /** The name of the identity that acted. null: no identity, or its row is gone. */
+  identityName: string | null;
+};
+
+/**
+ * The names of the identities a page of rows names, read once for the page
+ * and inside the organization. A deleted identity keeps its row, so its
+ * name still shows.
+ */
+const identityNames = async (
+  organizationId: string,
+  ids: readonly string[],
+): Promise<Map<string, string>> => {
+  if (ids.length === 0) return new Map();
+  const identities = await db.identity.findMany({
+    where: { organizationId, id: { in: [...new Set(ids)] } },
+    select: { id: true, name: true },
+  });
+  return new Map(identities.map(({ id, name }) => [id, name]));
+};
 
 /** The later of two moments. */
 const later = (a: Date, b: Date | undefined): Date =>
@@ -58,8 +79,8 @@ export const listAuditRows = async (
   fence: AuditReadFence,
   filters: AuditReadFilters,
   page: AuditReadPage,
-): Promise<AuditRow[]> =>
-  db.auditLog.findMany({
+): Promise<AuditRow[]> => {
+  const rows = await db.auditLog.findMany({
     where: {
       AND: [
         page.where,
@@ -71,8 +92,7 @@ export const listAuditRows = async (
             { workspace: { organizationId: fence.organizationId } },
           ],
         },
-        // A service row carries the owner only to anchor its user columns:
-        // it is never "their own" row, nor a row of that actor.
+        // Only a person's row is "their own" row, or a row of that actor.
         fence.onlyUserId ? { userId: fence.onlyUserId, actorKind: "user" } : {},
         {
           createdAt: {
@@ -81,7 +101,7 @@ export const listAuditRows = async (
           },
         },
         filters.action ? { action: filters.action } : {},
-        filters.service ? { service: filters.service } : {},
+        filters.resource ? { resource: filters.resource } : {},
         filters.actor ? { userId: filters.actor, actorKind: "user" } : {},
       ],
     },
@@ -89,3 +109,12 @@ export const listAuditRows = async (
     take: page.take,
     select: auditRowSelect,
   });
+  const names = await identityNames(
+    fence.organizationId,
+    rows.flatMap((row) => row.identityId ?? []),
+  );
+  return rows.map((row) => ({
+    ...row,
+    identityName: row.identityId ? (names.get(row.identityId) ?? null) : null,
+  }));
+};

@@ -33,7 +33,7 @@ const withRecorder = async (
   ) => Promise<void>,
 ): Promise<void> => {
   await cx.seed({
-    grantAll: true,
+    permitAll: true,
     appConnections: [{ ...connection, label: `${connection.provider}-e2e` }],
   });
   const proxy = await startForwardProxy();
@@ -50,7 +50,7 @@ const withRecorder = async (
         (
           await throughProxy(gw.origin, {
             url,
-            token: cx.ids.agentToken,
+            token: cx.ids.sessionToken,
             timeoutMs: 30_000,
           })
         ).status,
@@ -74,7 +74,7 @@ const connectTargetOf = async (
   path: string,
 ): Promise<ReadonlyArray<string>> => {
   await cx.seed({
-    grantAll: true,
+    permitAll: true,
     appConnections: [{ ...connection, label: `${connection.provider}-e2e` }],
   });
   const proxy = await startForwardProxy();
@@ -89,7 +89,7 @@ const connectTargetOf = async (
     await throughMitm(gw.origin, {
       authority,
       path,
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       caPath: gw.caPath,
     }).catch(() => undefined);
     return proxy.connects();

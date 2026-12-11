@@ -19,11 +19,25 @@ export const ROLE_ORDER: Record<OrgRole, number> = {
 export type AuthScope = "workspace" | "organization" | "session";
 
 /**
- * What a managing key may do. `manage`: every call a signed-in person can
- * make, except answering an approval. `approve`: answering an approval only.
+ * What a managing key may do. `manage`: every call that takes a key, except
+ * listing and answering approvals. `approve`: listing and answering
+ * approvals only. Neither includes the other. A session-only call
+ * (`keys: false`) refuses every key.
  */
 export const KEY_PERMISSIONS = ["manage", "approve"] as const;
 export type KeyPermission = (typeof KEY_PERMISSIONS)[number];
+
+const KEY_PERMISSION_SET: ReadonlySet<string> = new Set(KEY_PERMISSIONS);
+
+/** Whether a stored value names a permission this build knows. */
+export const isKeyPermission = (p: string): p is KeyPermission =>
+  KEY_PERMISSION_SET.has(p);
+
+/** Whether a key with `held` may make a call that needs `needed`. */
+export const keyAllows = (
+  held: readonly KeyPermission[],
+  needed: KeyPermission,
+): boolean => held.includes(needed);
 
 export interface AuthContext {
   userId: string;
@@ -100,12 +114,30 @@ export type SessionEnforcer = (
 export type SessionThrottle = import("hono").MiddlewareHandler;
 
 /**
- * Edition throttle in front of the `/v2/agent-signups` calls that need no
- * sign-in (start a sign-up, collect its credential). A refusal (429) comes
+ * Edition throttle in front of the `/v2/agent-session-requests` calls that need no
+ * sign-in (start a request, collect its token). A refusal (429) comes
  * before the handler opens a transaction. The hosted build injects the
  * per-address Redis limiter. With no hook there is none.
  */
-export type SignupThrottle = import("hono").MiddlewareHandler;
+export type AgentSessionRequestThrottle = import("hono").MiddlewareHandler;
+
+/**
+ * Edition limit on failed auth key tries (`oc_auth_`), per client address.
+ * Only failures count, so many good calls from one address (a build farm
+ * behind one NAT) are never slowed, and no identity is ever locked: a
+ * stranger sending bad keys for it stops nobody but their own address.
+ * The hosted build injects the Redis counter. With no hook there is none.
+ */
+export interface AuthKeyFailureLimit {
+  /**
+   * How many seconds this address must wait (the `Retry-After`) because it
+   * failed too often lately, or `null` when it may try. Asked before the
+   * lookup.
+   */
+  blockedFor: (address: string) => Promise<number | null>;
+  /** One more failed try from this address. */
+  failed: (address: string) => Promise<void>;
+}
 
 export interface OAuthOrgHandlers {
   tryHandleOrgAuthorize: (

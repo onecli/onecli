@@ -107,9 +107,10 @@ fn build_http_client(accept_invalid_certs: bool) -> reqwest::Client {
 ///
 /// # Panics
 ///
-/// Requires the process-default [`rustls::crypto::CryptoProvider`] that `main`
-/// installs at startup: with both `ring` and `aws_lc_rs` compiled in, rustls
-/// cannot choose one itself and `ClientConfig::builder()` panics.
+/// Requires the process-default [`rustls::crypto::CryptoProvider`] that
+/// [`ca::install_crypto_provider`] installs at startup: with both `ring` and
+/// `aws_lc_rs` compiled in, rustls cannot choose one itself and
+/// `ClientConfig::builder()` panics.
 fn build_ws_tls_config(accept_invalid_certs: bool) -> Arc<rustls::ClientConfig> {
     let mut config = if accept_invalid_certs {
         rustls::ClientConfig::builder()
@@ -197,6 +198,9 @@ impl GatewayServer {
         } else if !skip_verify_hosts.is_empty() {
             warn!(hosts = ?skip_verify_hosts.as_ref(), "TLS verification disabled for matched hosts (GATEWAY_SKIP_VERIFY_HOSTS)");
         }
+        if common::tls_switch::post_quantum_disabled_from_env() {
+            warn!("GATEWAY_DISABLE_POST_QUANTUM_KEY_EXCHANGE is enabled: TLS with agents and upstream hosts uses classical key exchange only");
+        }
 
         let state = GatewayState {
             ca: Arc::new(ca),
@@ -281,10 +285,10 @@ impl GatewayServer {
         self
     }
 
-    /// Whether an agent credential sent in plain is refused: when TLS is
+    /// Whether a session token sent in plain is refused: when TLS is
     /// there to use, on this port (a public pair) or in front of another
     /// (the TLS-ended port).
-    fn refuses_agent_on_plain(&self) -> bool {
+    fn refuses_session_token_on_plain(&self) -> bool {
         self.hop.is_some() || self.tls_ended_port.is_some()
     }
 
@@ -324,7 +328,7 @@ impl GatewayServer {
                     .await
                     .context("binding the TLS-ended port")?;
                 let bound = l.local_addr().context("reading the TLS-ended address")?;
-                info!(addr = %bound, "TLS-ended port: connections here were decrypted by the load balancer; agent credentials are taken here, not in plain on the main port");
+                info!(addr = %bound, "TLS-ended port: connections here were decrypted by the load balancer; session tokens are taken here, not in plain on the main port");
                 Some(l)
             }
             None => None,
@@ -502,7 +506,7 @@ impl GatewayServer {
                 l,
                 self.state.clone(),
                 axum_router.clone(),
-                self.refuses_agent_on_plain(),
+                self.refuses_session_token_on_plain(),
             ));
         }
         if let Some(l) = tls_ended_listener {
@@ -545,8 +549,8 @@ impl GatewayServer {
             let hop = self.hop.clone();
             // With TLS there to use (a public pair here, or a load balancer
             // that ends it in front of the TLS-ended port), the plain port
-            // takes no new agent's credential: its proxy URL is https://.
-            let refuse_agent_on_plain = self.refuses_agent_on_plain();
+            // takes no new session's token: its proxy URL is https://.
+            let refuse_session_token_on_plain = self.refuses_session_token_on_plain();
 
             tokio::spawn(async move {
                 let _guard = guard;
@@ -575,7 +579,7 @@ impl GatewayServer {
                     }
                     Some(_) => {
                         let hop = Hop::Plain {
-                            agent_credential_refused: refuse_agent_on_plain,
+                            session_token_refused: refuse_session_token_on_plain,
                         };
                         if let Err(e) = handle_connection(
                             stream,
@@ -698,6 +702,10 @@ pub(crate) async fn flush_scoped_cache(state: &GatewayState, org_id: &str, works
     // that drops them in every other process. Without a signal (one gateway)
     // the local drop is the whole flush.
     proxy::connect::sealed::plain_cache().drop_workspace(workspace_id);
+    // A session that ran out and was just given more time works at once.
+    proxy::connect::forget_stopped_sessions_of(workspace_id);
+    // And what the vault's sessions keep open is read again now.
+    proxy::connect::vault_flushed(workspace_id);
     state.flush_signal.publish(org_id, workspace_id).await;
 }
 
@@ -1125,13 +1133,13 @@ async fn serve_forwarded(
     listener: TcpListener,
     state: GatewayState,
     router: Router,
-    agent_credential_refused: bool,
+    session_token_refused: bool,
 ) {
     accept_loop(listener, "forwarded port", |stream, peer_addr| {
         let (state, router) = (state.clone(), router.clone());
         async move {
             let hop = Hop::Plain {
-                agent_credential_refused,
+                session_token_refused,
             };
             let listener = forwarded::Listener::Forwarded;
             if let Err(e) = handle_connection(stream, peer_addr, hop, listener, state, router).await
@@ -1145,13 +1153,13 @@ async fn serve_forwarded(
 
 /// The internal port's accept loop ([`internal_port`]): plain HTTP from the
 /// API, no PROXY header, no TLS and no PostgreSQL. A proxy request and the
-/// address form are refused, and an agent credential is never taken.
+/// address form are refused, and a session token is never taken.
 async fn serve_internal(listener: TcpListener, state: GatewayState, router: Router) {
     accept_loop(listener, "internal port", |stream, peer_addr| {
         let (state, router) = (state.clone(), router.clone());
         async move {
             let hop = Hop::Plain {
-                agent_credential_refused: true,
+                session_token_refused: true,
             };
             let listener = forwarded::Listener::Internal;
             if let Err(e) = handle_connection(stream, peer_addr, hop, listener, state, router).await
@@ -1210,16 +1218,16 @@ enum Hop {
     /// Plain TCP, the proxy credential in the clear. The self-host default
     /// when the gateway holds no TLS pair.
     Plain {
-        /// Whether an `oc_agent_` credential is refused here: when the
-        /// gateway has a public pair, a new agent uses TLS.
-        agent_credential_refused: bool,
+        /// Whether a session token (`oc_agent_`) is refused here: when the
+        /// gateway has a public pair, a new session uses TLS.
+        session_token_refused: bool,
     },
     /// Inside TLS on the same port.
     Tls,
 }
 
 impl Hop {
-    /// The refusal for an agent credential sent over plain when TLS is
+    /// The refusal for a session token sent over plain when TLS is
     /// there to use, or `None` to go on. Only the prefix is read, before
     /// any lookup. Other families are refused by the usual check.
     fn refuse_on_plain<B>(
@@ -1228,20 +1236,20 @@ impl Hop {
         peer_addr: SocketAddr,
     ) -> Option<Response<axum::body::Body>> {
         let Hop::Plain {
-            agent_credential_refused: true,
+            session_token_refused: true,
         } = self
         else {
             return None;
         };
         let credential = inject::extract_proxy_credential(req)?;
         if context::credentials::Family::of(&credential.token)
-            != context::credentials::Family::Agent
+            != context::credentials::Family::Session
         {
             return None;
         }
         warn!(
             peer = %peer_addr,
-            "proxy request refused: an agent credential over plain; use the https:// proxy URL"
+            "proxy request refused: a session token over plain; use the https:// proxy URL"
         );
         Some(proxy::response::proxy_auth_required_use_tls())
     }
@@ -1416,7 +1424,7 @@ async fn handle_connect(
     let host = target.authority();
     let hostname = target.host;
 
-    // Extract the agent credential from Proxy-Authorization. A CONNECT with
+    // Extract the session token from Proxy-Authorization. A CONNECT with
     // no token is refused outright, on either lane: serving it would mean a
     // raw tunnel — bytes copied to any host the client names, with no
     // policy, no injection, and no audit — an open relay wherever this
@@ -1426,7 +1434,7 @@ async fn handle_connect(
         warn!(
             peer = %peer_addr,
             host = %host,
-            "CONNECT rejected: no agent token"
+            "CONNECT rejected: no session token"
         );
         proxy::throttle::THROTTLE.refused(
             peer_addr.ip(),
@@ -1436,71 +1444,74 @@ async fn handle_connect(
         return Ok(proxy::response::proxy_auth_required());
     };
     let lane = credential.lane();
-    let agent_token = credential.token;
+    // Read before the token moves out of the credential.
+    let proxy_user_pin: Option<Arc<str>> = credential.service_id().map(Arc::from);
+    let session_token = credential.token;
 
-    // Resolve at CONNECT time for the agent identity and the injection posture.
+    // Resolve at CONNECT time for the session identity and the injection posture.
     // DB injection/policy rules are NOT frozen here — they're re-resolved
     // per request inside the MITM tunnel from cache (see mitm.rs).
-    let resp = match connect::resolve(&agent_token, &hostname, &state.policy_engine, &*state.cache)
-        .await
+    let resp = match connect::resolve(
+        &session_token,
+        &hostname,
+        &state.policy_engine,
+        &*state.cache,
+    )
+    .await
     {
         Ok(resp) => resp,
-        Err(ConnectError::InvalidToken) => {
-            warn!(peer = %peer_addr, host = %host, "CONNECT rejected: invalid agent token");
+        Err(
+            refused @ (ConnectError::InvalidToken
+            | ConnectError::StoppedSession
+            | ConnectError::PausedSession),
+        ) => {
+            warn!(peer = %peer_addr, host = %host, "CONNECT rejected: invalid session token");
             proxy::throttle::THROTTLE.refused(
                 peer_addr.ip(),
-                proxy::throttle::Refusal::of_token(&agent_token),
+                proxy::throttle::Refusal::of_refused(&session_token, &refused),
                 std::time::Instant::now(),
             );
             return Ok(proxy::response::proxy_auth_required());
         }
         Err(ConnectError::Internal(e)) => {
-            warn!(peer = %peer_addr, host = %host, error = %e, "CONNECT rejected: internal error");
+            warn!(peer = %peer_addr, host = %host, error = %format_args!("{e:#}"), "CONNECT rejected: internal error");
             return Ok(proxy::response::bad_gateway());
         }
     };
 
-    // Vault fallback: resolved at CONNECT time and passed to mitm as a frozen
+    // Vault fallback (a paired password manager), asked only when the
+    // session lists that source: resolved at CONNECT time and passed to mitm as a frozen
     // fallback, but only when DB resolution found no injection for this host.
     // Vault queries are expensive (network calls to Bitwarden), so they're not
-    // repeated per request. DB secrets (re-resolved per request from cache)
+    // repeated per request. Each request still asks the fresh answer whether
+    // the frozen credential may be used (`mitm::SourceRules`). DB secrets (re-resolved per request from cache)
     // take precedence when available. The open lane never injects, so it
     // never asks.
-    let mut external_source_injection_rules = vec![];
-    if lane == inject::ProxyLane::Mitm && !resp.intercept {
-        if let Some(ref aid) = resp.workspace_id {
-            if let Some(cred) = state
-                .external_source_service
-                .request_credential(aid, &hostname)
-                .await
-            {
-                let external_source_rules =
-                    inject::external_source_credential_to_rules(&hostname, &cred);
-                if !external_source_rules.is_empty() {
-                    external_source_injection_rules = external_source_rules;
-                    info!(
-                        host = %hostname,
-                        workspace_id = %aid,
-                        "using vault credential"
-                    );
-                }
+    let mut external_source_injection_rules = None;
+    if lane == inject::ProxyLane::Mitm
+        && resp.injection_rules.is_empty()
+        && resp.app_connections.is_empty()
+    {
+        if let Some(ref vault_id) = resp.workspace_id {
+            external_source_injection_rules =
+                source_rules(&state.external_source_service, vault_id, &resp, &hostname).await;
+            if external_source_injection_rules.is_some() {
+                info!(host = %hostname, workspace_id = %vault_id, "using vault credential");
             }
         }
     }
 
     // On the MITM lane every session is terminated, even one with no
     // injection rules, so the gateway can intercept auth errors (401/403/
-    // 400) and provide actionable guidance (credential_not_found,
-    // app_not_connected, access_restricted). The open lane trades that for
+    // 400) and provide actionable guidance (no_service,
+    // not_in_session). The open lane trades that for
     // an untouched TLS session: host-level policy and the destination guard
     // still decide the CONNECT, but nothing inside it is seen or injected.
-    let vault_id = resp.vault_id();
     let connect::ConnectResponse {
         workspace_id,
         organization_id,
-        agent_id,
-        agent_name,
-        agent_identifier,
+        session_id,
+        session_name,
         policy_rules_v2,
         reachable_apps,
         ..
@@ -1512,8 +1523,8 @@ async fn handle_connect(
         lane = ?lane,
         workspace_id = workspace_id.as_deref().unwrap_or("-"),
         org_id = organization_id.as_deref().unwrap_or("-"),
-        agent = agent_name.as_deref().unwrap_or("-"),
-        agent_id = agent_id.as_deref().unwrap_or("-"),
+        session = session_name.as_deref().unwrap_or("-"),
+        session_id = session_id.as_deref().unwrap_or("-"),
     );
 
     info!(parent: &session_span, "CONNECT");
@@ -1521,11 +1532,9 @@ async fn handle_connect(
     let proxy_ctx = Arc::new(ProxyContext {
         workspace_id,
         organization_id,
-        agent_id,
-        agent_name,
-        agent_identifier,
-        agent_token,
-        vault_id,
+        session_id,
+        session_name,
+        session_token,
     });
 
     // The open lane decides everything before the 200: a refusal has to be
@@ -1584,7 +1593,14 @@ async fn handle_connect(
                     let _guard = session_guard;
                     match session {
                         Session::Open(upstream) => {
-                            proxy::tunnel::serve(upgraded, upstream, &proxy_ctx, &host).await;
+                            proxy::tunnel::serve(
+                                upgraded,
+                                upstream,
+                                &proxy_ctx,
+                                &host,
+                                &state.policy_engine.pool,
+                            )
+                            .await;
                         }
                         Session::Mitm => {
                             let result = proxy::mitm::mitm(
@@ -1594,6 +1610,7 @@ async fn handle_connect(
                                 http_client,
                                 ws_connector,
                                 external_source_injection_rules,
+                                proxy_user_pin,
                                 cache,
                                 proxy_ctx,
                                 approval_store,
@@ -1667,15 +1684,14 @@ async fn handle_http_proxy(
     // `GET http://host/…` the gateway forwards over the original scheme — so
     // an untokened one is exactly as ungoverned as an untokened tunnel.
     // Refuse it wherever a tunnel would be refused. There is no lane here:
-    // the gateway reads this request itself, so the username is ignored.
-    let Some(agent_token) = inject::extract_proxy_credential(&req)
-        .map(|c| c.token)
-        .filter(|t| !t.is_empty())
+    // the gateway reads this request itself, so the username selects none.
+    // It can still name a service (`service-<id>`), as on CONNECT.
+    let Some(credential) = inject::extract_proxy_credential(&req).filter(|c| !c.token.is_empty())
     else {
         warn!(
             peer = %peer_addr,
             host = %authority,
-            "HTTP proxy rejected: no agent token"
+            "HTTP proxy rejected: no session token"
         );
         proxy::throttle::THROTTLE.refused(
             peer_addr.ip(),
@@ -1688,7 +1704,7 @@ async fn handle_http_proxy(
         req,
         target,
         scheme,
-        agent_token,
+        credential,
         peer_addr,
         state,
         Door::Proxy,
@@ -1714,23 +1730,52 @@ impl Door {
     }
 }
 
-/// A request with its upstream and its agent credential, served the way
+/// The credential a password manager gives for `hostname`, as rules, for a
+/// request that nothing in the vault serves. The one place every way into
+/// the proxy asks a password manager: CONNECT, the plain proxy and the
+/// address form. `None` when none may fill in
+/// (`ConnectResponse::source_may_fill_in`), when the session lists none, or
+/// when none has a login for the host.
+///
+/// The vault is the caller's to give, not read from `answer`: a caller may
+/// have taken the ids out of the answer already (`serve_proxied` does).
+async fn source_rules(
+    service: &external_source::ExternalSourceService,
+    vault_id: &str,
+    answer: &connect::ConnectResponse,
+    hostname: &str,
+) -> Option<proxy::mitm::SourceRules> {
+    if !answer.source_may_fill_in() {
+        return None;
+    }
+    let (provider, credential) = service
+        .request_credential(vault_id, hostname, &answer.sources)
+        .await?;
+    let rules = inject::external_source_credential_to_rules(hostname, &credential);
+    (!rules.is_empty()).then_some(proxy::mitm::SourceRules { provider, rules })
+}
+
+/// A request with its upstream and its session token, served the way
 /// every proxied request is: the token check, the policy, the injection,
 /// the request log. `target` and `scheme` are the upstream the gateway
-/// dials. Shared by the HTTP proxy and the address form.
+/// dials. `credential`'s username can name a service for the request
+/// (`inject::ProxyCredential::service_id`); the address form has none.
+/// Shared by the HTTP proxy and the address form.
 async fn serve_proxied(
     req: Request<Incoming>,
     target: common::proxy_target::ProxyTarget,
     scheme: &'static str,
-    agent_token: String,
+    credential: inject::ProxyCredential,
     peer_addr: SocketAddr,
     state: GatewayState,
     door: Door,
 ) -> Result<Response<axum::body::Body>, anyhow::Error> {
+    let proxy_user_pin = credential.service_id().map(str::to_owned);
+    let session_token = credential.token;
     let authority = target.authority();
     let hostname = target.host;
 
-    let connection_id = connect::extract_connection_id(req.headers());
+    let connection_id = connect::extract_service_id(req.headers());
     // Owned: `req` is moved into forwarding below, and the transport-failure
     // answer still needs the path and method (and the start, for its row).
     let req_path = req.uri().path_and_query().map(|pq| pq.to_string());
@@ -1738,7 +1783,7 @@ async fn serve_proxied(
     let start = std::time::Instant::now();
 
     let mut resolved = match connect::resolve(
-        &agent_token,
+        &session_token,
         &hostname,
         &state.policy_engine,
         &*state.cache,
@@ -1746,36 +1791,54 @@ async fn serve_proxied(
     .await
     {
         Ok(resp) => resp,
-        Err(ConnectError::InvalidToken) => {
-            warn!(peer = %peer_addr, host = %authority, "HTTP proxy rejected: invalid agent token");
+        Err(
+            refused @ (ConnectError::InvalidToken
+            | ConnectError::StoppedSession
+            | ConnectError::PausedSession),
+        ) => {
+            warn!(peer = %peer_addr, host = %authority, "HTTP proxy rejected: invalid session token");
             proxy::throttle::THROTTLE.refused(
                 peer_addr.ip(),
-                proxy::throttle::Refusal::of_token(&agent_token),
+                proxy::throttle::Refusal::of_refused(&session_token, &refused),
                 std::time::Instant::now(),
             );
             return Ok(door.unauthenticated());
         }
         Err(ConnectError::Internal(e)) => {
-            warn!(peer = %peer_addr, host = %authority, error = %e, "HTTP proxy rejected: internal error");
+            warn!(peer = %peer_addr, host = %authority, error = %format_args!("{e:#}"), "HTTP proxy rejected: internal error");
             return Ok(proxy::response::bad_gateway());
         }
     };
 
     // Who is asking, for every answer from here on (the request log, the
     // agent-facing links). Taken out of `resolved` once.
-    let vault_id = resolved.vault_id();
     let proxy_ctx = ProxyContext {
         workspace_id: resolved.workspace_id.take(),
         organization_id: resolved.organization_id.take(),
-        agent_id: resolved.agent_id.take(),
-        agent_name: resolved.agent_name.take(),
-        agent_identifier: resolved.agent_identifier.take(),
-        agent_token,
-        vault_id,
+        session_id: resolved.session_id.take(),
+        session_name: resolved.session_name.take(),
+        session_token,
     };
 
     // Custom secrets filling the same slot are disambiguated first (same law
     // as the MITM path, `mitm::resolve_rules`).
+    let connection_id = connect::ServicePins {
+        header: connection_id.as_deref(),
+        proxy_user: proxy_user_pin.as_deref(),
+    }
+    .choose(&resolved.injection_rules, &resolved.app_connections)
+    .map(str::to_owned);
+    // A pin that names nothing here is refused before anything is chosen
+    // (same law as the MITM path).
+    if let Some(connections) = connect::unknown_pin_choices(
+        connection_id.as_deref(),
+        &resolved.injection_rules,
+        &resolved.app_connections,
+        &hostname,
+    ) {
+        let cid = connection_id.as_deref().unwrap_or("");
+        return Ok(proxy::response::service_not_found_axum(cid, &connections));
+    }
     let (connection_id, secret_choices) = match connect::select_secret_rules(
         std::mem::take(&mut resolved.injection_rules),
         &resolved.app_connections,
@@ -1792,14 +1855,11 @@ async fn serve_proxied(
             (app_pin, advertised)
         }
         connect::SecretSelection::Ambiguous(connections) => {
-            return Ok(proxy::response::multiple_connections_axum(&connections));
+            return Ok(proxy::response::multiple_services_axum(&connections));
         }
         connect::SecretSelection::NotFound(connections) => {
             let cid = connection_id.as_deref().unwrap_or("");
-            return Ok(proxy::response::connection_not_found_axum(
-                cid,
-                &connections,
-            ));
+            return Ok(proxy::response::service_not_found_axum(cid, &connections));
         }
     };
 
@@ -1822,10 +1882,18 @@ async fn serve_proxied(
     let mut pending_injections: Vec<proxy::connect::PendingInjection> = Vec::new();
     // Host-gated connections that refused this request (wrong host) — see
     // `ResolvedRules::host_mismatch`.
-    let mut host_mismatch: Option<Vec<proxy::connect::ConnectionChoice>> = None;
+    let mut host_mismatch: Option<Vec<proxy::connect::ServiceChoice>> = None;
     if !resolved.app_connections.is_empty() {
-        let oid = proxy_ctx.organization_id.as_deref().unwrap_or("");
-        let pid = proxy_ctx.workspace_id.as_deref().unwrap_or("");
+        // A resolved credential is cached under these two ids, so neither
+        // is ever made up: without them nothing is resolved, as on the
+        // MITM door.
+        let (Some(organization_id), Some(vault_id)) = (
+            proxy_ctx.organization_id.as_deref(),
+            proxy_ctx.workspace_id.as_deref(),
+        ) else {
+            warn!(peer = %peer_addr, host = %authority, "proxy request refused: the session has no vault or no organization");
+            return Ok(proxy::response::bad_gateway());
+        };
         let request_path = req_path.as_deref();
         let secret_rules = std::mem::take(&mut resolved.injection_rules);
         let secrets_serve = inject::rules_serve_path(&secret_rules, request_path);
@@ -1837,8 +1905,8 @@ async fn serve_proxied(
                 &hostname,
                 request_path,
                 connection_id.as_deref(),
-                oid,
-                pid,
+                organization_id,
+                vault_id,
                 &*state.cache,
             )
             .await
@@ -1863,23 +1931,20 @@ async fn serve_proxied(
             }
             Ok(AppConnectionResult::Ambiguous { connections }) => {
                 if !secrets_serve {
-                    return Ok(proxy::response::multiple_connections_axum(&connections));
+                    return Ok(proxy::response::multiple_services_axum(&connections));
                 }
                 debug!(host = %authority, "app connections ambiguous; secret rules serve this path");
             }
             Ok(AppConnectionResult::MultipleProviders { connections }) => {
                 if !secrets_serve {
-                    return Ok(proxy::response::multiple_providers_axum(&connections));
+                    return Ok(proxy::response::multiple_services_axum(&connections));
                 }
                 debug!(host = %authority, "multiple providers match; secret rules serve this path");
             }
             Ok(AppConnectionResult::NotFound { connections }) => {
                 if !secrets_serve {
                     let cid = connection_id.as_deref().unwrap_or("");
-                    return Ok(proxy::response::connection_not_found_axum(
-                        cid,
-                        &connections,
-                    ));
+                    return Ok(proxy::response::service_not_found_axum(cid, &connections));
                 }
                 debug!(host = %authority, "requested connection not found; secret rules serve this path");
             }
@@ -1893,7 +1958,7 @@ async fn serve_proxied(
                         req_path.as_deref().unwrap_or("/"),
                         start,
                     );
-                    return Ok(proxy::response::connection_needs_reconnect_axum(
+                    return Ok(proxy::response::service_needs_reconnect_axum(
                         &connection,
                         proxy_ctx.workspace_id.as_deref(),
                     ));
@@ -1917,27 +1982,29 @@ async fn serve_proxied(
         resolved.injection_rules = inject::merge_injection_rules(app_rules, secret_rules);
     }
 
-    // Vault fallback — skipped when a connection is awaiting its credential:
+    // Vault fallback (a paired password manager), asked only when the
+    // session lists that source. Skipped when a connection is awaiting its credential:
     // it will inject once allowed, and a vault credential adopted here would
-    // land on the same host alongside it.
+    // land on the same host alongside it. Never for a host the vault holds a
+    // service for that this session may not use.
     if resolved.injection_rules.is_empty() && pending_injections.is_empty() {
-        if let Some(ref aid) = proxy_ctx.workspace_id {
-            if let Some(cred) = state
-                .external_source_service
-                .request_credential(aid, &hostname)
-                .await
+        // The vault id from `proxy_ctx`: it was taken out of `resolved`.
+        if let Some(ref vault_id) = proxy_ctx.workspace_id {
+            if let Some(kept) = source_rules(
+                &state.external_source_service,
+                vault_id,
+                &resolved,
+                &hostname,
+            )
+            .await
             {
-                let external_source_rules =
-                    inject::external_source_credential_to_rules(&hostname, &cred);
-                if !external_source_rules.is_empty() {
-                    resolved.injection_rules = external_source_rules;
-                    info!(host = %hostname, workspace_id = %aid, "http_proxy: using vault credential");
-                }
+                resolved.injection_rules = kept.rules;
+                info!(host = %hostname, workspace_id = %vault_id, "http_proxy: using vault credential");
             }
         }
     }
 
-    // The address form sends nothing without an item for the host: the
+    // The address form sends nothing without a service for the host: the
     // agent named the host itself, so a request the gateway adds nothing
     // to would make it an open relay. Refused before anything is dialed.
     if door == Door::Address && resolved.injection_rules.is_empty() && pending_injections.is_empty()
@@ -1945,7 +2012,7 @@ async fn serve_proxied(
         let path = req_path.as_deref().unwrap_or("/");
         let log_path = path.split('?').next().unwrap_or(path);
         warn!(peer = %peer_addr, host = %authority, path = %log_path, "address form: no credential for this host; request not forwarded");
-        return Ok(proxy::response::credential_not_found_axum(
+        return Ok(proxy::response::no_service_axum(
             &hostname,
             log_path,
             proxy_ctx.workspace_id.as_deref(),
@@ -1979,8 +2046,8 @@ async fn serve_proxied(
         host = %authority,
         workspace_id = proxy_ctx.workspace_id.as_deref().unwrap_or("-"),
         org_id = proxy_ctx.organization_id.as_deref().unwrap_or("-"),
-        agent = proxy_ctx.agent_name.as_deref().unwrap_or("-"),
-        agent_id = proxy_ctx.agent_id.as_deref().unwrap_or("-"),
+        session = proxy_ctx.session_name.as_deref().unwrap_or("-"),
+        session_id = proxy_ctx.session_id.as_deref().unwrap_or("-"),
     );
 
     info!(
@@ -1999,7 +2066,8 @@ async fn serve_proxied(
         pending_injections,
         policy_rules_v2: resolved.policy_rules_v2,
         reachable_apps: resolved.reachable_apps,
-        access_restricted: resolved.access_restricted,
+        not_in_session: resolved.not_in_session,
+        withheld: resolved.withheld,
         credential_unavailable: resolved.credential_unavailable,
         credential_unavailable_vault: resolved.credential_unavailable_vault,
         credential_skipped: resolved.credential_skipped,
@@ -2061,7 +2129,7 @@ async fn serve_proxied(
                     path,
                     start,
                 );
-                return Ok(proxy::response::connection_host_mismatch_axum(
+                return Ok(proxy::response::service_host_mismatch_axum(
                     &hostname,
                     path,
                     connections,
@@ -2071,7 +2139,7 @@ async fn serve_proxied(
         }
     };
 
-    connect::inject_connections_header(&mut resp, &resolved.app_connections, &secret_choices);
+    connect::inject_services_header(&mut resp, &resolved.app_connections, &secret_choices);
     connect::mark_credential_unavailable(&mut resp, rules.credential_skipped);
 
     Ok(resp.map(axum::body::Body::new))
@@ -2080,7 +2148,7 @@ async fn serve_proxied(
 // ── The address form ────────────────────────────────────────────────────
 
 /// `https://<gateway>/<host>/<path>` or `/r/<host>/<path>`: the upstream
-/// named in the path, the agent's credential as a bearer token. Served by
+/// named in the path, the session's token as a bearer token. Served by
 /// [`serve_proxied`] exactly as a proxied request, then its answer's
 /// `Location`, `Link` and `Set-Cookie` are rewritten ([`address_form`]).
 async fn handle_address_form(
@@ -2141,30 +2209,30 @@ async fn handle_address_form(
     let token = address_form::bearer(req.headers()).map(str::to_string);
     let refusal = match token.as_deref() {
         None => Some(proxy::throttle::Refusal::Missing),
-        Some(t) if context::credentials::Family::of(t) != context::credentials::Family::Agent => {
+        Some(t) if context::credentials::Family::of(t) != context::credentials::Family::Session => {
             Some(proxy::throttle::Refusal::of_token(t))
         }
         Some(_) => None,
     };
     if let Some(kind) = refusal {
-        warn!(peer = %peer_addr, host = %upstream.authority, "address form rejected: no agent credential");
+        warn!(peer = %peer_addr, host = %upstream.authority, "address form rejected: no session token");
         proxy::throttle::THROTTLE.refused(peer_addr.ip(), kind, now);
         return Ok(proxy::response::bearer_required());
     }
-    let agent_token = token.unwrap_or_default();
-    // An agent credential over plain, to a gateway that serves TLS: refused,
+    let session_token = token.unwrap_or_default();
+    // A session token over plain, to a gateway that serves TLS: refused,
     // the same rule as the proxy's (`Hop::refuse_on_plain`), unless the
     // balancer in front of the forwarded port ended TLS.
     let refusing = hop
         == (Hop::Plain {
-            agent_credential_refused: true,
+            session_token_refused: true,
         });
     if refusing && !encrypted {
-        warn!(peer = %peer_addr, "address form rejected: an agent credential over plain; use the https:// address");
+        warn!(peer = %peer_addr, "address form rejected: a session token over plain; use the https:// address");
         return Ok(proxy::response::bearer_required_use_tls());
     }
 
-    // Never sent on: the agent's credential and the balancer's headers.
+    // Never sent on: the session's token and the balancer's headers.
     for name in address_form::REMOVED_REQUEST_HEADERS {
         req.headers_mut().remove(*name);
     }
@@ -2181,11 +2249,16 @@ async fn handle_address_form(
         return Ok(proxy::response::invalid_proxy_target());
     };
 
+    // A bearer has no username, so the address form names no service.
+    let credential = inject::ProxyCredential {
+        user: None,
+        token: session_token,
+    };
     let mut resp = serve_proxied(
         req,
         target,
         "https",
-        agent_token,
+        credential,
         peer_addr,
         state,
         Door::Address,
@@ -2203,18 +2276,77 @@ pub use common::util::strip_port;
 // ── Tests ───────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+mod door_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::net::TcpListener;
 
-    /// `ClientConfig::builder()` panics when no process-default provider is
-    /// installed, and both `ring` and `aws_lc_rs` are compiled in, so rustls
-    /// cannot pick one on its own. `main` installs it at startup; tests must.
-    fn ensure_crypto_provider() {
-        static INIT_CRYPTO: std::sync::Once = std::sync::Once::new();
-        INIT_CRYPTO.call_once(|| {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-        });
+    /// What CONNECT, the plain proxy and the address form each ask before a
+    /// request that no service of the vault serves. The session lists a
+    /// password manager that HAS a login for the host. It fills in only
+    /// when the vault holds nothing for the host that the session may not
+    /// use: a key a person set to never is not replaced by the manager's.
+    #[tokio::test]
+    async fn a_password_manager_with_a_login_does_not_stand_in_for_a_withheld_service() {
+        let manager = crate::door_tests::HasALogin::new();
+        // Nothing is read from the pool here: it never connects.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+            .expect("a lazy pool");
+        let service = external_source::ExternalSourceService::new(vec![manager.clone()], pool);
+        let asked = || manager.asked();
+        // No vault id in the answer: the plain proxy and the address form
+        // have taken it out by the time they ask.
+        let listing = || connect::ConnectResponse {
+            sources: vec!["bitwarden".to_string()],
+            ..Default::default()
+        };
+
+        // The control: nothing in the vault for the host, so it fills in.
+        let filled = source_rules(&service, "v1", &listing(), "api.example.com")
+            .await
+            .expect("the listed manager fills in");
+        assert_eq!(filled.provider, "bitwarden");
+        assert_eq!(filled.rules.len(), 1);
+        assert_eq!(asked(), 1);
+
+        // A key for the host set to never, one left off the session's
+        // list, one whose value could not be read: no credential, and the
+        // manager is not even asked.
+        let never = connect::ConnectResponse {
+            withheld: vec![connect::Withheld {
+                service_id: "sec-1".to_string(),
+                provider: None,
+                why: connect::Withholding::Never,
+            }],
+            ..listing()
+        };
+        let off_the_list = connect::ConnectResponse {
+            not_in_session: Some(connect::OutOfSession::Secret("sec-1".to_string())),
+            ..listing()
+        };
+        let unreadable = connect::ConnectResponse {
+            credential_unavailable: Some("sec-1".to_string()),
+            ..listing()
+        };
+        for answer in [never, off_the_list, unreadable] {
+            assert!(source_rules(&service, "v1", &answer, "api.example.com")
+                .await
+                .is_none());
+        }
+        assert_eq!(asked(), 1, "a manager that may not fill in is not asked");
+
+        // A session that does not list the manager gets nothing from it.
+        let lists_none = connect::ConnectResponse {
+            sources: vec![],
+            ..listing()
+        };
+        assert!(source_rules(&service, "v1", &lists_none, "api.example.com")
+            .await
+            .is_none());
+        assert_eq!(asked(), 1);
     }
 
     /// Named for what it actually checks. An earlier version looped over both
@@ -2225,7 +2357,7 @@ mod tests {
     /// upstream; rustls exposes no way to read a config's verifier back out.
     #[test]
     fn ws_tls_config_sets_http11_alpn() {
-        ensure_crypto_provider();
+        ca::install_crypto_provider();
 
         // ALPN is what makes the upstream answer HTTP/1.1 rather than
         // negotiating h2, which cannot carry an upgrade.
@@ -2237,7 +2369,7 @@ mod tests {
     /// construct on its own — and it is the branch that almost never runs.
     #[test]
     fn ws_tls_config_builds_the_no_verify_branch() {
-        ensure_crypto_provider();
+        ca::install_crypto_provider();
 
         let config = build_ws_tls_config(true);
         assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
@@ -2347,13 +2479,13 @@ mod tests {
     }
 
     #[test]
-    fn the_plain_port_refuses_only_an_agent_credential_and_only_with_tls_set() {
+    fn the_plain_port_refuses_only_a_session_token_and_only_with_tls_set() {
         let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let refusing = Hop::Plain {
-            agent_credential_refused: true,
+            session_token_refused: true,
         };
         let open = Hop::Plain {
-            agent_credential_refused: false,
+            session_token_refused: false,
         };
         let agent = proxy_request("oc_agent_abc_def");
         let refused = refusing.refuse_on_plain(&agent, peer).expect("refused");
@@ -2363,10 +2495,10 @@ mod tests {
         // Every other family goes on to the usual check, which refuses
         // the ones that are not an agent's with today's plain 407.
         for token in [
-            "aoc_old",
-            "oat_older",
-            "oc_connect_x_y",
+            "tok_old",
+            "tkn_older",
             "oc_key_x_y",
+            "oc_auth_x_y",
             "oc_x",
             "junk",
         ] {
@@ -2446,9 +2578,8 @@ mod tests {
             id: "ap-1".to_string(),
             organization_id: "org-1".to_string(),
             workspace_id: workspace_id.to_string(),
-            agent_id: "ag-1".to_string(),
-            agent_name: "agent".to_string(),
-            agent_identifier: None,
+            session_id: "sess-1".to_string(),
+            session_name: "session".to_string(),
             method: "POST".to_string(),
             scheme: "https".to_string(),
             host: "api.example.com".to_string(),
@@ -2460,7 +2591,7 @@ mod tests {
             app: None,
             batch: None,
             rule_id: None,
-            grant_tool: None,
+            always_allow_tool: None,
             created_at: 0,
             expires_at: u64::MAX,
         }

@@ -8,16 +8,19 @@ import {
   listVaults,
   renameVault,
 } from "../../services/vault-service";
-import type { VaultView } from "../../services/vault-service";
+import { isCallingIdentity } from "../../services/vault-service";
+import type { VaultReader, VaultView } from "../../services/vault-service";
+import { manageableVaults } from "../../services/workspace-management-guard";
 import {
   AUDIT_ACTIONS,
-  AUDIT_SERVICES,
+  AUDIT_RESOURCES,
   AUDIT_SOURCE,
   withAudit,
 } from "../../services/audit-service";
 import { pageArgs, pageQuerySchema, pageSchema, toPage } from "./cursor";
 import { errorJson, idParams } from "./errors";
 import { v2Route } from "./route";
+import { callerOf } from "./caller";
 
 /**
  * `/v2/vaults`: the vaults the caller can use in their organization.
@@ -44,60 +47,86 @@ export const vaultSchema = z
     id: z.string(),
     name: z.string(),
     slug: z.string().nullable(),
-    personal: z.boolean().openapi({
+    logoUrl: z.string().nullable().openapi({
       description:
-        "Whether the vault is your personal vault: only you and your agents use it. It cannot be renamed, deleted or shared, and it goes when you leave the organization. Nobody sees another person's personal vault.",
+        "The URL of the vault's image, drawn in place of its lock or initials. It needs no credential, and changes on every upload. null: it has none.",
     }),
-    agentCount: z.number().int(),
-    itemCount: z.number().int(),
+    sessionCount: z.number().int().openapi({
+      description:
+        "The vault's agent sessions that are not over (live or paused).",
+    }),
+    serviceCount: z.number().int(),
     lastUsedAt: z.string().nullable().openapi({
       description:
-        "ISO 8601. The newest use of any item in the vault that is not deleted. null: never used.",
+        "ISO 8601. The newest use of any service in the vault that is not deleted. null: never used.",
     }),
     createdAt: z.string().openapi({ description: "ISO 8601." }),
     members: z.array(vaultMemberSchema).openapi({
       description:
-        "The first few people who can use the vault, oldest access first: the people it is shared with and the members of groups it is shared with. At most 5. A personal vault lists its person only.",
+        "The first few people who can use the vault, oldest access first: the people it is shared with and the members of groups it is shared with. At most 5.",
     }),
     memberCount: z.number().int().openapi({
       description:
         "How many people can use the vault, counting past the 5 listed.",
     }),
+    canManage: z.boolean().openapi({
+      description:
+        "Whether you may rename, delete and share this vault. false: you can use it and its services, and a person who manages it makes the changes.",
+    }),
   })
   .openapi("Vault");
 
-const toWire = (vault: VaultView): z.infer<typeof vaultSchema> => ({
+const toWire = (
+  vault: VaultView,
+  managed: ReadonlySet<string>,
+): z.infer<typeof vaultSchema> => ({
   id: vault.id,
   name: vault.name,
   slug: vault.slug,
-  personal: vault.personal,
-  agentCount: vault.agentCount,
-  itemCount: vault.itemCount,
+  logoUrl: vault.logoUrl,
+  sessionCount: vault.sessionCount,
+  serviceCount: vault.serviceCount,
   lastUsedAt: vault.lastUsedAt?.toISOString() ?? null,
   createdAt: vault.createdAt.toISOString(),
   members: vault.members,
   memberCount: vault.memberCount,
+  canManage: managed.has(vault.id),
 });
+
+/**
+ * The vaults of this answer the caller may manage, by the guard the writes
+ * use. Every vault here is in the caller's organization: the reads and the
+ * writes above are fenced to it. An identity manages none.
+ */
+const managedAmong = async (
+  caller: VaultReader,
+  vaults: readonly VaultView[],
+): Promise<ReadonlySet<string>> =>
+  isCallingIdentity(caller)
+    ? new Set<string>()
+    : manageableVaults(
+        caller,
+        vaults.map((vault) => ({
+          id: vault.id,
+          organizationId: caller.organizationId,
+        })),
+      );
 
 const vaultQuerySchema = pageQuerySchema.extend({
   q: z.string().trim().min(1).max(100).optional().openapi({
     description:
-      "Only vaults whose name contains this, or that hold an item whose name contains this, any case.",
-  }),
-  personal: z.enum(["true", "false"]).optional().openapi({
-    description:
-      "true: only your personal vault. false: only vaults that are not personal.",
+      "Only vaults whose name contains this, or that hold a service whose name contains this, any case.",
   }),
 });
 
 export const listVaultsRoute = v2Route({
   method: "get",
   path: "/vaults",
-  auth: "user",
+  auth: "userOrIdentity",
   authOptions: VAULT_AUTH,
   summary: "List vaults",
   description:
-    "The vaults you can use in this organization, oldest first. Vaults you cannot use are left out. `q` narrows the list to names that contain it, and `personal` to your personal vault or to the others.",
+    "The vaults you can use in this organization, oldest first. Vaults you cannot use are left out. `q` narrows the list to names that contain it. For an identity: the vaults it reaches (a vault's identity: its one vault. a computer: its person's vaults), with no people: members is empty and memberCount is 0.",
   request: { query: vaultQuerySchema },
   responses: {
     200: {
@@ -110,10 +139,11 @@ export const listVaultsRoute = v2Route({
 export const getVaultRoute = v2Route({
   method: "get",
   path: "/vaults/{id}",
-  auth: "user",
+  auth: "userOrIdentity",
   authOptions: VAULT_AUTH,
   summary: "Read a vault",
-  description: "One vault you can use.",
+  description:
+    "One vault you can use. For an identity: one it reaches, with no people (members is empty and memberCount is 0), and 404 for any other.",
   request: { params: idParams("The vault's id.") },
   responses: {
     200: {
@@ -133,7 +163,9 @@ export const vaultNameBodySchema = z
       .trim()
       .min(2)
       .max(50)
-      .regex(/[a-z0-9]/i, "Use at least one letter or number."),
+      // Both cases by hand: an OpenAPI pattern cannot carry a flag
+      // (see `pattern-flags.ts`).
+      .regex(/[a-zA-Z0-9]/, "Use at least one letter or number."),
   })
   .openapi("VaultName");
 
@@ -144,7 +176,7 @@ export const createVaultRoute = v2Route({
   authOptions: VAULT_AUTH,
   summary: "Make a vault",
   description:
-    "Makes a vault in this organization. You can use it at once, and no one else can until it is shared.",
+    "Makes a vault in this organization. You can use it at once, and no one else can until it is shared. Two vaults may have the same name, also when only the case differs: nothing numbers or refuses a name that is taken, and their slugs always differ.",
   request: {
     body: {
       required: true,
@@ -167,7 +199,7 @@ export const renameVaultRoute = v2Route({
   authOptions: VAULT_AUTH,
   summary: "Rename a vault",
   description:
-    "Renames a vault you can use. Two vaults may have the same name. Their slugs always differ: when the name's slug is taken, the vault's slug gets a random tail.",
+    "Renames a vault you may manage. Two vaults may have the same name. Their slugs always differ: when the name's slug is taken, the vault's slug gets a random tail.",
   request: {
     params: idParams("The vault's id."),
     body: {
@@ -180,7 +212,7 @@ export const renameVaultRoute = v2Route({
       description: "The renamed vault.",
       content: { "application/json": { schema: vaultSchema } },
     },
-    403: errorJson("You cannot use this vault."),
+    403: errorJson("You cannot use this vault, or you may not manage it."),
     404: errorJson("No such vault in this organization."),
     409: errorJson(
       "No free slug could be given to the vault just now. Send the call again.",
@@ -195,13 +227,15 @@ export const deleteVaultRoute = v2Route({
   authOptions: VAULT_AUTH,
   summary: "Delete a vault",
   description:
-    "Deletes a vault you can use, with its items and permissions. Every agent on it is disconnected. The organization's last vault cannot be deleted.",
+    "Deletes a vault you may manage, with its services and permissions. Every agent session on it ends. The organization's last vault cannot be deleted.",
   request: { params: idParams("The vault's id.") },
   responses: {
     204: { description: "Deleted." },
-    400: errorJson("This is the organization's last vault."),
-    403: errorJson("You cannot use this vault."),
+    403: errorJson("You cannot use this vault, or you may not manage it."),
     404: errorJson("No such vault in this organization."),
+    409: errorJson(
+      "This is the organization's last vault. details[0].issue is last_vault.",
+    ),
   },
 });
 
@@ -217,12 +251,12 @@ export const registerVaultRoutes = (app: OpenAPIHono<ApiEnv>) => {
         userId: auth.userId,
         userEmail: auth.userEmail,
         action: AUDIT_ACTIONS.CREATE,
-        service: AUDIT_SERVICES.WORKSPACE,
+        resource: AUDIT_RESOURCES.WORKSPACE,
         source: AUDIT_SOURCE.API,
         metadata: { vaultId: made.id, name: made.name },
       }),
     );
-    return c.json(toWire(vault), 201);
+    return c.json(toWire(vault, await managedAmong(auth, [vault])), 201);
   });
 
   app.openapi(renameVaultRoute, async (c) => {
@@ -237,12 +271,12 @@ export const registerVaultRoutes = (app: OpenAPIHono<ApiEnv>) => {
         userId: auth.userId,
         userEmail: auth.userEmail,
         action: AUDIT_ACTIONS.UPDATE,
-        service: AUDIT_SERVICES.WORKSPACE,
+        resource: AUDIT_RESOURCES.WORKSPACE,
         source: AUDIT_SOURCE.API,
         metadata: { vaultId: renamed.id, name: renamed.name },
       }),
     );
-    return c.json(toWire(vault), 200);
+    return c.json(toWire(vault, await managedAmong(auth, [vault])), 200);
   });
 
   app.openapi(deleteVaultRoute, async (c) => {
@@ -257,7 +291,7 @@ export const registerVaultRoutes = (app: OpenAPIHono<ApiEnv>) => {
         userId: auth.userId,
         userEmail: auth.userEmail,
         action: AUDIT_ACTIONS.DELETE,
-        service: AUDIT_SERVICES.WORKSPACE,
+        resource: AUDIT_RESOURCES.WORKSPACE,
         source: AUDIT_SOURCE.API,
         metadata: { vaultId: gone.id, name: gone.name },
       }),
@@ -266,32 +300,35 @@ export const registerVaultRoutes = (app: OpenAPIHono<ApiEnv>) => {
   });
 
   app.openapi(listVaultsRoute, async (c) => {
-    const auth = c.get("auth");
+    const caller = callerOf(c);
     const query = c.req.valid("query");
     // The search text and the order are part of the cursor: a cursor of one
     // search, or of the old newest-first order, is refused here.
     const scope = {
       list: "vaults",
-      organizationId: auth.organizationId,
-      filters: { q: query.q, personal: query.personal, order: "asc" },
+      organizationId: caller.organizationId,
+      filters: { q: query.q, order: "asc" },
     };
-    const personal =
-      query.personal === undefined ? undefined : query.personal === "true";
     const rows = await listVaults(
-      auth,
-      { q: query.q, personal },
+      caller,
+      { q: query.q },
       pageArgs(query, scope, "asc"),
     );
     const page = toPage(rows, query, scope);
+    const managed = await managedAmong(caller, page.data);
     return c.json(
-      { data: page.data.map(toWire), nextCursor: page.nextCursor },
+      {
+        data: page.data.map((vault) => toWire(vault, managed)),
+        nextCursor: page.nextCursor,
+      },
       200,
     );
   });
 
   app.openapi(getVaultRoute, async (c) => {
     const { id } = c.req.valid("param");
-    const vault = await getVault(c.get("auth"), id);
-    return c.json(toWire(vault), 200);
+    const caller = callerOf(c);
+    const vault = await getVault(caller, id);
+    return c.json(toWire(vault, await managedAmong(caller, [vault])), 200);
   });
 };

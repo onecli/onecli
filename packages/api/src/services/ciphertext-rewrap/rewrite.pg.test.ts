@@ -62,7 +62,7 @@ describe.skipIf(!PROOF_URL)("the rewrite of one stored value", () => {
   });
 
   const cleanup = async () => {
-    await db.itemVersion.deleteMany({ where: { id: VERSION } });
+    await db.serviceVersion.deleteMany({ where: { id: VERSION } });
     await db.secret.deleteMany({ where: { id: { startsWith: "crw-" } } });
     await db.appConnection.deleteMany({
       where: { id: { startsWith: "crw-" } },
@@ -459,7 +459,7 @@ describe.skipIf(!PROOF_URL)("the rewrite of one stored value", () => {
   it("rewrites a key's earlier version for its own row, and it still opens", async () => {
     await seed(sealOld(key, "current-value"));
     const old = sealOld(key, PLAIN);
-    await db.itemVersion.create({
+    await db.serviceVersion.create({
       data: {
         id: VERSION,
         organizationId: ORG_A,
@@ -471,25 +471,25 @@ describe.skipIf(!PROOF_URL)("the rewrite of one stored value", () => {
     });
     // Read for the wrong organization: nothing is written.
     expect(
-      await rewrite.rewriteRow(context(), cells.itemVersion, ORG_B, {
+      await rewrite.rewriteRow(context(), cells.serviceVersion, ORG_B, {
         id: VERSION,
         stored: old,
       }),
     ).toBe("skipped");
     expect(
-      await rewrite.rewriteRow(context(), cells.itemVersion, ORG_A, {
+      await rewrite.rewriteRow(context(), cells.serviceVersion, ORG_A, {
         id: VERSION,
         stored: old,
       }),
     ).toBe("rewritten");
-    const after = await db.itemVersion.findUniqueOrThrow({
+    const after = await db.serviceVersion.findUniqueOrThrow({
       where: { id: VERSION },
     });
     expect(after.encryptedValue).toMatch(/^v2\.l[0-9a-f]{8}\./);
     expect(
       await crypto.decrypt(
         after.encryptedValue ?? "",
-        owners.ciphertextOwner("itemVersion", ORG_A, VERSION),
+        owners.ciphertextOwner("serviceVersion", ORG_A, VERSION),
       ),
     ).toBe(PLAIN);
     // Sealed for the version row: it never opens as the key's own value.

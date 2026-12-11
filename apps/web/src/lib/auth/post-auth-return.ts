@@ -1,5 +1,5 @@
-import { agentConnectQuery, readAgentConnect } from "@/lib/agent-connect-link";
-import { workspacePath } from "@/lib/navigation";
+import { readVaultLink, vaultLinkQuery } from "@/lib/dashboard/vault-link";
+import { shortVaultPath } from "@/lib/navigation";
 
 /**
  * A return parked before sign-in (`postAuthCallbackUrl`): the page that sent
@@ -7,7 +7,7 @@ import { workspacePath } from "@/lib/navigation";
  *
  * Only the path is parked, never a query: a page's query can hold a value
  * (a code, a token) that must not end up in a logged URL. The exceptions are
- * rebuilt from known parts: an agent's connect link, and the terminal
+ * rebuilt from known parts: a vault's short link, and the terminal
  * sign-in link (`cliAuthReturn`). And only the pages listed here are taken
  * back: the value sits in storage a script on this
  * origin could write, so anything else (another origin, a scheme, a
@@ -15,18 +15,18 @@ import { workspacePath } from "@/lib/navigation";
  */
 export const POST_AUTH_RETURN_KEY = "postAuthCallbackUrl";
 
-const RETURN_PAGES = ["/connect-agent"] as const;
+const RETURN_PAGES = ["/start-session"] as const;
 
 /**
- * Park the current page to come back to after sign-in: its path, or an
- * agent's connect link rebuilt with its query (`agentConnectReturn`).
+ * Park the current page to come back to after sign-in: its path, or a
+ * vault's short link rebuilt with its query (`vaultLinkReturn`).
  */
 export const parkReturn = (
   pathname: string,
   params?: Pick<URLSearchParams, "get">,
 ): void => {
   const back = params
-    ? (agentConnectReturn(pathname, params) ?? cliAuthReturn(pathname, params))
+    ? (vaultLinkReturn(pathname, params) ?? cliAuthReturn(pathname, params))
     : null;
   if (back !== null) localStorage.setItem(POST_AUTH_RETURN_KEY, back);
   else if (isReturnPage(pathname)) {
@@ -37,7 +37,7 @@ export const parkReturn = (
 /** True for exactly one of the pages a sign-in may return to. */
 export const isReturnPage = (value: string): boolean =>
   RETURN_PAGES.some((page) => page === value) ||
-  isAgentConnectReturn(value) ||
+  isVaultLinkReturn(value) ||
   CLI_AUTH_RETURN.test(value);
 
 /** The page a terminal's sign-in link opens. */
@@ -65,34 +65,33 @@ export const cliAuthReturn = (
   return `${CLI_AUTH_PATH}?code=${code}`;
 };
 
-/** The connections page of a vault, as an agent's connect link names it.
- *  A vault id is lower case letters, digits and `-` (an older vault's is a
- *  UUID). */
-const AGENT_CONNECT_PATH = /^\/w\/([a-z0-9-]{1,64})\/connections\/?$/;
+/** A vault's short link. A vault id is lower case letters, digits and `-`
+ *  (an older vault's is a UUID). */
+const VAULT_LINK_PATH = /^\/v\/([a-z0-9-]{1,64})\/?$/;
 
 /**
- * The return to park for an agent's connect link
- * (`/w/<vault>/connections?connect=<app>&…`), or null for any other page.
- * It is the one parked return that keeps a query: without it the app the
- * agent asked for is lost. Rebuilt from the app and the agent alone (ids and
- * a name, never a code or a token), so nothing else in the address survives.
+ * The return to park for a vault's short link (`/v/<vault>?add=<app>` and
+ * the like: what the gateway hands an agent), or null for any other page.
+ * It keeps its query: without it what the agent asked for is lost. Rebuilt
+ * from what the link reads as (an app, a host or an id, never a code or a
+ * token), so nothing else in the address survives.
  */
-export const agentConnectReturn = (
+export const vaultLinkReturn = (
   pathname: string,
   params: Pick<URLSearchParams, "get">,
 ): string | null => {
-  const vault = pathname.match(AGENT_CONNECT_PATH)?.[1];
-  const request = readAgentConnect(params);
-  if (!vault || request === null) return null;
-  return `${workspacePath(vault, "connections")}?${agentConnectQuery(request)}`;
+  const vault = pathname.match(VAULT_LINK_PATH)?.[1];
+  if (!vault) return null;
+  const query = vaultLinkQuery(readVaultLink(params));
+  return query ? `${shortVaultPath(vault)}?${query}` : shortVaultPath(vault);
 };
 
-/** True for a value `agentConnectReturn` could have built, and nothing
- *  else: the query must read back to exactly itself. */
-const isAgentConnectReturn = (value: string): boolean => {
-  const [pathname = "", query, ...rest] = value.split("?");
-  if (query === undefined || rest.length > 0) return false;
-  return agentConnectReturn(pathname, new URLSearchParams(query)) === value;
+/** True for a value `vaultLinkReturn` could have built, and nothing else:
+ *  it must read back to exactly itself. */
+const isVaultLinkReturn = (value: string): boolean => {
+  const [pathname = "", query = "", ...rest] = value.split("?");
+  if (rest.length > 0) return false;
+  return vaultLinkReturn(pathname, new URLSearchParams(query)) === value;
 };
 
 /** The join link, the only parked return that keeps a query. */

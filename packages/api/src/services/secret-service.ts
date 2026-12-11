@@ -7,9 +7,13 @@ import {
   lockKeyInTx,
   versionConfigOf,
   writeVersionInTx,
-} from "./item-version-service";
+} from "./service-version-service";
+import {
+  expireServiceRequestsInTx,
+  type ClosedRequests,
+} from "./access-request-expiry";
 import { ServiceError } from "./errors";
-import { attachLlmKeyToKeylessAgents } from "./llm-autoattach-service";
+import { allowLlmKeyOnKeylessVault } from "./llm-key-vault-allow";
 import { isLlmProviderId } from "../llm/registry";
 import type { TenantScope } from "./tenant-scope";
 import { scopeWhere, scopeCreate, scopeOwnership } from "./tenant-scope";
@@ -256,8 +260,7 @@ export const listSecrets = async (scope: TenantScope) => {
         // hostPattern is typically bare ("api.anthropic.com") while the log
         // stores the CONNECT authority verbatim — usually "host:443", but the
         // port varies and the case is whatever the client sent. Match any
-        // port, case-insensitively (house precedent for this column:
-        // request-log-service.ts).
+        // port, case-insensitively.
         const hostWhere = {
           OR: [
             { host: { equals: host, mode: "insensitive" as const } },
@@ -312,40 +315,29 @@ export const listSecrets = async (scope: TenantScope) => {
 };
 
 /**
- * Hand a newly created WORKSPACE LLM key to the agents that can reach no key
- * at all (`llm-autoattach-service`), applied to BOTH creation arms (inline
- * and 1Password). A second key would re-point an agent's provider, so an
- * agent that has one is skipped.
- *
- * A CUSTOM (generic) secret is granted to no agent: the user picks who gets
- * it (the workspace's "choose agents" window, or the agent page that created
- * it, which attaches it to that agent explicitly).
- *
- * Workspace scope only. An ORG-level secret is reachable by every workspace in
- * the org, and quietly granting it across all of them is a widening nobody
- * asked for; org secrets stay an explicit attach.
- *
- * Best-effort by contract: the secret is already created, and a convenience
- * grant must never turn that into a failed request.
+ * Allows a newly created vault LLM key on its vault when the vault reaches
+ * no LLM key yet (`llm-key-vault-allow`), for both creation arms (inline
+ * and 1Password). A custom key and an organization's key are never allowed
+ * by themselves. Best-effort: the key is already created.
  */
-const attachNewLlmKey = async (
+const allowNewLlmKey = async (
   scope: TenantScope,
   secret: { id: string; type: string },
   userId: string | null,
-): Promise<string[]> => {
-  if (!scope.workspaceId || !isLlmProviderId(secret.type)) return [];
-  const { agentIds } = await attachLlmKeyToKeylessAgents(
+): Promise<boolean> => {
+  if (!scope.workspaceId || !isLlmProviderId(secret.type)) return false;
+  const { allowed } = await allowLlmKeyOnKeylessVault(
     scope.workspaceId,
     secret.id,
     userId,
-  ).catch(() => ({ agentIds: [] as string[] }));
-  return agentIds;
+  );
+  return allowed;
 };
 
 /**
  * Checks a new secret and builds its row: the name, host, injection config
  * and, for an inline value, its ciphertext. No write. `createSecret` and the
- * `/v2` item create (which writes the row and its permission in one
+ * `/v2` service create (which writes the row and its permission in one
  * transaction) both build it here, so the two can never check differently.
  * `preview` is the masked form the `/v1` answer shows; it is never stored.
  */
@@ -404,7 +396,7 @@ export const buildSecretCreate = async (
     if (!scope.workspaceId) {
       throw new ServiceError(
         "BAD_REQUEST",
-        "1Password is only available for workspace-scoped secrets",
+        "1Password is only available for secrets in a vault",
       );
     }
     if (!input.opRef) {
@@ -517,7 +509,8 @@ const createdSecretSelect = {
 export const createSecret = async (
   scope: TenantScope,
   input: CreateSecretInput,
-  /** Who to record as the grantor of an auto-attached LLM key grant. */
+  /** Who made it: recorded on the permission a new LLM key gets when it
+   *  is allowed on a vault that had no LLM key. */
   userId: string | null = null,
 ) => {
   const { data, preview, plaintext } = await buildSecretCreate(scope, input);
@@ -540,22 +533,58 @@ export const createSecret = async (
   return {
     ...secret,
     ...(preview === null ? {} : { preview }),
-    attachedAgents: await attachNewLlmKey(scope, secret, userId),
+    allowedOnVault: await allowNewLlmKey(scope, secret, userId),
   };
 };
 
 /**
  * Deletes a key. A vault (workspace) key is deleted softly: it leaves every
  * read at once and stays restorable until the daily job destroys it. An
- * organization key (deprecated) has no restore, so it goes at once.
+ * organization key (a shared service, where the build has them) has no
+ * restore, so it goes at once.
  */
-export const deleteSecret = async (scope: TenantScope, secretId: string) => {
+export const deleteSecret = async (
+  scope: TenantScope,
+  secretId: string,
+  /** Told how many waiting access requests the delete closed. Required: a caller that forgot it would audit 0. */
+  closed: ClosedRequests,
+) => {
   const where = { ...scopeOwnership(scope, secretId), deletedAt: null };
-  const { count } = scope.organizationId
-    ? await db.secret.deleteMany({ where })
-    : await db.secret.updateMany({ where, data: { deletedAt: new Date() } });
-
-  if (count === 0) throw new ServiceError("NOT_FOUND", "Secret not found");
+  const service = { table: "secret", id: secretId } as const;
+  const closedInside = await db.$transaction(async (tx) => {
+    let count = 0;
+    // The access requests that wait for it close with it, in this
+    // transaction: an organization's secret in every vault, a vault's in
+    // that vault. Before the row goes, while they still name it.
+    if (scope.organizationId) {
+      count = await expireServiceRequestsInTx(
+        tx,
+        { organizationId: scope.organizationId, vaultId: null },
+        service,
+      );
+    } else if (scope.workspaceId) {
+      const vault = await tx.workspace.findUnique({
+        where: { id: scope.workspaceId },
+        select: { organizationId: true },
+      });
+      if (vault) {
+        count = await expireServiceRequestsInTx(
+          tx,
+          { organizationId: vault.organizationId, vaultId: scope.workspaceId },
+          service,
+        );
+      }
+    }
+    const gone = scope.organizationId
+      ? await tx.secret.deleteMany({ where })
+      : await tx.secret.updateMany({ where, data: { deletedAt: new Date() } });
+    // Thrown inside, so a secret that is not there closes no request.
+    if (gone.count === 0) {
+      throw new ServiceError("NOT_FOUND", "Secret not found");
+    }
+    return count;
+  });
+  closed.count += closedInside;
 };
 
 /**
@@ -608,7 +637,7 @@ export const updateSecret = async (
     if (!scope.workspaceId) {
       throw new ServiceError(
         "BAD_REQUEST",
-        "1Password is only available for workspace-scoped secrets",
+        "1Password is only available for secrets in a vault",
       );
     }
     if (!input.opRef)
@@ -713,7 +742,7 @@ export const updateSecret = async (
     if (opts.ifVersion !== undefined && current !== opts.ifVersion) {
       throw new ServiceError(
         "CONFLICT",
-        `This item changed since you loaded it (now version ${current}). Reload and try again.`,
+        `This service changed since you loaded it (now version ${current}). Reload and try again.`,
       );
     }
     const after = await tx.secret.update({

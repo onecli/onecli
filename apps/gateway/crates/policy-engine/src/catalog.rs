@@ -253,7 +253,7 @@ pub(super) fn is_sole_tool(
 }
 
 /// Which of a tool-scoped app target's `tools` the request hits, in the
-/// target's listed order: the catalog tool a GRANT row's "needs approval" list
+/// target's listed order: the catalog tool a permission row's "needs approval" list
 /// names for this request, so the pending row can say which permission an
 /// "Always allow" click flips. The same fan-out as `app_target_matches`
 /// (hosts + mirrors, graphql discrimination, paths × methods); `None` for an
@@ -1090,7 +1090,7 @@ mod tests {
 
     // Gateway-side twin of `salesforce-path-scope.test.ts`. The TS catalog is
     // authored and this JSON is derived from it, but the GATEWAY is what
-    // enforces a grant — so the exclusion is pinned on both sides of the
+    // enforces a permission, so the exclusion is pinned on both sides of the
     // generated artifact, not just where it is written.
     #[test]
     fn salesforce_tools_never_reach_the_surfaces_the_catalog_excludes() {
@@ -1233,7 +1233,7 @@ mod tests {
                 }
             }
         }
-        // A create grant must not reach an existing record's path, or a
+        // A create permission must not reach an existing record's path, or a
         // `_HttpMethod` override could turn it into an update or a delete.
         for path in [
             "/services/data/v66.0/sobjects/Account/001000000000001",
@@ -1747,7 +1747,7 @@ mod tests {
                 path
             ));
         }
-        // A bookings grant does not open expense data.
+        // A bookings permission does not open expense data.
         assert!(!matches(
             "navan",
             &["list_bookings"],
@@ -1755,7 +1755,7 @@ mod tests {
             "GET",
             "/v1/expense/card-transactions"
         ));
-        // A GL-code grant covers both the collection and one code, and only
+        // A GL-code permission covers both the collection and one code, and only
         // its own methods: the exclusions endpoint is a separate tool.
         assert!(matches(
             "navan",
@@ -1826,8 +1826,8 @@ mod tests {
     }
 
     #[test]
-    fn stripe_read_only_grant_never_authorizes_a_write() {
-        // A read-scoped grant must not match a mutating request: read_all is
+    fn stripe_read_only_permission_never_authorizes_a_write() {
+        // A read-scoped permission must not match a mutating request: read_all is
         // GET-only, so the money-moving calls fall through to the rest of the
         // compiled stack and are never admitted by the read allow.
         for (method, path) in [
@@ -1838,7 +1838,7 @@ mod tests {
         ] {
             assert!(
                 !matches("stripe", &["read_all"], "api.stripe.com", method, path),
-                "a read-only grant must NOT authorize {method} {path}"
+                "a read-only permission must NOT authorize {method} {path}"
             );
         }
         assert!(matches(

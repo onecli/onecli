@@ -17,7 +17,7 @@ export const ButtonBlock = () => (
     <StateCell state="default">
       <Button variant="brand">
         <Plus />
-        Add item
+        Add service
       </Button>
       <Button variant="outline">Manage access</Button>
       <Button variant="ghost">Back</Button>
@@ -25,7 +25,7 @@ export const ButtonBlock = () => (
     <StateCell state="hover">
       <Button variant="brand" className={FORCED.hoverBrand}>
         <Plus />
-        Add item
+        Add service
       </Button>
       <Button variant="outline" className={FORCED.hoverAccent}>
         Manage access
@@ -37,7 +37,7 @@ export const ButtonBlock = () => (
     <StateCell state="focus">
       <Button variant="brand" className={FORCED.focus}>
         <Plus />
-        Add item
+        Add service
       </Button>
       <Button variant="outline" className={FORCED.focus}>
         Manage access
@@ -46,7 +46,7 @@ export const ButtonBlock = () => (
     <StateCell state="disabled">
       <Button variant="brand" disabled>
         <Plus />
-        Add item
+        Add service
       </Button>
       <Button variant="outline" disabled>
         Manage access

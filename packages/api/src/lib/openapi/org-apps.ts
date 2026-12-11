@@ -1,3 +1,4 @@
+import { noRequestsClosedYet } from "../../services/access-request-expiry";
 import { z } from "@hono/zod-openapi";
 import type { OpenAPIHono } from "@hono/zod-openapi";
 import type { ApiEnv } from "../../types";
@@ -15,7 +16,7 @@ import {
 import type { AppConfigState } from "../../services/app-config-service";
 import {
   AUDIT_ACTIONS,
-  AUDIT_SERVICES,
+  AUDIT_RESOURCES,
   AUDIT_SOURCE,
   withAudit,
 } from "../../services/audit-service";
@@ -72,7 +73,7 @@ export const orgAppSchema = z
     dependents: z
       .object({
         orgConnections: z.number().int(),
-        workspaceConnections: z.number().int(),
+        vaultConnections: z.number().int(),
       })
       .openapi({
         description:
@@ -247,7 +248,7 @@ const readOrgApp = async (
     hasClientSecret: config?.hasCredentials ?? false,
     dependents: {
       orgConnections: dependents.orgConnections,
-      workspaceConnections: dependents.workspaceConnections,
+      vaultConnections: dependents.workspaceConnections,
     },
   };
 };
@@ -368,6 +369,7 @@ export const registerOrgAppRoutes = (app: OpenAPIHono<ApiEnv>) => {
     if (unknown.length > 0) {
       throw new ServiceError("UNPROCESSABLE", "This app has no such field.");
     }
+    const closed = noRequestsClosedYet();
     await withAudit(
       () =>
         upsertAppConfig(
@@ -375,13 +377,14 @@ export const registerOrgAppRoutes = (app: OpenAPIHono<ApiEnv>) => {
           provider,
           body.fields,
           fields,
+          closed,
         ),
       (saved) => ({
         organizationId: auth.organizationId,
         userId: auth.userId,
         userEmail: auth.userEmail,
         action: AUDIT_ACTIONS.UPDATE,
-        service: AUDIT_SERVICES.APP_CONFIG,
+        resource: AUDIT_RESOURCES.APP_CONFIG,
         source: AUDIT_SOURCE.API,
         // Ids and names only: which fields were sent, never what they held.
         metadata: {
@@ -389,6 +392,7 @@ export const registerOrgAppRoutes = (app: OpenAPIHono<ApiEnv>) => {
           scope: "organization",
           appConfigId: saved.id,
           fields: Object.keys(body.fields).sort(),
+          closedRequests: closed.count,
         },
       }),
     );
@@ -400,16 +404,26 @@ export const registerOrgAppRoutes = (app: OpenAPIHono<ApiEnv>) => {
     const { provider } = c.req.valid("param");
     // No check that the app still takes settings: what was saved can
     // always be removed. Nothing saved is the service's own not found.
+    const closed = noRequestsClosedYet();
     await withAudit(
-      () => deleteAppConfig({ organizationId: auth.organizationId }, provider),
+      () =>
+        deleteAppConfig(
+          { organizationId: auth.organizationId },
+          provider,
+          closed,
+        ),
       () => ({
         organizationId: auth.organizationId,
         userId: auth.userId,
         userEmail: auth.userEmail,
         action: AUDIT_ACTIONS.DELETE,
-        service: AUDIT_SERVICES.APP_CONFIG,
+        resource: AUDIT_RESOURCES.APP_CONFIG,
         source: AUDIT_SOURCE.API,
-        metadata: { provider, scope: "organization" },
+        metadata: {
+          provider,
+          scope: "organization",
+          closedRequests: closed.count,
+        },
       }),
     );
     return c.body(null, 204);

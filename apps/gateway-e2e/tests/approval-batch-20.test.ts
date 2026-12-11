@@ -1,8 +1,4 @@
 import { describe, expect } from "vitest";
-import {
-  groupApprovals,
-  orderGroupRows,
-} from "@onecli/api/lib/approval-groups";
 
 import {
   decideApproval,
@@ -45,9 +41,9 @@ const WORLD = {
       name: "sf updates need approval",
       action: "allow" as const,
       requireApproval: true,
-      source: "grant" as const,
+      source: "permission" as const,
       priority: 1,
-      identities: ["agent"] as const,
+      identities: ["vault"] as const,
       targets: [
         {
           kind: "connection" as const,
@@ -74,7 +70,7 @@ describe("a tagged batch of 20 (wire-level)", () => {
             {
               method: "PATCH",
               url: `http://${HOST}/services/data/v59.0/sobjects/Contact/${ID(n)}`,
-              token: cx.ids.agentToken,
+              token: cx.ids.sessionToken,
               headers: {
                 "content-type": "application/json",
                 "x-onecli-batch": "title-after",
@@ -114,16 +110,11 @@ describe("a tagged batch of 20 (wire-level)", () => {
       // The batch headers never reach the upstream: stripped at the gateway
       // (no egress here; the strip list is unit-tested).
 
-      // Sent 20 → 1; the card lists them 01 → 20 (the order every surface
-      // shows, from the records the gateway put on the wire).
-      const [group] = groupApprovals(pending);
-      if (!group) throw new Error("expected one card for the batch");
-      expect(group.approvals).toHaveLength(20);
-      expect(
-        orderGroupRows(group, group.approvals).map(
-          (a) => a.summary?.subject?.record,
-        ),
-      ).toEqual(Array.from({ length: 20 }, (_, i) => ID(i + 1)));
+      // Sent 20 → 1. The gateway put a record on each, and every one of the
+      // 20 is there once: what a card needs to list them 01 → 20.
+      expect(pending.map((a) => a.summary?.subject?.record).sort()).toEqual(
+        Array.from({ length: 20 }, (_, i) => ID(i + 1)),
+      );
 
       for (const a of pending) {
         await decideApproval(gw, cx.ids.apiKey, a.id, "deny");

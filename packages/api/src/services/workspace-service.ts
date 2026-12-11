@@ -7,11 +7,11 @@ import {
   randomSlugTail,
 } from "./organization-service";
 import { visibleWorkspacesWhere } from "./authorization-service";
-import { vaultsManagedBy } from "../providers/access-check";
 import { flushGatewayCache } from "../lib/gateway-invalidate";
 import { createVaultInTx } from "./access-profile-service";
 import { dropPrincipalFromPolicyInTx } from "./policy-service";
 import type { OrgRole } from "../providers";
+import { turnOffKeysInTx } from "./agent-session-end";
 
 /**
  * Delete all child resources of a workspace inside an existing transaction.
@@ -41,7 +41,7 @@ export const deleteWorkspaceContent = async (
       })
     : [];
   await tx.requestLog.deleteMany({ where: { workspaceId } });
-  await tx.agent.deleteMany({ where: { workspaceId } });
+  await tx.agentSession.deleteMany({ where: { vaultId: workspaceId } });
   await tx.appConnection.deleteMany({ where: { workspaceId } });
   await tx.secret.deleteMany({ where: { workspaceId } });
   await tx.appConfig.deleteMany({ where: { workspaceId } });
@@ -50,11 +50,10 @@ export const deleteWorkspaceContent = async (
   await tx.auditLog.deleteMany({ where: { workspaceId } });
   // An old key tied to this workspace is turned off,
   // not deleted: its row stays for the audit trail. It could reach only
-  // this workspace, so it has nothing left to reach.
-  await tx.managingKey.updateMany({
-    where: { legacyWorkspaceId: workspaceId, revokedAt: null },
-    data: { revokedAt: new Date() },
-  });
+  // this workspace, so it has nothing left to reach. Through the one
+  // write that turns a key off: the sessions it started were on this
+  // vault and went with it above, and any other ends here.
+  await turnOffKeysInTx(tx, { legacyWorkspaceId: workspaceId }, new Date());
   // The vault's access profile goes with it. Deleting the vault would only
   // drop the link and leave the profile behind; deleting the profile takes
   // the link, its agent rows and its rule identities.
@@ -63,199 +62,6 @@ export const deleteWorkspaceContent = async (
   });
   await tx.workspace.delete({ where: { id: workspaceId } });
   return organizationIds;
-};
-
-export interface WorkspaceOwner {
-  name: string | null;
-  email: string | null;
-  isCurrentUser: boolean;
-}
-
-export interface WorkspaceListItem {
-  id: string;
-  name: string | null;
-  slug: string | null;
-  createdAt: Date;
-  agentCount: number;
-  resourceCount: number;
-  owner: WorkspaceOwner | null;
-  /**
-   * Whether the current user may manage the workspace (rename / delete / share),
-   * as the access check answers it. Drives whether the card shows management
-   * controls; the API enforces it independently.
-   */
-  canManage: boolean;
-}
-
-/**
- * Index `groupBy({ by: ["organizationId"] })` rows into an orgId→count map.
- * The null-org group can't occur here (we always filter on a concrete set of
- * org ids), but is dropped defensively so the map key stays a plain string.
- */
-const countsByOrg = (
-  groups: { organizationId: string | null; _count: { _all: number } }[],
-): Map<string, number> =>
-  new Map(
-    groups.flatMap((g) =>
-      g.organizationId ? [[g.organizationId, g._count._all] as const] : [],
-    ),
-  );
-
-/**
- * Total resources a workspace can actually use: its own workspace-scoped secrets
- * and connected app connections, plus the organization-scoped ("global") ones
- * every workspace in the org inherits. Inherited counts are passed in as per-org
- * maps so a single org-level aggregation applies to all of an org's workspaces.
- */
-export const sumWorkspaceResources = (
-  workspace: {
-    organizationId: string;
-    secretCount: number;
-    connectionCount: number;
-  },
-  orgSecretCounts: ReadonlyMap<string, number>,
-  orgConnectionCounts: ReadonlyMap<string, number>,
-): number =>
-  workspace.secretCount +
-  workspace.connectionCount +
-  (orgSecretCounts.get(workspace.organizationId) ?? 0) +
-  (orgConnectionCounts.get(workspace.organizationId) ?? 0);
-
-/**
- * Resolve a workspace's owner (its creator) for display. Prefers the live
- * `createdByUser` relation for name/email, falling back to the denormalized
- * `createdByUserEmail` if the creator's user row is gone. Returns `null` for
- * legacy workspaces with no recorded creator, so callers can omit the indicator.
- */
-export const resolveWorkspaceOwner = (
-  workspace: {
-    createdByUserId: string | null;
-    createdByUserEmail: string | null;
-    createdByUser: { name: string | null; email: string | null } | null;
-  },
-  currentUserId: string,
-): WorkspaceOwner | null => {
-  if (!workspace.createdByUserId) return null;
-  return {
-    name: workspace.createdByUser?.name ?? null,
-    email:
-      workspace.createdByUser?.email ?? workspace.createdByUserEmail ?? null,
-    isCurrentUser: workspace.createdByUserId === currentUserId,
-  };
-};
-
-/**
- * List the user's workspaces with a count of agents and of usable resources.
- * "Resources" folds workspace-scoped secrets + connected app connections together
- * with the organization-scoped (global) ones the workspace inherits, so the card
- * reflects what the workspace can actually access — not just what was created
- * directly on it. Scope rules mirror services/counts-service.ts (the source of
- * truth): workspace + organization scope, connected connections, all secret
- * types.
- */
-export const listWorkspaces = async (
-  userId: string,
-  organizationId?: string,
-  role?: OrgRole | null,
-): Promise<WorkspaceListItem[]> => {
-  let orgIds: string[];
-
-  if (organizationId) {
-    orgIds = [organizationId];
-  } else {
-    const memberships = await db.organizationMember.findMany({
-      where: { userId, ...activeMembershipWhere },
-      select: { organizationId: true },
-    });
-    if (memberships.length === 0) return [];
-    orgIds = memberships.map((m) => m.organizationId);
-  }
-
-  const where: Prisma.WorkspaceWhereInput =
-    organizationId !== undefined
-      ? visibleWorkspacesWhere(userId, organizationId, role ?? null)
-      : // Defensive multi-org fallback (the sole caller passes a defined org).
-        // With no standing given, each organization is asked at the lowest
-        // one, so the fallback never shows more than a plain member sees.
-        {
-          OR: orgIds.map((id) => visibleWorkspacesWhere(userId, id, "member")),
-        };
-
-  // Org-scoped secrets/connections are shared by every workspace in the org, so
-  // aggregate them once per org rather than per workspace — three queries total,
-  // no N+1, regardless of how many workspaces or orgs are involved.
-  const [workspaces, orgSecretGroups, orgConnectionGroups] = await Promise.all([
-    db.workspace.findMany({
-      where,
-      select: {
-        id: true,
-        name: true,
-        slug: true,
-        createdAt: true,
-        organizationId: true,
-        createdByUserId: true,
-        createdByUserEmail: true,
-        createdByUser: { select: { name: true, email: true } },
-        _count: {
-          select: {
-            agents: true,
-            secrets: true,
-            appConnections: { where: { status: "connected" } },
-          },
-        },
-      },
-      orderBy: { createdAt: "asc" },
-    }),
-    db.secret.groupBy({
-      by: ["organizationId"],
-      where: {
-        deletedAt: null,
-        organizationId: { in: orgIds },
-        scope: "organization",
-      },
-      _count: { _all: true },
-    }),
-    db.appConnection.groupBy({
-      by: ["organizationId"],
-      where: {
-        deletedAt: null,
-        organizationId: { in: orgIds },
-        scope: "organization",
-        status: "connected",
-      },
-      _count: { _all: true },
-    }),
-  ]);
-
-  const orgSecretCounts = countsByOrg(orgSecretGroups);
-  const orgConnectionCounts = countsByOrg(orgConnectionGroups);
-
-  // Which of these the viewer may manage: the access check's answer, in one
-  // read for the whole list (matches `canManageWorkspace` on the API).
-  const managed = await vaultsManagedBy(
-    userId,
-    role ?? null,
-    workspaces.map((p) => p.id),
-  );
-
-  return workspaces.map((p) => ({
-    id: p.id,
-    name: p.name,
-    slug: p.slug,
-    createdAt: p.createdAt,
-    agentCount: p._count.agents,
-    resourceCount: sumWorkspaceResources(
-      {
-        organizationId: p.organizationId,
-        secretCount: p._count.secrets,
-        connectionCount: p._count.appConnections,
-      },
-      orgSecretCounts,
-      orgConnectionCounts,
-    ),
-    owner: resolveWorkspaceOwner(p, userId),
-    canManage: managed.has(p.id),
-  }));
 };
 
 export interface UserOrgWithWorkspaces {
@@ -303,18 +109,16 @@ const validateWorkspaceName = (raw: string): string => {
   const trimmed = raw.trim();
   if (trimmed.length < MIN_WORKSPACE_NAME_LEN) {
     throw new Error(
-      `Workspace name must be at least ${MIN_WORKSPACE_NAME_LEN} characters`,
+      `Vault name must be at least ${MIN_WORKSPACE_NAME_LEN} characters`,
     );
   }
   if (trimmed.length > MAX_WORKSPACE_NAME_LEN) {
     throw new Error(
-      `Workspace name must be at most ${MAX_WORKSPACE_NAME_LEN} characters`,
+      `Vault name must be at most ${MAX_WORKSPACE_NAME_LEN} characters`,
     );
   }
   if (!/[a-z0-9]/i.test(trimmed)) {
-    throw new Error(
-      "Workspace name must contain at least one letter or number",
-    );
+    throw new Error("Vault name must contain at least one letter or number");
   }
   return trimmed;
 };
@@ -356,7 +160,7 @@ const writeWithFreeSlug = async <T>(
   self: { id: string; slug: string | null } | null,
   write: (slug: string) => Promise<T>,
 ): Promise<T> => {
-  const base = slugify(name) || "workspace";
+  const base = slugify(name) || "vault";
 
   let slug = base;
   if (self?.slug && (self.slug === base || isTailedSlug(self.slug, base))) {
@@ -384,7 +188,7 @@ const writeWithFreeSlug = async <T>(
     if (!isSlugTaken(err)) throw err;
     throw new ServiceError(
       "CONFLICT",
-      "Could not give this workspace a free slug. Try again.",
+      "Could not give this vault a free slug. Try again.",
     );
   }
 };
@@ -397,7 +201,7 @@ export const createWorkspace = async (
 ) => {
   const name = validateWorkspaceName(rawName);
 
-  const baseSlug = slugify(name) || "workspace";
+  const baseSlug = slugify(name) || "vault";
   const slug = `${baseSlug}-${randomSlugTail()}`;
 
   // One transaction: the build's "vault was made" step lands with the vault.
@@ -457,7 +261,7 @@ const API_WORKSPACE_SELECT = {
   name: true,
   slug: true,
   createdAt: true,
-} as const;
+} as const satisfies Prisma.WorkspaceSelect;
 
 export const getWorkspaceById = async (
   userId: string,
@@ -472,7 +276,7 @@ export const getWorkspaceById = async (
     },
     select: API_WORKSPACE_SELECT,
   });
-  if (!workspace) throw new ServiceError("NOT_FOUND", "Workspace not found");
+  if (!workspace) throw new ServiceError("NOT_FOUND", "Vault not found");
   return workspace;
 };
 
@@ -548,13 +352,6 @@ export const createOrgWorkspace = async (
   };
 };
 
-/**
- * A personal vault keeps its name and is never deleted by hand: it goes
- * only when its person leaves the organization. The words a refusal says.
- */
-export const PERSONAL_VAULT_FIXED =
-  "A personal vault cannot be renamed or deleted.";
-
 export const updateOrgWorkspace = async (
   organizationId: string,
   targetId: string,
@@ -562,12 +359,9 @@ export const updateOrgWorkspace = async (
 ) => {
   const workspace = await db.workspace.findFirst({
     where: { id: targetId, organizationId },
-    select: { id: true, slug: true, personalUserId: true },
+    select: { id: true, slug: true },
   });
-  if (!workspace) throw new ServiceError("NOT_FOUND", "Workspace not found");
-  if (workspace.personalUserId !== null) {
-    throw new ServiceError("FORBIDDEN", PERSONAL_VAULT_FIXED);
-  }
+  if (!workspace) throw new ServiceError("NOT_FOUND", "Vault not found");
 
   if (input.name === undefined) {
     return db.workspace.update({
@@ -587,25 +381,26 @@ export const updateOrgWorkspace = async (
   );
 };
 
+/** Why an organization's last vault is not deleted, as a client reads it. */
+export const LAST_VAULT_ISSUE = "last_vault";
+export const LAST_VAULT_MESSAGE =
+  "This is the organization's last vault, so it cannot be deleted.";
+
 export const deleteOrgWorkspace = async (
   organizationId: string,
   targetId: string,
 ) => {
   const workspace = await db.workspace.findFirst({
     where: { id: targetId, organizationId },
-    select: { id: true, personalUserId: true },
+    select: { id: true },
   });
-  if (!workspace) throw new ServiceError("NOT_FOUND", "Workspace not found");
-  if (workspace.personalUserId !== null) {
-    throw new ServiceError("FORBIDDEN", PERSONAL_VAULT_FIXED);
-  }
+  if (!workspace) throw new ServiceError("NOT_FOUND", "Vault not found");
 
   const count = await db.workspace.count({ where: { organizationId } });
   if (count <= 1) {
-    throw new ServiceError(
-      "BAD_REQUEST",
-      "Cannot delete the only workspace in the organization",
-    );
+    throw new ServiceError("CONFLICT", LAST_VAULT_MESSAGE, [
+      { field: "id", issue: LAST_VAULT_ISSUE, message: LAST_VAULT_MESSAGE },
+    ]);
   }
 
   await deleteWorkspaceAndFlushCache(targetId);

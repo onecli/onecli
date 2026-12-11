@@ -67,6 +67,11 @@ pnpm --filter @onecli/gateway-e2e test:e2e
 
 Teardown: `docker rm -f gwe2e-db gwe2e-redis`.
 
+On a Linux box with a host firewall (for example `ufw` with incoming traffic
+denied), the Postgres scenes time out: their `psql` runs in a container and
+reaches the gateway on the host through Docker's bridge. Let that bridge in
+first: `sudo ufw allow in on docker0`.
+
 ### Real approval expiration
 
 The normal approval suite covers explicit review decisions. To also exercise the
@@ -92,8 +97,8 @@ can mutate the source of truth. Each test clones it with `CREATE DATABASE … TE
 
 **Per-test unique ids** isolate Redis, which per-test databases do _not_. Redis is a single
 shared instance and is never flushed between tests. The gateway keys its connect cache as
-`connect:{org}:{workspace}:{token}:{host}` with a 60-second TTL, and its rate-limit counters as
-`rate:{org}:{workspace}:{rule}:{token}:{window}` — so distinct org/workspace/agent ids are the
+`connect:v11:{org}:{vault}:{session}:{host}` with a 60-second TTL, and its rate-limit counters as
+`rate:{org}:{vault}:{rule}:{window}`, so distinct org/vault/session ids are the
 only thing separating one test's cached state from another's. Every id derives from a
 per-test nonce, and the fixture builder deliberately exposes no way to pin one. A fresh nonce
 per run also means a re-run never inherits its own still-live cache entries.
@@ -104,24 +109,24 @@ Every test asserts externally observable behavior only — a status line, a head
 body, or what the stub upstream actually received. That is what lets the suite survive having
 every file underneath it moved.
 
-Two properties are worth calling out because nothing else in the repo guards them, and both
-fail **open** — a regression in either is silent, and every other test stays green:
+Three properties are worth calling out because nothing else in the repo guards them, and all
+fail **open**: a regression in any of them is silent, and every other test stays green:
 
 - **`has_injections`** (`apps/gateway/crates/proxy/src/forward.rs`) feeds the deny-by-default carve. If it goes
   false, every Default-Rule Block stops enforcing. Pinned by the pair in `policy.test.ts` — same
-  org default rule, granted credential present vs absent.
-- **Grant-driven injection** (attach-model step 7): nothing from the org/workspace tiers injects
-  without a published allow rule naming the agent (the legacy `agents.secret_mode` column is
-  dropped outright). Pinned by `grants.test.ts`. The silent-vacuity trap inverted with step 7:
-  a world that seeds credentials but forgets `grantAll` (or granting rules) makes every
-  injection assertion pass against a gateway that injects nothing at all — say `grantAll`.
+  org default rule, permitted credential present vs absent.
+- **A session's services**: a service is injected only when the vault's rules pick it AND
+  the agent session lists it. Pinned by `session-services.test.ts`. The silent-vacuity trap:
+  a world that seeds credentials but forgets `permitAll` (or rules that permit), or sets
+  `lists: "none"`, makes every injection assertion pass against a gateway that injects
+  nothing at all. Say `permitAll`, and leave `lists` at its default (everything seeded).
 - **`needs_body_buffer`** (`apps/gateway/crates/policy-engine/src/enforce.rs`) feeds body buffering. If the body
   is not buffered, a `body contains` block rule sees `None` and never matches. Pinned by the
   pair in `policy.test.ts` — same rule, body with and without the value.
 
 The Rust corpus tests already pin the _evaluator's_ semantics against a `PolicyRequest`. What
 they cannot see is whether the gateway populates that request correctly, which is precisely
-what these two pairs assert.
+what these pairs assert.
 
 Known gaps, all deliberate:
 
@@ -191,6 +196,15 @@ and — in `shutdown.test.ts` only — the `shutdown started` and `drain complet
 messages, which pin that a signal starts a real drain rather than the process
 merely dying. It runs the child with `LOG_FORMAT=json` for exactly this reason.
 
-That is the whole interface. Renaming any of these messages, dropping the `addr`
-field, or changing the `edition` value will break the suite in a way that looks
-nothing like the cause — so if you touch those log lines, run this suite.
+Scenes read more of the log, to prove what the wire cannot show: why the
+gateway refused or closed something (`connect refused: not a session's token`
+and its `family` field, `WebSocket closed: its session stopped`,
+`tunnel closed: its session stopped`, a session's `"kind":"stopped"`, the
+`auth_method` a key is logged with), and that a secret never reaches a log
+line. They read it through `waitForLog(` and `logs()`: search the suite for
+those two to find every message a scene names.
+
+Renaming any of these messages or fields, dropping the `addr` field, or
+changing the `edition` value will break the suite in a way that looks nothing
+like the cause. If you touch a log line, search the suite for its words and run
+it.

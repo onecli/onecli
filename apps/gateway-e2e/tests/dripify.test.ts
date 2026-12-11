@@ -17,7 +17,7 @@ describe("dripify", () => {
     "injects the key as X-Api-Key on the API and the MCP server only",
     async (cx) => {
       await cx.seed({
-        grantAll: true,
+        permitAll: true,
         appConnections: [
           {
             provider: "dripify",
@@ -43,7 +43,7 @@ describe("dripify", () => {
           (
             await throughProxy(gw.origin, {
               url,
-              token: cx.ids.agentToken,
+              token: cx.ids.sessionToken,
               timeoutMs: 30_000,
             })
           ).status;
@@ -83,7 +83,7 @@ describe("dripify", () => {
     "an mcp_access rule decides the MCP path, a whole-app rule both hosts",
     async (cx) => {
       await cx.seed({
-        grantAll: true,
+        permitAll: true,
         appConnections: [{ provider: "dripify" }],
         rules: [
           {
@@ -112,7 +112,7 @@ describe("dripify", () => {
       ) => {
         const res = await throughProxy(gw.origin, {
           url,
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           method,
         });
         expect(res.status, `${method} ${url}`).toBe(403);

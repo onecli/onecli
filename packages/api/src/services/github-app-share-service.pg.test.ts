@@ -292,52 +292,7 @@ describe.skipIf(!PROOF_URL)(
       });
     });
 
-    it("sharing moves the connection up to the org: same id, key and repos, no copy", async () => {
-      const original = await seedOriginal({ workspaceId: WS_A }, "111", "acme");
-      const shared = await share.shareInstallationWithOrganization({
-        caller: caller({ workspaceId: WS_B }),
-        sourceConnectionId: original.id,
-      });
-      expect(shared.id).toBe(original.id);
-      const { row, creds } = await credsOf(original.id);
-      expect(row).toMatchObject({
-        scope: "organization",
-        organizationId: ORG,
-        workspaceId: null,
-        sourceConnectionId: null,
-      });
-      expect(creds.private_key).toBe(privateKey);
-      expect(
-        await db.appConnection.count({
-          where: {
-            provider: "github-app",
-            OR: [
-              { organizationId: ORG },
-              { workspaceId: { in: [WS_A, WS_B] } },
-            ],
-          },
-        }),
-      ).toBe(1);
-      // Now every workspace inherits it: nothing left to share.
-      const forB = await share.listSharedInstallations(
-        caller({ workspaceId: WS_B }),
-      );
-      expect(forB[0]).toMatchObject({
-        connectedHere: 1,
-      });
-    });
-
-    it("an installation already at the org level can't be shared again", async () => {
-      const atOrg = await seedOriginal({ organizationId: ORG }, "222", "corp");
-      await expect(
-        share.shareInstallationWithOrganization({
-          caller: caller({ workspaceId: WS_B }),
-          sourceConnectionId: atOrg.id,
-        }),
-      ).rejects.toMatchObject({ code: "CONFLICT" });
-    });
-
-    it("never offers or shares another tenant's installation", async () => {
+    it("never offers another tenant's installation", async () => {
       const foreign = await seedOriginal(
         { workspaceId: WS_OTHER },
         "999",
@@ -346,31 +301,14 @@ describe.skipIf(!PROOF_URL)(
       expect(
         await share.listSharedInstallations(caller({ workspaceId: WS_B })),
       ).toEqual([]);
-      await expect(
-        share.shareInstallationWithOrganization({
-          caller: caller({ workspaceId: WS_B }),
-          sourceConnectionId: foreign.id,
-        }),
-      ).rejects.toMatchObject({
-        code: "NOT_FOUND",
-        // The share fence itself refuses (promote's own fence is a second
-        // line, with its own message).
-        message: "Installation not found",
-      });
       expect((await credsOf(foreign.id)).row.scope).toBe("workspace");
     });
 
-    it("a member can't list or share any installation", async () => {
+    it("a member can't list any installation", async () => {
       const inA = await seedOriginal({ workspaceId: WS_A }, "1", "in-a");
       role.admin = false;
       await expect(
         share.listSharedInstallations(caller({ workspaceId: WS_A })),
-      ).rejects.toMatchObject({ code: "FORBIDDEN" });
-      await expect(
-        share.shareInstallationWithOrganization({
-          caller: caller({ workspaceId: WS_A }),
-          sourceConnectionId: inA.id,
-        }),
       ).rejects.toMatchObject({ code: "FORBIDDEN" });
       expect((await credsOf(inA.id)).row.scope).toBe("workspace");
     });
@@ -392,7 +330,12 @@ describe.skipIf(!PROOF_URL)(
         ["acme/web"],
       );
 
-      await conns.deleteConnection({ workspaceId: WS_A }, original.id);
+      await conns.deleteConnection(
+        { workspaceId: WS_A },
+        original.id,
+        undefined,
+        { count: 0 },
+      );
 
       // A vault connection is deleted softly: gone from every read, kept
       // for a restore.
@@ -422,7 +365,9 @@ describe.skipIf(!PROOF_URL)(
         "111",
         "acme",
       );
-      await conns.deleteConnection({ workspaceId: WS_B }, inB.id);
+      await conns.deleteConnection({ workspaceId: WS_B }, inB.id, undefined, {
+        count: 0,
+      });
       expect(await db.appConnection.count({ where: { id: original.id } })).toBe(
         1,
       );
@@ -431,7 +376,12 @@ describe.skipIf(!PROOF_URL)(
     it("deleting the org-level connection removes only it", async () => {
       const atOrg = await seedOriginal({ organizationId: ORG }, "222", "corp");
       const inA = await seedOriginal({ workspaceId: WS_A }, "111", "acme");
-      await conns.deleteConnection({ organizationId: ORG }, atOrg.id);
+      await conns.deleteConnection(
+        { organizationId: ORG },
+        atOrg.id,
+        undefined,
+        { count: 0 },
+      );
       expect(await db.appConnection.count({ where: { id: atOrg.id } })).toBe(0);
       expect(await db.appConnection.count({ where: { id: inA.id } })).toBe(1);
     });
@@ -597,40 +547,6 @@ describe.skipIf(!PROOF_URL)(
         conns.promoteConnectionToOrganization(WS_A, ORG, inA.id),
       ).rejects.toMatchObject({ code: "CONFLICT" });
       expect((await credsOf(inA.id)).row.scope).toBe("workspace");
-    });
-
-    it("serializes two original shares of the same installation so only one is promoted", async () => {
-      const first = await seedOriginal({ workspaceId: WS_A }, "111", "acme");
-      const second = await seedOriginal({ workspaceId: WS_B }, "111", "acme");
-      mockGitHub();
-      const results = await Promise.allSettled(
-        [first, second].map((source) =>
-          share.shareInstallationWithOrganization({
-            caller: caller({ organizationId: ORG }),
-            sourceConnectionId: source.id,
-          }),
-        ),
-      );
-      expect(
-        results.filter((result) => result.status === "fulfilled"),
-      ).toHaveLength(1);
-      expect(
-        results.filter((result) => result.status === "rejected"),
-      ).toHaveLength(1);
-      expect(
-        await db.appConnection.count({
-          where: {
-            scope: "organization",
-            organizationId: ORG,
-            provider: "github-app",
-          },
-        }),
-      ).toBe(1);
-      expect(
-        await db.appConnection.count({
-          where: { id: { in: [first.id, second.id] } },
-        }),
-      ).toBe(2);
     });
 
     it("promote refuses a legacy copy", async () => {

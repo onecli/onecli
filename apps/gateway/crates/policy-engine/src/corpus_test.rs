@@ -49,7 +49,7 @@ struct CorpusRule {
     #[serde(default)]
     name: String,
     // The rule's origin. Only `permission` changes how the engine reads a
-    // rule (the item layer); absent = custom.
+    // rule (the service layer); absent = custom.
     #[serde(default)]
     source: Option<String>,
     identities: Vec<CorpusIdentity>,
@@ -74,7 +74,7 @@ enum CorpusIdentity {
     Profile {
         id: String,
     },
-    /// A row naming one agent, or no principal. Never matches.
+    /// A row with no principal. Never matches.
     Unresolved,
 }
 
@@ -198,11 +198,11 @@ struct CorpusRequest {
     // `Connection` target never matches).
     #[serde(default)]
     winning_connection_id: Option<String>,
-    // The agent's vault profile. Optional so earlier cases parse.
+    // The session's vault profile. Optional so earlier cases parse.
     #[serde(default)]
     profile_id: Option<String>,
     // The secrets this request carries. Optional so earlier cases parse
-    // (absent = none, so no item permission on a secret matches).
+    // (absent = none, so no service permission on a secret matches).
     #[serde(default)]
     injected_secret_ids: Vec<String>,
     body: Option<String>,
@@ -286,87 +286,6 @@ fn corpus_engine_matches_expected() {
     }
 }
 
-// The vault move's decided cases: the API's move test decides a
-// fixed set of requests for every agent before and after the move, writes each
-// distinct one to this file, and fails when the file no longer holds what it
-// decides (`packages/api/src/testing/vault-move-cases.ts`). Running the same
-// bytes here keeps the two evaluators agreeing on the move's own cases.
-const MOVE_CASES: &str = include_str!(
-    "../../../../../packages/api/src/services/policy-translation/corpus/vault-move-cases.json"
-);
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct MoveCases {
-    rule_sets: Vec<Vec<CorpusRule>>,
-    cases: Vec<MoveCase>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct MoveCase {
-    name: String,
-    rule_set: usize,
-    request: CorpusRequest,
-    expected: Decision,
-}
-
-#[test]
-fn move_cases_engine_matches_expected() {
-    let file: MoveCases = serde_json::from_str(MOVE_CASES).expect("parse vault-move-cases.json");
-    assert_eq!(file.cases.len(), 374, "move case count changed");
-    let rule_sets: Vec<Vec<NewRule>> = file
-        .rule_sets
-        .into_iter()
-        .map(|set| set.into_iter().map(CorpusRule::into_new_rule).collect())
-        .collect();
-
-    // Every disagreement is collected, so one run names them all.
-    let mut disagreements: Vec<String> = Vec::new();
-    for case in file.cases {
-        let rules = rule_sets
-            .get(case.rule_set)
-            .unwrap_or_else(|| panic!("no rule set {} for: {}", case.rule_set, case.name));
-        let request = PolicyRequest {
-            host: case.request.host,
-            path: case.request.path,
-            method: case.request.method,
-            user_ids: case.request.user_ids,
-            group_ids: case.request.group_ids,
-            has_injections: case.request.has_injections,
-            is_llm_host: case.request.is_llm_host,
-            winning_connection_id: case.request.winning_connection_id,
-            profile_id: case.request.profile_id,
-            injected_secret_ids: case.request.injected_secret_ids.clone(),
-        };
-        let engine = evaluate_new(rules, &request, ConditionBody::None);
-        // The live path reads the outcome, not the collapsed decision: a
-        // default's block and nothing else is a deny-default there.
-        let by_default = matches!(
-            evaluate_outcome(rules, &request, ConditionBody::None),
-            Outcome::DenyDefault(_)
-        );
-        if engine != case.expected || by_default != case.expected.by_default {
-            disagreements.push(format!(
-                "{} | {} {} {} profile {:?} | gateway {:?} | api {:?}",
-                case.name,
-                request.method,
-                request.host,
-                request.path,
-                request.profile_id,
-                engine,
-                case.expected
-            ));
-        }
-    }
-    assert!(
-        disagreements.is_empty(),
-        "{} move cases decide differently here:\n{}",
-        disagreements.len(),
-        disagreements.join("\n")
-    );
-}
-
 /// A managed (injected) POST request at `path` — the shared input for the
 /// default-law tests below (the deny-default carve keys on injected + non-LLM).
 fn floor_req(path: &str, injected: bool, llm: bool) -> PolicyRequest {
@@ -424,7 +343,7 @@ fn directory_identity_rule_matches_via_principal_set() {
     let org = vec![
         v2_row(
             serde_json::json!([
-                { "agentId": null, "userId": null, "groupId": "g1" }
+                { "userId": null, "groupId": "g1" }
             ]),
             false,
         ),

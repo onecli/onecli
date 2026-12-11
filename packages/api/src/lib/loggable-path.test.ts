@@ -13,8 +13,8 @@ describe("loggablePath", () => {
     );
   });
   it("leaves every other path alone", () => {
-    expect(loggablePath("/v1/agents/a1/webhooks")).toBe(
-      "/v1/agents/a1/webhooks",
+    expect(loggablePath("/v2/vaults/v1/services")).toBe(
+      "/v2/vaults/v1/services",
     );
     expect(loggablePath("/v1/hooks")).toBe("/v1/hooks");
   });

@@ -139,8 +139,7 @@ export const installLegacyProjectCompat = (app: Hono<ApiEnv>) => {
     setLegacyResponseHeaders(res);
     return res;
   };
-  // `/*` does not cover the collection root — register both, like the 410
-  // shims in `removed-routes.ts`.
+  // `/*` does not cover the collection root, so both are registered.
   app.all("/projects", forwardToWorkspaces);
   app.all("/projects/*", forwardToWorkspaces);
 };

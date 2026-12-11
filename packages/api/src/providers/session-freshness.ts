@@ -8,8 +8,8 @@ export type ConfirmResult =
 /**
  * When the person behind a signed-in request last confirmed it's them. The
  * recent sign-in check (`lib/recent-sign-in.ts`) reads it before a key is
- * made or a sign-up is approved. It must read the server's own record (the
- * session row, or the signed token), never a value the client sets.
+ * made. It must read the server's own record (the session row, or the
+ * signed token), never a value the client sets.
  */
 export interface SessionFreshness {
   /** When the request's session last confirmed it's them, or null. */

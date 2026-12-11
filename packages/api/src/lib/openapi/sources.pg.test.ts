@@ -229,6 +229,8 @@ describe.skipIf(!PROOF_URL)(
           provider: "another-manager",
           name: "source 3",
           status: "paired",
+          // A provider the build does not know cannot be listed.
+          sessionsCanList: false,
           lastConnectedAt: "2026-02-01T00:03:00.000Z",
           createdAt: "2026-01-01T00:03:00.000Z",
         },
@@ -238,6 +240,8 @@ describe.skipIf(!PROOF_URL)(
           provider: "onepassword",
           name: null,
           status: "pending",
+          // Read through keys that point at it, never listed.
+          sessionsCanList: false,
           lastConnectedAt: null,
           createdAt: "2026-01-01T00:02:00.000Z",
         },
@@ -246,10 +250,18 @@ describe.skipIf(!PROOF_URL)(
           provider: "bitwarden",
           name: "source 1",
           status: "paired",
+          sessionsCanList: true,
           lastConnectedAt: "2026-02-01T00:01:00.000Z",
           createdAt: "2026-01-01T00:01:00.000Z",
         },
       ]);
+      // Always there, true or false: a client reads a missing field as
+      // unknown.
+      for (const row of body.data) {
+        expect(
+          typeof (row as { sessionsCanList?: unknown }).sessionsCanList,
+        ).toBe("boolean");
+      }
     });
 
     it("another organization's vault answers as a vault that does not exist", async () => {

@@ -57,13 +57,14 @@ const renderScreen = (
     <OnpremLoginContent
       googleConfigured={false}
       emailConfigured={false}
+      authMdUrl="https://onecli.example.test/auth.md"
       {...props}
     />,
   );
 
 const signIntoForm = async (user: ReturnType<typeof userEvent.setup>) => {
-  await user.type(screen.getByPlaceholderText("Email"), "op@example.test");
-  await user.type(screen.getByPlaceholderText("Password"), "hunter22hunter");
+  await user.type(screen.getByLabelText("Email"), "op@example.test");
+  await user.type(screen.getByLabelText("Password"), "hunter22hunter");
   await user.click(screen.getByRole("button", { name: "Sign in" }));
 };
 
@@ -113,12 +114,12 @@ describe("self-hosted sign-in screen", () => {
     // A password-only install is the normal shape, not a misconfiguration.
     renderScreen();
     expect(screen.queryByRole("button", { name: /Google/ })).toBeNull();
-    expect(screen.getByPlaceholderText("Password")).toBeTruthy();
+    expect(screen.getByLabelText("Password")).toBeTruthy();
 
     cleanup();
     renderScreen({ googleConfigured: true });
     expect(screen.getByRole("button", { name: /Google/ })).toBeTruthy();
-    expect(screen.getByPlaceholderText("Password")).toBeTruthy();
+    expect(screen.getByLabelText("Password")).toBeTruthy();
   });
 
   it("explains a refused social sign-in that redirected back here", () => {
@@ -131,6 +132,19 @@ describe("self-hosted sign-in screen", () => {
     renderScreen();
     const link = screen.getByRole("link", { name: "Create an account" });
     expect(link.getAttribute("href")).toBe("/auth/signup");
+  });
+
+  it("points an agent to this install's own auth.md, when it has one", () => {
+    renderScreen();
+    expect(screen.getByText(/Are you an AI agent\?/)).toBeTruthy();
+    expect(
+      screen.getByRole("link", { name: "auth.md" }).getAttribute("href"),
+    ).toBe("https://onecli.example.test/auth.md");
+
+    // An install whose API address does not read has no page to point to.
+    cleanup();
+    renderScreen({ authMdUrl: null });
+    expect(screen.queryByText(/Are you an AI agent\?/)).toBeNull();
   });
 
   it("keeps the form up while the session is still being checked", () => {

@@ -310,13 +310,14 @@ impl World {
                     value: format!("Bearer {token}").into(),
                 }],
                 secret: None,
-                item: None,
+                service: None,
                 allow_plain_http: false,
             }],
             pending_injections: Vec::new(),
             policy_rules_v2: db::PolicyV2Rules::default(),
             reachable_apps: db::ReachableApps::default(),
-            access_restricted: None,
+            not_in_session: None,
+            withheld: Vec::new(),
             credential_unavailable: None,
             credential_unavailable_vault: None,
             credential_skipped: false,
@@ -420,11 +421,9 @@ async fn gateway(
         workspace_id: Some(world.workspace_id.clone()),
         organization_id: Some(world.org_id.clone()),
         // An agent's request: the gateway records activity rows only for one.
-        agent_id: Some("agent".to_string()),
-        agent_name: None,
-        agent_identifier: None,
-        agent_token: "agent-token".to_string(),
-        vault_id: None,
+        session_id: Some("session".to_string()),
+        session_name: None,
+        session_token: "session-token".to_string(),
     });
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.expect("accept");
@@ -593,7 +592,7 @@ async fn a_request_with_a_body_is_not_resent_but_the_token_is_replaced() {
 /// A refusal no refresh can fix (Salesforce known issue W-18029118: a
 /// JWT-based token from the refresh flow refused at once) is not recovered
 /// again: the refresh token is spent once, and every later refusal of the
-/// token that refresh obtained answers `connection_needs_reconnect` (the
+/// token that refresh obtained answers `service_needs_reconnect` (the
 /// link the agent's chat card renders), never the provider's raw 401 and
 /// never a retry. The answer reaches the activity feed as the guidance the
 /// agent got.
@@ -630,17 +629,17 @@ async fn a_refused_recovery_is_not_recovered_again() {
         Some(&b"false"[..])
     );
     let body: serde_json::Value = resp.json().await.expect("json body");
-    assert_eq!(body["error"], "connection_needs_reconnect");
+    assert_eq!(body["error"], "service_needs_reconnect");
     assert!(body["connect_url"]
         .as_str()
-        .is_some_and(|u| u.contains("/connections/apps/salesforce?reconnect=")));
+        .is_some_and(|u| u.contains(&format!("/v/{}?reconnect=", h.world.workspace_id))));
     assert!(!body.to_string().contains(&fresh), "no token in the answer");
     assert_eq!(
         activity
             .needs_connection(&h.world.workspace_id)
             .await
             .as_deref(),
-        Some("connection_needs_reconnect"),
+        Some("service_needs_reconnect"),
         "the reconnect answer is recorded as guidance"
     );
 

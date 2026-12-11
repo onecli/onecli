@@ -202,6 +202,13 @@ export interface WebSocketSession {
    * across two `data` events often enough to matter.
    */
   receive(terminator: string, timeoutMs?: number): Promise<string>;
+  /**
+   * Wait for the gateway to end the socket, and give every byte that
+   * arrived after the handshake, as bytes. `receive` reads text, and a
+   * frame's first bytes are not text: a close frame is compared here.
+   * Rejects when the socket is still open after `timeoutMs`.
+   */
+  ended(timeoutMs?: number): Promise<Buffer>;
   close(): void;
 }
 
@@ -265,6 +272,18 @@ export const openWebSocket = async (
         waiters.clear();
       };
 
+      // Every byte after the handshake head, and whether the gateway has
+      // ended its side.
+      let raw = Buffer.alloc(0);
+      let gatewayEnded = false;
+      const endWaiters = new Set<() => void>();
+      const markEnded = (): void => {
+        gatewayEnded = true;
+        for (const wake of [...endWaiters]) wake();
+        endWaiters.clear();
+      };
+      tls.on("close", markEnded);
+
       let buffered = Buffer.alloc(0);
       tls.on("data", (chunk: Buffer) => {
         if (head === undefined) {
@@ -283,7 +302,8 @@ export const openWebSocket = async (
             headers: parseHeaderLines(rest),
           };
           head = resolved;
-          body += buffered.subarray(split + HEAD_END.length).toString("utf8");
+          raw = Buffer.from(buffered.subarray(split + HEAD_END.length));
+          body += raw.toString("utf8");
           buffered = Buffer.alloc(0);
           clearTimeout(timer);
           resolve({
@@ -325,6 +345,26 @@ export const openWebSocket = async (
                 // `body`, so a read that can be satisfied now never registers.
                 if (!waiter.take()) waiters.add(waiter);
               }),
+            ended: (timeoutMs = 5_000) =>
+              new Promise<Buffer>((res, rej) => {
+                if (gatewayEnded) {
+                  res(raw);
+                  return;
+                }
+                const wake = (): void => {
+                  clearTimeout(deadline);
+                  res(raw);
+                };
+                const deadline = setTimeout(() => {
+                  endWaiters.delete(wake);
+                  rej(
+                    new Error(
+                      `the socket was still open after ${String(timeoutMs)}ms`,
+                    ),
+                  );
+                }, timeoutMs);
+                endWaiters.add(wake);
+              }),
             close: () => {
               failAll(new Error("socket closed while a read was pending"));
               tls.destroy();
@@ -332,6 +372,7 @@ export const openWebSocket = async (
           });
           return;
         }
+        raw = Buffer.concat([raw, chunk]);
         body += chunk.toString("utf8");
         pump();
       });
@@ -346,6 +387,7 @@ export const openWebSocket = async (
           );
           return;
         }
+        markEnded();
         failAll(new Error("socket ended while a read was pending"));
       });
 

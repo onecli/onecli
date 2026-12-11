@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 // Proof the standalone api-server can authenticate self-hosted browsers: a
 // better-auth session becomes the SessionUser shape the auth middleware
@@ -41,6 +41,16 @@ const loadProvider = async () => {
 };
 
 const request = () => new Request("http://localhost:10256/v1/user");
+
+// The first load of the provider brings the real better-auth with it (the
+// mock above keeps the module's other exports): 1.3 to 1.7 s on a quiet
+// machine, and past a case's 5 s on a loaded one. It is a one-time cost, 4
+// to 10 ms for every load after it, so it is paid here and never in a case.
+beforeAll(async () => {
+  vi.stubEnv("BETTER_AUTH_SECRET", SECRET);
+  await loadProvider();
+  vi.unstubAllEnvs();
+}, 30_000);
 
 afterEach(() => {
   vi.unstubAllEnvs();

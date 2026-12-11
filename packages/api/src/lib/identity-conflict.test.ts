@@ -40,7 +40,7 @@ describe("resolveIdentityConflict", () => {
       }),
     ).resolves.toBe("link");
     expect(state.auditRows[0]).toMatchObject({
-      service: "auth",
+      resource: "auth",
       status: "success",
     });
   });
@@ -66,7 +66,7 @@ describe("resolveIdentityConflict", () => {
       }),
     ).resolves.toBe("reject");
     expect(state.auditRows[0]).toMatchObject({
-      service: "auth",
+      resource: "auth",
       status: "failure",
     });
   });

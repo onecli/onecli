@@ -3,6 +3,10 @@ import { createPrivateKey, randomUUID } from "node:crypto";
 import { flushGatewayCache } from "../lib/gateway-invalidate";
 import { getCrypto } from "../providers";
 import { ciphertextOwner, scopedOwner } from "../lib/ciphertext-owners";
+import {
+  expireServiceRequestsInTx,
+  type ClosedRequests,
+} from "./access-request-expiry";
 import { ServiceError } from "./errors";
 import type { TenantScope } from "./tenant-scope";
 import type { CiphertextOwner } from "../lib/crypto-types";
@@ -18,7 +22,7 @@ import {
   appDefaultFor,
   withVaultPolicyTx,
   writeAppDefaultInTx,
-  writeItemPermissionsInTx,
+  writeServicePermissionsInTx,
   type VaultAppDefault,
 } from "./permission-service";
 
@@ -56,10 +60,10 @@ const CONNECTION_SELECT = {
   // Set when the provider refused the refresh token: the dashboard flags the
   // account "Needs reconnect" (cleared by `reconnectConnection`).
   reauthRequiredAt: true,
-  // Set on a connection built on another's grant (a shared GitHub App
+  // Set on a connection that copies another connection (a shared GitHub App
   // installation): the dashboard names where it comes from.
   sourceConnectionId: true,
-} as const;
+} as const satisfies Prisma.AppConnectionSelect;
 
 /**
  * A listed connection plus the requested permissions its grant lacks (the
@@ -210,7 +214,7 @@ export const createConnection = async (
   if (!appDefault) return db.appConnection.create(row);
   return withVaultPolicyTx(vaultId, userId, async (tx) => {
     const created = await tx.appConnection.create(row);
-    await writeItemPermissionsInTx(
+    await writeServicePermissionsInTx(
       tx,
       appDefault.organizationId,
       vaultId,
@@ -363,7 +367,7 @@ export const reconnectConnection = async (
         // New credentials supersede the ones the provider refused. Also right for
         // a bare token persist: it only happens after a successful refresh.
         reauthRequiredAt: null,
-        // New credentials: the item was rotated now.
+        // New credentials: the service was rotated now.
         rotatedAt: new Date(),
         // An explicit label wins; otherwise `reconnectLabel` keeps a user's
         // rename and lets a provider-derived name follow the account.
@@ -446,12 +450,18 @@ export const updateConnectionLabel = async (
 };
 
 /**
- * Move a workspace connection up to the organization, in place: the same row
- * (same id, credentials, agent grants and policy targets) becomes org-scoped,
- * so every workspace in the org sees it and this workspace's agents keep the
- * access they had. Caller must have checked org-admin and flushes the gateway
- * (the route's `withAudit`). A shared GitHub App connection is refused: it is
- * a narrowed copy of an installation the org can already share directly.
+ * Moves a vault's connection up to the organization, in place: the same row
+ * (same id and credentials) becomes the organization's.
+ *
+ * It moves the row and nothing else. An organization's service reaches a
+ * vault only when the build says the vault has it, so the caller must, in
+ * the same transaction, record that the vault it came from still has it
+ * (`vaultServiceMovedUp` of the service link hooks) or undo the move.
+ * Without that the vault's agent sessions lose the connection, and in a
+ * build with no sharing no vault can use it again. The one caller is the
+ * organization's GitHub callback (`connectGitHubInstallation`), which has
+ * checked the admin role, audits and flushes the gateway. A legacy copy of
+ * an installation is refused.
  */
 export const promoteConnectionToOrganization = async (
   workspaceId: string,
@@ -530,8 +540,16 @@ export const promoteConnectionToOrganization = async (
 export const deleteConnection = async (
   scope: TenantScope,
   connectionId: string,
-  outer?: Prisma.TransactionClient,
+  outer: Prisma.TransactionClient | undefined,
+  /** Told how many waiting access requests the delete closed. Required: a caller that forgot it would audit 0. */
+  closed: ClosedRequests,
 ) => {
+  let closedInside = 0;
+  let gone:
+    | Prisma.AppConnectionGetPayload<{
+        include: { workspace: { select: { organizationId: true } } };
+      }>
+    | undefined;
   const run = async (tx: Prisma.TransactionClient) => {
     // Block new FK borrowers until the source is deleted, not dedupe locks.
     if (scope.organizationId) {
@@ -546,9 +564,11 @@ export const deleteConnection = async (
     if (!connection)
       throw new ServiceError("NOT_FOUND", "Connection not found");
     const organizationId = await detachCopies(tx, connection);
+    closedInside = await expireRequestsOf(tx, connection);
+    gone = connection;
     if (connection.scope === "organization") {
-      // An organization connection (deprecated) has no restore, so it goes
-      // at once.
+      // An organization connection (a shared service, where the build has
+      // them) has no restore, so it goes at once.
       await tx.appConnection.delete({ where: { id: connection.id } });
     } else {
       // Soft: the row leaves every read and stays restorable until the
@@ -561,12 +581,57 @@ export const deleteConnection = async (
     }
     return organizationId;
   };
-  if (outer) return run(outer);
+  if (outer) {
+    const affected = await run(outer);
+    closed.count += closedInside;
+    return affected;
+  }
   const affectedOrg = await db.$transaction(run, {
     isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
   });
+  // Once more, after the commit. This transaction sees the database as it
+  // was when it began, so a request an agent's ask committed while the
+  // delete waited for it is not among those closed above. The ask holds
+  // the connection's row until it commits (`lockServiceRows`), so the
+  // delete ends after it, and this statement finds its request.
+  const closedAfter = gone
+    ? await db.$transaction((tx) => expireRequestsOf(tx, gone!))
+    : 0;
+  closed.count += closedInside + closedAfter;
   if (affectedOrg) flushGatewayCache({ organizationId: affectedOrg });
   return affectedOrg;
+};
+
+/**
+ * Closes the access requests that wait for a connection about to go. A
+ * vault's connection: the requests of that vault. An organization's (a
+ * shared service): those of every vault of the organization. Answers how
+ * many it closed.
+ */
+const expireRequestsOf = async (
+  tx: Prisma.TransactionClient,
+  connection: Prisma.AppConnectionGetPayload<{
+    include: { workspace: { select: { organizationId: true } } };
+  }>,
+): Promise<number> => {
+  const service = { table: "connection", id: connection.id } as const;
+  if (connection.scope === "organization") {
+    if (!connection.organizationId) return 0;
+    return expireServiceRequestsInTx(
+      tx,
+      { organizationId: connection.organizationId, vaultId: null },
+      service,
+    );
+  }
+  if (!connection.workspaceId || !connection.workspace) return 0;
+  return expireServiceRequestsInTx(
+    tx,
+    {
+      organizationId: connection.workspace.organizationId,
+      vaultId: connection.workspaceId,
+    },
+    service,
+  );
 };
 
 const readGitHubCredentials = async (

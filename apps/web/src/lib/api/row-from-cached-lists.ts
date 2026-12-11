@@ -3,7 +3,7 @@ import type { V2Page } from "./v2-client";
 
 /**
  * A row the person has already seen in a list, by id: the first paint of
- * the page that row opens. A vault card, an agent row or an item row
+ * the page that row opens. A vault card, a session row or a service row
  * carries most of what its own page shows first (the name, the counts), so
  * the page can draw its header on the click while its own read comes back.
  *

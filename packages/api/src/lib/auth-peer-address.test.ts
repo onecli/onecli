@@ -129,10 +129,13 @@ describe("the api-server's peer step, on every request", () => {
   };
 
   it("sets the connection's address on a /v2 call, over a copy the client sent", async () => {
-    const res = await serverWith("198.51.100.7").request("/v2/agent-signups", {
-      method: "POST",
-      headers: { [PEER_ADDRESS_HEADER]: "203.0.113.99" },
-    });
+    const res = await serverWith("198.51.100.7").request(
+      "/v2/agent-session-requests",
+      {
+        method: "POST",
+        headers: { [PEER_ADDRESS_HEADER]: "203.0.113.99" },
+      },
+    );
     expect(await res.text()).toBe("198.51.100.7");
   });
 

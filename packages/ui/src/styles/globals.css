@@ -58,9 +58,9 @@
   --brand-foreground: #ffffff;
   --brand-wash: #e2f4e7;
   --brand-ink: #0b5530;
-  /* A shared vault's tile: teal, apart from the personal vault's brand green */
-  --vault-shared: #1f6f66;
-  --vault-shared-foreground: #ffffff;
+  /* A vault's tile: teal, apart from the brand green */
+  --vault: #1f6f66;
+  --vault-foreground: #ffffff;
   /* People on a vault card: muted tones in the brand's family */
   --member-1: #2f7a57;
   --member-2: #3b6d8a;
@@ -138,8 +138,8 @@
   --brand-wash: #16301f;
   --brand-ink: #56d18d;
   /* lifted so it still reads as teal on the dark card; white stays 4.5:1 */
-  --vault-shared: #237b71;
-  --vault-shared-foreground: #ffffff;
+  --vault: #237b71;
+  --vault-foreground: #ffffff;
   --member-1: #2f7a57;
   --member-2: #3b6d8a;
   --member-3: #62764a;
@@ -204,8 +204,8 @@
   --color-brand-foreground: var(--brand-foreground);
   --color-brand-wash: var(--brand-wash);
   --color-brand-ink: var(--brand-ink);
-  --color-vault-shared: var(--vault-shared);
-  --color-vault-shared-foreground: var(--vault-shared-foreground);
+  --color-vault: var(--vault);
+  --color-vault-foreground: var(--vault-foreground);
   --color-member-1: var(--member-1);
   --color-member-2: var(--member-2);
   --color-member-3: var(--member-3);

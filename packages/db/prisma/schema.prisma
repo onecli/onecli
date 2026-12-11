@@ -14,36 +14,37 @@ datasource db {
 // multiple organizations (today: one auto-created on signup; future: invited
 // to others, can create more). Workspaces under an org share its plan/quotas.
 model Organization {
-  id                  String   @id @default(uuid())
-  name                String
-  slug                String   @unique
-  stripeCustomerId    String?  @unique @map("stripe_customer_id")
-  subscriptionStatus  String   @default("free") @map("usage_tier")
-  // Cloud-only (inert in OSS): ops-set per-org agent-cap override (SQL only,
-  // no UI) — lets a self-serve org exceed its plan's maxAgents without moving
-  // to the sales-managed enterprise plan. Null = plan default.
-  maxAgentsOverride   Int?     @map("max_agents_override")
+  id                      String   @id @default(uuid())
+  name                    String
+  slug                    String   @unique
+  stripeCustomerId        String?  @unique @map("stripe_customer_id")
+  subscriptionStatus      String   @default("free") @map("usage_tier")
+  // Cloud-only (inert in OSS): ops-set per-org override of the plan's limit
+  // on live agent sessions (SQL only, no UI). It lets a self-serve org exceed
+  // its plan's maxLiveSessions without moving to the sales-managed enterprise
+  // plan. Null = plan default.
+  maxLiveSessionsOverride Int?     @map("max_live_sessions_override")
   // Cloud-only (inert in OSS): ops-set per-org seat-cap override (SQL only,
-  // no UI) — the seat twin of maxAgentsOverride, for negotiated deals that
+  // no UI): the seat twin of maxLiveSessionsOverride, for negotiated deals that
   // buy extra seats without moving to the sales-managed enterprise plan.
   // Null = plan default. Seats in use = members + pending invitations, so
   // this caps that same total.
-  maxMembersOverride  Int?     @map("max_members_override")
-  awsExternalId       String?  @map("aws_external_id")
+  maxMembersOverride      Int?     @map("max_members_override")
+  awsExternalId           String?  @map("aws_external_id")
   // App-availability posture (step 7): "open" = every app connectable (default,
   // = today's behavior); "restricted" = allowlist — an app is available to a
   // workspace when an AppAvailabilityRule that grants it names one of the workspace's
   // WorkspaceAccess people. Cloud/EE-only (directory-dependent); inert in OSS.
-  appAvailabilityMode String   @default("open") @map("app_availability_mode") // "open" | "restricted"
+  appAvailabilityMode     String   @default("open") @map("app_availability_mode") // "open" | "restricted"
   // Cloud-only (inert in OSS): members of this org's verified domains must
   // sign in through the org's SSO connection (break-glass via
   // OrganizationMember.ssoExempt).
-  ssoRequired         Boolean  @default(false) @map("sso_required")
+  ssoRequired             Boolean  @default(false) @map("sso_required")
   // Cloud-only (inert in OSS): first SSO login on a verified domain
   // auto-joins the org as a member.
-  jitEnabled          Boolean  @default(true) @map("jit_enabled")
-  createdAt           DateTime @default(now()) @map("created_at")
-  updatedAt           DateTime @updatedAt @map("updated_at")
+  jitEnabled              Boolean  @default(true) @map("jit_enabled")
+  createdAt               DateTime @default(now()) @map("created_at")
+  updatedAt               DateTime @updatedAt @map("updated_at")
 
   workspaces                   Workspace[]
   members                      OrganizationMember[]
@@ -64,20 +65,18 @@ model Organization {
   awsMarketplaceMeteredRecords AwsMarketplaceMeteredRecord[]
   accessProfiles               AccessProfile[]
   accessProfileVaults          AccessProfileVault[]
-  agentProfiles                AgentProfile[]
-  agentCredentials             AgentCredential[]
-  dataMoveOrigins              DataMoveOrigin[]
   cryptoRewrapProgress         CryptoRewrapProgress[]
-  itemVaultLinks               ItemVaultLink[]
-  itemVersions                 ItemVersion[]
+  serviceVaultLinks            ServiceVaultLink[]
+  serviceVersions              ServiceVersion[]
   logo                         OrganizationLogo?
+  identities                   Identity[]
 
   @@map("organizations")
 }
 
-// The organization's logo, drawn beside its name. Raster bytes inline, as an
-// agent's avatar is, in a table of its own so that no read of the
-// organization row ever loads the image. `key` is the unguessable serving
+// The organization's logo, drawn beside its name. Raster bytes inline, in a
+// table of its own so that no read of the organization row ever loads the
+// image. `key` is the unguessable serving
 // token: an `<img>` fetches the public GET with no credentials, so it is
 // fenced by these 128 random bits, rotated on every upload.
 model OrganizationLogo {
@@ -89,6 +88,20 @@ model OrganizationLogo {
   organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
   @@map("organization_logos")
+}
+
+// A vault's image, drawn in place of its tile's lock or initials. Kept and
+// served as the organization's logo (`logo-store.ts`): its bytes in a table of
+// their own, read through a public GET fenced by `key`, rotated on every upload.
+model VaultLogo {
+  vaultId   String    @id @map("vault_id")
+  data      Bytes
+  mime      String
+  key       String
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  vault     Workspace @relation(fields: [vaultId], references: [id], onDelete: Cascade)
+
+  @@map("vault_logos")
 }
 
 // ── AWS Marketplace billing (plans/aws-marketplace-listing.md) ────────────
@@ -296,12 +309,12 @@ model ManagingKey {
   tokenId           String?   @unique @map("token_id")
   secretHash        String    @unique @map("secret_hash")
   name              String
-  // "manage" and/or "approve".
+  // "manage" and/or "approve". Neither includes the other.
   permissions       String[]
   // "dashboard" | "api" | "cli_login" | "migrated"
   createdVia        String    @map("created_via")
-  // For a `cli_login` key: which agent signed in (claude, codex, ...), so
-  // the dashboard can say "Dana's Claude". A label only. Null: unknown.
+  // For a `cli_login` key: which agent signed in (claude, codex, ...), as
+  // the CLI said. A label only, shown by the API. Null: unknown.
   agentKind         String?   @map("agent_kind")
   // The one workspace a moved old `oc_` key reached. Null otherwise.
   legacyWorkspaceId String?   @map("legacy_workspace_id")
@@ -318,114 +331,40 @@ model ManagingKey {
   @@map("managing_keys")
 }
 
-// A vault's connect token (`oc_connect_...`). Two kinds share the table.
-// The standing one (`singleUse = false`) is the value in the vault's
-// connect command: one live row per vault (a partial unique index in the
-// migration), and rotating or turning it off sets `revokedAt`. A one-use
-// token (`singleUse = true`) makes one agent and then stops: a vault may
-// hold many, each with an expiry. Only the HMAC of the whole token is
-// stored (`lib/credentials.ts`), never the token. The row stays as the
-// audit anchor. The composite key makes the database hold the row to its
-// vault's own organization.
-model ConnectToken {
-  id              String    @id @default(uuid())
-  organizationId  String    @map("organization_id")
-  vaultId         String    @map("vault_id")
-  // The 12-character id inside the token. Safe to log.
-  tokenId         String    @unique @map("token_id")
-  secretHash      String    @unique @map("secret_hash")
-  // Who made it. Null once that person's account is gone.
-  createdByUserId String?   @map("created_by_user_id")
-  // The managing key that made it, when a key did. Not a relation: the
-  // id stays as a record after the key is gone.
-  createdByKeyId  String?   @map("created_by_key_id")
-  // false: the vault's standing token. true: good for one agent.
-  singleUse       Boolean   @default(false) @map("single_use")
-  // Set on every one-use token. Null on a standing one.
-  expiresAt       DateTime? @map("expires_at")
-  // One-use only: set in the transaction that makes the agent.
-  usedAt          DateTime? @map("used_at")
-  // One-use only: the agent's name and provider, fixed by whoever made
-  // the token. They win over what the connecting place sends.
-  agentName       String?   @map("agent_name")
-  provider        String?
-  lastUsedAt      DateTime? @map("last_used_at")
-  revokedAt       DateTime? @map("revoked_at")
-  createdAt       DateTime  @default(now()) @map("created_at")
-
-  vault         Workspace @relation("VaultConnectTokens", fields: [vaultId, organizationId], references: [id, organizationId], onDelete: Cascade, map: "connect_tokens_vault_in_org_fkey")
-  createdByUser User?     @relation("ConnectTokenCreator", fields: [createdByUserId], references: [id], onDelete: SetNull)
-
-  @@index([organizationId])
-  @@index([vaultId])
-  @@map("connect_tokens")
-}
-
 // A free demo sandbox a deployment made for a person on its own Boat
-// account, connected as one agent to the person's Personal vault. One live
+// account, with one agent session on a vault the person can use. One live
 // row per person and organization. `boatSandboxId` is Boat's id and never
 // leaves the server. No credential is stored here.
 model DemoSandbox {
-  id             String    @id @default(uuid())
-  organizationId String    @map("organization_id")
-  userId         String    @map("user_id")
-  // The person's own vault the box's agent is connected to.
-  vaultId        String    @map("vault_id")
+  id               String    @id @default(uuid())
+  organizationId   String    @map("organization_id")
+  userId           String    @map("user_id")
+  // The vault the box's agent session is on.
+  vaultId          String    @map("vault_id")
   // Boat's id for the box. Null until Boat made one.
-  boatSandboxId  String?   @unique @map("boat_sandbox_id")
-  // The box's agent. Null before it connected, and again once that agent
-  // is disconnected: the row then reads as ended.
-  agentId        String?   @map("agent_id")
-  agentName      String    @map("agent_name")
+  boatSandboxId    String?   @unique @map("boat_sandbox_id")
+  // The box's agent session. Null before it started, and again once that
+  // session is deleted: the row then reads as ended.
+  agentSessionId   String?   @map("agent_session_id")
+  // The session's name, kept here so the row can say it after the session
+  // is gone.
+  agentSessionName String    @map("agent_session_name")
   // "starting" | "connected" | "failed" | "ended"
-  state          String
+  state            String
   // When Boat stops the box by itself.
-  endsAt         DateTime  @map("ends_at")
-  endedAt        DateTime? @map("ended_at")
-  createdAt      DateTime  @default(now()) @map("created_at")
-  updatedAt      DateTime  @updatedAt @map("updated_at")
+  endsAt           DateTime  @map("ends_at")
+  endedAt          DateTime? @map("ended_at")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
 
-  vault Workspace @relation("VaultDemoSandboxes", fields: [vaultId, organizationId], references: [id, organizationId], onDelete: Cascade, map: "demo_sandboxes_vault_in_org_fkey")
-  user  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  agent Agent?    @relation(fields: [agentId], references: [id], onDelete: SetNull)
+  vault        Workspace     @relation("VaultDemoSandboxes", fields: [vaultId, organizationId], references: [id, organizationId], onDelete: Cascade, map: "demo_sandboxes_vault_in_org_fkey")
+  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  agentSession AgentSession? @relation(fields: [agentSessionId], references: [id], onDelete: SetNull)
 
   @@index([organizationId, userId])
   @@index([userId])
   @@index([state, endsAt])
   @@map("demo_sandboxes")
-}
-
-// An agent's credential (`oc_agent_...`). Only the HMAC of the whole token
-// is stored (`lib/credentials.ts`), never the token. One row per
-// credential, so the agent row stays as it is and a later renewal keeps
-// the history. One live row per agent (a partial unique index in the
-// migration). Deleting the agent deletes its rows.
-model AgentCredential {
-  id             String    @id @default(uuid())
-  organizationId String    @map("organization_id")
-  agentId        String    @map("agent_id")
-  // The 12-character id inside the token. Safe to log.
-  tokenId        String    @unique @map("token_id")
-  secretHash     String    @unique @map("secret_hash")
-  // null: it stops only when the agent is disconnected.
-  expiresAt      DateTime? @map("expires_at")
-  revokedAt      DateTime? @map("revoked_at")
-  // "connect" | "key" | "session" | "signup"
-  createdVia     String    @map("created_via")
-  // The connect token's id, the managing key's id, or the person's id
-  // (for a sign-up: the person who approved it).
-  createdBy      String    @map("created_by")
-  // Written by the gateway when it checks the credential,
-  // at most once a minute.
-  lastUsedAt     DateTime? @map("last_used_at")
-  createdAt      DateTime  @default(now()) @map("created_at")
-
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  agent        Agent        @relation(fields: [agentId], references: [id], onDelete: Cascade)
-
-  @@index([organizationId])
-  @@index([agentId])
-  @@map("agent_credentials")
 }
 
 model Workspace {
@@ -436,18 +375,12 @@ model Workspace {
   slug               String?
   createdByUserId    String?  @map("created_by_user_id")
   createdByUserEmail String?  @map("created_by_user_email")
-  // Set on a person's own vault, to that person. NULL on every other
-  // vault. One per person and organization (a partial unique index, in
-  // SQL). The key is ON DELETE RESTRICT on purpose: SET NULL would turn
-  // a person's own vault into one that admins can open.
-  personalUserId     String?  @map("personal_user_id")
   createdAt          DateTime @default(now()) @map("created_at")
   updatedAt          DateTime @updatedAt @map("updated_at")
 
   createdByUser      User?                @relation("WorkspaceCreator", fields: [createdByUserId], references: [id])
-  personalUser       User?                @relation("PersonalVault", fields: [personalUserId], references: [id], onDelete: Restrict)
   organization       Organization         @relation(fields: [organizationId], references: [id])
-  agents             Agent[]
+  agentSessions      AgentSession[]       @relation("VaultAgentSessions")
   secrets            Secret[]
   policyRulesV2      PolicyRuleV2[]
   auditLogs          AuditLog[]
@@ -460,9 +393,10 @@ model Workspace {
   // The same link, held to the vault's organization by the database.
   // Never read: it only carries the composite key.
   accessProfileInOrg AccessProfileVault[] @relation("VaultLinkInOrg")
-  itemVaultLinks     ItemVaultLink[]
-  connectTokens      ConnectToken[]       @relation("VaultConnectTokens")
+  serviceVaultLinks  ServiceVaultLink[]
   demoSandboxes      DemoSandbox[]        @relation("VaultDemoSandboxes")
+  identities         Identity[]           @relation("VaultIdentities")
+  logo               VaultLogo?
 
   @@unique([organizationId, slug])
   // The target of the vault link's composite key.
@@ -502,18 +436,18 @@ model User {
   sentInvitations               Invitation[]                  @relation("InvitationCreator")
   auditLogs                     AuditLog[]
   createdWorkspaces             Workspace[]                   @relation("WorkspaceCreator")
-  personalVaults                Workspace[]                   @relation("PersonalVault")
-  createdItemVaultLinks         ItemVaultLink[]
+  createdServiceVaultLinks      ServiceVaultLink[]
   onboardingSurveys             OnboardingSurvey[]
   createdDomains                OrganizationDomain[]          @relation("OrganizationDomainCreator")
   createdSsoConnections         OrganizationSsoConnection[]   @relation("OrganizationSsoConnectionCreator")
   createdScimTokens             OrganizationScimToken[]       @relation("OrganizationScimTokenCreator")
   managingKeys                  ManagingKey[]
-  createdConnectTokens          ConnectToken[]                @relation("ConnectTokenCreator")
+  startedAgentSessions          AgentSession[]                @relation("AgentSessionStarter")
+  computers                     Identity[]                    @relation("IdentityPerson")
   demoSandboxes                 DemoSandbox[]
   groupMemberships              GroupMember[]                 @relation("GroupMemberUser")
   createdGroupMembers           GroupMember[]                 @relation("GroupMemberCreator")
-  itemVersions                  ItemVersion[]
+  serviceVersions               ServiceVersion[]
   workspaceAccess               WorkspaceAccess[]             @relation("WorkspaceAccessUser")
   createdWorkspaceAccess        WorkspaceAccess[]             @relation("WorkspaceAccessCreator")
   createdPolicyRulesV2          PolicyRuleV2[]                @relation("PolicyRuleV2Creator")
@@ -526,43 +460,218 @@ model User {
   @@map("users")
 }
 
-// ── Workspace data (scoped by workspaceId) ──────────────────────────────────
+// ── Agent sessions ──────────────────────────────────────────────────────────
 
-model Agent {
-  id          String    @id @default(uuid())
-  workspaceId String    @map("vault_id")
-  name        String
-  identifier  String // user-provided machine-readable ID, unique per workspace
-  // What the agent runs on ("docker", "linux"). Null: not known.
-  runtime     String?
-  // A short lowercase label for where the agent runs or what it is. It
-  // never decides access. Null: not known.
-  provider    String?
-  // Which agent this is ("claude", "codex", "cursor"): a short lowercase
-  // label the agent sends about itself. It never decides access. Null: not
-  // known.
-  kind        String?
-  // The agent's avatar — raster bytes inline (self-host's api container has
-  // no disk besides Postgres, and one capped image per agent is tiny).
-  // `imageKey` is the unguessable serving token: an `<img>` fetches the
-  // public GET with no credentials, so it is fenced by this 128-bit random
-  // key, rotated on every image change.
-  imageData   Bytes?    @map("image_data")
-  imageMime   String?   @map("image_mime")
-  imageKey    String?   @map("image_key")
-  createdAt   DateTime  @default(now()) @map("created_at")
-  updatedAt   DateTime  @updatedAt @map("updated_at")
-  workspace   Workspace @relation(fields: [workspaceId], references: [id])
+// An agent session: a token (`oc_agent_...`) for some of a vault's services,
+// with an end. Only the HMAC of the whole token is stored
+// (`lib/credentials.ts`), never the token. A row is `ended` once `endedAt`
+// is set, `expired` once `expiresAt` has passed, else `live`. It works only
+// while what started it (a person or an identity, never both: a CHECK, in
+// SQL) can still use the vault. The composite key makes the database hold
+// the row to its vault's own organization.
+model AgentSession {
+  id                  String    @id @default(uuid())
+  organizationId      String    @map("organization_id")
+  vaultId             String    @map("vault_id")
+  name                String
+  // The 12-character id inside the token. Safe to log.
+  tokenId             String    @unique @map("token_id")
+  secretHash          String    @unique @map("secret_hash")
+  // Labels the agent or its maker gave ("claude", "boat", "docker"). They
+  // never decide access. Null: not known.
+  kind                String?
+  provider            String?
+  runtime             String?
+  // The person who started it, or approved its request. Null when an
+  // identity started it, and once that account is gone: the session then
+  // finds nothing.
+  startedByUserId     String?   @map("started_by_user_id")
+  // "dashboard" | "key" | "request" | "identity"
+  startedVia          String    @map("started_via")
+  // The managing key that started it, when a key did. Not a relation: the
+  // id stays as a record after the key is gone.
+  startedByKeyId      String?   @map("started_by_key_id")
+  // The identity that started it, when one did. A computer's person is read
+  // live from the identity, never copied here.
+  startedByIdentityId String?   @map("started_by_identity_id")
+  // The auth key that identity used. Not a relation, as the key above.
+  startedByAuthKeyId  String?   @map("started_by_auth_key_id")
+  // null: it ends only when someone ends it.
+  expiresAt           DateTime? @map("expires_at")
+  endedAt             DateTime? @map("ended_at")
+  // Who ended it by hand. Null when it ran out or its key was revoked.
+  endedByUserId       String?   @map("ended_by_user_id")
+  // Written by the gateway when it checks the token, at most once a minute.
+  lastUsedAt          DateTime? @map("last_used_at")
+  createdAt           DateTime  @default(now()) @map("created_at")
 
-  policyRuleIdentities PolicyRuleIdentity[]
-  profile              AgentProfile?
-  credentials          AgentCredential[]
-  demoSandboxes        DemoSandbox[]
+  vault             Workspace            @relation("VaultAgentSessions", fields: [vaultId, organizationId], references: [id, organizationId], onDelete: Cascade, map: "agent_sessions_vault_in_org_fkey")
+  startedBy         User?                @relation("AgentSessionStarter", fields: [startedByUserId], references: [id], onDelete: SetNull)
+  startedByIdentity Identity?            @relation(fields: [startedByIdentityId], references: [id], onDelete: SetNull)
+  access            AgentSessionAccess[]
+  requests          AccessRequest[]
+  demoSandboxes     DemoSandbox[]
 
-  @@unique([workspaceId, identifier])
-  @@index([workspaceId])
-  @@map("agents")
+  // The target of the access rows' composite key.
+  @@unique([id, organizationId])
+  // The target of an access request's key: the session, in its
+  // organization, on its vault.
+  @@unique([id, organizationId, vaultId])
+  // The lists page by newest first, in an organization or on a vault:
+  // these two let a page walk the index and not sort every row.
+  @@index([organizationId, createdAt, id])
+  @@index([vaultId, createdAt, id])
+  // Ending a person's sessions, and the key that sets the starter to null
+  // when a user row goes.
+  @@index([startedByUserId])
+  @@index([startedByKeyId])
+  // An identity's sessions, newest first.
+  @@index([startedByIdentityId, createdAt, id])
+  @@index([endedAt])
+  // The daily job deletes sessions that ran out 30 days ago.
+  @@index([expiresAt])
+  @@map("agent_sessions")
 }
+
+// An identity: what holds auth keys and starts agent sessions, and nothing
+// else. It has exactly one owner (a CHECK, in SQL): a vault (`vaultId`, a
+// vault's identity) or a person (`userId`, that person's computer, made only
+// by `onecli login`). It holds no secret itself. `disabledAt` pauses it and
+// the sessions it started. `deletedAt` keeps the row so lists and the audit
+// log can still name it. A live identity's name is unique per owner (two
+// partial indexes in the migration). The composite key makes the database
+// hold a vault's identity to its vault's own organization.
+model Identity {
+  id              String    @id @default(uuid())
+  organizationId  String    @map("organization_id")
+  vaultId         String?   @map("vault_id")
+  userId          String?   @map("user_id")
+  name            String
+  description     String?
+  disabledAt      DateTime? @map("disabled_at")
+  deletedAt       DateTime? @map("deleted_at")
+  createdByUserId String?   @map("created_by_user_id")
+  // The managing key that made it, when a key did. Not a relation: the id
+  // stays as a record after the key is gone.
+  createdByKeyId  String?   @map("created_by_key_id")
+  // Written by the API when one of its auth keys checks out, at most once
+  // a minute.
+  lastUsedAt      DateTime? @map("last_used_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+
+  organization  Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  vault         Workspace?        @relation("VaultIdentities", fields: [vaultId, organizationId], references: [id, organizationId], onDelete: Cascade, map: "identities_vault_in_org_fkey")
+  user          User?             @relation("IdentityPerson", fields: [userId], references: [id], onDelete: Cascade)
+  authKeys      IdentityAuthKey[]
+  agentSessions AgentSession[]
+
+  // The target of the auth keys' composite key.
+  @@unique([id, organizationId])
+  // A vault's identities, newest first.
+  @@index([vaultId, createdAt, id])
+  // A person's computers in an organization.
+  @@index([organizationId, userId])
+  @@map("identities")
+}
+
+// An identity's auth key (`oc_auth_...`). Only the HMAC of the whole token
+// is stored (`lib/credentials.ts`), never the token. It always has an end.
+// Soft revoke keeps the row as the audit anchor. A live key's name is
+// unique per identity (a partial index in the migration).
+model IdentityAuthKey {
+  id              String    @id @default(uuid())
+  organizationId  String    @map("organization_id")
+  identityId      String    @map("identity_id")
+  // The 12-character id inside the token. Safe to log.
+  tokenId         String    @unique @map("token_id")
+  secretHash      String    @unique @map("secret_hash")
+  name            String
+  expiresAt       DateTime  @map("expires_at")
+  revokedAt       DateTime? @map("revoked_at")
+  lastUsedAt      DateTime? @map("last_used_at")
+  createdByUserId String?   @map("created_by_user_id")
+  // The managing key that made it, when a key did. Not a relation.
+  createdByKeyId  String?   @map("created_by_key_id")
+  createdAt       DateTime  @default(now()) @map("created_at")
+
+  identity Identity @relation(fields: [identityId, organizationId], references: [id, organizationId], onDelete: Cascade, map: "identity_auth_keys_identity_in_org_fkey")
+
+  // An identity's auth keys, newest first.
+  @@index([identityId, createdAt, id])
+  // Revoking the auth keys a managing key made, and counting them.
+  @@index([createdByKeyId])
+  @@map("identity_auth_keys")
+}
+
+// One thing an agent session may use: a key (`secretId`), an app
+// (`appConnectionId`) or a paired password manager (`externalSourceId`).
+// Exactly one of the three is set (a CHECK, in SQL). Deleting the session
+// or the thing deletes the row.
+model AgentSessionAccess {
+  id               String   @id @default(uuid())
+  organizationId   String   @map("organization_id")
+  sessionId        String   @map("session_id")
+  secretId         String?  @map("secret_id")
+  appConnectionId  String?  @map("app_connection_id")
+  externalSourceId String?  @map("external_source_id")
+  addedByUserId    String?  @map("added_by_user_id")
+  createdAt        DateTime @default(now()) @map("created_at")
+
+  session        AgentSession     @relation(fields: [sessionId, organizationId], references: [id, organizationId], onDelete: Cascade, map: "agent_session_access_session_in_org_fkey")
+  secret         Secret?          @relation(fields: [secretId], references: [id], onDelete: Cascade)
+  appConnection  AppConnection?   @relation(fields: [appConnectionId], references: [id], onDelete: Cascade)
+  externalSource VaultConnection? @relation(fields: [externalSourceId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, secretId])
+  @@unique([sessionId, appConnectionId])
+  @@unique([sessionId, externalSourceId])
+  @@index([organizationId])
+  @@index([secretId])
+  @@index([appConnectionId])
+  @@index([externalSourceId])
+  @@map("agent_session_access")
+}
+
+// A live agent session asks a person for one more service (`kind =
+// "service"`) or for more time (`kind = "time"`). A service ask names a
+// service of the vault (`secretId` or `appConnectionId`), or what the vault
+// lacks by its app id or host (`wanted`).
+//
+// The key to the session carries the vault, so a row cannot name a vault
+// that is not its session's. What each kind may hold is five CHECKs, in
+// SQL: the two lists of words (`kind`, `status`), at most one service, a
+// `time` row has `moreSeconds` and names no service, a `service` row has no
+// `moreSeconds`.
+model AccessRequest {
+  id              String    @id @default(uuid())
+  organizationId  String    @map("organization_id")
+  vaultId         String    @map("vault_id")
+  sessionId       String    @map("session_id")
+  // "service" | "time"
+  kind            String
+  secretId        String?   @map("secret_id")
+  appConnectionId String?   @map("app_connection_id")
+  wanted          String?
+  moreSeconds     Int?      @map("more_seconds")
+  reason          String?
+  // "pending" | "allowed" | "denied" | "expired"
+  status          String    @default("pending")
+  decidedByUserId String?   @map("decided_by_user_id")
+  decidedAt       DateTime? @map("decided_at")
+  expiresAt       DateTime  @map("expires_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+
+  session       AgentSession   @relation(fields: [sessionId, organizationId, vaultId], references: [id, organizationId, vaultId], onDelete: Cascade, onUpdate: NoAction, map: "access_requests_session_on_vault_fkey")
+  secret        Secret?        @relation(fields: [secretId], references: [id], onDelete: SetNull)
+  appConnection AppConnection? @relation(fields: [appConnectionId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, vaultId, status])
+  @@index([sessionId])
+  @@index([expiresAt])
+  @@map("access_requests")
+}
+
+// ── Workspace data (scoped by workspaceId) ──────────────────────────────────
 
 model Secret {
   id                String        @id @default(uuid())
@@ -593,11 +702,11 @@ model Secret {
   // When the gateway last injected it, written at most once an hour.
   // Null: never used.
   lastUsedAt        DateTime?     @map("last_used_at")
-  // Off: the gateway ignores the item, whatever its permission says. A
+  // Off: the gateway ignores the service, whatever its permission says. A
   // pause a person sets, not a permission.
   enabled           Boolean       @default(true)
-  // Set by a delete: the item is gone for agents and lists, and can be
-  // restored until the daily job destroys it 30 days later. Null: live.
+  // Set by a delete: the service is gone for agent sessions and lists, and
+  // can be restored until the daily job destroys it 30 days later. Null: live.
   deletedAt         DateTime?     @map("deleted_at") @db.Timestamptz(3)
   createdAt         DateTime      @default(now()) @map("created_at")
   updatedAt         DateTime      @updatedAt @map("updated_at")
@@ -605,12 +714,14 @@ model Secret {
   organization      Organization? @relation(fields: [organizationId], references: [id])
 
   policyRuleTargets PolicyRuleTarget[]
-  itemVaultLinks    ItemVaultLink[]
-  versions          ItemVersion[]
+  serviceVaultLinks ServiceVaultLink[]
+  versions          ServiceVersion[]
+  sessionAccess     AgentSessionAccess[]
+  accessRequests    AccessRequest[]
   // The version the value now in place is. 0: written before versions.
-  currentVersion    Int                @default(0) @map("current_version")
+  currentVersion    Int                  @default(0) @map("current_version")
 
-  // The target of an item link's composite key: the item, in its
+  // The target of a service link's composite key: the service, in its
   // organization, with its scope.
   @@unique([id, organizationId, scope])
   @@index([workspaceId])
@@ -622,8 +733,8 @@ model Secret {
 // A key's earlier values: one row per value a person set (create, a new
 // value, a restore), the newest 10 kept. A token the gateway refreshes is
 // not a version. The ciphertext is sealed for this row, never for the
-// item's, so it cannot be copied back into the item row.
-model ItemVersion {
+// key's, so it cannot be copied back into the key's row.
+model ServiceVersion {
   id              String   @id @default(uuid())
   organizationId  String   @map("organization_id")
   secretId        String   @map("secret_id")
@@ -643,7 +754,7 @@ model ItemVersion {
 
   @@unique([secretId, version])
   @@index([organizationId])
-  @@map("item_versions")
+  @@map("service_versions")
 }
 
 // ── Unified policy engine ──────────────────────────────────────────────────
@@ -665,12 +776,15 @@ model PolicyRuleV2 {
   // republishes — unlike the per-generation row `id`. Distinct rules get distinct
   // values (defaulted); a snapshot copies its source draft's.
   logicalId       String   @default(dbgenerated("gen_random_uuid()")) @map("logical_id")
-  // Origin of the rule: "custom" (authored) | "app_permission" | "blocklist"
-  // (materialized from the old model by the step-5 coherence bridge, until the
-  // old editors retire at step 7) | "default" (the terminal posture rule) |
-  // "equipment" (step 8, injection-only, derived from the live equipment
-  // model). The bridge re-materializes only the app_permission/blocklist/
-  // equipment rows, leaving custom + default untouched.
+  // Origin of the rule: "custom" (authored) | "permission" (a vault's level
+  // for one service, written by the permission service) | "default" (the
+  // terminal posture rule) | "app_permission" | "blocklist" | "equipment".
+  // The last three were written by a bridge that is gone. Nothing writes an
+  // "equipment" row now. The ones a database still holds are live data:
+  // injection-only rows left by the per-agent assignments before 3.0, which
+  // the upgrade to 3.0 pointed at their vault's profile, so each still selects its
+  // credential. They stay, with their readers, while a database may still
+  // hold them.
   source          String   @default("custom")
   name            String
   description     String?
@@ -696,30 +810,26 @@ model PolicyRuleV2 {
 }
 
 // One identity row per (rule, principal). Empty set on a rule = "any identity".
-// Exactly one of the four principal columns is set (DB CHECK).
+// Exactly one of the three principal columns is set (DB CHECK).
 model PolicyRuleIdentity {
   id        String  @id @default(uuid())
   ruleId    String  @map("rule_id")
-  agentId   String? @map("agent_id")
   userId    String? @map("user_id")
   groupId   String? @map("group_id")
   // A vault's access profile. The DB
   // CHECK `policy_rule_identities_one_principal` keeps exactly one of the
-  // four principal columns set.
+  // three principal columns set.
   profileId String? @map("access_profile_id")
 
   rule    PolicyRuleV2   @relation(fields: [ruleId], references: [id], onDelete: Cascade)
-  agent   Agent?         @relation(fields: [agentId], references: [id], onDelete: Cascade)
   user    User?          @relation("PolicyRuleIdentityUser", fields: [userId], references: [id], onDelete: Cascade)
   group   Group?         @relation(fields: [groupId], references: [id], onDelete: Cascade)
   profile AccessProfile? @relation(fields: [profileId], references: [id], onDelete: Cascade)
 
   // A rule binds each principal at most once (mirrors the sibling access tables).
-  @@unique([ruleId, agentId])
   @@unique([ruleId, userId])
   @@unique([ruleId, groupId])
   @@unique([ruleId, profileId])
-  @@index([agentId])
   @@index([userId])
   @@index([groupId])
   @@index([profileId])
@@ -728,7 +838,7 @@ model PolicyRuleIdentity {
 
 // ── Vault access profiles ───────────────────────────────────────────────────
 
-// What a vault's agents may reach. Hidden: never named outside the code.
+// What a vault's agent sessions may reach. Hidden: never named outside the code.
 // Every vault has exactly one, made in the same transaction as the vault.
 model AccessProfile {
   id             String   @id @default(uuid())
@@ -737,12 +847,10 @@ model AccessProfile {
 
   organization Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   vault        AccessProfileVault?  @relation("ProfileLink")
-  agents       AgentProfile[]       @relation("AgentProfile")
   identities   PolicyRuleIdentity[]
-  // The links and agent rows held to the profile's organization by the
-  // database. Never read: they only carry the keys.
+  // The link held to the profile's organization by the database. Never
+  // read: it only carries the key.
   vaultInOrg   AccessProfileVault[] @relation("ProfileLinkInOrg")
-  agentsInOrg  AgentProfile[]       @relation("AgentProfileInOrg")
 
   // The target of the links' composite keys.
   @@unique([id, organizationId])
@@ -772,26 +880,6 @@ model AccessProfileVault {
   @@map("access_profile_vaults")
 }
 
-// The profile an agent is attached to. The primary key on `agentId` means
-// one profile per agent. A missing row means no access.
-model AgentProfile {
-  agentId        String @id @map("agent_id")
-  profileId      String @map("access_profile_id")
-  organizationId String @map("organization_id")
-
-  agent        Agent          @relation(fields: [agentId], references: [id], onDelete: Cascade)
-  profile      AccessProfile  @relation("AgentProfile", fields: [profileId], references: [id], onDelete: Cascade)
-  organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  // The profile in the row's own organization, enforced by the database.
-  // Never read: it only carries the composite key.
-  // Optional in the client only: the columns are NOT NULL.
-  profileInOrg AccessProfile? @relation("AgentProfileInOrg", fields: [profileId, organizationId], references: [id, organizationId], onDelete: Cascade, map: "access_profile_agents_profile_in_org_fkey")
-
-  @@index([profileId])
-  @@index([organizationId])
-  @@map("access_profile_agents")
-}
-
 // Where the re-encrypt pass stopped, so a restart goes on from
 // there: one row per organization and encrypted column. `lastId` is the id
 // of the last row the pass finished in that column, and `doneAt` is set
@@ -814,21 +902,22 @@ model CryptoRewrapProgress {
   @@map("crypto_rewrap_progress")
 }
 
-// An organization's item made usable from a vault. One row per item and
-// vault, or one row with no vault: every vault of the organization.
+// An organization's service made usable from a vault. One row per service
+// and vault, or one row with no vault: every vault of the organization.
 //
-// The database holds both ends to the row's organization, and the item to
-// the organization scope: `itemScope` is always "organization" (a CHECK,
-// in SQL) and is part of the key to the item, so a vault's own item can
-// never be linked. Exactly one of the two item columns is set (a CHECK).
-// The two partial unique indexes per item column are in SQL too.
+// The database holds both ends to the row's organization, and the service
+// to the organization scope: `serviceScope` is always "organization" (a
+// CHECK, in SQL) and is part of the key to the service, so a vault's own
+// service can never be linked. Exactly one of the two service columns is
+// set (a CHECK). The two partial unique indexes per service column are in
+// SQL too.
 //
 // Every key is ON UPDATE NO ACTION: a cascade would write NULL into
-// `organizationId` when an item's organization is cleared.
-model ItemVaultLink {
+// `organizationId` when a service's organization is cleared.
+model ServiceVaultLink {
   id              String   @id @default(uuid())
   organizationId  String   @map("organization_id")
-  itemScope       String   @default("organization") @map("item_scope")
+  serviceScope    String   @default("organization") @map("service_scope")
   secretId        String?  @map("secret_id")
   appConnectionId String?  @map("app_connection_id")
   vaultId         String?  @map("vault_id")
@@ -836,33 +925,14 @@ model ItemVaultLink {
   createdAt       DateTime @default(now()) @map("created_at")
 
   organization  Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade, onUpdate: NoAction)
-  secret        Secret?        @relation(fields: [secretId, organizationId, itemScope], references: [id, organizationId, scope], onDelete: Cascade, onUpdate: NoAction, map: "item_vault_links_secret_in_org_fkey")
-  appConnection AppConnection? @relation(fields: [appConnectionId, organizationId, itemScope], references: [id, organizationId, scope], onDelete: Cascade, onUpdate: NoAction, map: "item_vault_links_app_connection_in_org_fkey")
-  vault         Workspace?     @relation(fields: [vaultId, organizationId], references: [id, organizationId], onDelete: Cascade, onUpdate: NoAction, map: "item_vault_links_vault_in_org_fkey")
+  secret        Secret?        @relation(fields: [secretId, organizationId, serviceScope], references: [id, organizationId, scope], onDelete: Cascade, onUpdate: NoAction, map: "service_vault_links_secret_in_org_fkey")
+  appConnection AppConnection? @relation(fields: [appConnectionId, organizationId, serviceScope], references: [id, organizationId, scope], onDelete: Cascade, onUpdate: NoAction, map: "service_vault_links_app_connection_in_org_fkey")
+  vault         Workspace?     @relation(fields: [vaultId, organizationId], references: [id, organizationId], onDelete: Cascade, onUpdate: NoAction, map: "service_vault_links_vault_in_org_fkey")
   createdByUser User?          @relation(fields: [createdByUserId], references: [id], onDelete: SetNull, onUpdate: NoAction)
 
   @@index([organizationId])
   @@index([vaultId])
-  @@map("item_vault_links")
-}
-
-// The record of the vault data move: which old row became which new one.
-// Ids only. No foreign key to the targets, because they span tables.
-model DataMoveOrigin {
-  id             String   @id @default(uuid())
-  organizationId String   @map("organization_id")
-  kind           String // "vault" | "secret" | "app_connection" | "rule"
-  sourceId       String   @map("source_id")
-  targetId       String   @map("target_id")
-  runId          String   @map("run_id")
-  createdAt      DateTime @default(now()) @map("created_at")
-
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-
-  @@unique([kind, sourceId, targetId])
-  @@index([kind, sourceId])
-  @@index([organizationId])
-  @@map("data_move_origins")
+  @@map("service_vault_links")
 }
 
 // One target row per (rule, destination). Empty set on a rule = "any
@@ -877,13 +947,13 @@ model PolicyRuleTarget {
   // kind = connection target the tools narrow the connection's provider app the
   // same way; injection still injects the whole connection regardless.
   appTools           String[] @default([]) @map("app_tools")
-  // kind = app (step 8): "organization" | "workspace" → inject ALL the agent's
+  // kind = app (step 8): "organization" | "workspace" → inject ALL the vault's
   // connections of `appProvider` at that level. NULL = the app-permission
   // block/allow rule (no injection). Only set when kind = "app".
   appConnectionScope String?  @map("app_connection_scope")
   appConnectionId    String?  @map("app_connection_id") // kind = connection
   secretId           String?  @map("secret_id") // kind = secret
-  // kind = secret (step 8): "organization" | "workspace" → inject ALL the agent's
+  // kind = secret (step 8): "organization" | "workspace" → inject ALL the vault's
   // secrets at that level ("all secrets"). Mutually exclusive with `secretId`
   // (specific secret). Only set when kind = "secret".
   secretScope        String?  @map("secret_scope")
@@ -910,25 +980,29 @@ model AuditLog {
   id             String        @id @default(uuid())
   workspaceId    String?       @map("vault_id")
   organizationId String?       @map("organization_id")
-  userId         String        @map("user_id")
-  userEmail      String        @map("user_email")
-  // Who acted. `user` (default): the row's user is the actor. `service`: a
-  // platform service acted on its own authority; `serviceActor` names it
-  // (its stable kebab-case id) and the user columns carry
-  // the org owner only to satisfy the FK, exactly as SCIM rows do today, so
-  // no reader may present the owner as having acted. Never a fabricated
-  // human and never the identity of whoever ran SQL.
+  // Set together, and only when a person acted.
+  userId         String?       @map("user_id")
+  userEmail      String?       @map("user_email")
+  // Who acted: a row has exactly one actor (CHECKs, in SQL). `user`
+  // (default): the row's user. `system`: a platform service acted on its own
+  // authority, `systemActor` names it (its stable kebab-case id) and the
+  // row names no person. `identity`: an identity acted, `identityId` names
+  // it and the row names no person. Never a fabricated human and never the
+  // identity of whoever ran SQL.
   actorKind      String        @default("user") @map("actor_kind")
-  serviceActor   String?       @map("service_actor")
+  systemActor    String?       @map("system_actor")
+  // Not a relation: the record outlives the identity's row.
+  identityId     String?       @map("identity_id")
   action         String
-  service        String
+  // The kind of thing the action was on ("agent-session", "service", ...).
+  resource       String
   status         String
   source         String        @default("app")
   metadata       Json?
   createdAt      DateTime      @default(now()) @map("created_at")
   workspace      Workspace?    @relation(fields: [workspaceId], references: [id])
   organization   Organization? @relation(fields: [organizationId], references: [id])
-  user           User          @relation(fields: [userId], references: [id])
+  user           User?         @relation(fields: [userId], references: [id], onDelete: Restrict)
 
   @@index([workspaceId, createdAt])
   @@index([organizationId, createdAt])
@@ -938,7 +1012,7 @@ model AuditLog {
 model RequestLog {
   id                   String   @id @default(uuid())
   workspaceId          String   @map("vault_id")
-  agentId              String   @map("agent_id")
+  agentSessionId       String   @map("agent_session_id")
   method               String
   host                 String
   path                 String
@@ -952,33 +1026,31 @@ model RequestLog {
   // pre-v2 rows, and OSS (its writer never binds it). The display NAME rides
   // extra_data.matched_rule_name (survives rule deletion).
   matchedRuleLogicalId String?  @map("matched_rule_logical_id")
-  // The ids of every item whose value this request carried: a secret id or
-  // an app connection id today, an item id after the vault data move. Ids only.
-  itemIds              String[] @default([]) @map("item_ids")
-  // The agent credential that made the request: the agent id until agent
-  // credentials carry their own id. Never the token.
-  credentialId         String?  @map("credential_id")
+  // The ids of every service whose value this request carried: a secret id
+  // or an app connection id. Ids only.
+  serviceIds           String[] @default([]) @map("service_ids")
   // allowed | blocked | approval | rate_limited. Null for older rows.
   decision             String?
   createdAt            DateTime @default(now()) @map("created_at")
 
   @@index([workspaceId, createdAt])
   // Built CONCURRENTLY by its own migration (no write lock on a live table).
-  @@index([itemIds], type: Gin)
+  @@index([serviceIds], type: Gin)
   @@map("request_logs")
 }
 
 model VaultConnection {
-  id              String    @id @default(uuid())
-  workspaceId     String    @map("vault_id")
+  id              String               @id @default(uuid())
+  workspaceId     String               @map("vault_id")
   provider        String
   name            String?
   status          String
-  connectionData  Json?     @map("connection_data")
-  lastConnectedAt DateTime? @map("last_connected_at")
-  createdAt       DateTime  @default(now()) @map("created_at")
-  updatedAt       DateTime  @updatedAt @map("updated_at")
-  workspace       Workspace @relation(fields: [workspaceId], references: [id])
+  connectionData  Json?                @map("connection_data")
+  lastConnectedAt DateTime?            @map("last_connected_at")
+  createdAt       DateTime             @default(now()) @map("created_at")
+  updatedAt       DateTime             @updatedAt @map("updated_at")
+  workspace       Workspace            @relation(fields: [workspaceId], references: [id])
+  sessionAccess   AgentSessionAccess[]
 
   @@unique([workspaceId, provider])
   @@map("external_sources")
@@ -1004,54 +1076,56 @@ model OnboardingSurvey {
 // ── App connections ──────────────────────────────────────────────────────
 
 model AppConnection {
-  id                 String             @id @default(uuid())
-  scope              String             @default("workspace") // "workspace" | "organization"
-  workspaceId        String?            @map("vault_id")
-  organizationId     String?            @map("organization_id")
+  id                 String               @id @default(uuid())
+  scope              String               @default("workspace") // "workspace" | "organization"
+  workspaceId        String?              @map("vault_id")
+  organizationId     String?              @map("organization_id")
   // The AppConfig whose credentials minted this connection (OAuth refresh
   // tokens are bound to that client). Null = platform/env credentials, a
   // connection method that needs no config, or minted before this link.
-  appConfigId        String?            @map("app_config_id")
+  appConfigId        String?              @map("app_config_id")
   // A connection built on another connection's grant instead of its own
   // provider consent — today a workspace GitHub App connection reusing an
   // installation already connected in the same org, narrowed to a repo subset.
   // Removing the source removes every connection built on it.
-  sourceConnectionId String?            @map("source_connection_id")
+  sourceConnectionId String?              @map("source_connection_id")
   provider           String // "github", "gmail", "google-calendar", "google-drive", etc.
-  label              String?            @map("label") // auto-populated from metadata (email/username)
-  status             String             @default("connected")
-  credentials        String?            @map("credentials") // encrypted JSON (access_token, refresh_token, etc.)
-  scopes             String[]           @default([])
+  label              String?              @map("label") // auto-populated from metadata (email/username)
+  status             String               @default("connected")
+  credentials        String?              @map("credentials") // encrypted JSON (access_token, refresh_token, etc.)
+  scopes             String[]             @default([])
   metadata           Json? // non-secret info (username, org, email)
   // The gateway refuses to send this credential over plain http:// unless
   // this is on. Off for every row until a person turns it on.
-  allowPlainHttp     Boolean            @default(false) @map("allow_plain_http")
-  connectedAt        DateTime           @default(now()) @map("connected_at")
+  allowPlainHttp     Boolean              @default(false) @map("allow_plain_http")
+  connectedAt        DateTime             @default(now()) @map("connected_at")
   // Set by the gateway when the provider refuses the OAuth refresh token
   // (`invalid_grant`): the account must be reconnected. Cleared by a reconnect.
-  reauthRequiredAt   DateTime?          @map("reauth_required_at")
+  reauthRequiredAt   DateTime?            @map("reauth_required_at")
   // When the credential was last set: by its connect, a reconnect, or the
   // gateway's token refresh.
-  rotatedAt          DateTime           @default(now()) @map("rotated_at")
+  rotatedAt          DateTime             @default(now()) @map("rotated_at")
   // When the gateway last injected it, written at most once an hour.
   // Null: never used.
-  lastUsedAt         DateTime?          @map("last_used_at")
-  // Off: the gateway ignores the item, whatever its permission says. A
+  lastUsedAt         DateTime?            @map("last_used_at")
+  // Off: the gateway ignores the service, whatever its permission says. A
   // pause a person sets, not a permission.
-  enabled            Boolean            @default(true)
-  // Set by a delete: the item is gone for agents and lists, and can be
-  // restored until the daily job destroys it 30 days later. Null: live.
-  deletedAt          DateTime?          @map("deleted_at") @db.Timestamptz(3)
-  updatedAt          DateTime           @updatedAt @map("updated_at")
-  workspace          Workspace?         @relation(fields: [workspaceId], references: [id])
-  organization       Organization?      @relation(fields: [organizationId], references: [id])
-  appConfig          AppConfig?         @relation(fields: [appConfigId], references: [id], onDelete: SetNull)
-  sourceConnection   AppConnection?     @relation("DerivedConnections", fields: [sourceConnectionId], references: [id], onDelete: Cascade)
-  derivedConnections AppConnection[]    @relation("DerivedConnections")
+  enabled            Boolean              @default(true)
+  // Set by a delete: the service is gone for agent sessions and lists, and
+  // can be restored until the daily job destroys it 30 days later. Null: live.
+  deletedAt          DateTime?            @map("deleted_at") @db.Timestamptz(3)
+  updatedAt          DateTime             @updatedAt @map("updated_at")
+  workspace          Workspace?           @relation(fields: [workspaceId], references: [id])
+  organization       Organization?        @relation(fields: [organizationId], references: [id])
+  appConfig          AppConfig?           @relation(fields: [appConfigId], references: [id], onDelete: SetNull)
+  sourceConnection   AppConnection?       @relation("DerivedConnections", fields: [sourceConnectionId], references: [id], onDelete: Cascade)
+  derivedConnections AppConnection[]      @relation("DerivedConnections")
   policyRuleTargets  PolicyRuleTarget[]
-  itemVaultLinks     ItemVaultLink[]
+  serviceVaultLinks  ServiceVaultLink[]
+  sessionAccess      AgentSessionAccess[]
+  accessRequests     AccessRequest[]
 
-  // The target of an item link's composite key: the item, in its
+  // The target of a service link's composite key: the service, in its
   // organization, with its scope.
   @@unique([id, organizationId, scope])
   @@index([sourceConnectionId])
@@ -1130,7 +1204,8 @@ model GroupMember {
 }
 
 // Workspace access bindings — the workspace's human gate (GRANT semantics: a row
-// grants access; agents live in workspaces, so no machine columns here).
+// grants access; an agent session is on a vault by its own row, so no machine
+// columns here).
 // Exactly one of userId/groupId per row (DB CHECK).
 model WorkspaceAccess {
   id              String   @id @default(uuid())
@@ -1243,27 +1318,38 @@ model ResendWebhook {
 }
 
 model CliAuthSession {
-  id            String   @id @default(uuid())
-  code          String   @unique
-  status        String   @default("pending") // "pending" | "confirmed" | "expired"
-  // The new managing key, encrypted with the server's secret key, until the
-  // first poll hands it out and clears it.
-  keyCiphertext String?  @map("key_ciphertext")
-  managingKeyId String?  @map("managing_key_id")
+  id                String   @id @default(uuid())
+  code              String   @unique
+  status            String   @default("pending") // "pending" | "confirmed" | "consumed" | "expired"
+  // The keys the sign-in made (the computer's auth key, and the managing
+  // key unless `useOnly`), sealed together with the server's secret key,
+  // until the first poll hands them out and clears this.
+  keyCiphertext     String?  @map("key_ciphertext")
+  managingKeyId     String?  @map("managing_key_id")
   // Which agent ran `onecli login` (claude, codex, ...), as the CLI said.
   // A label only: it is copied to the key and never decides access.
-  agentKind     String?  @map("agent_kind")
-  expiresAt     DateTime @map("expires_at")
-  createdAt     DateTime @default(now()) @map("created_at")
+  agentKind         String?  @map("agent_kind")
+  // `onecli login --use-only`: confirm makes the computer's auth key and no
+  // managing key.
+  useOnly           Boolean  @default(false) @map("use_only")
+  // What the terminal calls its computer. A label for a new identity.
+  computerName      String?  @map("computer_name")
+  // The computer the terminal says it already is. A hint, never a
+  // credential: confirm keeps it only when it is the confirming person's.
+  identityId        String?  @map("identity_id")
+  // The auth key confirm made.
+  identityAuthKeyId String?  @map("identity_auth_key_id")
+  expiresAt         DateTime @map("expires_at")
+  createdAt         DateTime @default(now()) @map("created_at")
 
   @@map("cli_auth_sessions")
 }
 
 // One device-code sign-in to an LLM provider (OpenAI / ChatGPT) a person
-// started from Add item. The dashboard polls it until it is no longer
+// started from Add service. The dashboard polls it until it is no longer
 // pending; each poll asks the provider once. `deviceAuthId` and `userCode`
 // are the provider's handle for this attempt, not credentials: the tokens
-// land encrypted on the Secret the row names in `itemId` and are never
+// land encrypted on the Secret the row names in `serviceId` and are never
 // stored here. Only the user who started it may read it.
 model LlmDeviceSignIn {
   id             String   @id @default(uuid())
@@ -1274,7 +1360,7 @@ model LlmDeviceSignIn {
   deviceAuthId   String   @map("device_auth_id")
   userCode       String   @map("user_code")
   status         String   @default("pending") // "pending" | "claimed" (one poll is exchanging the code) | "done" | "failed" | "expired"
-  itemId         String?  @map("item_id")
+  serviceId      String?  @map("service_id")
   error          String?
   expiresAt      DateTime @map("expires_at")
   createdAt      DateTime @default(now()) @map("created_at")
@@ -1394,15 +1480,15 @@ model IdempotencyKey {
 // One row per credit: a request the gateway forwarded with a credential
 // added and the upstream answered. `id` is the request id the gateway made,
 // so a batch written twice adds nothing. The organization, vault and agent
-// are the calling agent's own. `periodStart` is the first instant of the
+// session are the calling session's own. `periodStart` is the first instant of the
 // period the credit belongs to.
 // No foreign keys: the gateway writes these in batches off the request
-// path, and a row must outlive the agent or vault it names.
+// path, and a row must outlive the agent session or vault it names.
 model CreditEvent {
   id             String   @id
   organizationId String   @map("organization_id")
   vaultId        String?  @map("vault_id")
-  agentId        String?  @map("agent_id")
+  agentSessionId String?  @map("agent_session_id")
   periodStart    DateTime @map("period_start")
   createdAt      DateTime @default(now()) @map("created_at")
 
@@ -1411,19 +1497,20 @@ model CreditEvent {
   @@map("credit_events")
 }
 
-// The credits of one organization, vault and agent in one period: the
-// count of `credit_events`, written by the roll-up. An empty `vaultId` or
-// `agentId` stands for "none": a NULL would not be held to the unique key.
+// The credits of one organization, vault and agent session in one period:
+// the count of `credit_events`, written by the roll-up. An empty `vaultId`
+// or `agentSessionId` stands for "none": a NULL would not be held to the
+// unique key.
 model CreditUsage {
   id             String   @id @default(uuid())
   organizationId String   @map("organization_id")
   vaultId        String   @default("") @map("vault_id")
-  agentId        String   @default("") @map("agent_id")
+  agentSessionId String   @default("") @map("agent_session_id")
   periodStart    DateTime @map("period_start")
   count          Int
   updatedAt      DateTime @updatedAt @map("updated_at")
 
-  @@unique([organizationId, vaultId, agentId, periodStart])
+  @@unique([organizationId, vaultId, agentSessionId, periodStart])
   @@map("credit_usage")
 }
 
@@ -1441,21 +1528,23 @@ model CreditNotice {
   @@map("credit_notices")
 }
 
-// A sign-up an agent started: it holds a poll token, and shows its person a
-// short code. Neither is stored: each column holds the HMAC that
-// `lib/credentials.ts` makes, so a read of this table hands out no live
-// code. The row names no organization until a signed-in person approves
-// it. The agent itself is made when the poll token's holder collects, and
-// `agentId` is set then. Rows live 15 minutes and an hourly job in the
-// api-server deletes the expired ones.
+// An agent session request: an agent with no token asks its person for a
+// session. It holds a poll token, and shows its person a short code. Neither
+// is stored: each column holds the HMAC that `lib/credentials.ts` makes, so
+// a read of this table hands out no live code. The row names no
+// organization until a signed-in person approves it. The session itself is
+// made when the poll token's holder collects, and `sessionId` is set then.
+// Rows live 15 minutes and an hourly job in the api-server deletes the
+// expired ones.
 // No foreign key: rows are short-lived and the clean-up removes them.
-model AgentSignup {
+model AgentSessionRequest {
   id                  String    @id @default(uuid())
   userCodeHash        String    @unique @map("user_code_hash")
   pollTokenHash       String    @map("poll_token_hash")
   // What the agent proposed. null: the server picks a name.
   name                String?
-  runtime             String
+  // Where the agent says it runs. Null: it did not say.
+  runtime             String?
   // Which agent it says it is ("claude", "codex"): a label for the agent
   // the collect makes. It never decides access. Null: not known.
   kind                String?
@@ -1467,8 +1556,14 @@ model AgentSignup {
   decidedByUserId     String?   @map("decided_by_user_id")
   decidedByUserEmail  String?   @map("decided_by_user_email")
   decidedAt           DateTime? @map("decided_at")
-  // The agent the collect made.
-  agentId             String?   @map("agent_id")
+  // What the approval chose for the session: its services and sources
+  // (ids, already resolved in the vault) and its end. A null end on an
+  // approved row means "until ended".
+  serviceIds          String[]  @default([]) @map("service_ids")
+  sourceIds           String[]  @default([]) @map("source_ids")
+  sessionExpiresAt    DateTime? @map("session_expires_at")
+  // The agent session the collect made.
+  sessionId           String?   @map("session_id")
   // Seconds the agent must leave between polls. Grows by 5 on a poll that
   // came too soon.
   pollIntervalSeconds Int       @default(5) @map("poll_interval_seconds")
@@ -1477,22 +1572,22 @@ model AgentSignup {
   createdAt           DateTime  @default(now()) @map("created_at")
 
   @@index([expiresAt])
-  @@map("agent_signups")
+  @@map("agent_session_requests")
 }
 
-// The counters behind the sign-up limits, shared by every API process:
-// one row per client address (creates in an hour) and one per person (wrong
-// codes in 15 minutes, then a lock). An address row's `key` holds a keyed
+// The counters behind the limits on agent session requests, shared by every
+// API process: one row per client address (requests made in an hour) and one
+// per person (wrong codes in 15 minutes, then a lock). An address row's `key` holds a keyed
 // hash, never the address. A person row's holds the person's id. The
 // hourly clean-up deletes rows whose window and lock are over.
-model SignupThrottle {
+model AgentSessionRequestThrottle {
   key         String    @id
   windowStart DateTime  @map("window_start")
   count       Int
   lockedUntil DateTime? @map("locked_until")
 
   @@index([windowStart])
-  @@map("signup_throttles")
+  @@map("agent_session_request_throttles")
 }
 
 // A Stripe webhook event this server has taken, by Stripe's event id. The

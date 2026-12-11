@@ -7,12 +7,12 @@ import { describe, expect, it } from "vitest";
  * of any `/v2` call has a field named like a value. Walks every response
  * schema of the checked-in OpenAPI file, following `$ref`s, and fails on a
  * field called `value`, `token`, `secret`, `password`, `ciphertext`,
- * `credential(s)`, `pollToken` or anything starting with `encrypted`. Three
- * answers show a secret once, on purpose, and none is a vault item: a new
- * key (field `key`), a newly connected agent (field `credential`, from the
- * connect call or from the poll of a sign-up the agent started), and a new
- * sign-up's `pollToken`. Each is allowed by its exact place, and nowhere
- * else.
+ * `credential(s)`, `pollToken` or anything starting with `encrypted`. Four
+ * answers show a secret once, on purpose, and none is a vault service: a new
+ * key (field `key`), a new agent session's `token` (from the call that
+ * starts it, or from the poll of a request the agent made), and a new
+ * agent session request's `pollToken`. Each is allowed by its exact place,
+ * and nowhere else.
  */
 
 const VALUE_NAMED =
@@ -20,9 +20,9 @@ const VALUE_NAMED =
 
 /** The value-named fields a `/v2` answer may have, and where. */
 const SHOWN_ONCE = [
-  { name: "credential", at: "CreatedAgent" },
-  { name: "credential", at: "CollectedAgentSignup" },
-  { name: "pollToken", at: "StartedAgentSignup" },
+  { name: "token", at: "StartedAgentSession" },
+  { name: "token", at: "CollectedAgentSessionRequest" },
+  { name: "pollToken", at: "StartedAgentSessionRequest" },
 ];
 
 const isShownOnce = (field: { name: string; at: string }) =>
@@ -103,12 +103,13 @@ describe("/v2 answers carry no value", () => {
     expect(hits).toEqual([]);
   });
 
-  it("the agent's credential is in the connect answer and the sign-up's collect answer only", () => {
-    const shown = responseFields().filter((f) => f.name === "credential");
+  it("a session's token is in the start and the request's collect answers only", () => {
+    const shown = responseFields().filter((f) => f.name === "token");
     expect(shown).toEqual([
-      { name: "credential", at: "CollectedAgentSignup" },
-      { name: "credential", at: "CreatedAgent" },
+      { name: "token", at: "CollectedAgentSessionRequest" },
+      { name: "token", at: "StartedAgentSession" },
     ]);
+    expect(responseFields().filter((f) => f.name === "credential")).toEqual([]);
     // Each schema is reached from one call only.
     const usersOf = (schema: string) =>
       Object.entries(doc.paths).flatMap(([path, ops]) =>
@@ -116,31 +117,35 @@ describe("/v2 answers carry no value", () => {
           .filter(([, op]) => JSON.stringify(op).includes(`/${schema}"`))
           .map(([method]) => `${method.toUpperCase()} ${path}`),
       );
-    expect(usersOf("CreatedAgent")).toEqual(["POST /v2/agents"]);
-    expect(usersOf("CollectedAgentSignup")).toEqual([
-      "POST /v2/agent-signups/{id}/token",
+    expect(usersOf("StartedAgentSession")).toEqual(["POST /v2/agent-sessions"]);
+    expect(usersOf("CollectedAgentSessionRequest")).toEqual([
+      "POST /v2/agent-session-requests/{id}/token",
     ]);
   });
 
-  it("a sign-up's poll token is in the answer that starts it only", () => {
+  it("a session request's poll token is in the answer that starts it only", () => {
     const shown = responseFields().filter((f) => f.name === "pollToken");
-    expect(shown).toEqual([{ name: "pollToken", at: "StartedAgentSignup" }]);
+    expect(shown).toEqual([
+      { name: "pollToken", at: "StartedAgentSessionRequest" },
+    ]);
     const users = Object.entries(doc.paths).flatMap(([path, ops]) =>
       Object.entries(ops)
         .filter(([, op]) =>
-          JSON.stringify(op.responses).includes('/StartedAgentSignup"'),
+          JSON.stringify(op.responses).includes('/StartedAgentSessionRequest"'),
         )
         .map(([method]) => `${method.toUpperCase()} ${path}`),
     );
-    expect(users).toEqual(["POST /v2/agent-signups"]);
+    expect(users).toEqual(["POST /v2/agent-session-requests"]);
   });
 
-  it("no answer of a sign-up carries the code a person types, but the one that starts it", () => {
+  it("no answer of a session request carries the code a person types, but the one that starts it", () => {
     const shown = responseFields().filter((f) => f.name === "userCode");
-    expect(shown).toEqual([{ name: "userCode", at: "StartedAgentSignup" }]);
+    expect(shown).toEqual([
+      { name: "userCode", at: "StartedAgentSessionRequest" },
+    ]);
   });
 
-  it("the walk reaches the item answers", () => {
+  it("the walk reaches the service answers", () => {
     const names = new Set(responseFields().map((f) => f.name));
     for (const name of ["kind", "hosts", "permissionSummary", "tools"]) {
       expect(names.has(name)).toBe(true);
@@ -149,7 +154,7 @@ describe("/v2 answers carry no value", () => {
 
   it("the walk reaches the audit answer", () => {
     const names = new Set(responseFields().map((f) => f.name));
-    for (const name of ["serviceActor", "actorKind", "metadata"]) {
+    for (const name of ["systemActor", "actorKind", "metadata"]) {
       expect(names.has(name)).toBe(true);
     }
   });
@@ -167,7 +172,7 @@ describe("/v2 answers carry no value", () => {
     ]) {
       expect(VALUE_NAMED.test(name)).toBe(true);
     }
-    for (const name of ["name", "hosts", "service", "kind"]) {
+    for (const name of ["name", "hosts", "app", "kind"]) {
       expect(VALUE_NAMED.test(name)).toBe(false);
     }
   });

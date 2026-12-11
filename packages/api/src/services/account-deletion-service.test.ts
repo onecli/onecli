@@ -7,7 +7,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  * fresh one on the next session sync. The law pinned here:
  *
  *   - an org the user owns alone is DELETED (with all its workspaces);
- *   - an org shared with others is LEFT (personal workspaces only);
+ *   - an org shared with others is LEFT (the leaver's sole workspaces only);
  *   - an org the user owns WITH other members BLOCKS the whole deletion
  *     (409), before anything is destroyed;
  *   - leaves run before deletes, so a license-freeze on delete cannot fire
@@ -31,7 +31,7 @@ const state = vi.hoisted(() => ({
       workspaces: { id: string; name: string | null }[];
     };
   }[],
-  personal: {} as Record<string, { id: string; name: string | null }[]>,
+  sole: {} as Record<string, { id: string; name: string | null }[]>,
   /** Orgs where the user still has invitations they sent. */
   authoredIn: [] as string[],
   /** Owner found per org for the reassignment (null = broken org). */
@@ -58,8 +58,8 @@ vi.mock("../lib/gateway-invalidate", () => ({
   },
 }));
 vi.mock("./team-service", () => ({
-  findDeletablePersonalWorkspaces: async (orgId: string) =>
-    (state.personal[orgId] ?? []).map((w) => ({ ...w, channelApps: [] })),
+  findDeletableWorkspaces: async (orgId: string) =>
+    (state.sole[orgId] ?? []).map((w) => ({ ...w, channelApps: [] })),
   removeMember: async (
     orgId: string,
     _userId: string,
@@ -118,6 +118,13 @@ vi.mock("@onecli/db", () => {
     user: { delete: recorded("user.delete") },
     onboardingSurvey: { deleteMany: recorded("onboardingSurvey.deleteMany") },
     auditLog: { deleteMany: recorded("auditLog.deleteMany") },
+    // No live session here: the pg test of sessions covers the ending.
+    agentSession: {
+      updateManyAndReturn: async () => {
+        state.calls.push("agentSession.end");
+        return [];
+      },
+    },
   };
   return {
     db: {
@@ -169,6 +176,7 @@ const org = (
 
 const USER_ROW_TEARDOWN = [
   "workspace.orphan",
+  "agentSession.end",
   "onboardingSurvey.deleteMany",
   "auditLog.deleteMany",
   "policy.drop:user:u1",
@@ -178,7 +186,7 @@ const USER_ROW_TEARDOWN = [
 describe("account deletion with organizations", () => {
   beforeEach(() => {
     state.memberships = [];
-    state.personal = {};
+    state.sole = {};
     state.authoredIn = [];
     state.ownerOf = {};
     state.policyOrgs = [];
@@ -193,7 +201,7 @@ describe("account deletion with organizations", () => {
       org("shared", "member", 2),
       org("boss", "owner", 3, [{ id: "w9", name: "Team" }]),
     ];
-    state.personal = { shared: [{ id: "w2", name: "Personal" }] };
+    state.sole = { shared: [{ id: "w2", name: "Dana's vault" }] };
     const impacts = await planAccountDeletion(USER.userId);
     expect(impacts.map((i) => [i.organizationId, i.outcome])).toEqual([
       ["solo", "delete"],
@@ -201,7 +209,9 @@ describe("account deletion with organizations", () => {
       ["boss", "blocked"],
     ]);
     expect(impacts[0]!.workspaces).toEqual([{ id: "w1", name: "Mine" }]);
-    expect(impacts[1]!.workspaces).toEqual([{ id: "w2", name: "Personal" }]);
+    expect(impacts[1]!.workspaces).toEqual([
+      { id: "w2", name: "Dana's vault" },
+    ]);
     // Blocked orgs list nothing to destroy — nothing will be.
     expect(impacts[2]!.workspaces).toEqual([]);
     expect(impacts[2]!.otherMemberCount).toBe(3);

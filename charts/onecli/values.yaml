@@ -32,10 +32,10 @@ trustedOrigins: ""
 trustedProxies: ""
 
 agentProxy:
-  # -- How new agents (`oc_agent_` credentials) are told to reach the
+  # -- How agent sessions (`oc_agent_` tokens) are told to reach the
   # gateway: `http` or `https`. Set `https` when the gateway ends TLS for
   # agents (its TLS pair is set, or a TLS load balancer sits in front): such
-  # a gateway refuses an agent credential sent in plain.
+  # a gateway refuses a session's token sent in plain.
   scheme: http
   # -- `host:port` agents are sent to when `scheme` is `https`. Empty: the
   # gateway's plain address (a gateway with its own TLS pair serves both on

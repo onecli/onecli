@@ -1,3 +1,4 @@
+import { noRequestsClosedYet } from "../services/access-request-expiry";
 import { Hono } from "hono";
 import type { ApiEnv } from "../types";
 import { auth } from "../middleware/auth";
@@ -15,7 +16,7 @@ import { flushGatewayCache } from "../lib/gateway-invalidate";
 import {
   withAudit,
   AUDIT_ACTIONS,
-  AUDIT_SERVICES,
+  AUDIT_RESOURCES,
   AUDIT_SOURCE,
 } from "../services/audit-service";
 
@@ -71,16 +72,22 @@ export const orgConnectionRoutes = () => {
       select: { provider: true },
     });
 
+    const closed = noRequestsClosedYet();
     await withAudit(
-      () => deleteConnection({ organizationId }, connectionId),
+      () =>
+        deleteConnection({ organizationId }, connectionId, undefined, closed),
       () => ({
         organizationId,
         userId: authCtx.userId,
         userEmail: authCtx.userEmail,
         action: AUDIT_ACTIONS.DISCONNECT,
-        service: AUDIT_SERVICES.APP_CONNECTION,
+        resource: AUDIT_RESOURCES.APP_CONNECTION,
         source: AUDIT_SOURCE.API,
-        metadata: { connectionId, scope: "organization" },
+        metadata: {
+          connectionId,
+          scope: "organization",
+          closedRequests: closed.count,
+        },
       }),
     );
 
@@ -129,7 +136,7 @@ export const orgConnectionRoutes = () => {
         userId: authCtx.userId,
         userEmail: authCtx.userEmail,
         action: AUDIT_ACTIONS.UPDATE,
-        service: AUDIT_SERVICES.APP_CONNECTION,
+        resource: AUDIT_RESOURCES.APP_CONNECTION,
         source: AUDIT_SOURCE.API,
         metadata: {
           connectionId,

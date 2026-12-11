@@ -38,8 +38,8 @@ interface Row {
   id: string;
   createdAt: string;
   vaultId: string;
-  agentId: string;
-  agentName: string | null;
+  sessionId: string;
+  sessionName: string | null;
   method: string;
   host: string;
   path: string;
@@ -47,7 +47,7 @@ interface Row {
   status: number;
   latencyMs: number;
   result: string | null;
-  itemIds: string[];
+  serviceIds: string[];
 }
 interface Page {
   data: Row[];
@@ -72,12 +72,12 @@ const ids = async (query = "", user = OWNER, org = ORG) =>
 const log = (
   n: number,
   vault: string,
-  agent: string,
+  session: string,
   decision: string | null,
 ) => ({
   id: `${P}log-${String(n).padStart(2, "0")}`,
   workspaceId: vault,
-  agentId: agent,
+  agentSessionId: session,
   method: "POST",
   host: "api.example.com",
   path: `/things/${n}`,
@@ -86,7 +86,7 @@ const log = (
   latencyMs: 10 + n,
   injectionCount: 1,
   decision,
-  itemIds: [`${P}item-${n}`],
+  serviceIds: [`${P}service-${n}`],
   // Never answered: a rule's name and who approved live here.
   extraData: { matched_rule_name: PLANTED, approved_by: PLANTED },
   createdAt: new Date(Date.UTC(2026, 0, 1, 0, n)),
@@ -143,7 +143,7 @@ describe.skipIf(!PROOF_URL)("GET /v2/activity (real PostgreSQL)", () => {
     await db.requestLog.deleteMany({
       where: { workspaceId: { in: VAULTS } },
     });
-    await db.agent.deleteMany({ where: { workspaceId: { in: VAULTS } } });
+    // Deleting a vault deletes its agent sessions with it.
     await db.workspace.deleteMany({ where: { id: { in: VAULTS } } });
     await db.auditLog.deleteMany({ where: { userId: { in: USERS } } });
     await db.organizationMember.deleteMany({
@@ -199,17 +199,20 @@ describe.skipIf(!PROOF_URL)("GET /v2/activity (real PostgreSQL)", () => {
         },
       });
     }
-    for (const [id, vault] of [
-      [A1, V1],
-      [A2, V2],
-      [OA, OV],
+    for (const [id, vault, org] of [
+      [A1, V1, ORG],
+      [A2, V2, ORG],
+      [OA, OV, OTHER_ORG],
     ] as const) {
-      await db.agent.create({
+      await db.agentSession.create({
         data: {
           id,
-          workspaceId: vault,
+          organizationId: org,
+          vaultId: vault,
           name: `bot-${id}`,
-          identifier: id,
+          tokenId: `${id}-token`,
+          secretHash: `${id}-hash`,
+          startedVia: "dashboard",
         },
       });
     }
@@ -222,8 +225,8 @@ describe.skipIf(!PROOF_URL)("GET /v2/activity (real PostgreSQL)", () => {
         log(5, V2, A2, "approval"),
         log(6, OV, OA, "allowed"),
         log(7, V1, A1, "rate_limited"),
-        // A row that names this organization's agent on the other
-        // organization's vault: the vault decides, never the agent.
+        // A row that names this organization's session on the other
+        // organization's vault: the vault decides, never the session.
         log(8, OV, A1, "allowed"),
       ],
     });
@@ -252,8 +255,8 @@ describe.skipIf(!PROOF_URL)("GET /v2/activity (real PostgreSQL)", () => {
       id: L(7),
       createdAt: "2026-01-01T00:07:00.000Z",
       vaultId: V1,
-      agentId: A1,
-      agentName: `bot-${A1}`,
+      sessionId: A1,
+      sessionName: `bot-${A1}`,
       method: "POST",
       host: "api.example.com",
       path: "/things/7",
@@ -261,16 +264,16 @@ describe.skipIf(!PROOF_URL)("GET /v2/activity (real PostgreSQL)", () => {
       status: 200,
       latencyMs: 17,
       result: "rate_limited",
-      itemIds: [`${P}item-7`],
-      // No such item exists, so it has no name: left out.
-      items: [],
+      serviceIds: [`${P}service-7`],
+      // No such service exists, so it has no name: left out.
+      services: [],
     });
     // A row older than the result column answers null, not a guess.
     expect(body.data.find((row) => row.id === L(4))?.result).toBeNull();
-    // The other organization's row names an agent of this organization:
+    // The other organization's row names a session of this organization:
     // its name is not read across the fence.
     const other = await page("", OTHER, OTHER_ORG);
-    expect(other.data.map((row) => [row.id, row.agentName])).toEqual([
+    expect(other.data.map((row) => [row.id, row.sessionName])).toEqual([
       [L(8), null],
       [L(6), `bot-${OA}`],
     ]);
@@ -287,14 +290,14 @@ describe.skipIf(!PROOF_URL)("GET /v2/activity (real PostgreSQL)", () => {
     }
   });
 
-  it("?agent= narrows inside the caller's vaults only", async () => {
-    expect(await ids(`?agent=${A2}`)).toEqual([L(5), L(3)]);
-    // Another organization's agent: nothing.
-    expect(await ids(`?agent=${OA}`)).toEqual([]);
-    // This organization's agent named on the other one's vault: the row
+  it("?session= narrows inside the caller's vaults only", async () => {
+    expect(await ids(`?session=${A2}`)).toEqual([L(5), L(3)]);
+    // Another organization's session: nothing.
+    expect(await ids(`?session=${OA}`)).toEqual([]);
+    // This organization's session named on the other one's vault: the row
     // stays with that vault's organization.
-    expect(await ids(`?agent=${A1}`)).toEqual([L(7), L(4), L(2), L(1)]);
-    expect(await ids(`?agent=${A1}`, OTHER, OTHER_ORG)).toEqual([L(8)]);
+    expect(await ids(`?session=${A1}`)).toEqual([L(7), L(4), L(2), L(1)]);
+    expect(await ids(`?session=${A1}`, OTHER, OTHER_ORG)).toEqual([L(8)]);
   });
 
   it("filters by result and by time, ends included", async () => {

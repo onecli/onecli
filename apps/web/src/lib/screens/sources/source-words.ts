@@ -5,7 +5,7 @@ import {
   type SourceProvider,
   type SourceStatus,
 } from "@/lib/api/gateway-sources";
-import { dayOf } from "@/lib/screens/items/item-words";
+import { dayOf } from "@/lib/screens/services/service-words";
 
 /** Every sentence of the "External sources" panel, in one place. */
 
@@ -72,8 +72,23 @@ export const KEEPER_METHOD_WORDS: Record<
   },
 };
 
+/**
+ * The panel's first words. How a paired password manager is used is said
+ * on its own row (`sourceUse`): the two kinds differ, and the API says
+ * which a pairing is.
+ */
 export const sheetIntro = (vaultName: string): string =>
-  `Agents on ${vaultName} can use credentials fetched from these, on demand. Nothing is stored in OneCLI.`;
+  `The password managers ${vaultName} can fetch credentials from. They are fetched on demand. Nothing is stored in OneCLI.`;
+
+/**
+ * How a paired password manager is used, from the API's `sessionsCanList`.
+ * Pairing alone gives no session anything, and the row says what does, so
+ * nobody pairs one and wonders why their agent gets nothing from it.
+ */
+export const sourceUse = (sessionsCanList: boolean): string =>
+  sessionsCanList
+    ? "An agent session uses it only when it was started with it, or given it after."
+    : "A key that points at it works for every agent session that has the key.";
 
 /** How one password manager stands on the vault, as the row shows it. */
 export type SourceStanding =
@@ -172,5 +187,16 @@ export const disconnectTitle = (
   vaultName: string,
 ): string => `Disconnect ${SOURCE_NAMES[provider]} from ${vaultName}?`;
 
-export const disconnectEffect = (vaultName: string): string =>
-  `Agents on ${vaultName} stop getting credentials from it on their next request.`;
+/**
+ * What disconnecting does, by how the password manager is used. Not
+ * known (its row was not read): the words that are true of both.
+ */
+export const disconnectEffect = (
+  vaultName: string,
+  sessionsCanList: boolean | undefined,
+): string =>
+  sessionsCanList === true
+    ? `The agent sessions on ${vaultName} that were given it stop getting credentials from it on their next request.`
+    : sessionsCanList === false
+      ? `The keys on ${vaultName} that point at it stop working on the next request.`
+      : `Agent sessions on ${vaultName} stop getting credentials from it on their next request.`;

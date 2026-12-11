@@ -4,11 +4,23 @@ use http_body_util::{Either, Full};
 use hyper::body::Bytes;
 use hyper::header::HeaderValue;
 use hyper::{Response, StatusCode};
-use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use percent_encoding::{utf8_percent_encode, AsciiSet, PercentEncode, NON_ALPHANUMERIC};
+
+/// Everything but the unreserved characters of a URL (letters, digits,
+/// `-`, `.`, `_`, `~`) is encoded. An id or a host name then reads in a
+/// link as it is written: these links are printed for a person.
+const QUERY_VALUE: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+/// `value` as the value of a query parameter in a link the gateway builds.
+fn query_value(value: &str) -> PercentEncode<'_> {
+    utf8_percent_encode(value, QUERY_VALUE)
+}
 
 use approval::hold::Rejection;
-
-use crate::connect::{InactiveApp, SecretKind, UnavailableVault};
 
 /// The header on every answer the gateway makes itself, naming why it
 /// answered instead of the upstream. A forwarded answer carries none.
@@ -25,7 +37,7 @@ pub enum Decision {
     Blocked,
     /// Held for a person's approval.
     NeedsApproval,
-    /// The request needs a credential this agent does not have.
+    /// The request needs a credential this agent session does not have.
     NoCredential,
     /// The destination is not one the gateway sends to.
     DestinationRefused,
@@ -69,7 +81,7 @@ pub fn throttled(retry_after_secs: u64) -> Response<axum::body::Body> {
     })
 }
 
-/// 407 Proxy Authentication Required — agent token is missing or invalid.
+/// 407 Proxy Authentication Required: session token is missing or invalid.
 pub fn proxy_auth_required() -> Response<axum::body::Body> {
     decided(Decision::Unauthenticated, {
         let mut resp = Response::new(axum::body::Body::empty());
@@ -82,7 +94,7 @@ pub fn proxy_auth_required() -> Response<axum::body::Body> {
     })
 }
 
-/// 401 Unauthorized: an address-form request with no agent credential, or
+/// 401 Unauthorized: an address-form request with no session token, or
 /// one that did not check out. One answer for every kind, as the 407.
 pub fn bearer_required() -> Response<axum::body::Body> {
     decided(Decision::Unauthenticated, {
@@ -90,7 +102,7 @@ pub fn bearer_required() -> Response<axum::body::Body> {
             StatusCode::UNAUTHORIZED,
             serde_json::json!({
                 "error": "unauthenticated",
-                "message": "Send the agent credential as Authorization: Bearer oc_agent_...",
+                "message": "Send the agent session's token as Authorization: Bearer oc_agent_...",
             }),
         );
         resp.headers_mut().insert(
@@ -101,14 +113,14 @@ pub fn bearer_required() -> Response<axum::body::Body> {
     })
 }
 
-/// The same 407, with a body that says to use TLS: an agent credential
+/// The same 407, with a body that says to use TLS: a session token
 /// sent over the plain port of a gateway that serves TLS on it. The body
 /// names no part of the credential.
 pub fn proxy_auth_required_use_tls() -> Response<axum::body::Body> {
     decided(Decision::Unauthenticated, {
         let body = serde_json::json!({
             "error": "use_tls",
-            "message": "This gateway takes agent credentials over TLS only. Use the https:// proxy URL.",
+            "message": "This gateway takes agent session tokens over TLS only. Use the https:// proxy URL.",
         });
         let mut resp = Response::new(axum::body::Body::from(body.to_string()));
         *resp.status_mut() = StatusCode::PROXY_AUTHENTICATION_REQUIRED;
@@ -150,7 +162,7 @@ pub fn not_on_internal_port() -> Response<axum::body::Body> {
     })
 }
 
-/// The address form's 401 for an agent credential sent over plain to a
+/// The address form's 401 for a session token sent over plain to a
 /// gateway that serves TLS: the same `use_tls` error as the proxy's 407,
 /// pointing at the https:// address rather than a proxy URL.
 pub fn bearer_required_use_tls() -> Response<axum::body::Body> {
@@ -159,7 +171,7 @@ pub fn bearer_required_use_tls() -> Response<axum::body::Body> {
             StatusCode::UNAUTHORIZED,
             serde_json::json!({
                 "error": "use_tls",
-                "message": "This gateway takes agent credentials over TLS only. Use the https:// address.",
+                "message": "This gateway takes agent session tokens over TLS only. Use the https:// address.",
             }),
         );
         resp.headers_mut().insert(
@@ -183,7 +195,7 @@ pub(crate) mod test_support {
     use hyper::Response;
 
     pub(crate) type TestBody =
-        ForwardBody<futures_util::stream::Empty<Result<Frame<Bytes>, reqwest::Error>>>;
+        ForwardBody<futures_util::stream::Empty<Result<Frame<Bytes>, context::BodyError>>>;
 
     pub(crate) async fn body_json(resp: Response<TestBody>) -> serde_json::Value {
         use http_body_util::BodyExt;
@@ -203,21 +215,24 @@ pub(crate) mod test_support {
 // one a request received (`RequestDecision::NeedsConnection`), so the code in
 // the body and the code in the log come from one definition.
 
-/// A known app's host (or a provider's generic alias host) with no connection
-/// attached: the agent is pointed at the native connect link.
-pub const ERROR_APP_NOT_CONNECTED: &str = "app_not_connected";
-/// Credentials exist, but this agent was not granted them.
-pub const ERROR_ACCESS_RESTRICTED: &str = "access_restricted";
-/// No credential of any kind for this host: the custom-secret nudge.
-pub const ERROR_CREDENTIAL_NOT_FOUND: &str = "credential_not_found";
+/// Nothing in the vault serves this host: the agent asks its person for it.
+pub const ERROR_NO_SERVICE: &str = "no_service";
+/// The vault has a service for this host and the session does not include it.
+pub const ERROR_NOT_IN_SESSION: &str = "not_in_session";
 /// A host-bound connection exists, but the request went to another host.
-pub const ERROR_CONNECTION_HOST_MISMATCH: &str = "connection_host_mismatch";
+/// The session lists a service for this host and the vault has set no
+/// permission for it.
+pub const ERROR_PERMISSION_NOT_SET: &str = "permission_not_set";
+/// The session lists a service for this host and the vault has the whole
+/// service at never: its credential is withheld, the call is not blocked.
+pub const ERROR_PERMISSION_NEVER: &str = "permission_never";
+pub const ERROR_SERVICE_HOST_MISMATCH: &str = "service_host_mismatch";
 /// The agent holds a credential for this host, but its value could not be
 /// produced, so nothing was injected.
 pub const ERROR_CREDENTIAL_UNAVAILABLE: &str = "credential_unavailable";
 /// The connection's provider refused its stored credential for good: only
 /// the user reconnecting the account fixes it.
-pub const ERROR_CONNECTION_NEEDS_RECONNECT: &str = "connection_needs_reconnect";
+pub const ERROR_SERVICE_NEEDS_RECONNECT: &str = "service_needs_reconnect";
 /// A plain `http://` request would have carried a credential that was not
 /// allowed over clear text, so it was refused before anything was dialed.
 pub const ERROR_CLEARTEXT_REFUSED: &str = "cleartext_refused";
@@ -231,10 +246,8 @@ pub const ERROR_DESTINATION_LOOKUP_TIMEOUT: &str = "destination_lookup_timeout";
 // startup warnings and the hooks' agent-facing responses); re-exported so existing
 // paths hold.
 pub use context::{
-    dashboard_url, resolved_dashboard, scoped_url, DashboardUrlSource, DASHBOARD_URL_FALLBACK,
+    dashboard_url, resolved_dashboard, vault_link, DashboardUrlSource, DASHBOARD_URL_FALLBACK,
 };
-
-use context::ConnectingAgent;
 
 /// Build a JSON response with the given status code and body.
 /// Used directly for gateway-authored success responses (token-endpoint and
@@ -300,409 +313,341 @@ pub fn bad_gateway() -> Response<axum::body::Body> {
     )
 }
 
-/// Build the shared JSON body for multiple-connections responses.
-fn multiple_connections_json(
-    connections: &[crate::connect::ConnectionChoice],
-) -> serde_json::Value {
-    let hdr = crate::connect::CONNECTION_ID_HEADER;
+/// The shared body when more than one of the session's services serves a
+/// request: several accounts of one app, several apps on one path, or
+/// several custom keys on one slot. Each choice names its app.
+fn multiple_services_json(services: &[crate::connect::ServiceChoice]) -> serde_json::Value {
+    let hdr = crate::connect::SERVICE_ID_HEADER;
     serde_json::json!({
-        "error": "multiple_connections",
-        "message": format!("Multiple connections exist for this provider. Specify which one to use with the {hdr} header."),
-        "connections": connections,
+        "error": "multiple_services",
+        "message": format!(
+            "More than one service of this agent session serves this request. \
+             Name the one to use with the {hdr} header. \
+             If you cannot tell which one from context, ask your person."
+        ),
+        "services": services,
         "header": hdr,
-        "example": format!("{hdr}: {}", connections.first().map(|c| c.id.as_str()).unwrap_or("CONNECTION_ID")),
+        "example": format!("{hdr}: {}", services.first().map(|c| c.id.as_str()).unwrap_or("SERVICE_ID")),
     })
 }
 
-/// 409 Conflict — multiple connections, agent must specify which one (axum body).
-pub fn multiple_connections_axum(
-    connections: &[crate::connect::ConnectionChoice],
+/// 409 Conflict: several services serve the request, the agent must name one (axum body).
+pub fn multiple_services_axum(
+    services: &[crate::connect::ServiceChoice],
 ) -> Response<axum::body::Body> {
     with_no_retry(json_error_axum(
         StatusCode::CONFLICT,
-        multiple_connections_json(connections),
+        multiple_services_json(services),
     ))
 }
 
-/// The dashboard link that connects a new account of `provider`: the
-/// connections page with the app's connect flow open. With the agent that
-/// asked, the link names it twice: `agent_name` so the dashboard can say why,
-/// `agent_id` so the account connected through it is switched on for that
-/// agent (the API fences the id to the workspace before using it).
-fn connect_url(
-    provider: &str,
-    agent: Option<ConnectingAgent<'_>>,
-    workspace_id: Option<&str>,
-) -> String {
-    let base = scoped_url(dashboard_url(), "", workspace_id);
-    match agent {
-        Some(agent) => format!(
-            "{base}/connections?connect={provider}&source=agent&agent_name={}&agent_id={}",
-            utf8_percent_encode(agent.name, NON_ALPHANUMERIC),
-            utf8_percent_encode(agent.id, NON_ALPHANUMERIC)
-        ),
-        None => format!("{base}/connections?connect={provider}"),
+/// 409 Conflict: several services serve the request, the agent must name one.
+pub fn multiple_services<S>(
+    services: &[crate::connect::ServiceChoice],
+) -> Response<ForwardBody<S>> {
+    with_no_retry(json_error(
+        StatusCode::CONFLICT,
+        multiple_services_json(services),
+    ))
+}
+
+/// The command that asks the session's person for `wanted`: a service id, an
+/// app id or a host. Each is safe on a command line as it is (ids and app
+/// ids are `[A-Za-z0-9_-]`, a host is a DNS name), and anything else is
+/// quoted for a POSIX shell.
+pub(crate) fn request_command(wanted: &str) -> String {
+    let plain = !wanted.is_empty()
+        && !wanted.starts_with('-')
+        && wanted
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'));
+    if plain {
+        format!("onecli request {wanted}")
+    } else {
+        format!("onecli request -- '{}'", wanted.replace('\'', "'\\''"))
     }
 }
 
-/// JSON error response for requests to a known app that has no credentials configured.
-///
-/// Returned when `injection_count == 0` and the upstream returns 401/403 for a host
-/// that matches a registered app provider. Tells the agent (and user) exactly what to do.
-pub fn app_not_connected<S>(
-    status: StatusCode,
-    provider: &str,
-    display_name: &str,
-    agent: Option<ConnectingAgent<'_>>,
-    workspace_id: Option<&str>,
-) -> Response<ForwardBody<S>> {
-    decided(Decision::NoCredential, {
-        let connect_url = connect_url(provider, agent, workspace_id);
-        with_no_retry(json_error(
-            status,
+/// The body of `no_service`: the vault has nothing for this host. For a
+/// known app the link opens its connect flow (`connect_url`). For any other
+/// host it opens the new key form with the host filled in (`secret_url`).
+fn no_service_json(hostname: &str, path: &str, vault_id: Option<&str>) -> serde_json::Value {
+    match apps::guidance_provider_for(hostname, path) {
+        Some((provider, display_name)) => {
+            let connect_url = vault_link(dashboard_url(), vault_id, &format!("?add={provider}"));
+            let request_command = request_command(provider);
             serde_json::json!({
-                "error": ERROR_APP_NOT_CONNECTED,
-                "message": format!("{display_name} is not connected in OneCLI. Open this URL in the user's browser if you can, quoted (e.g. `open \"<url>\"` on macOS, `xdg-open \"<url>\"` on Linux, `start \"\" \"<url>\"` on Windows), and always show it to the user too, in case the browser did not open: {connect_url}"),
-                "provider": provider,
-                "connect_url": connect_url,
-            }),
-        ))
-    })
-}
-
-/// JSON error response for requests to a known app host where the specific API path
-/// doesn't match any registered provider (e.g., an unregistered Google API on
-/// `www.googleapis.com`). Directs the user to the apps page with the "Request an
-/// app" dialog pre-opened and pre-filled with the hostname.
-pub fn app_not_connected_unknown_provider<S>(
-    status: StatusCode,
-    hostname: &str,
-    agent_name: Option<&str>,
-    workspace_id: Option<&str>,
-) -> Response<ForwardBody<S>> {
-    decided(Decision::NoCredential, {
-        let base = scoped_url(dashboard_url(), "", workspace_id);
-        let encoded_host = utf8_percent_encode(hostname, NON_ALPHANUMERIC);
-        let connect_url = match agent_name {
-            Some(name) => format!(
-                "{base}/connections?request={encoded_host}&source=agent&agent_name={}",
-                utf8_percent_encode(name, NON_ALPHANUMERIC)
-            ),
-            None => format!("{base}/connections?request={encoded_host}"),
-        };
-        with_no_retry(json_error(
-            status,
-            serde_json::json!({
-                "error": ERROR_APP_NOT_CONNECTED,
+                "error": ERROR_NO_SERVICE,
                 "message": format!(
-                    "No app is connected for this API on {hostname}. \
-                     A pre-built link is provided in the `connect_url` field. \
-                     Before sending it to the user, append `&request_name=<name>` with the \
-                     human-readable app/service name (e.g., `&request_name=Google%20Custom%20Search`). \
-                     Then ask the user to open the link to request it."
+                    "{display_name} is not in this agent session's vault. \
+                     Run `{request_command}` to ask your person for it: it prints a link for them and waits for the answer. \
+                     They can also add it here: {connect_url}"
+                ),
+                "provider": provider,
+                "hostname": hostname,
+                "request_command": request_command,
+                "connect_url": connect_url,
+            })
+        }
+        None => {
+            let secret_url = vault_link(
+                dashboard_url(),
+                vault_id,
+                &format!("?add={}", query_value(hostname)),
+            );
+            let request_command = request_command(hostname);
+            serde_json::json!({
+                "error": ERROR_NO_SERVICE,
+                "message": format!(
+                    "Nothing in this agent session's vault serves {hostname}. \
+                     Run `{request_command}` to ask your person for it: it prints a link for them and waits for the answer. \
+                     They can also add a key for it here: {secret_url}"
                 ),
                 "hostname": hostname,
-                "connect_url": connect_url,
-            }),
+                "path": path,
+                "request_command": request_command,
+                "secret_url": secret_url,
+            })
+        }
+    }
+}
+
+/// `no_service`, in place of an upstream auth failure on a request that
+/// carried no credential. Keeps the upstream's status.
+pub fn no_service<S>(
+    status: StatusCode,
+    hostname: &str,
+    path: &str,
+    vault_id: Option<&str>,
+) -> Response<ForwardBody<S>> {
+    decided(Decision::NoCredential, {
+        with_no_retry(json_error(
+            status,
+            no_service_json(hostname, path, vault_id),
         ))
     })
 }
 
-/// The page a secret of `kind` is managed on for this agent, and the noun the
-/// message calls it. Without an agent id, each kind falls back to its
-/// workspace list.
-fn secret_page(kind: SecretKind, agent_id: Option<&str>) -> (String, &'static str) {
-    let agent_page = |section: &str, workspace_list: &str| match agent_id {
-        Some(agent) => format!("/agents/{agent}{section}"),
-        None => workspace_list.to_string(),
-    };
-    match kind {
-        SecretKind::Custom => (
-            agent_page("/connections?tab=custom", "/connections/custom"),
-            "secret",
-        ),
-        SecretKind::LlmKey => (agent_page("/models", "/connections/llms"), "key"),
-    }
-}
-
-/// JSON error response when a secret exists for a host but this agent was not
-/// granted it.
-///
-/// `kind` alone decides the link, because each kind is attached to an agent on
-/// a different page. The host never does: a custom secret on a host a
-/// registered app also serves (`app.posthog.com`) has no account on that app's
-/// page to attach.
-pub fn secret_access_restricted<S>(
-    status: StatusCode,
-    kind: SecretKind,
+/// 403 for an address-form request to a host the session has no service
+/// for: the gateway sends nothing it would add nothing to. The body is
+/// [`no_service`]'s.
+pub fn no_service_axum(
     hostname: &str,
     path: &str,
-    workspace_id: Option<&str>,
-    agent_id: Option<&str>,
+    vault_id: Option<&str>,
+) -> Response<axum::body::Body> {
+    decided(Decision::NoCredential, {
+        with_no_retry(json_error_axum(
+            StatusCode::FORBIDDEN,
+            no_service_json(hostname, path, vault_id),
+        ))
+    })
+}
+
+/// The session's page in the dashboard, where a person adds a service to
+/// it, or the vault when no session is known.
+fn session_url(session_id: Option<&str>, vault_id: Option<&str>) -> String {
+    let query = session_id
+        .map(|id| format!("?session={}", query_value(id)))
+        .unwrap_or_default();
+    vault_link(dashboard_url(), vault_id, &query)
+}
+
+/// `not_in_session`: the vault has a service for this host and the session
+/// does not include it. Names the service by id (never by label) and the
+/// command that asks for it. `provider` is the service's app, absent for a
+/// key.
+pub fn not_in_session<S>(
+    status: StatusCode,
+    service_id: &str,
+    provider: Option<&str>,
+    hostname: &str,
+    path: &str,
+    vault_id: Option<&str>,
+    session_id: Option<&str>,
 ) -> Response<ForwardBody<S>> {
     decided(Decision::NoCredential, {
-        let (provider, display_name) =
-            apps::guidance_provider_for(hostname, path).unwrap_or((hostname, hostname));
-        let (page, noun) = secret_page(kind, agent_id);
-        let manage_url = scoped_url(dashboard_url(), &page, workspace_id);
+        let (provider, app_name) = service_app(provider, hostname, path);
+        let manage_url = session_url(session_id, vault_id);
+        let request_command = request_command(service_id);
         with_no_retry(json_error(
             status,
             serde_json::json!({
-                "error": ERROR_ACCESS_RESTRICTED,
-                "message": format!("{display_name} credentials exist in OneCLI but this agent does not have access. Ask the user to attach the {noun} to this agent: {manage_url}"),
+                "error": ERROR_NOT_IN_SESSION,
+                "message": format!(
+                    "{}, but this agent session does not include it. \
+                     Run `{request_command}` to ask your person for it: it prints a link for them and waits for the answer. \
+                     They can also add it on the session's page: {manage_url}",
+                    match app_name {
+                        Some(app) => format!("The vault has {app} connected"),
+                        None => format!("The vault has a service for {hostname}"),
+                    }
+                ),
                 "provider": provider,
+                "service_id": service_id,
+                "request_command": request_command,
                 "manage_url": manage_url,
             }),
         ))
     })
 }
 
-/// JSON error response when the agent WAS granted a secret for this host but
-/// its value could not be produced (a decrypt failure, an unresolved
-/// 1Password reference), so the request went out without it. Never
-/// `access_restricted`: telling the user to attach a key the agent already
-/// holds sends them to the wrong fix. Keeps the upstream status and links the
-/// same page `secret_access_restricted` would, where the value is re-entered.
-///
-/// A value resolved from an external vault (`vault`) is not re-entered in
-/// OneCLI: the message points at the vault and links its connection page.
-#[allow(clippy::too_many_arguments)]
-pub fn credential_unavailable<S>(
+/// The app a service is named by in an answer, as (the `provider` field,
+/// the app's name): the service's own app, else the app that owns the host.
+/// A key on a host no app owns has no name the gateway may say (the name a
+/// person gave a service is never told to an agent), so its `provider` is
+/// the host and the sentence names it by the host it serves.
+fn service_app<'a>(
+    provider: Option<&'a str>,
+    hostname: &'a str,
+    path: &str,
+) -> (&'a str, Option<&'a str>) {
+    match provider {
+        Some(p) => (p, Some(apps::display_name_for_provider(p).unwrap_or(p))),
+        None => match apps::guidance_provider_for(hostname, path) {
+            Some((id, name)) => (id, Some(name)),
+            None => (hostname, None),
+        },
+    }
+}
+
+/// The page of one service of a vault in the dashboard.
+fn service_url(service_id: &str, vault_id: Option<&str>) -> String {
+    vault_link(
+        dashboard_url(),
+        vault_id,
+        &format!("?service={}", query_value(service_id)),
+    )
+}
+
+/// The code of the answer for a service whose credential the vault's
+/// permissions withhold.
+#[must_use]
+pub fn withheld_code(why: crate::connect::Withholding) -> &'static str {
+    match why {
+        crate::connect::Withholding::NotSet => ERROR_PERMISSION_NOT_SET,
+        crate::connect::Withholding::Never => ERROR_PERMISSION_NEVER,
+    }
+}
+
+/// `permission_not_set` and `permission_never`: the session lists a service
+/// for this host and the vault's permissions withhold its credential (no
+/// level is set, or the whole service is at never), so the request went out
+/// without it. Never `no_service` (the vault has it) and never
+/// `not_in_session` (the session lists it): asking for it or adding it
+/// again would change nothing. Names the service by id (never by label) and
+/// links its page, where a person sets what agents may do with it.
+/// `provider` is the service's app, absent for a key.
+pub fn withheld<S>(
     status: StatusCode,
-    kind: SecretKind,
-    vault: Option<UnavailableVault>,
+    why: crate::connect::Withholding,
+    service_id: &str,
+    provider: Option<&str>,
     hostname: &str,
     path: &str,
-    workspace_id: Option<&str>,
-    agent_id: Option<&str>,
+    vault_id: Option<&str>,
+) -> Response<ForwardBody<S>> {
+    decided(Decision::NoCredential, {
+        let (provider, app_name) = service_app(provider, hostname, path);
+        let manage_url = service_url(service_id, vault_id);
+        let display_name = match app_name {
+            Some(app) => app.to_string(),
+            None => format!("A service for {hostname}"),
+        };
+        let message = match why {
+            crate::connect::Withholding::NotSet => format!(
+                "{display_name} is in this agent session, but what agents may do with it is not set. \
+                 Ask your person to set it: {manage_url}"
+            ),
+            crate::connect::Withholding::Never => format!(
+                "{display_name} is in this agent session, but this vault is set to never give it to agents, \
+                 so the call went out without it. Only your person can change that: {manage_url}"
+            ),
+        };
+        with_no_retry(json_error(
+            status,
+            serde_json::json!({
+                "error": withheld_code(why),
+                "message": message,
+                "provider": provider,
+                "service_id": service_id,
+                "manage_url": manage_url,
+            }),
+        ))
+    })
+}
+
+/// JSON error response when the session HAS a secret for this host but its
+/// value could not be produced (a decrypt failure, an unresolved 1Password
+/// reference), so the request went out without it. Never `not_in_session`:
+/// telling the agent to ask for a key it already holds sends its person to
+/// the wrong fix. Keeps the upstream status and links the service's page,
+/// where the value is entered again.
+pub fn credential_unavailable<S>(
+    status: StatusCode,
+    service_id: &str,
+    hostname: &str,
+    path: &str,
+    vault_id: Option<&str>,
 ) -> Response<ForwardBody<S>> {
     decided(Decision::NoCredential, {
         let (provider, display_name) =
             apps::guidance_provider_for(hostname, path).unwrap_or((hostname, hostname));
-        let (page, noun) = secret_page(kind, agent_id);
-        let (message, manage_url) = match vault {
-            Some(UnavailableVault::KeeperSecurity) => {
-                // The vault's page: Keeper's connection is under its
-                // "External sources" panel, which has no address of its own.
-                let url = scoped_url(dashboard_url(), "", workspace_id);
-                (
-                    format!("This agent has a {display_name} {noun} in OneCLI whose value comes from Keeper, but Keeper did not return it, so the request was sent without it. OneCLI could not get it from Keeper: its access may have expired or been revoked, the record may no longer be shared with its Secrets Manager application, or Keeper may be unreachable. Ask the user to check the Keeper connection under External sources: {url}"),
-                    url,
-                )
-            }
-            None => {
-                let url = scoped_url(dashboard_url(), &page, workspace_id);
-                (
-                    format!("This agent has a {display_name} {noun} in OneCLI, but its stored value could not be read, so the request was sent without it. Ask the user to re-enter the {noun}: {url}"),
-                    url,
-                )
-            }
-        };
+        let manage_url = service_url(service_id, vault_id);
         with_no_retry(json_error(
             status,
             serde_json::json!({
                 "error": ERROR_CREDENTIAL_UNAVAILABLE,
-                "message": message,
+                "message": format!("This agent session has a {display_name} key in OneCLI, but its stored value could not be read, so the request was sent without it. Ask your person to enter the key again: {manage_url}"),
                 "provider": provider,
+                "service_id": service_id,
                 "manage_url": manage_url,
             }),
         ))
     })
 }
 
-/// JSON error response when the workspace or organization already has a
-/// connected account of the app the request is for, and the agent is just not
-/// switched on for it.
-///
-/// `manage_url` opens the agent's Connections page with this app's switches
-/// already showing (`?attach=<provider>`), so turning it on is one click; the
-/// account is never named, the user picks it there. `connect_url` is the same
-/// link `app_not_connected` gives, for a user who wants a different account.
-/// Without an agent id, `manage_url` falls back to the app's page, whose
-/// account cards carry each agent's switch; the connect link names the agent
-/// only when it has both its id and its name (`ConnectingAgent`).
-pub fn app_access_restricted<S>(
-    status: StatusCode,
-    app: &InactiveApp,
-    agent_id: Option<&str>,
-    agent: Option<ConnectingAgent<'_>>,
-    workspace_id: Option<&str>,
-) -> Response<ForwardBody<S>> {
-    decided(Decision::NoCredential, {
-        // A registry id (`google-calendar`), path- and query-safe as is and
-        // written raw like every other app link: the dashboard routes and the
-        // chat card's link parser expect it verbatim.
-        let provider = app.provider.as_str();
-        let display_name = apps::display_name_for_provider(provider).unwrap_or(provider);
-        let page = match agent_id {
-            Some(id) => format!("/agents/{id}/connections?attach={provider}"),
-            None => format!("/connections/apps/{provider}"),
-        };
-        let manage_url = scoped_url(dashboard_url(), &page, workspace_id);
-        let connect_url = connect_url(provider, agent, workspace_id);
-        let shared = if app.shared_by_organization {
-            " (shared by your organization)"
-        } else {
-            ""
-        };
-        with_no_retry(json_error(
-            status,
-            serde_json::json!({
-                "error": ERROR_ACCESS_RESTRICTED,
-                "message": format!(
-                    "{display_name} is already connected in OneCLI{shared}, but it is turned off for this agent. \
-                     Ask the user to turn it on for this agent: {manage_url}\n\
-                     To use a different {display_name} account instead, they can connect one: {connect_url}"
-                ),
-                "provider": provider,
-                "manage_url": manage_url,
-                "connect_url": connect_url,
-            }),
-        ))
-    })
-}
-
-/// 403 for an address-form request to a host the agent has no item for:
-/// the gateway sends nothing it would add nothing to. The body is
-/// [`credential_not_found`]'s.
-pub fn credential_not_found_axum(
-    hostname: &str,
-    path: &str,
-    workspace_id: Option<&str>,
-) -> Response<axum::body::Body> {
-    let built: Response<ForwardBody<axum::body::Body>> =
-        credential_not_found(StatusCode::FORBIDDEN, hostname, path, workspace_id);
-    built.map(|body| match body {
-        Either::Left(full) => axum::body::Body::new(full),
-        Either::Right(body) => body,
-    })
-}
-
-/// JSON error response when no credentials are configured for an unknown host.
-///
-/// Returned when `injection_count == 0`, upstream returns 401/403, the host is NOT a known
-/// app provider, and the agent is authenticated. Provides a link to create a generic secret
-/// with pre-populated host and path.
-pub fn credential_not_found<S>(
-    status: StatusCode,
-    hostname: &str,
-    path: &str,
-    workspace_id: Option<&str>,
-) -> Response<ForwardBody<S>> {
-    decided(Decision::NoCredential, {
-        let base = scoped_url(dashboard_url(), "", workspace_id);
-        let encoded_host = utf8_percent_encode(hostname, NON_ALPHANUMERIC);
-        let secret_url =
-            format!("{base}/connections/custom?create=generic&host={encoded_host}&path=%2F%2A");
-        with_no_retry(json_error(
-            status,
-            serde_json::json!({
-                "error": ERROR_CREDENTIAL_NOT_FOUND,
-                "message": format!(
-                    "No credentials configured for {hostname} in OneCLI.\n\
-                     A pre-built link is provided in the `secret_url` field. \
-                     Before sending this link to the user, append a display name: \
-                     &name=<name> (e.g., &name=Stripe%20API%20Key).\n\
-                     Then ask the user to open the link to add their API key.\n\n\
-                     If you know this API's auth method, you can also customize:\n\
-                     - Custom header: append &header=<name> (default: Authorization)\n\
-                     - Custom format: append &format=<format> using {{value}} as placeholder \
-                     (default: Bearer {{value}}, use just {{value}} for raw token)\n\
-                     - Query param auth instead of header: append &param=<name> (e.g., &param=api_key)"
-                ),
-                "hostname": hostname,
-                "path": path,
-                "secret_url": secret_url,
-            }),
-        ))
-    })
-}
-
-/// 409 Conflict — multiple connections exist for the same provider, agent must specify which one.
-pub fn multiple_connections<S>(
-    connections: &[crate::connect::ConnectionChoice],
-) -> Response<ForwardBody<S>> {
-    with_no_retry(json_error(
-        StatusCode::CONFLICT,
-        multiple_connections_json(connections),
-    ))
-}
-
-/// Build the shared JSON body for multiple-providers responses.
-fn multiple_providers_json(connections: &[crate::connect::ConnectionChoice]) -> serde_json::Value {
-    let hdr = crate::connect::CONNECTION_ID_HEADER;
+/// The body of `service_not_found`: the id the request names is not one of
+/// the session's services for this host.
+fn service_not_found_json(
+    service_id: &str,
+    services: &[crate::connect::ServiceChoice],
+) -> serde_json::Value {
     serde_json::json!({
-        "error": "multiple_providers",
-        "message": format!(
-            "Multiple app integrations are connected that can handle this API request. \
-             If you can determine the correct provider from context, specify it using the {hdr} header. \
-             Otherwise, ask the user which provider to use."
-        ),
-        "connections": connections,
-        "header": hdr,
-        "example": format!("{hdr}: {}", connections.first().map(|c| c.id.as_str()).unwrap_or("CONNECTION_ID")),
+        "error": "service_not_found",
+        "message": format!("Service '{service_id}' is not in this agent session, or has been removed. Choose from the services listed."),
+        "services": services,
+        "header": crate::connect::SERVICE_ID_HEADER,
     })
 }
 
-/// 409 Conflict — multiple providers match the same request path (axum body).
-pub fn multiple_providers_axum(
-    connections: &[crate::connect::ConnectionChoice],
-) -> Response<axum::body::Body> {
-    with_no_retry(json_error_axum(
-        StatusCode::CONFLICT,
-        multiple_providers_json(connections),
-    ))
-}
-
-/// 409 Conflict — multiple providers match the same request path.
-pub fn multiple_providers<S>(
-    connections: &[crate::connect::ConnectionChoice],
+/// 404 Not Found: the named service is not one of the session's.
+pub fn service_not_found<S>(
+    service_id: &str,
+    services: &[crate::connect::ServiceChoice],
 ) -> Response<ForwardBody<S>> {
     with_no_retry(json_error(
-        StatusCode::CONFLICT,
-        multiple_providers_json(connections),
-    ))
-}
-
-/// 404 Not Found — the requested connection ID does not exist.
-pub fn connection_not_found<S>(
-    connection_id: &str,
-    connections: &[crate::connect::ConnectionChoice],
-) -> Response<ForwardBody<S>> {
-    let hdr = crate::connect::CONNECTION_ID_HEADER;
-    with_no_retry(json_error(
         StatusCode::NOT_FOUND,
-        serde_json::json!({
-            "error": "connection_not_found",
-            "message": format!("Connection '{connection_id}' was not found or has been removed. Choose from the available connections."),
-            "connections": connections,
-            "header": hdr,
-        }),
+        service_not_found_json(service_id, services),
     ))
 }
 
-/// 404 Not Found — the requested connection ID does not exist (axum body).
-pub fn connection_not_found_axum(
-    connection_id: &str,
-    connections: &[crate::connect::ConnectionChoice],
+/// 404 Not Found: the named service is not one of the session's (axum body).
+pub fn service_not_found_axum(
+    service_id: &str,
+    services: &[crate::connect::ServiceChoice],
 ) -> Response<axum::body::Body> {
-    let hdr = crate::connect::CONNECTION_ID_HEADER;
     with_no_retry(json_error_axum(
         StatusCode::NOT_FOUND,
-        serde_json::json!({
-            "error": "connection_not_found",
-            "message": format!("Connection '{connection_id}' was not found or has been removed. Choose from the available connections."),
-            "connections": connections,
-            "header": hdr,
-        }),
+        service_not_found_json(service_id, services),
     ))
 }
 
-/// Build the shared JSON body for a host-gated connection mismatch.
+/// Build the shared JSON body for a host-gated service mismatch.
 ///
-/// `connections` are the agent's OWN granted connections that refused the
+/// `services` are the session's OWN services that refused the
 /// request because it went to a host other than the one each credential is
-/// bound to (`ConnectionChoice::host`). The message is written for the agent
+/// bound to (`ServiceChoice::host`). The message is written for the agent
 /// that will read it: it names the bound host and, when there is exactly one,
 /// spells out the corrected URL so the fix is a copy-paste. A connection with
 /// no bound host at all (fail-closed) is told to reconnect rather than guess.
@@ -712,14 +657,14 @@ pub fn connection_not_found_axum(
 /// in the registry, and only connections matching the request host's suffix
 /// reach resolution. `provider`/`display` are therefore taken from the first
 /// choice and describe the whole set.
-fn connection_host_mismatch_json(
+fn service_host_mismatch_json(
     requested_host: &str,
     path: &str,
-    connections: &[crate::connect::ConnectionChoice],
+    services: &[crate::connect::ServiceChoice],
 ) -> serde_json::Value {
-    let hdr = crate::connect::CONNECTION_ID_HEADER;
-    let provider = connections.first().map(|c| c.provider.as_str());
-    let display = connections
+    let hdr = crate::connect::SERVICE_ID_HEADER;
+    let provider = services.first().map(|c| c.provider.as_str());
+    let display = services
         .first()
         .and_then(|c| c.display_name)
         .or(provider)
@@ -728,7 +673,7 @@ fn connection_host_mismatch_json(
     // (e.g. two Salesforce users of one instance) share a host, and the fix
     // for the agent is the same URL either way.
     let mut bound: Vec<&str> = Vec::new();
-    for host in connections.iter().filter_map(|c| c.host.as_deref()) {
+    for host in services.iter().filter_map(|c| c.host.as_deref()) {
         if !bound.contains(&host) {
             bound.push(host);
         }
@@ -746,62 +691,62 @@ fn connection_host_mismatch_json(
 
     let message = match bound.as_slice() {
         [] => format!(
-            "{display} is connected, but the connection stores no bound host, so credentials cannot be injected for {requested_host}. \
-             Ask the user to reconnect {display} in OneCLI, then retry."
+            "{display} is in this session, but the service stores no bound host, so credentials cannot be injected for {requested_host}. \
+             Ask your person to reconnect {display} in OneCLI, then retry."
         ),
         [host] if !path_note.is_empty() => format!(
-            "Your {display} connection is bound to {host}, but this request went to {requested_host}. \
+            "Your {display} service is bound to {host}, but this request went to {requested_host}. \
              Send your API requests to https://{host} instead.{path_note}"
         ),
         [host] => format!(
-            "Your {display} connection is bound to {host}, but this request went to {requested_host}. \
+            "Your {display} service is bound to {host}, but this request went to {requested_host}. \
              Credentials are only injected on the bound host. Re-send the same request to https://{host}{path}"
         ),
         many => format!(
-            "Your {display} connections are bound to {}, but this request went to {requested_host}. \
-             Credentials are only injected on a connection's bound host. Re-send the same request to the host of the account you mean, \
+            "Your {display} services are bound to {}, but this request went to {requested_host}. \
+             Credentials are only injected on a service's bound host. Re-send the same request to the host of the account you mean, \
              and name that account with the {hdr} header.{path_note}",
             many.join(", ")
         ),
     };
 
     serde_json::json!({
-        "error": ERROR_CONNECTION_HOST_MISMATCH,
+        "error": ERROR_SERVICE_HOST_MISMATCH,
         "message": message,
         "requested_host": requested_host,
         "provider": provider,
-        "connections": connections,
+        "services": services,
         "header": hdr,
     })
 }
 
-/// 421 Misdirected Request — the request went to a host none of the agent's
-/// granted connections is bound to. Same code as the deprecated-host hint
+/// 421 Misdirected Request: the request went to a host none of the session's
+/// services is bound to. Same code as the deprecated-host hint
 /// (`hints.rs`): the URL is wrong for this credential, not the credential for
 /// this URL. Non-retryable: an unchanged retry cannot succeed.
-pub fn connection_host_mismatch<S>(
+pub fn service_host_mismatch<S>(
     requested_host: &str,
     path: &str,
-    connections: &[crate::connect::ConnectionChoice],
+    services: &[crate::connect::ServiceChoice],
 ) -> Response<ForwardBody<S>> {
     decided(Decision::DestinationRefused, {
         with_no_retry(json_error(
             StatusCode::MISDIRECTED_REQUEST,
-            connection_host_mismatch_json(requested_host, path, connections),
+            service_host_mismatch_json(requested_host, path, services),
         ))
     })
 }
 
-/// 421 Misdirected Request — host-gated connection mismatch (axum body).
-pub fn connection_host_mismatch_axum(
+/// 421 Misdirected Request: host-gated service mismatch (axum body).
+pub fn service_host_mismatch_axum(
     requested_host: &str,
     path: &str,
-    connections: &[crate::connect::ConnectionChoice],
+    services: &[crate::connect::ServiceChoice],
 ) -> Response<axum::body::Body> {
     decided(Decision::DestinationRefused, {
         with_no_retry(json_error_axum(
             StatusCode::MISDIRECTED_REQUEST,
-            connection_host_mismatch_json(requested_host, path, connections),
+            service_host_mismatch_json(requested_host, path, services),
         ))
     })
 }
@@ -813,25 +758,18 @@ pub fn connection_host_mismatch_axum(
 /// HTTP client expects. `connect_url` reopens the dashboard's reconnect flow
 /// for exactly this account (`reconnect=<id>`), so the user re-authorizes it in
 /// place and the account keeps its agents and rules.
-fn connection_needs_reconnect_json(
-    connection: &crate::connect::ConnectionChoice,
+fn service_needs_reconnect_json(
+    connection: &crate::connect::ServiceChoice,
     workspace_id: Option<&str>,
 ) -> serde_json::Value {
     let display = connection
         .display_name
         .unwrap_or(connection.provider.as_str());
-    // The provider is a registry id (`google-calendar`), path-safe as is and
-    // written raw like `access_restricted`'s app link: encoding its `-` would
-    // break the dashboard route and the chat card's link parser. The id is a
-    // stored value, so it is encoded.
-    let connect_url = scoped_url(
+    // The id is a stored value, so it is encoded.
+    let connect_url = vault_link(
         dashboard_url(),
-        &format!(
-            "/connections/apps/{}?reconnect={}",
-            connection.provider,
-            utf8_percent_encode(&connection.id, NON_ALPHANUMERIC)
-        ),
         workspace_id,
+        &format!("?reconnect={}", query_value(&connection.id)),
     );
     let account = connection
         .label
@@ -839,27 +777,27 @@ fn connection_needs_reconnect_json(
         .map(|l| format!(" ({l})"))
         .unwrap_or_default();
     serde_json::json!({
-        "error": ERROR_CONNECTION_NEEDS_RECONNECT,
+        "error": ERROR_SERVICE_NEEDS_RECONNECT,
         "message": format!(
-            "The {display} connection{account} has expired and must be reconnected: \
+            "The {display} service{account} has expired and must be reconnected: \
              {display} rejected its saved login, so OneCLI did not send this request. \
-             Ask the user to open this URL to reconnect it, then retry: {connect_url}"
+             Ask your person to open this URL to reconnect it, then retry: {connect_url}"
         ),
         "provider": connection.provider,
-        "connection_id": connection.id,
+        "service_id": connection.id,
         "connect_url": connect_url,
     })
 }
 
 /// 401: the connection must be reconnected (MITM body).
-pub fn connection_needs_reconnect<S>(
-    connection: &crate::connect::ConnectionChoice,
+pub fn service_needs_reconnect<S>(
+    connection: &crate::connect::ServiceChoice,
     workspace_id: Option<&str>,
 ) -> Response<ForwardBody<S>> {
     decided(Decision::NoCredential, {
         with_no_retry(json_error(
             StatusCode::UNAUTHORIZED,
-            connection_needs_reconnect_json(connection, workspace_id),
+            service_needs_reconnect_json(connection, workspace_id),
         ))
     })
 }
@@ -907,14 +845,14 @@ pub fn cleartext_refused_axum(
 }
 
 /// 401: the connection must be reconnected (axum body).
-pub fn connection_needs_reconnect_axum(
-    connection: &crate::connect::ConnectionChoice,
+pub fn service_needs_reconnect_axum(
+    connection: &crate::connect::ServiceChoice,
     workspace_id: Option<&str>,
 ) -> Response<axum::body::Body> {
     decided(Decision::NoCredential, {
         with_no_retry(json_error_axum(
             StatusCode::UNAUTHORIZED,
-            connection_needs_reconnect_json(connection, workspace_id),
+            service_needs_reconnect_json(connection, workspace_id),
         ))
     })
 }
@@ -923,14 +861,14 @@ pub fn connection_needs_reconnect_axum(
 /// app page, naming the organization (`org_access=<org>`) so the account card
 /// can highlight it and the chat can render its own card.
 fn github_org_access_url(org: &str, workspace_id: Option<&str>) -> String {
-    scoped_url(
+    vault_link(
         dashboard_url(),
-        &format!(
-            "/connections/apps/{}?org_access={}",
-            crate::github_org_access::GITHUB_OAUTH_PROVIDER,
-            utf8_percent_encode(org, NON_ALPHANUMERIC)
-        ),
         workspace_id,
+        &format!(
+            "?add={}&org_access={}",
+            crate::github_org_access::GITHUB_OAUTH_PROVIDER,
+            query_value(org)
+        ),
     )
 }
 
@@ -985,6 +923,25 @@ pub fn upstream_unreachable<S>(host: &str) -> Response<ForwardBody<S>> {
     )
 }
 
+/// 502 Bad Gateway: the upstream took the connection and then closed it
+/// before the TLS handshake finished. The host exists and answers, so the
+/// agent is told that, where [`upstream_unreachable`] would send it to check
+/// the hostname.
+pub fn upstream_closed_handshake<S>(host: &str) -> Response<ForwardBody<S>> {
+    json_error(
+        StatusCode::BAD_GATEWAY,
+        serde_json::json!({
+            "error": "upstream_unreachable",
+            "message": format!(
+                "Reached {host}, but it closed the connection during the TLS handshake. The \
+                 host exists and accepts connections, so this is not a hostname or credential \
+                 problem: the host, or a device in front of it, refused the gateway's handshake."
+            ),
+            "host": host,
+        }),
+    )
+}
+
 /// 502 Bad Gateway: the commit could not be stamped with the agent's
 /// trailer (its body could not be read, or is over the size the gateway
 /// buffers), so nothing was sent. Forwarding it unstamped or cut short would
@@ -1002,20 +959,32 @@ pub fn commit_trailer_failed<S>() -> Response<ForwardBody<S>> {
     })
 }
 
-/// 403 Forbidden — the destination resolved to a non-public address the
-/// operator has not allowed (see `crate::egress`). Nothing was sent upstream.
-pub fn destination_not_allowed<S>(host: &str) -> Response<ForwardBody<S>> {
+/// 403 Forbidden: the destination resolved to a non-public address the
+/// operator has not allowed, or to one of the gateway's own data stores,
+/// which no setting opens (see `crate::egress`). Nothing was sent upstream.
+pub fn destination_not_allowed<S>(
+    refused: &crate::egress::DestinationNotAllowed,
+) -> Response<ForwardBody<S>> {
+    let host = &refused.host;
+    let message = if refused.own_store {
+        format!(
+            "OneCLI gateway refused to connect to {host}: it is the gateway's own database or \
+             cache, which is never a destination."
+        )
+    } else {
+        format!(
+            "OneCLI gateway refused to connect to {host}: it resolves to a private, \
+             loopback, or link-local address. Operators can allow internal destinations \
+             with {}.",
+            crate::egress::ALLOW_ENV
+        )
+    };
     decided(Decision::DestinationRefused, {
         with_no_retry(json_error(
             StatusCode::FORBIDDEN,
             serde_json::json!({
                 "error": "destination_not_allowed",
-                "message": format!(
-                    "OneCLI gateway refused to connect to {host}: it resolves to a private, \
-                     loopback, or link-local address. Operators can allow internal destinations \
-                     with {}.",
-                    crate::egress::ALLOW_ENV
-                ),
+                "message": message,
                 "host": host,
             }),
         ))
@@ -1047,7 +1016,7 @@ pub fn destination_lookup_timeout<S>(host: &str) -> Response<ForwardBody<S>> {
 /// The answer for a request the destination guard did not let go on.
 pub fn guard_refusal<S>(refusal: &crate::egress::GuardRefusal) -> Response<ForwardBody<S>> {
     match refusal {
-        crate::egress::GuardRefusal::NotAllowed(refused) => destination_not_allowed(&refused.host),
+        crate::egress::GuardRefusal::NotAllowed(refused) => destination_not_allowed(refused),
         crate::egress::GuardRefusal::LookupTimedOut(timed_out) => {
             destination_lookup_timeout(&timed_out.host)
         }
@@ -1076,6 +1045,110 @@ pub fn upstream_timeout<S>() -> Response<ForwardBody<S>> {
     ))
 }
 
+/// 401 Unauthorized: a request inside a connection that was accepted, whose
+/// agent session has since ended or run out. The decision header is the one
+/// a new connection's 407 carries, and the connection is closed, so the next
+/// attempt meets that 407. Not a 407 here: inside a tunnel this answer comes
+/// from the far end of it, where a proxy's status means nothing to a client.
+pub fn session_over<S>() -> Response<ForwardBody<S>> {
+    decided(Decision::Unauthenticated, {
+        let mut resp = with_no_retry(json_error(
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({
+                "error": ERROR_SESSION_OVER,
+                "message": "This agent session has ended or run out. Nothing was sent. \
+                            Do not retry with this token: ask your person to start a new session.",
+            }),
+        ));
+        resp.headers_mut()
+            .insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
+        resp
+    })
+}
+
+/// The `error` of [`session_over`].
+pub const ERROR_SESSION_OVER: &str = "session_over";
+
+/// 401 Unauthorized: a request inside a connection that was accepted, whose
+/// agent session is paused: what started it cannot use its vault now. Not
+/// [`session_over`]: the session works again when its starter can, and an
+/// agent told "over" stops for good. The code and the words are the
+/// API's for the same token. The connection is closed, as for
+/// [`session_over`].
+pub fn session_paused<S>() -> Response<ForwardBody<S>> {
+    decided(Decision::Unauthenticated, {
+        let mut resp = with_no_retry(json_error(
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({
+                "error": ERROR_SESSION_PAUSED,
+                "message": SESSION_PAUSED_MESSAGE,
+            }),
+        ));
+        resp.headers_mut()
+            .insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
+        resp
+    })
+}
+
+/// The `error` of [`session_paused`].
+pub const ERROR_SESSION_PAUSED: &str = "session_paused";
+
+/// What a paused session is told, with what its door did about it in the
+/// middle (`"Nothing was sent."`). One text for every starter: an agent is
+/// not told whether a person or an identity is behind its session. Every
+/// door builds its text here, so the words around the middle are written
+/// once.
+#[macro_export]
+macro_rules! session_paused_text {
+    ($what_happened:literal) => {
+        concat!(
+            "This agent session is paused: what started it cannot use its vault now. ",
+            $what_happened,
+            " It works again when it can. Tell your person."
+        )
+    };
+}
+
+/// What a paused session is told on the HTTP doors.
+pub const SESSION_PAUSED_MESSAGE: &str = session_paused_text!("Nothing was sent.");
+
+/// The answer for a session that stopped inside a connection already open.
+pub fn session_stopped<S>(why: crate::connect::Stopped) -> Response<ForwardBody<S>> {
+    match why {
+        crate::connect::Stopped::Over => session_over(),
+        crate::connect::Stopped::Paused => session_paused(),
+    }
+}
+
+/// 403 Forbidden: a held request was approved, and what it was held with no
+/// longer holds (the session no longer lists the service, or the vault's
+/// permissions now refuse the request). Nothing was sent.
+pub fn approval_no_longer_valid<S>(approval_id: &str) -> Response<ForwardBody<S>> {
+    decided(Decision::Blocked, {
+        with_no_retry(json_error(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": ERROR_APPROVAL_NO_LONGER_VALID,
+                "message": "This request was approved, but while it waited the agent session \
+                            lost the service it uses, or the vault's permissions changed to \
+                            refuse it. Nothing was sent. Do not send it again on your own: run \
+                            `onecli check` to see what the call would do now, and tell your \
+                            person.",
+                "approval_id": approval_id,
+            }),
+        ))
+    })
+}
+
+/// The `error` of [`approval_no_longer_valid`].
+pub const ERROR_APPROVAL_NO_LONGER_VALID: &str = "approval_no_longer_valid";
+
+/// The reason an open WebSocket is closed with (1008) when a new upgrade
+/// would no longer be let through with the services it carries: one was
+/// taken out of the session, deleted, turned off or set to never, or the
+/// rules or permissions now block it or ask for approval.
+pub const ERROR_SERVICE_NO_LONGER_ALLOWED: &str = "service_no_longer_allowed";
+
 /// 403 Forbidden with automatic retries disabled; a new user request needs fresh approval.
 /// The outcome applies only to the held request, not future user-directed requests.
 pub fn manual_approval_denied<S>(
@@ -1095,8 +1168,8 @@ pub fn manual_approval_denied<S>(
                 "message": format!(
                     "{description} The request was not forwarded to the service. \
                      This outcome applies only to this request, not a permanent policy block. \
-                     Do not automatically retry or bypass approval. If the user asks for edits, \
-                     revise the draft without sending. When the user explicitly asks to send or \
+                     Do not automatically retry or bypass approval. If your person asks for edits, \
+                     revise the draft without sending. When your person explicitly asks to send or \
                      try again, submit a new request through the same gateway, even if the content \
                      is unchanged. If this was one of several similar requests (a list or a batch), \
                      resend ALL the remaining ones together, in parallel, with a new X-OneCLI-Batch \
@@ -1166,32 +1239,19 @@ pub fn method_override_refused<S>(
     })
 }
 
-/// The dashboard page where this agent's access is reviewed: its own
-/// Connections section (grants are changed there), or the workspace's agents
-/// page when no agent is known. A policy block is the agent's, so the link
-/// names it instead of landing on whichever agent the workspace opens first.
-fn agent_access_url(agent_id: Option<&str>, workspace_id: Option<&str>) -> String {
-    let page = match agent_id {
-        Some(agent) => format!("/agents/{agent}/connections"),
-        None => "/agents".to_string(),
-    };
-    scoped_url(dashboard_url(), &page, workspace_id)
-}
-
 /// 403 Forbidden — request blocked by a policy rule.
 pub fn blocked_by_policy<S>(
     method: &str,
     path: &str,
     rule_name: &str,
-    agent_id: Option<&str>,
+    session_id: Option<&str>,
     workspace_id: Option<&str>,
 ) -> Response<ForwardBody<S>> {
     decided(Decision::Blocked, {
-        // A workspace-scope block comes from the agent's own grants (changeable
-        // on its page) or from an organization guardrail (which a workspace
-        // member cannot change at all), so the link informs rather than
-        // promising an edit.
-        let access_url = agent_access_url(agent_id, workspace_id);
+        // A block comes from the vault's permissions or from an organization
+        // guardrail (which a vault's people cannot change at all), so the
+        // link informs rather than promising an edit.
+        let access_url = session_url(session_id, workspace_id);
         with_no_retry(json_error(
             StatusCode::FORBIDDEN,
             serde_json::json!({
@@ -1199,7 +1259,7 @@ pub fn blocked_by_policy<S>(
                 "message": format!(
                     "Blocked by OneCLI policy rule \"{rule_name}\". \
                      {method} {path} is not allowed. \
-                     Review this agent's access in your OneCLI dashboard."
+                     Review this agent session in your OneCLI dashboard."
                 ),
                 "rule_name": rule_name,
                 "method": method,
@@ -1215,11 +1275,11 @@ pub fn blocked_by_default_policy<S>(
     method: &str,
     path: &str,
     host: &str,
-    agent_id: Option<&str>,
+    session_id: Option<&str>,
     workspace_id: Option<&str>,
 ) -> Response<ForwardBody<S>> {
     decided(Decision::Blocked, {
-        let access_url = agent_access_url(agent_id, workspace_id);
+        let access_url = session_url(session_id, workspace_id);
         let (hostname, _) = crate::egress::split_authority(host, 0);
         with_no_retry(json_error(
             StatusCode::FORBIDDEN,
@@ -1227,9 +1287,8 @@ pub fn blocked_by_default_policy<S>(
                 "error": "blocked_by_default_policy",
                 "message": format!(
                     "A default-deny policy blocked this request. \
-                     {method} {hostname}{path} is not permitted for this agent. \
-                     Attach the credential it needs, or ask an organization \
-                     administrator to allow the destination."
+                     {method} {hostname}{path} is not permitted for this agent session. \
+                     Ask an organization administrator to allow the destination."
                 ),
                 "method": method,
                 "host": hostname,
@@ -1342,10 +1401,6 @@ mod tests {
         }
     }
 
-    // The chain head, table-tested env-free (the pure mirror of the Node
-    // resolver): canonical beats alias, alias keeps working, a non-loopback
-    // bind seeds (warned via source), loopback and wildcard binds never do.
-
     #[test]
     fn proxy_auth_required_has_correct_status_and_header() {
         let resp = proxy_auth_required();
@@ -1357,28 +1412,16 @@ mod tests {
         assert_eq!(auth_header, "Basic realm=\"OneCLI Gateway\"");
     }
 
-    #[test]
-    fn app_not_connected_preserves_status() {
-        let resp: Response<TestBody> =
-            app_not_connected(StatusCode::UNAUTHORIZED, "gmail", "Gmail", None, None);
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(
-            resp.headers().get("content-type").unwrap(),
-            "application/json"
-        );
-        assert_eq!(resp.headers().get("x-should-retry").unwrap(), "false");
-    }
-
     #[tokio::test]
-    async fn connection_needs_reconnect_names_the_account_and_links_its_reconnect() {
-        let choice = crate::connect::ConnectionChoice {
+    async fn service_needs_reconnect_names_the_account_and_links_its_reconnect() {
+        let choice = crate::connect::ServiceChoice {
             id: "conn 1".to_string(),
             label: Some("jo@acme.com".to_string()),
             provider: "google-calendar".to_string(),
             display_name: Some("Google Calendar"),
             host: None,
         };
-        let resp: Response<TestBody> = connection_needs_reconnect(&choice, Some("ws-1"));
+        let resp: Response<TestBody> = service_needs_reconnect(&choice, Some("ws-1"));
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(resp.headers()["x-should-retry"], "false");
 
@@ -1388,179 +1431,26 @@ mod tests {
             Either::Right(_) => panic!("expected a full body"),
         };
         let json: serde_json::Value = serde_json::from_slice(&body).expect("valid JSON");
-        assert_eq!(json["error"], "connection_needs_reconnect");
+        assert_eq!(json["error"], "service_needs_reconnect");
         assert_eq!(json["provider"], "google-calendar");
-        assert_eq!(json["connection_id"], "conn 1");
+        assert_eq!(json["service_id"], "conn 1");
         let url = json["connect_url"].as_str().expect("url");
-        // Workspace-scoped; the provider stays the literal route segment (the
-        // dashboard's `[provider]` route and the chat card match it as is),
-        // and the id is encoded so it cannot inject params.
-        assert!(
-            url.ends_with("/w/ws-1/connections/apps/google-calendar?reconnect=conn%201"),
-            "{url}"
-        );
+        // The vault's short link. The id is encoded so it cannot inject
+        // params.
+        assert!(url.ends_with("/v/ws-1?reconnect=conn%201"), "{url}");
         let message = json["message"].as_str().expect("message");
         assert!(
-            message.contains("Google Calendar connection (jo@acme.com)"),
+            message.contains("Google Calendar service (jo@acme.com)"),
             "{message}"
         );
         assert!(message.contains(url), "the message carries the link");
     }
 
-    #[tokio::test]
-    async fn app_not_connected_body_contains_provider_and_connect_url() {
-        let resp: Response<TestBody> =
-            app_not_connected(StatusCode::FORBIDDEN, "github", "GitHub", None, None);
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-
-        // Extract body bytes from Either::Left(Full<Bytes>)
-        use http_body_util::BodyExt;
-        let body = match resp.into_body() {
-            Either::Left(full) => {
-                let collected = full.collect().await.expect("collect full body").to_bytes();
-                collected
-            }
-            Either::Right(_) => panic!("expected Left (full body), got Right (stream)"),
-        };
-
-        let json: serde_json::Value = serde_json::from_slice(&body).expect("valid JSON");
-        assert_eq!(json["error"], "app_not_connected");
-        assert_eq!(json["provider"], "github");
-        let message = json["message"].as_str().unwrap();
-        assert!(message.contains("GitHub is not connected"));
-        // The link holds `&`: unquoted, a shell would cut it there (bash runs
-        // the rest in the background, zsh refuses the `?`).
-        assert!(message.contains("`open \"<url>\"`"), "{message}");
-        assert!(message.contains("always show it to the user"), "{message}");
-        assert!(json["connect_url"]
-            .as_str()
-            .unwrap()
-            .ends_with("/connections?connect=github"),);
-        // The body says what to do in its message: no flag beside it.
-        assert_eq!(
-            json.as_object().unwrap().keys().collect::<Vec<_>>(),
-            ["connect_url", "error", "message", "provider"]
-        );
-    }
-
-    #[tokio::test]
-    async fn app_not_connected_includes_agent_name_and_id_in_url() {
-        let resp: Response<TestBody> = app_not_connected(
-            StatusCode::UNAUTHORIZED,
-            "gmail",
-            "Gmail",
-            Some(ConnectingAgent {
-                id: "agent-7f3a",
-                name: "ChartDB Assistant",
-            }),
-            None,
-        );
-        use http_body_util::BodyExt;
-        let body = match resp.into_body() {
-            Either::Left(full) => full.collect().await.expect("collect full body").to_bytes(),
-            Either::Right(_) => panic!("expected Left"),
-        };
-        let json: serde_json::Value = serde_json::from_slice(&body).expect("valid JSON");
-        let url = json["connect_url"].as_str().unwrap();
-        assert!(
-            url.contains("&source=agent&agent_name=ChartDB%20Assistant&agent_id=agent%2D7f3a"),
-            "connect_url should include the encoded agent name and id, got: {url}"
-        );
-    }
-
-    #[tokio::test]
-    async fn app_not_connected_encodes_special_chars_in_agent_name() {
-        let resp: Response<TestBody> = app_not_connected(
-            StatusCode::UNAUTHORIZED,
-            "gmail",
-            "Gmail",
-            Some(ConnectingAgent {
-                id: "agent-1",
-                name: "Agent & Co=1",
-            }),
-            None,
-        );
-        use http_body_util::BodyExt;
-        let body = match resp.into_body() {
-            Either::Left(full) => full.collect().await.expect("collect full body").to_bytes(),
-            Either::Right(_) => panic!("expected Left"),
-        };
-        let json: serde_json::Value = serde_json::from_slice(&body).expect("valid JSON");
-        let url = json["connect_url"].as_str().unwrap();
-        // & and = must be encoded so they don't break the query string structure
-        assert!(
-            !url.contains("& Co"),
-            "raw & in agent_name would inject extra query params, got: {url}"
-        );
-        assert!(
-            url.contains("agent_name=Agent%20%26%20Co%3D1"),
-            "connect_url should percent-encode & and = in agent_name, got: {url}"
-        );
-    }
-
-    #[tokio::test]
-    async fn app_not_connected_unknown_provider_opens_request_dialog() {
-        let resp: Response<TestBody> = app_not_connected_unknown_provider(
-            StatusCode::UNAUTHORIZED,
-            "www.googleapis.com",
-            Some("Claude Code"),
-            None,
-        );
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-        use http_body_util::BodyExt;
-        let body = match resp.into_body() {
-            Either::Left(full) => full.collect().await.expect("collect full body").to_bytes(),
-            Either::Right(_) => panic!("expected Left"),
-        };
-        let json: serde_json::Value = serde_json::from_slice(&body).expect("valid JSON");
-        assert_eq!(json["error"], "app_not_connected");
-        let url = json["connect_url"].as_str().unwrap();
-        assert!(
-            url.contains("/connections?request="),
-            "connect_url should open request dialog, got: {url}"
-        );
-        assert!(
-            url.contains("agent_name=Claude%20Code"),
-            "connect_url should include agent_name, got: {url}"
-        );
-    }
-
-    #[tokio::test]
-    async fn app_not_connected_unknown_provider_without_agent_name() {
-        let resp: Response<TestBody> = app_not_connected_unknown_provider(
-            StatusCode::FORBIDDEN,
-            "www.googleapis.com",
-            None,
-            None,
-        );
-        use http_body_util::BodyExt;
-        let body = match resp.into_body() {
-            Either::Left(full) => full.collect().await.expect("collect full body").to_bytes(),
-            Either::Right(_) => panic!("expected Left"),
-        };
-        let json: serde_json::Value = serde_json::from_slice(&body).expect("valid JSON");
-        let url = json["connect_url"].as_str().unwrap();
-        assert!(
-            url.contains("/connections?request="),
-            "connect_url should open request dialog, got: {url}"
-        );
-        assert!(
-            !url.contains("agent_name"),
-            "connect_url should not include agent_name, got: {url}"
-        );
-    }
-
     #[test]
-    fn secret_access_restricted_preserves_status() {
-        let resp: Response<TestBody> = secret_access_restricted(
-            StatusCode::FORBIDDEN,
-            SecretKind::Custom,
-            "api.example.com",
-            "/v1",
-            None,
-            None,
-        );
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    fn no_service_preserves_status() {
+        let resp: Response<TestBody> =
+            no_service(StatusCode::UNAUTHORIZED, "gmail.googleapis.com", "/", None);
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
             resp.headers().get("content-type").unwrap(),
             "application/json"
@@ -1568,391 +1458,305 @@ mod tests {
         assert_eq!(resp.headers().get("x-should-retry").unwrap(), "false");
     }
 
-    /// The `access_restricted` body for a secret of `kind` on `url` (host +
-    /// path) in workspace `ws1`, as (`manage_url` minus the dashboard origin,
-    /// message).
-    async fn secret_restricted_link(
-        kind: SecretKind,
-        url: &str,
-        agent: Option<&str>,
-    ) -> (String, String) {
-        let (host, path) = url.split_at(url.find('/').unwrap_or(url.len()));
-        let resp: Response<TestBody> =
-            secret_access_restricted(StatusCode::FORBIDDEN, kind, host, path, Some("ws1"), agent);
-        let json = body_json(resp).await;
-        assert_eq!(json["error"], "access_restricted");
-        let manage_url = json["manage_url"].as_str().unwrap();
-        let message = json["message"].as_str().unwrap();
-        assert!(message.ends_with(manage_url), "{message}");
-        (
-            manage_url
-                .strip_prefix(dashboard_url())
-                .unwrap()
-                .to_string(),
-            message.to_string(),
-        )
-    }
-
-    /// The link follows the denied secret's KIND, never the host: a custom
-    /// PostHog secret sits on a host that is also a registered app, and the
-    /// PostHog app page has no account to attach. Custom secrets and LLM
-    /// keys are attached on the agent's own pages, and each falls back to
-    /// its workspace list.
+    /// A known app: the command asks for the app by its id, and the link
+    /// opens that app's connect flow in the vault.
     #[tokio::test]
-    async fn secret_access_restricted_links_the_page_that_attaches_the_secret() {
-        let agent = Some("ag-1");
-        let posthog = "app.posthog.com/api/projects";
-
-        let (custom, message) = secret_restricted_link(SecretKind::Custom, posthog, agent).await;
-        assert_eq!(custom, "/w/ws1/agents/ag-1/connections?tab=custom");
-        assert!(
-            message.contains("attach the secret to this agent"),
-            "{message}"
-        );
-        let (custom, _) = secret_restricted_link(SecretKind::Custom, posthog, None).await;
-        assert_eq!(custom, "/w/ws1/connections/custom");
-
-        let anthropic = "api.anthropic.com/v1/messages";
-        let (key, message) = secret_restricted_link(SecretKind::LlmKey, anthropic, agent).await;
-        assert_eq!(key, "/w/ws1/agents/ag-1/models");
-        assert!(
-            message.contains("attach the key to this agent"),
-            "{message}"
-        );
-        let (key, _) = secret_restricted_link(SecretKind::LlmKey, anthropic, None).await;
-        assert_eq!(key, "/w/ws1/connections/llms");
-    }
-
-    /// `provider` keeps naming what the host is: the app id where a
-    /// registered app serves the host, else the host itself.
-    #[tokio::test]
-    async fn secret_access_restricted_provider_names_the_app_or_the_host() {
-        for (host, provider) in [("app.posthog.com", "posthog"), ("127.0.0.1", "127.0.0.1")] {
-            let resp: Response<TestBody> = secret_access_restricted(
-                StatusCode::FORBIDDEN,
-                SecretKind::Custom,
-                host,
-                "/",
-                None,
-                None,
-            );
-            assert_eq!(body_json(resp).await["provider"], provider, "{host}");
-        }
-    }
-
-    fn resend(shared_by_organization: bool) -> InactiveApp {
-        InactiveApp {
-            provider: "resend".to_string(),
-            shared_by_organization,
-        }
-    }
-
-    /// An account of the app exists but is off for this agent: the agent is
-    /// told to have it switched on (the agent's Connections page, with the
-    /// app's switches open), with connecting another account as the
-    /// alternative. The same connect link app_not_connected gives.
-    #[tokio::test]
-    async fn app_access_restricted_offers_the_switch_then_the_connect_link() {
-        let resp: Response<TestBody> = app_access_restricted(
+    async fn no_service_for_a_known_app_names_the_app_the_command_and_the_link() {
+        let resp: Response<TestBody> = no_service(
             StatusCode::UNAUTHORIZED,
-            &resend(false),
-            Some("ag-1"),
-            Some(ConnectingAgent {
-                id: "ag-1",
-                name: "Mail Bot",
-            }),
-            Some("ws1"),
+            "api.resend.com",
+            "/emails",
+            Some("v1"),
         );
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(resp.headers().get("x-should-retry").unwrap(), "false");
         let json = body_json(resp).await;
-        assert_eq!(json["error"], "access_restricted");
+        assert_eq!(json["error"], "no_service");
         assert_eq!(json["provider"], "resend");
-
-        let base = dashboard_url();
-        let manage_url = json["manage_url"].as_str().unwrap();
-        assert_eq!(
-            manage_url,
-            format!("{base}/w/ws1/agents/ag-1/connections?attach=resend")
-        );
-        let connect_url = json["connect_url"].as_str().unwrap();
-        assert_eq!(
-            connect_url,
-            format!(
-                "{base}/w/ws1/connections?connect=resend&source=agent&agent_name=Mail%20Bot&agent_id=ag%2D1"
-            )
-        );
-
-        let message = json["message"].as_str().unwrap();
-        assert!(
-            message.starts_with(
-                "Resend is already connected in OneCLI, but it is turned off for this agent."
-            ),
-            "{message}"
-        );
-        // The switch comes first, the connect link is the alternative.
-        let manage_at = message.find(manage_url).expect("manage_url in message");
-        let connect_at = message.find(connect_url).expect("connect_url in message");
-        assert!(manage_at < connect_at, "{message}");
-    }
-
-    /// Organization-shared accounts are named as such (the account itself
-    /// never is), and without an agent id the switch falls back to the app's
-    /// page, whose account cards carry each agent's switch.
-    #[tokio::test]
-    async fn app_access_restricted_names_org_sharing_and_falls_back_without_an_agent() {
-        let resp: Response<TestBody> = app_access_restricted(
-            StatusCode::FORBIDDEN,
-            &resend(true),
-            None,
-            None,
-            Some("ws1"),
-        );
-        let json = body_json(resp).await;
-        let base = dashboard_url();
-        assert_eq!(
-            json["manage_url"],
-            format!("{base}/w/ws1/connections/apps/resend")
-        );
+        assert_eq!(json["hostname"], "api.resend.com");
+        assert_eq!(json["request_command"], "onecli request resend");
         assert_eq!(
             json["connect_url"],
-            format!("{base}/w/ws1/connections?connect=resend")
+            format!("{}/v/v1?add=resend", dashboard_url())
+        );
+        assert!(json.get("secret_url").is_none());
+        let message = json["message"].as_str().unwrap();
+        assert!(message.contains("`onecli request resend`"), "{message}");
+        assert!(message.contains("/v/v1?add=resend"), "{message}");
+    }
+
+    /// Any other host: the command asks by host, and the link opens the new
+    /// key form with the host filled in. The request's path is kept.
+    #[tokio::test]
+    async fn no_service_for_an_unknown_host_names_the_host_the_command_and_the_link() {
+        let resp: Response<TestBody> = no_service(
+            StatusCode::FORBIDDEN,
+            "api.internal.example",
+            "/v2/things",
+            Some("v1"),
+        );
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let json = body_json(resp).await;
+        assert_eq!(json["error"], "no_service");
+        assert_eq!(json["hostname"], "api.internal.example");
+        assert_eq!(json["path"], "/v2/things");
+        assert_eq!(
+            json["request_command"],
+            "onecli request api.internal.example"
+        );
+        assert_eq!(
+            json["secret_url"],
+            format!("{}/v/v1?add=api.internal.example", dashboard_url())
+        );
+        assert!(json.get("connect_url").is_none());
+        assert!(json.get("provider").is_none());
+    }
+
+    /// Without a vault the link is the dashboard itself, never `/v/`.
+    #[tokio::test]
+    async fn no_service_without_a_vault_links_the_dashboard() {
+        let resp: Response<TestBody> =
+            no_service(StatusCode::UNAUTHORIZED, "api.resend.com", "/", None);
+        assert_eq!(body_json(resp).await["connect_url"], dashboard_url());
+    }
+
+    /// The axum form (the address form's 403) carries the same body.
+    #[tokio::test]
+    async fn no_service_axum_matches_the_forward_variant() {
+        let forward: Response<TestBody> = no_service(
+            StatusCode::FORBIDDEN,
+            "api.resend.com",
+            "/emails",
+            Some("v1"),
+        );
+        let axum = no_service_axum("api.resend.com", "/emails", Some("v1"));
+        assert_eq!(axum.status(), StatusCode::FORBIDDEN);
+        assert_eq!(axum.headers()["x-should-retry"], "false");
+        let bytes = axum::body::to_bytes(axum.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let axum_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(axum_json, body_json(forward).await);
+    }
+
+    /// A command line is built only from what is safe on one. Anything else
+    /// (which no id, app id or host is) is quoted whole, after `--`.
+    #[test]
+    fn request_command_never_leaves_a_word_unquoted() {
+        assert_eq!(request_command("sec_9f2c"), "onecli request sec_9f2c");
+        assert_eq!(
+            request_command("api.example.com:8443"),
+            "onecli request api.example.com:8443"
+        );
+        assert_eq!(
+            request_command("a b; rm -rf ~"),
+            "onecli request -- 'a b; rm -rf ~'"
+        );
+        assert_eq!(request_command("it's"), r"onecli request -- 'it'\''s'");
+        assert_eq!(request_command("--help"), "onecli request -- '--help'");
+        assert_eq!(request_command("$(id)"), "onecli request -- '$(id)'");
+    }
+
+    /// `not_in_session` names the service by id, the command that asks for
+    /// it, and the session's page. An app's service names its app. A key
+    /// names the app of the host, or the host.
+    #[tokio::test]
+    async fn not_in_session_names_the_service_the_command_and_the_sessions_page() {
+        let app: Response<TestBody> = not_in_session(
+            StatusCode::UNAUTHORIZED,
+            "conn_1",
+            Some("resend"),
+            "api.resend.com",
+            "/emails",
+            Some("v1"),
+            Some("ses-1"),
+        );
+        assert_eq!(app.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(app.headers()["x-should-retry"], "false");
+        let json = body_json(app).await;
+        assert_eq!(json["error"], "not_in_session");
+        assert_eq!(json["provider"], "resend");
+        assert_eq!(json["service_id"], "conn_1");
+        assert_eq!(json["request_command"], "onecli request conn_1");
+        assert_eq!(
+            json["manage_url"],
+            format!("{}/v/v1?session=ses-1", dashboard_url())
         );
         let message = json["message"].as_str().unwrap();
         assert!(
-            message.contains("connected in OneCLI (shared by your organization), but"),
+            message.starts_with("The vault has Resend connected, but"),
             "{message}"
         );
-    }
+        assert!(message.contains("`onecli request conn_1`"), "{message}");
 
-    /// A granted key that could not be read: its own code (never
-    /// `access_restricted`), the upstream status kept, non-retryable, and the
-    /// same page `secret_access_restricted` links for that kind, where the key
-    /// is re-entered.
-    #[tokio::test]
-    async fn credential_unavailable_says_reenter_and_links_the_same_page() {
-        let resp: Response<TestBody> = credential_unavailable(
-            StatusCode::UNAUTHORIZED,
-            SecretKind::LlmKey,
-            None,
-            "api.anthropic.com",
-            "/v1/messages",
-            Some("ws1"),
-            Some("ag-1"),
-        );
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(resp.headers().get("x-should-retry").unwrap(), "false");
-        let json = body_json(resp).await;
-        assert_eq!(json["error"], ERROR_CREDENTIAL_UNAVAILABLE);
-        let manage_url = json["manage_url"].as_str().unwrap();
-        assert_eq!(
-            manage_url,
-            format!("{}/w/ws1/agents/ag-1/models", dashboard_url())
-        );
-        let message = json["message"].as_str().unwrap();
-        assert!(message.contains("re-enter the key"), "{message}");
-        assert!(!message.contains("does not have access"), "{message}");
-    }
-
-    /// A Keeper-sourced key is not re-entered in OneCLI: the message points at
-    /// Keeper (revoked access, unshared record) and links the Keeper
-    /// connection page instead of the key's page.
-    #[tokio::test]
-    async fn credential_unavailable_from_keeper_points_at_keeper() {
-        let resp: Response<TestBody> = credential_unavailable(
-            StatusCode::UNAUTHORIZED,
-            SecretKind::LlmKey,
-            Some(UnavailableVault::KeeperSecurity),
-            "api.anthropic.com",
-            "/v1/messages",
-            Some("ws1"),
-            Some("ag-1"),
-        );
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-        let json = body_json(resp).await;
-        assert_eq!(json["error"], ERROR_CREDENTIAL_UNAVAILABLE);
-        assert_eq!(
-            json["manage_url"].as_str().unwrap(),
-            format!("{}/w/ws1", dashboard_url())
-        );
-        let message = json["message"].as_str().unwrap();
-        assert!(message.contains("Keeper"), "{message}");
-        assert!(message.contains("check the Keeper connection"), "{message}");
-        assert!(!message.contains("re-enter"), "{message}");
-    }
-
-    #[tokio::test]
-    async fn credential_not_found_includes_host_and_secret_url() {
-        let resp: Response<TestBody> = credential_not_found(
-            StatusCode::UNAUTHORIZED,
-            "api.custom-service.com",
-            "/v1/send",
-            None,
-        );
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(resp.headers().get("x-should-retry").unwrap(), "false");
-
-        use http_body_util::BodyExt;
-        let body = match resp.into_body() {
-            Either::Left(full) => full.collect().await.expect("collect full body").to_bytes(),
-            Either::Right(_) => panic!("expected Left"),
-        };
-        let json: serde_json::Value = serde_json::from_slice(&body).expect("valid JSON");
-        assert_eq!(json["error"], "credential_not_found");
-        assert_eq!(json["hostname"], "api.custom-service.com");
-        assert_eq!(json["path"], "/v1/send");
-        let secret_url = json["secret_url"].as_str().unwrap();
-        assert!(secret_url.contains("create=generic"));
-        assert!(
-            secret_url.contains("path=%2F%2A"),
-            "secret_url should use wildcard path, got: {secret_url}"
-        );
-        assert!(json["message"]
-            .as_str()
-            .unwrap()
-            .contains("api.custom-service.com"));
-    }
-
-    #[tokio::test]
-    async fn credential_not_found_uses_wildcard_path_and_preserves_request_path() {
-        let resp: Response<TestBody> = credential_not_found(
+        let key: Response<TestBody> = not_in_session(
             StatusCode::FORBIDDEN,
-            "api.example.com",
-            "/v1/send?to=user@test.com&subject=hello",
+            "sec_1",
+            None,
+            "api.internal.example",
+            "/",
+            Some("v1"),
             None,
         );
-        use http_body_util::BodyExt;
-        let body = match resp.into_body() {
-            Either::Left(full) => full.collect().await.expect("collect").to_bytes(),
-            Either::Right(_) => panic!("expected Left"),
-        };
-        let json: serde_json::Value = serde_json::from_slice(&body).expect("valid JSON");
-        let secret_url = json["secret_url"].as_str().unwrap();
-        assert!(secret_url.contains("create=generic"));
+        let json = body_json(key).await;
+        assert_eq!(json["provider"], "api.internal.example");
+        // A key is named by the host it serves, in words that read right
+        // for any host: never "a <host> service".
+        let message = json["message"].as_str().unwrap();
         assert!(
-            secret_url.contains("path=%2F%2A"),
-            "secret_url should always use wildcard path, got: {secret_url}"
+            message.starts_with("The vault has a service for api.internal.example, but"),
+            "{message}"
         );
-        assert_eq!(
-            json["path"], "/v1/send?to=user@test.com&subject=hello",
-            "original request path should be preserved in request_path field"
-        );
+        assert_eq!(json["service_id"], "sec_1");
+        assert_eq!(json["manage_url"], format!("{}/v/v1", dashboard_url()));
     }
 
+    /// The two answers for a withheld service name it and link its own
+    /// page: never the command that asks for it (the session lists it) and
+    /// never the link that adds it (the vault has it).
     #[tokio::test]
-    async fn multiple_connections_returns_409_with_choices() {
-        let connections = vec![
-            crate::connect::ConnectionChoice {
+    async fn a_withheld_service_is_named_with_its_own_page_and_no_command() {
+        use crate::connect::Withholding;
+        let page = format!("{}/v/v1?service=conn%201", dashboard_url());
+        for (why, code, message) in [
+            (
+                Withholding::NotSet,
+                "permission_not_set",
+                format!("Resend is in this agent session, but what agents may do with it is not set. Ask your person to set it: {page}"),
+            ),
+            (
+                Withholding::Never,
+                "permission_never",
+                format!("Resend is in this agent session, but this vault is set to never give it to agents, so the call went out without it. Only your person can change that: {page}"),
+            ),
+        ] {
+            let app: Response<TestBody> = withheld(
+                StatusCode::UNAUTHORIZED,
+                why,
+                "conn 1",
+                Some("resend"),
+                "api.resend.com",
+                "/emails",
+                Some("v1"),
+            );
+            assert_eq!(app.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(app.headers()["x-should-retry"], "false");
+            assert_eq!(
+                body_json(app).await,
+                serde_json::json!({
+                    "error": code,
+                    "message": message,
+                    "provider": "resend",
+                    "service_id": "conn 1",
+                    "manage_url": page,
+                })
+            );
+        }
+
+        let key: Response<TestBody> = withheld(
+            StatusCode::FORBIDDEN,
+            Withholding::Never,
+            "sec_1",
+            None,
+            "api.internal.example",
+            "/",
+            Some("v1"),
+        );
+        assert_eq!(key.status(), StatusCode::FORBIDDEN);
+        let json = body_json(key).await;
+        assert_eq!(json["error"], "permission_never");
+        assert_eq!(json["provider"], "api.internal.example");
+        assert_eq!(json["service_id"], "sec_1");
+        assert!(json.get("request_command").is_none());
+        assert!(json.get("connect_url").is_none());
+    }
+
+    /// The unreadable key's own page, where its value is entered again:
+    /// never the command that asks for a service the session already has.
+    #[tokio::test]
+    async fn credential_unavailable_says_enter_it_again_and_links_the_service() {
+        let resp: Response<TestBody> = credential_unavailable(
+            StatusCode::UNAUTHORIZED,
+            "sec 1",
+            "api.anthropic.com",
+            "/v1/messages",
+            Some("v1"),
+        );
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let json = body_json(resp).await;
+        assert_eq!(json["error"], "credential_unavailable");
+        assert_eq!(json["service_id"], "sec 1");
+        assert_eq!(
+            json["manage_url"],
+            format!("{}/v/v1?service=sec%201", dashboard_url())
+        );
+        assert!(json.get("request_command").is_none());
+        let message = json["message"].as_str().unwrap();
+        assert!(message.contains("enter the key again"), "{message}");
+    }
+
+    fn two_gmail_accounts() -> Vec<crate::connect::ServiceChoice> {
+        vec![
+            crate::connect::ServiceChoice {
                 id: "conn_1".to_string(),
                 label: Some("alice@gmail.com".to_string()),
                 provider: "gmail".to_string(),
                 display_name: Some("Gmail"),
                 host: None,
             },
-            crate::connect::ConnectionChoice {
+            crate::connect::ServiceChoice {
                 id: "conn_2".to_string(),
                 label: Some("alice.work@company.com".to_string()),
-                provider: "gmail".to_string(),
-                display_name: Some("Gmail"),
-                host: None,
-            },
-        ];
-        let resp: Response<TestBody> = multiple_connections(&connections);
-        assert_eq!(resp.status(), StatusCode::CONFLICT);
-        assert_eq!(resp.headers().get("x-should-retry").unwrap(), "false");
-
-        use http_body_util::BodyExt;
-        let body = match resp.into_body() {
-            Either::Left(full) => full.collect().await.expect("collect").to_bytes(),
-            Either::Right(_) => panic!("expected Left"),
-        };
-        let json: serde_json::Value = serde_json::from_slice(&body).expect("valid JSON");
-        assert_eq!(json["error"], "multiple_connections");
-        assert_eq!(json["header"], crate::connect::CONNECTION_ID_HEADER);
-        let conns = json["connections"].as_array().unwrap();
-        assert_eq!(conns.len(), 2);
-        assert_eq!(conns[0]["id"], "conn_1");
-        assert_eq!(conns[0]["label"], "alice@gmail.com");
-        assert_eq!(conns[1]["id"], "conn_2");
-        let example = json["example"].as_str().unwrap();
-        assert!(example.contains(crate::connect::CONNECTION_ID_HEADER));
-        assert!(example.contains("conn_1"));
-    }
-
-    #[test]
-    fn multiple_connections_empty_list() {
-        let resp: Response<TestBody> = multiple_connections(&[]);
-        assert_eq!(resp.status(), StatusCode::CONFLICT);
-        assert_eq!(
-            resp.headers().get("content-type").unwrap(),
-            "application/json"
-        );
-        assert_eq!(resp.headers().get("x-should-retry").unwrap(), "false");
-    }
-
-    #[tokio::test]
-    async fn multiple_providers_returns_409_with_choices() {
-        let connections = vec![
-            crate::connect::ConnectionChoice {
-                id: "conn_jira".to_string(),
-                label: Some("dev@company.com".to_string()),
-                provider: "jira".to_string(),
-                display_name: Some("Jira"),
-                host: None,
-            },
-            crate::connect::ConnectionChoice {
-                id: "conn_confluence".to_string(),
-                label: Some("dev@company.com".to_string()),
                 provider: "confluence".to_string(),
                 display_name: Some("Confluence"),
                 host: None,
             },
-        ];
-        let resp: Response<TestBody> = multiple_providers(&connections);
+        ]
+    }
+
+    /// One code for every kind of several: each choice names its app.
+    #[tokio::test]
+    async fn multiple_services_returns_409_with_choices() {
+        let resp: Response<TestBody> = multiple_services(&two_gmail_accounts());
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         assert_eq!(resp.headers().get("x-should-retry").unwrap(), "false");
 
-        use http_body_util::BodyExt;
-        let body = match resp.into_body() {
-            Either::Left(full) => full.collect().await.expect("collect").to_bytes(),
-            Either::Right(_) => panic!("expected Left"),
-        };
-        let json: serde_json::Value = serde_json::from_slice(&body).expect("valid JSON");
-        assert_eq!(json["error"], "multiple_providers");
-        assert_eq!(json["header"], crate::connect::CONNECTION_ID_HEADER);
-        let conns = json["connections"].as_array().unwrap();
-        assert_eq!(conns.len(), 2);
-        assert_eq!(conns[0]["provider"], "jira");
-        assert_eq!(conns[0]["display_name"], "Jira");
-        assert_eq!(conns[1]["provider"], "confluence");
-        assert_eq!(conns[1]["display_name"], "Confluence");
-        let example = json["example"].as_str().unwrap();
-        assert!(example.contains("conn_jira"));
+        let json = body_json(resp).await;
+        assert_eq!(json["error"], "multiple_services");
+        assert_eq!(json["header"], "x-onecli-service-id");
+        assert!(json.get("connections").is_none());
+        let services = json["services"].as_array().unwrap();
+        assert_eq!(services.len(), 2);
+        assert_eq!(services[0]["id"], "conn_1");
+        assert_eq!(services[0]["label"], "alice@gmail.com");
+        assert_eq!(services[0]["provider"], "gmail");
+        assert_eq!(services[0]["display_name"], "Gmail");
+        assert_eq!(services[1]["provider"], "confluence");
+        assert_eq!(json["example"], "x-onecli-service-id: conn_1");
     }
 
     #[tokio::test]
-    async fn multiple_connections_includes_display_name() {
-        let connections = vec![crate::connect::ConnectionChoice {
-            id: "conn_1".to_string(),
-            label: Some("alice@gmail.com".to_string()),
-            provider: "gmail".to_string(),
-            display_name: Some("Gmail"),
-            host: None,
-        }];
-        let resp: Response<TestBody> = multiple_connections(&connections);
-        use http_body_util::BodyExt;
-        let body = match resp.into_body() {
-            Either::Left(full) => full.collect().await.expect("collect").to_bytes(),
-            Either::Right(_) => panic!("expected Left"),
-        };
-        let json: serde_json::Value = serde_json::from_slice(&body).expect("valid JSON");
-        let conns = json["connections"].as_array().unwrap();
-        assert_eq!(conns[0]["display_name"], "Gmail");
+    async fn multiple_services_empty_list() {
+        let resp: Response<TestBody> = multiple_services(&[]);
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(resp.headers().get("x-should-retry").unwrap(), "false");
+        assert_eq!(
+            body_json(resp).await["example"],
+            "x-onecli-service-id: SERVICE_ID"
+        );
+    }
+
+    #[tokio::test]
+    async fn service_not_found_lists_the_sessions_services() {
+        let resp: Response<TestBody> = service_not_found("conn-xyz", &two_gmail_accounts());
+        let json = body_json(resp).await;
+        assert_eq!(json["error"], "service_not_found");
+        assert_eq!(json["header"], "x-onecli-service-id");
+        assert_eq!(json["services"].as_array().unwrap().len(), 2);
+        assert!(json.get("connections").is_none());
     }
 
     #[test]
-    fn connection_not_found_has_correct_status_and_headers() {
-        let resp: Response<TestBody> = connection_not_found("conn-xyz", &[]);
+    fn service_not_found_has_correct_status_and_headers() {
+        let resp: Response<TestBody> = service_not_found("conn-xyz", &[]);
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         assert_eq!(
             resp.headers().get("content-type").unwrap(),
@@ -2004,7 +1808,7 @@ mod tests {
                 "not forwarded to the service",
                 "Do not automatically retry or bypass approval",
                 "revise the draft without sending",
-                "When the user explicitly asks to send or try again",
+                "When your person explicitly asks to send or try again",
                 "even if the content is unchanged",
                 "requires fresh approval",
             ] {
@@ -2056,34 +1860,53 @@ mod tests {
         assert_eq!(resp.headers().get("x-should-retry").unwrap(), "false");
     }
 
-    /// A policy block links to the BLOCKED agent's Connections page: the
-    /// workspace's agents page forwards to its oldest agent, which may be
-    /// another one. Without an agent id it falls back to the agents page.
+    /// A paused session is told so, in the API's code and words, with the
+    /// connection closed. Never the words of a session that is over.
     #[tokio::test]
-    async fn policy_blocks_link_to_the_blocked_agents_access() {
+    async fn session_paused_says_paused_and_closes_the_connection() {
+        let resp: Response<TestBody> = session_stopped(crate::connect::Stopped::Paused);
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(resp.headers()["connection"], "close");
+        assert_eq!(resp.headers()["x-should-retry"], "false");
+        assert_eq!(resp.headers()["x-onecli-decision"], "unauthenticated");
+        assert_eq!(
+            body_json(resp).await,
+            serde_json::json!({
+                "error": "session_paused",
+                "message": "This agent session is paused: what started it cannot use its vault now. Nothing was sent. It works again when it can. Tell your person.",
+            })
+        );
+        let over: Response<TestBody> = session_stopped(crate::connect::Stopped::Over);
+        assert_eq!(body_json(over).await["error"], "session_over");
+    }
+
+    /// A policy block links to the BLOCKED session's page. Without a session
+    /// id it falls back to the vault.
+    #[tokio::test]
+    async fn policy_blocks_link_to_the_blocked_session() {
         let base = dashboard_url();
         let rule: Response<TestBody> =
-            blocked_by_policy("POST", "/send", "Block sending", Some("ag-1"), Some("ws1"));
+            blocked_by_policy("POST", "/send", "Block sending", Some("ses-1"), Some("ws1"));
         assert_eq!(
             body_json(rule).await["dashboard_url"],
-            format!("{base}/w/ws1/agents/ag-1/connections")
+            format!("{base}/v/ws1?session=ses-1")
         );
         let deny: Response<TestBody> = blocked_by_default_policy(
             "GET",
             "/v1/x",
             "api.example.com:443",
-            Some("ag-1"),
+            Some("ses-1"),
             Some("ws1"),
         );
         assert_eq!(
             body_json(deny).await["dashboard_url"],
-            format!("{base}/w/ws1/agents/ag-1/connections")
+            format!("{base}/v/ws1?session=ses-1")
         );
         let unknown: Response<TestBody> =
             blocked_by_policy("POST", "/send", "Block sending", None, Some("ws1"));
         assert_eq!(
             body_json(unknown).await["dashboard_url"],
-            format!("{base}/w/ws1/agents")
+            format!("{base}/v/ws1")
         );
     }
 
@@ -2128,10 +1951,32 @@ mod tests {
         let refusal =
             crate::egress::GuardRefusal::NotAllowed(crate::egress::DestinationNotAllowed {
                 host: "localhost".to_string(),
+                own_store: false,
             });
         let resp: Response<TestBody> = guard_refusal(&refusal);
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-        assert_eq!(body_json(resp).await["error"], "destination_not_allowed");
+        let body = body_json(resp).await;
+        assert_eq!(body["error"], "destination_not_allowed");
+        let message = body["message"].to_string();
+        assert!(message.contains(crate::egress::ALLOW_ENV), "{message}");
+    }
+
+    /// The gateway's own database is refused with the same 403, and its
+    /// words name no setting: none opens it.
+    #[tokio::test]
+    async fn an_own_store_refusal_names_no_setting() {
+        let refusal =
+            crate::egress::GuardRefusal::NotAllowed(crate::egress::DestinationNotAllowed {
+                host: "127.0.0.1".to_string(),
+                own_store: true,
+            });
+        let resp: Response<TestBody> = guard_refusal(&refusal);
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = body_json(resp).await;
+        assert_eq!(body["error"], "destination_not_allowed");
+        let message = body["message"].to_string();
+        assert!(message.contains("own database"), "{message}");
+        assert!(!message.contains(crate::egress::ALLOW_ENV), "{message}");
     }
 
     #[tokio::test]
@@ -2176,10 +2021,10 @@ mod tests {
         }
     }
 
-    // ── connection_host_mismatch ─────────────────────────────────────────
+    // ── service_host_mismatch ─────────────────────────────────────────
 
-    fn choice(id: &str, provider: &str, host: Option<&str>) -> crate::connect::ConnectionChoice {
-        crate::connect::ConnectionChoice {
+    fn choice(id: &str, provider: &str, host: Option<&str>) -> crate::connect::ServiceChoice {
+        crate::connect::ServiceChoice {
             id: id.to_string(),
             label: Some(format!("{id}@example.com")),
             provider: provider.to_string(),
@@ -2192,13 +2037,13 @@ mod tests {
     /// answer names the bound host AND the API surface that actually carries
     /// the credential, so the retry is not another miss.
     #[tokio::test]
-    async fn connection_host_mismatch_on_off_api_path_names_the_api_prefix() {
+    async fn service_host_mismatch_on_off_api_path_names_the_api_prefix() {
         let connections = vec![choice(
             "conn_sf",
             "salesforce",
             Some("acme.my.salesforce.com"),
         )];
-        let resp: Response<TestBody> = connection_host_mismatch(
+        let resp: Response<TestBody> = service_host_mismatch(
             "login.salesforce.com",
             "/services/oauth2/userinfo",
             &connections,
@@ -2221,13 +2066,13 @@ mod tests {
     /// placeholder host. The agent must get a 421 it can act on alone: the
     /// bound host, and the exact corrected URL to re-send to.
     #[tokio::test]
-    async fn connection_host_mismatch_single_connection_names_corrected_url() {
+    async fn service_host_mismatch_single_service_names_corrected_url() {
         let connections = vec![choice(
             "conn_sf",
             "salesforce",
             Some("acme.my.salesforce.com"),
         )];
-        let resp: Response<TestBody> = connection_host_mismatch(
+        let resp: Response<TestBody> = service_host_mismatch(
             "your-domain.my.salesforce.com",
             "/services/data/v60.0/sobjects/Opportunity",
             &connections,
@@ -2240,11 +2085,11 @@ mod tests {
         );
 
         let json = body_json(resp).await;
-        assert_eq!(json["error"], "connection_host_mismatch");
+        assert_eq!(json["error"], "service_host_mismatch");
         assert_eq!(json["requested_host"], "your-domain.my.salesforce.com");
         assert_eq!(json["provider"], "salesforce");
-        assert_eq!(json["header"], crate::connect::CONNECTION_ID_HEADER);
-        let conns = json["connections"].as_array().unwrap();
+        assert_eq!(json["header"], crate::connect::SERVICE_ID_HEADER);
+        let conns = json["services"].as_array().unwrap();
         assert_eq!(conns.len(), 1);
         assert_eq!(conns[0]["id"], "conn_sf");
         assert_eq!(conns[0]["host"], "acme.my.salesforce.com");
@@ -2268,7 +2113,7 @@ mod tests {
     /// Several bound hosts: list them all and point at the account header,
     /// rather than guessing one URL.
     #[tokio::test]
-    async fn connection_host_mismatch_many_connections_lists_hosts_and_header() {
+    async fn service_host_mismatch_many_services_lists_hosts_and_header() {
         let connections = vec![
             choice("conn_prod", "salesforce", Some("acme.my.salesforce.com")),
             choice(
@@ -2278,7 +2123,7 @@ mod tests {
             ),
         ];
         let resp: Response<TestBody> =
-            connection_host_mismatch("wrong.my.salesforce.com", "/services/data/", &connections);
+            service_host_mismatch("wrong.my.salesforce.com", "/services/data/", &connections);
         assert_eq!(resp.status(), StatusCode::MISDIRECTED_REQUEST);
         let json = body_json(resp).await;
         let message = json["message"].as_str().unwrap();
@@ -2288,22 +2133,22 @@ mod tests {
             "{message}"
         );
         assert!(
-            message.contains(crate::connect::CONNECTION_ID_HEADER),
+            message.contains(crate::connect::SERVICE_ID_HEADER),
             "{message}"
         );
-        assert_eq!(json["connections"].as_array().unwrap().len(), 2);
+        assert_eq!(json["services"].as_array().unwrap().len(), 2);
     }
 
     /// Two accounts of the SAME org share a bound host. The agent's fix is one
     /// URL either way, so the message must collapse to the single-host form
     /// (and not read "bound to acme, acme").
     #[tokio::test]
-    async fn connection_host_mismatch_dedupes_a_shared_bound_host() {
+    async fn service_host_mismatch_dedupes_a_shared_bound_host() {
         let connections = vec![
             choice("conn_jane", "salesforce", Some("acme.my.salesforce.com")),
             choice("conn_bob", "salesforce", Some("acme.my.salesforce.com")),
         ];
-        let resp: Response<TestBody> = connection_host_mismatch(
+        let resp: Response<TestBody> = service_host_mismatch(
             "wrong.my.salesforce.com",
             "/services/data/v60.0/query",
             &connections,
@@ -2320,30 +2165,30 @@ mod tests {
             "named once as the bound host and once in the URL, never listed twice: {message}"
         );
         // Both accounts still ride along for the header-pinning protocol.
-        assert_eq!(json["connections"].as_array().unwrap().len(), 2);
+        assert_eq!(json["services"].as_array().unwrap().len(), 2);
     }
 
     /// A fail-closed connection (no stored host) must not be handed a guess:
     /// the guidance is to reconnect, and the choice carries no `host` key.
     #[tokio::test]
-    async fn connection_host_mismatch_without_bound_host_asks_to_reconnect() {
+    async fn service_host_mismatch_without_bound_host_asks_to_reconnect() {
         let connections = vec![choice("conn_jf", "jfrog-artifactory", None)];
         let resp: Response<TestBody> =
-            connection_host_mismatch("other.jfrog.io", "/artifactory/api/npm/npm/", &connections);
+            service_host_mismatch("other.jfrog.io", "/artifactory/api/npm/npm/", &connections);
         assert_eq!(resp.status(), StatusCode::MISDIRECTED_REQUEST);
         let json = body_json(resp).await;
         let message = json["message"].as_str().unwrap();
         assert!(message.contains("reconnect"), "{message}");
         assert!(!message.contains("https://"), "no URL to copy: {message}");
         assert!(
-            json["connections"][0].get("host").is_none(),
+            json["services"][0].get("host").is_none(),
             "an absent host must be absent from the wire, not null"
         );
     }
 
     /// The `host` field is opt-in on the wire: choices without one serialize
     /// exactly as before, so the existing 409/404 bodies and the
-    /// `x-onecli-connections` header are unchanged for non-gated providers.
+    /// `x-onecli-services` header are unchanged for non-gated providers.
     #[test]
     fn connection_choice_without_host_serializes_as_before() {
         let json = serde_json::to_value(choice("conn_1", "gmail", None)).unwrap();
@@ -2358,13 +2203,13 @@ mod tests {
     }
 
     #[test]
-    fn connection_host_mismatch_axum_matches_forward_variant() {
+    fn service_host_mismatch_axum_matches_forward_variant() {
         let connections = vec![choice(
             "conn_sf",
             "salesforce",
             Some("acme.my.salesforce.com"),
         )];
-        let resp = connection_host_mismatch_axum("wrong.my.salesforce.com", "/", &connections);
+        let resp = service_host_mismatch_axum("wrong.my.salesforce.com", "/", &connections);
         assert_eq!(resp.status(), StatusCode::MISDIRECTED_REQUEST);
         assert_eq!(resp.headers().get("x-should-retry").unwrap(), "false");
         assert_eq!(

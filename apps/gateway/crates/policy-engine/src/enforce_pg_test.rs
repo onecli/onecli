@@ -37,13 +37,13 @@ const SECRET_OPENAI_KEY: &str = "gwenf-sec-openai-key";
 /// the pair that makes the per-connection differential falsifiable.
 const CONN_GITHUB: &str = "gwenf-conn-github";
 const CONN_GITHUB2: &str = "gwenf-conn-github2";
-/// The calendar connection whose grant stack the seed authors via the REAL
-/// grants compiler (allow list_events, ask create_event) — these assertions
+/// The calendar connection whose permission stack the seed authors via the REAL
+/// permission compiler (allow list_events, ask create_event): these assertions
 /// prove the gateway enforces genuine service output.
 const CONN_GCAL: &str = "gwenf-conn-gcal";
-/// The github connection carrying the GraphQL-discrimination grant stack
+/// The github connection carrying the GraphQL-discrimination permission stack
 /// (allow graphql_query + search; mutations/create_pull in the blocked
-/// complement) - also authored via the REAL grants service.
+/// complement) - also authored via the REAL permission service.
 const CONN_GH_GRAPHQL: &str = "gwenf-conn-gh-graphql";
 /// Row id of the seed's DISABLED block rule (`${P}rule-disabled`).
 const RULE_DISABLED: &str = "gwenf-rule-disabled";
@@ -311,7 +311,7 @@ async fn enforce_over_seeded_fixtures_closes_the_injection_host_bypass() {
         "no winning connection → the connection-target block does not bind"
     );
 
-    // The COMPILER-AUTHORED grant stack (seeded through the real grants
+    // The COMPILER-AUTHORED permission stack (seeded through the real permission
     // service): allow list_events, ask create_event, delete_event in the
     // blocked complement — all bound to the calendar connection's winner.
     assert_eq!(
@@ -322,7 +322,7 @@ async fn enforce_over_seeded_fixtures_closes_the_injection_host_bypass() {
             Some(CONN_GCAL),
         )),
         Decision::allow(),
-        "grant stack: the allowed tool's endpoint permits via its winner"
+        "permission stack: the allowed tool's endpoint permits via its winner"
     );
     assert_eq!(
         decide(&req_via(
@@ -332,7 +332,7 @@ async fn enforce_over_seeded_fixtures_closes_the_injection_host_bypass() {
             Some(CONN_GCAL),
         )),
         Decision::allow_approval(),
-        "grant stack: the ask tool's endpoint requires approval"
+        "permission stack: the ask tool's endpoint requires approval"
     );
     assert_eq!(
         decide(&req_via(
@@ -342,7 +342,7 @@ async fn enforce_over_seeded_fixtures_closes_the_injection_host_bypass() {
             Some(CONN_GCAL),
         )),
         Decision::block(),
-        "grant stack: an un-chosen tool dies on the explicit blocked complement"
+        "permission stack: an un-chosen tool dies on the explicit blocked complement"
     );
     assert_eq!(
         decide(&req_via(
@@ -352,10 +352,10 @@ async fn enforce_over_seeded_fixtures_closes_the_injection_host_bypass() {
             None,
         )),
         Decision::allow(),
-        "grant stack: without its winner the stack does not bind (default rides)"
+        "permission stack: without its winner the stack does not bind (default rides)"
     );
 
-    // The GraphQL-discrimination stack (seeded through the REAL grants
+    // The GraphQL-discrimination stack (seeded through the REAL permission
     // service on its own github connection: allow graphql_query + search,
     // everything else in the blocked complement). Decided with REAL request
     // bodies through the same evaluate path the proxy calls - the end-to-end
@@ -429,7 +429,7 @@ async fn enforce_over_seeded_fixtures_closes_the_injection_host_bypass() {
     };
     assert!(
         needs_body_buffer(&graphql_v2, "api.github.com", "/graphql"),
-        "needs_body_buffer must arm for the seeded graphql grant stack"
+        "needs_body_buffer must arm for the seeded graphql permission stack"
     );
     // The host-narrowed signal (#999) must NOT arm for unrelated large-bodied
     // traffic through the same workspace — the regression that dragged LLM

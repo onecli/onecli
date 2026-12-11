@@ -1,15 +1,13 @@
 "use client";
 
-import { useEffect } from "react";
 import {
   useInfiniteQuery,
   useMutation,
-  useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { useQueryKeys } from "@/hooks/use-query-keys";
-import { findInPages } from "@/lib/api/pagination";
+import { firstPage } from "@/lib/api/pagination";
 import {
   confirm,
   create,
@@ -18,18 +16,7 @@ import {
   type Key,
   type NewKey,
 } from "@/lib/api/v2-keys";
-import {
-  ARRIVAL_POLL_MS,
-  ARRIVAL_SCAN_PAGES,
-  usePollUntilFound,
-} from "./use-connected-agents";
-import { useRememberedSignIn } from "./use-remembered-sign-in";
-import { retryUnlessRefused } from "@/lib/screens/refusals";
-import { useApiScope } from "@/providers/api-scope-provider";
-
-/** The cursor of the first page. A function, so its type stays the
- *  cursor's (a text or none) and is not narrowed to "none". */
-const firstPage = (): string | null => null;
+import { isNotFound, retryUnlessRefused } from "@/lib/screens/refusals";
 
 /**
  * The person's own API keys (`GET /v2/keys`), newest first, a page at a
@@ -45,47 +32,6 @@ export const useApiKeys = () => {
     getNextPageParam: (last) => last.nextCursor,
     retry: retryUnlessRefused,
   });
-};
-
-/** A key `onecli login` made that still works. */
-const isLiveCliLoginKey = (key: Key): boolean =>
-  key.createdVia === "cli_login" &&
-  (key.expiresAt === null || Date.parse(key.expiresAt) > Date.now());
-
-/** First-run check: the agent signed in with `onecli login`. */
-export const useCliLoginArrival = (enabled: boolean) => {
-  const queryKeys = useQueryKeys();
-  return usePollUntilFound(
-    queryKeys.v2.apiKeys.cliLogin(),
-    () => findInPages(list, isLiveCliLoginKey, ARRIVAL_SCAN_PAGES),
-    enabled,
-  );
-};
-
-/**
- * The person's own signed-in agent in this organization: the live key
- * `onecli login` made, or null while there is none. `wait` is for a page
- * that shows the sign-in card: it asks again every 2 s until the agent
- * signs in, while the page is in view, so the card turns into the agent's
- * line with no reload. Every other reader gets the cached answer, asked
- * again on focus and after any key changes. The answer is remembered per
- * organization, so the next visit's placeholder takes its shape.
- */
-export const useYourAgent = ({ wait = false }: { wait?: boolean } = {}) => {
-  const queryKeys = useQueryKeys();
-  const [, remember] = useRememberedSignIn(useApiScope().organizationId);
-  const query = useQuery({
-    queryKey: queryKeys.v2.apiKeys.yourAgent(),
-    queryFn: () => findInPages(list, isLiveCliLoginKey, ARRIVAL_SCAN_PAGES),
-    refetchInterval: (q) => (wait && !q.state.data ? ARRIVAL_POLL_MS : false),
-    retry: retryUnlessRefused,
-  });
-  const known = query.isSuccess;
-  const signedIn = query.data != null;
-  useEffect(() => {
-    if (known) remember(signedIn);
-  }, [known, signedIn, remember]);
-  return { key: query.data ?? null, isPending: query.isPending };
 };
 
 export interface CreateApiKeyInput {
@@ -121,22 +67,47 @@ export const useCreateApiKey = () => {
   });
 };
 
+export interface RevokeApiKeyInput {
+  id: string;
+  /** Also revoke the auth keys this key made. */
+  revokeAuthKeys: boolean;
+}
+
 /**
  * Turns a key off for good (`DELETE /v2/keys/{id}`). The API refuses the
  * key from its next call on. The gateway is not told: it never reads these
- * keys, so it holds nothing of them to drop.
+ * keys, so it holds nothing of them to drop. Agent sessions name the
+ * person's live keys (`startedBy.yourKey`), so they are marked stale too, and asked
+ * again where they show next. So are the identities: the auth keys this
+ * key made may have gone with it. A 404 means the key was revoked elsewhere
+ * since it was read: the same answers are stale, so they are asked again
+ * too.
  */
 export const useRevokeApiKey = () => {
   const queryKeys = useQueryKeys();
   const queryClient = useQueryClient();
+  const keysChanged = () =>
+    Promise.all([
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.v2.apiKeys.root(),
+      }),
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.v2.identities.root(),
+      }),
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.v2.agentSessions.root(),
+        refetchType: "none",
+      }),
+    ]);
   return useMutation({
-    // Only the id: the library also hands a mutation its own context.
-    mutationFn: (id: string) => revoke(id),
+    mutationFn: ({ id, revokeAuthKeys }: RevokeApiKeyInput) =>
+      revoke(id, { revokeAuthKeys }),
     onSuccess: async () => {
       toast.success("Key revoked");
-      await queryClient.invalidateQueries({
-        queryKey: queryKeys.v2.apiKeys.root(),
-      });
+      await keysChanged();
+    },
+    onError: async (error) => {
+      if (isNotFound(error)) await keysChanged();
     },
   });
 };

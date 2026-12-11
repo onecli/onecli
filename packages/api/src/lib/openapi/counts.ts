@@ -1,13 +1,14 @@
 import { z } from "@hono/zod-openapi";
 import type { OpenAPIHono } from "@hono/zod-openapi";
 import type { ApiEnv } from "../../types";
+import { countWaitingAccessRequests } from "../../services/access-request-service";
 import { readOverviewCounts } from "../../services/overview-counts-service";
 import { v2Route } from "./route";
 import { VAULT_AUTH } from "./vaults";
 
 /**
  * `/v2/counts`: the Overview's totals. Each is a count of exactly what the
- * caller's `/v2/vaults` and `/v2/agents` lists would hold, so the tiles
+ * caller's `/v2/vaults` and `/v2/agent-sessions` lists would hold, so the tiles
  * never page a list to count it.
  */
 
@@ -20,16 +21,20 @@ export const countsSchema = z
       description:
         "Of those, the ones more than one person, or a group, can use.",
     }),
-    items: count.openapi({
-      description: "Live items in those vaults. Deleted items are not counted.",
-    }),
-    itemVaults: count.openapi({
-      description: "How many of those vaults hold at least one live item.",
-    }),
-    agents: count.openapi({ description: "The agents on those vaults." }),
-    agentsNeverSeen: count.openapi({
+    services: count.openapi({
       description:
-        "Of those, the ones /v2/agents lists with no lastSeenAt: not connected yet.",
+        "Live services in those vaults. Deleted services are not counted.",
+    }),
+    serviceVaults: count.openapi({
+      description: "How many of those vaults hold at least one live service.",
+    }),
+    sessions: count.openapi({
+      description:
+        "The agent sessions on those vaults that are not over (live or paused).",
+    }),
+    accessRequests: count.openapi({
+      description:
+        "The access requests of agent sessions that wait for an answer on those vaults.",
     }),
   })
   .openapi("Counts");
@@ -41,7 +46,7 @@ export const readCountsRoute = v2Route({
   authOptions: VAULT_AUTH,
   summary: "Read counts",
   description:
-    "Totals of the vaults, items and agents you can use, for the Overview.",
+    "Totals of the vaults and services you can use and of their agent sessions that are not over (live or paused), for the Overview.",
   responses: {
     200: {
       description: "The counts.",
@@ -52,6 +57,21 @@ export const readCountsRoute = v2Route({
 
 export const registerCountsRoutes = (app: OpenAPIHono<ApiEnv>) => {
   app.openapi(readCountsRoute, async (c) => {
-    return c.json(await readOverviewCounts(c.get("auth")), 200);
+    const auth = c.get("auth");
+    const [counts, accessRequests] = await Promise.all([
+      readOverviewCounts(auth),
+      countWaitingAccessRequests(auth),
+    ]);
+    return c.json(
+      {
+        vaults: counts.vaults,
+        sharedVaults: counts.sharedVaults,
+        services: counts.services,
+        serviceVaults: counts.serviceVaults,
+        sessions: counts.sessions,
+        accessRequests,
+      },
+      200,
+    );
   });
 };

@@ -2,10 +2,9 @@
 //!
 //! Two-level: per-scope first-match (org, then workspace), combined by strictest,
 //! with each level's Default Rule as its fallback verdict (deny wins). Splitting
-//! the levels and combining by strictest lets a WORKSPACE agent-scoped rule shadow
-//! (loosen or tighten) a workspace all-agents rule, while NEVER letting a workspace
-//! rule override an org rule — first-match ranks agent-scoped rules above
-//! all-agents rules within the workspace level via priority.
+//! the levels and combining by strictest lets one WORKSPACE rule shadow (loosen
+//! or tighten) another within the workspace level, by priority, while NEVER
+//! letting a workspace rule override an org rule.
 //!
 //! The per-rule network MATCH routes through the gateway's own
 //! `connect::host_matches` + `policy::matches_request`, so matching is
@@ -125,7 +124,7 @@ fn target_matches(
         // port-stripped (the policy host), so `host_matches` needs no extra strip.
         // Empty patterns (unresolved/deleted secret) → never matches (fail-closed).
         //
-        // An item permission rule governs its ITEM, not the host: its secret
+        // A service permission rule governs its SERVICE, not the host: its secret
         // target matches only when this request carries that secret. A sibling
         // key's rule on the same host then never decides for it, and a request
         // that carries no key is not decided by any key's permission. A
@@ -147,23 +146,22 @@ fn target_matches(
     }
 }
 
-/// The catalog tool a connection GRANT row names for this request: set when
-/// `rule` is a workspace `source = "grant"` rule, or a vault permission
-/// (`source = "permission"`, same checks), that holds for approval and
+/// The catalog tool a connection permission row names for this request: set when
+/// `rule` is a vault permission (`source = "permission"`) that holds for approval and
 /// one of its connection targets lists a tool the request hits (the dialog's
 /// "Needs approval" row for exactly this action), and that tool is the only
 /// one of the app's catalog describing the request (`catalog::is_sole_tool`:
 /// a GraphQL endpoint every mutation shares names none). Everything else is
-/// `None`: a grant's whole-app catch-all ("all other writes", no tools), a
+/// `None`: a permission's whole-app catch-all ("all other writes", no tools), a
 /// custom or default rule, an org rule, a secret, a plain allow. The pending
 /// row carries it so every card surface knows whether "Always allow" has a
 /// permission to flip.
-pub(super) fn grant_tool_of(
+pub(super) fn always_allow_tool_of(
     rule: &NewRule,
     request: &PolicyRequest,
     body: ConditionBody<'_>,
-) -> Option<common::grant_tool::GrantTool> {
-    if !matches!(rule.source.as_str(), "grant" | "permission")
+) -> Option<common::always_allow_tool::AlwaysAllowTool> {
+    if rule.source != "permission"
         || rule.scope != Scope::Workspace
         || !rule.require_approval
         || rule.action != Action::Allow
@@ -196,8 +194,8 @@ pub(super) fn grant_tool_of(
                     &request.path,
                 )
             })
-            .map(|tool_id| common::grant_tool::GrantTool {
-                connection_id: id.clone(),
+            .map(|tool_id| common::always_allow_tool::AlwaysAllowTool {
+                service_id: id.clone(),
                 tool_id: tool_id.clone(),
             })
         }
@@ -222,7 +220,7 @@ fn rule_matches(rule: &NewRule, request: &PolicyRequest, body: ConditionBody<'_>
             .any(|t| target_matches(t, rule, request, body))
 }
 
-/// The `source` of an item permission rule (the vault's per-item levels).
+/// The `source` of a service permission rule (the vault's per-service levels).
 const PERMISSION_SOURCE: &str = "permission";
 
 struct LevelMatch<'a> {
@@ -230,10 +228,10 @@ struct LevelMatch<'a> {
     rule: &'a NewRule,
 }
 
-/// The item an item permission rule governs: the secret or connection its
-/// target names. A permission rule with no item target (none is written
+/// The service a service permission rule governs: the secret or connection its
+/// target names. A permission rule with no service target (none is written
 /// today) is its own group, keyed by its row id.
-fn item_key(rule: &NewRule) -> &str {
+fn service_key(rule: &NewRule) -> &str {
     rule.targets
         .iter()
         .find_map(|t| match t {
@@ -246,18 +244,18 @@ fn item_key(rule: &NewRule) -> &str {
 
 /// One level's verdict, from two layers over the rules in priority order:
 ///
-/// - the custom layer: the first matching rule that is not an item
-///   permission (custom, grant, app permission, ...), first-match as
+/// - the custom layer: the first matching rule that is not a service
+///   permission (custom, app permission, ...), first-match as
 ///   documented;
-/// - the item layer: item permission rules grouped by the item they
-///   govern. Inside one item the first match decides (its tool rows come
+/// - the service layer: service permission rules grouped by the service they
+///   govern. Inside one service the first match decides (its tool rows come
 ///   before its switch row, so a tool's own level beats the switch). Across
-///   items the strictest decides, the earliest on a tie.
+///   services the strictest decides, the earliest on a tie.
 ///
 /// The level verdict is the stricter of the two, the custom rule on a tie: a
-/// custom rule can tighten an item but never loosen a carried item's level,
-/// and an item never loosens a custom rule. An item rule matches only when
-/// the request carries that item, so the strictest of THOSE items decides.
+/// custom rule can tighten a service but never loosen a carried service's level,
+/// and a service never loosens a custom rule. A service rule matches only when
+/// the request carries that service, so the strictest of THOSE services decides.
 fn level_match<'a>(
     rules: &[&'a NewRule],
     request: &PolicyRequest,
@@ -272,22 +270,22 @@ fn level_match<'a>(
             rank: strictness_rank(rule),
             rule,
         });
-    // Items already decided by their first match. A request carries a
-    // handful of items, so a linear scan beats a set.
+    // Services already decided by their first match. A request carries a
+    // handful of services, so a linear scan beats a set.
     let mut decided: Vec<&str> = Vec::new();
-    let mut item: Option<LevelMatch<'a>> = None;
+    let mut service: Option<LevelMatch<'a>> = None;
     for rule in ordered.iter().filter(|r| r.source == PERMISSION_SOURCE) {
-        let key = item_key(rule);
+        let key = service_key(rule);
         if decided.contains(&key) || !rule_matches(rule, request, body) {
             continue;
         }
         decided.push(key);
         let rank = strictness_rank(rule);
-        if item.as_ref().is_none_or(|m| rank < m.rank) {
-            item = Some(LevelMatch { rank, rule });
+        if service.as_ref().is_none_or(|m| rank < m.rank) {
+            service = Some(LevelMatch { rank, rule });
         }
     }
-    match (custom, item) {
+    match (custom, service) {
         (Some(c), Some(i)) => Some(if i.rank < c.rank { i } else { c }),
         (c, i) => c.or(i),
     }
@@ -610,12 +608,12 @@ mod tests {
         );
     }
 
-    /// The grant tool on a held request: a `grant` row that asks, whose
-    /// connection target lists the tool the request hits, names that tool;
-    /// the grant's tool-less catch-all, a custom rule, and a plain allow
+    /// The tool an Always allow click flips, on a held request: a permission
+    /// row that asks, whose target lists the tool the request hits, names it;
+    /// the permission's tool-less catch-all, a custom rule, and a plain allow
     /// name none.
     #[test]
-    fn grant_tool_is_named_only_for_a_listed_tool_on_an_asking_grant_row() {
+    fn always_allow_tool_is_named_only_for_a_listed_tool_on_an_asking_permission_row() {
         use super::super::types::MethodFilter;
         let req = PolicyRequest {
             host: "api.attio.com".to_string(),
@@ -629,9 +627,9 @@ mod tests {
             profile_id: None,
             injected_secret_ids: Vec::new(),
         };
-        let grant_row = |tools: Vec<&str>| {
+        let permission_row = |tools: Vec<&str>| {
             let mut rule = matching_rule("g", 2, Action::Allow);
-            rule.source = "grant".to_string();
+            rule.source = "permission".to_string();
             rule.require_approval = true;
             rule.targets = vec![Target::Connection {
                 id: "conn-1".to_string(),
@@ -642,57 +640,57 @@ mod tests {
             rule
         };
 
-        let asks = grant_row(vec!["create_record", "update_record", "delete_record"]);
-        let tool = grant_tool_of(&asks, &req, ConditionBody::None).expect("named");
-        assert_eq!(tool.connection_id, "conn-1");
+        let asks = permission_row(vec!["create_record", "update_record", "delete_record"]);
+        let tool = always_allow_tool_of(&asks, &req, ConditionBody::None).expect("named");
+        assert_eq!(tool.service_id, "conn-1");
         assert_eq!(
             tool.tool_id, "update_record",
             "the tool the PATCH hits, not its neighbours"
         );
 
-        let catch_all = grant_row(vec![]);
+        let catch_all = permission_row(vec![]);
         assert!(
-            grant_tool_of(&catch_all, &req, ConditionBody::None).is_none(),
+            always_allow_tool_of(&catch_all, &req, ConditionBody::None).is_none(),
             "the tool-less 'all other writes' row names no tool"
         );
 
-        let other_tools = grant_row(vec!["create_record"]);
+        let other_tools = permission_row(vec!["create_record"]);
         assert!(
-            grant_tool_of(&other_tools, &req, ConditionBody::None).is_none(),
+            always_allow_tool_of(&other_tools, &req, ConditionBody::None).is_none(),
             "a row whose tools the request misses names none"
         );
 
-        let mut custom = grant_row(vec!["update_record"]);
+        let mut custom = permission_row(vec!["update_record"]);
         custom.source = "custom".to_string();
         assert!(
-            grant_tool_of(&custom, &req, ConditionBody::None).is_none(),
-            "only a grant row flips a permission"
+            always_allow_tool_of(&custom, &req, ConditionBody::None).is_none(),
+            "only a permission row has a tool to flip"
         );
 
-        let mut plain_allow = grant_row(vec!["update_record"]);
+        let mut plain_allow = permission_row(vec!["update_record"]);
         plain_allow.require_approval = false;
         assert!(
-            grant_tool_of(&plain_allow, &req, ConditionBody::None).is_none(),
+            always_allow_tool_of(&plain_allow, &req, ConditionBody::None).is_none(),
             "an allow that does not hold has nothing to flip"
         );
 
         let mut other_conn = req.clone();
         other_conn.winning_connection_id = Some("conn-2".to_string());
         assert!(
-            grant_tool_of(&asks, &other_conn, ConditionBody::None).is_none(),
-            "a different winning connection is not this grant"
+            always_allow_tool_of(&asks, &other_conn, ConditionBody::None).is_none(),
+            "a different winning connection is not this permission"
         );
 
-        let mut org_row = grant_row(vec!["update_record"]);
+        let mut org_row = permission_row(vec!["update_record"]);
         org_row.scope = Scope::Organization;
         assert!(
-            grant_tool_of(&org_row, &req, ConditionBody::None).is_none(),
+            always_allow_tool_of(&org_row, &req, ConditionBody::None).is_none(),
             "an org rule is never named on a row every member reads"
         );
     }
 
     #[test]
-    fn a_profile_rule_matches_only_the_agents_on_that_profile() {
+    fn a_profile_rule_matches_only_the_sessions_on_that_profile() {
         let mut never = matching_rule("p", 1, Action::Block);
         never.identities = vec![Identity::Profile("prof-1".to_string())];
         let mut on_profile = request();
@@ -711,14 +709,14 @@ mod tests {
         assert_eq!(
             evaluate_new(&[never], &request(), ConditionBody::None).action,
             Action::Allow,
-            "an agent with no profile row is on no profile"
+            "a session whose vault has no profile is on no profile"
         );
     }
 
-    /// A leftover rule naming an agent decodes to `Unresolved` and matches
-    /// nobody, so it cannot allow past the profile's never.
+    /// A rule whose identity has no principal decodes to `Unresolved` and
+    /// matches nobody, so it cannot allow past the profile's never.
     #[test]
-    fn a_rule_naming_an_agent_matches_nobody() {
+    fn a_rule_with_no_principal_matches_nobody() {
         let mut leftover = matching_rule("a", 1, Action::Allow);
         leftover.identities = vec![Identity::Unresolved];
         let mut never = matching_rule("p", 2, Action::Block);
@@ -737,44 +735,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_held_permission_rule_names_its_tool_like_a_grant_row() {
-        use super::super::types::MethodFilter;
-        let req = PolicyRequest {
-            host: "api.attio.com".to_string(),
-            path: "/v2/objects/people/records/4f9c2d1e".to_string(),
-            method: "PATCH".to_string(),
-            user_ids: Vec::new(),
-            group_ids: Vec::new(),
-            has_injections: true,
-            is_llm_host: false,
-            winning_connection_id: Some("conn-1".to_string()),
-            profile_id: Some("prof-1".to_string()),
-            injected_secret_ids: Vec::new(),
-        };
-        let mut rule = matching_rule("perm", 2, Action::Allow);
-        rule.source = "permission".to_string();
-        rule.require_approval = true;
-        rule.identities = vec![Identity::Profile("prof-1".to_string())];
-        rule.targets = vec![Target::Connection {
-            id: "conn-1".to_string(),
-            provider: "attio".to_string(),
-            tools: vec!["update_record".to_string()],
-            methods: MethodFilter::Any,
-        }];
-        let tool = grant_tool_of(&rule, &req, ConditionBody::None).expect("named");
-        assert_eq!(tool.tool_id, "update_record");
-        // The same checks as for grants: a plain allow names none.
-        rule.require_approval = false;
-        assert!(grant_tool_of(&rule, &req, ConditionBody::None).is_none());
-    }
-
     /// Every Linear mutation is `POST /graphql`: the operation is in the
     /// body, not the request line, so no single tool is the request's and a
     /// click on "Create issue" must never flip "Delete issue" (the first
     /// listed match). MUTATION-PROOF: without `is_sole_tool` this names one.
     #[test]
-    fn a_graphql_mutation_names_no_grant_tool() {
+    fn a_graphql_mutation_names_no_always_allow_tool() {
         use super::super::types::MethodFilter;
         let req = PolicyRequest {
             host: "api.linear.app".to_string(),
@@ -789,7 +755,7 @@ mod tests {
             injected_secret_ids: Vec::new(),
         };
         let mut rule = matching_rule("g", 2, Action::Allow);
-        rule.source = "grant".to_string();
+        rule.source = "permission".to_string();
         rule.require_approval = true;
         rule.targets = vec![Target::Connection {
             id: "conn-1".to_string(),
@@ -801,15 +767,15 @@ mod tests {
             methods: MethodFilter::Any,
         }];
         let body = br#"{"query":"mutation { issueCreate(input: {}) { success } }"}"#;
-        assert!(grant_tool_of(&rule, &req, ConditionBody::Full(body)).is_none());
+        assert!(always_allow_tool_of(&rule, &req, ConditionBody::Full(body)).is_none());
     }
 }
 
-/// Item permission rules (`source = "permission"`): each governs its item,
-/// a request is decided by the strictest of the items it carries, and a
-/// custom rule can tighten an item but never loosen it.
+/// Service permission rules (`source = "permission"`): each governs its service,
+/// a request is decided by the strictest of the services it carries, and a
+/// custom rule can tighten a service but never loosen it.
 #[cfg(test)]
-mod item_permission_tests {
+mod service_permission_tests {
     use super::super::types::{Decision, MethodFilter};
     use super::*;
 
@@ -851,7 +817,7 @@ mod item_permission_tests {
         }
     }
 
-    /// A key's permission row, as `writeItemPermissionsInTx` writes it.
+    /// A key's permission row, as `writeServicePermissionsInTx` writes it.
     fn key(id: &str, priority: i32, host: &str, level: Level) -> NewRule {
         levelled(
             base(
@@ -1061,6 +1027,40 @@ mod item_permission_tests {
         assert_eq!(decide(&rules, &req), Decision::allow_approval());
     }
 
+    /// A never switch does not take a tool's own row away: the tool
+    /// at allow goes through, the tool at ask is held for approval, and
+    /// every other call of the service is blocked.
+    #[test]
+    fn a_tools_row_beats_a_never_switch() {
+        let mut req = carrying(&[]);
+        req.host = "api.attio.com".to_string();
+        req.path = "/v2/objects/people/records/r1".to_string();
+        req.winning_connection_id = Some("c1".to_string());
+        req.has_injections = true;
+        let rules = vec![
+            conn("c1", 10, &["get_record"], Level::Allow),
+            conn("c1", 11, &["delete_record"], Level::Ask),
+            conn("c1", 12, &[], Level::Never),
+        ];
+        // get_record, at allow.
+        assert_eq!(decide(&rules, &req), Decision::allow());
+        // delete_record, at ask.
+        req.method = "DELETE".to_string();
+        assert_eq!(decide(&rules, &req), Decision::allow_approval());
+        // Any other tool has no row of its own: the switch decides.
+        req.method = "POST".to_string();
+        req.path = "/v2/objects/people/records".to_string();
+        assert_eq!(decide(&rules, &req), Decision::block());
+        // The same rows in any order of arrival: priority orders them.
+        let reversed: Vec<NewRule> = rules.iter().rev().cloned().collect();
+        assert_eq!(decide(&reversed, &req), Decision::block());
+        req.method = "DELETE".to_string();
+        req.path = "/v2/objects/people/records/r1".to_string();
+        assert_eq!(decide(&reversed, &req), Decision::allow_approval());
+        req.method = "GET".to_string();
+        assert_eq!(decide(&reversed, &req), Decision::allow());
+    }
+
     #[test]
     fn a_key_and_a_connection_on_one_host_take_the_stricter() {
         let mut req = carrying(&["s"]);
@@ -1085,14 +1085,6 @@ mod item_permission_tests {
             Decision::allow_approval()
         );
         assert_eq!(winner(&rules, &carrying(&["k"])), Some("perm-k"));
-        // A grant connection allow is a custom-layer rule too.
-        let mut grant = rules[0].clone();
-        grant.source = "grant".to_string();
-        let rules = vec![grant, key("k", 10, HOST, Level::Ask)];
-        assert_eq!(
-            decide(&rules, &carrying(&["k"])),
-            Decision::allow_approval()
-        );
     }
 
     /// Tightening only: a custom block written after an allow key used to
@@ -1106,7 +1098,7 @@ mod item_permission_tests {
         assert_eq!(decide(&rules, &carrying(&["a"])), Decision::block());
     }
 
-    /// At the approval rank the custom rule is named: flipping the item
+    /// At the approval rank the custom rule is named: flipping the service
     /// would not release the request.
     #[test]
     fn an_approval_tie_is_named_by_the_custom_rule() {

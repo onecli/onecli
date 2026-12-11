@@ -1,24 +1,25 @@
 import { describe, expect } from "vitest";
 
-import { agentOnNewVault } from "../src/agent-credential.js";
-import { putAgentOnVaultProfile, useApiServices } from "../src/api.js";
-import { flushWorkspaceCache } from "../src/control.js";
+import { listOn, sessionOnNewVault } from "../src/session.js";
+import { useApiServices } from "../src/api.js";
+import { flushVaultCache } from "../src/control.js";
 import { oldKey } from "../src/credentials.js";
 import { addSecret } from "../src/fixtures.js";
 import { seedOldKey } from "../src/old-key.js";
+import { allowSecret } from "../src/permissions.js";
 import { throughProxy } from "../src/proxy.js";
 import { scenario, type Cx } from "../src/scenario.js";
 
 /**
  * Never outside the vault, through the real binary. Two
- * vaults in one organization, each with an agent on its vault's profile:
+ * vaults in one organization, each with a session on it:
  *
- * - each agent is handed its own vault's secret and nothing else, not the
+ * - each session is handed its own vault's secret and nothing else, not the
  *   other vault's and not the organization's, though a published rule
  *   names both for it;
- * - a key moved to the other vault (`moveItem`, then the two flushes the
- *   `/v2` route makes) is handed by its new vault's agent at once, and its
- *   old vault's agent no longer gets it, with no wait on a cache TTL.
+ * - a key moved to the other vault (`moveService`, then the two flushes the
+ *   `/v2` route makes) reaches its new vault's session at once, and its
+ *   old vault's session no longer gets it, with no wait on a cache TTL.
  *
  * Hermetic: the upstream is a local stub.
  */
@@ -26,31 +27,10 @@ const A_VALUE = "sk-e2e-vault-a";
 const B_VALUE = "sk-e2e-vault-b";
 const ORG_VALUE = "sk-e2e-vault-org";
 
-/** Allow an item on its vault (the real `/v2` permission write). */
-const allow = async (cx: Cx, vaultId: string, secretId: string) => {
-  const perm = await import("@onecli/api/services/permission-service");
-  const policy = await import("@onecli/api/services/policy-service");
-  const scopeBase = { scope: "workspace" as const, workspaceId: vaultId };
-  const item = { table: "secret" as const, id: secretId };
-  await cx.db.prisma.$transaction(async (tx) => {
-    await policy.lockScope(tx, scopeBase);
-    await perm.deleteItemPermissionsInTx(tx, vaultId, item);
-    await perm.writeItemPermissionsInTx(
-      tx,
-      cx.ids.org,
-      vaultId,
-      item,
-      { item: "allow", tools: [] },
-      cx.ids.user,
-    );
-    await policy.publishDraftInTx(tx, scopeBase, cx.ids.user);
-  });
-};
-
-/** A second vault in the scenario's organization, with its own agent and
+/** A second vault in the scenario's organization, with its own session and
  * key. Its secret uses its own header so a leak is visible by name. */
 const secondVault = async (cx: Cx) => {
-  const { vault, agent, token } = await agentOnNewVault(cx, "b");
+  const { vault, id, token } = await sessionOnNewVault(cx, "b");
   const apiKey = oldKey("oc_");
   await seedOldKey(cx.db.prisma, {
     id: `${vault}-key`,
@@ -61,11 +41,13 @@ const secondVault = async (cx: Cx) => {
   });
   await addSecret(
     cx.db.prisma,
-    { ...cx.ids, workspace: vault },
+    { ...cx.ids, vault },
     { hostPattern: "127.0.0.1", headerName: "x-key-b", value: B_VALUE },
     `${vault}-sec-0`,
   );
-  return { vault, agent, token, apiKey, secret: `${vault}-sec-0` };
+  // The session lists its vault's key.
+  await listOn(cx.db.prisma, cx.ids.org, id, [{ secret: `${vault}-sec-0` }]);
+  return { vault, session: id, token, apiKey, secret: `${vault}-sec-0` };
 };
 
 const headers = async (
@@ -88,7 +70,7 @@ const headers = async (
 
 describe("never outside the vault (wire-level)", () => {
   scenario(
-    "each agent is handed its own vault's secret, never another's or the organization's",
+    "each session is handed its own vault's secret, never another's or the organization's",
     async (cx) => {
       const upstream = await cx.upstream();
       await cx.seed({
@@ -106,18 +88,16 @@ describe("never outside the vault (wire-level)", () => {
       const b = await secondVault(cx);
       const gw = await cx.startGateway();
       await useApiServices(cx, gw.origin);
-      await putAgentOnVaultProfile(cx, cx.ids.workspace, cx.ids.agent);
-      await putAgentOnVaultProfile(cx, b.vault, b.agent);
-      const aSecret = `${cx.ids.workspace}-sec-0`;
-      const orgSecret = `${cx.ids.workspace}-sec-1`;
-      await allow(cx, cx.ids.workspace, aSecret);
-      await allow(cx, b.vault, b.secret);
+      const aSecret = `${cx.ids.vault}-sec-0`;
+      const orgSecret = `${cx.ids.vault}-sec-1`;
+      await allowSecret(cx, cx.ids.vault, aSecret);
+      await allowSecret(cx, b.vault, b.secret);
 
       // A published organization rule names, for both profiles, the
       // organization secret and each vault's secret: a rule never widens
       // the pool.
       const profiles = await cx.db.prisma.accessProfileVault.findMany({
-        where: { vaultId: { in: [cx.ids.workspace, b.vault] } },
+        where: { vaultId: { in: [cx.ids.vault, b.vault] } },
       });
       await cx.db.prisma.policyRuleV2.create({
         data: {
@@ -140,12 +120,12 @@ describe("never outside the vault (wire-level)", () => {
           },
         },
       });
-      await flushWorkspaceCache(gw.origin, cx.ids.apiKey);
-      await flushWorkspaceCache(gw.origin, b.apiKey);
+      await flushVaultCache(gw.origin, cx.ids.apiKey);
+      await flushVaultCache(gw.origin, b.apiKey);
 
       const url = upstream.url("/v1/models");
       expect(
-        await headers(cx, gw.origin, url, cx.ids.agentToken, upstream),
+        await headers(cx, gw.origin, url, cx.ids.sessionToken, upstream),
       ).toEqual({ a: A_VALUE, b: undefined, org: undefined });
       expect(await headers(cx, gw.origin, url, b.token, upstream)).toEqual({
         a: undefined,
@@ -168,25 +148,24 @@ describe("never outside the vault (wire-level)", () => {
       const b = await secondVault(cx);
       const gw = await cx.startGateway();
       await useApiServices(cx, gw.origin);
-      await putAgentOnVaultProfile(cx, cx.ids.workspace, cx.ids.agent);
-      await putAgentOnVaultProfile(cx, b.vault, b.agent);
-      const aSecret = `${cx.ids.workspace}-sec-0`;
-      await allow(cx, cx.ids.workspace, aSecret);
-      await allow(cx, b.vault, b.secret);
-      await flushWorkspaceCache(gw.origin, cx.ids.apiKey);
-      await flushWorkspaceCache(gw.origin, b.apiKey);
+      const aSecret = `${cx.ids.vault}-sec-0`;
+      await allowSecret(cx, cx.ids.vault, aSecret);
+      await allowSecret(cx, b.vault, b.secret);
+      await flushVaultCache(gw.origin, cx.ids.apiKey);
+      await flushVaultCache(gw.origin, b.apiKey);
 
       const url = upstream.url("/v1/models");
-      // Warm both agents' caches before the move.
+      // Warm both sessions' caches before the move.
       expect(
-        (await headers(cx, gw.origin, url, cx.ids.agentToken, upstream)).a,
+        (await headers(cx, gw.origin, url, cx.ids.sessionToken, upstream)).a,
       ).toBe(A_VALUE);
       expect((await headers(cx, gw.origin, url, b.token, upstream)).a).toBe(
         undefined,
       );
 
-      const { moveItem } = await import("@onecli/api/services/item-service");
-      const moved = await moveItem(
+      const { moveService } =
+        await import("@onecli/api/services/service-service");
+      const moved = await moveService(
         {
           // The owner, at the organization: a vault-pinned caller cannot
           // reach the other vault.
@@ -196,19 +175,25 @@ describe("never outside the vault (wire-level)", () => {
         },
         aSecret,
         b.vault,
+        undefined,
+        // The move's count of closed requests, which only its audit row reads.
+        { count: 0 },
       );
-      expect(moved.fromVaultId).toBe(cx.ids.workspace);
+      expect(moved.fromVaultId).toBe(cx.ids.vault);
       // The two flushes the `/v2` route makes: the new vault, then the old.
-      await flushWorkspaceCache(gw.origin, b.apiKey);
-      await flushWorkspaceCache(gw.origin, cx.ids.apiKey);
+      await flushVaultCache(gw.origin, b.apiKey);
+      await flushVaultCache(gw.origin, cx.ids.apiKey);
 
       // The move writes the key's default on its new vault. Allow it there,
-      // as the vault's owner would.
-      await allow(cx, b.vault, aSecret);
-      await flushWorkspaceCache(gw.origin, b.apiKey);
+      // as the vault's owner would, and add it to the session of that
+      // vault. The old vault's session still has it on its list here: a
+      // list never reaches past the session's own vault.
+      await allowSecret(cx, b.vault, aSecret);
+      await listOn(cx.db.prisma, cx.ids.org, b.session, [{ secret: aSecret }]);
+      await flushVaultCache(gw.origin, b.apiKey);
 
       expect(
-        (await headers(cx, gw.origin, url, cx.ids.agentToken, upstream)).a,
+        (await headers(cx, gw.origin, url, cx.ids.sessionToken, upstream)).a,
       ).toBe(undefined);
       expect((await headers(cx, gw.origin, url, b.token, upstream)).a).toBe(
         A_VALUE,
@@ -233,21 +218,20 @@ describe("never outside the vault (wire-level)", () => {
       });
       const gw = await cx.startGateway();
       await useApiServices(cx, gw.origin);
-      await putAgentOnVaultProfile(cx, cx.ids.workspace, cx.ids.agent);
-      const orgSecret = `${cx.ids.workspace}-sec-0`;
-      await cx.db.prisma.itemVaultLink.createMany({
+      const orgSecret = `${cx.ids.vault}-sec-0`;
+      await cx.db.prisma.serviceVaultLink.createMany({
         data: [
           {
             id: `${cx.ids.nonce}-l-a`,
             organizationId: cx.ids.org,
             secretId: orgSecret,
-            vaultId: cx.ids.workspace,
+            vaultId: cx.ids.vault,
           },
         ],
       });
       const { profileId } =
         await cx.db.prisma.accessProfileVault.findFirstOrThrow({
-          where: { vaultId: cx.ids.workspace },
+          where: { vaultId: cx.ids.vault },
         });
       await cx.db.prisma.policyRuleV2.create({
         data: {
@@ -263,10 +247,10 @@ describe("never outside the vault (wire-level)", () => {
           targets: { create: [{ kind: "secret", secretId: orgSecret }] },
         },
       });
-      await flushWorkspaceCache(gw.origin, cx.ids.apiKey);
+      await flushVaultCache(gw.origin, cx.ids.apiKey);
       const url = upstream.url("/v1/models");
       expect(
-        (await headers(cx, gw.origin, url, cx.ids.agentToken, upstream)).org,
+        (await headers(cx, gw.origin, url, cx.ids.sessionToken, upstream)).org,
       ).toBe(undefined);
     },
   );

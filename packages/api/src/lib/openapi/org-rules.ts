@@ -3,7 +3,7 @@ import type { OpenAPIHono } from "@hono/zod-openapi";
 import type { ApiEnv } from "../../types";
 import {
   AUDIT_ACTIONS,
-  AUDIT_SERVICES,
+  AUDIT_RESOURCES,
   AUDIT_SOURCE,
   withAuditTx,
 } from "../../services/audit-service";
@@ -16,7 +16,10 @@ import {
   listPolicyRules,
   updatePolicyRule,
 } from "../../services/policy-service";
-import type { PolicyRuleDto } from "../../services/policy-service";
+import type {
+  PolicyRuleDto,
+  PolicyTargetDto,
+} from "../../services/policy-service";
 import {
   profileIdsOfVaults,
   vaultIdsOfRules,
@@ -89,10 +92,7 @@ const identityInSchema = z
     z.object({ type: z.literal("group"), id: z.string().min(1) }),
     z.object({
       type: z.literal("vault"),
-      id: z
-        .string()
-        .min(1)
-        .openapi({ description: "A vault's id. Never a personal vault." }),
+      id: z.string().min(1).openapi({ description: "A vault's id." }),
     }),
   ])
   .openapi("OrgRuleIdentityWrite");
@@ -103,12 +103,67 @@ const identityInSchema = z
  */
 const identityOutSchema = z
   .object({
-    type: z.enum(["user", "group", "vault", "agent"]),
+    type: z.enum(["user", "group", "vault"]),
     id: z.string(),
   })
   .openapi("OrgRuleIdentity");
 
 type IdentityIn = z.infer<typeof identityInSchema>;
+
+/**
+ * The level an "every connection" or "every secret" target reaches, as
+ * `/v2` names it: the organization's, or the vault's. The vault's level is
+ * stored as "workspace", a word `/v2` never takes or answers.
+ */
+const levelSchema = z.enum(["organization", "vault"]).openapi({
+  description:
+    "The level the target reaches: the organization's services, or the vault's.",
+});
+type Level = z.infer<typeof levelSchema>;
+type StoredLevel = "organization" | "workspace";
+
+const storedLevel = (level: Level): StoredLevel =>
+  level === "vault" ? "workspace" : level;
+
+const wireLevel = (stored: StoredLevel | null): Level | null =>
+  stored === "workspace" ? "vault" : stored;
+
+/** A target as `/v2` takes it: the stored shape, with `/v2`'s level words. */
+const [appTarget, connectionTarget, secretTarget, networkTarget] =
+  policyTargetSchema.options;
+const targetInSchema = z.discriminatedUnion("kind", [
+  appTarget.extend({ connectionScope: levelSchema.optional() }),
+  connectionTarget,
+  secretTarget.extend({ secretScope: levelSchema.optional() }),
+  networkTarget,
+]);
+type TargetIn = z.infer<typeof targetInSchema>;
+
+/** The body's targets as the service takes them, levels in stored words. */
+const targetsIn = (sent: TargetIn[] | undefined) =>
+  sent?.map((target) => {
+    if (target.kind === "app" && target.connectionScope !== undefined) {
+      return {
+        ...target,
+        connectionScope: storedLevel(target.connectionScope),
+      };
+    }
+    if (target.kind === "secret" && target.secretScope !== undefined) {
+      return { ...target, secretScope: storedLevel(target.secretScope) };
+    }
+    return target;
+  });
+
+/** A stored target as `/v2` answers it, levels in `/v2`'s words. */
+const targetOut = (target: PolicyTargetDto) => {
+  if (target.kind === "app") {
+    return { ...target, connectionScope: wireLevel(target.connectionScope) };
+  }
+  if (target.kind === "secret") {
+    return { ...target, secretScope: wireLevel(target.secretScope) };
+  }
+  return target;
+};
 
 const ruleFields = {
   name: z.string().trim().min(1).max(255),
@@ -118,7 +173,7 @@ const ruleFields = {
     description:
       "Who the rule is for: people, groups or vaults of the organization. Left out or empty: every vault.",
   }),
-  targets: z.array(policyTargetSchema).max(100).optional().openapi({
+  targets: z.array(targetInSchema).max(100).optional().openapi({
     description: "What the rule is about. A rule needs at least one.",
   }),
 };
@@ -151,7 +206,7 @@ const targetAnswerSchema = z.union([
     kind: z.literal("app"),
     provider: z.string(),
     tools: z.array(z.string()),
-    connectionScope: z.enum(["organization", "workspace"]).nullable(),
+    connectionScope: levelSchema.nullable(),
   }),
   z.object({
     kind: z.literal("connection"),
@@ -161,7 +216,7 @@ const targetAnswerSchema = z.union([
   z.object({
     kind: z.literal("secret"),
     secretId: z.string().nullable(),
-    secretScope: z.enum(["organization", "workspace"]).nullable(),
+    secretScope: levelSchema.nullable(),
   }),
   z.object({
     kind: z.literal("network"),
@@ -239,7 +294,7 @@ const toWire = (rule: PolicyRuleDto, vaults: string[] = []) => ({
     ...rule.identities,
     ...vaults.map((id) => ({ type: "vault" as const, id })),
   ],
-  targets: rule.targets,
+  targets: rule.targets.map(targetOut),
   createdAt: rule.createdAt.toISOString(),
 });
 
@@ -255,7 +310,6 @@ const withVaults = async (organizationId: string, rules: PolicyRuleDto[]) => {
 /**
  * The body's identities as the service takes them: people and groups as
  * they are, vaults by their profile, resolved inside the organization.
- * A personal vault is refused (`profileIdsOfVaults`).
  */
 const identitiesIn = async (
   auth: { organizationId: string; userId: string },
@@ -271,11 +325,7 @@ const identitiesIn = async (
   }
   return {
     identities,
-    profileIds: await profileIdsOfVaults(
-      auth.organizationId,
-      auth.userId,
-      vaultIds,
-    ),
+    profileIds: await profileIdsOfVaults(auth.organizationId, vaultIds),
   };
 };
 
@@ -308,7 +358,7 @@ const auditBase = (auth: AuthContext) => ({
   organizationId: auth.organizationId,
   userId: auth.userId,
   userEmail: auth.userEmail,
-  service: AUDIT_SERVICES.POLICY,
+  resource: AUDIT_RESOURCES.POLICY,
   source: AUDIT_SOURCE.API,
 });
 
@@ -421,6 +471,7 @@ export const registerOrgRuleRoutes = (app: OpenAPIHono<ApiEnv>) => {
     const who = await identitiesIn(auth, body.identities);
     const input = checked(createPolicyRuleSchema, {
       ...body,
+      targets: targetsIn(body.targets),
       identities: who.identities,
       conditions: conditionsIn(body.conditions),
     });
@@ -454,6 +505,7 @@ export const registerOrgRuleRoutes = (app: OpenAPIHono<ApiEnv>) => {
     const who = await identitiesIn(auth, body.identities);
     const sent = {
       ...body,
+      ...("targets" in body ? { targets: targetsIn(body.targets) } : {}),
       ...("identities" in body ? { identities: who.identities } : {}),
       ...("conditions" in body
         ? { conditions: conditionsIn(body.conditions) }
