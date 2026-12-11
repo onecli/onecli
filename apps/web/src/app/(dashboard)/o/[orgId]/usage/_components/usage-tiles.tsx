@@ -37,7 +37,6 @@ const firstDay = (usage: Usage): string | null =>
 interface Tile {
   key: string;
   value: string;
-  unit?: string;
   caption: string;
   /** The log this tile counts: the same days (UTC) and result. None for
    *  a count the log does not list (credits). */
@@ -47,7 +46,9 @@ interface Tile {
 /**
  * Three tiles: requests, then credits used (hosted, when the API counts
  * them in `extra.credits`) or today's requests (the public build), then
- * the share allowed. Always three, so no tile is ever an empty hole.
+ * the share allowed. When every request is today's, today's tile would
+ * only repeat the first, so it counts the agent sessions that made them.
+ * Always three, so no tile is ever an empty hole.
  */
 export const usageTiles = (usage: Usage): Tile[] => {
   const since = firstDay(usage);
@@ -57,6 +58,7 @@ export const usageTiles = (usage: Usage): Tile[] => {
   const allowed = countOf(usage, "allowed");
   const blocked = countOf(usage, "blocked");
   const span = usageSpan(usage.byDay);
+  const sessions = usage.bySession.length;
   return [
     {
       key: "requests",
@@ -66,22 +68,28 @@ export const usageTiles = (usage: Usage): Tile[] => {
         : `Requests · last ${usage.days} days`,
       log: span,
     },
-    credits === undefined
+    credits !== undefined
       ? {
-          key: "today",
-          value: today.toLocaleString(),
-          caption: "Requests today (UTC)",
-          ...(last && { log: { days: { first: last } } }),
-        }
-      : {
           key: "credits",
           value: credits.toLocaleString(),
           caption: `Credits used · about ${Math.round(credits / usage.days).toLocaleString()} a day`,
-        },
+        }
+      : today === usage.total
+        ? {
+            key: "sessions",
+            value: sessions.toLocaleString(),
+            caption: sessions === 1 ? "Agent session" : "Agent sessions",
+            log: span,
+          }
+        : {
+            key: "today",
+            value: today.toLocaleString(),
+            caption: "Requests today (UTC)",
+            ...(last && { log: { days: { first: last } } }),
+          },
     {
       key: "allowed",
-      value: usage.total === 0 ? "–" : percentOf(allowed, usage.total),
-      ...(usage.total > 0 && { unit: "%" }),
+      value: usage.total === 0 ? "–" : `${percentOf(allowed, usage.total)}%`,
       caption: `Allowed · ${blocked.toLocaleString()} blocked`,
       log: { ...span, result: "allowed" },
     },
@@ -90,7 +98,7 @@ export const usageTiles = (usage: Usage): Tile[] => {
 
 export const UsageTiles = ({ usage, orgId, scope }: UsageTilesProps) => (
   <dl className="grid gap-3 sm:grid-cols-3 sm:gap-4">
-    {usageTiles(usage).map(({ key, value, unit, caption, log }) => {
+    {usageTiles(usage).map(({ key, value, caption, log }) => {
       const href =
         orgId && log ? activityHref(orgId, { ...scope, ...log }) : null;
       // The pair sits straight in its `div` (all a `dl` may hold). A tile
@@ -120,11 +128,6 @@ export const UsageTiles = ({ usage, orgId, scope }: UsageTilesProps) => (
           </dt>
           <dd className="text-primary text-2xl font-semibold tabular-nums sm:text-3xl">
             {value}
-            {unit && (
-              <span className="text-muted-foreground ml-1 text-xs font-normal">
-                {unit}
-              </span>
-            )}
           </dd>
         </div>
       );

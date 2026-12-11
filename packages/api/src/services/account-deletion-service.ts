@@ -127,7 +127,7 @@ export const deleteAccount = async ({
     // about to delete it themselves). No audit row of theirs: every row this
     // user authored is deleted with the account below (the FK is RESTRICT),
     // so one written here would not survive the request. The system rows of
-    // their computers and of the sessions that end here name no person, and
+    // their devices and of the sessions that end here name no person, and
     // stay. The org's gateway cache is still flushed, exactly as `withAudit`
     // would have done.
     await removeMember(impact.organizationId, userId, {

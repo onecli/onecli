@@ -222,9 +222,7 @@ describe.skipIf(!PROOF_URL)(
         userEmail: `${OWNER}@example.com`,
       });
       // Exactly the id: no name, no value.
-      // The id, and how many waiting access requests the delete closed:
-      // none waited for this secret.
-      expect(row?.metadata).toEqual({ secretId: id, closedRequests: 0 });
+      expect(row?.metadata).toEqual({ secretId: id });
       expect(JSON.stringify(row)).not.toContain(NAME);
       expect(JSON.stringify(row)).not.toContain(STORED);
     });

@@ -6,9 +6,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import AccountLoading from "./account/loading";
 import OrgLoading from "./o/[orgId]/loading";
 import SettingsTabLoading from "./o/[orgId]/settings/(tabs)/loading";
-import VaultActivityLoading from "./o/[orgId]/v/[vaultId]/activity/loading";
-import IdentityLoading from "./o/[orgId]/v/[vaultId]/identities/[identityId]/loading";
-import VaultIdentitiesLoading from "./o/[orgId]/v/[vaultId]/identities/loading";
+import UsageActivityLoading from "./o/[orgId]/usage/activity/loading";
+import MachineLoading from "./o/[orgId]/v/[vaultId]/access/machines/[machineId]/loading";
+import VaultAccessLoading from "./o/[orgId]/v/[vaultId]/access/loading";
 import VaultLoading from "./o/[orgId]/v/[vaultId]/loading";
 import VaultServicesLoading from "./o/[orgId]/v/[vaultId]/services/loading";
 import VaultSessionsLoading from "./o/[orgId]/v/[vaultId]/sessions/loading";
@@ -36,6 +36,8 @@ const NO_BOUNDARY = new Set([
   "account/audit-logs",
   "org",
   "o/[orgId]/settings",
+  "o/[orgId]/v/[vaultId]/activity",
+  "o/[orgId]/v/[vaultId]/sessions/[sessionId]",
   // The short link to a vault: it finds the organization and forwards.
   "v/[vaultId]",
 ]);
@@ -92,9 +94,9 @@ describe("the dashboard's loading boundaries", () => {
       [VaultLoading, "Loading vault"],
       [VaultServicesLoading, "Loading services"],
       [VaultSessionsLoading, "Loading agent sessions"],
-      [VaultIdentitiesLoading, "Loading identities"],
-      [IdentityLoading, "Loading identity"],
-      [VaultActivityLoading, "Loading activity"],
+      [UsageActivityLoading, "Loading activity"],
+      [VaultAccessLoading, "Loading access"],
+      [MachineLoading, "Loading machine"],
     ] as const) {
       render(<Loading />);
       expect(screen.getByText(words)).toBeInTheDocument();
@@ -106,8 +108,8 @@ describe("the dashboard's loading boundaries", () => {
     for (const [Loading, title] of [
       [VaultServicesLoading, "Services"],
       [VaultSessionsLoading, "Agent sessions"],
-      [VaultIdentitiesLoading, "Identities"],
-      [VaultActivityLoading, "Activity"],
+      [UsageActivityLoading, "Usage"],
+      [VaultAccessLoading, "Access"],
     ] as const) {
       render(<Loading />);
       expect(
@@ -116,12 +118,7 @@ describe("the dashboard's loading boundaries", () => {
       cleanup();
     }
     render(<VaultLoading />);
-    for (const label of [
-      "Services",
-      "Live sessions",
-      "Requests today (UTC)",
-      "Waiting on you",
-    ])
+    for (const label of ["Services", "Active sessions", "Requests today (UTC)"])
       expect(screen.getByText(label)).toBeInTheDocument();
   });
 

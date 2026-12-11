@@ -9,31 +9,20 @@ import { CopyFailedNote } from "./copy-failed-note";
 import { PromptBox } from "./prompt-box";
 import { useConnectPrompt } from "./use-connect-prompt";
 
-export interface ConnectStepProps {
-  /** The box's words. Unset: "Prompt". */
-  label?: string;
-  /** The account this person's terminal signed in as, when it has. */
-  signedInAs?: string | null;
-}
-
 /** The same prompt is shown and copied. It holds no credential. Until
  *  hydration it is a placeholder (`useConnectPrompt`). */
-export const ConnectStep = ({
-  label,
-  signedInAs = null,
-}: ConnectStepProps = {}) => {
-  const { hydrated, prompt } = useConnectPrompt(signedInAs);
+export const ConnectStep = () => {
+  const { hydrated, prompt } = useConnectPrompt();
   const { copied, copy } = useCopyToClipboard();
   const [copyFailed, setCopyFailed] = useState(false);
   if (hydrated && !prompt)
     return (
       <p role="alert">Could not show the prompt. Check the API address.</p>
     );
-  if (!prompt) return <ConnectStepSkeleton label={label} />;
+  if (!prompt) return <ConnectStepSkeleton />;
   return (
     <div className="flex flex-col gap-2 text-left">
       <PromptBox
-        label={label}
         action={
           <Button
             size="sm"

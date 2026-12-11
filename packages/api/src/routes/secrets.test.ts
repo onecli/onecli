@@ -232,12 +232,9 @@ describe("a write to a vault's key is audited, then flushed by that vault", () =
     flush.mockClear();
     const removed = await send("DELETE", "/v1/secrets/s1");
     expect(removed.status).toBe(204);
-    // The route hands the delete a count to fill: the access requests it
-    // closed, for the audit row.
     expect(services.deleteSecret).toHaveBeenCalledWith(
       { workspaceId: "p1" },
       "s1",
-      { count: 0 },
     );
     expect(flush.mock.calls).toEqual([[{ workspaceId: "p1" }]]);
   });

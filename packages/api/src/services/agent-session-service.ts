@@ -23,10 +23,12 @@ import {
   AUDIT_ACTIONS,
   AUDIT_RESOURCES,
   AUDIT_SOURCE,
+  viaKeyOf,
   withAuditTx,
 } from "./audit-service";
 import { NAME_TAKEN_ISSUE, ServiceError, nameTakenError } from "./errors";
 import { shownPerson } from "../lib/person-name";
+import { vaultColorOf, type VaultColor } from "../lib/vault-colors";
 import { vaultLogoUrlOrNull } from "./vault-logo-service";
 import { endSessionInTx } from "./agent-session-end";
 import { liveSessionWhere } from "./agent-session-live";
@@ -39,7 +41,8 @@ import {
   identityOwnerOf,
   identityPausedError,
 } from "./identity-auth";
-import { readableIdentity } from "./identity-service";
+import { assertMayFilterByIdentity } from "./identity-service";
+import type { IdentityKind } from "./identity-service";
 import {
   assertVaultAccess,
   isCallingIdentity,
@@ -116,6 +119,7 @@ export type PersonSessionCaller = Pick<
   | "scope"
   | "workspaceId"
   | "keyId"
+  | "device"
   | "permissions"
 >;
 
@@ -136,10 +140,15 @@ const auditActorOf = (
 /** The key a call was made with, for the audit row's metadata. Ids only. */
 const viaOf = (
   caller: SessionCaller,
-): { viaKeyId: string | null } | { viaAuthKeyId: string } =>
-  isCallingIdentity(caller)
-    ? { viaAuthKeyId: caller.identity.authKeyId }
-    : { viaKeyId: caller.keyId ?? null };
+):
+  | { viaKeyId: string | null }
+  | { viaAuthKeyId: string }
+  | { viaDeviceKeyId: string } => {
+  if (isCallingIdentity(caller)) {
+    return { viaAuthKeyId: caller.identity.authKeyId };
+  }
+  return viaKeyOf(caller);
+};
 
 /** The person a write is recorded against. An identity is no person. */
 const personOf = (caller: SessionCaller): string | null =>
@@ -156,7 +165,7 @@ export type SessionEnd =
 export interface SessionStartingIdentity {
   id: string;
   name: string;
-  kind: "vault" | "computer";
+  kind: IdentityKind;
   paused: boolean;
   deleted: boolean;
 }
@@ -164,18 +173,13 @@ export interface SessionStartingIdentity {
 export interface SessionStartedBy {
   via: SessionVia;
   /**
-   * The member's name, else their email. For a computer: its person. null:
-   * the account is gone, or a vault's identity started it.
+   * The member's name, else their email. For a device: its person. null:
+   * the account is gone, or a machine identity started it.
    */
   person: string | null;
   keyName: string | null;
   /** Only when the key is the caller's own. */
-  yourKey: {
-    id: string;
-    login: boolean;
-    agentKind: string | null;
-    live: boolean;
-  } | null;
+  yourKey: { id: string; live: boolean } | null;
   /** Set when an identity started it. null otherwise. */
   identity: SessionStartingIdentity | null;
 }
@@ -187,7 +191,12 @@ export interface AgentSessionView {
   id: string;
   name: string;
   vaultId: string;
-  vault: { id: string; name: string; logoUrl: string | null };
+  vault: {
+    id: string;
+    name: string;
+    logoUrl: string | null;
+    color: VaultColor;
+  };
   kind: string | null;
   provider: string | null;
   runtime: string | null;
@@ -241,6 +250,7 @@ const sessionSelect = {
       id: true,
       name: true,
       slug: true,
+      color: true,
       logo: { select: { key: true } },
     },
   },
@@ -305,8 +315,6 @@ const keysOf = async (organizationId: string, rows: readonly SessionRow[]) => {
       id: true,
       userId: true,
       name: true,
-      createdVia: true,
-      agentKind: true,
       revokedAt: true,
       expiresAt: true,
     },
@@ -359,7 +367,7 @@ const toSummaryViews = async (
     const identity = row.startedByIdentityId
       ? identities.get(row.startedByIdentityId)
       : undefined;
-    // A computer's person is read from its row now, never copied.
+    // A device's person is read from its row now, never copied.
     const personOfRow = row.startedBy ?? identity?.user;
     return {
       id: row.id,
@@ -369,6 +377,7 @@ const toSummaryViews = async (
         id: row.vault.id,
         name: shownVaultName(row.vault),
         logoUrl: vaultLogoUrlOrNull(row.vault.id, row.vault.logo),
+        color: vaultColorOf(row.vault.color),
       },
       kind: row.kind,
       provider: row.provider,
@@ -383,8 +392,6 @@ const toSummaryViews = async (
           key && viewer !== null && key.userId === viewer
             ? {
                 id: key.id,
-                login: key.createdVia === "cli_login",
-                agentKind: key.agentKind,
                 live:
                   key.revokedAt === null &&
                   (key.expiresAt === null ||
@@ -455,14 +462,15 @@ export const listAgentSessions = async (
   // not found, and one of yours that you cannot use is refused.
   if (filters.vaultId) await assertVaultAccess(caller, filters.vaultId);
   // The same for ?identity=: one the caller cannot reach is not found. An
-  // identity reaches itself and no other.
+  // identity reaches itself and no other. A person reaches the machines of
+  // the vaults they can use, and their own devices.
   if (filters.identityId) {
     if (isCallingIdentity(caller)) {
       if (filters.identityId !== caller.identity.identityId) {
         throw new ServiceError("NOT_FOUND", "Identity not found.");
       }
     } else {
-      await readableIdentity(caller, filters.identityId);
+      await assertMayFilterByIdentity(caller, filters.identityId);
     }
   }
   const rows = await db.agentSession.findMany({
@@ -842,7 +850,7 @@ export const startAgentSessionInTx = async (
 };
 
 export interface StartSessionInput {
-  /** Exactly one of the two. A vault's identity may leave both out: the
+  /** Exactly one of the two. A machine may leave both out: the
    *  session is then on its own vault. */
   vaultId?: string;
   vaultName?: string;
@@ -869,9 +877,9 @@ const startVault = async (
   input: Pick<StartSessionInput, "vaultId" | "vaultName">,
 ): Promise<string> => {
   if (input.vaultId === undefined && input.vaultName === undefined) {
-    // Only a vault's identity has one vault to mean. A vault it names
+    // Only a machine identity has one vault to mean. A vault it names
     // goes on below, and must be its own.
-    if (isCallingIdentity(caller) && caller.identity.kind === "vault") {
+    if (isCallingIdentity(caller) && caller.identity.kind === "machine") {
       await assertVaultAccess(caller, caller.identity.vaultId);
       return caller.identity.vaultId;
     }
@@ -933,11 +941,11 @@ const startVault = async (
  */
 const holdStartingIdentity = async (
   tx: Prisma.TransactionClient,
-  caller: CallingIdentity,
+  organizationId: string,
+  starter: { identityId: string; authKeyId: string },
   now: Date,
 ): Promise<void> => {
-  const { organizationId } = caller;
-  const { identityId, authKeyId } = caller.identity;
+  const { identityId, authKeyId } = starter;
   await tx.$queryRaw`
     SELECT id FROM identities
      WHERE id = ${identityId} AND organization_id = ${organizationId}
@@ -971,8 +979,10 @@ const holdStartingIdentity = async (
 /**
  * What a new session's row says of its starter, and its end. A person:
  * themselves, and the API key they called with, which caps the end. An
- * identity: itself and its auth key, no person, and no cap. An auth key's
- * end never ends or shortens a session.
+ * identity: itself and its key, no person, and no cap. A person who called
+ * with a device key: the device, as when the device calls as itself, so
+ * signing the device out ends the session. An identity's key's end never
+ * ends or shortens a session.
  */
 const starterOf = async (
   tx: Prisma.TransactionClient,
@@ -980,15 +990,29 @@ const starterOf = async (
   wanted: Date | null,
   now: Date,
 ): Promise<Pick<NewSessionInput, "expiresAt" | "starter">> => {
-  if (isCallingIdentity(caller)) {
-    await holdStartingIdentity(tx, caller, now);
-    const { identityId, authKeyId } = caller.identity;
+  const startedByIdentity = async (
+    identityId: string,
+    authKeyId: string,
+  ): Promise<Pick<NewSessionInput, "expiresAt" | "starter">> => {
+    await holdStartingIdentity(
+      tx,
+      caller.organizationId,
+      { identityId, authKeyId },
+      now,
+    );
     return {
       expiresAt: wanted,
       starter: { via: "identity", identityId, authKeyId },
     };
+  };
+  if (isCallingIdentity(caller)) {
+    return startedByIdentity(
+      caller.identity.identityId,
+      caller.identity.authKeyId,
+    );
   }
-  const { organizationId, userId, keyId } = caller;
+  const { organizationId, userId, keyId, device } = caller;
+  if (device) return startedByIdentity(device.identityId, device.keyId);
   if (keyId) {
     return {
       expiresAt: await capAtKey(tx, organizationId, keyId, wanted, now),
@@ -1335,86 +1359,6 @@ export const removeAgentSessionService = async (
 };
 
 // ── For another service's transaction ────────────────────────────────────
-
-/** A live session, held by `holdLiveSessionInTx` until the transaction ends. */
-export interface HeldSession {
-  id: string;
-  organizationId: string;
-  vaultId: string;
-  name: string;
-  expiresAt: Date | null;
-  startedByKeyId: string | null;
-}
-
-/**
- * Holds a live session for a change another service makes in its own
- * transaction (the allow of an access request). It asks about no caller:
- * whoever calls it has checked that their person can use the session's
- * vault. The row is locked by its id and its organization, then read
- * again. `NOT_FOUND` when the organization has no such session, `CONFLICT`
- * when it is over.
- */
-export const holdLiveSessionInTx = async (
-  tx: Prisma.TransactionClient,
-  session: { id: string; organizationId: string },
-  now: Date,
-): Promise<HeldSession> => {
-  await tx.$queryRaw`SELECT id FROM agent_sessions WHERE id = ${session.id} AND organization_id = ${session.organizationId} FOR UPDATE`;
-  const row = await tx.agentSession.findFirst({
-    where: { id: session.id, organizationId: session.organizationId },
-    select: {
-      id: true,
-      organizationId: true,
-      vaultId: true,
-      name: true,
-      expiresAt: true,
-      endedAt: true,
-      startedByKeyId: true,
-    },
-  });
-  if (!row) throw sessionNotFound();
-  if (sessionStatus(row, now) !== "live") throw sessionOver();
-  return {
-    id: row.id,
-    organizationId: row.organizationId,
-    vaultId: row.vaultId,
-    name: row.name,
-    expiresAt: row.expiresAt,
-    startedByKeyId: row.startedByKeyId,
-  };
-};
-
-/**
- * Moves a held session's end forward by `moreSeconds`, never past 90 days
- * from now and never past the end of the key that started it. A session
- * with no end has nothing to extend: `UNPROCESSABLE`. Answers the new end.
- * It writes no audit row: the caller does.
- */
-export const extendAgentSessionInTx = async (
-  tx: Prisma.TransactionClient,
-  held: HeldSession,
-  moreSeconds: number,
-  now: Date,
-): Promise<Date> => {
-  if (held.expiresAt === null) {
-    throw new ServiceError(
-      "UNPROCESSABLE",
-      "This agent session has no end date, so there is nothing to extend.",
-    );
-  }
-  const latest = now.getTime() + MAX_SESSION_MS;
-  const wanted = new Date(
-    Math.min(held.expiresAt.getTime() + moreSeconds * 1000, latest),
-  );
-  const capped = await capAtStartingKey(tx, held.organizationId, held, wanted);
-  // A date was asked for, so the cap answers a date.
-  const expiresAt = capped ?? wanted;
-  await tx.agentSession.updateMany({
-    where: { id: held.id, organizationId: held.organizationId },
-    data: { expiresAt },
-  });
-  return expiresAt;
-};
 
 /** How many live sessions an organization has: what a plan's limit counts. */
 export const countLiveSessions = (

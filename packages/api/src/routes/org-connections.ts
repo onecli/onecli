@@ -1,4 +1,3 @@
-import { noRequestsClosedYet } from "../services/access-request-expiry";
 import { Hono } from "hono";
 import type { ApiEnv } from "../types";
 import { auth } from "../middleware/auth";
@@ -72,10 +71,8 @@ export const orgConnectionRoutes = () => {
       select: { provider: true },
     });
 
-    const closed = noRequestsClosedYet();
     await withAudit(
-      () =>
-        deleteConnection({ organizationId }, connectionId, undefined, closed),
+      () => deleteConnection({ organizationId }, connectionId),
       () => ({
         organizationId,
         userId: authCtx.userId,
@@ -86,7 +83,6 @@ export const orgConnectionRoutes = () => {
         metadata: {
           connectionId,
           scope: "organization",
-          closedRequests: closed.count,
         },
       }),
     );

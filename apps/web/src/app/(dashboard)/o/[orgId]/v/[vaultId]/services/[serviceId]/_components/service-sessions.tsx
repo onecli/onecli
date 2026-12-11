@@ -97,7 +97,7 @@ export const ServiceSessions = ({
         </div>
       ) : rows !== undefined && rows.length === 0 ? (
         <div className="bg-card text-muted-foreground flex flex-wrap items-center justify-between gap-3 rounded-lg border p-4 text-sm">
-          <span>No live agent session lists this service.</span>
+          <span>No active agent session lists this service.</span>
           <Button asChild variant="outline" size="sm">
             <Link href={sessionsTab}>See agent sessions</Link>
           </Button>

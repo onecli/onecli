@@ -10,11 +10,7 @@ import {
 import { useRenameVault } from "@/hooks/use-vaults";
 import type { Vault } from "@/lib/api/v2-vaults";
 import { NameForm } from "@/lib/components/name-form";
-import {
-  VAULT_NAME_HINT,
-  vaultNameProblem,
-  vaultWriteProblem,
-} from "./vault-writes";
+import { vaultNameProblem, vaultWriteProblem } from "./vault-writes";
 
 export interface RenameVaultDialogProps {
   /** The vault to rename. Kept while the dialog closes, so its name does
@@ -73,7 +69,6 @@ export const RenameVaultDialog = ({
         <NameForm
           initialName={vault?.name ?? ""}
           nameProblem={vaultNameProblem}
-          hint={VAULT_NAME_HINT}
           submitLabel="Save"
           pendingLabel="Saving…"
           pending={renameVault.isPending}

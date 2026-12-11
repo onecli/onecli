@@ -5,9 +5,10 @@ import type { CallingIdentity } from "../../services/vault-service";
 import type { ApiEnv } from "../../types";
 
 /**
- * Who called a route with `auth: "userOrIdentity"`: the identity when an
- * auth key was sent, else the person. The one place a handler reads it, so
- * no handler takes an identity for a person.
+ * Who called a route with `auth: "userOrIdentity"`: the identity when it
+ * called as itself (a machine's auth key, a device key that only starts
+ * sessions), else the person. The one place a handler reads it, so no
+ * handler takes an identity for a person.
  */
 export const callerOf = (c: Context<ApiEnv>): AuthContext | CallingIdentity => {
   const principal = c.get("identity");
@@ -17,9 +18,9 @@ export const callerOf = (c: Context<ApiEnv>): AuthContext | CallingIdentity => {
 };
 
 /**
- * The identity that called a route with `auth: "identity"`. The route's
- * auth mode sets it before any handler runs, so a missing one is a route
- * wired to the wrong mode.
+ * The identity that called a route with `auth: "identity"` or `"device"`.
+ * The route's auth mode sets it before any handler runs, so a missing one
+ * is a route wired to the wrong mode.
  */
 export const identityOf = (c: Context<ApiEnv>): IdentityPrincipal => {
   const principal = c.get("identity");

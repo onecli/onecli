@@ -2,6 +2,7 @@ import { db, Prisma } from "@onecli/db";
 import type { AuthContext } from "../providers/types";
 import { ServiceError } from "./errors";
 import { requireWorkspaceManagement } from "./workspace-management-guard";
+import { vaultColorOf, type VaultColor } from "../lib/vault-colors";
 import { vaultLogoUrlOrNull } from "./vault-logo-service";
 import { visibleWorkspacesWhere } from "./authorization-service";
 import { teamHooksIfWired } from "../providers/hooks/team-hooks";
@@ -48,6 +49,8 @@ export interface VaultView {
   /** The vault's image, null when it has none (its lock or initials are
    *  drawn). */
   logoUrl: string | null;
+  /** The colour of its default tile, drawn when it has no image. */
+  color: VaultColor;
   /** Live agent sessions on the vault. */
   sessionCount: number;
   serviceCount: number;
@@ -100,6 +103,7 @@ const vaultSelect = (now: Date) =>
     id: true,
     name: true,
     slug: true,
+    color: true,
     createdAt: true,
     logo: { select: { key: true } },
     _count: { select: { agentSessions: { where: liveSessionWhere(now) } } },
@@ -233,6 +237,7 @@ const toView = (
   name: shownVaultName(row),
   slug: row.slug,
   logoUrl: vaultLogoUrlOrNull(row.id, row.logo),
+  color: vaultColorOf(row.color),
   sessionCount: row._count.agentSessions,
   serviceCount: services.get(row.id)?.count ?? 0,
   lastUsedAt: services.get(row.id)?.lastUsedAt ?? null,
@@ -249,15 +254,15 @@ const pinnedVault = (caller: VaultCaller): string | undefined =>
   caller.scope === "workspace" ? caller.workspaceId : undefined;
 
 /**
- * The vaults an identity reaches in its organization. A vault's identity:
- * its one vault. A computer: what its person can use now, asked each time,
+ * The vaults an identity reaches in its organization. A machine identity:
+ * its one vault. A device: what its person can use now, asked each time,
  * so it follows its person.
  */
 const identityVaultsWhere = async (
   caller: CallingIdentity,
 ): Promise<Prisma.WorkspaceWhereInput> => {
   const { identity, organizationId } = caller;
-  if (identity.kind === "vault") {
+  if (identity.kind === "machine") {
     return { id: identity.vaultId, organizationId };
   }
   const role = await roleOf(identity.userId, organizationId);

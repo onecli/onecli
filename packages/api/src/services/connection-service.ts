@@ -3,10 +3,6 @@ import { createPrivateKey, randomUUID } from "node:crypto";
 import { flushGatewayCache } from "../lib/gateway-invalidate";
 import { getCrypto } from "../providers";
 import { ciphertextOwner, scopedOwner } from "../lib/ciphertext-owners";
-import {
-  expireServiceRequestsInTx,
-  type ClosedRequests,
-} from "./access-request-expiry";
 import { ServiceError } from "./errors";
 import type { TenantScope } from "./tenant-scope";
 import type { CiphertextOwner } from "../lib/crypto-types";
@@ -540,16 +536,8 @@ export const promoteConnectionToOrganization = async (
 export const deleteConnection = async (
   scope: TenantScope,
   connectionId: string,
-  outer: Prisma.TransactionClient | undefined,
-  /** Told how many waiting access requests the delete closed. Required: a caller that forgot it would audit 0. */
-  closed: ClosedRequests,
+  outer?: Prisma.TransactionClient,
 ) => {
-  let closedInside = 0;
-  let gone:
-    | Prisma.AppConnectionGetPayload<{
-        include: { workspace: { select: { organizationId: true } } };
-      }>
-    | undefined;
   const run = async (tx: Prisma.TransactionClient) => {
     // Block new FK borrowers until the source is deleted, not dedupe locks.
     if (scope.organizationId) {
@@ -564,8 +552,6 @@ export const deleteConnection = async (
     if (!connection)
       throw new ServiceError("NOT_FOUND", "Connection not found");
     const organizationId = await detachCopies(tx, connection);
-    closedInside = await expireRequestsOf(tx, connection);
-    gone = connection;
     if (connection.scope === "organization") {
       // An organization connection (a shared service, where the build has
       // them) has no restore, so it goes at once.
@@ -581,57 +567,12 @@ export const deleteConnection = async (
     }
     return organizationId;
   };
-  if (outer) {
-    const affected = await run(outer);
-    closed.count += closedInside;
-    return affected;
-  }
+  if (outer) return run(outer);
   const affectedOrg = await db.$transaction(run, {
     isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
   });
-  // Once more, after the commit. This transaction sees the database as it
-  // was when it began, so a request an agent's ask committed while the
-  // delete waited for it is not among those closed above. The ask holds
-  // the connection's row until it commits (`lockServiceRows`), so the
-  // delete ends after it, and this statement finds its request.
-  const closedAfter = gone
-    ? await db.$transaction((tx) => expireRequestsOf(tx, gone!))
-    : 0;
-  closed.count += closedInside + closedAfter;
   if (affectedOrg) flushGatewayCache({ organizationId: affectedOrg });
   return affectedOrg;
-};
-
-/**
- * Closes the access requests that wait for a connection about to go. A
- * vault's connection: the requests of that vault. An organization's (a
- * shared service): those of every vault of the organization. Answers how
- * many it closed.
- */
-const expireRequestsOf = async (
-  tx: Prisma.TransactionClient,
-  connection: Prisma.AppConnectionGetPayload<{
-    include: { workspace: { select: { organizationId: true } } };
-  }>,
-): Promise<number> => {
-  const service = { table: "connection", id: connection.id } as const;
-  if (connection.scope === "organization") {
-    if (!connection.organizationId) return 0;
-    return expireServiceRequestsInTx(
-      tx,
-      { organizationId: connection.organizationId, vaultId: null },
-      service,
-    );
-  }
-  if (!connection.workspaceId || !connection.workspace) return 0;
-  return expireServiceRequestsInTx(
-    tx,
-    {
-      organizationId: connection.workspace.organizationId,
-      vaultId: connection.workspaceId,
-    },
-    service,
-  );
 };
 
 const readGitHubCredentials = async (

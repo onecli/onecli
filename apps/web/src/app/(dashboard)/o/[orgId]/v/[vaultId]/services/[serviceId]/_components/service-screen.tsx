@@ -215,6 +215,7 @@ export const ServiceScreen = ({
         appName={appName}
         vaultName={vaultName}
         vaultLogoUrl={vault.data?.logoUrl ?? null}
+        vaultColor={vault.data?.color ?? null}
         vaultHref={vaultHref}
         {...(it.kind === "app"
           ? {}

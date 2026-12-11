@@ -12,7 +12,6 @@ import {
   vi,
 } from "vitest";
 import type { V2Page } from "@/lib/api/v2-client";
-import type { Identity } from "@/lib/api/v2-identities";
 import type { CreatedKey, Key, NewKey } from "@/lib/api/v2-keys";
 
 vi.mock("sonner", () => ({
@@ -30,20 +29,9 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("@/lib/api/v2-keys", () => api);
 
-const identitiesApi = vi.hoisted(() => ({
-  listOwnComputers:
-    vi.fn<(cursor?: string | null) => Promise<V2Page<Identity>>>(),
-  change:
-    vi.fn<(id: string, change: { paused?: boolean }) => Promise<Identity>>(),
-  remove: vi.fn<(id: string) => Promise<void>>(),
-}));
-vi.mock("@/lib/api/v2-identities", () => identitiesApi);
-
 const { KeysScreen } = await import("./keys-screen");
 const { V2ApiError } = await import("@/lib/api/v2-client");
 const { toast } = await import("sonner");
-const { aComputer } =
-  await import("@/lib/screens/identities/identity-fixtures");
 
 // Built from parts: a scanner reads the shape, not the word "planted".
 const PLANTED = ["oc", "key", "planted0123", "planted0123456789"].join("_");
@@ -55,7 +43,6 @@ const key = (n: number, over: Partial<Key> = {}): Key => ({
   name: `Key ${n}`,
   permissions: ["manage"],
   createdVia: "dashboard",
-  agentKind: null,
   createdAt: "2026-11-01T10:00:00.000Z",
   expiresAt: "2099-01-01T00:00:00.000Z",
   lastUsedAt: null,
@@ -147,15 +134,12 @@ beforeAll(() => {
 const network = vi.fn<typeof fetch>();
 
 beforeEach(() => {
-  // No computer, unless a test signs one in.
-  identitiesApi.listOwnComputers.mockResolvedValue(page([]));
   network.mockResolvedValue(new Response("{}"));
   vi.stubGlobal("fetch", network);
 });
 
 afterEach(() => {
   for (const fn of Object.values(api)) fn.mockReset();
-  for (const fn of Object.values(identitiesApi)) fn.mockReset();
   network.mockReset();
   vi.unstubAllGlobals();
   signInAgain.mockReset();
@@ -168,7 +152,7 @@ describe("the API keys screen: reading", () => {
     api.list.mockResolvedValue(
       page([
         key(1, { permissions: ["manage", "approve"], lastUsedAt: null }),
-        key(2, { expiresAt: null, createdVia: "cli_login" }),
+        key(2, { expiresAt: null, createdVia: "api" }),
       ]),
     );
     show();
@@ -193,7 +177,7 @@ describe("the API keys screen: reading", () => {
     const second = within(found(screen.getAllByRole("row")[2]));
     expect(second.queryByText("Approve")).toBeNull();
     expect(second.getByText("No expiry")).toBeInTheDocument();
-    expect(second.getByText("Made by onecli login")).toBeInTheDocument();
+    expect(second.queryByText(/^Made by/)).toBeNull();
     expect(
       screen.getByText(/A key is shown once, when it is made/),
     ).toBeInTheDocument();
@@ -664,7 +648,7 @@ describe("the API keys screen: a key that made auth keys", () => {
     // It says what the box does not do: no session ends with an auth key.
     expect(
       dialog.getByText(
-        "This key made 2 auth keys for identities. Left on, they keep starting agent sessions. The agent sessions they already started keep running either way: end those on the identity's page.",
+        "This key made 2 auth keys for machines. Left on, they keep starting agent sessions. The agent sessions they already started keep running either way: end those on the machine's page.",
       ),
     ).toBeInTheDocument();
     await userEvent.click(dialog.getByRole("button", { name: "Revoke key" }));
@@ -676,7 +660,7 @@ describe("the API keys screen: a key that made auth keys", () => {
     const dialog = await revokeDialog(key(1, { authKeyCount: 1 }));
     expect(
       dialog.getByText(
-        "This key made 1 auth key for identities. Left on, it keeps starting agent sessions. The agent sessions it already started keep running either way: end those on the identity's page.",
+        "This key made 1 auth key for machines. Left on, it keeps starting agent sessions. The agent sessions it already started keep running either way: end those on the machine's page.",
       ),
     ).toBeInTheDocument();
     await userEvent.click(
@@ -716,160 +700,5 @@ describe("the API keys screen: the use permission is gone", () => {
       dialog.getAllByRole("checkbox").map((box) => box.getAttribute("id")),
     ).toHaveLength(2);
     expect(dialog.queryByRole("checkbox", { name: "Use" })).toBeNull();
-  });
-});
-
-describe("the API keys screen: your computers", () => {
-  const computersSection = () =>
-    within(found(screen.getByRole("region", { name: "Your computers" })));
-
-  it("draws no section while the person has no computer", async () => {
-    api.list.mockResolvedValue(page([key(1)]));
-    show();
-    await waitFor(() => expect(rowNames()).toEqual(["Key 1"]));
-    await waitFor(() =>
-      expect(identitiesApi.listOwnComputers).toHaveBeenCalled(),
-    );
-    expect(
-      screen.queryByRole("heading", { name: "Your computers" }),
-    ).toBeNull();
-  });
-
-  it("lists the person's own computers, with no column naming a person", async () => {
-    api.list.mockResolvedValue(page([]));
-    identitiesApi.listOwnComputers.mockResolvedValue(
-      page([
-        aComputer(),
-        aComputer({ id: "cmp2", name: "Work", paused: true }),
-      ]),
-    );
-    show();
-    const section = computersSection;
-    await screen.findByRole("heading", { name: "Your computers" });
-    expect(section().getByText("dana-mbp")).toBeVisible();
-    expect(section().getByText("Paused")).toBeVisible();
-    expect(
-      section().queryByRole("columnheader", { name: "Person" }),
-    ).toBeNull();
-    expect(section().queryByText("Dana Levi")).toBeNull();
-  });
-
-  it("removes a computer after asking, through the identity's own address", async () => {
-    api.list.mockResolvedValue(page([]));
-    identitiesApi.listOwnComputers
-      .mockResolvedValueOnce(page([aComputer()]))
-      .mockResolvedValue(page([]));
-    identitiesApi.remove.mockResolvedValue(undefined);
-    show();
-    await userEvent.click(
-      await screen.findByRole("button", {
-        name: "More actions for dana-mbp",
-      }),
-    );
-    await userEvent.click(
-      await screen.findByRole("menuitem", { name: "Remove" }),
-    );
-    const dialog = within(await screen.findByRole("alertdialog"));
-    expect(
-      dialog.getByRole("heading", { name: "Remove dana-mbp?" }),
-    ).toBeVisible();
-    expect(identitiesApi.remove).not.toHaveBeenCalled();
-    await userEvent.click(
-      dialog.getByRole("button", { name: "Remove computer" }),
-    );
-    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
-    expect(identitiesApi.remove.mock.calls).toEqual([["cmp1"]]);
-    expect(toast.success).toHaveBeenCalledWith("Computer removed");
-    await waitFor(() =>
-      expect(
-        screen.queryByRole("heading", { name: "Your computers" }),
-      ).toBeNull(),
-    );
-  });
-
-  it("pauses after asking, and turns on at once", async () => {
-    api.list.mockResolvedValue(page([]));
-    identitiesApi.listOwnComputers
-      .mockResolvedValueOnce(page([aComputer()]))
-      .mockResolvedValue(page([aComputer({ paused: true })]));
-    identitiesApi.change.mockImplementation(async (_, change) =>
-      aComputer({ paused: change.paused }),
-    );
-    show();
-    await userEvent.click(
-      await screen.findByRole("button", {
-        name: "More actions for dana-mbp",
-      }),
-    );
-    await userEvent.click(
-      await screen.findByRole("menuitem", { name: "Pause" }),
-    );
-    await userEvent.click(
-      within(await screen.findByRole("alertdialog")).getByRole("button", {
-        name: "Pause",
-      }),
-    );
-    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
-    expect(identitiesApi.change.mock.calls).toEqual([
-      ["cmp1", { paused: true }],
-    ]);
-    expect(await computersSection().findByText("Paused")).toBeVisible();
-
-    await userEvent.click(
-      screen.getByRole("button", { name: "More actions for dana-mbp" }),
-    );
-    await userEvent.click(
-      await screen.findByRole("menuitem", { name: "Turn on" }),
-    );
-    await waitFor(() =>
-      expect(identitiesApi.change.mock.calls[1]).toEqual([
-        "cmp1",
-        { paused: false },
-      ]),
-    );
-    expect(screen.queryByRole("alertdialog")).toBeNull();
-  });
-
-  // Each row waits for its own answer: the first keeps its spinner while
-  // the second runs, so neither can be sent twice.
-  it("turns on two computers at once, each waiting for its own answer", async () => {
-    api.list.mockResolvedValue(page([]));
-    identitiesApi.listOwnComputers.mockResolvedValue(
-      page([
-        aComputer({ paused: true }),
-        aComputer({ id: "cmp2", name: "work-laptop", paused: true }),
-      ]),
-    );
-    identitiesApi.change.mockReturnValue(new Promise(() => {}));
-    show();
-    for (const name of ["dana-mbp", "work-laptop"]) {
-      await userEvent.click(
-        await screen.findByRole("button", { name: `More actions for ${name}` }),
-      );
-      await userEvent.click(
-        await screen.findByRole("menuitem", { name: "Turn on" }),
-      );
-    }
-    await waitFor(() =>
-      expect(identitiesApi.change.mock.calls).toEqual([
-        ["cmp1", { paused: false }],
-        ["cmp2", { paused: false }],
-      ]),
-    );
-    for (const name of ["dana-mbp", "work-laptop"]) {
-      expect(
-        screen.getByRole("button", { name: `More actions for ${name}` }),
-      ).toBeDisabled();
-    }
-  });
-
-  it("has no menu on a computer the API says the person cannot change", async () => {
-    api.list.mockResolvedValue(page([]));
-    identitiesApi.listOwnComputers.mockResolvedValue(
-      page([aComputer({ canChange: false })]),
-    );
-    show();
-    await screen.findByRole("heading", { name: "Your computers" });
-    expect(screen.queryByRole("button", { name: /More actions/ })).toBeNull();
   });
 });

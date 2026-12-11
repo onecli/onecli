@@ -10,6 +10,7 @@ import {
   AUDIT_RESOURCES,
   AUDIT_SOURCE,
   recordAuditEvent,
+  viaKeyOf,
   withAuditTx,
 } from "../../services/audit-service";
 import {
@@ -17,7 +18,6 @@ import {
   getManagingKey,
   listManagingKeys,
   revokeManagingKey,
-  revokeOwnLoginKey,
 } from "../../services/managing-key-service";
 import {
   withAuthKeyCount,
@@ -43,7 +43,7 @@ const KEY_AUTH = { requireWorkspace: false } as const;
 
 const permissionSchema = z.enum(KEY_PERMISSIONS).openapi({
   description:
-    "manage: every call that takes a key, except reading and answering what waits on a person. approve: reading and answering held calls (approvals) and access requests, and nothing else. Neither includes the other. A call that takes a signed-in session only refuses every key.",
+    "manage: every call that takes a key, except reading and answering what waits on a person. approve: reading and answering held calls (approvals), and nothing else. Neither includes the other. A call that takes a signed-in session only refuses every key.",
 });
 
 export const keySchema = z
@@ -51,12 +51,7 @@ export const keySchema = z
     id: z.string(),
     name: z.string(),
     permissions: z.array(permissionSchema),
-    createdVia: z.enum(["dashboard", "api", "cli_login", "migrated"]),
-    agentKind: z.string().nullable().openapi({
-      description:
-        "For a key `onecli login` made: which agent signed in (claude, codex, ...), as the CLI said. A label only. null: unknown.",
-      example: "claude",
-    }),
+    createdVia: z.enum(["dashboard", "api", "migrated"]),
     createdAt: z.string().openapi({ description: "ISO 8601." }),
     expiresAt: z
       .string()
@@ -67,7 +62,7 @@ export const keySchema = z
     }),
     authKeyCount: z.number().int().openapi({
       description:
-        "The live auth keys this key made. Revoking the key leaves them working, unless revokeAuthKeys=true. The auth key of a sign-in (onecli login) is not counted: the sign-in made it, not the API key it also made.",
+        "The live auth keys of machine identities this key made. Revoking the key leaves them working, unless revokeAuthKeys=true.",
     }),
   })
   .openapi("Key");
@@ -122,12 +117,9 @@ const toWire = (
   name: key.name,
   permissions: key.permissions.filter(isKeyPermission),
   createdVia:
-    key.createdVia === "api" ||
-    key.createdVia === "cli_login" ||
-    key.createdVia === "migrated"
+    key.createdVia === "api" || key.createdVia === "migrated"
       ? key.createdVia
       : "dashboard",
-  agentKind: key.agentKind,
   createdAt: key.createdAt.toISOString(),
   expiresAt: key.expiresAt?.toISOString() ?? null,
   lastUsedAt: key.lastUsedAt?.toISOString() ?? null,
@@ -215,21 +207,6 @@ export const deleteKeyRoute = v2Route({
   responses: {
     204: { description: "Revoked." },
     404: errorJson("No such key of yours."),
-  },
-});
-
-export const revokeOwnKeyRoute = v2Route({
-  method: "delete",
-  path: "/me/key",
-  auth: "user",
-  authOptions: KEY_AUTH,
-  summary: "Revoke the key you call with",
-  description:
-    "Turns off for good the key this call is made with, when onecli login made it. It stops at once. onecli login calls it with the key it replaces, so a computer holds one login key. The agent sessions the key started end with it. Another key is refused with 409, since it may be in use somewhere else: revoke it in Settings or with DELETE /v2/keys/{id}. A signed-in browser session is refused: it has no key.",
-  responses: {
-    204: { description: "Revoked." },
-    403: errorJson("A signed-in browser session, or a key without manage."),
-    409: errorJson("This key was not made by onecli login."),
   },
 });
 
@@ -371,42 +348,10 @@ export const registerKeyRoutes = (app: OpenAPIHono<ApiEnv>) => {
         metadata: {
           keyId: key.id,
           name: key.name,
-          viaKeyId: auth.keyId ?? null,
+          ...viaKeyOf(auth),
           endedSessionVaults: key.endedSessionVaultIds.length,
           endedSessions: key.endedSessionCount,
           revokedAuthKeys: key.revokedAuthKeyCount,
-        },
-      }),
-    );
-    await flushEndedSessions(revoked.endedSessionVaultIds);
-    return c.body(null, 204);
-  });
-
-  app.openapi(revokeOwnKeyRoute, async (c) => {
-    const auth = c.get("auth");
-    const keyId = auth.keyId;
-    if (keyId === undefined) {
-      return errorResponse(
-        c,
-        "forbidden",
-        "Only a key can revoke itself. Revoke keys in Settings > API keys.",
-      );
-    }
-    const revoked = await withAuditTx(
-      (tx) => revokeOwnLoginKey(auth.organizationId, auth.userId, keyId, tx),
-      (key) => ({
-        organizationId: auth.organizationId,
-        userId: auth.userId,
-        userEmail: auth.userEmail,
-        action: AUDIT_ACTIONS.DELETE,
-        resource: AUDIT_RESOURCES.API_KEY,
-        source: AUDIT_SOURCE.API,
-        metadata: {
-          keyId: key.id,
-          name: key.name,
-          viaKeyId: keyId,
-          endedSessionVaults: key.endedSessionVaultIds.length,
-          endedSessions: key.endedSessionCount,
         },
       }),
     );

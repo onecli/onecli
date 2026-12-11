@@ -175,7 +175,7 @@ describe("the Session filter's choices", () => {
 });
 
 describe("the request log", () => {
-  it("shows Time, Session, Method, Endpoint, Provider, Status and Latency, with names and links", async () => {
+  it("shows Time, Session, Method, Endpoint, Provider, Status, Result and Latency, with names and links", async () => {
     activityApi.list.mockResolvedValue(
       page([
         row(1),
@@ -216,6 +216,7 @@ describe("the request log", () => {
       "Endpoint",
       "Provider",
       "Status",
+      "Result",
       "Latency",
     ]);
     // No link to the vault: the page is the vault's.
@@ -226,7 +227,7 @@ describe("the request log", () => {
     ).toEqual([]);
     expect(
       within(table).getAllByRole("link", { name: "Prod bot" })[0],
-    ).toHaveAttribute("href", "/o/o1/v/v1/sessions/a1");
+    ).toHaveAttribute("href", "/o/o1/v/v1/sessions?open=a1");
     // Method as an outlined badge; host over path; the whole request in
     // the endpoint's title.
     expect(within(table).getAllByText("GET")[0]).toHaveAttribute(
@@ -254,8 +255,9 @@ describe("the request log", () => {
     expect(within(table).getByText("130ms")).toBeVisible();
     // A removed session: its short id, never a dead link.
     expect(within(table).getByText("Removed session agent_01…")).toBeVisible();
-    // The outcome stands by the status only when the gateway stepped in:
-    // an allowed or older row has none. No Service column: no service id.
+    // The Result column: a badge where the gateway stepped in, "Allowed"
+    // in quiet words where it let the request through, and nothing for an
+    // older row with no result. No Service column: no service id.
     expect(within(table).getByText("Blocked")).toHaveAttribute(
       "data-variant",
       "never",
@@ -264,7 +266,13 @@ describe("the request log", () => {
       "data-variant",
       "ask",
     );
-    expect(within(table).queryByText(/Allowed|Not recorded/)).toBeNull();
+    const allowed = within(table).getAllByText("Allowed");
+    expect(allowed.length).toBeGreaterThan(0);
+    for (const word of allowed) {
+      expect(word).toHaveClass("text-muted-foreground");
+      expect(word).not.toHaveAttribute("data-variant");
+    }
+    expect(within(table).queryByText("Not recorded")).toBeNull();
     expect(within(table).queryByText(/x1|x2/)).toBeNull();
     expect(activityApi.list).toHaveBeenCalledWith({ vault: "v1" }, null);
   });
@@ -537,7 +545,7 @@ describe("a request's details", () => {
     expect(fact(dialog, "Provider")).toHaveTextContent("GitHub");
     expect(
       within(dialog).getByRole("link", { name: "Prod bot" }),
-    ).toHaveAttribute("href", "/o/o1/v/v1/sessions/a1");
+    ).toHaveAttribute("href", "/o/o1/v/v1/sessions?open=a1");
     // No Vault fact: the page is the vault's.
     expect(within(dialog).queryByText("Vault", { selector: "dt" })).toBeNull();
     expect(fact(dialog, "Latency")).toHaveTextContent("41ms");
@@ -662,6 +670,7 @@ describe("a request's details", () => {
       "Endpoint",
       "Provider",
       "Status",
+      "Result",
       "Latency",
     ]);
   });
@@ -684,6 +693,7 @@ describe("a vault's Activity", () => {
       "Endpoint",
       "Provider",
       "Status",
+      "Result",
       "Latency",
     ]);
     expect(screen.queryByRole("combobox", { name: "Vault" })).toBeNull();
@@ -710,5 +720,127 @@ describe("a vault's Activity", () => {
     show("?vault=v2");
     expect(await screen.findByText("No requests yet")).toBeVisible();
     expect(activityApi.list).toHaveBeenCalledWith({ vault: "v1" }, null);
+  });
+});
+
+describe("the log over every vault (Usage's Activity)", () => {
+  const showAll = (
+    search = "",
+    sessionHref?: (sessionId: string) => string,
+  ) => {
+    nav.start(search);
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    return render(
+      <QueryClientProvider client={client}>
+        <ActivityLog orgId="o1" sessionHref={sessionHref} />
+      </QueryClientProvider>,
+    );
+  };
+
+  it("opens a session's panel in place from its name, in the log and in a request's details", async () => {
+    activityApi.list.mockResolvedValue(page([row(1)]));
+    // As the page's own link does: the filters stay, the panel opens.
+    const panel = "/o/o1/usage/activity?vault=v1&open=a1";
+    showAll(
+      "?vault=v1",
+      (sessionId) => `/o/o1/usage/activity?vault=v1&open=${sessionId}`,
+    );
+    const table = await screen.findByRole("table");
+    const name = within(table).getByRole("link", { name: "Prod bot" });
+    expect(name).toHaveAttribute("href", panel);
+    await userEvent.click(name);
+    expect(nav.shallow.push).toHaveBeenCalledWith(panel);
+    expect(nav.router.push).not.toHaveBeenCalled();
+    // No request's details opened under the panel.
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    nav.shallow.push.mockClear();
+    await userEvent.click(
+      within(await screen.findByRole("table")).getByRole("button", {
+        name: /^Details of GET/,
+      }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    await userEvent.click(
+      within(dialog).getByRole("link", { name: "Prod bot" }),
+    );
+    expect(nav.shallow.push).toHaveBeenCalledWith(panel);
+    // The details close first: the panel is not opened under them.
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("reads every vault's requests, names each row's vault, and has a Vault filter", async () => {
+    activityApi.list.mockResolvedValue(page([row(1)]));
+    showAll();
+    const table = await screen.findByRole("table");
+    // No vault asked for: the API answers every vault the person can use.
+    expect(activityApi.list).toHaveBeenCalledWith({}, null);
+    expect(await within(table).findByText("Engineering")).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Vault" })).toHaveTextContent(
+      "All vaults",
+    );
+  });
+
+  it("keeps to the vault in ?vault=, and no row repeats its name", async () => {
+    activityApi.list.mockResolvedValue(page([row(1)]));
+    showAll("?vault=v1&session=a1");
+    const table = await screen.findByRole("table");
+    expect(activityApi.list).toHaveBeenCalledWith(
+      { vault: "v1", session: "a1" },
+      null,
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("combobox", { name: "Vault" })).toHaveTextContent(
+        "Engineering",
+      ),
+    );
+    expect(within(table).queryByText("Engineering")).toBeNull();
+  });
+
+  it("names a request's vault in its details, linked to the vault, just before its session", async () => {
+    activityApi.list.mockResolvedValue(page([row(1)]));
+    showAll();
+    const table = await screen.findByRole("table");
+    await within(table).findByText("Engineering");
+    await userEvent.click(within(table).getByText("41ms"));
+    const dialog = await screen.findByRole("dialog");
+    expect(
+      within(dialog).getByRole("link", { name: "Engineering" }),
+    ).toHaveAttribute("href", "/o/o1/v/v1");
+    const terms = within(dialog)
+      .getAllByRole("term")
+      .map((term) => term.textContent);
+    expect(terms.indexOf("Session")).toBe(terms.indexOf("Vault") + 1);
+    // The names the Vault filter read: the details ask for none of their own.
+    expect(usageApi.vaultNames).toHaveBeenCalledTimes(1);
+  });
+
+  it("still names the vault in a request's details when the Vault filter keeps the log to it", async () => {
+    activityApi.list.mockResolvedValue(page([row(1)]));
+    showAll("?vault=v1");
+    const table = await screen.findByRole("table");
+    await waitFor(() =>
+      expect(screen.getByRole("combobox", { name: "Vault" })).toHaveTextContent(
+        "Engineering",
+      ),
+    );
+    await userEvent.click(within(table).getByText("41ms"));
+    const dialog = await screen.findByRole("dialog");
+    expect(fact(dialog, "Vault")).toHaveTextContent("Engineering");
+  });
+
+  it("names a vault past the first page of names by its short id, still linked", async () => {
+    activityApi.list.mockResolvedValue(
+      page([row(1, { vaultId: "vault-far-down-the-list" })]),
+    );
+    showAll();
+    const table = await screen.findByRole("table");
+    await userEvent.click(within(table).getByText("41ms"));
+    const dialog = await screen.findByRole("dialog");
+    expect(
+      within(dialog).getByRole("link", { name: "vault-fa…" }),
+    ).toHaveAttribute("href", "/o/o1/v/vault-far-down-the-list");
   });
 });

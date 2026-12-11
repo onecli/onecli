@@ -11,8 +11,10 @@ import {
 import { proofDatabaseUrl } from "../testing/pg-proof.js";
 
 /**
- * An identity's auth key on REAL PostgreSQL: when it checks out, and that
- * every way it fails answers the same null at the same cost.
+ * An identity's key on REAL PostgreSQL, of both families: a machine's auth
+ * key (`oc_auth_`) and a device's device key (`oc_device_`). When it
+ * checks out, and that every way it fails answers the same null at the
+ * same cost.
  *
  * Env-gated like the other proof suites (POLICY_PROOF_DATABASE_URL).
  */
@@ -26,7 +28,7 @@ const ORG = `${P}org`;
 const VAULT = `${P}vault`;
 const USER = `${P}user`;
 const VAULT_IDENTITY = `${P}vault-identity`;
-const COMPUTER = `${P}computer`;
+const DEVICE = `${P}device`;
 const NOW = new Date("2026-12-09T12:00:00Z");
 const DAY = 24 * 60 * 60 * 1000;
 const CURRENT_PEPPER = "pg-proof-credential-pepper-0123456789ab";
@@ -42,12 +44,18 @@ let db: Db;
 let credentials: typeof import("../lib/credentials.js");
 let identityAuth: typeof import("./identity-auth.js");
 
-/** An auth key of an identity, with its token. */
-const authKey = async (
-  identityId: string,
-  more: { expiresAt?: Date; revokedAt?: Date; secretHash?: string } = {},
-) => {
-  const made = credentials.makeCredential("authKey");
+interface KeyMore {
+  expiresAt?: Date;
+  revokedAt?: Date;
+  secretHash?: string;
+  family?: "authKey" | "device";
+  permissions?: string[];
+}
+
+/** A key of an identity, with its token: an auth key unless `family`
+ *  says device. */
+const authKey = async (identityId: string, more: KeyMore = {}) => {
+  const made = credentials.makeCredential(more.family ?? "authKey");
   const row = await db.identityAuthKey.create({
     data: {
       organizationId: ORG,
@@ -57,13 +65,19 @@ const authKey = async (
       name: `key-${made.tokenId}`,
       expiresAt: more.expiresAt ?? new Date(NOW.getTime() + DAY),
       revokedAt: more.revokedAt ?? null,
+      permissions: more.permissions ?? [],
     },
     select: { id: true },
   });
   return { id: row.id, token: made.token };
 };
 
-const standing = (token: string) => identityAuth.authKeyStanding(token, NOW);
+/** A device key of the device, `manage` unless told otherwise. */
+const deviceKey = (more: Omit<KeyMore, "family"> = {}) =>
+  authKey(DEVICE, { permissions: ["manage"], ...more, family: "device" });
+
+const standing = (token: string) =>
+  identityAuth.identityKeyStanding(token, NOW);
 
 /** The background writes of a check, once they have landed. */
 const settled = async <T>(
@@ -126,37 +140,68 @@ describe.skipIf(!PROOF_URL)("an identity's auth key (real PostgreSQL)", () => {
           vaultId: VAULT,
           name: "ci-runner",
         },
-        { id: COMPUTER, organizationId: ORG, userId: USER, name: "laptop" },
+        { id: DEVICE, organizationId: ORG, userId: USER, name: "laptop" },
       ],
     });
   });
 
-  it("answers a vault's identity with its vault, and a computer with its person", async () => {
+  it("answers a machine with its vault, and a device with its person and its rights", async () => {
     const ofVault = await authKey(VAULT_IDENTITY);
-    const ofComputer = await authKey(COMPUTER);
+    const ofDevice = await deviceKey();
 
     expect(await standing(ofVault.token)).toEqual({
       is: "works",
       principal: {
-        kind: "vault",
+        kind: "machine",
         vaultId: VAULT,
         identityId: VAULT_IDENTITY,
         authKeyId: ofVault.id,
         organizationId: ORG,
         name: "ci-runner",
+        permissions: [],
       },
     });
-    expect(await standing(ofComputer.token)).toEqual({
+    expect(await standing(ofDevice.token)).toEqual({
       is: "works",
       principal: {
-        kind: "computer",
+        kind: "device",
         userId: USER,
-        identityId: COMPUTER,
-        authKeyId: ofComputer.id,
+        identityId: DEVICE,
+        authKeyId: ofDevice.id,
         organizationId: ORG,
         name: "laptop",
+        permissions: ["manage"],
       },
     });
+  });
+
+  it("gives a use-only device key no rights, and never approve, whatever is stored", async () => {
+    const useOnly = await deviceKey({ permissions: [] });
+    const planted = await deviceKey({
+      permissions: ["approve", "manage", "not-a-right"],
+    });
+    const rights = async (token: string) => {
+      const got = await standing(token);
+      return got?.is === "works" ? got.principal.permissions : null;
+    };
+    expect(await rights(useOnly.token)).toEqual([]);
+    expect(await rights(planted.token)).toEqual(["manage"]);
+  });
+
+  it("never lets a key of one family stand for an identity of the other", async () => {
+    // An auth key on a device, and a device key on a machine.
+    const authOnDevice = await authKey(DEVICE);
+    const deviceOnMachine = await authKey(VAULT_IDENTITY, {
+      family: "device",
+      permissions: ["manage"],
+    });
+    expect(await standing(authOnDevice.token)).toBeNull();
+    expect(await standing(deviceOnMachine.token)).toBeNull();
+    // Control: each family on its own owner works.
+    expect((await standing((await deviceKey()).token))?.is).toBe("works");
+    expect((await standing((await authKey(VAULT_IDENTITY)).token))?.is).toBe(
+      "works",
+    );
   });
 
   it("lets two live keys of one identity work at once", async () => {
@@ -211,9 +256,9 @@ describe.skipIf(!PROOF_URL)("an identity's auth key (real PostgreSQL)", () => {
         },
       ],
       [
-        "a computer whose person is suspended",
+        "a device whose person is suspended",
         async () => {
-          const { token } = await authKey(COMPUTER);
+          const { token } = await deviceKey();
           await db.organizationMember.updateMany({
             where: { organizationId: ORG, userId: USER },
             data: { status: "suspended" },
@@ -222,9 +267,9 @@ describe.skipIf(!PROOF_URL)("an identity's auth key (real PostgreSQL)", () => {
         },
       ],
       [
-        "a computer whose person left the organization",
+        "a device whose person left the organization",
         async () => {
-          const { token } = await authKey(COMPUTER);
+          const { token } = await deviceKey();
           await db.organizationMember.deleteMany({
             where: { organizationId: ORG, userId: USER },
           });
@@ -232,11 +277,11 @@ describe.skipIf(!PROOF_URL)("an identity's auth key (real PostgreSQL)", () => {
         },
       ],
       [
-        "a paused computer whose person left: dead, not paused",
+        "a paused device whose person left: dead, not paused",
         async () => {
-          const { token } = await authKey(COMPUTER);
+          const { token } = await deviceKey();
           await db.identity.update({
-            where: { id: COMPUTER },
+            where: { id: DEVICE },
             data: { disabledAt: NOW },
           });
           await db.organizationMember.deleteMany({
@@ -244,6 +289,14 @@ describe.skipIf(!PROOF_URL)("an identity's auth key (real PostgreSQL)", () => {
           });
           return token;
         },
+      ],
+      [
+        "a revoked device key",
+        async () => (await deviceKey({ revokedAt: NOW })).token,
+      ],
+      [
+        "a device key that ran out this instant",
+        async () => (await deviceKey({ expiresAt: NOW })).token,
       ],
       [
         "a managing key's shape",
@@ -350,16 +403,25 @@ describe.skipIf(!PROOF_URL)("an identity's auth key (real PostgreSQL)", () => {
       expect(await standing(`${token.slice(0, -1)}${last}`)).toBeNull();
     });
 
-    it("works again when it is turned on, with the same key", async () => {
-      const { token } = await authKey(COMPUTER);
+    it("tells a paused device's key it is paused", async () => {
+      const { token } = await deviceKey();
       await db.identity.update({
-        where: { id: COMPUTER },
+        where: { id: DEVICE },
+        data: { disabledAt: NOW },
+      });
+      expect(await standing(token)).toEqual({ is: "paused" });
+    });
+
+    it("works again when it is turned on, with the same key", async () => {
+      const { token } = await authKey(VAULT_IDENTITY);
+      await db.identity.update({
+        where: { id: VAULT_IDENTITY },
         data: { disabledAt: NOW },
       });
       expect(await standing(token)).toEqual({ is: "paused" });
 
       await db.identity.update({
-        where: { id: COMPUTER },
+        where: { id: VAULT_IDENTITY },
         data: { disabledAt: null },
       });
       expect((await standing(token))?.is).toBe("works");

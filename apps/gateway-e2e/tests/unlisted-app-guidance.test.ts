@@ -92,7 +92,9 @@ describe("a connected app the session does not list", () => {
       expect(body.error).toBe("not_in_session");
       expect(body.provider).toBe("resend");
       expect(body.service_id).toBe(connectionId);
-      expect(body.request_command).toBe(`onecli request ${connectionId}`);
+      expect(body.message).toContain(
+        "A person can add it on the session's page",
+      );
       const page = new URL(body.manage_url ?? "");
       expect(`${page.origin}${page.pathname}`).toBe(
         `${GATEWAY_APP_URL}/v/${cx.ids.vault}`,
@@ -137,9 +139,7 @@ describe("a connected app the session does not list", () => {
       expect(Object.fromEntries(page.searchParams.entries())).toEqual({
         service: connectionId,
       });
-      // Nothing to ask for and nothing to add: the vault has it and the
-      // session lists it.
-      expect(res.json()).not.toHaveProperty("request_command");
+      // Nothing to add: the vault has it and the session lists it.
       expect(res.json()).not.toHaveProperty("connect_url");
       expect(body.message).toBe(
         `Resend is in this agent session, but what agents may do with it is not set. Ask your person to set it: ${body.manage_url ?? ""}`,
@@ -149,7 +149,7 @@ describe("a connected app the session does not list", () => {
   );
 
   scenario(
-    "an account waiting on a reconnect cannot be asked for, so the agent is told the vault has nothing",
+    "an account waiting on a reconnect cannot be added to a session, so the agent is told the vault has nothing",
     async (cx) => {
       const { res, body } = await requestThroughProvider(
         cx,
@@ -163,7 +163,7 @@ describe("a connected app the session does not list", () => {
       const link = new URL(body.connect_url ?? "");
       expect(link.pathname).toBe(`/v/${cx.ids.vault}`);
       expect(link.searchParams.get("add")).toBe("resend");
-      expect(body.request_command).toBe("onecli request resend");
+      expect(body.message).toContain("A person can add it here");
     },
   );
 

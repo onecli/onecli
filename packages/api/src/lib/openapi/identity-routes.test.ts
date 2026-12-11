@@ -7,12 +7,13 @@ import {
   readOpenApiPaths,
 } from "../../testing/identity-routes";
 
-// An identity's auth key may call these routes and no other. Nothing in
-// `v2Route` limits which route may choose `auth: "identity"` or
+// An identity, calling as itself (a machine's auth key, or a device key
+// acting as its device), may call these routes and no other. Nothing in
+// `v2Route` limits which route may choose `auth: "identity"`, `"device"` or
 // `"userOrIdentity"`, so the limit is this list: the routes of the shared
-// OpenAPI file whose `x-onecli-access` names the identity. A route opened
-// to an identity on purpose must add its line here, where a reviewer sees
-// it. The private file is pinned to none, beside it.
+// OpenAPI file whose security lets an identity in. A route opened to an
+// identity on purpose must add its line here, where a reviewer sees it.
+// The private file is pinned to none, beside it.
 //
 // The file read is the checked-in one. CI fails when it is out of date
 // (`pnpm --filter @onecli/api openapi:write`), so it is what is mounted.
@@ -25,8 +26,8 @@ const IDENTITY_ROUTES: string[] = [
   // their services.
   "DELETE /v2/agent-sessions/{id}",
   "DELETE /v2/agent-sessions/{id}/services/{serviceId}",
-  // The calling auth key revokes itself.
-  "DELETE /v2/identity/auth-key",
+  // The calling device signs itself out (a device key only).
+  "DELETE /v2/me/device",
   "GET /v2/agent-sessions",
   "GET /v2/agent-sessions/{id}",
   // Itself.
@@ -41,7 +42,7 @@ const IDENTITY_ROUTES: string[] = [
   "PUT /v2/agent-sessions/{id}/services/{serviceId}",
 ];
 
-describe("which shared /v2 routes an identity's auth key may call", () => {
+describe("which shared /v2 routes an identity may call as itself", () => {
   it("these thirteen, and no other", () => {
     const doc = readOpenApiPaths(SHARED_FILE);
     expect(Object.keys(doc.paths).length).toBeGreaterThan(5);
@@ -49,19 +50,23 @@ describe("which shared /v2 routes an identity's auth key may call", () => {
   });
 
   it("control: the check sees such a route when one is there", () => {
-    const access = (...credentials: string[]) => ({
-      "x-onecli-access": { credentials },
+    const access = (...schemes: string[]) => ({
+      security: schemes.map((scheme) => ({ [scheme]: [] })),
     });
     const sample = openApiPathsSchema.parse({
       paths: {
-        "/v2/keys": { get: access("key", "personSession") },
+        "/v2/keys": { get: access("userBearer") },
         "/v2/sample": {
-          get: access("key", "personSession"),
-          post: access("key", "personSession", "identity"),
+          get: access("userBearer"),
+          post: access("userBearer", "identityBearer"),
+          delete: access("deviceBearer"),
         },
       },
     });
-    expect(identityRoutesOf(sample)).toEqual(["POST /v2/sample"]);
+    expect(identityRoutesOf(sample)).toEqual([
+      "DELETE /v2/sample",
+      "POST /v2/sample",
+    ]);
   });
 
   it("a route that does not say who may call it fails the parse", () => {

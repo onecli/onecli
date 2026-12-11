@@ -2,12 +2,6 @@ import { db } from "@onecli/db";
 import type { Prisma } from "@onecli/db";
 import { keyAllows } from "../providers/types";
 import type { AuthContext } from "../providers/types";
-import {
-  roleAtLeast,
-  roleOf,
-  usableVaultsWhere as personVaultsWhere,
-  usersWhoCanUseVault,
-} from "../providers/access-check";
 import { isNameTaken } from "../lib/key-rules";
 import { shownPerson } from "../lib/person-name";
 import { endSessionsOfIdentitiesInTx } from "./agent-session-end";
@@ -19,7 +13,7 @@ import {
 } from "./auth-key-service";
 import { ServiceError, nameTakenError } from "./errors";
 import { identityOwnerOf } from "./identity-auth";
-import type { IdentityOwner, IdentityPrincipal } from "./identity-auth";
+import type { IdentityPrincipal } from "./identity-auth";
 import { assertVaultAccess, usableVaultsWhere } from "./vault-service";
 import type { PageSlice } from "./vault-service";
 import {
@@ -29,32 +23,31 @@ import {
 } from "./workspace-management-guard";
 
 /**
- * Identities: what holds auth keys and starts agent sessions. Two kinds.
- * A vault's identity belongs to one vault and reaches that vault. A
- * computer belongs to one person in one organization and reaches what that
- * person can use. Only `onecli login` makes a computer: no function here
- * does.
+ * Identities: what holds a key and starts agent sessions. Two kinds.
+ *
+ * - A machine identity belongs to one vault, reaches that vault, and holds
+ *   auth keys (`oc_auth_...`). It is made, read and changed here, by the
+ *   people who can use its vault.
+ * - A device belongs to one person in one organization, reaches what that
+ *   person can use, and holds one device key (`oc_device_...`). Only
+ *   `onecli login` makes one, and only its person reads and signs it out
+ *   (`device-service.ts`). Nothing here reads a device: on the machine
+ *   routes a device's id is `NOT_FOUND`.
  *
  * Every query names the caller's organization in its own `where`, and the
- * vault or the person beside it. An identity of another organization, and
- * one the caller cannot reach, are `NOT_FOUND`: one answer, so neither can
- * be told from an identity that does not exist. A deleted identity is not
- * read here at all: its row stays only so a session can still name it.
+ * vault beside it. A machine of another organization, and one the caller
+ * cannot reach, are `NOT_FOUND`: one answer, so neither can be told from a
+ * machine that does not exist. A deleted identity is not read here at all:
+ * its row stays only so a session can still name it.
  *
- * Who may read:
- * - a vault's identity: whoever can use the vault.
- * - a computer: its person, an organization admin, and whoever can use a
- *   vault its person can use. A key made for one workspace reads a
- *   computer only that last way, through its one workspace.
- * Who may change (`mayChangeIdentity`):
- * - a vault's identity: whoever manages the vault.
- * - a computer: its person, or an organization admin.
+ * Who may read a machine: whoever can use its vault. Who may change it
+ * (`mayChangeMachines`): whoever manages its vault.
  */
 
 export const MAX_IDENTITY_NAME_LENGTH = 64;
 export const MAX_IDENTITY_DESCRIPTION_LENGTH = 200;
 
-export const IDENTITY_KINDS = ["vault", "computer"] as const;
+export const IDENTITY_KINDS = ["machine", "device"] as const;
 export type IdentityKind = (typeof IDENTITY_KINDS)[number];
 
 /** The person or API key making the call, as the identity rules read them. */
@@ -63,15 +56,11 @@ export type IdentityCaller = Pick<
   "userId" | "organizationId" | "scope" | "workspaceId" | "permissions"
 >;
 
-export interface IdentityView {
+export interface MachineView {
   id: string;
-  kind: IdentityKind;
   name: string;
   description: string | null;
-  /** Set for a vault's identity. */
-  vaultId: string | null;
-  /** Set for a computer: its person. */
-  owner: { id: string; name: string; email: string } | null;
+  vaultId: string;
   paused: boolean;
   createdAt: Date;
   lastUsedAt: Date | null;
@@ -85,12 +74,19 @@ export interface IdentityView {
   canChange: boolean;
 }
 
-const identitySelect = (now: Date) =>
+/** A machine, as the routes under one machine name it. */
+export interface ReadableMachine {
+  id: string;
+  organizationId: string;
+  name: string;
+  vaultId: string;
+}
+
+const machineSelect = (now: Date) =>
   ({
     id: true,
     organizationId: true,
     vaultId: true,
-    userId: true,
     name: true,
     description: true,
     disabledAt: true,
@@ -98,7 +94,6 @@ const identitySelect = (now: Date) =>
     lastUsedAt: true,
     createdByUserId: true,
     createdByKeyId: true,
-    user: { select: { id: true, name: true, email: true } },
     _count: {
       select: {
         authKeys: { where: liveAuthKeyWhere(now) },
@@ -107,31 +102,26 @@ const identitySelect = (now: Date) =>
     },
   }) satisfies Prisma.IdentitySelect;
 
-type IdentityRow = Prisma.IdentityGetPayload<{
-  select: ReturnType<typeof identitySelect>;
+type MachineRow = Prisma.IdentityGetPayload<{
+  select: ReturnType<typeof machineSelect>;
 }>;
 
-/** What of an identity's row says who may read and change it. */
-type OwnedRow = Pick<
-  IdentityRow,
-  "id" | "organizationId" | "vaultId" | "userId"
->;
+/** A live machine of the caller's organization, by its id. */
+const liveMachine = (caller: IdentityCaller, id: string) =>
+  ({
+    id,
+    organizationId: caller.organizationId,
+    deletedAt: null,
+    vaultId: { not: null },
+  }) satisfies Prisma.IdentityWhereInput;
 
-/** What the routes under one identity read of it: no counts. */
-const gateSelect = {
-  id: true,
-  organizationId: true,
-  vaultId: true,
-  userId: true,
-  name: true,
-} as const satisfies Prisma.IdentitySelect;
+const MACHINE_NAME_TAKEN =
+  "A machine identity with this name already exists on this vault.";
 
-const IDENTITY_NAME_TAKEN = "An identity with this name already exists here.";
+export const machineNotFound = () =>
+  new ServiceError("NOT_FOUND", "Machine identity not found.");
 
-const identityNotFound = () =>
-  new ServiceError("NOT_FOUND", "Identity not found.");
-
-const nameTaken = () => nameTakenError(IDENTITY_NAME_TAKEN);
+const nameTaken = () => nameTakenError(MACHINE_NAME_TAKEN);
 
 // ── Who may read and change ──────────────────────────────────────────────
 
@@ -149,67 +139,19 @@ const reachesVault = async (
     },
   })) > 0;
 
-/** Whether the caller can use a vault this person can use too. */
-const sharesAVaultWith = async (
-  caller: IdentityCaller,
-  userId: string,
-): Promise<boolean> => {
-  const { organizationId } = caller;
-  const role = await roleOf(userId, organizationId);
-  if (role === null) return false;
-  return (
-    (await db.workspace.count({
-      where: {
-        AND: [
-          await usableVaultsWhere(caller),
-          personVaultsWhere(userId, organizationId, role),
-          { organizationId },
-        ],
-      },
-    })) > 0
-  );
-};
-
-const isOrgAdmin = async (caller: IdentityCaller): Promise<boolean> =>
-  roleAtLeast(await roleOf(caller.userId, caller.organizationId), "admin");
-
-/** Whether the caller may read this identity of their organization. */
-const mayRead = async (
-  caller: IdentityCaller,
-  row: OwnedRow,
-): Promise<boolean> => {
-  if (row.organizationId !== caller.organizationId) return false;
-  const owner = identityOwnerOf(row);
-  if (!owner) return false;
-  if (owner.kind === "vault") return reachesVault(caller, owner.vaultId);
-  // A key made for one workspace reads a computer only as that workspace
-  // shows it: when the computer's person can use the workspace. It gets
-  // neither wider view: its own person's computers, or an admin's view of
-  // everyone's.
-  const pinned = caller.scope === "workspace";
-  return (
-    (!pinned &&
-      (owner.userId === caller.userId || (await isOrgAdmin(caller)))) ||
-    (await sharesAVaultWith(caller, owner.userId))
-  );
-};
-
 /**
- * Which of these identities the caller may change: rename, pause, turn on
- * and delete, and for a vault's identity make and revoke its auth keys. The
- * one place that decides it: every write asks it, and the Identity answer's
- * `canChange` is its answer, so the field and the 403 cannot disagree.
+ * Which of these machines the caller may change: rename, pause, turn on and
+ * delete, and make and revoke their auth keys. The one place that decides
+ * it: every write asks it, and the Machine answer's `canChange` is its
+ * answer, so the field and the 403 cannot disagree.
  *
- * - A key that does not hold `manage` changes none.
- * - A vault's identity: whoever manages its vault (`manageableVaults`).
- * - A computer: its person, or an organization admin. Never a key made for
- *   one workspace, which reaches that workspace only.
- *
- * The rows are of the caller's organization, which the caller has checked.
+ * A key that does not hold `manage` changes none. Otherwise: whoever
+ * manages the machine's vault (`manageableVaults`). The rows are of the
+ * caller's organization, which the caller has checked.
  */
-const mayChangeIdentity = async (
+const mayChangeMachines = async (
   caller: IdentityCaller,
-  rows: readonly OwnedRow[],
+  rows: readonly { id: string; organizationId: string; vaultId: string }[],
 ): Promise<ReadonlySet<string>> => {
   if (caller.permissions && !keyAllows(caller.permissions, "manage")) {
     return new Set();
@@ -217,43 +159,26 @@ const mayChangeIdentity = async (
   const inOrg = rows.filter(
     (row) => row.organizationId === caller.organizationId,
   );
-  const owners = inOrg.map((row) => ({ row, owner: identityOwnerOf(row) }));
-  const vaultIds = [
-    ...new Set(
-      owners.flatMap(({ owner }) =>
-        owner?.kind === "vault" ? [owner.vaultId] : [],
-      ),
-    ),
-  ];
-  const computers = owners.some(({ owner }) => owner?.kind === "computer");
-  const [managed, admin] = await Promise.all([
-    manageableVaults(
-      caller,
-      vaultIds.map((id) => ({ id, organizationId: caller.organizationId })),
-    ),
-    computers ? isOrgAdmin(caller) : false,
-  ]);
-  const changeable = new Set<string>();
-  for (const { row, owner } of owners) {
-    if (!owner) continue;
-    const may =
-      owner.kind === "vault"
-        ? managed.has(owner.vaultId)
-        : caller.scope !== "workspace" &&
-          (owner.userId === caller.userId || admin);
-    if (may) changeable.add(row.id);
-  }
-  return changeable;
+  const managed = await manageableVaults(
+    caller,
+    [...new Set(inOrg.map((row) => row.vaultId))].map((id) => ({
+      id,
+      organizationId: caller.organizationId,
+    })),
+  );
+  return new Set(
+    inOrg.filter((row) => managed.has(row.vaultId)).map((row) => row.id),
+  );
 };
 
 // ── Reads ────────────────────────────────────────────────────────────────
 
-/** Who made these identities, by name: one read of people, one of keys. */
+/** Who made these machines, by name: one read of people, one of keys. */
 const creatorsOf = async (
   organizationId: string,
-  rows: readonly IdentityRow[],
+  rows: readonly MachineRow[],
 ) => {
-  const idsOf = (pick: (row: IdentityRow) => string | null) => [
+  const idsOf = (pick: (row: MachineRow) => string | null) => [
     ...new Set(rows.map(pick).filter((id): id is string => id !== null)),
   ];
   const userIds = idsOf((row) => row.createdByUserId);
@@ -278,273 +203,161 @@ const creatorsOf = async (
   };
 };
 
-/** Nobody made these, as far as the reader is told. */
-const NO_CREATORS: Awaited<ReturnType<typeof creatorsOf>> = {
-  people: new Map(),
-  keyNames: new Map(),
-};
-
-/**
- * The views of these rows of one organization. `caller` null: an identity
- * reads itself. It changes nothing, and it is shown no people, so it is
- * not told who made it.
- */
+/** The views of these machine rows of the caller's organization. */
 const toViews = async (
-  caller: IdentityCaller | null,
-  organizationId: string,
-  rows: readonly IdentityRow[],
-): Promise<IdentityView[]> => {
-  const [creators, changeable] = caller
-    ? await Promise.all([
-        creatorsOf(organizationId, rows),
-        mayChangeIdentity(caller, rows),
-      ])
-    : [NO_CREATORS, new Set<string>()];
-  return rows.flatMap((row) => {
-    const owner = identityOwnerOf(row);
-    if (!owner) return [];
-    return [
-      {
-        id: row.id,
-        kind: owner.kind,
-        name: row.name,
-        description: row.description,
-        vaultId: owner.kind === "vault" ? owner.vaultId : null,
-        owner:
-          owner.kind === "computer" && row.user
-            ? {
-                id: row.user.id,
-                name: shownPerson(row.user),
-                email: row.user.email,
-              }
-            : null,
-        paused: row.disabledAt !== null,
-        createdAt: row.createdAt,
-        lastUsedAt: row.lastUsedAt,
-        authKeyCount: row._count.authKeys,
-        liveSessionCount: row._count.agentSessions,
-        createdBy: {
-          person: row.createdByUserId
-            ? (creators.people.get(row.createdByUserId) ?? null)
-            : null,
-          keyName: row.createdByKeyId
-            ? (creators.keyNames.get(row.createdByKeyId) ?? null)
-            : null,
-        },
-        canChange: changeable.has(row.id),
-      },
-    ];
-  });
-};
-
-/** One live identity of the caller's organization, by its id. */
-const liveIdentity = (caller: IdentityCaller, id: string) => ({
-  id,
-  organizationId: caller.organizationId,
-  deletedAt: null,
-});
-
-/**
- * The row `read` found, when the caller may read it. `NOT_FOUND` for no
- * row and for a row they may not read, so neither says the id exists.
- */
-const readableRow = async <Row extends OwnedRow>(
   caller: IdentityCaller,
-  read: Promise<Row | null>,
-): Promise<Row> => {
-  const row = await read;
-  if (!row || !(await mayRead(caller, row))) throw identityNotFound();
-  return row;
+  rows: readonly MachineRow[],
+): Promise<MachineView[]> => {
+  const machines = rows.flatMap((row) =>
+    row.vaultId === null ? [] : [{ ...row, vaultId: row.vaultId }],
+  );
+  const [creators, changeable] = await Promise.all([
+    creatorsOf(caller.organizationId, machines),
+    mayChangeMachines(caller, machines),
+  ]);
+  return machines.map((row) => ({
+    id: row.id,
+    name: row.name,
+    description: row.description,
+    vaultId: row.vaultId,
+    paused: row.disabledAt !== null,
+    createdAt: row.createdAt,
+    lastUsedAt: row.lastUsedAt,
+    authKeyCount: row._count.authKeys,
+    liveSessionCount: row._count.agentSessions,
+    createdBy: {
+      person: row.createdByUserId
+        ? (creators.people.get(row.createdByUserId) ?? null)
+        : null,
+      keyName: row.createdByKeyId
+        ? (creators.keyNames.get(row.createdByKeyId) ?? null)
+        : null,
+    },
+    canChange: changeable.has(row.id),
+  }));
 };
 
-export const getIdentity = async (
+export const getMachine = async (
   caller: IdentityCaller,
   id: string,
   now: Date = new Date(),
-): Promise<IdentityView> => {
-  const row = await readableRow(
-    caller,
-    db.identity.findFirst({
-      where: liveIdentity(caller, id),
-      select: identitySelect(now),
-    }),
-  );
-  const [view] = await toViews(caller, caller.organizationId, [row]);
-  if (!view) throw identityNotFound();
+): Promise<MachineView> => {
+  const row = await db.identity.findFirst({
+    where: liveMachine(caller, id),
+    select: machineSelect(now),
+  });
+  if (!row?.vaultId || !(await reachesVault(caller, row.vaultId))) {
+    throw machineNotFound();
+  }
+  const [view] = await toViews(caller, [row]);
+  if (!view) throw machineNotFound();
   return view;
 };
 
-/** An identity the caller may read, as the routes under it name it. */
-export interface ReadableIdentity {
-  id: string;
-  organizationId: string;
-  name: string;
-  owner: IdentityOwner;
-}
-
 /**
- * The identity, when the caller may read it. `NOT_FOUND` otherwise. For
- * the routes under one identity, and for a list filtered by one.
+ * The machine, when the caller may read it. `NOT_FOUND` otherwise. For the
+ * routes under one machine.
  */
-export const readableIdentity = async (
+export const readableMachine = async (
   caller: IdentityCaller,
   id: string,
-): Promise<ReadableIdentity> => {
-  const row = await readableRow(
-    caller,
-    db.identity.findFirst({
-      where: liveIdentity(caller, id),
-      select: gateSelect,
-    }),
-  );
-  const owner = identityOwnerOf(row);
-  if (!owner) throw identityNotFound();
-  return {
-    id: row.id,
-    organizationId: row.organizationId,
-    name: row.name,
-    owner,
-  };
+): Promise<ReadableMachine> => {
+  const row = await db.identity.findFirst({
+    where: liveMachine(caller, id),
+    select: { id: true, organizationId: true, name: true, vaultId: true },
+  });
+  if (!row?.vaultId || !(await reachesVault(caller, row.vaultId))) {
+    throw machineNotFound();
+  }
+  return { ...row, vaultId: row.vaultId };
 };
 
 /**
- * Refuses a caller who can read this identity and may not change it:
- * `FORBIDDEN`.
+ * The machine, when the caller may change it. `NOT_FOUND` when they cannot
+ * read it, `FORBIDDEN` when they can read it and may not change it.
  */
-export const assertMayChangeIdentity = async (
+export const changeableMachine = async (
   caller: IdentityCaller,
-  identity: ReadableIdentity,
+  id: string,
+): Promise<ReadableMachine> => {
+  const machine = await readableMachine(caller, id);
+  if (!(await mayChangeMachines(caller, [machine])).has(machine.id)) {
+    throw cannotManageVault();
+  }
+  return machine;
+};
+
+/**
+ * Refuses a filter by an identity the caller may not name: a machine they
+ * cannot read, or a device that is not their own. `NOT_FOUND` either way.
+ */
+export const assertMayFilterByIdentity = async (
+  caller: IdentityCaller,
+  id: string,
 ): Promise<void> => {
-  const { id, organizationId, owner } = identity;
-  const row: OwnedRow =
-    owner.kind === "vault"
-      ? { id, organizationId, vaultId: owner.vaultId, userId: null }
-      : { id, organizationId, vaultId: null, userId: owner.userId };
-  if ((await mayChangeIdentity(caller, [row])).has(id)) return;
-  throw owner.kind === "vault"
-    ? cannotManageVault()
-    : new ServiceError(
-        "FORBIDDEN",
-        "Only its person or an organization admin can change a computer.",
-      );
-};
-
-/**
- * The identity, when the caller may change it. `NOT_FOUND` when they
- * cannot read it, `FORBIDDEN` when they can read it and may not change it.
- */
-export const changeableIdentity = async (
-  caller: IdentityCaller,
-  id: string,
-): Promise<ReadableIdentity> => {
-  const identity = await readableIdentity(caller, id);
-  await assertMayChangeIdentity(caller, identity);
-  return identity;
-};
-
-/**
- * Of the people who hold a computer in this organization, those who can
- * use this vault: one grouped read of the owners, then the access check's
- * answer for all of them.
- */
-const computerOwnersWhoCanUse = async (vault: {
-  id: string;
-  organizationId: string;
-}): Promise<string[]> => {
-  const owners = await db.identity.groupBy({
-    by: ["userId"],
+  const ownDevice = await db.identity.count({
     where: {
-      organizationId: vault.organizationId,
-      userId: { not: null },
+      id,
+      organizationId: caller.organizationId,
+      userId: caller.userId,
+      vaultId: null,
       deletedAt: null,
     },
   });
-  const userIds = owners.flatMap((row) => (row.userId ? [row.userId] : []));
-  return [...(await usersWhoCanUseVault(vault, userIds))];
+  if (ownDevice > 0) return;
+  await readableMachine(caller, id);
 };
 
 /**
- * One vault's identities, newest first. `vault`: the identities that belong
- * to it. `computer`: the computers of the people who can use it. As every
- * list under a vault: a vault of another organization is not found, and
- * one of yours that you cannot use is refused.
+ * One vault's machine identities, newest first. As every list under a
+ * vault: a vault of another organization is not found, and one of yours
+ * that you cannot use is refused.
  */
-export const listVaultIdentities = async (
+export const listVaultMachines = async (
   caller: IdentityCaller,
   vaultId: string,
-  kind: IdentityKind,
   page: PageSlice<Prisma.IdentityWhereInput>,
   now: Date = new Date(),
-): Promise<IdentityView[]> => {
+): Promise<MachineView[]> => {
   await assertVaultAccess(caller, vaultId);
   const { organizationId } = caller;
-  const owned: Prisma.IdentityWhereInput =
-    kind === "vault"
-      ? { vaultId }
-      : {
-          userId: {
-            in: await computerOwnersWhoCanUse({ id: vaultId, organizationId }),
-          },
-        };
   const rows = await db.identity.findMany({
-    where: { AND: [page.where, { organizationId, deletedAt: null }, owned] },
+    where: { AND: [page.where, { organizationId, vaultId, deletedAt: null }] },
     orderBy: page.orderBy,
     take: page.take,
-    select: identitySelect(now),
+    select: machineSelect(now),
   });
-  return toViews(caller, organizationId, rows);
-};
-
-/**
- * The caller's own computers in this organization, newest first. A key
- * made for one workspace reaches that workspace only, and a computer
- * belongs to no workspace: `FORBIDDEN`.
- */
-export const listOwnComputers = async (
-  caller: IdentityCaller,
-  page: PageSlice<Prisma.IdentityWhereInput>,
-  now: Date = new Date(),
-): Promise<IdentityView[]> => {
-  if (caller.scope === "workspace") {
-    throw new ServiceError(
-      "FORBIDDEN",
-      "This key reaches one vault only and cannot list computers.",
-    );
-  }
-  const { organizationId, userId } = caller;
-  const rows = await db.identity.findMany({
-    where: { AND: [page.where, { organizationId, userId, deletedAt: null }] },
-    orderBy: page.orderBy,
-    take: page.take,
-    select: identitySelect(now),
-  });
-  return toViews(caller, organizationId, rows);
+  return toViews(caller, rows);
 };
 
 /** What an identity reads of itself: it, its organization, and its key. */
 export interface OwnIdentity {
-  identity: IdentityView;
+  identity: {
+    id: string;
+    kind: IdentityKind;
+    name: string;
+    vaultId: string | null;
+  };
   organization: { id: string; name: string; slug: string | null };
-  authKey: { id: string; name: string; expiresAt: Date };
+  key: { id: string; name: string; expiresAt: Date };
 }
 
 /**
- * An identity reads itself, its organization and the auth key that
- * called. It may change nothing: `canChange` is false. `NOT_FOUND` when
- * any of the three is gone since its key was checked.
+ * An identity reads itself (a machine, or a device), its organization and
+ * the key that called. `NOT_FOUND` when any of the three is gone since its
+ * key was checked.
  */
 export const getOwnIdentity = async (
   principal: Pick<
     IdentityPrincipal,
     "identityId" | "organizationId" | "authKeyId"
   >,
-  now: Date = new Date(),
 ): Promise<OwnIdentity> => {
   const { identityId, organizationId, authKeyId } = principal;
-  const [row, organization, authKey] = await Promise.all([
+  const [row, organization, key] = await Promise.all([
     db.identity.findFirst({
       where: { id: identityId, organizationId, deletedAt: null },
-      select: identitySelect(now),
+      select: { id: true, name: true, vaultId: true, userId: true },
     }),
     db.organization.findUnique({
       where: { id: organizationId },
@@ -555,19 +368,30 @@ export const getOwnIdentity = async (
       select: { id: true, name: true, expiresAt: true },
     }),
   ]);
-  const [identity] = row ? await toViews(null, organizationId, [row]) : [];
-  if (!identity || !organization || !authKey) throw identityNotFound();
-  return { identity, organization, authKey };
+  const owner = row ? identityOwnerOf(row) : null;
+  if (!row || !owner || !organization || !key) {
+    throw new ServiceError("NOT_FOUND", "Identity not found.");
+  }
+  return {
+    identity: {
+      id: row.id,
+      kind: owner.kind,
+      name: row.name,
+      vaultId: owner.kind === "machine" ? owner.vaultId : null,
+    },
+    organization,
+    key,
+  };
 };
 
 // ── Writes ───────────────────────────────────────────────────────────────
 
 /**
- * Checks the caller may make an identity on this vault: it is in their
+ * Checks the caller may make a machine on this vault: it is in their
  * organization and they manage it. `NOT_FOUND` for another organization's
  * vault, `FORBIDDEN` for one of theirs they do not manage.
  */
-export const assertMayAddIdentity = async (
+export const assertMayAddMachine = async (
   caller: IdentityCaller,
   vaultId: string,
 ): Promise<void> => {
@@ -575,7 +399,7 @@ export const assertMayAddIdentity = async (
   await requireWorkspaceManagement(caller, vaultId);
 };
 
-export interface NewIdentityInput {
+export interface NewMachineInput {
   organizationId: string;
   vaultId: string;
   name: string;
@@ -589,17 +413,17 @@ export interface NewIdentityInput {
 export interface WrittenIdentity {
   id: string;
   name: string;
-  /** Set for a vault's identity, so its audit row carries the vault. */
+  /** Set for a machine, so its audit row carries the vault. */
   vaultId: string | null;
 }
 
 /**
- * Makes a vault's identity. The caller has checked `assertMayAddIdentity`.
- * A live identity of the same name on the vault is a 409.
+ * Makes a machine identity. The caller has checked `assertMayAddMachine`.
+ * A live machine of the same name on the vault is a 409.
  */
-export const createIdentityInTx = async (
+export const createMachineInTx = async (
   tx: Prisma.TransactionClient,
-  input: NewIdentityInput,
+  input: NewMachineInput,
 ): Promise<WrittenIdentity> => {
   try {
     return await tx.identity.create({
@@ -619,7 +443,7 @@ export const createIdentityInTx = async (
   }
 };
 
-export interface IdentityChange {
+export interface MachineChange {
   name?: string;
   /** null or empty: no description. */
   description?: string | null;
@@ -628,18 +452,18 @@ export interface IdentityChange {
 }
 
 /**
- * Changes a live identity's name, description or pause. The caller has
- * checked `changeableIdentity`. Its row is locked until the transaction
- * ends, so a change and a delete of one identity cannot cross. `NOT_FOUND`
+ * Changes a live machine's name, description or pause. The caller has
+ * checked `changeableMachine`. Its row is locked until the transaction
+ * ends, so a change and a delete of one machine cannot cross. `NOT_FOUND`
  * when it was deleted meanwhile. A pause keeps its first time: pausing a
- * paused identity changes nothing. `previousName` and `wasPaused` are what
+ * paused machine changes nothing. `previousName` and `wasPaused` are what
  * the locked row held, so two changes that cross each record the other.
  * A change that sets no field writes nothing and answers the locked row.
  */
-export const changeIdentityInTx = async (
+export const changeMachineInTx = async (
   tx: Prisma.TransactionClient,
-  identity: { id: string; organizationId: string },
-  change: IdentityChange,
+  machine: { id: string; organizationId: string },
+  change: MachineChange,
   now: Date,
 ): Promise<
   WrittenIdentity & {
@@ -648,11 +472,11 @@ export const changeIdentityInTx = async (
     wasPaused: boolean;
   }
 > => {
-  const { id, organizationId } = identity;
+  const { id, organizationId } = machine;
   const [held] = await tx.$queryRaw<
     { name: string; vault_id: string | null; disabled_at: Date | null }[]
-  >`SELECT name, vault_id, disabled_at FROM identities WHERE id = ${id} AND organization_id = ${organizationId} AND deleted_at IS NULL FOR UPDATE`;
-  if (!held) throw identityNotFound();
+  >`SELECT name, vault_id, disabled_at FROM identities WHERE id = ${id} AND organization_id = ${organizationId} AND vault_id IS NOT NULL AND deleted_at IS NULL FOR UPDATE`;
+  if (!held) throw machineNotFound();
   const wasPaused = held.disabled_at !== null;
   const disabledAt =
     change.paused === undefined
@@ -683,7 +507,7 @@ export const changeIdentityInTx = async (
       data,
       select: { id: true, name: true, vaultId: true, disabledAt: true },
     });
-    if (!row) throw identityNotFound();
+    if (!row) throw machineNotFound();
     return {
       id: row.id,
       name: row.name,
@@ -700,7 +524,7 @@ export const changeIdentityInTx = async (
 
 /** An identity that was deleted. */
 export interface DeletedIdentity extends WrittenIdentity {
-  /** Set for a computer: its person. */
+  /** Set for a device: its person. */
   userId: string | null;
 }
 
@@ -712,17 +536,21 @@ export interface DeletedIdentities extends EndedSessions {
 
 /**
  * Deletes every live identity of one organization that `where` selects:
- * the ONE write that deletes an identity. Its auth keys are revoked and
- * the sessions it started are ended in this transaction, each session with
- * its own audit row, so nothing an identity holds or started outlives it.
- * The row stays, marked deleted, so its sessions can still name it.
+ * the ONE write that deletes an identity, a machine or a device. Its keys
+ * are revoked and the sessions it started are ended in this transaction,
+ * each session with its own audit row, so nothing an identity holds or
+ * started outlives it. The row stays, marked deleted, so its sessions can
+ * still name it.
  */
-const deleteIdentitiesInTx = async (
+export const deleteIdentitiesInTx = async (
   tx: Prisma.TransactionClient,
   organizationId: string,
   where: Prisma.IdentityWhereInput,
   now: Date,
-  reason: Extract<SessionEndReason, "identity_deleted" | "member_removed">,
+  reason: Extract<
+    SessionEndReason,
+    "identity_deleted" | "member_removed" | "device_signed_out"
+  >,
 ): Promise<DeletedIdentities> => {
   const deleted = await tx.identity.updateManyAndReturn({
     where: { AND: [where, { organizationId, deletedAt: null }] },
@@ -747,34 +575,34 @@ const deleteIdentitiesInTx = async (
 };
 
 /**
- * Deletes one identity. The caller has checked `changeableIdentity`.
+ * Deletes one machine. The caller has checked `changeableMachine`.
  * `NOT_FOUND` when it was deleted meanwhile.
  */
-export const deleteIdentityInTx = async (
+export const deleteMachineInTx = async (
   tx: Prisma.TransactionClient,
-  identity: { id: string; organizationId: string },
+  machine: { id: string; organizationId: string },
   now: Date,
 ): Promise<DeletedIdentities & { identity: DeletedIdentity }> => {
   const result = await deleteIdentitiesInTx(
     tx,
-    identity.organizationId,
-    { id: identity.id },
+    machine.organizationId,
+    { id: machine.id, vaultId: { not: null } },
     now,
     "identity_deleted",
   );
   const [gone] = result.deleted;
-  if (!gone) throw identityNotFound();
+  if (!gone) throw machineNotFound();
   return { ...result, identity: gone };
 };
 
 /**
- * Removes a person's computers in one organization, and only computers:
- * the person left it. A deleted account comes here the same way, once for
- * each organization the person is removed from. Their auth keys are
- * revoked and their sessions ended in this transaction. The caller tells
- * the gateway after its commit.
+ * Removes a person's devices in one organization, and only devices: the
+ * person left it. A deleted account comes here the same way, once for each
+ * organization the person is removed from. Their device keys are revoked
+ * and their sessions ended in this transaction. The caller tells the
+ * gateway after its commit.
  */
-export const removeComputersInTx = async (
+export const removeDevicesInTx = async (
   tx: Prisma.TransactionClient,
   leaver: { organizationId: string; userId: string },
   now: Date,

@@ -9,7 +9,7 @@ import {
 const q = (s: string) => new URLSearchParams(s);
 
 /** Reads of a person in two organizations. The vault `v1` is in `o2`, and
- *  holds session `ag1`, service `sv1` and waiting request `rq1`. */
+ *  holds session `ag1`, service `sv1` and held call `rq1`. */
 const reads = (over: Partial<VaultLinkReads> = {}): VaultLinkReads => ({
   me: vi.fn(async () => ({
     organizationIds: ["o1", "o2"],
@@ -26,7 +26,6 @@ const reads = (over: Partial<VaultLinkReads> = {}): VaultLinkReads => ({
   service: vi.fn(async (id: string) =>
     id === "sv1" ? { id: "sv1", vaultId: "v1" } : null,
   ),
-  requestSession: vi.fn(async (id: string) => (id === "rq1" ? "ag1" : null)),
   ...over,
 });
 
@@ -63,11 +62,11 @@ describe("the short link's table", () => {
     });
   });
 
-  it("?session=<session id>: that session's page", async () => {
+  it("?session=<session id>: that session's panel over its vault's list", async () => {
     const with_ = reads();
     expect(await open("session=ag1", with_)).toEqual({
       kind: "go",
-      href: "/o/o2/v/v1/sessions/ag1",
+      href: "/o/o2/v/v1/sessions?open=ag1",
     });
     // Asked in the organization that answered for the vault.
     expect(with_.session).toHaveBeenCalledWith("ag1", "o2");
@@ -88,19 +87,10 @@ describe("the short link's table", () => {
       href: "/o/o2/v/v1/services/sv1?reconnect=1",
     });
   });
-
-  it("?request=<access request id>: that request, on its session's page", async () => {
-    const with_ = reads();
-    expect(await open("request=rq1", with_)).toEqual({
-      kind: "go",
-      href: "/o/o2/v/v1/sessions/ag1?request=rq1",
-    });
-    expect(with_.requestSession).toHaveBeenCalledWith("rq1", "v1", "o2");
-  });
 });
 
 describe("what the short link never tells", () => {
-  it.each(["session=nope", "service=nope", "reconnect=nope", "request=nope"])(
+  it.each(["session=nope", "service=nope", "reconnect=nope"])(
     "%s, an id the person cannot see: the Overview",
     async (query) => {
       expect(await open(query)).toEqual(OVERVIEW);
@@ -136,7 +126,6 @@ describe("what the short link never tells", () => {
       expect(await open(query, with_)).toEqual(OVERVIEW);
       expect(with_.session).not.toHaveBeenCalled();
       expect(with_.service).not.toHaveBeenCalled();
-      expect(with_.requestSession).not.toHaveBeenCalled();
     },
   );
 
@@ -240,7 +229,8 @@ describe("vaultLinkQuery", () => {
     ["session=ag1", "session=ag1"],
     ["service=sv1", "service=sv1"],
     ["reconnect=sv1", "reconnect=sv1"],
-    ["request=rq1&code=secret", "request=rq1"],
+    // A query no link prints any more is dropped as any other unknown one.
+    ["request=rq1&code=secret", ""],
     ["code=secret", ""],
   ])("%s is written back as %s", (from, to) => {
     expect(vaultLinkQuery(readVaultLink(q(from)))).toBe(to);

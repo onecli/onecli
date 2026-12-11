@@ -7,8 +7,8 @@ import {
 import { CREDENTIAL_PEPPER_SECRET, CREDENTIAL_PEPPER_SECRET_OLD } from "./env";
 
 /**
- * The three credential kinds: a person's managing key, an agent session's
- * token and an identity's auth key. One shape for all:
+ * The four credential kinds: a person's managing key, an agent session's
+ * token, a machine's auth key and a device's device key. One shape for all:
  *
  *   `<prefix><id>_<secret>`
  *
@@ -41,9 +41,10 @@ import { CREDENTIAL_PEPPER_SECRET, CREDENTIAL_PEPPER_SECRET_OLD } from "./env";
 export const CREDENTIAL_PREFIXES = {
   key: "oc_key_",
   agentSession: "oc_agent_",
-  // Sent to the API only. The gateway never checks one, so the vectors
-  // file it shares with this one has none.
+  // The next two are sent to the API only. The gateway never checks one,
+  // so the vectors file it shares with this one has none.
   authKey: "oc_auth_",
+  device: "oc_device_",
 } as const;
 
 export type CredentialKind = keyof typeof CREDENTIAL_PREFIXES;

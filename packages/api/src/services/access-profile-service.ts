@@ -1,4 +1,5 @@
 import type { Prisma } from "@onecli/db";
+import { nextVaultColor } from "../lib/vault-colors";
 import { getServiceLinkHooks } from "../providers/hooks/service-link-hooks";
 
 /**
@@ -51,7 +52,7 @@ const vaultWasMade = (
  */
 export type NewVaultData = Omit<
   Prisma.WorkspaceUncheckedCreateInput,
-  "organizationId" | "accessProfile"
+  "organizationId" | "accessProfile" | "color"
 >;
 
 /**
@@ -68,9 +69,17 @@ export const createVaultInTx = async (
   organizationId: string,
   data: NewVaultData,
 ) => {
+  // Its tile's colour: the one the organization's vaults use least. Two
+  // vaults made in the same instant may take the same one, which only
+  // costs a repeat.
+  const used = await tx.workspace.findMany({
+    where: { organizationId },
+    select: { color: true },
+  });
   const vault = await tx.workspace.create({
     data: {
       ...data,
+      color: nextVaultColor(used.map((row) => row.color)),
       organizationId,
       accessProfile: vaultAccessProfileCreate(organizationId),
     },

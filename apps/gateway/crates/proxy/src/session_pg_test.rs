@@ -1,6 +1,6 @@
 //! An agent session's `oc_agent_` token on the proxy, against REAL
 //! PostgreSQL: the lookup by token id, the hash compare, the expiry, the
-//! end, the starter (a person, a vault's identity, a person's computer),
+//! end, the starter (a person, a machine identity, a person's device),
 //! the vault's profile link, the pepper and its earlier
 //! values, the last-used write, and the rule that a token of one family is
 //! never compared with another family's rows.
@@ -479,7 +479,7 @@ async fn assert_not_found(
     );
 }
 
-/// A session a vault's identity started works while that identity is on.
+/// A session a machine identity started works while that identity is on.
 /// Paused is paused, and the same session works again when it is turned on.
 /// An identity that is deleted, of another organization or of another vault
 /// is no starter: its session is found by nothing.
@@ -510,7 +510,7 @@ async fn session_pg_of_a_vaults_identity_works_while_the_identity_is_on() {
     let found = engine.find_session(&tok).await.expect("the session");
     assert_eq!(
         found.starter,
-        db::Starter::VaultIdentity {
+        db::Starter::Machine {
             identity_id: identity_id.clone(),
             paused: false
         }
@@ -562,7 +562,7 @@ async fn session_pg_of_a_vaults_identity_works_while_the_identity_is_on() {
         &[&identity_id, &other_vault],
     )
     .await;
-    assert_not_found(&engine, &org_id, &id, &tok, "another vault's identity").await;
+    assert_not_found(&engine, &org_id, &id, &tok, "another vault's machine").await;
 
     // An identity of another organization, on a vault of its own there.
     let (other_org, foreign_vault) = (format!("{p}org-other"), format!("{p}v-foreign"));
@@ -587,15 +587,16 @@ async fn session_pg_of_a_vaults_identity_works_while_the_identity_is_on() {
     reset(&pool, p).await;
 }
 
-/// A session a person's computer started works while the computer is on
-/// and its person may use the vault now. The person is read from the
-/// identity on every lookup, never from the session.
+/// A session a person's device started works while the device is not
+/// paused and its person may use the vault now. The person is read from
+/// the identity on every lookup, never from the session. A device is
+/// paused only by data from before devices could no longer be paused.
 #[tokio::test]
-async fn session_pg_of_a_computer_works_while_it_is_on_and_its_person_may_use_the_vault() {
+async fn session_pg_of_a_device_works_while_it_is_on_and_its_person_may_use_the_vault() {
     let Some(pool) = test_pool().await else {
         return;
     };
-    let p = "gwse-cmp-";
+    let p = "gwse-dev-";
     reset(&pool, p).await;
     let (org_id, vault) = world(&pool, p).await;
     let engine = engine(&pool, PEPPER, "");
@@ -607,7 +608,7 @@ async fn session_pg_of_a_computer_works_while_it_is_on_and_its_person_may_use_th
                 format!("{p}i-{tag}"),
                 format!("{p}s-{tag}"),
             );
-            let (tok, _) = token(&format!("cmp{tag}"), SECRET);
+            let (tok, _) = token(&format!("dev{tag}"), SECRET);
             person(&pool, &owner, &org_id).await;
             identity(&pool, &identity_id, &org_id, IdentityOwner::Person(&owner)).await;
             session_started_by_identity(&pool, &id, &vault, &org_id, &identity_id, &tok, PEPPER)
@@ -620,29 +621,29 @@ async fn session_pg_of_a_computer_works_while_it_is_on_and_its_person_may_use_th
     let found = engine.find_session(&tok).await.expect("the session");
     assert_eq!(
         found.starter,
-        db::Starter::Computer {
+        db::Starter::Device {
             identity_id: identity_id.clone(),
             user_id: owner.clone(),
             paused: false
         }
     );
-    assert_live(&engine, &org_id, &id, &tok, "a computer that is on").await;
+    assert_live(&engine, &org_id, &id, &tok, "a device that is on").await;
 
-    // The computer itself is paused.
+    // The device itself is paused.
     exec(
         &pool,
         "UPDATE identities SET disabled_at = (now() AT TIME ZONE 'utc') WHERE id = $1",
         &[&identity_id],
     )
     .await;
-    assert_paused(&engine, &org_id, &id, &tok, "a paused computer").await;
+    assert_paused(&engine, &org_id, &id, &tok, "a paused device").await;
     exec(
         &pool,
         "UPDATE identities SET disabled_at = NULL WHERE id = $1",
         &[&identity_id],
     )
     .await;
-    assert_live(&engine, &org_id, &id, &tok, "the computer turned on again").await;
+    assert_live(&engine, &org_id, &id, &tok, "the device on again").await;
 
     // Its person is suspended, then active again.
     for (status, live) in [("suspended", false), ("active", true)] {
@@ -671,7 +672,7 @@ async fn session_pg_of_a_computer_works_while_it_is_on_and_its_person_may_use_th
     person(&pool, &owner, &org_id).await;
     assert_live(&engine, &org_id, &id, &tok, "its person back").await;
 
-    // A computer of another organization: the same person, a member there.
+    // A device of another organization: the same person, a member there.
     let other_org = format!("{p}org-other");
     org(&pool, &other_org).await;
     let (owner, identity_id, id, tok) = started("org").await;
@@ -682,14 +683,7 @@ async fn session_pg_of_a_computer_works_while_it_is_on_and_its_person_may_use_th
         &[&identity_id, &other_org],
     )
     .await;
-    assert_not_found(
-        &engine,
-        &org_id,
-        &id,
-        &tok,
-        "another organization's computer",
-    )
-    .await;
+    assert_not_found(&engine, &org_id, &id, &tok, "another organization's device").await;
 
     // Deleted: the row stays, and starts nothing.
     let (_, identity_id, id, tok) = started("del").await;
@@ -699,9 +693,9 @@ async fn session_pg_of_a_computer_works_while_it_is_on_and_its_person_may_use_th
         &[&identity_id],
     )
     .await;
-    assert_not_found(&engine, &org_id, &id, &tok, "a deleted computer").await;
+    assert_not_found(&engine, &org_id, &id, &tok, "a deleted device").await;
 
-    // Its person's account is gone, and the computer with it.
+    // Its person's account is gone, and the device with it.
     let (owner, _, id, tok) = started("acct").await;
     exec(
         &pool,
@@ -1061,6 +1055,8 @@ async fn session_pg_refuses_every_other_family() {
         ("key", format!("oc_key_famkeyaaaaaa_{SECRET}")),
         // The id of the live session inside an auth key's prefix.
         ("auth key", format!("oc_auth_famliveaaaaa_{SECRET}")),
+        // And inside a device key's.
+        ("device key", format!("oc_device_famliveaaaaa_{SECRET}")),
         ("poll", format!("oc_poll_famliveaaaaa_{SECRET}")),
         ("connect", format!("oc_connect_famliveaaaaa_{SECRET}")),
         ("oldkey", format!("oc_{hex}")),

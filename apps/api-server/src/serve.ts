@@ -59,7 +59,7 @@ export const serveApiServer = (): void => {
   // Hourly: delete agent session requests whose 15 minutes are over.
   startSessionRequestCleanup();
   // Daily: delete agent sessions that ended or ran out more than 30 days
-  // ago, and close access requests nobody answered in their 24 hours.
+  // ago.
   startAgentSessionRetention();
 
   // Must exceed a fronting load balancer's idle timeout (commonly 60–65s) or it

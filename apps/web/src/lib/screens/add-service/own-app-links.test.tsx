@@ -221,6 +221,7 @@ describe("Add service: the line under Connect", () => {
         destination={vaultDestination({
           id: "v1",
           name: "Engineering",
+          color: "navy",
         })}
         onBack={() => undefined}
         onConnected={() => undefined}

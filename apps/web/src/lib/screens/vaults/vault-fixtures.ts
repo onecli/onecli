@@ -9,6 +9,7 @@ export const aVault = (over: Partial<Vault> = {}): Vault => ({
   name: "Engineering",
   slug: "engineering",
   logoUrl: null,
+  color: "navy",
   sessionCount: 0,
   serviceCount: 0,
   lastUsedAt: null,

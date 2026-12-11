@@ -3,10 +3,6 @@ import { randomUUID } from "node:crypto";
 import { getCrypto } from "../providers";
 import { scopedOwner } from "../lib/ciphertext-owners";
 import { logger } from "../lib/logger";
-import {
-  deleteConnectionsAndExpireRequests,
-  type ClosedRequests,
-} from "./access-request-expiry";
 import { ServiceError } from "./errors";
 import type { OAuthConfigField } from "../apps/types";
 import {
@@ -68,7 +64,7 @@ const disconnectIfConnected = async (
   knownConfigId?: string,
   // True when this change turns an org vendor client ON (save, toggle-on).
   enabling = false,
-): Promise<number> => {
+) => {
   // Org-scope removal also drops the workspace connections this config minted:
   // their OAuth refresh tokens are bound to the client credentials being
   // removed, so refresh would fail against a different client. The provenance
@@ -86,28 +82,20 @@ const disconnectIfConnected = async (
 
   // A group key covers every member app: their connections were minted with
   // the shared client being replaced or removed.
-  // Each delete also closes the access requests that waited for one of
-  // the connections it takes (see `deleteConnectionsAndExpireRequests`).
-  // Answers how many requests all of them closed, for the audit row.
-  let closed = await deleteConnectionsAndExpireRequests(scope, {
-    ...scopeWhere(scope),
-    provider: providerFilter(key),
+  await db.appConnection.deleteMany({
+    where: { ...scopeWhere(scope), provider: providerFilter(key) },
   });
   if (orgConfigId) {
-    closed += await deleteConnectionsAndExpireRequests(scope, {
-      appConfigId: orgConfigId,
-      scope: "workspace",
+    await db.appConnection.deleteMany({
+      where: { appConfigId: orgConfigId, scope: "workspace" },
     });
   }
   if (enabling) {
     const ids = await platformMintedConnectionIds(scope, key);
     if (ids.length > 0) {
-      closed += await deleteConnectionsAndExpireRequests(scope, {
-        id: { in: ids },
-      });
+      await db.appConnection.deleteMany({ where: { id: { in: ids } } });
     }
   }
-  return closed;
 };
 
 /**
@@ -305,11 +293,6 @@ export const upsertAppConfig = async (
   provider: string,
   values: Record<string, string>,
   fieldDefinitions: OAuthConfigField[],
-  /**
-   * Told how many waiting access requests the save closed, for the audit
-   * row. Required: a caller that forgot it would audit 0.
-   */
-  closed: ClosedRequests,
 ) => {
   const key = configKeyFor(provider);
   const secretFields: Record<string, string> = {};
@@ -363,11 +346,8 @@ export const upsertAppConfig = async (
     }
   }
 
-  let closedHere = await disconnectIfConnected(scope, key, undefined, true);
-  if (isOAuthClientGroupId(key)) {
-    closedHere += await removeLegacyMemberRows(scope, key);
-  }
-  closed.count += closedHere;
+  await disconnectIfConnected(scope, key, undefined, true);
+  if (isOAuthClientGroupId(key)) await removeLegacyMemberRows(scope, key);
 
   return db.appConfig.upsert({
     where: appConfigKey(scope, key),
@@ -396,11 +376,7 @@ export const upsertAppConfig = async (
  * winning resolution (app-first) for that one app. Their connections were
  * already swept by `disconnectIfConnected`.
  */
-const removeLegacyMemberRows = async (
-  scope: TenantScope,
-  key: string,
-): Promise<number> => {
-  let closed = 0;
+const removeLegacyMemberRows = async (scope: TenantScope, key: string) => {
   const where = {
     ...scopeWhere(scope),
     provider: { in: providersForConfigKey(key) },
@@ -410,14 +386,15 @@ const removeLegacyMemberRows = async (
   // tokens are bound to the legacy client being removed.
   if (isOrgScope(scope)) {
     const legacy = await db.appConfig.findMany({ where, select: { id: true } });
-    if (legacy.length === 0) return 0;
-    closed = await deleteConnectionsAndExpireRequests(scope, {
-      appConfigId: { in: legacy.map((r) => r.id) },
-      scope: "workspace",
+    if (legacy.length === 0) return;
+    await db.appConnection.deleteMany({
+      where: {
+        appConfigId: { in: legacy.map((r) => r.id) },
+        scope: "workspace",
+      },
     });
   }
   await db.appConfig.deleteMany({ where });
-  return closed;
 };
 
 export const saveAppConfigWithoutDisconnect = async (
@@ -456,12 +433,7 @@ export const saveAppConfigWithoutDisconnect = async (
   });
 };
 
-export const deleteAppConfig = async (
-  scope: TenantScope,
-  provider: string,
-  /** Told how many waiting access requests the delete closed. Required, as in `upsertAppConfig`. */
-  closed: ClosedRequests,
-) => {
+export const deleteAppConfig = async (scope: TenantScope, provider: string) => {
   const key = await existingKeyFor(scope, provider);
   const config = await db.appConfig.findUnique({
     where: appConfigKey(scope, key),
@@ -474,8 +446,7 @@ export const deleteAppConfig = async (
 
   // Disconnect BEFORE deleting the row: onDelete SetNull would null the
   // provenance FKs first and blind the org-scope dependent sweep.
-  const closedHere = await disconnectIfConnected(scope, key, config.id);
-  closed.count += closedHere;
+  await disconnectIfConnected(scope, key, config.id);
 
   await db.appConfig.delete({
     where: appConfigKey(scope, key),
@@ -544,8 +515,6 @@ export const toggleAppConfigEnabled = async (
   scope: TenantScope,
   provider: string,
   enabled: boolean,
-  /** Told how many waiting access requests the change closed. Required, as in `upsertAppConfig`. */
-  closed: ClosedRequests,
 ) => {
   const key = await existingKeyFor(scope, provider);
   const config = await db.appConfig.findUnique({
@@ -557,13 +526,7 @@ export const toggleAppConfigEnabled = async (
     throw new ServiceError("NOT_FOUND", "App config not found");
   }
 
-  const closedHere = await disconnectIfConnected(
-    scope,
-    key,
-    config.id,
-    enabled,
-  );
-  closed.count += closedHere;
+  await disconnectIfConnected(scope, key, config.id, enabled);
 
   return db.appConfig.update({
     where: appConfigKey(scope, key),

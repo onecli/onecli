@@ -137,9 +137,9 @@ pub async fn session_with_token(
 /// Who an identity belongs to.
 #[derive(Debug, Clone, Copy)]
 pub enum IdentityOwner<'a> {
-    /// A vault's identity.
+    /// A machine identity, of this vault.
     Vault(&'a str),
-    /// A person's computer.
+    /// A person's device.
     Person(&'a str),
 }
 

@@ -1,4 +1,5 @@
 import { z } from "@hono/zod-openapi";
+import { VAULT_COLORS } from "../vault-colors";
 import type { OpenAPIHono } from "@hono/zod-openapi";
 import type { ApiEnv } from "../../types";
 import {
@@ -27,7 +28,6 @@ import {
 } from "../credentials";
 import { pageArgs, pageQuerySchema, pageSchema, toPage } from "./cursor";
 import { errorJson, errorResponse, idParams } from "./errors";
-import { keySchema } from "./keys";
 import { v2Route } from "./route";
 import { callerOf } from "./caller";
 
@@ -37,8 +37,9 @@ import { callerOf } from "./caller";
  * vault, with an end. The token is in the answer that starts the session
  * and in no other: no read returns it.
  *
- * An identity's auth key is taken on these seven routes too. It starts
- * sessions on the vaults it reaches and sees only the ones it started.
+ * An identity's key (a machine's auth key or a device key) is taken on
+ * these seven routes too. It starts sessions on the vaults it reaches and
+ * sees only the ones it started.
  */
 
 /** No vault is named in a header. */
@@ -115,10 +116,6 @@ export const SESSION_STATUSES = SHOWN_SESSION_STATUSES;
 export const sessionStartingKeySchema = z
   .object({
     id: z.string(),
-    login: z.boolean().openapi({
-      description: "true: the key was made by `onecli login`.",
-    }),
-    agentKind: keySchema.shape.agentKind,
     live: z.boolean().openapi({
       description:
         "true: the key still works, not revoked and not expired. Revoking it (DELETE /v2/keys/{id}) ends the sessions it started.",
@@ -131,13 +128,17 @@ export const sessionStartingIdentitySchema = z
   .object({
     id: z.string(),
     name: z.string(),
-    kind: z.enum(IDENTITY_KINDS),
+    kind: z.enum(IDENTITY_KINDS).openapi({
+      description:
+        "machine: a machine identity of the vault. device: a person's device, signed in by onecli login.",
+    }),
     paused: z.boolean().openapi({
       description:
-        "true: a person paused the identity, so this session is paused until it is turned on.",
+        "true: the identity is paused, so this session is paused until it is turned on.",
     }),
     deleted: z.boolean().openapi({
-      description: "true: the identity was deleted, and this session ended.",
+      description:
+        "true: the identity was deleted (a machine) or signed out (a device), and this session ended.",
     }),
   })
   .openapi("AgentSessionStartingIdentity");
@@ -146,11 +147,11 @@ export const sessionStartedBySchema = z
   .object({
     via: z.enum(SESSION_VIAS).openapi({
       description:
-        "dashboard: a person in the dashboard. key: an API key. request: a person approved the agent's own request. identity: an identity's auth key (onecli run on a signed-in computer, or a vault's identity).",
+        "dashboard: a person in the dashboard. key: an API key. request: a person approved the agent's own request. identity: a machine identity's auth key, or a device key (onecli run on a signed-in device).",
     }),
     person: z.string().nullable().openapi({
       description:
-        "The member's name, else their email: who started it, or who approved its request. For a computer: its person. null: a vault's identity started it, or that account is gone and the session works no more.",
+        "The member's name, else their email: who started it, or who approved its request. For a device: its person. null: a machine identity started it, or that account is gone and the session works no more.",
     }),
     keyName: z.string().nullable().openapi({
       description: "The API key's name, for key. null otherwise.",
@@ -197,6 +198,11 @@ const summaryShape = {
       logoUrl: z.string().nullable().openapi({
         description:
           "The URL of the vault's image, as the vault's own answer gives it. null: it has none.",
+      }),
+      color: z.enum(VAULT_COLORS).openapi({
+        description:
+          "The colour of the vault's default tile, as the vault's own answer gives it.",
+        example: "navy",
       }),
     })
     .openapi({
@@ -332,7 +338,7 @@ export const startAgentSessionBodySchema = z
       .optional()
       .openapi({
         description:
-          "The vault the session is on, by id. One you can use. Send this or vaultName. Only a vault's identity may leave both out: the session is then on its own vault.",
+          "The vault the session is on, by id. One you can use. Send this or vaultName. Only a machine may leave both out: the session is then on its own vault.",
       }),
     vaultName: z.string().trim().min(1).max(255).optional().openapi({
       description:
@@ -357,7 +363,7 @@ export const startAgentSessionBodySchema = z
   })
   .strict()
   .superRefine((body, ctx) => {
-    // Neither is for a vault's identity only, which the start checks: the
+    // Neither is for a machine only, which the start checks: the
     // body cannot know who sends it.
     if (body.vaultId !== undefined && body.vaultName !== undefined) {
       ctx.addIssue({
@@ -370,7 +376,7 @@ export const startAgentSessionBodySchema = z
   })
   .openapi("StartAgentSession", {
     description:
-      "Send exactly one of vaultId and vaultName (a vault's identity may send neither). Send at most one of expiresIn, expiresAt and noExpiry. None: the session runs for 1 hour.",
+      "Send exactly one of vaultId and vaultName (a machine may send neither). Send at most one of expiresIn, expiresAt and noExpiry. None: the session runs for 1 hour.",
   });
 
 export const changeAgentSessionBodySchema = z
@@ -476,7 +482,7 @@ export const startAgentSessionRoute = v2Route({
   idempotency: "refuse",
   summary: "Start an agent session",
   description:
-    "Starts a session on one vault you can use, for the services you choose, and returns its token once. With an API key the session never ends after the key does: its end is moved in to the key's, and expiresAt in the answer says when. With an identity's auth key the session is not tied to the key: the key's end or revoke does not end it. A vault's identity may leave out the vault, and a vault it names must be its own.",
+    "Starts a session on one vault you can use, for the services you choose, and returns its token once. With an API key the session never ends after the key does: its end is moved in to the key's, and expiresAt in the answer says when. With a machine's auth key or a device key the session belongs to the machine or the device, not to the key: the key running out or being revoked does not end it. Deleting the machine or signing the device out does. A machine may leave out the vault, and a vault it names must be its own.",
   request: {
     body: {
       required: true,

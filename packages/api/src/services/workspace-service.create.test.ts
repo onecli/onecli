@@ -10,6 +10,9 @@ const state = vi.hoisted(() => ({
 vi.mock("@onecli/db", () => {
   const client = {
     workspace: {
+      // The organization's vaults, read for the new one's colour: two
+      // there already, so the third colour is next.
+      findMany: async () => [{ color: "navy" }, { color: "steel" }],
       create: async (args: { data?: Record<string, unknown> }) => {
         state.createArgs = args;
         return { id: "p1", name: "My Workspace", slug: "my-workspace-abc123" };
@@ -35,6 +38,8 @@ describe("createWorkspace", () => {
     await createWorkspace("u1", "u1@acme.com", "My Workspace", "org-1");
     const data = state.createArgs?.data ?? {};
     expect(data.createdByUserId).toBe("u1");
+    // The colour its organization's vaults use least.
+    expect(data.color).toBe("plum");
     expect(data.accessBindings).toEqual({
       create: { userId: "u1", role: "owner" },
     });

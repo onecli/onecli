@@ -238,34 +238,6 @@ export const resolveSessionServices = async (
 };
 
 /**
- * The services of one app (or one model provider) the vault has
- * now: its keys of that type and its connections of that provider, read
- * through the vault's fence in one read of each table.
- */
-export const vaultServicesOfApp = async (
-  client: ServiceLinkClient,
-  organizationId: string,
-  vaultId: string,
-  app: string,
-): Promise<Pick<SessionServices, "secretIds" | "connectionIds">> => {
-  const fence = await vaultFence(client, organizationId, vaultId);
-  const [secrets, connections] = await Promise.all([
-    client.secret.findMany({
-      where: { AND: [fence.secret, { type: app, deletedAt: null }] },
-      select: { id: true },
-    }),
-    client.appConnection.findMany({
-      where: { AND: [fence.connection, { provider: app, deletedAt: null }] },
-      select: { id: true },
-    }),
-  ]);
-  return {
-    secretIds: secrets.map((row) => row.id),
-    connectionIds: connections.map((row) => row.id),
-  };
-};
-
-/**
  * The vault's sources a session is given: each id must be one of them, and
  * one a session can list. A source that is read through keys only is
  * refused, `UNPROCESSABLE`: the row would do nothing.

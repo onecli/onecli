@@ -18,8 +18,9 @@ import {
 } from "../../services/identity-auth";
 import {
   AUTH_KEY_TRIES_MESSAGE,
-  checkAuthKey,
+  checkIdentityKey,
 } from "../../services/auth-key-check";
+import type { IdentityKeyCheck } from "../../services/auth-key-check";
 import { clientAddress } from "../client-address";
 import { parseCredential } from "../credentials";
 import { recordRequestOrg } from "../request-log";
@@ -57,21 +58,21 @@ import { z } from "@hono/zod-openapi";
  *
  * `agentSession`: an agent session's own token and nothing else.
  *
- * `agentSessionOrUser`: an agent session's own token, or a person (as
- * `user`). Only reading one access request uses it: the session that asked
- * reads its own, and a person reads those of the vaults they can use.
+ * `identity`: an identity's key and nothing else: a machine identity's
+ * auth key, or a device key with the device acting as itself.
  *
- * `identity`: an identity's auth key and nothing else.
+ * `device`: a device key and nothing else, the device acting as itself.
  *
- * `userOrIdentity`: a person (as `user`), or an identity's auth key. The
- * whole list of what an identity may call is the routes in these two
- * modes: every other route answers an auth key with 403.
+ * `userOrIdentity`: a person (as `user`, a device key that may `manage`
+ * included), or an identity's key. The whole list of what an identity may
+ * call is the routes in these three modes: every other route answers a
+ * machine's auth key with 403, and takes a device key as its person.
  */
 const V2_AUTH_MODES = [
   "user",
   "agentSession",
-  "agentSessionOrUser",
   "identity",
+  "device",
   "userOrIdentity",
   "person",
   "none",
@@ -86,7 +87,7 @@ export const SECURITY_SCHEMES = {
     type: "http",
     scheme: "bearer",
     description:
-      "A managing key (oc_key_...), an older API key (oc_...), or a signed-in session.",
+      "A managing key (oc_key_...), an older API key (oc_...), a device key (oc_device_...) acting as its person, or a signed-in session.",
   },
   agentSessionBearer: {
     type: "http",
@@ -98,7 +99,13 @@ export const SECURITY_SCHEMES = {
     type: "http",
     scheme: "bearer",
     description:
-      "An identity's auth key (oc_auth_...). It starts agent sessions on the vaults its identity reaches, changes and ends the ones it started, and nothing else.",
+      "A machine identity's auth key (oc_auth_...), or a device key (oc_device_...) acting as its device. It starts agent sessions on the vaults its identity reaches, changes and ends the ones it started, and nothing else.",
+  },
+  deviceBearer: {
+    type: "http",
+    scheme: "bearer",
+    description:
+      "A device key (oc_device_...), the key onecli login keeps on a person's device, acting as its device.",
   },
   personSession: {
     type: "http",
@@ -111,8 +118,8 @@ export const SECURITY_SCHEMES = {
 const SECURITY_FOR: Record<V2Auth, RouteConfig["security"]> = {
   user: [{ userBearer: [] }],
   agentSession: [{ agentSessionBearer: [] }],
-  agentSessionOrUser: [{ agentSessionBearer: [] }, { userBearer: [] }],
   identity: [{ identityBearer: [] }],
+  device: [{ deviceBearer: [] }],
   userOrIdentity: [{ userBearer: [] }, { identityBearer: [] }],
   person: [{ personSession: [] }],
   none: [],
@@ -120,13 +127,16 @@ const SECURITY_FOR: Record<V2Auth, RouteConfig["security"]> = {
 
 /** A credential a route takes, as `x-onecli-access` names it. */
 export type V2Credential =
+  /** A person's managing key, or an older API key. */
   | "key"
+  /** A device key, made by `onecli login`. */
+  | "deviceKey"
   /** A signed-in person. Never a bare "session": that word is the agent's. */
   | "personSession"
   /** An agent session's own token. */
   | "agentSession"
-  /** An identity's auth key. */
-  | "identity";
+  /** A machine identity's auth key. */
+  | "authKey";
 
 /**
  * Who may call one route, written into the OpenAPI file as the operation's
@@ -161,15 +171,15 @@ const accessFor = (
   if (mode === "agentSession") {
     return { credentials: ["agentSession"] };
   }
-  if (mode === "identity") return { credentials: ["identity"] };
+  if (mode === "identity") return { credentials: ["authKey", "deviceKey"] };
+  if (mode === "device") return { credentials: ["deviceKey"] };
   if (mode === "person") return { credentials: ["personSession"] };
   const keys = options?.keys !== false;
   return {
     credentials: [
-      ...(mode === "agentSessionOrUser" ? ["agentSession" as const] : []),
-      ...(keys ? ["key" as const] : []),
+      ...(keys ? (["key", "deviceKey"] as const) : []),
       "personSession",
-      ...(mode === "userOrIdentity" ? ["identity" as const] : []),
+      ...(mode === "userOrIdentity" ? ["authKey" as const] : []),
     ],
     // A session that names no organization is answered as the person
     // alone, with no standing asked (`requireOrganization: false`).
@@ -294,47 +304,54 @@ const v2AgentSessionAuth = createMiddleware<ApiEnv>(async (c, next) => {
 });
 
 /**
- * An agent session's token, or a person. A bearer shaped like a session's
- * token is checked as one and never as anything else: one that does not
- * check out is 401 and never falls through to a signed-in session. Every
- * other caller takes the `user` path. The handler reads `agentSession`
- * when the session called, else `auth`.
- */
-const v2AgentSessionOrUserAuth = (
-  options?: AuthOptions,
-): MiddlewareHandler<ApiEnv> => {
-  const user = v2UserAuth(options);
-  return createMiddleware<ApiEnv>(async (c, next) => {
-    const token = apiKeyBearer(c.req.raw);
-    if (!token || parseCredential(token)?.kind !== "agentSession") {
-      return user(c, next);
-    }
-    return v2AgentSessionAuth(c, next);
-  });
-};
-
-/**
- * An identity's auth key (`oc_auth_...`) and nothing else. Anything that
- * does not check out is 401, with the same words whatever the reason: no
- * bearer, another kind of credential, an unknown id, a wrong secret, a key
- * that was revoked or ran out, a deleted identity, a computer whose person
- * left. A key that is right but whose identity is paused is told so, since
- * only its holder can ask. No other path is tried: a route marked
- * `identity` is never open to a person.
+ * An identity's key and nothing else: a machine's auth key (`oc_auth_...`)
+ * or a device's device key (`oc_device_...`), the device acting as itself.
+ * Anything that does not check out is 401, with the same words whatever the
+ * reason: no bearer, another kind of credential, an unknown id, a wrong
+ * secret, a key that was revoked or ran out, a deleted identity, a device
+ * whose person left. A key that is right but whose identity is paused is
+ * told so, since only its holder can ask. No other path is tried: a route
+ * marked `identity` is never open to a person.
  *
  * A live agent session's token is 403, as on every route that is not a
  * session's own: the token is good, it is just not an identity's, and a
  * 401 would tell an agent its token is not one.
  *
  * Where the build counts failed tries, an address that failed too often is
- * refused before the key is looked up (`checkAuthKey`, the same door the
- * routes for a person send an auth key through).
+ * refused before the key is looked up (`checkIdentityKey`, the same door
+ * the routes for a person send an identity's key through).
  */
 const v2IdentityAuth = createMiddleware<ApiEnv>(async (c, next) => {
   const token = apiKeyBearer(c.req.raw);
   const standing = token
-    ? await checkAuthKey(token, () => clientAddress(c))
+    ? await checkIdentityKey(token, () => clientAddress(c))
     : null;
+  return identityFrom(c, next, token, standing);
+});
+
+/**
+ * A device key and nothing else, the device acting as itself: as
+ * `v2IdentityAuth`, and a machine's auth key that checks out is 403. A
+ * route in this mode acts on the calling device, and a machine is none.
+ */
+const v2DeviceAuth = createMiddleware<ApiEnv>(async (c, next) => {
+  const token = apiKeyBearer(c.req.raw);
+  const standing = token
+    ? await checkIdentityKey(token, () => clientAddress(c))
+    : null;
+  if (standing?.is === "works" && standing.principal.kind !== "device") {
+    return errorResponse(c, "forbidden", "This call is for a device.");
+  }
+  return identityFrom(c, next, token, standing);
+});
+
+/** The answer of an identity route to a checked bearer, or its handler. */
+const identityFrom = async (
+  c: Context<ApiEnv>,
+  next: () => Promise<void>,
+  token: string | null,
+  standing: IdentityKeyCheck | null,
+) => {
   if (!standing) {
     if (
       token &&
@@ -362,13 +379,16 @@ const v2IdentityAuth = createMiddleware<ApiEnv>(async (c, next) => {
   c.set("identity", principal);
   recordRequestOrg(c.req.raw, principal.organizationId);
   return next();
-});
+};
 
 /**
- * A person, or an identity's auth key. A bearer shaped like an auth key is
+ * A person, or an identity. A bearer shaped like a machine's auth key is
  * checked as one and never as anything else: one that does not check out
- * is 401 and never falls through to a signed-in session. Every other
- * caller takes the `user` path. The handler reads `identity` when an
+ * is 401 and never falls through to a signed-in session. A device key that
+ * may `manage` takes the person's path, as its person (a session it starts
+ * is still the device's: the auth context names the device). A device key
+ * that only starts sessions takes the identity's path, as its device. Every
+ * other caller takes the `user` path. The handler reads `identity` when an
  * identity called, else `auth`.
  */
 const v2UserOrIdentityAuth = (
@@ -377,10 +397,20 @@ const v2UserOrIdentityAuth = (
   const user = v2UserAuth(options);
   return createMiddleware<ApiEnv>(async (c, next) => {
     const token = apiKeyBearer(c.req.raw);
-    if (!token || parseCredential(token)?.kind !== "authKey") {
+    const kind = token ? parseCredential(token)?.kind : undefined;
+    if (!token || (kind !== "authKey" && kind !== "device")) {
       return user(c, next);
     }
-    return v2IdentityAuth(c, next);
+    const standing = await checkIdentityKey(token, () => clientAddress(c));
+    if (
+      standing?.is === "works" &&
+      standing.principal.kind === "device" &&
+      standing.principal.permissions.includes("manage")
+    ) {
+      c.set("checkedIdentityKey", { token, check: standing });
+      return user(c, next);
+    }
+    return identityFrom(c, next, token, standing);
   });
 };
 
@@ -415,10 +445,8 @@ const middlewareFor = (
   // on each call and refuses a person with no standing in the organization.
   if (mode === "user") return [v2UserAuth({ ...options, role })];
   if (mode === "agentSession") return [v2AgentSessionAuth];
-  if (mode === "agentSessionOrUser") {
-    return [v2AgentSessionOrUserAuth({ ...options, role })];
-  }
   if (mode === "identity") return [v2IdentityAuth];
+  if (mode === "device") return [v2DeviceAuth];
   if (mode === "userOrIdentity") {
     return [v2UserOrIdentityAuth({ ...options, role })];
   }
@@ -446,7 +474,7 @@ const sharedErrors = (mode: V2Auth): SharedErrors => ({
     ? {}
     : {
         401: errorJson(
-          mode === "agentSession" || mode === "agentSessionOrUser"
+          mode === "agentSession"
             ? "Not signed in. An agent session's own token that is right but does not work is told why: session_over when the session ended or ran out (start a new one), session_paused when what started it cannot use its vault now (it works again by itself when it can: do not start a new one)."
             : "Not signed in.",
         ),
@@ -458,12 +486,14 @@ const sharedErrors = (mode: V2Auth): SharedErrors => ({
           ? {}
           : {
               403: errorJson(
-                mode === "identity" || mode === "userOrIdentity"
-                  ? "Not allowed. An auth key that is right but whose identity is paused is told so: the first detail's issue is identity_paused."
+                mode === "identity" ||
+                  mode === "device" ||
+                  mode === "userOrIdentity"
+                  ? "Not allowed. A key that is right but whose identity is paused is told so: the first detail's issue is identity_paused."
                   : "Not allowed.",
               ),
               429: errorJson(
-                "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this.",
+                "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this.",
               ),
             }),
       }),
@@ -554,7 +584,7 @@ export const v2Route = <P extends string, R extends V2RouteInput<P>>(
   // Nothing of an organization's person applies to a call that has none.
   if (
     authOptions !== undefined &&
-    (authMode === "person" || authMode === "identity")
+    (authMode === "person" || authMode === "identity" || authMode === "device")
   ) {
     throw new Error(
       `v2Route ${config.method.toUpperCase()} ${config.path}: authOptions needs auth "user"`,

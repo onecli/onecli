@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import { Activity, type LucideIcon } from "lucide-react";
+import { ChartColumn, type LucideIcon } from "lucide-react";
 import { navIconLoop } from "./nav-icon-loops";
 import {
   HOVER_INTENT_MS,
@@ -81,16 +81,16 @@ const loopsStarted = (icon: LucideIcon) =>
 
 describe("a row's icon loop", () => {
   it("plays once the pointer rests on the row for the hover intent", () => {
-    render(<Row icon={Activity} />);
+    render(<Row icon={ChartColumn} />);
     fireEvent.mouseEnter(row());
     act(() => vi.advanceTimersByTime(HOVER_INTENT_MS - 1));
     expect(started).toHaveLength(0);
     act(() => vi.advanceTimersByTime(1));
-    expect(loopsStarted(Activity)).toBe(1);
+    expect(loopsStarted(ChartColumn)).toBe(1);
   });
 
   it("plays nothing for a pointer that only passes over", () => {
-    render(<Row icon={Activity} />);
+    render(<Row icon={ChartColumn} />);
     fireEvent.mouseEnter(row());
     act(() => vi.advanceTimersByTime(HOVER_INTENT_MS / 2));
     fireEvent.mouseLeave(row());
@@ -99,7 +99,7 @@ describe("a row's icon loop", () => {
   });
 
   it("finishes a started loop after the pointer leaves", () => {
-    render(<Row icon={Activity} />);
+    render(<Row icon={ChartColumn} />);
     fireEvent.mouseEnter(row());
     act(() => vi.advanceTimersByTime(HOVER_INTENT_MS));
     fireEvent.mouseLeave(row());
@@ -111,8 +111,8 @@ describe("a row's icon loop", () => {
   });
 
   it("does not restart mid-loop, and replays once nearly through", () => {
-    render(<Row icon={Activity} />);
-    const { duration } = navIconLoop(Activity) ?? { duration: 0 };
+    render(<Row icon={ChartColumn} />);
+    const { duration } = navIconLoop(ChartColumn) ?? { duration: 0 };
     fireEvent.mouseEnter(row());
     act(() => vi.advanceTimersByTime(HOVER_INTENT_MS));
     fireEvent.mouseLeave(row());
@@ -121,37 +121,37 @@ describe("a row's icon loop", () => {
     for (const a of started) a.currentTime = duration / 2;
     fireEvent.mouseEnter(row());
     act(() => vi.advanceTimersByTime(HOVER_INTENT_MS * 2));
-    expect(loopsStarted(Activity)).toBe(1);
+    expect(loopsStarted(ChartColumn)).toBe(1);
     fireEvent.mouseLeave(row());
 
     // Nearly through: the next hover plays it again, from the start.
     for (const a of started) a.currentTime = duration * REPLAY_FROM;
     fireEvent.mouseEnter(row());
     act(() => vi.advanceTimersByTime(HOVER_INTENT_MS));
-    expect(loopsStarted(Activity)).toBe(2);
+    expect(loopsStarted(ChartColumn)).toBe(2);
   });
 
   it("plays again once the loop has finished", () => {
-    render(<Row icon={Activity} />);
+    render(<Row icon={ChartColumn} />);
     fireEvent.mouseEnter(row());
     act(() => vi.advanceTimersByTime(HOVER_INTENT_MS));
     fireEvent.mouseLeave(row());
     for (const a of started) a.finish();
     fireEvent.mouseEnter(row());
     act(() => vi.advanceTimersByTime(HOVER_INTENT_MS));
-    expect(loopsStarted(Activity)).toBe(2);
+    expect(loopsStarted(ChartColumn)).toBe(2);
   });
 
   it("plays nothing when reduced motion is asked for", () => {
     reduceMotion = true;
-    render(<Row icon={Activity} />);
+    render(<Row icon={ChartColumn} />);
     fireEvent.mouseEnter(row());
     act(() => vi.advanceTimersByTime(HOVER_INTENT_MS * 4));
     expect(started).toHaveLength(0);
   });
 
   it("stops a loop in flight when the row goes away", () => {
-    const { unmount } = render(<Row icon={Activity} />);
+    const { unmount } = render(<Row icon={ChartColumn} />);
     fireEvent.mouseEnter(row());
     act(() => vi.advanceTimersByTime(HOVER_INTENT_MS));
     unmount();

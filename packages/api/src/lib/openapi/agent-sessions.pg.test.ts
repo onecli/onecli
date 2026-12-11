@@ -894,10 +894,8 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
       // decision, so it is added here by hand.
       expect(own.sort()).toEqual([
         "DELETE /v2/agent-sessions/me",
-        "GET /v2/access-requests/{id}",
         "GET /v2/agent-sessions/me",
         "GET /v2/agent-sessions/me/services",
-        "POST /v2/access-requests",
         "POST /v2/agent-sessions/me/check",
       ]);
       // The walk is not empty by accident.
@@ -1097,7 +1095,6 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
     const VAULT_2 = `${P}vault-2`;
     /** A service of the second vault of ORG. */
     const VAULT_2_KEY = `${P}vault-2-key`;
-    const DAY = 24 * 60 * 60 * 1000;
 
     interface Read {
       status: number;
@@ -1123,12 +1120,12 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
     const idsOf = (read: Read) =>
       (read.json.data as { id: string }[]).map((row) => row.id);
 
-    /** A vault's identity and one auth key, made through the API. */
+    /** A machine of a vault and one auth key, made through the API. */
     const vaultIdentity = async (name = "ci-runner", vaultId = VAULT) => {
       const made = await call(
         personHeaders(),
         "POST",
-        `/vaults/${vaultId}/identities`,
+        `/vaults/${vaultId}/machines`,
         { name },
       );
       expect(made.status).toBe(201);
@@ -1136,7 +1133,7 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
       const key = await call(
         personHeaders(),
         "POST",
-        `/identities/${id}/auth-keys`,
+        `/machines/${id}/auth-keys`,
         { name: "first" },
       );
       expect(key.status).toBe(201);
@@ -1147,29 +1144,30 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
       };
     };
 
-    /** A computer of USER, as the sign-in makes one. */
-    const computer = async (name = "laptop") => {
-      const { createAuthKeyInTx } =
-        await import("../../services/auth-key-service.js");
-      const identity = await db.identity.create({
-        data: {
-          organizationId: ORG,
-          userId: USER,
-          name,
-          createdByUserId: USER,
-        },
-        select: { id: true, organizationId: true },
-      });
-      const { key, token } = await db.$transaction((tx) =>
-        createAuthKeyInTx(tx, {
-          identity,
-          name: "onecli login",
-          expiresAt: new Date(Date.now() + 90 * DAY),
-          createdByUserId: USER,
-          createdByKeyId: null,
-        }),
+    /** A device of USER and its device key, as `onecli login` signs one
+     *  in: `manage` unless `useOnly`. */
+    const device = async (name = "laptop", useOnly = false) => {
+      const { signInDeviceInTx } =
+        await import("../../services/device-service.js");
+      const signedIn = await db.$transaction((tx) =>
+        signInDeviceInTx(
+          tx,
+          {
+            organizationId: ORG,
+            userId: USER,
+            deviceId: null,
+            deviceName: name,
+            agentKind: null,
+            useOnly,
+          },
+          new Date(),
+        ),
       );
-      return { id: identity.id, authKeyId: key.id, token };
+      return {
+        id: signedIn.device.id,
+        authKeyId: signedIn.key.id,
+        token: signedIn.token,
+      };
     };
 
     const secondVault = async () => {
@@ -1225,7 +1223,7 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
           identity: {
             id: identity.id,
             name: "ci-runner",
-            kind: "vault",
+            kind: "machine",
             paused: false,
             deleted: false,
           },
@@ -1347,7 +1345,7 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
       const second = await call(
         personHeaders(),
         "POST",
-        `/identities/${identity.id}/auth-keys`,
+        `/machines/${identity.id}/auth-keys`,
         { name: "second" },
       );
       expect(second.status).toBe(201);
@@ -1377,11 +1375,11 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
         body: {},
       },
       {
-        who: "a computer",
+        who: "a use-only device",
         starters: async () => ({
-          me: await computer(),
-          // Another computer of the same person.
-          other: await computer("desktop"),
+          me: await device("laptop", true),
+          // Another device of the same person.
+          other: await device("desktop", true),
         }),
         body: { vaultId: VAULT },
       },
@@ -1452,8 +1450,8 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
       },
     );
 
-    it("a computer must name a vault, reaches what its person can use, and its session names its person", async () => {
-      const laptop = await computer();
+    it("a device must name a vault, reaches what its person can use, and its session is the device's", async () => {
+      const laptop = await device();
       const neither = await call(
         bearer(laptop.token),
         "POST",
@@ -1488,11 +1486,38 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
         identity: {
           id: laptop.id,
           name: "laptop",
-          kind: "computer",
+          kind: "device",
           paused: false,
           deleted: false,
         },
       });
+      // The row says the device started it, through its device key.
+      expect(
+        await db.agentSession.findUniqueOrThrow({
+          where: { id: String(res.json.id) },
+          select: {
+            startedVia: true,
+            startedByIdentityId: true,
+            startedByAuthKeyId: true,
+          },
+        }),
+      ).toEqual({
+        startedVia: "identity",
+        startedByIdentityId: laptop.id,
+        startedByAuthKeyId: laptop.authKeyId,
+      });
+      const [audit] = await db.auditLog.findMany({
+        where: {
+          organizationId: ORG,
+          resource: "agent-session",
+          action: "create",
+        },
+      });
+      expect(audit?.metadata).toMatchObject({
+        sessionId: res.json.id,
+        viaDeviceKeyId: laptop.authKeyId,
+      });
+      expect(JSON.stringify(audit)).not.toContain(laptop.token);
       // Another organization's vault is not found.
       const far = await call(bearer(laptop.token), "POST", "/agent-sessions", {
         vaultId: OTHER_VAULT,
@@ -1610,7 +1635,7 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
           await call(
             personHeaders(),
             "DELETE",
-            `/identities/${identity.id}/auth-keys/${identity.authKeyId}`,
+            `/machines/${identity.id}/auth-keys/${identity.authKeyId}`,
           )
         ).status,
       ).toBe(204);
@@ -1641,7 +1666,7 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
       };
       const path = `/agent-sessions/${res.json.id}`;
 
-      await call(personHeaders(), "PATCH", `/identities/${identity.id}`, {
+      await call(personHeaders(), "PATCH", `/machines/${identity.id}`, {
         paused: true,
       });
       expect(await codeOf(token)).toBe("session_paused");
@@ -1664,13 +1689,13 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
         ].sort(),
       );
 
-      await call(personHeaders(), "PATCH", `/identities/${identity.id}`, {
+      await call(personHeaders(), "PATCH", `/machines/${identity.id}`, {
         paused: false,
       });
       expect(await codeOf(token)).toBe("works");
 
       expect(
-        (await call(personHeaders(), "DELETE", `/identities/${identity.id}`))
+        (await call(personHeaders(), "DELETE", `/machines/${identity.id}`))
           .status,
       ).toBe(204);
       expect(await codeOf(token)).toBe("session_over");
@@ -1685,8 +1710,20 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
       expect(await codeOf(byPerson.token)).toBe("works");
     });
 
-    it("a computer's session follows its person: paused while they cannot use the vault", async () => {
-      const laptop = await computer();
+    it("a device key that may manage sees and ends its person's sessions too, as its person", async () => {
+      const laptop = await device();
+      const byPerson = await started({ name: "by-person" });
+      const headers = bearer(laptop.token);
+      expect(idsOf(await call(headers, "GET", "/agent-sessions"))).toEqual([
+        byPerson.session.id,
+      ]);
+      const path = `/agent-sessions/${byPerson.session.id}`;
+      expect((await call(headers, "GET", path)).status).toBe(200);
+      expect((await call(headers, "DELETE", path)).status).toBe(204);
+    });
+
+    it("a device's session follows its person: paused while they cannot use the vault", async () => {
+      const laptop = await device();
       const res = await call(bearer(laptop.token), "POST", "/agent-sessions", {
         vaultId: VAULT,
         services: [KEY_A],
@@ -1701,7 +1738,7 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
       expect(
         ((await stopped.json()) as { error: { code: string } }).error.code,
       ).toBe("session_paused");
-      // Its auth key is refused like a wrong one meanwhile.
+      // Its device key is refused like a wrong one meanwhile.
       expect(
         (await call(bearer(laptop.token), "GET", "/agent-sessions")).status,
       ).toBe(401);
@@ -1768,7 +1805,7 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
     it("reads the vaults it reaches, with their services and sources, and is shown no people", async () => {
       await secondVault();
       const identity = await vaultIdentity();
-      const laptop = await computer();
+      const laptop = await device("laptop", true);
       const headers = bearer(identity.token);
 
       const list = await call(headers, "GET", "/vaults");
@@ -1816,7 +1853,8 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
         expect([method, path, res.status]).toEqual([method, path, 403]);
       }
 
-      // A computer reaches every vault its person can use.
+      // A use-only device reaches every vault its person can use, and is
+      // shown no people either.
       const reached = await call(bearer(laptop.token), "GET", "/vaults");
       expect(idsOf(reached).sort()).toEqual([VAULT, VAULT_2].sort());
       expect(
@@ -1847,7 +1885,7 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
               body: JSON.stringify({ services: [KEY_A], name: "crossing" }),
             }),
           async () =>
-            app.request(`/v2/identities/${identity.id}`, {
+            app.request(`/v2/machines/${identity.id}`, {
               method: "DELETE",
               headers: personHeaders(),
             }),

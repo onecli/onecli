@@ -1470,7 +1470,7 @@ describe("a service: the header and facts, as the mock", () => {
     expect(
       await chip.findByRole("link", { name: "Engineering" }),
     ).toHaveAttribute("href", "/o/o1/v/v1");
-    expect(chip.getByText("En")).toHaveAttribute("aria-hidden", "true");
+    expect(chip.getByText("E")).toHaveAttribute("aria-hidden", "true");
   });
 });
 
@@ -1557,7 +1557,7 @@ describe("a service: agent sessions that list it", () => {
     await screen.findByRole("heading", { level: 1, name: "Stripe test key" });
     expect(
       await region().findByRole("link", { name: "QA run" }),
-    ).toHaveAttribute("href", "/o/o1/v/v1/sessions/s1");
+    ).toHaveAttribute("href", "/o/o1/v/v1/sessions?open=s1");
     // Only the sessions that list this service, and only the live ones.
     expect(sessionsApi.list.mock.calls[0]?.[0]).toMatchObject({
       vaultId: "v1",
@@ -1580,7 +1580,7 @@ describe("a service: agent sessions that list it", () => {
     show();
     await screen.findByRole("heading", { level: 1, name: "Stripe test key" });
     expect(
-      await region().findByText("No live agent session lists this service."),
+      await region().findByText("No active agent session lists this service."),
     ).toBeInTheDocument();
     expect(
       region().getByRole("link", { name: "See agent sessions" }),

@@ -502,10 +502,10 @@ fn classify_bearer(token: Option<&str>) -> BearerDisposition<'_> {
         return BearerDisposition::Session;
     };
     match Family::of(token) {
-        // A session's token reaches the proxy only. A managing key
-        // manages, and an auth key starts sessions, at the API. This
-        // gateway refuses all three on every route.
-        family @ (Family::Session | Family::Key | Family::AuthKey) => {
+        // A session's token reaches the proxy only. A managing key and a
+        // device key manage, and an auth key starts sessions, at the API.
+        // This gateway refuses all four on every route.
+        family @ (Family::Session | Family::Key | Family::AuthKey | Family::DeviceKey) => {
             BearerDisposition::Refused(family)
         }
         // Named one by one, with no catch-all: a family added later does
@@ -1136,20 +1136,20 @@ pub async fn person_may_use_workspace(
 /// until a flush, at most 60 seconds.
 ///
 /// It takes the session as the lookup read it, never a starter and a vault
-/// apart: a vault's identity is tied to its vault by that lookup, so the
-/// two cannot be paired any other way. Such an identity reaches its vault
-/// while it is not paused, with no query. A person's computer reaches what
-/// its person can use now, while it is not paused. A person is asked as for
-/// any call made in their name. An error is the caller's to refuse: it is
-/// never a yes.
+/// apart: a machine is tied to its vault by that lookup, so the two cannot
+/// be paired any other way. A machine reaches its vault while it is not
+/// paused, with no query. A person's device reaches what its person can use
+/// now, while it is not paused (a device paused before devices could no
+/// longer be paused). A person is asked as for any call made in their
+/// name. An error is the caller's to refuse: it is never a yes.
 pub async fn starter_may_use_vault(
     pool: &PgPool,
     session: &db::SessionRow,
 ) -> anyhow::Result<bool> {
     match &session.starter {
-        db::Starter::VaultIdentity { paused, .. } => Ok(!paused),
-        db::Starter::Computer { paused: true, .. } => Ok(false),
-        db::Starter::Computer { user_id, .. } | db::Starter::Person { user_id } => {
+        db::Starter::Machine { paused, .. } => Ok(!paused),
+        db::Starter::Device { paused: true, .. } => Ok(false),
+        db::Starter::Device { user_id, .. } | db::Starter::Person { user_id } => {
             person_may_use_workspace(pool, user_id, &session.workspace_id).await
         }
     }
@@ -1398,7 +1398,7 @@ mod tests {
         );
     }
 
-    /// These three families are refused from the prefix alone.
+    /// These four families are refused from the prefix alone.
     /// Never key validation (no lookup), and never session auth.
     #[test]
     fn new_family_bearers_are_refused_not_validated_and_not_sessions() {
@@ -1407,10 +1407,12 @@ mod tests {
             (format!("oc_agent_abcdefgh2345_{body}"), Family::Session),
             (format!("oc_key_abcdefgh2345_{body}"), Family::Key),
             (format!("oc_auth_abcdefgh2345_{body}"), Family::AuthKey),
+            (format!("oc_device_abcdefgh2345_{body}"), Family::DeviceKey),
             // By prefix, whatever follows it.
             ("oc_agent_".to_string(), Family::Session),
             ("oc_key_".to_string(), Family::Key),
             ("oc_auth_".to_string(), Family::AuthKey),
+            ("oc_device_".to_string(), Family::DeviceKey),
         ] {
             assert_eq!(
                 classify_bearer(Some(&token)),
@@ -1430,7 +1432,12 @@ mod tests {
     /// The refusal is the same 401 body as any other bad key.
     #[test]
     fn a_refused_family_reads_like_any_invalid_key() {
-        for family in [Family::Session, Family::Key, Family::AuthKey] {
+        for family in [
+            Family::Session,
+            Family::Key,
+            Family::AuthKey,
+            Family::DeviceKey,
+        ] {
             assert_eq!(refuse_family(family).0, invalid_api_key().0);
         }
     }
@@ -1657,35 +1664,35 @@ mod tests {
         }
     }
 
-    /// An identity's own pause, and a vault's identity that is on, are
-    /// answered from the session's row: no query is made, so a pool that
-    /// reaches nothing still answers.
+    /// An identity's own pause, and a machine that is on, are answered from
+    /// the session's row: no query is made, so a pool that reaches nothing
+    /// still answers.
     #[tokio::test]
     async fn an_identitys_reach_is_answered_without_the_database_where_the_row_decides() {
         let pool = unreachable_pool();
-        let of_vault_identity = |paused| {
-            session_started_by(db::Starter::VaultIdentity {
+        let of_machine = |paused| {
+            session_started_by(db::Starter::Machine {
                 identity_id: "i".to_string(),
                 paused,
             })
         };
-        assert!(starter_may_use_vault(&pool, &of_vault_identity(false))
+        assert!(starter_may_use_vault(&pool, &of_machine(false))
             .await
             .unwrap());
-        assert!(!starter_may_use_vault(&pool, &of_vault_identity(true))
+        assert!(!starter_may_use_vault(&pool, &of_machine(true))
             .await
             .unwrap());
-        let of_paused_computer = session_started_by(db::Starter::Computer {
+        let of_paused_device = session_started_by(db::Starter::Device {
             identity_id: "i".to_string(),
             user_id: "u".to_string(),
             paused: true,
         });
-        assert!(!starter_may_use_vault(&pool, &of_paused_computer)
+        assert!(!starter_may_use_vault(&pool, &of_paused_device)
             .await
             .unwrap());
     }
 
-    /// A person, and the person behind a computer that is on, are asked of
+    /// A person, and the person behind a device that is on, are asked of
     /// the database: with none to ask, the answer is an error, never a yes.
     #[tokio::test]
     async fn a_persons_reach_is_asked_of_the_database_and_an_error_is_never_a_yes() {
@@ -1694,7 +1701,7 @@ mod tests {
             db::Starter::Person {
                 user_id: "u".to_string(),
             },
-            db::Starter::Computer {
+            db::Starter::Device {
                 identity_id: "i".to_string(),
                 user_id: "u".to_string(),
                 paused: false,

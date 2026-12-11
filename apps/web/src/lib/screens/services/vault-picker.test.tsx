@@ -38,10 +38,10 @@ afterEach(() => {
 
 describe("the picked vault", () => {
   it("draws the vault's initials in its tile", () => {
-    draw({ id: "v2", name: "Data Ops" });
+    draw({ id: "v2", name: "Data Ops", color: "plum" });
     const picker = screen.getByRole("combobox", { name: "Vault" });
     const tile = picker.querySelector("span[aria-hidden='true']");
-    expect(tile?.textContent).toBe("Do");
+    expect(tile?.textContent).toBe("D");
   });
 });
 
@@ -108,10 +108,9 @@ describe("the choice of every vault", () => {
     await screen.findByRole("option", { name: "Data" });
     expect(screen.queryByRole("option", { name: "All vaults" })).toBeNull();
     await userEvent.keyboard("{Enter}");
-    expect(onChange).toHaveBeenCalledWith({
-      id: "v2",
-      name: "Data",
-    });
+    expect(onChange).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "v2", name: "Data" }),
+    );
     expect(onPick).not.toHaveBeenCalled();
   });
 });

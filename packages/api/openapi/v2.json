@@ -14,137 +14,6 @@
       }
     },
     "schemas": {
-      "AccessRequest": {
-        "properties": {
-          "createdAt": {
-            "description": "ISO 8601.",
-            "type": "string"
-          },
-          "decidedAt": {
-            "description": "ISO 8601. When a person answered. null: not yet.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "expiresAt": {
-            "description": "ISO 8601. Unanswered by then, the request is expired.",
-            "type": "string"
-          },
-          "id": {
-            "type": "string"
-          },
-          "kind": {
-            "description": "service: the session asks for one more service. time: it asks to run longer.",
-            "enum": [
-              "service",
-              "time"
-            ],
-            "type": "string"
-          },
-          "moreSeconds": {
-            "description": "For time: how much longer, in seconds. null otherwise.",
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "reason": {
-            "description": "Why, in the agent's own words. null: it gave none.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "service": {
-            "$ref": "#/components/schemas/AccessRequestService"
-          },
-          "sessionId": {
-            "type": "string"
-          },
-          "sessionName": {
-            "type": "string"
-          },
-          "status": {
-            "description": "pending: nobody answered yet. allowed or denied: a person answered. expired: nobody did in time, or the session ended first.",
-            "enum": [
-              "pending",
-              "allowed",
-              "denied",
-              "expired"
-            ],
-            "type": "string"
-          },
-          "url": {
-            "description": "The dashboard page where a person answers. Show it to your person.",
-            "type": "string"
-          },
-          "vaultId": {
-            "type": "string"
-          },
-          "wanted": {
-            "description": "For service, when the vault has no such service yet: what the session named, an app's id or a host. null otherwise.",
-            "example": "github",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "id",
-          "vaultId",
-          "sessionId",
-          "sessionName",
-          "kind",
-          "service",
-          "wanted",
-          "moreSeconds",
-          "reason",
-          "status",
-          "url",
-          "createdAt",
-          "expiresAt",
-          "decidedAt"
-        ],
-        "type": "object"
-      },
-      "AccessRequestService": {
-        "description": "For service: the service of the vault it asks for. null: the vault has none that matches (see wanted), the service is gone, or the request is for time.",
-        "properties": {
-          "app": {
-            "description": "The app or LLM provider, for example github or anthropic. null for a plain API key.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "id": {
-            "type": "string"
-          },
-          "kind": {
-            "enum": [
-              "app",
-              "api_key",
-              "llm_key"
-            ],
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "name",
-          "kind",
-          "app"
-        ],
-        "type": [
-          "object",
-          "null"
-        ]
-      },
       "Activity": {
         "properties": {
           "createdAt": {
@@ -334,6 +203,19 @@
           "vault": {
             "description": "The session's vault: its vaultId, with the name the vault list shows.",
             "properties": {
+              "color": {
+                "description": "The colour of the vault's default tile, as the vault's own answer gives it.",
+                "enum": [
+                  "navy",
+                  "steel",
+                  "plum",
+                  "wine",
+                  "clay",
+                  "ink"
+                ],
+                "example": "navy",
+                "type": "string"
+              },
               "id": {
                 "type": "string"
               },
@@ -351,7 +233,8 @@
             "required": [
               "id",
               "name",
-              "logoUrl"
+              "logoUrl",
+              "color"
             ],
             "type": "object"
           },
@@ -381,7 +264,7 @@
       "AgentSessionCheck": {
         "properties": {
           "code": {
-            "description": "The error code the call itself would be answered with, when there is one. Three come with no_service, and service names the one they are about. not_in_session: the vault has the service and this session was not given it. Ask for it with POST /v2/access-requests. permission_not_set: this session has the service, but what agents may do with it is not set on the vault. permission_never: this session has the service, and the vault is set to never give it to agents. For those two there is nothing to ask for: only a person can change the permission, and then the same call works. A blocked call may carry a usage limit's code. null: none.",
+            "description": "The error code the call itself would be answered with, when there is one. Three come with no_service, and service names the one they are about. not_in_session: the vault has the service and this session was not given it. Only a person can add it to the session, and then the same call works. permission_not_set: this session has the service, but what agents may do with it is not set on the vault. permission_never: this session has the service, and the vault is set to never give it to agents. For those two, only a person can change the permission, and then the same call works. A blocked call may carry a usage limit's code. null: none.",
             "type": [
               "string",
               "null"
@@ -722,14 +605,14 @@
             ]
           },
           "person": {
-            "description": "The member's name, else their email: who started it, or who approved its request. For a computer: its person. null: a vault's identity started it, or that account is gone and the session works no more.",
+            "description": "The member's name, else their email: who started it, or who approved its request. For a device: its person. null: a machine identity started it, or that account is gone and the session works no more.",
             "type": [
               "string",
               "null"
             ]
           },
           "via": {
-            "description": "dashboard: a person in the dashboard. key: an API key. request: a person approved the agent's own request. identity: an identity's auth key (onecli run on a signed-in computer, or a vault's identity).",
+            "description": "dashboard: a person in the dashboard. key: an API key. request: a person approved the agent's own request. identity: a machine identity's auth key, or a device key (onecli run on a signed-in device).",
             "enum": [
               "dashboard",
               "key",
@@ -755,16 +638,17 @@
         "description": "For identity: the identity that started it. null otherwise.",
         "properties": {
           "deleted": {
-            "description": "true: the identity was deleted, and this session ended.",
+            "description": "true: the identity was deleted (a machine) or signed out (a device), and this session ended.",
             "type": "boolean"
           },
           "id": {
             "type": "string"
           },
           "kind": {
+            "description": "machine: a machine identity of the vault. device: a person's device, signed in by onecli login.",
             "enum": [
-              "vault",
-              "computer"
+              "machine",
+              "device"
             ],
             "type": "string"
           },
@@ -772,7 +656,7 @@
             "type": "string"
           },
           "paused": {
-            "description": "true: a person paused the identity, so this session is paused until it is turned on.",
+            "description": "true: the identity is paused, so this session is paused until it is turned on.",
             "type": "boolean"
           }
         },
@@ -791,30 +675,16 @@
       "AgentSessionStartingKey": {
         "description": "For key, when that key is your own. null otherwise, so another person's key id is never told.",
         "properties": {
-          "agentKind": {
-            "description": "For a key `onecli login` made: which agent signed in (claude, codex, ...), as the CLI said. A label only. null: unknown.",
-            "example": "claude",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "id": {
             "type": "string"
           },
           "live": {
             "description": "true: the key still works, not revoked and not expired. Revoking it (DELETE /v2/keys/{id}) ends the sessions it started.",
             "type": "boolean"
-          },
-          "login": {
-            "description": "true: the key was made by `onecli login`.",
-            "type": "boolean"
           }
         },
         "required": [
           "id",
-          "login",
-          "agentKind",
           "live"
         ],
         "type": [
@@ -902,6 +772,19 @@
           "vault": {
             "description": "The session's vault: its vaultId, with the name the vault list shows.",
             "properties": {
+              "color": {
+                "description": "The colour of the vault's default tile, as the vault's own answer gives it.",
+                "enum": [
+                  "navy",
+                  "steel",
+                  "plum",
+                  "wine",
+                  "clay",
+                  "ink"
+                ],
+                "example": "navy",
+                "type": "string"
+              },
               "id": {
                 "type": "string"
               },
@@ -919,7 +802,8 @@
             "required": [
               "id",
               "name",
-              "logoUrl"
+              "logoUrl",
+              "color"
             ],
             "type": "object"
           },
@@ -942,29 +826,6 @@
           "expiresAt",
           "endedAt",
           "lastUsedAt"
-        ],
-        "type": "object"
-      },
-      "AnswerAccess": {
-        "additionalProperties": false,
-        "properties": {
-          "decision": {
-            "description": "allow: a service request adds the service to the session, and a time request moves the session's end forward by moreSeconds, never past 90 days from now. deny: nothing changes.",
-            "enum": [
-              "allow",
-              "deny"
-            ],
-            "type": "string"
-          },
-          "serviceId": {
-            "description": "With allow, for a request that names what the vault lacked (wanted): the service you added for it. Not taken otherwise.",
-            "maxLength": 64,
-            "minLength": 1,
-            "type": "string"
-          }
-        },
-        "required": [
-          "decision"
         ],
         "type": "object"
       },
@@ -1285,31 +1146,6 @@
         ],
         "type": "object"
       },
-      "AskAccess": {
-        "additionalProperties": false,
-        "properties": {
-          "moreSeconds": {
-            "description": "How much longer you ask to run, in seconds. Send this or service.",
-            "example": 3600,
-            "maximum": 7776000,
-            "minimum": 60,
-            "type": "integer"
-          },
-          "reason": {
-            "description": "Why you ask, for the person who answers. At most 500.",
-            "maxLength": 500,
-            "minLength": 1,
-            "type": "string"
-          },
-          "service": {
-            "description": "What you ask for: the id of a service of your vault, an app's id (github), or a host with no scheme and no path (api.example.com). An app's id names the vault's service of that app when it has exactly one you lack. With none or several, and for a host, the request holds your word in wanted, and your person adds or picks the service when they allow it. Send this or moreSeconds.",
-            "maxLength": 255,
-            "minLength": 1,
-            "type": "string"
-          }
-        },
-        "type": "object"
-      },
       "AuditEntry": {
         "properties": {
           "action": {
@@ -1569,6 +1405,19 @@
           "vault": {
             "description": "The session's vault: its vaultId, with the name the vault list shows.",
             "properties": {
+              "color": {
+                "description": "The colour of the vault's default tile, as the vault's own answer gives it.",
+                "enum": [
+                  "navy",
+                  "steel",
+                  "plum",
+                  "wine",
+                  "clay",
+                  "ink"
+                ],
+                "example": "navy",
+                "type": "string"
+              },
               "id": {
                 "type": "string"
               },
@@ -1586,7 +1435,8 @@
             "required": [
               "id",
               "name",
-              "logoUrl"
+              "logoUrl",
+              "color"
             ],
             "type": "object"
           },
@@ -1630,10 +1480,6 @@
       },
       "Counts": {
         "properties": {
-          "accessRequests": {
-            "description": "The access requests of agent sessions that wait for an answer on those vaults.",
-            "type": "integer"
-          },
           "serviceVaults": {
             "description": "How many of those vaults hold at least one live service.",
             "type": "integer"
@@ -1660,8 +1506,7 @@
           "sharedVaults",
           "services",
           "serviceVaults",
-          "sessions",
-          "accessRequests"
+          "sessions"
         ],
         "type": "object"
       },
@@ -1673,24 +1518,6 @@
             "maximum": 365,
             "minimum": 1,
             "type": "integer"
-          },
-          "name": {
-            "maxLength": 64,
-            "minLength": 1,
-            "type": "string"
-          }
-        },
-        "required": [
-          "name"
-        ],
-        "type": "object"
-      },
-      "CreateIdentity": {
-        "additionalProperties": false,
-        "properties": {
-          "description": {
-            "maxLength": 200,
-            "type": "string"
           },
           "name": {
             "maxLength": 64,
@@ -1725,7 +1552,7 @@
             ],
             "description": "Default: manage only.",
             "items": {
-              "description": "manage: every call that takes a key, except reading and answering what waits on a person. approve: reading and answering held calls (approvals) and access requests, and nothing else. Neither includes the other. A call that takes a signed-in session only refuses every key.",
+              "description": "manage: every call that takes a key, except reading and answering what waits on a person. approve: reading and answering held calls (approvals), and nothing else. Neither includes the other. A call that takes a signed-in session only refuses every key.",
               "enum": [
                 "manage",
                 "approve"
@@ -1734,6 +1561,24 @@
             },
             "minItems": 1,
             "type": "array"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "CreateMachine": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "maxLength": 200,
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
           }
         },
         "required": [
@@ -1794,6 +1639,102 @@
         "required": [
           "organization",
           "vaultId"
+        ],
+        "type": "object"
+      },
+      "Device": {
+        "properties": {
+          "agentKind": {
+            "description": "Which agent ran onecli login (claude, codex, ...), as the CLI said. A label only. null when signed out, or unknown.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createdAt": {
+            "description": "ISO 8601.",
+            "type": "string"
+          },
+          "current": {
+            "description": "true: this call is made with this device's key.",
+            "type": "boolean"
+          },
+          "expiresAt": {
+            "description": "ISO 8601. When its key ends. null when signed out.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "lastUsedAt": {
+            "description": "ISO 8601, to the minute. null: never used.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "liveSessionCount": {
+            "description": "The agent sessions it started that are not over.",
+            "type": "integer"
+          },
+          "manages": {
+            "description": "true: its key may manage, as its person. false: it only starts agent sessions (onecli login --use-only). null when signed out.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "organization": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "name"
+            ],
+            "type": "object"
+          },
+          "signedInAt": {
+            "description": "ISO 8601. When its key was made. null when signed out.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "signed_in: it holds a live device key. signed_out: its key ran out or was replaced; the agent sessions it started run until they end or the device is signed out, and onecli login on it signs it in again. paused: paused before devices could no longer be paused; sign it out.",
+            "enum": [
+              "signed_in",
+              "signed_out",
+              "paused"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "organization",
+          "agentKind",
+          "status",
+          "manages",
+          "signedInAt",
+          "expiresAt",
+          "lastUsedAt",
+          "liveSessionCount",
+          "current",
+          "createdAt"
         ],
         "type": "object"
       },
@@ -1905,139 +1846,10 @@
         ],
         "type": "object"
       },
-      "Identity": {
-        "properties": {
-          "authKeyCount": {
-            "description": "Its auth keys that are neither revoked nor run out.",
-            "type": "integer"
-          },
-          "canChange": {
-            "description": "Whether you may rename, pause, turn on and delete it, and for a vault's identity make and revoke its auth keys. Always false when an identity reads itself.",
-            "type": "boolean"
-          },
-          "createdAt": {
-            "description": "ISO 8601.",
-            "type": "string"
-          },
-          "createdBy": {
-            "description": "Names only: never a key's id. An identity is shown no people: when it reads itself (GET /v2/identity) both are null.",
-            "properties": {
-              "keyName": {
-                "description": "The name of the API key that made it. null: a person made it in the dashboard, onecli login did (a sign-in's auth key has no API key behind it), or an identity reads itself.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "person": {
-                "description": "The name of who made it, or their email. null: the account is gone, or an identity reads itself.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "person",
-              "keyName"
-            ],
-            "type": "object"
-          },
-          "description": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "id": {
-            "type": "string"
-          },
-          "kind": {
-            "description": "vault: it belongs to one vault and reaches that vault. computer: a person's computer, made by onecli login, which reaches the vaults its person can use.",
-            "enum": [
-              "vault",
-              "computer"
-            ],
-            "type": "string"
-          },
-          "lastUsedAt": {
-            "description": "ISO 8601, to the minute. null: never used.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "liveSessionCount": {
-            "description": "The agent sessions it started that are not over.",
-            "type": "integer"
-          },
-          "name": {
-            "type": "string"
-          },
-          "owner": {
-            "description": "A computer's person. null for a vault's identity.",
-            "properties": {
-              "email": {
-                "type": "string"
-              },
-              "id": {
-                "type": "string"
-              },
-              "name": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "id",
-              "name",
-              "email"
-            ],
-            "type": [
-              "object",
-              "null"
-            ]
-          },
-          "paused": {
-            "description": "true: a person paused it. Its auth keys are refused and its agent sessions are paused, until it is turned on again.",
-            "type": "boolean"
-          },
-          "vaultId": {
-            "description": "The vault of a vault's identity. null for a computer.",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "id",
-          "kind",
-          "name",
-          "description",
-          "vaultId",
-          "owner",
-          "paused",
-          "createdAt",
-          "lastUsedAt",
-          "authKeyCount",
-          "liveSessionCount",
-          "createdBy",
-          "canChange"
-        ],
-        "type": "object"
-      },
       "Key": {
         "properties": {
-          "agentKind": {
-            "description": "For a key `onecli login` made: which agent signed in (claude, codex, ...), as the CLI said. A label only. null: unknown.",
-            "example": "claude",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "authKeyCount": {
-            "description": "The live auth keys this key made. Revoking the key leaves them working, unless revokeAuthKeys=true. The auth key of a sign-in (onecli login) is not counted: the sign-in made it, not the API key it also made.",
+            "description": "The live auth keys of machine identities this key made. Revoking the key leaves them working, unless revokeAuthKeys=true.",
             "type": "integer"
           },
           "createdAt": {
@@ -2048,7 +1860,6 @@
             "enum": [
               "dashboard",
               "api",
-              "cli_login",
               "migrated"
             ],
             "type": "string"
@@ -2075,7 +1886,7 @@
           },
           "permissions": {
             "items": {
-              "description": "manage: every call that takes a key, except reading and answering what waits on a person. approve: reading and answering held calls (approvals) and access requests, and nothing else. Neither includes the other. A call that takes a signed-in session only refuses every key.",
+              "description": "manage: every call that takes a key, except reading and answering what waits on a person. approve: reading and answering held calls (approvals), and nothing else. Neither includes the other. A call that takes a signed-in session only refuses every key.",
               "enum": [
                 "manage",
                 "approve"
@@ -2090,11 +1901,95 @@
           "name",
           "permissions",
           "createdVia",
-          "agentKind",
           "createdAt",
           "expiresAt",
           "lastUsedAt",
           "authKeyCount"
+        ],
+        "type": "object"
+      },
+      "Machine": {
+        "properties": {
+          "authKeyCount": {
+            "description": "Its auth keys that are neither revoked nor run out.",
+            "type": "integer"
+          },
+          "canChange": {
+            "description": "Whether you may rename, pause, turn on and delete it, and make and revoke its auth keys.",
+            "type": "boolean"
+          },
+          "createdAt": {
+            "description": "ISO 8601.",
+            "type": "string"
+          },
+          "createdBy": {
+            "description": "Names only: never a key's id.",
+            "properties": {
+              "keyName": {
+                "description": "The name of the API key that made it. null: a person made it in the dashboard.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "person": {
+                "description": "The name of who made it, or their email. null: the account is gone.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "person",
+              "keyName"
+            ],
+            "type": "object"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "lastUsedAt": {
+            "description": "ISO 8601, to the minute. null: never used.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "liveSessionCount": {
+            "description": "The agent sessions it started that are not over.",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "paused": {
+            "description": "true: a person paused it. Its auth keys are refused and its agent sessions are paused, until it is turned on again.",
+            "type": "boolean"
+          },
+          "vaultId": {
+            "description": "The vault it belongs to.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "description",
+          "vaultId",
+          "paused",
+          "createdAt",
+          "lastUsedAt",
+          "authKeyCount",
+          "liveSessionCount",
+          "createdBy",
+          "canChange"
         ],
         "type": "object"
       },
@@ -3279,8 +3174,40 @@
       },
       "OwnIdentity": {
         "properties": {
-          "authKey": {
-            "description": "The auth key this call was made with.",
+          "identity": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "description": "machine: a machine identity, which belongs to one vault. device: a person's device, signed in by onecli login, which reaches what its person can use.",
+                "enum": [
+                  "machine",
+                  "device"
+                ],
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "vaultId": {
+                "description": "A machine's vault. null for a device.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "kind",
+              "name",
+              "vaultId"
+            ],
+            "type": "object"
+          },
+          "key": {
+            "description": "The key this call was made with: a machine's auth key, or a device key.",
             "properties": {
               "expiresAt": {
                 "description": "ISO 8601.",
@@ -3299,9 +3226,6 @@
               "expiresAt"
             ],
             "type": "object"
-          },
-          "identity": {
-            "$ref": "#/components/schemas/Identity"
           },
           "organization": {
             "properties": {
@@ -3329,7 +3253,7 @@
         "required": [
           "identity",
           "organization",
-          "authKey"
+          "key"
         ],
         "type": "object"
       },
@@ -3380,6 +3304,20 @@
         },
         "required": [
           "pollToken"
+        ],
+        "type": "object"
+      },
+      "RenameDevice": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
         ],
         "type": "object"
       },
@@ -3964,7 +3902,7 @@
       },
       "StartAgentSession": {
         "additionalProperties": false,
-        "description": "Send exactly one of vaultId and vaultName (a vault's identity may send neither). Send at most one of expiresIn, expiresAt and noExpiry. None: the session runs for 1 hour.",
+        "description": "Send exactly one of vaultId and vaultName (a machine may send neither). Send at most one of expiresIn, expiresAt and noExpiry. None: the session runs for 1 hour.",
         "properties": {
           "expiresAt": {
             "description": "ISO 8601. When the session stops. 5 minutes to 90 days ahead.",
@@ -4043,7 +3981,7 @@
             "type": "array"
           },
           "vaultId": {
-            "description": "The vault the session is on, by id. One you can use. Send this or vaultName. Only a vault's identity may leave both out: the session is then on its own vault.",
+            "description": "The vault the session is on, by id. One you can use. Send this or vaultName. Only a machine may leave both out: the session is then on its own vault.",
             "maxLength": 64,
             "minLength": 1,
             "type": "string"
@@ -4180,6 +4118,19 @@
           "vault": {
             "description": "The session's vault: its vaultId, with the name the vault list shows.",
             "properties": {
+              "color": {
+                "description": "The colour of the vault's default tile, as the vault's own answer gives it.",
+                "enum": [
+                  "navy",
+                  "steel",
+                  "plum",
+                  "wine",
+                  "clay",
+                  "ink"
+                ],
+                "example": "navy",
+                "type": "string"
+              },
               "id": {
                 "type": "string"
               },
@@ -4197,7 +4148,8 @@
             "required": [
               "id",
               "name",
-              "logoUrl"
+              "logoUrl",
+              "color"
             ],
             "type": "object"
           },
@@ -4306,7 +4258,7 @@
         ],
         "type": "object"
       },
-      "UpdateIdentity": {
+      "UpdateMachine": {
         "additionalProperties": false,
         "properties": {
           "description": {
@@ -4502,6 +4454,19 @@
             "description": "Whether you may rename, delete and share this vault. false: you can use it and its services, and a person who manages it makes the changes.",
             "type": "boolean"
           },
+          "color": {
+            "description": "The colour of the vault's default tile, drawn with its first letter when it has no image. Picked when the vault is made: the one this organization's vaults use least. It does not change when the vault is renamed.",
+            "enum": [
+              "navy",
+              "steel",
+              "plum",
+              "wine",
+              "clay",
+              "ink"
+            ],
+            "example": "navy",
+            "type": "string"
+          },
           "createdAt": {
             "description": "ISO 8601.",
             "type": "string"
@@ -4556,6 +4521,7 @@
           "name",
           "slug",
           "logoUrl",
+          "color",
           "sessionCount",
           "serviceCount",
           "lastUsedAt",
@@ -4643,8 +4609,13 @@
         "scheme": "bearer",
         "type": "http"
       },
+      "deviceBearer": {
+        "description": "A device key (oc_device_...), the key onecli login keeps on a person's device, acting as its device.",
+        "scheme": "bearer",
+        "type": "http"
+      },
       "identityBearer": {
-        "description": "An identity's auth key (oc_auth_...). It starts agent sessions on the vaults its identity reaches, changes and ends the ones it started, and nothing else.",
+        "description": "A machine identity's auth key (oc_auth_...), or a device key (oc_device_...) acting as its device. It starts agent sessions on the vaults its identity reaches, changes and ends the ones it started, and nothing else.",
         "scheme": "bearer",
         "type": "http"
       },
@@ -4654,7 +4625,7 @@
         "type": "http"
       },
       "userBearer": {
-        "description": "A managing key (oc_key_...), an older API key (oc_...), or a signed-in session.",
+        "description": "A managing key (oc_key_...), an older API key (oc_...), a device key (oc_device_...) acting as its person, or a signed-in session.",
         "scheme": "bearer",
         "type": "http"
       }
@@ -4667,564 +4638,6 @@
   },
   "openapi": "3.1.0",
   "paths": {
-    "/v2/access-requests": {
-      "get": {
-        "description": "What agent sessions asked for on the vaults you can use, newest first, answered or not. With status=pending: what still waits for an answer. A vault named in ?vault= is fenced: 403 for one of your organization that you cannot use, 404 for any other. A filter by a session you cannot see gives an empty page.",
-        "parameters": [
-          {
-            "description": "How many rows, 1 to 100. Default 50.",
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 50,
-              "description": "How many rows, 1 to 100. Default 50.",
-              "maximum": 100,
-              "minimum": 1,
-              "type": "integer"
-            }
-          },
-          {
-            "description": "The nextCursor of the previous page. Opaque.",
-            "in": "query",
-            "name": "cursor",
-            "required": false,
-            "schema": {
-              "description": "The nextCursor of the previous page. Opaque.",
-              "maxLength": 2048,
-              "minLength": 1,
-              "type": "string"
-            }
-          },
-          {
-            "description": "Only requests on this vault. A vault of yours that you cannot use answers 403, and one that is not in this organization 404.",
-            "in": "query",
-            "name": "vault",
-            "required": false,
-            "schema": {
-              "description": "Only requests on this vault. A vault of yours that you cannot use answers 403, and one that is not in this organization 404.",
-              "maxLength": 64,
-              "minLength": 1,
-              "type": "string"
-            }
-          },
-          {
-            "description": "Only what this agent session asked for. A session that is not on a vault you can use gives an empty list.",
-            "in": "query",
-            "name": "session",
-            "required": false,
-            "schema": {
-              "description": "Only what this agent session asked for. A session that is not on a vault you can use gives an empty list.",
-              "maxLength": 64,
-              "minLength": 1,
-              "type": "string"
-            }
-          },
-          {
-            "description": "Only requests in this state. pending: the ones that wait for an answer. Unset: every state.",
-            "in": "query",
-            "name": "status",
-            "required": false,
-            "schema": {
-              "description": "Only requests in this state. pending: the ones that wait for an answer. Unset: every state.",
-              "enum": [
-                "pending",
-                "allowed",
-                "denied",
-                "expired"
-              ],
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "properties": {
-                    "data": {
-                      "items": {
-                        "$ref": "#/components/schemas/AccessRequest"
-                      },
-                      "type": "array"
-                    },
-                    "nextCursor": {
-                      "description": "Pass as ?cursor= for the next page. null on the last.",
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "data",
-                    "nextCursor"
-                  ],
-                  "type": "object"
-                }
-              }
-            },
-            "description": "One page of requests."
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Bad request."
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Not signed in."
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "You cannot use the vault in ?vault=."
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "No such vault in this organization."
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Validation failed."
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Unexpected error."
-          }
-        },
-        "security": [
-          {
-            "userBearer": []
-          }
-        ],
-        "summary": "List access requests",
-        "x-onecli-access": {
-          "credentials": [
-            "key",
-            "personSession"
-          ],
-          "keyPermission": "approve",
-          "role": "member"
-        }
-      },
-      "post": {
-        "description": "Called with the session's own token. Asks a person who can use the vault for one more service, or for more time. Show url to your person, then read the request until it is answered. Asking again for the same thing while it is pending answers the first request with 200, and nothing new is made: the same service, app or host, or the same moreSeconds. At most 10 of your requests may wait at a time.",
-        "parameters": [
-          {
-            "description": "Not accepted on this call: a session's own calls are safe to send again. Sending it is 400 bad_request.",
-            "in": "header",
-            "name": "Idempotency-Key",
-            "required": false,
-            "schema": {
-              "maxLength": 255,
-              "minLength": 1,
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AskAccess"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AccessRequest"
-                }
-              }
-            },
-            "description": "The request you already have for this, still pending."
-          },
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AccessRequest"
-                }
-              }
-            },
-            "description": "The new request."
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Bad request."
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Not signed in. An agent session's own token that is right but does not work is told why: session_over when the session ended or ran out (start a new one), session_paused when what started it cannot use its vault now (it works again by itself when it can: do not start a new one)."
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "You already have this service."
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Validation failed."
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "10 of your requests wait for an answer already. Retry-After is the seconds until the oldest runs out."
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Unexpected error."
-          }
-        },
-        "security": [
-          {
-            "agentSessionBearer": []
-          }
-        ],
-        "summary": "Ask for a service or for more time, as an agent session",
-        "x-onecli-access": {
-          "credentials": [
-            "agentSession"
-          ]
-        }
-      }
-    },
-    "/v2/access-requests/{id}": {
-      "get": {
-        "description": "For the session that asked, with its own token, or for a person who can use the vault. Leave a few seconds between two reads.",
-        "parameters": [
-          {
-            "description": "The request's id.",
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "description": "The request's id.",
-              "maxLength": 64,
-              "minLength": 1,
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AccessRequest"
-                }
-              }
-            },
-            "description": "The request."
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Bad request."
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Not signed in. An agent session's own token that is right but does not work is told why: session_over when the session ended or ran out (start a new one), session_paused when what started it cannot use its vault now (it works again by itself when it can: do not start a new one)."
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Not allowed."
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "No such request that you can read."
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Validation failed."
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Unexpected error."
-          }
-        },
-        "security": [
-          {
-            "agentSessionBearer": []
-          },
-          {
-            "userBearer": []
-          }
-        ],
-        "summary": "Read an access request",
-        "x-onecli-access": {
-          "credentials": [
-            "agentSession",
-            "key",
-            "personSession"
-          ],
-          "keyPermission": "approve",
-          "role": "member"
-        }
-      },
-      "patch": {
-        "description": "For a person who can use the vault, or a key with approve. Once: a request that was answered or expired is 409. One case is not: the same decision sent again by the same person (a call whose answer was lost) is 200 with the request as it is, and nothing is decided twice. Another decision, or another person, is 409. A request of a session that is paused (what started it cannot use the vault now) stays pending and can be allowed: the service is added or the end is moved, and the session reaches nothing until it works again.",
-        "parameters": [
-          {
-            "description": "The request's id.",
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "description": "The request's id.",
-              "maxLength": 64,
-              "minLength": 1,
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AnswerAccess"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AccessRequest"
-                }
-              }
-            },
-            "description": "The request as it is now."
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Bad request."
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Not signed in."
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Not allowed."
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "No such request on a vault you can use, or serviceId is not a service of that vault."
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "The request is not pending any more (answered by another decision or another person, or expired), or its session is over."
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Validation failed."
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Unexpected error."
-          }
-        },
-        "security": [
-          {
-            "userBearer": []
-          }
-        ],
-        "summary": "Allow or deny an access request",
-        "x-onecli-access": {
-          "credentials": [
-            "key",
-            "personSession"
-          ],
-          "keyPermission": "approve",
-          "role": "member"
-        }
-      }
-    },
     "/v2/activity": {
       "get": {
         "description": "The requests agents made on the vaults you can use, newest first. Never a header value, a body or a credential.",
@@ -5405,7 +4818,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -5427,6 +4840,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -6236,7 +5650,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -6261,15 +5675,16 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession",
-            "identity"
+            "authKey"
           ],
           "keyPermission": "manage",
           "role": "member"
         }
       },
       "post": {
-        "description": "Starts a session on one vault you can use, for the services you choose, and returns its token once. With an API key the session never ends after the key does: its end is moved in to the key's, and expiresAt in the answer says when. With an identity's auth key the session is not tied to the key: the key's end or revoke does not end it. A vault's identity may leave out the vault, and a vault it names must be its own.",
+        "description": "Starts a session on one vault you can use, for the services you choose, and returns its token once. With an API key the session never ends after the key does: its end is moved in to the key's, and expiresAt in the answer says when. With a machine's auth key or a device key the session belongs to the machine or the device, not to the key: the key running out or being revoked does not end it. Deleting the machine or signing the device out does. A machine may leave out the vault, and a vault it names must be its own.",
         "parameters": [
           {
             "description": "Not accepted on this call: its answer shows a secret once and is never stored. Sending it is 400 bad_request.",
@@ -6372,7 +5787,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -6407,8 +5822,9 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession",
-            "identity"
+            "authKey"
           ],
           "keyPermission": "manage",
           "role": "member"
@@ -6655,7 +6071,7 @@
     },
     "/v2/agent-sessions/me/services": {
       "get": {
-        "description": "The services the calling session was given, newest first, with what each allows. A service of the vault that the session was not given is not listed: ask for it with POST /v2/access-requests. A paired password manager the session was given is not a service and is not listed here. Never a value, and nothing derived from one.",
+        "description": "The services the calling session was given, newest first, with what each allows. A service of the vault that the session was not given is not listed: only a person can add it to the session. A paired password manager the session was given is not a service and is not listed here. Never a value, and nothing derived from one.",
         "parameters": [
           {
             "description": "How many rows, 1 to 100. Default 50.",
@@ -6816,7 +6232,7 @@
                 }
               }
             },
-            "description": "Not allowed. An auth key that is right but whose identity is paused is told so: the first detail's issue is identity_paused."
+            "description": "Not allowed. A key that is right but whose identity is paused is told so: the first detail's issue is identity_paused."
           },
           "404": {
             "content": {
@@ -6846,7 +6262,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -6871,8 +6287,9 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession",
-            "identity"
+            "authKey"
           ],
           "keyPermission": "manage",
           "role": "member"
@@ -6933,7 +6350,7 @@
                 }
               }
             },
-            "description": "Not allowed. An auth key that is right but whose identity is paused is told so: the first detail's issue is identity_paused."
+            "description": "Not allowed. A key that is right but whose identity is paused is told so: the first detail's issue is identity_paused."
           },
           "404": {
             "content": {
@@ -6963,7 +6380,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -6988,8 +6405,9 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession",
-            "identity"
+            "authKey"
           ],
           "keyPermission": "manage",
           "role": "member"
@@ -7060,7 +6478,7 @@
                 }
               }
             },
-            "description": "Not allowed. An auth key that is right but whose identity is paused is told so: the first detail's issue is identity_paused."
+            "description": "Not allowed. A key that is right but whose identity is paused is told so: the first detail's issue is identity_paused."
           },
           "404": {
             "content": {
@@ -7100,7 +6518,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -7125,8 +6543,9 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession",
-            "identity"
+            "authKey"
           ],
           "keyPermission": "manage",
           "role": "member"
@@ -7194,7 +6613,7 @@
                 }
               }
             },
-            "description": "Not allowed. An auth key that is right but whose identity is paused is told so: the first detail's issue is identity_paused."
+            "description": "Not allowed. A key that is right but whose identity is paused is told so: the first detail's issue is identity_paused."
           },
           "404": {
             "content": {
@@ -7234,7 +6653,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -7259,8 +6678,9 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession",
-            "identity"
+            "authKey"
           ],
           "keyPermission": "manage",
           "role": "member"
@@ -7326,7 +6746,7 @@
                 }
               }
             },
-            "description": "Not allowed. An auth key that is right but whose identity is paused is told so: the first detail's issue is identity_paused."
+            "description": "Not allowed. A key that is right but whose identity is paused is told so: the first detail's issue is identity_paused."
           },
           "404": {
             "content": {
@@ -7366,7 +6786,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -7391,8 +6811,9 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession",
-            "identity"
+            "authKey"
           ],
           "keyPermission": "manage",
           "role": "member"
@@ -7520,7 +6941,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -7552,6 +6973,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "approve",
@@ -7675,7 +7097,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -7707,6 +7129,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "approve",
@@ -7819,7 +7242,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -7841,6 +7264,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -8010,7 +7434,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -8033,143 +7457,6 @@
           "credentials": [
             "personSession"
           ],
-          "role": "member"
-        }
-      }
-    },
-    "/v2/computers": {
-      "get": {
-        "description": "Your own computers in this organization, newest first: the identities onecli login made for you. Read, pause and remove one through /v2/identities/{id}. A key made for one vault is refused (403): a computer belongs to no vault.",
-        "parameters": [
-          {
-            "description": "How many rows, 1 to 100. Default 50.",
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 50,
-              "description": "How many rows, 1 to 100. Default 50.",
-              "maximum": 100,
-              "minimum": 1,
-              "type": "integer"
-            }
-          },
-          {
-            "description": "The nextCursor of the previous page. Opaque.",
-            "in": "query",
-            "name": "cursor",
-            "required": false,
-            "schema": {
-              "description": "The nextCursor of the previous page. Opaque.",
-              "maxLength": 2048,
-              "minLength": 1,
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "properties": {
-                    "data": {
-                      "items": {
-                        "$ref": "#/components/schemas/Identity"
-                      },
-                      "type": "array"
-                    },
-                    "nextCursor": {
-                      "description": "Pass as ?cursor= for the next page. null on the last.",
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "data",
-                    "nextCursor"
-                  ],
-                  "type": "object"
-                }
-              }
-            },
-            "description": "One page of identities, each of kind computer."
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Bad request."
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Not signed in."
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Not allowed."
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Validation failed."
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Unexpected error."
-          }
-        },
-        "security": [
-          {
-            "userBearer": []
-          }
-        ],
-        "summary": "List your computers",
-        "x-onecli-access": {
-          "credentials": [
-            "key",
-            "personSession"
-          ],
-          "keyPermission": "manage",
           "role": "member"
         }
       }
@@ -8236,7 +7523,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -8258,6 +7545,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -8317,810 +7605,9 @@
         }
       }
     },
-    "/v2/identities/{id}": {
-      "delete": {
-        "description": "Deletes it for good. Its auth keys are revoked and the agent sessions it started are ended, at once. Who may: as for PATCH.",
-        "parameters": [
-          {
-            "description": "The identity's id.",
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "description": "The identity's id.",
-              "maxLength": 64,
-              "minLength": 1,
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Deleted."
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Bad request."
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Not signed in."
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "You can read this identity and may not change it."
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "No such identity that you can reach."
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Validation failed."
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Unexpected error."
-          }
-        },
-        "security": [
-          {
-            "userBearer": []
-          }
-        ],
-        "summary": "Delete an identity",
-        "x-onecli-access": {
-          "credentials": [
-            "key",
-            "personSession"
-          ],
-          "keyPermission": "manage",
-          "role": "member"
-        }
-      },
-      "get": {
-        "description": "One identity. A vault's identity: for whoever can use the vault. A computer: for its person, an organization admin, and whoever can use a vault its person can use.",
-        "parameters": [
-          {
-            "description": "The identity's id.",
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "description": "The identity's id.",
-              "maxLength": 64,
-              "minLength": 1,
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Identity"
-                }
-              }
-            },
-            "description": "The identity."
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Bad request."
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Not signed in."
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Not allowed."
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "No such identity that you can reach."
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Validation failed."
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Unexpected error."
-          }
-        },
-        "security": [
-          {
-            "userBearer": []
-          }
-        ],
-        "summary": "Read an identity",
-        "x-onecli-access": {
-          "credentials": [
-            "key",
-            "personSession"
-          ],
-          "keyPermission": "manage",
-          "role": "member"
-        }
-      },
-      "patch": {
-        "description": "A vault's identity: for whoever manages the vault. A computer: for its person or an organization admin. Pausing refuses its auth keys and pauses its agent sessions at once. Turning it on brings back the same keys and the sessions that are not over.",
-        "parameters": [
-          {
-            "description": "The identity's id.",
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "description": "The identity's id.",
-              "maxLength": 64,
-              "minLength": 1,
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/UpdateIdentity"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Identity"
-                }
-              }
-            },
-            "description": "The identity, as it is now."
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Bad request."
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Not signed in."
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "You can read this identity and may not change it."
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "No such identity that you can reach."
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Its owner already has an identity with this name. The first detail's issue is name_taken."
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Validation failed."
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Unexpected error."
-          }
-        },
-        "security": [
-          {
-            "userBearer": []
-          }
-        ],
-        "summary": "Rename, describe, pause or turn on an identity",
-        "x-onecli-access": {
-          "credentials": [
-            "key",
-            "personSession"
-          ],
-          "keyPermission": "manage",
-          "role": "member"
-        }
-      }
-    },
-    "/v2/identities/{id}/auth-keys": {
-      "get": {
-        "description": "Its auth keys, newest first: the live ones and the ones that ran out. A revoked key is not listed. Never the key itself.",
-        "parameters": [
-          {
-            "description": "The identity's id.",
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "description": "The identity's id.",
-              "maxLength": 64,
-              "minLength": 1,
-              "type": "string"
-            }
-          },
-          {
-            "description": "How many rows, 1 to 100. Default 50.",
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 50,
-              "description": "How many rows, 1 to 100. Default 50.",
-              "maximum": 100,
-              "minimum": 1,
-              "type": "integer"
-            }
-          },
-          {
-            "description": "The nextCursor of the previous page. Opaque.",
-            "in": "query",
-            "name": "cursor",
-            "required": false,
-            "schema": {
-              "description": "The nextCursor of the previous page. Opaque.",
-              "maxLength": 2048,
-              "minLength": 1,
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "properties": {
-                    "data": {
-                      "items": {
-                        "$ref": "#/components/schemas/AuthKey"
-                      },
-                      "type": "array"
-                    },
-                    "nextCursor": {
-                      "description": "Pass as ?cursor= for the next page. null on the last.",
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "data",
-                    "nextCursor"
-                  ],
-                  "type": "object"
-                }
-              }
-            },
-            "description": "One page of auth keys."
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Bad request."
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Not signed in."
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Not allowed."
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "No such identity that you can reach."
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Validation failed."
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Unexpected error."
-          }
-        },
-        "security": [
-          {
-            "userBearer": []
-          }
-        ],
-        "summary": "List an identity's auth keys",
-        "x-onecli-access": {
-          "credentials": [
-            "key",
-            "personSession"
-          ],
-          "keyPermission": "manage",
-          "role": "member"
-        }
-      },
-      "post": {
-        "description": "Makes an auth key and returns it once. For whoever manages the identity's vault. An identity may hold several live auth keys. A computer's auth key is made only by onecli login: 409 here.",
-        "parameters": [
-          {
-            "description": "Not accepted on this call: its answer shows a secret once and is never stored. Sending it is 400 bad_request.",
-            "in": "header",
-            "name": "Idempotency-Key",
-            "required": false,
-            "schema": {
-              "maxLength": 255,
-              "minLength": 1,
-              "type": "string"
-            }
-          },
-          {
-            "description": "The identity's id.",
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "description": "The identity's id.",
-              "maxLength": 64,
-              "minLength": 1,
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CreateAuthKey"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CreatedAuthKey"
-                }
-              }
-            },
-            "description": "The new auth key, with the key itself shown once."
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Bad request."
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Not signed in."
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "You can read this identity and may not change it."
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "No such identity that you can reach."
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "The identity already has a live auth key with this name (the first detail's issue is name_taken), or it is a computer."
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Validation failed."
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Unexpected error."
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "This server cannot make keys: its CREDENTIAL_PEPPER_SECRET setting is missing or too short."
-          }
-        },
-        "security": [
-          {
-            "userBearer": []
-          }
-        ],
-        "summary": "Make an auth key for a vault's identity",
-        "x-onecli-access": {
-          "credentials": [
-            "key",
-            "personSession"
-          ],
-          "keyPermission": "manage",
-          "role": "member"
-        }
-      }
-    },
-    "/v2/identities/{id}/auth-keys/{keyId}": {
-      "delete": {
-        "description": "Turns one auth key off for good. It stops at once. The agent sessions it started keep running, unless endSessions=true. Who may: as for PATCH on the identity.",
-        "parameters": [
-          {
-            "description": "The identity's id.",
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "description": "The identity's id.",
-              "maxLength": 64,
-              "minLength": 1,
-              "type": "string"
-            }
-          },
-          {
-            "description": "The auth key's id.",
-            "in": "path",
-            "name": "keyId",
-            "required": true,
-            "schema": {
-              "description": "The auth key's id.",
-              "maxLength": 64,
-              "minLength": 1,
-              "type": "string"
-            }
-          },
-          {
-            "description": "true: also end the agent sessions this auth key started. Left out: false.",
-            "in": "query",
-            "name": "endSessions",
-            "required": false,
-            "schema": {
-              "description": "true: also end the agent sessions this auth key started. Left out: false.",
-              "enum": [
-                "true",
-                "false"
-              ],
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Revoked."
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Bad request."
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Not signed in."
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "You can read this identity and may not change it."
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "No such identity that you can reach, or no such key."
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Validation failed."
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Unexpected error."
-          }
-        },
-        "security": [
-          {
-            "userBearer": []
-          }
-        ],
-        "summary": "Revoke an auth key",
-        "x-onecli-access": {
-          "credentials": [
-            "key",
-            "personSession"
-          ],
-          "keyPermission": "manage",
-          "role": "member"
-        }
-      }
-    },
     "/v2/identity": {
       "get": {
-        "description": "For an auth key: its identity, its organization, and the auth key that called. The vaults it reaches are listed by GET /v2/vaults. An identity is shown no people, so createdBy names nobody here.",
+        "description": "For a machine's auth key or a device key: the identity it belongs to (a machine or a device), its organization, and the key that called. The vaults it reaches are listed by GET /v2/vaults.",
         "responses": {
           "200": {
             "content": {
@@ -9130,7 +7617,7 @@
                 }
               }
             },
-            "description": "The identity, its organization and the calling auth key."
+            "description": "The identity, its organization and the calling key."
           },
           "400": {
             "content": {
@@ -9160,7 +7647,7 @@
                 }
               }
             },
-            "description": "Not allowed. An auth key that is right but whose identity is paused is told so: the first detail's issue is identity_paused."
+            "description": "Not allowed. A key that is right but whose identity is paused is told so: the first detail's issue is identity_paused."
           },
           "422": {
             "content": {
@@ -9180,7 +7667,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -9201,98 +7688,8 @@
         "summary": "Read the identity you call as",
         "x-onecli-access": {
           "credentials": [
-            "identity"
-          ]
-        }
-      }
-    },
-    "/v2/identity/auth-key": {
-      "delete": {
-        "description": "Turns off for good the auth key this call is made with, when onecli login made it (a computer's). It stops at once. The agent sessions it started keep running. A vault's identity's auth key is refused with 409, since it may be in use somewhere else: a person revokes it.",
-        "responses": {
-          "204": {
-            "description": "Revoked."
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Bad request."
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Not signed in."
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Not allowed. An auth key that is right but whose identity is paused is told so: the first detail's issue is identity_paused."
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "This auth key was not made by onecli login."
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Validation failed."
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Unexpected error."
-          }
-        },
-        "security": [
-          {
-            "identityBearer": []
-          }
-        ],
-        "summary": "Revoke the auth key you call with",
-        "x-onecli-access": {
-          "credentials": [
-            "identity"
+            "authKey",
+            "deviceKey"
           ]
         }
       }
@@ -9405,7 +7802,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -9427,6 +7824,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -9527,7 +7925,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -9655,7 +8053,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -9677,6 +8075,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -9766,7 +8165,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -9788,6 +8187,814 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
+            "personSession"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
+      }
+    },
+    "/v2/machines/{id}": {
+      "delete": {
+        "description": "Deletes it for good. Its auth keys are revoked and the agent sessions it started are ended, at once. For whoever manages its vault.",
+        "parameters": [
+          {
+            "description": "The machine identity's id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "The machine identity's id.",
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Bad request."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not signed in."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "You can read this machine identity and may not change it."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such machine identity that you can reach."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Validation failed."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unexpected error."
+          }
+        },
+        "security": [
+          {
+            "userBearer": []
+          }
+        ],
+        "summary": "Delete a machine identity",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "deviceKey",
+            "personSession"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
+      },
+      "get": {
+        "description": "One machine identity, for whoever can use its vault.",
+        "parameters": [
+          {
+            "description": "The machine identity's id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "The machine identity's id.",
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Machine"
+                }
+              }
+            },
+            "description": "The machine identity."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Bad request."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not signed in."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not allowed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such machine identity that you can reach."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Validation failed."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unexpected error."
+          }
+        },
+        "security": [
+          {
+            "userBearer": []
+          }
+        ],
+        "summary": "Read a machine identity",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "deviceKey",
+            "personSession"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
+      },
+      "patch": {
+        "description": "For whoever manages its vault. Pausing refuses its auth keys and pauses its agent sessions at once. Turning it on brings back the same keys and the sessions that are not over.",
+        "parameters": [
+          {
+            "description": "The machine identity's id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "The machine identity's id.",
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateMachine"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Machine"
+                }
+              }
+            },
+            "description": "The machine identity, as it is now."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Bad request."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not signed in."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "You can read this machine identity and may not change it."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such machine identity that you can reach."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Its vault already has a machine identity with this name. The first detail's issue is name_taken."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Validation failed."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unexpected error."
+          }
+        },
+        "security": [
+          {
+            "userBearer": []
+          }
+        ],
+        "summary": "Rename, describe, pause or turn on a machine identity",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "deviceKey",
+            "personSession"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
+      }
+    },
+    "/v2/machines/{id}/auth-keys": {
+      "get": {
+        "description": "Its auth keys, newest first: the live ones and the ones that ran out. A revoked key is not listed. Never the key itself.",
+        "parameters": [
+          {
+            "description": "The machine identity's id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "The machine identity's id.",
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "How many rows, 1 to 100. Default 50.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "description": "How many rows, 1 to 100. Default 50.",
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The nextCursor of the previous page. Opaque.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "description": "The nextCursor of the previous page. Opaque.",
+              "maxLength": 2048,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "items": {
+                        "$ref": "#/components/schemas/AuthKey"
+                      },
+                      "type": "array"
+                    },
+                    "nextCursor": {
+                      "description": "Pass as ?cursor= for the next page. null on the last.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "data",
+                    "nextCursor"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "One page of auth keys."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Bad request."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not signed in."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not allowed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such machine identity that you can reach."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Validation failed."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unexpected error."
+          }
+        },
+        "security": [
+          {
+            "userBearer": []
+          }
+        ],
+        "summary": "List a machine identity's auth keys",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "deviceKey",
+            "personSession"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
+      },
+      "post": {
+        "description": "Makes an auth key and returns it once. For whoever manages the machine's vault. A machine may hold several live auth keys.",
+        "parameters": [
+          {
+            "description": "Not accepted on this call: its answer shows a secret once and is never stored. Sending it is 400 bad_request.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "maxLength": 255,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "The machine identity's id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "The machine identity's id.",
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateAuthKey"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatedAuthKey"
+                }
+              }
+            },
+            "description": "The new auth key, with the key itself shown once."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Bad request."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not signed in."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "You can read this machine identity and may not change it."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such machine identity that you can reach."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The machine identity already has a live auth key with this name. The first detail's issue is name_taken."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Validation failed."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unexpected error."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "This server cannot make keys: its CREDENTIAL_PEPPER_SECRET setting is missing or too short."
+          }
+        },
+        "security": [
+          {
+            "userBearer": []
+          }
+        ],
+        "summary": "Make an auth key for a machine identity",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "deviceKey",
+            "personSession"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
+      }
+    },
+    "/v2/machines/{id}/auth-keys/{keyId}": {
+      "delete": {
+        "description": "Turns one auth key off for good. It stops at once. The agent sessions it started keep running, unless endSessions=true. For whoever manages the machine's vault.",
+        "parameters": [
+          {
+            "description": "The machine identity's id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "The machine identity's id.",
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "The auth key's id.",
+            "in": "path",
+            "name": "keyId",
+            "required": true,
+            "schema": {
+              "description": "The auth key's id.",
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "true: also end the agent sessions this auth key started. Left out: false.",
+            "in": "query",
+            "name": "endSessions",
+            "required": false,
+            "schema": {
+              "description": "true: also end the agent sessions this auth key started. Left out: false.",
+              "enum": [
+                "true",
+                "false"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Bad request."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not signed in."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "You can read this machine identity and may not change it."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such machine identity that you can reach, or no such key."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Validation failed."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unexpected error."
+          }
+        },
+        "security": [
+          {
+            "userBearer": []
+          }
+        ],
+        "summary": "Revoke an auth key",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -9867,7 +9074,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -9889,6 +9096,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage"
@@ -9965,7 +9173,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -9991,12 +9199,12 @@
         }
       }
     },
-    "/v2/me/key": {
+    "/v2/me/device": {
       "delete": {
-        "description": "Turns off for good the key this call is made with, when onecli login made it. It stops at once. onecli login calls it with the key it replaces, so a computer holds one login key. The agent sessions the key started end with it. Another key is refused with 409, since it may be in use somewhere else: revoke it in Settings or with DELETE /v2/keys/{id}. A signed-in browser session is refused: it has no key.",
+        "description": "The device whose key makes this call signs itself out (onecli logout): its key stops at once, the agent sessions it started end, and it is removed. Works for a key that only starts agent sessions. A machine's auth key is refused.",
         "responses": {
           "204": {
-            "description": "Revoked."
+            "description": "Signed out."
           },
           "400": {
             "content": {
@@ -10026,17 +9234,7 @@
                 }
               }
             },
-            "description": "A signed-in browser session, or a key without manage."
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "This key was not made by onecli login."
+            "description": "Not allowed. A key that is right but whose identity is paused is told so: the first detail's issue is identity_paused."
           },
           "422": {
             "content": {
@@ -10056,7 +9254,88 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unexpected error."
+          }
+        },
+        "security": [
+          {
+            "deviceBearer": []
+          }
+        ],
+        "summary": "Sign out the device you call from",
+        "x-onecli-access": {
+          "credentials": [
+            "deviceKey"
+          ]
+        }
+      }
+    },
+    "/v2/me/devices": {
+      "delete": {
+        "description": "Signs out every one of your devices, as DELETE /v2/me/devices/{id} does one: in every organization you are an active member of for a session that names none, else in the organization of the call. Answers 204 when you have none.",
+        "responses": {
+          "204": {
+            "description": "Signed out."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Bad request."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not signed in."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not allowed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Validation failed."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -10074,14 +9353,390 @@
             "userBearer": []
           }
         ],
-        "summary": "Revoke the key you call with",
+        "summary": "Sign out all your devices",
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
-          "keyPermission": "manage",
-          "role": "member"
+          "keyPermission": "manage"
+        }
+      },
+      "get": {
+        "description": "Your devices, newest first: the terminals onecli login signed in, signed in or not. A signed-in session that names no organization lists them in every organization you are an active member of; a key, or a session that names one, in that organization.",
+        "parameters": [
+          {
+            "description": "How many rows, 1 to 100. Default 50.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "description": "How many rows, 1 to 100. Default 50.",
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The nextCursor of the previous page. Opaque.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "description": "The nextCursor of the previous page. Opaque.",
+              "maxLength": 2048,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "items": {
+                        "$ref": "#/components/schemas/Device"
+                      },
+                      "type": "array"
+                    },
+                    "nextCursor": {
+                      "description": "Pass as ?cursor= for the next page. null on the last.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "data",
+                    "nextCursor"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "One page of your devices."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Bad request."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not signed in."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not allowed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Validation failed."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unexpected error."
+          }
+        },
+        "security": [
+          {
+            "userBearer": []
+          }
+        ],
+        "summary": "List your devices",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "deviceKey",
+            "personSession"
+          ],
+          "keyPermission": "manage"
+        }
+      }
+    },
+    "/v2/me/devices/{id}": {
+      "delete": {
+        "description": "Signs one of your devices out for good: its key stops at once, the agent sessions it started end, and it is removed. onecli login on it later makes a new device.",
+        "parameters": [
+          {
+            "description": "The device's id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "The device's id.",
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Signed out."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Bad request."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not signed in."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not allowed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such device of yours."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Validation failed."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unexpected error."
+          }
+        },
+        "security": [
+          {
+            "userBearer": []
+          }
+        ],
+        "summary": "Sign out your device",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "deviceKey",
+            "personSession"
+          ],
+          "keyPermission": "manage"
+        }
+      },
+      "patch": {
+        "description": "Renames one of your devices. Its name is how you tell it apart in Account > Devices and in onecli devices list.",
+        "parameters": [
+          {
+            "description": "The device's id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "The device's id.",
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RenameDevice"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Device"
+                }
+              }
+            },
+            "description": "The device, renamed."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Bad request."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not signed in."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not allowed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such device of yours."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "You already have a device with this name in its organization. The first detail's issue is name_taken."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Validation failed."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unexpected error."
+          }
+        },
+        "security": [
+          {
+            "userBearer": []
+          }
+        ],
+        "summary": "Rename your device",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "deviceKey",
+            "personSession"
+          ],
+          "keyPermission": "manage"
         }
       }
     },
@@ -10140,7 +9795,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -10237,7 +9892,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -10345,7 +10000,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -10367,6 +10022,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -10453,7 +10109,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -10475,6 +10131,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -10566,7 +10223,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -10588,6 +10245,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -10689,7 +10347,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -10711,6 +10369,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -10773,7 +10432,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -10889,7 +10548,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -10994,7 +10653,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -11016,6 +10675,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -11116,7 +10776,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -11138,6 +10798,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -11224,7 +10885,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -11246,6 +10907,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -11336,7 +10998,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -11358,6 +11020,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -11459,7 +11122,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -11481,6 +11144,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -11682,7 +11346,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -11811,7 +11475,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -11833,6 +11497,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -11924,7 +11589,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -11946,6 +11611,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -12068,7 +11734,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -12090,6 +11756,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -12183,7 +11850,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -12205,6 +11872,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -12316,7 +11984,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -12338,6 +12006,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -12452,7 +12121,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -12474,6 +12143,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -12608,7 +12278,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -12630,6 +12300,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -12734,7 +12405,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -12756,6 +12427,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -12877,7 +12549,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -12899,6 +12571,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -13177,7 +12850,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -13199,6 +12872,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -13307,7 +12981,7 @@
     },
     "/v2/vaults": {
       "get": {
-        "description": "The vaults you can use in this organization, oldest first. Vaults you cannot use are left out. `q` narrows the list to names that contain it. For an identity: the vaults it reaches (a vault's identity: its one vault. a computer: its person's vaults), with no people: members is empty and memberCount is 0.",
+        "description": "The vaults you can use in this organization, oldest first. Vaults you cannot use are left out. `q` narrows the list to names that contain it. For an identity: the vaults it reaches (a machine: its one vault. a device: its person's vaults), with no people: members is empty and memberCount is 0.",
         "parameters": [
           {
             "description": "How many rows, 1 to 100. Default 50.",
@@ -13405,7 +13079,7 @@
                 }
               }
             },
-            "description": "Not allowed. An auth key that is right but whose identity is paused is told so: the first detail's issue is identity_paused."
+            "description": "Not allowed. A key that is right but whose identity is paused is told so: the first detail's issue is identity_paused."
           },
           "422": {
             "content": {
@@ -13425,7 +13099,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -13450,8 +13124,9 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession",
-            "identity"
+            "authKey"
           ],
           "keyPermission": "manage",
           "role": "member"
@@ -13551,7 +13226,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -13573,6 +13248,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -13669,7 +13345,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -13691,6 +13367,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -13782,7 +13459,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -13807,8 +13484,9 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession",
-            "identity"
+            "authKey"
           ],
           "keyPermission": "manage",
           "role": "member"
@@ -13919,7 +13597,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -13941,324 +13619,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
-            "personSession"
-          ],
-          "keyPermission": "manage",
-          "role": "member"
-        }
-      }
-    },
-    "/v2/vaults/{id}/identities": {
-      "get": {
-        "description": "One vault's identities, newest first. kind=vault (the default): the identities that belong to the vault. kind=computer: the computers of the people who can use the vault. Never an auth key.",
-        "parameters": [
-          {
-            "description": "The vault's id.",
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "description": "The vault's id.",
-              "maxLength": 64,
-              "minLength": 1,
-              "type": "string"
-            }
-          },
-          {
-            "description": "How many rows, 1 to 100. Default 50.",
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 50,
-              "description": "How many rows, 1 to 100. Default 50.",
-              "maximum": 100,
-              "minimum": 1,
-              "type": "integer"
-            }
-          },
-          {
-            "description": "The nextCursor of the previous page. Opaque.",
-            "in": "query",
-            "name": "cursor",
-            "required": false,
-            "schema": {
-              "description": "The nextCursor of the previous page. Opaque.",
-              "maxLength": 2048,
-              "minLength": 1,
-              "type": "string"
-            }
-          },
-          {
-            "description": "Which list. Default: vault.",
-            "in": "query",
-            "name": "kind",
-            "required": false,
-            "schema": {
-              "default": "vault",
-              "description": "Which list. Default: vault.",
-              "enum": [
-                "vault",
-                "computer"
-              ],
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "properties": {
-                    "data": {
-                      "items": {
-                        "$ref": "#/components/schemas/Identity"
-                      },
-                      "type": "array"
-                    },
-                    "nextCursor": {
-                      "description": "Pass as ?cursor= for the next page. null on the last.",
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "data",
-                    "nextCursor"
-                  ],
-                  "type": "object"
-                }
-              }
-            },
-            "description": "One page of identities."
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Bad request."
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Not signed in."
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "You cannot use this vault."
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "No such vault in this organization."
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Validation failed."
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Unexpected error."
-          }
-        },
-        "security": [
-          {
-            "userBearer": []
-          }
-        ],
-        "summary": "List a vault's identities",
-        "x-onecli-access": {
-          "credentials": [
-            "key",
-            "personSession"
-          ],
-          "keyPermission": "manage",
-          "role": "member"
-        }
-      },
-      "post": {
-        "description": "Makes an identity that belongs to this vault and reaches it. It has no auth key yet: make one with POST /v2/identities/{id}/auth-keys. Only who manages the vault may. A computer is never made here: onecli login makes it.",
-        "parameters": [
-          {
-            "description": "Optional. 1 to 255 visible characters. A retry with the same key, path and body returns the first answer (with Idempotent-Replayed: true) for 24 hours. The same key with another path or body is 422 idempotency_conflict.",
-            "in": "header",
-            "name": "Idempotency-Key",
-            "required": false,
-            "schema": {
-              "maxLength": 255,
-              "minLength": 1,
-              "type": "string"
-            }
-          },
-          {
-            "description": "The vault's id.",
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "description": "The vault's id.",
-              "maxLength": 64,
-              "minLength": 1,
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CreateIdentity"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Identity"
-                }
-              }
-            },
-            "description": "The new identity."
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Bad request."
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Not signed in."
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "You can use this vault and may not manage it."
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "No such vault in this organization."
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "The vault already has an identity with this name. The first detail's issue is name_taken."
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Validation failed."
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Unexpected error."
-          }
-        },
-        "security": [
-          {
-            "userBearer": []
-          }
-        ],
-        "summary": "Make an identity for a vault",
-        "x-onecli-access": {
-          "credentials": [
-            "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -14345,7 +13706,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -14485,7 +13846,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -14512,9 +13873,314 @@
         }
       }
     },
+    "/v2/vaults/{id}/machines": {
+      "get": {
+        "description": "The machine identities that belong to one vault, newest first. Never an auth key.",
+        "parameters": [
+          {
+            "description": "The vault's id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "The vault's id.",
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "How many rows, 1 to 100. Default 50.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "description": "How many rows, 1 to 100. Default 50.",
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The nextCursor of the previous page. Opaque.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "description": "The nextCursor of the previous page. Opaque.",
+              "maxLength": 2048,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "items": {
+                        "$ref": "#/components/schemas/Machine"
+                      },
+                      "type": "array"
+                    },
+                    "nextCursor": {
+                      "description": "Pass as ?cursor= for the next page. null on the last.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "data",
+                    "nextCursor"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "One page of machine identities."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Bad request."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not signed in."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "You cannot use this vault."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such vault in this organization."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Validation failed."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unexpected error."
+          }
+        },
+        "security": [
+          {
+            "userBearer": []
+          }
+        ],
+        "summary": "List a vault's machine identities",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "deviceKey",
+            "personSession"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
+      },
+      "post": {
+        "description": "Makes a machine identity that belongs to this vault and reaches it. It has no auth key yet: make one with POST /v2/machines/{id}/auth-keys. Only who manages the vault may.",
+        "parameters": [
+          {
+            "description": "Optional. 1 to 255 visible characters. A retry with the same key, path and body returns the first answer (with Idempotent-Replayed: true) for 24 hours. The same key with another path or body is 422 idempotency_conflict.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "maxLength": 255,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "The vault's id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "The vault's id.",
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateMachine"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Machine"
+                }
+              }
+            },
+            "description": "The new machine identity."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Bad request."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not signed in."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "You can use this vault and may not manage it."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such vault in this organization."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The vault already has a machine identity with this name. The first detail's issue is name_taken."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Validation failed."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unexpected error."
+          }
+        },
+        "security": [
+          {
+            "userBearer": []
+          }
+        ],
+        "summary": "Make a machine identity for a vault",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "deviceKey",
+            "personSession"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
+      }
+    },
     "/v2/vaults/{id}/services": {
       "get": {
-        "description": "The apps and keys in one vault, newest first. Never a value, and nothing derived from one. With deleted=true, the vault's deleted services instead (Recently deleted), the last deleted first. An identity reads the services of a vault it reaches, to choose them for a session, and not the deleted ones (403).",
+        "description": "The apps and keys in one vault, newest first. Never a value, and nothing derived from one. With kind, services of that kind alone. With deleted=true, the vault's deleted services instead (Recently deleted), the last deleted first. An identity reads the services of a vault it reaches, to choose them for a session, and not the deleted ones (403).",
         "parameters": [
           {
             "description": "The vault's id.",
@@ -14563,6 +14229,21 @@
               "enum": [
                 "true",
                 "false"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only services of this kind. Not taken together with deleted=true.",
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "description": "Only services of this kind. Not taken together with deleted=true.",
+              "enum": [
+                "app",
+                "api_key",
+                "llm_key"
               ],
               "type": "string"
             }
@@ -14656,7 +14337,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -14681,8 +14362,9 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession",
-            "identity"
+            "authKey"
           ],
           "keyPermission": "manage",
           "role": "member"
@@ -14804,7 +14486,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -14826,6 +14508,7 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession"
           ],
           "keyPermission": "manage",
@@ -14963,7 +14646,7 @@
                 }
               }
             },
-            "description": "An auth key (oc_auth_...) was sent from an address with too many failed auth key tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
           },
           "500": {
             "content": {
@@ -14988,8 +14671,9 @@
         "x-onecli-access": {
           "credentials": [
             "key",
+            "deviceKey",
             "personSession",
-            "identity"
+            "authKey"
           ],
           "keyPermission": "manage",
           "role": "member"

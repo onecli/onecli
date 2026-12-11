@@ -176,8 +176,6 @@ describe("never outside the vault (wire-level)", () => {
         aSecret,
         b.vault,
         undefined,
-        // The move's count of closed requests, which only its audit row reads.
-        { count: 0 },
       );
       expect(moved.fromVaultId).toBe(cx.ids.vault);
       // The two flushes the `/v2` route makes: the new vault, then the old.

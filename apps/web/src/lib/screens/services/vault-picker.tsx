@@ -27,9 +27,11 @@ import {
 } from "@/lib/screens/vaults/shared-names";
 
 /** A picked vault: what its field shows, and its image when the vault
- *  came from a read that has it. */
-export type PickedVault = Pick<Vault, "id" | "name"> &
-  Partial<Pick<Vault, "logoUrl">>;
+ *  came from a read that has it. Its colour is null only where the
+ *  screen does not know it (a muted tile). */
+export type PickedVault = Pick<Vault, "id" | "name"> & {
+  color: Vault["color"] | null;
+} & Partial<Pick<Vault, "logoUrl">>;
 
 export interface VaultPickerProps {
   /** The id of the label that names the field ("To"). */
@@ -121,7 +123,12 @@ export const VaultPicker = ({
           )}
         >
           {value ? (
-            <VaultTile name={value.name} logoUrl={value.logoUrl} size="sm" />
+            <VaultTile
+              name={value.name}
+              logoUrl={value.logoUrl}
+              color={value.color}
+              size="sm"
+            />
           ) : null}
           <span
             className={cn(
@@ -204,6 +211,8 @@ export const VaultPicker = ({
                             onChange({
                               id: vault.id,
                               name: vault.name,
+                              logoUrl: vault.logoUrl,
+                              color: vault.color,
                             });
                             setOpen(false);
                             type("");

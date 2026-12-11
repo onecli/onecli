@@ -6,13 +6,17 @@ const me = vi.hoisted(() => ({
   data: undefined as { user: { email: string } } | undefined,
 }));
 vi.mock("@/hooks/use-me", () => ({ useMe: () => me }));
-const options = vi.hoisted(() => ({ isError: false, useOnly: false }));
+const options = vi.hoisted(() => ({
+  isError: false,
+  useOnly: false,
+  deviceName: null as string | null,
+}));
 const auth = vi.hoisted(() => ({
   signOut: vi.fn(async () => {}),
   signInWithPassword: undefined as (() => Promise<void>) | undefined,
 }));
 vi.mock("@/providers/auth-provider", () => ({ useAuth: () => auth }));
-// What the server said to "Confirm connection", and to a typed password.
+// What the server said to "Sign in this device", and to a typed password.
 const refusal = vi.hoisted(() => ({
   confirm: null as Error | null,
   identity: null as Error | null,
@@ -23,7 +27,7 @@ const approved = vi.hoisted(() => ({
   done: false,
   firstRunVaultId: null as string | null,
 }));
-/** What "Confirm connection" sends, and the callbacks it passes. */
+/** What "Sign in this device" sends, and the callbacks it passes. */
 interface ConfirmVars {
   code: string;
   organizationId: string;
@@ -50,6 +54,7 @@ vi.mock("./hooks", () => ({
       : {
           organizations: [{ id: "o1", name: "Acme" }],
           useOnly: options.useOnly,
+          deviceName: options.deviceName,
         },
     isPending: false,
     isError: options.isError,
@@ -95,6 +100,7 @@ beforeEach(() => {
   me.data = { user: { email: "dana@acme.test" } };
   options.isError = false;
   options.useOnly = false;
+  options.deviceName = null;
   auth.signOut.mockClear();
   auth.signInWithPassword = undefined;
   refusal.confirm = null;
@@ -123,24 +129,36 @@ describe("the terminal approval page", () => {
     // Only the short part: the whole code is the secret half of the link.
     expect(document.body.textContent).not.toContain(CODE);
     expect(
-      screen.getByRole("button", { name: "Confirm connection" }),
+      screen.getByRole("button", { name: "Sign in this device" }),
     ).toBeEnabled();
     expect(
       screen.getByText(
-        "This makes a key for your terminal and signs this computer in as an identity. The key acts as you, in the vaults you can use. You can revoke both in Settings.",
+        "This device acts as you, in the vaults you can use, and starts agent sessions. Its key lasts 90 days. You can sign it out on your Account page.",
       ),
     ).toBeVisible();
   });
 
-  it("says only an identity is made, before the person confirms, when the terminal asked", () => {
+  it("says the device only starts sessions, before the person confirms, when the terminal asked", () => {
     options.useOnly = true;
     render(<CliAuthConfirm code={CODE} />);
     expect(
       screen.getByText(
-        "This signs this computer in as an identity. It can start agent sessions on the vaults you can use, and nothing else. You can remove it in Settings.",
+        "This device will only start agent sessions, on the vaults you can use. You can sign it out on your Account page.",
       ),
     ).toBeVisible();
     expect(screen.queryByText(/acts as you/)).toBeNull();
+  });
+
+  // The terminal's own label: plain text, and only when it sent one.
+  it("names the terminal by what it calls itself", () => {
+    options.deviceName = "<b>ada-mbp</b>";
+    const { unmount } = render(<CliAuthConfirm code={CODE} />);
+    expect(screen.getByText("Terminal")).toBeVisible();
+    expect(screen.getByText("<b>ada-mbp</b>")).toBeVisible();
+    unmount();
+    options.deviceName = null;
+    render(<CliAuthConfirm code={CODE} />);
+    expect(screen.queryByText("Terminal")).toBeNull();
   });
 
   it("still lets the person approve when their email cannot be read", () => {
@@ -151,7 +169,7 @@ describe("the terminal approval page", () => {
       screen.getByText("Check that this code matches the one in your terminal"),
     ).toBeVisible();
     expect(
-      screen.getByRole("button", { name: "Confirm connection" }),
+      screen.getByRole("button", { name: "Sign in this device" }),
     ).toBeEnabled();
   });
 
@@ -176,7 +194,7 @@ describe("the terminal approval page", () => {
         on?.onSuccess?.({ firstRunVaultId }, vars),
       );
       fireEvent.click(
-        screen.getByRole("button", { name: "Confirm connection" }),
+        screen.getByRole("button", { name: "Sign in this device" }),
       );
     };
 
@@ -203,13 +221,13 @@ describe("the terminal approval page", () => {
       approved.firstRunVaultId = "v1";
       render(<CliAuthConfirm code={CODE} />);
       expect(
-        screen.getByRole("heading", { name: "You're connected" }),
+        screen.getByRole("heading", { name: "Device signed in" }),
       ).toBeVisible();
       expect(screen.getByText("Taking you to the next step…")).toBeVisible();
       // It shows at once: a fade-in would flash a blank page first.
       expect(
         screen
-          .getByRole("heading", { name: "You're connected" })
+          .getByRole("heading", { name: "Device signed in" })
           .closest(".animate-in"),
       ).toBeNull();
       // Nothing to click: the page moves on by itself.

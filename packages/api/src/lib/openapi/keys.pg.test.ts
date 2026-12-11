@@ -360,36 +360,34 @@ describe.skipIf(!PROOF_URL)("managing keys (real PostgreSQL)", () => {
     expect(list.status).toBe(403);
   });
 
-  it("only an approve key reads access requests", async () => {
+  it("only an approve key reads and answers approvals", async () => {
     const manager = await created(
       await makeKey({ name: "manage", permissions: ["manage"] }),
     );
-    for (const path of ["/v2/access-requests", "/v2/access-requests/any"]) {
-      const res = await app.request(path, {
-        headers: keyHeaders(manager.key),
-      });
-      expect(res.status, path).toBe(403);
-    }
-    const answer = await app.request("/v2/access-requests/any", {
+    const list = await app.request("/v2/approvals", {
+      headers: keyHeaders(manager.key),
+    });
+    expect(list.status).toBe(403);
+    const answer = await app.request("/v2/approvals/any", {
       method: "PATCH",
       headers: keyHeaders(manager.key),
-      body: JSON.stringify({ decision: "allow" }),
+      body: JSON.stringify({ decision: "approve" }),
     });
     expect(answer.status).toBe(403);
     const approver = await created(
       await makeKey({ name: "answers", permissions: ["approve"] }),
     );
-    // The approve key is let in: the list answers, and an id nobody has is
-    // not found (not refused).
-    for (const [path, status] of [
-      ["/v2/access-requests", 200],
-      ["/v2/access-requests/any", 404],
-    ] as const) {
-      const res = await app.request(path, {
-        headers: keyHeaders(approver.key),
-      });
-      expect(res.status, path).toBe(status);
-    }
+    // The approve key is let in: neither call is refused for its key.
+    const listed = await app.request("/v2/approvals", {
+      headers: keyHeaders(approver.key),
+    });
+    expect(listed.status).not.toBe(403);
+    const answered = await app.request("/v2/approvals/any", {
+      method: "PATCH",
+      headers: keyHeaders(approver.key),
+      body: JSON.stringify({ decision: "approve" }),
+    });
+    expect(answered.status).not.toBe(403);
   });
 
   it("an old oc_ key, stored as its hash, keeps its one workspace", async () => {

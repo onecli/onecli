@@ -420,14 +420,13 @@ describe.skipIf(!PROOF_URL)("/v2/org/apps/{provider} (real PostgreSQL)", () => {
           scope: "organization",
           appConfigId: id,
           fields: ["clientId", "clientSecret"],
-          closedRequests: 0,
         },
       },
       {
         action: "delete",
         userId: OWNER,
         source: "api",
-        metadata: { provider: APP, scope: "organization", closedRequests: 0 },
+        metadata: { provider: APP, scope: "organization" },
       },
     ]);
     expect(JSON.stringify(rows)).not.toContain(FIRST);

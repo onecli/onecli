@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import {
+  act,
   cleanup,
   render,
   screen,
@@ -20,7 +21,6 @@ import {
 import type { Me } from "@/lib/api/me";
 import type { V2Page } from "@/lib/api/v2-client";
 import type { Vault, VaultListQuery } from "@/lib/api/v2-vaults";
-import type { AccessRequest } from "@/lib/api/v2-access-requests";
 import type { V2Approval, V2ApprovalList } from "@/lib/api/v2-approvals";
 import { stubMatchMedia } from "@/test/match-media";
 import { aVault } from "@/lib/screens/vaults/vault-fixtures";
@@ -75,33 +75,6 @@ const listWaiting = vi.hoisted(() =>
 vi.mock("@/lib/api/v2-approvals", () => ({
   list: listWaiting,
   decide: vi.fn(),
-}));
-
-// The bell's other read: what agent sessions asked for.
-const listAsked = vi.hoisted(() =>
-  vi.fn<
-    (query: {
-      vaultId?: string | null;
-      status?: string | null;
-    }) => Promise<V2Page<AccessRequest>>
-  >(async () => ({ data: [], nextCursor: null })),
-);
-// The bell's badge reads the API's own count of waiting access requests.
-const readCounts = vi.hoisted(() =>
-  vi.fn(async () => ({
-    vaults: 0,
-    sharedVaults: 0,
-    services: 0,
-    serviceVaults: 0,
-    sessions: 0,
-    accessRequests: 0,
-  })),
-);
-vi.mock("@/lib/api/v2-counts", () => ({ counts: readCounts }));
-vi.mock("@/lib/api/v2-access-requests", () => ({
-  list: listAsked,
-  get: vi.fn(),
-  answer: vi.fn(),
 }));
 
 // The hosted-only parts, by default as the public build has them (its
@@ -182,6 +155,42 @@ vi.mock("@private/help", async () => {
       edition.hosted ? <HostedHelp /> : <publicCopy.HelpEntry {...props} />,
   };
 });
+
+// Get started's reads. Each vault answers for itself: v1 has nothing yet,
+// v2 is set up (a machine, a service of its own and a session). The
+// person has no device.
+const SET_UP_VAULT = "v2";
+const getStarted = vi.hoisted(() => ({
+  listDevices: vi.fn(async () => ({ data: [], nextCursor: null })),
+  listMachines: vi.fn(async (vaultId: string) => ({
+    data: vaultId === "v2" ? [{ id: "mch1" }] : [],
+    nextCursor: null,
+  })),
+  listServices: vi.fn(async (vaultId: string) => ({
+    data: vaultId === "v2" ? [{ id: "gh", hosts: ["api.github.com"] }] : [],
+    nextCursor: null,
+  })),
+  listSessions: vi.fn(async (query: { vaultId?: string }) => ({
+    data: query.vaultId === "v2" ? [{ id: "s1" }] : [],
+    nextCursor: null,
+  })),
+}));
+vi.mock("@/lib/api/v2-devices", async (original) => ({
+  ...(await original<typeof import("@/lib/api/v2-devices")>()),
+  listDevices: getStarted.listDevices,
+}));
+vi.mock("@/lib/api/v2-machines", async (original) => ({
+  ...(await original<typeof import("@/lib/api/v2-machines")>()),
+  listOfVault: getStarted.listMachines,
+}));
+vi.mock("@/lib/api/v2-services", async (original) => ({
+  ...(await original<typeof import("@/lib/api/v2-services")>()),
+  list: getStarted.listServices,
+}));
+vi.mock("@/lib/api/v2-agent-sessions", async (original) => ({
+  ...(await original<typeof import("@/lib/api/v2-agent-sessions")>()),
+  list: getStarted.listSessions,
+}));
 
 const { ScreensShell } = await import("./screens-shell");
 const { ApiScopeProvider } = await import("@/providers/api-scope-provider");
@@ -277,9 +286,6 @@ afterEach(() => {
   signOut.mockClear();
   setTheme.mockClear();
   listWaiting.mockReset();
-  listAsked.mockReset();
-  listAsked.mockResolvedValue({ data: [], nextCursor: null });
-  readCounts.mockClear();
   listWaiting.mockResolvedValue({
     data: [],
     nextCursor: null,
@@ -289,9 +295,6 @@ afterEach(() => {
   getVault.mockReset();
   push.mockClear();
 });
-
-const { anAccessRequest } =
-  await import("@/lib/screens/sessions/session-fixtures");
 
 describe("ScreensShell", () => {
   it("starts with a skip link to the page's main region", async () => {
@@ -310,7 +313,7 @@ describe("ScreensShell", () => {
     expect(main).toContainElement(screen.getByText("the page"));
   });
 
-  it("draws the page, the open vault's five rows, the organization's Usage, and Docs", async () => {
+  it("draws the page, the open vault's four rows, the organization's Usage, and Docs", async () => {
     getMe.mockReturnValue(new Promise(() => {}));
     show("/o/o1/v/v1/services");
     expect(screen.getByText("the page")).toBeInTheDocument();
@@ -322,8 +325,7 @@ describe("ScreensShell", () => {
       ["Overview", "/o/o1/v/v1"],
       ["Agent sessions", "/o/o1/v/v1/sessions"],
       ["Services", "/o/o1/v/v1/services"],
-      ["Identities", "/o/o1/v/v1/identities"],
-      ["Activity", "/o/o1/v/v1/activity"],
+      ["Access", "/o/o1/v/v1/access"],
     ]);
     expect(links("Organization")).toEqual([["Usage", "/o/o1/usage"]]);
     // One menu: no Vaults row, no Agents row, no Settings row.
@@ -348,8 +350,7 @@ describe("ScreensShell", () => {
       "/o/o1/v/v2",
       "/o/o1/v/v2/sessions",
       "/o/o1/v/v2/services",
-      "/o/o1/v/v2/identities",
-      "/o/o1/v/v2/activity",
+      "/o/o1/v/v2/access",
     ]);
     // Usage is the page: no vault row is lit.
     for (const row of vault.getAllByRole("link"))
@@ -366,15 +367,14 @@ describe("ScreensShell", () => {
     const vault = within(screen.getByRole("navigation", { name: "Vault" }));
     expect(
       vault.getAllByRole("link").map((a) => a.getAttribute("href")),
-    ).toEqual(["/o/o1", "/o/o1", "/o/o1", "/o/o1", "/o/o1"]);
+    ).toEqual(["/o/o1", "/o/o1", "/o/o1", "/o/o1"]);
   });
 
   it.each([
     ["/o/o1/v/v1", "Overview"],
     ["/o/o1/v/v1/services/svc1", "Services"],
     ["/o/o1/v/v1/sessions/a1", "Agent sessions"],
-    ["/o/o1/v/v1/identities/idn1", "Identities"],
-    ["/o/o1/v/v1/activity", "Activity"],
+    ["/o/o1/v/v1/access/machines/mch1", "Access"],
   ])("on %s, marks only %s as current", (pathname, current) => {
     getMe.mockReturnValue(new Promise(() => {}));
     show(pathname);
@@ -441,54 +441,6 @@ describe("ScreensShell", () => {
     expect(listWaiting).toHaveBeenCalledWith(null);
   });
 
-  it("counts held calls and access requests together, and lists both", async () => {
-    getMe.mockReturnValue(new Promise(() => {}));
-    listWaiting.mockResolvedValue({
-      data: [WAITING],
-      nextCursor: null,
-      truncated: false,
-    });
-    listAsked.mockResolvedValue({
-      data: [anAccessRequest({ sessionName: "release-bot" })],
-      nextCursor: null,
-    });
-    // The badge's number is the API's count, not the length of a page.
-    readCounts.mockResolvedValueOnce({
-      vaults: 1,
-      sharedVaults: 0,
-      services: 0,
-      serviceVaults: 0,
-      sessions: 1,
-      accessRequests: 1,
-    });
-    const { container } = show("/o/o1/v/v1");
-    await userEvent.click(
-      await screen.findByRole("button", { name: "2 requests waiting on you" }),
-    );
-    expect(
-      container.querySelector('[data-slot="waiting-badge"]'),
-    ).toHaveTextContent("2");
-    // Every vault's, and only what nobody answered yet: with no status the
-    // API lists the answered ones too.
-    expect(listAsked).toHaveBeenCalledWith({
-      vaultId: null,
-      status: "pending",
-    });
-    const list = await screen.findByRole("dialog", {
-      name: "Requests waiting on you",
-    });
-    expect(
-      await within(list).findByRole("link", { name: "release-bot" }),
-    ).toHaveAttribute("href", "/o/o1/v/v1/sessions/s1");
-    expect(within(list).getByText("Deploy bot")).toBeVisible();
-    // The bell lists every vault's: each row says which vault.
-    expect(await within(list).findAllByText(/^On /)).toHaveLength(2);
-    expect(within(list).getByRole("button", { name: "Allow" })).toBeEnabled();
-    expect(within(list).getAllByRole("button", { name: "Deny" })).toHaveLength(
-      2,
-    );
-  });
-
   it("shows the bell with no badge when nothing waits", async () => {
     getMe.mockReturnValue(new Promise(() => {}));
     const { container } = show("/o/o1");
@@ -519,7 +471,7 @@ describe("ScreensShell", () => {
     expect(within(list).getByRole("button", { name: "Approve" })).toBeEnabled();
     expect(
       within(list).getByRole("link", { name: "All activity" }),
-    ).toHaveAttribute("href", "/o/o1/v/v1/activity");
+    ).toHaveAttribute("href", "/o/o1/usage/activity?vault=v1");
   });
 
   // The held calls' answer has no cursor: it says a cut with `truncated`.
@@ -543,7 +495,7 @@ describe("ScreensShell", () => {
     ).toBeVisible();
   });
 
-  it("has no way to all activity before a vault is known: Activity is a vault's page", async () => {
+  it("before a vault is known, All activity opens every vault's requests", async () => {
     getMe.mockReturnValue(new Promise(() => {}));
     show("/o/o1/vaults");
     await userEvent.click(
@@ -553,8 +505,8 @@ describe("ScreensShell", () => {
       name: "Requests waiting on you",
     });
     expect(
-      within(list).queryByRole("link", { name: "All activity" }),
-    ).toBeNull();
+      within(list).getByRole("link", { name: "All activity" }),
+    ).toHaveAttribute("href", "/o/o1/usage/activity");
   });
 
   it("says when nothing waits, inside the opened list", async () => {
@@ -723,8 +675,8 @@ describe("ScreensShell: the vault switcher", () => {
     show("/o/o1/v/v2");
     await userEvent.click(await trigger("Staging"));
     expect(await options()).toEqual([
-      "EnEngineering",
-      "StStaging, open now",
+      "EEngineering",
+      "SStaging, open now",
       "All vaults",
       "New vault",
     ]);
@@ -740,8 +692,8 @@ describe("ScreensShell: the vault switcher", () => {
     show("/o/o1/v/v1");
     await userEvent.click(await trigger("Engineering"));
     expect(await options()).toEqual([
-      "EnEngineering, open now",
-      "DvDana's vault",
+      "EEngineering, open now",
+      "DDana's vault",
       "All vaults",
       "New vault",
     ]);
@@ -790,7 +742,7 @@ describe("ScreensShell: the vault switcher", () => {
     );
     await waitFor(() => expect(pickVaults).toHaveBeenLastCalledWith("team 7"));
     await waitFor(async () =>
-      expect(await options()).toEqual(["T7Team 77", "All vaults", "New vault"]),
+      expect(await options()).toEqual(["TTeam 77", "All vaults", "New vault"]),
     );
   });
 
@@ -958,7 +910,7 @@ describe("the profile in the new shell", () => {
   });
 });
 
-describe("ScreensShell: the wordmark and Search", () => {
+describe("ScreensShell: the wordmark", () => {
   it("draws the OneCLI logo picture, linking to the organization's home", () => {
     getMe.mockReturnValue(new Promise(() => {}));
     show("/o/o1/vaults");
@@ -976,108 +928,18 @@ describe("ScreensShell: the wordmark and Search", () => {
     ]);
   });
 
-  it("has a Search button in the top bar, its ⌘K hint in a tooltip, that opens the dialog", async () => {
-    getMe.mockReturnValue(new Promise(() => {}));
-    const { container } = show("/o/o1");
-    const search = screen.getByRole("button", { name: "Search" });
-    expect(
-      container.querySelector('[data-slot="screens-top-bar"]'),
-    ).toContainElement(search);
-    // The icon carries no words: Search is its name.
-    expect(search).toHaveTextContent("");
-    expect(search).toHaveAttribute("aria-keyshortcuts", "Meta+K Control+K");
-    await userEvent.hover(search);
-    const tip = await screen.findByRole("tooltip");
-    expect(tip).toHaveTextContent("Search");
-    expect(tip).toHaveTextContent("⌘K");
-    await userEvent.click(search);
-    expect(
-      await screen.findByPlaceholderText("Search pages and vaults…"),
-    ).toBeInTheDocument();
-  });
-
-  it("opens on Ctrl+K and ⌘K, claiming the key only to open", async () => {
+  it("has no Search in the top bar, and ⌘K opens nothing", () => {
     getMe.mockReturnValue(new Promise(() => {}));
     show("/o/o1");
-    const ctrl = new KeyboardEvent("keydown", {
-      key: "k",
-      ctrlKey: true,
-      cancelable: true,
-    });
-    document.dispatchEvent(ctrl);
-    expect(ctrl.defaultPrevented).toBe(true);
-    await screen.findByPlaceholderText("Search pages and vaults…");
-    const again = new KeyboardEvent("keydown", {
+    expect(screen.queryByRole("button", { name: "Search" })).toBeNull();
+    const typed = new KeyboardEvent("keydown", {
       key: "k",
       metaKey: true,
       cancelable: true,
     });
-    document.dispatchEvent(again);
-    expect(again.defaultPrevented).toBe(false);
-    const plain = new KeyboardEvent("keydown", { key: "k", cancelable: true });
-    document.dispatchEvent(plain);
-    expect(plain.defaultPrevented).toBe(false);
-  });
-
-  it("leaves Ctrl+K alone while the user types in a field", () => {
-    getMe.mockReturnValue(new Promise(() => {}));
-    show("/o/o1");
-    const field = document.createElement("input");
-    document.body.append(field);
-    const typed = new KeyboardEvent("keydown", {
-      key: "k",
-      ctrlKey: true,
-      cancelable: true,
-      bubbles: true,
-    });
-    field.dispatchEvent(typed);
+    document.dispatchEvent(typed);
     expect(typed.defaultPrevented).toBe(false);
-    expect(
-      screen.queryByPlaceholderText("Search pages and vaults…"),
-    ).toBeNull();
-    field.remove();
-  });
-
-  it("lists the open vault's pages, Usage and the vaults from /v2, and goes to the one picked", async () => {
-    getMe.mockReturnValue(new Promise(() => {}));
-    show("/o/o1/v/v2");
-    await userEvent.click(screen.getByRole("button", { name: "Search" }));
-    const dialog = within(await screen.findByRole("dialog"));
-    expect(
-      dialog
-        .getAllByRole("option")
-        .slice(0, 6)
-        .map((row) => row.textContent),
-    ).toEqual([
-      "Overview",
-      "Agent sessions",
-      "Services",
-      "Identities",
-      "Activity",
-      "Usage",
-    ]);
-    await userEvent.click(dialog.getByRole("option", { name: "Services" }));
-    expect(push).toHaveBeenCalledWith("/o/o1/v/v2/services");
-
-    await userEvent.click(screen.getByRole("button", { name: "Search" }));
-    const again = within(await screen.findByRole("dialog"));
-    await userEvent.click(await again.findByText("Engineering"));
-    expect(push).toHaveBeenLastCalledWith("/o/o1/v/v1");
-    expect(pickVaults).toHaveBeenCalled();
-  });
-
-  it("says what to do when the vault search fails", async () => {
-    getMe.mockReturnValue(new Promise(() => {}));
-    pickVaults.mockRejectedValue(new Error("down"));
-    show("/o/o1");
-    await userEvent.click(screen.getByRole("button", { name: "Search" }));
-    await userEvent.type(
-      await screen.findByPlaceholderText("Search pages and vaults…"),
-      "zzz",
-    );
-    expect(
-      await screen.findByText("Could not search vaults. Close and try again."),
-    ).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 });
 
@@ -1306,7 +1168,7 @@ describe("ScreensShell: switching organization", () => {
     await waitFor(() =>
       expect(
         screen.getAllByRole("option").map((row) => row.textContent),
-      ).toEqual(["SvSecond vault, open now", "All vaults", "New vault"]),
+      ).toEqual(["SSecond vault, open now", "All vaults", "New vault"]),
     );
   });
 
@@ -1319,5 +1181,70 @@ describe("ScreensShell: switching organization", () => {
     switchTo("/o/o2");
     expect(screen.queryByRole("dialog")).toBeNull();
     edition.hosted = false;
+  });
+});
+
+describe("ScreensShell: Get started", () => {
+  beforeEach(() => {
+    for (const read of Object.values(getStarted)) read.mockClear();
+  });
+  const getStartedCard = () =>
+    screen.queryByRole("region", { name: "Get started" });
+
+  it("is in the sidebar of the open vault while it has steps left", async () => {
+    getMe.mockResolvedValue(ME);
+    show("/o/o1/v/v1");
+    const card = await screen.findByRole("region", { name: "Get started" });
+    expect(within(card).getByText("0 of 3")).toBeVisible();
+    expect(getStarted.listServices).toHaveBeenCalledWith("v1", null, null, 2);
+  });
+
+  // `/account` names no organization, so its reads would not be the
+  // vault's: the card is not drawn there, and asks nothing.
+  it("is not drawn on /account, and asks nothing there", async () => {
+    getMe.mockResolvedValue(ME);
+    window.localStorage.setItem("onecli:last-vault:o1", "v1");
+    show("/account");
+    await screen.findByRole("button", { name: /account menu/ });
+    expect(getStartedCard()).toBeNull();
+    expect(getStarted.listDevices).not.toHaveBeenCalled();
+    expect(getStarted.listServices).not.toHaveBeenCalled();
+  });
+
+  // "Setup done" is for the vault the person watched being set up. Another
+  // vault that was set up already does not say it.
+  it("keeps what it saw to each vault: a vault set up already has no card", async () => {
+    getMe.mockResolvedValue(ME);
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const tree = () => (
+      <QueryClientProvider client={client}>
+        <ApiScopeProvider>
+          <ScreensShell>
+            <p>the page</p>
+          </ScreensShell>
+        </ApiScopeProvider>
+      </QueryClientProvider>
+    );
+    state.pathname = "/o/o1/v/v1";
+    const view = render(tree());
+    expect(
+      await screen.findByRole("region", { name: "Get started" }),
+    ).toBeVisible();
+    state.pathname = `/o/o1/v/${SET_UP_VAULT}`;
+    view.rerender(tree());
+    await waitFor(() =>
+      expect(getStarted.listSessions).toHaveBeenCalledWith({
+        vaultId: SET_UP_VAULT,
+        limit: 1,
+      }),
+    );
+    // Every read for it has answered and been drawn.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(getStartedCard()).toBeNull();
+    expect(screen.queryByText("Setup done")).toBeNull();
   });
 });

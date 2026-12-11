@@ -49,6 +49,12 @@ export interface AuthContext {
   /** The managing key's id, when the caller used one. Safe to log. */
   keyId?: string;
   /**
+   * The device the caller used, when a device key acted as its person:
+   * the device's identity id and its key's id. Safe to log. A session such
+   * a call starts is the device's.
+   */
+  device?: { identityId: string; keyId: string };
+  /**
    * What the key may do, when the caller used a key. Unset for a signed-in
    * session, which may do everything its person can.
    */
@@ -122,7 +128,8 @@ export type SessionThrottle = import("hono").MiddlewareHandler;
 export type AgentSessionRequestThrottle = import("hono").MiddlewareHandler;
 
 /**
- * Edition limit on failed auth key tries (`oc_auth_`), per client address.
+ * Edition limit on failed tries of an identity's key (`oc_auth_` or
+ * `oc_device_`), per client address.
  * Only failures count, so many good calls from one address (a build farm
  * behind one NAT) are never slowed, and no identity is ever locked: a
  * stranger sending bad keys for it stops nobody but their own address.

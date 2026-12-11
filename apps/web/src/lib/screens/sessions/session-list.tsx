@@ -1,7 +1,6 @@
 "use client";
 
-import { sessionSearchFrom } from "./session-words";
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Plug } from "lucide-react";
 import { Button } from "@onecli/ui/components/button";
 import {
@@ -12,33 +11,37 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@onecli/ui/components/empty";
-import {
-  ToggleGroup,
-  ToggleGroupItem,
-} from "@onecli/ui/components/toggle-group";
 import { useVaultSessions } from "@/hooks/use-agent-sessions";
 import { useDebouncedSearch } from "@/hooks/use-debounced-search";
 import {
-  SESSION_LIST_STATES,
   SESSIONS_PAGE_SIZE,
   type AgentSessionSummary,
-  type SessionListState,
 } from "@/lib/api/v2-agent-sessions";
+import { SlidingNav } from "@/lib/components/sliding-tabs-list";
+import { sessionPath } from "@/lib/navigation";
 import { DeadPage } from "@/lib/screens/dead-page";
 import { isDeadCursor, requestIdOf } from "@/lib/screens/refusals";
 import { ScreenError } from "@/lib/screens/screen-error";
 import { TrailPager } from "@/lib/screens/trail-pager";
-import { pushUrl, replaceUrl } from "@/lib/shallow-url";
+import { replaceUrl } from "@/lib/shallow-url";
 import { EndSessionDialog } from "./end-session-dialog";
 import { ChangeSessionEndDialog } from "./change-session-end-dialog";
 import { SessionsSearch } from "./sessions-search";
 import { SessionsTable } from "./sessions-table";
 import { StartAgainDialog } from "./start-again-dialog";
+import {
+  SESSION_LIST_TABS,
+  SESSION_LIST_TAB_WORDS,
+  inListOrder,
+  sessionSearchFrom,
+  sessionStatusOf,
+  type SessionListTab,
+} from "./session-words";
 
-/** Where a vault's list of sessions is: its half, its search, its page. */
+/** Where a vault's list of sessions is: its tab, its search, its page. */
 export interface SessionListPlace {
-  /** `?status=`: live (the default) or ended. */
-  state: SessionListState;
+  /** `?status=`: every session (the default), or `live` for the active. */
+  state: SessionListTab;
   /** `?q=`: the search, or "" for none. */
   q: string;
   /** `?cursor=`: the page of the list, or null for the first. */
@@ -54,42 +57,39 @@ export interface SessionListProps {
   place: SessionListPlace;
   /** The URL of this list at another place. */
   hrefOf: (place: SessionListPlace) => string;
-  /** New agent session, in the block a list with no live session shows.
+  /** New agent session, in the block a list with no session shows.
    *  Unset where the page cannot start one. */
   start?: React.ReactNode;
   /** What the list says of itself. Unset: a vault's words. */
   words?: SessionListWords;
   /** Drawn at the end of the toolbar: the page's New agent session. */
   toolbarEnd?: React.ReactNode;
+  /** This page with a session's panel over it: a row opens its session
+   *  there, in place. Left out: a session's name opens it over its vault's
+   *  list, another page. */
+  panelHref?: (session: AgentSessionSummary) => string;
 }
 
 /** The words that differ with whose sessions the list holds. */
 export interface SessionListWords {
-  /** The block a list with no live session shows. */
-  noneLive: { title: string; description: string };
+  /** The block a list with no session on its tab shows. */
+  none: (tab: SessionListTab) => { title: string; description: string };
   /** The title over a read that failed. */
   loadFailed: string;
   /** The sentence for a search that found nothing. */
-  noMatch: (state: SessionListState, q: string) => string;
+  noMatch: (tab: SessionListTab, q: string) => string;
 }
 
 const VAULT_WORDS: SessionListWords = {
-  noneLive: {
-    title: "No live agent sessions",
+  none: (tab) => ({
+    title:
+      tab === "live" ? "No active agent sessions" : "No agent sessions yet",
     description:
       "A session is what an agent runs with: the services you tick, until the time you choose, and nothing else. Start one and hand its token to your agent.",
-  },
+  }),
   loadFailed: "Could not load this vault's agent sessions",
-  noMatch: (state, q) =>
-    `No ${state} session on this vault has “${q}” in its name.`,
-};
-
-const isListState = (value: string): value is SessionListState =>
-  SESSION_LIST_STATES.some((state) => state === value);
-
-const STATE_WORDS: Record<SessionListState, string> = {
-  live: "Live",
-  ended: "Ended",
+  noMatch: (tab, q) =>
+    `No ${tab === "live" ? "active session" : "session"} on this vault has “${q}” in its name.`,
 };
 
 type Acting = {
@@ -99,13 +99,12 @@ type Acting = {
 
 /**
  * A vault's agent sessions, or the ones one identity started, newest
- * first: Live or Ended, with search and pages. Its place is in the URL, so
- * a reload and a shared link show the same rows. Only one page is ever
- * asked for.
+ * first, under two tabs: All sessions and Active sessions (the ones not
+ * over), with search and pages. Its place is in the URL, so a reload and a
+ * shared link show the same rows. Only one page is ever asked for.
  *
- * An identity's list has no Start again and no "Started by": the new
- * session would be the person's own and never show here, and every row
- * would name the identity whose page this is.
+ * An identity's list has no Start again: the new session would be the
+ * person's own and never show here.
  */
 export const SessionList = ({
   orgId,
@@ -116,6 +115,7 @@ export const SessionList = ({
   start,
   words = VAULT_WORDS,
   toolbarEnd,
+  panelHref,
 }: SessionListProps) => {
   const { state, q, cursor } = place;
 
@@ -130,12 +130,19 @@ export const SessionList = ({
 
   const sessions = useVaultSessions(
     vaultId,
-    state,
+    sessionStatusOf(state),
     q,
     cursor,
     identityId ?? null,
   );
-  const rows = sessions.data?.data;
+  const page = sessions.data?.data;
+  // The last tab's rows stay while this one loads, unless it had none: an
+  // empty list is this tab's word only once this tab answers.
+  const kept = sessions.isPlaceholderData && page?.length === 0;
+  const rows = useMemo(
+    () => (page && !kept ? inListOrder(page) : undefined),
+    [page, kept],
+  );
   const nextCursor = sessions.data?.nextCursor ?? null;
 
   // The session a dialog is about stays while the dialog fades out.
@@ -177,28 +184,17 @@ export const SessionList = ({
       );
     if (deadLink || (rows?.length === 0 && cursor !== null))
       return <DeadPage firstHref={firstHref} />;
-    if (none && state === "live")
+    if (none)
       return (
         <Empty className="bg-card rounded-lg border">
           <EmptyHeader>
             <EmptyMedia variant="icon">
               <Plug aria-hidden="true" />
             </EmptyMedia>
-            <EmptyTitle>{words.noneLive.title}</EmptyTitle>
-            <EmptyDescription>{words.noneLive.description}</EmptyDescription>
+            <EmptyTitle>{words.none(state).title}</EmptyTitle>
+            <EmptyDescription>{words.none(state).description}</EmptyDescription>
           </EmptyHeader>
           {start ? <EmptyContent>{start}</EmptyContent> : null}
-        </Empty>
-      );
-    if (none)
-      return (
-        <Empty className="bg-card rounded-lg border">
-          <EmptyHeader>
-            <EmptyTitle>No ended sessions</EmptyTitle>
-            <EmptyDescription>
-              A session that ended or expired is listed here for 30 days.
-            </EmptyDescription>
-          </EmptyHeader>
         </Empty>
       );
     if (rows?.length === 0)
@@ -220,14 +216,17 @@ export const SessionList = ({
     return (
       <>
         <SessionsTable
-          orgId={orgId}
+          hrefOf={
+            panelHref ??
+            ((session) => sessionPath(orgId, session.vaultId, session.id))
+          }
+          inPlace={panelHref !== undefined}
           state={state}
           sessions={rows}
           stale={sessions.isPlaceholderData}
           onChangeEnd={act("changeEnd")}
           onEnd={act("end")}
           onStartAgain={identityId === undefined ? act("again") : undefined}
-          hideStartedBy={identityId !== undefined}
         />
         {rows ? (
           <TrailPager
@@ -247,40 +246,33 @@ export const SessionList = ({
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div
-          ref={searchBox}
-          className="flex flex-col gap-3 sm:flex-1 sm:flex-row sm:items-center"
-        >
-          <ToggleGroup
-            type="single"
-            variant="segmented"
-            aria-label="Which sessions"
-            value={state}
-            onValueChange={(next) => {
-              // Back returns to the other half: a history entry of its own.
-              // It takes the search as typed: a search still waiting to be
-              // asked for goes along, and is not lost or asked twice.
-              if (isListState(next) && next !== state)
-                pushUrl(
-                  hrefOf({
-                    state: next,
-                    q: sessionSearchFrom(typed),
-                    cursor: null,
-                  }),
-                );
-            }}
-          >
-            {SESSION_LIST_STATES.map((value) => (
-              <ToggleGroupItem key={value} value={value}>
-                {STATE_WORDS[value]}
-              </ToggleGroupItem>
-            ))}
-          </ToggleGroup>
-          {none ? null : <SessionsSearch value={typed} onChange={search} />}
+      {/* Links, not tabs: each is its own address, and Back returns to the
+          other. A tab opens at its first page, in place. */}
+      <SlidingNav
+        label="Which sessions"
+        className="w-full"
+        current={state}
+        inPlace
+        links={SESSION_LIST_TABS.map((tab) => ({
+          key: tab,
+          label: SESSION_LIST_TAB_WORDS[tab],
+          // The search as typed: one still waiting to be asked for goes
+          // along, and is not lost.
+          href: hrefOf({
+            state: tab,
+            q: sessionSearchFrom(typed),
+            cursor: null,
+          }),
+        }))}
+      />
+      {none ? null : (
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div ref={searchBox} className="sm:flex-1">
+            <SessionsSearch value={typed} onChange={search} />
+          </div>
+          {toolbarEnd}
         </div>
-        {none && state === "live" ? null : toolbarEnd}
-      </div>
+      )}
       {body}
       <EndSessionDialog
         session={acting?.what === "end" ? acting.session : null}

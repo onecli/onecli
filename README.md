@@ -181,9 +181,6 @@ onecli check POST https://api.github.com/repos/acme/app/issues
 
 # Run one command through the gateway
 onecli exec -- gh issue create --title "Flaky test"
-
-# Missing a service? Ask your person for it
-onecli request stripe
 ```
 
 `onecli exec` works on an agent that's already running. To make it permanent, `onecli attach` writes the OneCLI skill and proxy settings into the agent's own config, and they apply from its next start.

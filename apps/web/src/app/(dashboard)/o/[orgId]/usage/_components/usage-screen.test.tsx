@@ -170,21 +170,25 @@ describe("Usage", () => {
     );
     expect(
       listOf("By vault").getByRole("link", { name: "Engineering" }),
-    ).toHaveAttribute("href", `/o/o1/v/v1/activity?${SPAN}`);
+    ).toHaveAttribute("href", `/o/o1/usage/activity?vault=v1&${SPAN}`);
     expect(listOf("By vault").getByText("vault_no…")).toBeVisible();
-    expect(listOf("Busiest sessions").getByText("Prod bot")).toBeVisible();
+    expect(listOf("By agent session").getByText("Prod bot")).toBeVisible();
     expect(
-      listOf("Busiest sessions").queryByText(/Removed session/),
+      listOf("By agent session").queryByText(/Removed session/),
     ).toBeNull();
-    // Counted over every vault: there is no one log to open.
-    expect(listOf("By result").getByText("Blocked")).toBeVisible();
+    // Counted over every vault: each opens the log of every vault, with
+    // no ?vault=.
+    const everyVault = /^\/o\/o1\/usage\/activity\?(?!.*vault=)/;
     expect(
-      listOf("By result").queryByRole("link", { name: "Blocked" }),
-    ).toBeNull();
+      listOf("By result").getByRole("link", { name: "Blocked" }),
+    ).toHaveAttribute("href", expect.stringMatching(everyVault));
+    // A session opens in its panel, over this page.
     expect(
-      listOf("Busiest sessions").queryByRole("link", { name: "Prod bot" }),
-    ).toBeNull();
-    expect(screen.getByText("Requests · since 1 Nov").closest("a")).toBeNull();
+      listOf("By agent session").getByRole("link", { name: "Prod bot" }),
+    ).toHaveAttribute("href", "/o/o1/usage?open=s1");
+    expect(
+      screen.getByText("Requests · since 1 Nov").closest("a"),
+    ).toHaveAttribute("href", expect.stringMatching(everyVault));
     expect(listOf("By result").getByText("Not recorded")).toBeVisible();
     // Allowed first, then blocked, then the unrecorded rest.
     expect(
@@ -206,7 +210,7 @@ describe("Usage", () => {
       screen.getByText("Requests today (UTC)").closest("a"),
     ).toHaveAttribute(
       "href",
-      "/o/o1/v/v1/activity?time=range&from=2026-11-30T00%3A00%3A00.000Z&to=2026-11-30T23%3A59%3A59.999Z",
+      "/o/o1/usage/activity?vault=v1&time=range&from=2026-11-30T00%3A00%3A00.000Z&to=2026-11-30T23%3A59%3A59.999Z",
     );
   });
 
@@ -216,12 +220,15 @@ describe("Usage", () => {
     await screen.findByText("Requests · since 1 Nov");
     expect(
       screen.getByText("Requests · since 1 Nov").closest("a"),
-    ).toHaveAttribute("href", `/o/o1/v/v1/activity?session=s1&${SPAN}`);
+    ).toHaveAttribute(
+      "href",
+      `/o/o1/usage/activity?vault=v1&session=s1&${SPAN}`,
+    );
     expect(
       screen.getByText("Allowed · 24 blocked").closest("a"),
     ).toHaveAttribute(
       "href",
-      `/o/o1/v/v1/activity?session=s1&result=allowed&${SPAN}`,
+      `/o/o1/usage/activity?vault=v1&session=s1&result=allowed&${SPAN}`,
     );
     expect(
       within(screen.getByRole("list", { name: "Requests by day" })).getByRole(
@@ -230,20 +237,22 @@ describe("Usage", () => {
       ),
     ).toHaveAttribute(
       "href",
-      "/o/o1/v/v1/activity?session=s1&time=range&from=2026-11-02T00%3A00%3A00.000Z&to=2026-11-02T23%3A59%3A59.999Z",
+      "/o/o1/usage/activity?vault=v1&session=s1&time=range&from=2026-11-02T00%3A00%3A00.000Z&to=2026-11-02T23%3A59%3A59.999Z",
     );
     // The By cards: a vault row keeps the page's session (its count is that
-    // session's), a session row and a result row open the page's vault.
+    // session's), a result row opens the page's vault.
     const href = (name: string) =>
       screen.getByRole("link", { name }).getAttribute("href") ?? "";
     const query = (name: string) =>
       new URLSearchParams(href(name).split("?")[1]);
-    expect(href("Engineering")).toMatch(/^\/o\/o1\/v\/v1\/activity\?/);
+    expect(href("Engineering")).toMatch(/^\/o\/o1\/usage\/activity\?/);
+    expect(query("Engineering").get("vault")).toBe("v1");
     expect(query("Engineering").get("session")).toBe("s1");
     expect(query("Engineering").get("time")).toBe("range");
-    expect(href("Docs bot")).toBe(`/o/o1/v/v1/activity?session=s2&${SPAN}`);
+    // A session opens in its panel here, the page's filters kept.
+    expect(href("Docs bot")).toBe("/o/o1/usage?vault=v1&session=s1&open=s2");
     expect(href("Blocked")).toBe(
-      `/o/o1/v/v1/activity?session=s1&result=blocked&${SPAN}`,
+      `/o/o1/usage/activity?vault=v1&session=s1&result=blocked&${SPAN}`,
     );
   });
 
@@ -266,14 +275,22 @@ describe("Usage", () => {
     ]);
   });
 
-  it("is one page: Activity is a vault's, so there is no Dashboard | Activity", async () => {
+  it("has Summary | Activity, and the Vault and Agent session filters go along", async () => {
     usageApi.summary.mockResolvedValue(BUSY);
     show("?vault=v1&session=s1&cursor=x");
     await screen.findByText("Requests · since 1 Nov");
-    expect(
-      screen.queryByRole("navigation", { name: "Usage pages" }),
-    ).toBeNull();
-    expect(screen.queryByRole("link", { name: "Activity" })).toBeNull();
+    const pages = within(
+      screen.getByRole("navigation", { name: "Usage pages" }),
+    );
+    expect(pages.getByRole("link", { name: "Summary" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    // The filters both pages have, never the page of a list.
+    expect(pages.getByRole("link", { name: "Activity" })).toHaveAttribute(
+      "href",
+      "/o/o1/usage/activity?vault=v1&session=s1",
+    );
     // The span is text, not a control.
     expect(screen.getByText("Last 30 days").tagName).toBe("SPAN");
   });
@@ -289,7 +306,7 @@ describe("Usage", () => {
       listOf("By vault").getByText("No vault has had a request."),
     ).toBeVisible();
     expect(
-      listOf("Busiest sessions").getByText("No session has made a request."),
+      listOf("By agent session").getByText("No session has made a request."),
     ).toBeVisible();
     expect(
       listOf("By result").getByText("No request has a result yet."),
@@ -387,8 +404,8 @@ describe("Usage", () => {
       ],
     });
     show("?vault=v1");
-    await screen.findByRole("heading", { name: "Busiest sessions" });
-    const gone = await listOf("Busiest sessions").findByRole("link", {
+    await screen.findByRole("heading", { name: "By agent session" });
+    const gone = await listOf("By agent session").findByRole("link", {
       name: "Removed session 4f7c2a9e…",
     });
     expect(gone).toHaveAttribute("title", "Removed session 4f7c2a9e…");
@@ -397,7 +414,7 @@ describe("Usage", () => {
     // Quieter, as in the log.
     expect(gone).toHaveClass("text-muted-foreground");
     expect(
-      listOf("Busiest sessions").getByRole("link", { name: "Prod bot" }),
+      listOf("By agent session").getByRole("link", { name: "Prod bot" }),
     ).not.toHaveClass("text-muted-foreground");
   });
 
@@ -420,9 +437,9 @@ describe("Usage", () => {
       bySession: [{ sessionId: "s250", sessionName: "Session 250", count: 3 }],
     });
     show("?vault=v1");
-    await screen.findByRole("heading", { name: "Busiest sessions" });
+    await screen.findByRole("heading", { name: "By agent session" });
     expect(
-      listOf("Busiest sessions").getByRole("link", { name: "Session 250" }),
+      listOf("By agent session").getByRole("link", { name: "Session 250" }),
     ).toBeVisible();
   });
 });

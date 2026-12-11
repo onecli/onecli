@@ -43,8 +43,6 @@ export const AUDIT_RESOURCES = {
   // An agent session: started, changed, ended, a service added or removed.
   // Ids and names only: never its token.
   AGENT_SESSION: "agent-session",
-  // What a live session asked a person for, and the answer. Ids and names.
-  ACCESS_REQUEST: "access-request",
   // An agent with no token asked a person to start a session: approved or
   // denied. Ids only: never the code, the poll token or the session's token.
   AGENT_SESSION_REQUEST: "agent-session-request",
@@ -53,10 +51,18 @@ export const AUDIT_RESOURCES = {
   // retired `rule` resource still render: the log table maps the raw string.
   POLICY: "policy",
   API_KEY: "api-key",
-  // An identity: made, renamed, paused, turned on, deleted. Ids and names.
+  // A machine identity: made, renamed, paused, turned on, deleted. Ids and
+  // names.
   IDENTITY: "identity",
-  // An identity's auth key: made, revoked. Ids and names: never the key.
+  // A machine identity's auth key: made, revoked. Ids and names: never the
+  // key.
   AUTH_KEY: "auth-key",
+  // A person's device (`onecli login`): signed in, renamed, signed out.
+  // Ids and names.
+  DEVICE: "device",
+  // A device's key: made at sign-in, replaced, revoked at sign-out. Ids
+  // and names: never the key.
+  DEVICE_KEY: "device-key",
   APP_CONNECTION: "app-connection",
   APP_CONFIG: "app-config",
   WORKSPACE: "workspace",
@@ -181,6 +187,19 @@ interface AuditEventFields {
 
 /** A row a caller wrote: a person, or an identity. */
 export type AuditEventParams = AuditEventFields & (PersonActor | IdentityActor);
+
+/**
+ * The key a person's call was made with, for an audit row's metadata: a
+ * managing key, or a device key acting as its person. Ids only.
+ * `viaKeyId: null` is a signed-in session.
+ */
+export const viaKeyOf = (caller: {
+  keyId?: string;
+  device?: { keyId: string };
+}): { viaKeyId: string | null } | { viaDeviceKeyId: string } =>
+  caller.device
+    ? { viaDeviceKeyId: caller.device.keyId }
+    : { viaKeyId: caller.keyId ?? null };
 
 /**
  * A row the platform wrote on its own. Always inside one organization, and
@@ -429,11 +448,8 @@ export type AuditParams = Omit<AuditEventFields, "status"> & {
  */
 const ONE_VAULT_RESOURCES: ReadonlySet<string> = new Set([
   AUDIT_RESOURCES.AGENT_SESSION,
-  // An answer to a session's request changes that one session: a service
-  // added to it, or its end moved.
-  AUDIT_RESOURCES.ACCESS_REQUEST,
-  // A vault's identity reaches its one vault. A computer's row names no
-  // vault, so it flushes its organization.
+  // A machine identity reaches its one vault. A device's rows name no
+  // vault, so they flush its organization.
   AUDIT_RESOURCES.IDENTITY,
   AUDIT_RESOURCES.AUTH_KEY,
 ]);
