@@ -243,7 +243,7 @@ describe("a session's services", () => {
     async (cx) => {
       // The vault HAS a key for the host and allows it. This session does
       // not list it. An upstream auth failure must be rewritten into the
-      // answer that names the service to ask for: not the generic
+      // answer that names the service to add: not the generic
       // no_service (that is forwarding.test.ts's empty-vault sibling), and
       // not passed through (that is the listed case).
       const upstream = await cx.upstream();
@@ -277,9 +277,11 @@ describe("a session's services", () => {
       expect(body.error).toBe("not_in_session");
       // 127.0.0.1 maps to no known app: the hostname is the fallback.
       expect(body.provider).toBe("127.0.0.1");
-      // The service is named by its id, and so is the command that asks.
+      // The service is named by its id.
       expect(body.service_id).toBe(secretId);
-      expect(body.request_command).toBe(`onecli request ${secretId}`);
+      expect(body.message).toContain(
+        "A person can add it on the session's page",
+      );
       // The link is the session's page on its vault.
       expect(link(body.manage_url ?? "")).toEqual({
         page: `${GATEWAY_APP_URL}/v/${cx.ids.vault}`,

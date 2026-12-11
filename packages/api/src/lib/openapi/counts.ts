@@ -1,7 +1,6 @@
 import { z } from "@hono/zod-openapi";
 import type { OpenAPIHono } from "@hono/zod-openapi";
 import type { ApiEnv } from "../../types";
-import { countWaitingAccessRequests } from "../../services/access-request-service";
 import { readOverviewCounts } from "../../services/overview-counts-service";
 import { v2Route } from "./route";
 import { VAULT_AUTH } from "./vaults";
@@ -32,10 +31,6 @@ export const countsSchema = z
       description:
         "The agent sessions on those vaults that are not over (live or paused).",
     }),
-    accessRequests: count.openapi({
-      description:
-        "The access requests of agent sessions that wait for an answer on those vaults.",
-    }),
   })
   .openapi("Counts");
 
@@ -58,10 +53,7 @@ export const readCountsRoute = v2Route({
 export const registerCountsRoutes = (app: OpenAPIHono<ApiEnv>) => {
   app.openapi(readCountsRoute, async (c) => {
     const auth = c.get("auth");
-    const [counts, accessRequests] = await Promise.all([
-      readOverviewCounts(auth),
-      countWaitingAccessRequests(auth),
-    ]);
+    const counts = await readOverviewCounts(auth);
     return c.json(
       {
         vaults: counts.vaults,
@@ -69,7 +61,6 @@ export const registerCountsRoutes = (app: OpenAPIHono<ApiEnv>) => {
         services: counts.services,
         serviceVaults: counts.serviceVaults,
         sessions: counts.sessions,
-        accessRequests,
       },
       200,
     );

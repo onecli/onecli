@@ -9,7 +9,6 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@onecli/ui/components/popover";
-import { useWaitingAccessRequestCount } from "@/hooks/use-access-requests";
 import { useV2ApprovalsCount } from "@/hooks/use-v2-approvals";
 import { screensOrgId } from "@/lib/navigation";
 import { ScreensWaitingList } from "./screens-waiting-list";
@@ -17,19 +16,17 @@ import { waitingLabel } from "./screens-waiting-words";
 
 /**
  * The top bar's bell: how many requests wait on the person in this
- * organization, with a badge when any do. It counts two things together:
- * the calls the gateway holds for their answer (`GET /v2/approvals`) and
- * what agent sessions asked for (`accessRequests` of `GET /v2/counts`,
- * right past a page of the list). It opens a small list of them, each with Deny and its yes, and a link
- * to the open vault's Activity. Drawn on the `/o/<orgId>` screens only.
+ * organization, with a badge when any do: the calls the gateway holds for
+ * their answer (`GET /v2/approvals`). It opens a small list of them, each
+ * with Deny and Approve, and a link to the open vault's Activity. Drawn on
+ * the `/o/<orgId>` screens only.
  */
 export const ScreensApprovalsBell = () => {
   const orgId = screensOrgId(usePathname());
   const held = useV2ApprovalsCount(orgId !== null);
-  const asked = useWaitingAccessRequestCount(orgId !== null);
   const [open, setOpen] = useState(false);
   if (orgId === null) return null;
-  const count = (held.data ?? 0) + (asked.data ?? 0);
+  const count = held.data ?? 0;
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>

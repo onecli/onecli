@@ -54,18 +54,19 @@ const LIVE_AUTH_KEY = authKeyToken("a");
 const PAUSED_AUTH_KEY = authKeyToken("b");
 const DEAD_AUTH_KEY = authKeyToken("c");
 const IDENTITY = {
-  kind: "vault",
+  kind: "machine",
   vaultId: "vault-1",
   identityId: "identity-1",
   authKeyId: "auth-key-1",
   organizationId: "org-1",
   name: "ci-runner",
+  permissions: [],
 } as const;
 
 const recordAuthKeyUse = vi.hoisted(() => vi.fn());
 vi.mock("../../services/identity-auth", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../services/identity-auth")>()),
-  authKeyStanding: async (token: string) =>
+  identityKeyStanding: async (token: string) =>
     token === LIVE_AUTH_KEY
       ? { is: "works", principal: IDENTITY }
       : token === PAUSED_AUTH_KEY

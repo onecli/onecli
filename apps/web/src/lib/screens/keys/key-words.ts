@@ -1,5 +1,6 @@
 import { V2ApiError } from "@/lib/api/v2-client";
 import type { Key, KeyPermission } from "@/lib/api/v2-keys";
+import { dateLabel } from "@/lib/screens/dates";
 
 /**
  * The words and small rules of the API keys screen, kept apart from the
@@ -64,22 +65,14 @@ export const isExpired = (
   return !Number.isNaN(at) && at <= now;
 };
 
-const DAY = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
-
-/** A day, or `fallback` when there is none or it cannot be read. */
-export const dayOrWords = (iso: string | null, fallback: string): string => {
-  if (iso === null) return fallback;
-  const at = new Date(iso);
-  return Number.isNaN(at.getTime()) ? fallback : DAY.format(at);
-};
+/** A day as the design writes it (`dateLabel`), or `fallback` when there
+ *  is none or it cannot be read. */
+export const dayOrWords = (iso: string | null, fallback: string): string =>
+  (iso === null ? "" : dateLabel(iso)) || fallback;
 
 /** How a key came to be, for the one kind the person did not make here. */
 export const madeByWords = (key: Pick<Key, "createdVia">): string | null =>
-  key.createdVia === "migrated"
-    ? "Made before keys had names"
-    : key.createdVia === "cli_login"
-      ? "Made by onecli login"
-      : null;
+  key.createdVia === "migrated" ? "Made before keys had names" : null;
 
 const hasIssue = (error: unknown, issue: string): boolean =>
   error instanceof V2ApiError &&

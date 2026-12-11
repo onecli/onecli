@@ -9,7 +9,12 @@ import {
   pepperHex,
   storedHash,
 } from "../src/credentials.js";
-import { addAuthKey, addIdentity } from "../src/identity.js";
+import {
+  addAuthKey,
+  addMachine,
+  signInDevice,
+  type MadeKey,
+} from "../src/identity.js";
 import { seedOldKey } from "../src/old-key.js";
 import { connectThroughProxy, throughProxy } from "../src/proxy.js";
 import { scenario, type Cx } from "../src/scenario.js";
@@ -29,8 +34,8 @@ import {
  * Token families at the gateway, on the real binary.
  *
  * Each family is accepted in one place only: an agent session's token on
- * the proxy, an old key on the browser routes, and a managing key and an
- * identity's auth key nowhere. Every hash here is
+ * the proxy, an old key on the browser routes, and a managing key, a
+ * machine's auth key and a device key nowhere. Every hash here is
  * made by the API's own code and checked by the gateway, so a drift between
  * the two fails these.
  *
@@ -39,6 +44,29 @@ import {
  */
 
 const SECRET = "sk-e2e-session-token-value";
+
+/**
+ * The keys an identity starts sessions with at the API, each a real,
+ * stored, unexpired key of a live identity, made by the API's own code:
+ * the one the gateway could find if it looked.
+ */
+const IDENTITY_KEYS: ReadonlyArray<{
+  readonly family: string;
+  readonly prefix: string;
+  readonly make: (cx: Cx) => Promise<MadeKey>;
+}> = [
+  {
+    family: "auth_key",
+    prefix: "oc_auth_",
+    make: async (cx) => addAuthKey(cx, await addMachine(cx, "ci-runner")),
+  },
+  {
+    family: "device_key",
+    prefix: "oc_device_",
+    make: async (cx) =>
+      (await signInDevice(cx, cx.ids.starter, "dana-mbp")).key,
+  },
+];
 
 const withSecret = {
   permitAll: true,
@@ -473,88 +501,86 @@ describe("token families at the gateway", () => {
     },
   );
 
-  scenario(
-    "a live auth key is refused on every door, named by its family and never by its value",
-    async (cx) => {
-      const upstream = await cx.upstream();
-      await cx.seed({ ...withSecret, withApiKey: true });
-      // A real, stored, unexpired key of a live identity, made by the
-      // API's own code: the one the gateway could find if it looked.
-      const identity = await addIdentity(
-        cx,
-        { vault: cx.ids.vault },
-        "ci-runner",
-      );
-      const authKey = await addAuthKey(cx, identity);
-      expect(authKey.token.startsWith("oc_auth_")).toBe(true);
-      // A trap: an old key's row holding the auth key's hash. A lookup by
-      // hash that read neither the family nor the key's shape first would
-      // accept it.
-      await storeOldKey(cx, "trap-auth-key", authKey.token, {
-        workspace: true,
-      });
-      const gw = await cx.startGateway();
-      const { token } = authKey;
+  for (const { family, prefix, make } of IDENTITY_KEYS) {
+    scenario(
+      `a live ${family} is refused on every door, named by its family and never by its value`,
+      async (cx) => {
+        const upstream = await cx.upstream();
+        await cx.seed({ ...withSecret, withApiKey: true });
+        const made = await make(cx);
+        expect(made.token.startsWith(prefix)).toBe(true);
+        // A trap: an old key's row holding the key's hash. A lookup by
+        // hash that read neither the family nor the key's shape first
+        // would accept it.
+        await storeOldKey(cx, `trap-${family}`, made.token, {
+          workspace: true,
+        });
+        const gw = await cx.startGateway();
+        const { token } = made;
 
-      // The proxy, both forms.
-      const absolute = await throughProxy(gw.origin, {
-        url: upstream.url("/v1/models"),
-        token,
-      });
-      expect(absolute.status).toBe(407);
-      expect(
-        (await connectThroughProxy(gw.origin, upstream.authority, { token }))
-          .status,
-      ).toBe(407);
-      // The address form: the 401 of every credential that is no session's.
-      const addressed = await fetch(
-        `${gw.origin}/r/${upstream.authority}/v1/models`,
-        { headers: { authorization: `Bearer ${token}` } },
-      );
-      expect(addressed.status).toBe(401);
-      // The browser routes: the same body as any other bad key.
-      for (const workspace of [undefined, cx.ids.vault]) {
-        const res = await me(gw.origin, token, workspace);
-        expect(res.status).toBe(401);
-        expect(await res.text()).toBe("invalid API key");
-        expect((await pending(gw.origin, token, workspace)).status).toBe(401);
-      }
-      expect(upstream.requests()).toHaveLength(0);
+        // The proxy, both forms.
+        const absolute = await throughProxy(gw.origin, {
+          url: upstream.url("/v1/models"),
+          token,
+        });
+        expect(absolute.status).toBe(407);
+        expect(
+          (await connectThroughProxy(gw.origin, upstream.authority, { token }))
+            .status,
+        ).toBe(407);
+        // The address form: the 401 of every credential that is no session's.
+        const addressed = await fetch(
+          `${gw.origin}/r/${upstream.authority}/v1/models`,
+          { headers: { authorization: `Bearer ${token}` } },
+        );
+        expect(addressed.status).toBe(401);
+        // The browser routes: the same body as any other bad key.
+        for (const workspace of [undefined, cx.ids.vault]) {
+          const res = await me(gw.origin, token, workspace);
+          expect(res.status).toBe(401);
+          expect(await res.text()).toBe("invalid API key");
+          expect((await pending(gw.origin, token, workspace)).status).toBe(401);
+        }
+        expect(upstream.requests()).toHaveLength(0);
 
-      // Each door named the family, and never the key.
-      await vi.waitFor(
-        () => {
-          const logs = gw.logs();
-          expect(logs).toContain("connect refused: not a session's token");
-          expect(logs).toContain(
-            "api key auth: this kind of credential is not accepted here",
-          );
-          expect(logs).toContain('"family":"auth_key"');
-          expect(logs).not.toContain(token);
-        },
-        { timeout: 10_000, interval: 100 },
-      );
-      // The gateway writes nothing to an auth key's row or its identity's:
-      // only the API records a key's use. This does not show that no lookup
-      // ran. The gateway's own unit tests show that, with a database that
-      // cannot be reached.
-      const key = await cx.db.prisma.identityAuthKey.findUniqueOrThrow({
-        where: { id: authKey.id },
-        select: {
-          lastUsedAt: true,
-          identity: { select: { lastUsedAt: true } },
-        },
-      });
-      expect(key).toEqual({ lastUsedAt: null, identity: { lastUsedAt: null } });
+        // Each door named the family, and never the key.
+        await vi.waitFor(
+          () => {
+            const logs = gw.logs();
+            expect(logs).toContain("connect refused: not a session's token");
+            expect(logs).toContain(
+              "api key auth: this kind of credential is not accepted here",
+            );
+            expect(logs).toContain(`"family":"${family}"`);
+            expect(logs).not.toContain(token);
+          },
+          { timeout: 10_000, interval: 100 },
+        );
+        // The gateway writes nothing to the key's row or its identity's: only
+        // the API records a key's use. This does not show that no lookup
+        // ran. The gateway's own unit tests show that, with a database that
+        // cannot be reached.
+        const key = await cx.db.prisma.identityAuthKey.findUniqueOrThrow({
+          where: { id: made.id },
+          select: {
+            lastUsedAt: true,
+            identity: { select: { lastUsedAt: true } },
+          },
+        });
+        expect(key).toEqual({
+          lastUsedAt: null,
+          identity: { lastUsedAt: null },
+        });
 
-      // Positive control: the scenario's session token still gets through.
-      const ok = await throughProxy(gw.origin, {
-        url: upstream.url("/v1/models"),
-        token: cx.ids.sessionToken,
-      });
-      expect(ok.status).toBe(200);
-    },
-  );
+        // Positive control: the scenario's session token still gets through.
+        const ok = await throughProxy(gw.origin, {
+          url: upstream.url("/v1/models"),
+          token: cx.ids.sessionToken,
+        });
+        expect(ok.status).toBe(200);
+      },
+    );
+  }
 
   scenario(
     "an old key works by its hashed row, and a key of the same shape with no row is refused",

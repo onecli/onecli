@@ -207,8 +207,8 @@ const pendingOn = async (
     onVault,
   );
   const shown = onVault.filter((row) => standings.get(row.id) === "stands");
-  // Named as Activity names them, so a person's own computer reads with
-  // its person.
+  // Named as Activity names them, so a person's device reads with its
+  // person.
   const names = await sessionNamesIn(
     caller.organizationId,
     [vaultId],

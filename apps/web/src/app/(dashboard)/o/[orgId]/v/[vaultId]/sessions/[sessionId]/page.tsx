@@ -1,21 +1,15 @@
-import { Suspense } from "react";
-import type { Metadata } from "next";
-import { SessionScreen } from "./_components/session-screen";
-import { SessionScreenSkeleton } from "./_components/session-screen-skeleton";
-
-export const metadata: Metadata = { title: "Agent session" };
+import { redirect } from "next/navigation";
+import { sessionPath } from "@/lib/navigation";
 
 interface Props {
   params: Promise<{ orgId: string; vaultId: string; sessionId: string }>;
 }
 
+/**
+ * A session has no page of its own: it opens in a panel over its vault's
+ * list. An old link to one lands there.
+ */
 export default async function SessionPage({ params }: Props) {
   const { orgId, vaultId, sessionId } = await params;
-  return (
-    // The screen reads `?tab=`, `?request=` and the log's filters in the
-    // browser.
-    <Suspense fallback={<SessionScreenSkeleton />}>
-      <SessionScreen orgId={orgId} vaultId={vaultId} sessionId={sessionId} />
-    </Suspense>
-  );
+  redirect(sessionPath(orgId, vaultId, sessionId));
 }

@@ -69,8 +69,8 @@ const { V2ApiError } = await import("@/lib/api/v2-client");
 
 /** Every read a session write is about. */
 const SESSION_READS = [
-  "access requests",
-  "identities",
+  "devices",
+  "machines",
   "session s1",
   "sessions lists",
   "usage",
@@ -93,7 +93,7 @@ afterEach(() => {
 });
 
 describe("the session writes: what each makes stale", () => {
-  it("a start: the session reads, the vaults, the access requests and usage. Its token goes to the caller alone", async () => {
+  it("a start: the session reads, the vaults and usage. Its token goes to the caller alone", async () => {
     api.start.mockResolvedValue({
       ...aSession(),
       token: TOKEN,

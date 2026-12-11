@@ -100,9 +100,19 @@ export const queryKeysFor = (apiScope: ApiScope) => {
         lists: () => [...queryKeys.v2.services.root(), "list"] as const,
         list: (vaultId: string) =>
           [...queryKeys.v2.services.lists(), vaultId] as const,
-        /** One page of a vault's services. */
-        page: (vaultId: string, cursor: string | null) =>
-          [...queryKeys.v2.services.list(vaultId), cursor] as const,
+        /** Get started's check for a service of the vault's own. Under the
+         *  vault's list, so a service write asks it again. */
+        setup: (vaultId: string) =>
+          [...queryKeys.v2.services.list(vaultId), "setup"] as const,
+        /** One page of a vault's services: of every kind, or of one. */
+        page: (
+          vaultId: string,
+          cursor: string | null,
+          kind: string | null = null,
+        ) =>
+          kind === null
+            ? ([...queryKeys.v2.services.list(vaultId), cursor] as const)
+            : ([...queryKeys.v2.services.list(vaultId), cursor, kind] as const),
         /** Every service of a vault, read page after page. */
         every: (vaultId: string) =>
           [...queryKeys.v2.services.list(vaultId), "every"] as const,
@@ -130,37 +140,37 @@ export const queryKeysFor = (apiScope: ApiScope) => {
         root: () => [...queryKeys.v2.root(), "api-keys"] as const,
         list: () => [...queryKeys.v2.apiKeys.root(), "list"] as const,
       },
-      /** `/v2` identities: a vault's, and people's computers. */
-      identities: {
-        root: () => [...queryKeys.v2.root(), "identities"] as const,
-        /** Every list of identities, and no single one. */
-        lists: () => [...queryKeys.v2.identities.root(), "list"] as const,
-        /** One vault's two lists, every page. */
+      /** `/v2` machine identities: each belongs to one vault. */
+      machines: {
+        root: () => [...queryKeys.v2.root(), "machines"] as const,
+        /** Every list of machines, and no single one. */
+        lists: () => [...queryKeys.v2.machines.root(), "list"] as const,
+        /** One vault's list, every page. */
         vaultLists: (vaultId: string) =>
-          [...queryKeys.v2.identities.lists(), vaultId] as const,
-        /** One page of a vault's identities, or of the computers of the
-         *  people who can use it. */
-        list: (
-          vaultId: string,
-          kind: import("./v2-identities").IdentityKind,
-          cursor: string | null,
-        ) =>
-          [
-            ...queryKeys.v2.identities.vaultLists(vaultId),
-            kind,
-            cursor,
-          ] as const,
-        /** The person's own computers, page after page. */
-        ownComputers: () =>
-          [...queryKeys.v2.identities.lists(), "own-computers"] as const,
+          [...queryKeys.v2.machines.lists(), vaultId] as const,
+        /** One page of a vault's machines. */
+        list: (vaultId: string, cursor: string | null) =>
+          [...queryKeys.v2.machines.vaultLists(vaultId), cursor] as const,
+        /** Get started's check for a machine of the vault. */
+        setup: (vaultId: string) =>
+          [...queryKeys.v2.machines.vaultLists(vaultId), "setup"] as const,
         detail: (id: string) =>
-          [...queryKeys.v2.identities.root(), "detail", id] as const,
-        /** One identity's auth keys, page after page. */
+          [...queryKeys.v2.machines.root(), "detail", id] as const,
+        /** One machine's auth keys, page after page. */
         authKeys: (id: string) =>
-          [...queryKeys.v2.identities.root(), "auth-keys", id] as const,
-        /** The first-run check for the computer `onecli login` made. */
-        firstComputer: () =>
-          [...queryKeys.v2.identities.root(), "first-computer"] as const,
+          [...queryKeys.v2.machines.root(), "auth-keys", id] as const,
+      },
+      /** The person's own devices (`/v2/me/devices`): on `/account`, every
+       *  organization's (scope "default"); under `/o`, that one's. */
+      devices: {
+        root: () => [...queryKeys.v2.root(), "devices"] as const,
+        /** The list, page after page. */
+        list: () => [...queryKeys.v2.devices.root(), "list"] as const,
+        /** The first-run check for the device `onecli login` made. */
+        firstDevice: () =>
+          [...queryKeys.v2.devices.root(), "first-device"] as const,
+        /** Get started's check for a device of the person's. */
+        setup: () => [...queryKeys.v2.devices.root(), "setup"] as const,
       },
       /** The organization's own OAuth apps (`/v2/org/apps`). */
       orgApps: {
@@ -197,9 +207,6 @@ export const queryKeysFor = (apiScope: ApiScope) => {
             filters,
             cursor,
           ] as const,
-        /** The first-run check for a call the Test key answered. */
-        firstTestCall: (vaultId: string) =>
-          [...queryKeys.v2.activity.root(), "first-call", vaultId] as const,
       },
       usage: {
         root: () => [...queryKeys.v2.root(), "usage"] as const,
@@ -255,43 +262,9 @@ export const queryKeysFor = (apiScope: ApiScope) => {
             "service",
             serviceId,
           ] as const,
-        /** The first-run check for the person's first live session. */
-        firstLive: (vaultId: string) =>
-          [
-            ...queryKeys.v2.agentSessions.root(),
-            "first-live",
-            vaultId,
-          ] as const,
-      },
-      /** `/v2/access-requests`: what sessions asked for. */
-      accessRequests: {
-        root: () => [...queryKeys.v2.root(), "access-requests"] as const,
-        /** What waits for an answer, on one vault or (null) on all. */
-        waiting: (vaultId: string | null) =>
-          [...queryKeys.v2.accessRequests.root(), "waiting", vaultId] as const,
-        /** What one session asked for and nobody answered yet. */
-        waitingOfSession: (vaultId: string, sessionId: string) =>
-          [
-            ...queryKeys.v2.accessRequests.waiting(vaultId),
-            "session",
-            sessionId,
-          ] as const,
-        /** Every page of what one session asked for. */
-        sessionPages: (sessionId: string) =>
-          [
-            ...queryKeys.v2.accessRequests.root(),
-            "session",
-            sessionId,
-          ] as const,
-        /** Everything one session asked for, answered or not, by page. */
-        ofSession: (sessionId: string, cursor: string | null) =>
-          [
-            ...queryKeys.v2.accessRequests.sessionPages(sessionId),
-            cursor,
-          ] as const,
-        /** How many wait, over every vault the person can use. */
-        waitingCount: () =>
-          [...queryKeys.v2.accessRequests.root(), "waiting-count"] as const,
+        /** Get started's check for a session of the vault, live or over. */
+        setup: (vaultId: string) =>
+          [...queryKeys.v2.agentSessions.vaultLists(vaultId), "setup"] as const,
       },
       /**
        * The `/start-session` screen. Its URL names no organization, so the

@@ -13,7 +13,6 @@ import { KeysEmpty } from "./keys-empty";
 import { KeysTable } from "./keys-table";
 import { NewKeyDialog } from "./new-key-dialog";
 import type { NewKeyDraft } from "./new-key-form";
-import { OwnComputers } from "./own-computers";
 import { RevokeKeyDialog } from "./revoke-key-dialog";
 
 export interface KeysScreenProps {
@@ -26,7 +25,7 @@ export interface KeysScreenProps {
 
 /**
  * The person's own API keys in one organization: the list, "New key" and
- * "Revoke", then their computers. A draft kept over a sign-in opens "New
+ * "Revoke". A draft kept over a sign-in opens "New
  * key" again with its values in place.
  */
 export const KeysScreen = ({
@@ -120,8 +119,6 @@ export const KeysScreen = ({
           ) : null}
         </>
       )}
-
-      <OwnComputers />
 
       <NewKeyDialog
         orgId={orgId}

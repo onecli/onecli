@@ -50,9 +50,8 @@ const auditRows = vi.hoisted(
 vi.mock("../services/audit-service", () => ({
   AUDIT_ACTIONS: { CREATE: "create" },
   AUDIT_RESOURCES: {
-    API_KEY: "api-key",
-    IDENTITY: "identity",
-    AUTH_KEY: "auth-key",
+    DEVICE: "device",
+    DEVICE_KEY: "device-key",
   },
   AUDIT_SOURCE: { API: "api" },
   AUDIT_STATUS: { SUCCESS: "success" },
@@ -73,14 +72,18 @@ vi.mock("../services/audit-service", () => ({
   },
 }));
 
-const KEY_NAME = "onecli login on a terminal";
-/** What a plain sign-in on a new computer made. */
+const EXPIRES = "2027-03-10T14:00:00.000Z";
+/** What a plain sign-in on a new device made. */
 const CONFIRMED = vi.hoisted(
   (): import("../services/cli-auth-service").ConfirmedCliAuth => ({
-    computer: { id: "i1", name: "Computer", made: true },
-    authKey: { id: "a1", name: "onecli login on a terminal" },
-    revokedAuthKeyCount: 0,
-    apiKey: { id: "k1", name: "onecli login on a terminal" },
+    device: { id: "i1", name: "Device", made: true },
+    key: {
+      id: "a1",
+      name: "onecli login",
+      expiresAt: new Date("2027-03-10T14:00:00.000Z"),
+    },
+    manages: true,
+    replacedKeyCount: 0,
   }),
 );
 const confirmCliAuthSession = vi.hoisted(() => vi.fn(async () => CONFIRMED));
@@ -251,48 +254,38 @@ describe("POST /confirm makes a key", () => {
   it("writes one audit row for each thing a plain sign-in made, with ids and names only", async () => {
     await confirm();
     expect(auditRows).toEqual([
+      { resource: "device", metadata: { deviceId: "i1", name: "Device" } },
       {
-        resource: "identity",
+        resource: "device-key",
         metadata: {
-          identityId: "i1",
-          name: "Computer",
-          kind: "computer",
-          createdVia: "cli_login",
-        },
-      },
-      {
-        resource: "api-key",
-        metadata: { keyId: "k1", name: KEY_NAME, createdVia: "cli_login" },
-      },
-      {
-        resource: "auth-key",
-        metadata: {
-          authKeyId: "a1",
-          name: KEY_NAME,
-          identityId: "i1",
-          createdVia: "cli_login",
+          deviceKeyId: "a1",
+          deviceId: "i1",
+          deviceName: "Device",
+          manages: true,
+          expiresAt: EXPIRES,
         },
       },
     ]);
   });
 
-  it("a use-only sign-in on a kept computer writes the auth key's row alone, with what it replaced", async () => {
+  it("a use-only sign-in on a kept device writes the device key's row alone, with what it replaced", async () => {
     confirmCliAuthSession.mockResolvedValue({
       ...CONFIRMED,
-      computer: { id: "i1", name: "Dana's laptop", made: false },
-      revokedAuthKeyCount: 1,
-      apiKey: null,
+      device: { id: "i1", name: "Dana's laptop", made: false },
+      manages: false,
+      replacedKeyCount: 1,
     });
     await confirm();
     expect(auditRows).toEqual([
       {
-        resource: "auth-key",
+        resource: "device-key",
         metadata: {
-          authKeyId: "a1",
-          name: KEY_NAME,
-          identityId: "i1",
-          createdVia: "cli_login",
-          revokedAuthKeyCount: 1,
+          deviceKeyId: "a1",
+          deviceId: "i1",
+          deviceName: "Dana's laptop",
+          manages: false,
+          expiresAt: EXPIRES,
+          replacedKeyCount: 1,
         },
       },
     ]);
@@ -353,17 +346,17 @@ describe("POST /confirm makes a key", () => {
     expect(await res.json()).toEqual({ status: "ok", firstRunVaultId: "v1" });
   });
 
-  it("keeps any other conflict a refusal, as too many login keys", async () => {
+  it("keeps any other conflict a refusal, as too many devices of one name", async () => {
     confirmCliAuthSession.mockRejectedValueOnce(
       new ServiceError(
         "CONFLICT",
-        "Too many onecli login keys. Revoke some, then try again.",
+        "Too many devices with this name. Sign some out, then try again.",
       ),
     );
     const res = await confirm();
     expect(res.status).toBe(409);
     expect(await res.json()).toEqual({
-      error: "Too many onecli login keys. Revoke some, then try again.",
+      error: "Too many devices with this name. Sign some out, then try again.",
     });
   });
 });
@@ -382,8 +375,8 @@ describe("POST /session: which agent signs in", () => {
     expect(createCliAuthSession.mock.calls[0]?.[1]).toEqual({
       agentKind: "claude",
       useOnly: false,
-      computerName: null,
-      identityId: null,
+      deviceName: null,
+      deviceId: null,
     });
   });
 
@@ -392,38 +385,49 @@ describe("POST /session: which agent signs in", () => {
     expect(createCliAuthSession.mock.calls[0]?.[1]).toEqual({
       agentKind: "codex",
       useOnly: true,
-      computerName: null,
-      identityId: null,
+      deviceName: null,
+      deviceId: null,
     });
   });
 
-  it("keeps the computer's name, trimmed, and the id it says it has", async () => {
-    const body = { computer_name: "  Dana's laptop ", identity_id: "i1" };
+  it("keeps the device's name, trimmed, and the id it says it has", async () => {
+    const body = { device_name: "  Dana's laptop ", device_id: "i1" };
     expect((await start(JSON.stringify(body))).status).toBe(200);
     expect(createCliAuthSession.mock.calls[0]?.[1]).toEqual({
       agentKind: null,
       useOnly: false,
-      computerName: "Dana's laptop",
-      identityId: "i1",
+      deviceName: "Dana's laptop",
+      deviceId: "i1",
+    });
+  });
+
+  it("ignores the old computer_name and identity_id fields", async () => {
+    const body = { computer_name: "laptop", identity_id: "i1" };
+    expect((await start(JSON.stringify(body))).status).toBe(200);
+    expect(createCliAuthSession.mock.calls[0]?.[1]).toEqual({
+      agentKind: null,
+      useOnly: false,
+      deviceName: null,
+      deviceId: null,
     });
   });
 
   it.each([
-    ["an empty name", { computer_name: "" }],
-    ["a name of 65 characters", { computer_name: "x".repeat(65) }],
-    ["a name with a control character", { computer_name: "lap\u0007top" }],
-    ["a name that is not a string", { computer_name: 7 }],
-    ["an empty id", { identity_id: "" }],
-    ["an id of 65 characters", { identity_id: "x".repeat(65) }],
-    ["an id that is not a string", { identity_id: { id: "i1" } }],
+    ["an empty name", { device_name: "" }],
+    ["a name of 65 characters", { device_name: "x".repeat(65) }],
+    ["a name with a control character", { device_name: "lap\u0007top" }],
+    ["a name that is not a string", { device_name: 7 }],
+    ["an empty id", { device_id: "" }],
+    ["an id of 65 characters", { device_id: "x".repeat(65) }],
+    ["an id that is not a string", { device_id: { id: "i1" } }],
   ])("drops %s and keeps the rest of the sign-in", async (_what, odd) => {
     const body = { kind: "claude", use_only: true, ...odd };
     expect((await start(JSON.stringify(body))).status).toBe(200);
     expect(createCliAuthSession.mock.calls[0]?.[1]).toEqual({
       agentKind: "claude",
       useOnly: true,
-      computerName: null,
-      identityId: null,
+      deviceName: null,
+      deviceId: null,
     });
   });
 
@@ -432,8 +436,8 @@ describe("POST /session: which agent signs in", () => {
     expect(createCliAuthSession.mock.calls[0]?.[1]).toEqual({
       agentKind: null,
       useOnly: false,
-      computerName: null,
-      identityId: null,
+      deviceName: null,
+      deviceId: null,
     });
   });
 
@@ -442,8 +446,8 @@ describe("POST /session: which agent signs in", () => {
     expect(createCliAuthSession.mock.calls[0]?.[1]).toEqual({
       agentKind: null,
       useOnly: false,
-      computerName: null,
-      identityId: null,
+      deviceName: null,
+      deviceId: null,
     });
   });
 

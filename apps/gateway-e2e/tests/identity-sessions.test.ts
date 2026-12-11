@@ -3,10 +3,10 @@ import { describe, expect, vi } from "vitest";
 import { flushVaultCache } from "../src/control.js";
 import {
   addAuthKey,
-  addIdentity,
-  deleteIdentity,
-  setIdentityPaused,
-  type IdentityOwner,
+  addMachine,
+  deleteMachine,
+  setMachinePaused,
+  signInDevice,
 } from "../src/identity.js";
 import { callOnTunnel as callOn, openTunnel as tunnelOf } from "../src/mitm.js";
 import { connectThroughProxy, throughProxy } from "../src/proxy.js";
@@ -23,21 +23,23 @@ import { openWebSocket } from "../src/websocket.js";
  * Agent sessions an identity started, through the real binary.
  *
  * Such a session works only while its identity may use the vault now: a
- * vault's identity while it is not paused and not deleted, a person's
- * computer while it is not paused and its person can still use the vault.
+ * machine identity while it is not paused and not deleted, a person's
+ * device while its person can still use the vault.
  *
- * - Paused: a request on a connection opened before the pause is answered
- *   `session_paused`, a new connection gets the 407 of every refused token,
- *   an open WebSocket is closed with the same word, and the same token
- *   works again when the identity is turned on. Nobody ended anything.
- * - Deleted: the API ends its sessions, so they are over, and stay over.
- * - A computer whose person leaves the organization stops on the very next
+ * - A paused machine: a request on a connection opened before the pause is
+ *   answered `session_paused`, a new connection gets the 407 of every
+ *   refused token, an open WebSocket is closed with the same word, and the
+ *   same token works again when the machine is turned on. Nobody ended
+ *   anything.
+ * - A deleted machine: the API ends its sessions, so they are over, and
+ *   stay over.
+ * - A device whose person leaves the organization stops on the very next
  *   request, with nobody telling the gateway.
  *
  * A session a person started on the same vault works throughout.
  *
- * The identity, its auth key, the session, a pause and a delete are written
- * by the API's own services. The flush the API sends after such a write is
+ * The identity, its key, the session, a pause and a delete are written by
+ * the API's own services. The flush the API sends after such a write is
  * sent by hand: `api-write-flush.test.ts` shows the API sending it.
  * Hermetic: the upstream is a local stub.
  */
@@ -58,31 +60,35 @@ const WORLD = {
   ],
 };
 
-/** An identity, and a session it started that lists everything the
- * scenario's vault holds. */
-const startedByIdentity = async (
+/** A session an identity started with one of its keys, listing everything
+ * the scenario's vault holds. */
+const startedWith = async (
   cx: Cx,
-  owner: IdentityOwner,
-): Promise<{ identity: string; session: StartedSession }> => {
-  const identity = await addIdentity(cx, owner, "ci-runner");
-  const authKey = await addAuthKey(cx, identity);
-  const session = await startSession(cx, "by-identity", {
-    startedBy: { identity, authKey: authKey.id },
+  identity: string,
+  key: string,
+): Promise<StartedSession> =>
+  startSession(cx, "by-identity", {
+    startedBy: { identity, authKey: key },
     lists: await everythingIn(cx.db.prisma, cx.ids.vault),
   });
-  return { identity, session };
+
+/** A machine of the scenario's vault, and a session it started. */
+const startedByMachine = async (
+  cx: Cx,
+): Promise<{ identity: string; session: StartedSession }> => {
+  const identity = await addMachine(cx, "ci-runner");
+  const authKey = await addAuthKey(cx, identity);
+  return { identity, session: await startedWith(cx, identity, authKey.id) };
 };
 
 describe("an agent session an identity started", () => {
   scenario(
-    "a vault's identity: paused is told paused on an open connection, and the same token works when it is turned on",
+    "a machine: paused is told paused on an open connection, and the same token works when it is turned on",
     async (cx) => {
       const upstream = await cx.upstreamTls();
       upstream.respond({ status: 200, body: "{}" });
       await cx.seed(WORLD);
-      const { identity, session } = await startedByIdentity(cx, {
-        vault: cx.ids.vault,
-      });
+      const { identity, session } = await startedByMachine(cx);
       const gw = await cx.startGateway();
       const first = tunnelOf(gw, session.token);
       const second = tunnelOf(gw, session.token);
@@ -94,7 +100,7 @@ describe("an agent session an identity started", () => {
         expect(JSON.stringify(seen?.headers)).not.toContain(session.secret);
         expect((await callOn(persons, upstream.authority)).status).toBe(200);
 
-        await setIdentityPaused(cx, identity, true);
+        await setMachinePaused(cx, identity, true);
         await flushVaultCache(gw.origin, cx.ids.apiKey);
 
         // The connection opened before the pause.
@@ -122,7 +128,7 @@ describe("an agent session an identity started", () => {
         // never the identity's name.
         await vi.waitFor(
           () => {
-            expect(gw.logs()).toContain('"starter":"vault_identity"');
+            expect(gw.logs()).toContain('"starter":"machine"');
             expect(gw.logs()).toContain(`"identity_id":"${identity}"`);
           },
           { timeout: 10_000, interval: 100 },
@@ -130,7 +136,7 @@ describe("an agent session an identity started", () => {
         expect(gw.logs()).not.toContain("ci-runner");
 
         // Turned on: the same token, a new connection, the key.
-        await setIdentityPaused(cx, identity, false);
+        await setMachinePaused(cx, identity, false);
         await flushVaultCache(gw.origin, cx.ids.apiKey);
         expect((await callOn(second, upstream.authority)).status).toBe(200);
         const sent = await upstream.waitForRequests(4);
@@ -142,14 +148,12 @@ describe("an agent session an identity started", () => {
   );
 
   scenario(
-    "a deleted identity's session is over, and stays over when the identity's row is brought back",
+    "a deleted machine's session is over, and stays over when the machine's row is brought back",
     async (cx) => {
       const upstream = await cx.upstreamTls();
       upstream.respond({ status: 200, body: "{}" });
       await cx.seed(WORLD);
-      const { identity, session } = await startedByIdentity(cx, {
-        vault: cx.ids.vault,
-      });
+      const { identity, session } = await startedByMachine(cx);
       const gw = await cx.startGateway();
       const open = tunnelOf(gw, session.token);
       const persons = tunnelOf(gw, cx.ids.sessionToken);
@@ -159,7 +163,7 @@ describe("an agent session an identity started", () => {
       try {
         expect((await callOn(open, upstream.authority)).status).toBe(200);
 
-        await deleteIdentity(cx, identity);
+        await deleteMachine(cx, identity);
         await flushVaultCache(gw.origin, cx.ids.apiKey);
 
         // Over, not paused: an agent told "paused" would wait for nothing.
@@ -191,12 +195,13 @@ describe("an agent session an identity started", () => {
   );
 
   scenario(
-    "a computer's session stops when its person leaves the organization, with nobody telling, and works again when they are back",
+    "a device's session stops when its person leaves the organization, with nobody telling, and works again when they are back",
     async (cx) => {
       const upstream = await cx.upstream();
       await cx.seed(WORLD);
       const person = await addPerson(cx, `${cx.ids.starter}-laptop`, "owner");
-      const { session } = await startedByIdentity(cx, { person });
+      const device = await signInDevice(cx, person, "dana-mbp");
+      const session = await startedWith(cx, device.id, device.key.id);
       const gw = await cx.startGateway();
       const proxied = async (token: string) =>
         (
@@ -222,7 +227,7 @@ describe("an agent session an identity started", () => {
       expect(row.startedByUserId).toBeNull();
 
       // By hand: the API's removal of a member also removes their
-      // computers, which ends the session. Here only the membership goes,
+      // devices, which ends the session. Here only the membership goes,
       // so what stops the session is the gateway's own question.
       const was = await cx.db.prisma.organizationMember.delete({
         where: member,
@@ -237,13 +242,11 @@ describe("an agent session an identity started", () => {
   );
 
   scenario(
-    "an open WebSocket of an identity's session is closed and told paused when the identity is paused",
+    "an open WebSocket of a machine's session is closed and told paused when the machine is paused",
     async (cx) => {
       const upstream = await cx.upstreamWs();
       await cx.seed(WORLD);
-      const { identity, session } = await startedByIdentity(cx, {
-        vault: cx.ids.vault,
-      });
+      const { identity, session } = await startedByMachine(cx);
       const gw = await cx.startGateway();
       const ws = await openWebSocket(gw.origin, {
         authority: upstream.authority,
@@ -261,7 +264,7 @@ describe("an agent session an identity started", () => {
       upstream.sendToClient("PONG\n");
       expect(await ws.receive("\n")).toBe("PONG\n");
 
-      await setIdentityPaused(cx, identity, true);
+      await setMachinePaused(cx, identity, true);
       await flushVaultCache(gw.origin, cx.ids.apiKey);
 
       // The close the gateway writes: FIN and the close opcode, the

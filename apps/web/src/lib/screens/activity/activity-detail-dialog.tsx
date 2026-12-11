@@ -10,6 +10,7 @@ import {
 } from "@onecli/ui/components/dialog";
 import { appById, useApps } from "@/hooks/use-apps";
 import { useEveryVaultService } from "@/hooks/use-services";
+import { useVaultNames } from "@/hooks/use-v2-activity";
 import {
   useCanOpenSharedServices,
   useSharedServiceOptions,
@@ -17,9 +18,10 @@ import {
 import type { ActivityRow } from "@/lib/api/v2-activity";
 import { Fact } from "@/lib/components/fact";
 import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
-import { serviceLink, sessionPath } from "@/lib/navigation";
+import { serviceLink, vaultPath } from "@/lib/navigation";
+import { nameOf } from "@/lib/screens/usage/count-list";
+import { ActivitySessionLink } from "./activity-session-link";
 import {
-  sessionWords,
   bareHost,
   providerWords,
   resultWords,
@@ -40,8 +42,15 @@ export interface ActivityDetailDialogProps {
   onOpenChange: (open: boolean) => void;
   /** Where the keyboard goes once the dialog has closed. */
   onCloseAutoFocus?: (event: Event) => void;
+  /** True where the log is over every vault (Usage's Activity): the
+   *  details name the request's vault, linked to it. Left out where the
+   *  page is the vault's own. */
+  showVault?: boolean;
   /** False on a session's own page: no Session, as the table has none. */
   showSession: boolean;
+  /** As the table's: the session's name opens its panel in place, and the
+   *  details close first. */
+  sessionHref?: (sessionId: string) => string;
 }
 
 /**
@@ -57,9 +66,14 @@ export const ActivityDetailDialog = ({
   open,
   onOpenChange,
   onCloseAutoFocus,
+  showVault = false,
   showSession,
+  sessionHref,
 }: ActivityDetailDialogProps) => {
   const apps = useApps();
+  // The names the log's Vault filter already read: no read of its own. A
+  // vault past the first page of names shows its short id.
+  const vaults = useVaultNames(open && showVault);
   // A row names its services by id and name only, not whose they are. A
   // name links when the vault's own list has it, or the shared list has
   // it and this person may open that page. Anything else is text: never a
@@ -156,20 +170,24 @@ export const ActivityDetailDialog = ({
                   <ProviderName provider={provider} />
                 </Fact>
               ) : null}
+              {showVault ? (
+                <Fact term="Vault" className="break-words">
+                  <Link
+                    href={vaultPath(orgId, row.vaultId)}
+                    className={TEXT_LINK_CLASS}
+                  >
+                    {nameOf(vaults.data, row.vaultId)}
+                  </Link>
+                </Fact>
+              ) : null}
               {showSession ? (
                 <Fact term="Session" className="break-words">
-                  {row.sessionName === null ? (
-                    <span className="text-muted-foreground font-mono text-xs">
-                      {sessionWords(row)}
-                    </span>
-                  ) : (
-                    <Link
-                      href={sessionPath(orgId, row.vaultId, row.sessionId)}
-                      className={TEXT_LINK_CLASS}
-                    >
-                      {row.sessionName}
-                    </Link>
-                  )}
+                  <ActivitySessionLink
+                    orgId={orgId}
+                    row={row}
+                    sessionHref={sessionHref}
+                    onOpen={sessionHref ? () => onOpenChange(false) : undefined}
+                  />
                 </Fact>
               ) : null}
               <Fact term="Latency" className="font-mono text-xs tabular-nums">

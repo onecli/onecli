@@ -373,6 +373,9 @@ model Workspace {
   organizationId     String   @map("organization_id")
   // URL-friendly slug, unique within an organization (e.g. "default", "production").
   slug               String?
+  // The colour of its default tile: one of six names (`vault-colors.ts`),
+  // picked when the vault is made. Null only on a row older than the column.
+  color              String?
   createdByUserId    String?  @map("created_by_user_id")
   createdByUserEmail String?  @map("created_by_user_email")
   createdAt          DateTime @default(now()) @map("created_at")
@@ -491,7 +494,7 @@ model AgentSession {
   // The managing key that started it, when a key did. Not a relation: the
   // id stays as a record after the key is gone.
   startedByKeyId      String?   @map("started_by_key_id")
-  // The identity that started it, when one did. A computer's person is read
+  // The identity that started it, when one did. A device's person is read
   // live from the identity, never copied here.
   startedByIdentityId String?   @map("started_by_identity_id")
   // The auth key that identity used. Not a relation, as the key above.
@@ -509,14 +512,10 @@ model AgentSession {
   startedBy         User?                @relation("AgentSessionStarter", fields: [startedByUserId], references: [id], onDelete: SetNull)
   startedByIdentity Identity?            @relation(fields: [startedByIdentityId], references: [id], onDelete: SetNull)
   access            AgentSessionAccess[]
-  requests          AccessRequest[]
   demoSandboxes     DemoSandbox[]
 
   // The target of the access rows' composite key.
   @@unique([id, organizationId])
-  // The target of an access request's key: the session, in its
-  // organization, on its vault.
-  @@unique([id, organizationId, vaultId])
   // The lists page by newest first, in an organization or on a vault:
   // these two let a page walk the index and not sort every row.
   @@index([organizationId, createdAt, id])
@@ -533,11 +532,11 @@ model AgentSession {
   @@map("agent_sessions")
 }
 
-// An identity: what holds auth keys and starts agent sessions, and nothing
-// else. It has exactly one owner (a CHECK, in SQL): a vault (`vaultId`, a
-// vault's identity) or a person (`userId`, that person's computer, made only
-// by `onecli login`). It holds no secret itself. `disabledAt` pauses it and
-// the sessions it started. `deletedAt` keeps the row so lists and the audit
+// An identity: what holds a key and starts agent sessions. It has exactly
+// one owner (a CHECK, in SQL): a vault (`vaultId`, a machine identity, whose
+// keys are auth keys) or a person (`userId`, that person's device, made only
+// by `onecli login`, whose one key is its device key). It holds no secret
+// itself. `disabledAt` pauses a machine and the sessions it started. `deletedAt` keeps the row so lists and the audit
 // log can still name it. A live identity's name is unique per owner (two
 // partial indexes in the migration). The composite key makes the database
 // hold a vault's identity to its vault's own organization.
@@ -569,15 +568,18 @@ model Identity {
   @@unique([id, organizationId])
   // A vault's identities, newest first.
   @@index([vaultId, createdAt, id])
-  // A person's computers in an organization.
+  // A person's devices in an organization.
   @@index([organizationId, userId])
   @@map("identities")
 }
 
-// An identity's auth key (`oc_auth_...`). Only the HMAC of the whole token
-// is stored (`lib/credentials.ts`), never the token. It always has an end.
-// Soft revoke keeps the row as the audit anchor. A live key's name is
-// unique per identity (a partial index in the migration).
+// An identity's key: a machine's auth key (`oc_auth_...`) or a device's
+// device key (`oc_device_...`). The prefix names the family, and the family
+// must match the owner: an auth key is found only on a machine, a device key
+// only on a device. Only the HMAC of the whole token is stored
+// (`lib/credentials.ts`), never the token. It always has an end. Soft revoke
+// keeps the row as the audit anchor. A live key's name is unique per
+// identity (a partial index in the migration).
 model IdentityAuthKey {
   id              String    @id @default(uuid())
   organizationId  String    @map("organization_id")
@@ -586,6 +588,13 @@ model IdentityAuthKey {
   tokenId         String    @unique @map("token_id")
   secretHash      String    @unique @map("secret_hash")
   name            String
+  // A device key's rights as its person: "manage", or none for a key that
+  // only starts agent sessions (`onecli login --use-only`). Never
+  // "approve". Always empty for a machine's auth key.
+  permissions     String[]  @default([])
+  // For a device key: which agent ran `onecli login` (claude, codex, ...),
+  // as the CLI said. A label only. Null: unknown, and for an auth key.
+  agentKind       String?   @map("agent_kind")
   expiresAt       DateTime  @map("expires_at")
   revokedAt       DateTime? @map("revoked_at")
   lastUsedAt      DateTime? @map("last_used_at")
@@ -630,45 +639,6 @@ model AgentSessionAccess {
   @@index([appConnectionId])
   @@index([externalSourceId])
   @@map("agent_session_access")
-}
-
-// A live agent session asks a person for one more service (`kind =
-// "service"`) or for more time (`kind = "time"`). A service ask names a
-// service of the vault (`secretId` or `appConnectionId`), or what the vault
-// lacks by its app id or host (`wanted`).
-//
-// The key to the session carries the vault, so a row cannot name a vault
-// that is not its session's. What each kind may hold is five CHECKs, in
-// SQL: the two lists of words (`kind`, `status`), at most one service, a
-// `time` row has `moreSeconds` and names no service, a `service` row has no
-// `moreSeconds`.
-model AccessRequest {
-  id              String    @id @default(uuid())
-  organizationId  String    @map("organization_id")
-  vaultId         String    @map("vault_id")
-  sessionId       String    @map("session_id")
-  // "service" | "time"
-  kind            String
-  secretId        String?   @map("secret_id")
-  appConnectionId String?   @map("app_connection_id")
-  wanted          String?
-  moreSeconds     Int?      @map("more_seconds")
-  reason          String?
-  // "pending" | "allowed" | "denied" | "expired"
-  status          String    @default("pending")
-  decidedByUserId String?   @map("decided_by_user_id")
-  decidedAt       DateTime? @map("decided_at")
-  expiresAt       DateTime  @map("expires_at")
-  createdAt       DateTime  @default(now()) @map("created_at")
-
-  session       AgentSession   @relation(fields: [sessionId, organizationId, vaultId], references: [id, organizationId, vaultId], onDelete: Cascade, onUpdate: NoAction, map: "access_requests_session_on_vault_fkey")
-  secret        Secret?        @relation(fields: [secretId], references: [id], onDelete: SetNull)
-  appConnection AppConnection? @relation(fields: [appConnectionId], references: [id], onDelete: SetNull)
-
-  @@index([organizationId, vaultId, status])
-  @@index([sessionId])
-  @@index([expiresAt])
-  @@map("access_requests")
 }
 
 // ── Workspace data (scoped by workspaceId) ──────────────────────────────────
@@ -716,7 +686,6 @@ model Secret {
   serviceVaultLinks ServiceVaultLink[]
   versions          ServiceVersion[]
   sessionAccess     AgentSessionAccess[]
-  accessRequests    AccessRequest[]
   // The version the value now in place is. 0: written before versions.
   currentVersion    Int                  @default(0) @map("current_version")
 
@@ -1122,7 +1091,6 @@ model AppConnection {
   policyRuleTargets  PolicyRuleTarget[]
   serviceVaultLinks  ServiceVaultLink[]
   sessionAccess      AgentSessionAccess[]
-  accessRequests     AccessRequest[]
 
   // The target of a service link's composite key: the service, in its
   // organization, with its scope.
@@ -1317,29 +1285,29 @@ model ResendWebhook {
 }
 
 model CliAuthSession {
-  id                String   @id @default(uuid())
-  code              String   @unique
-  status            String   @default("pending") // "pending" | "confirmed" | "consumed" | "expired"
-  // The keys the sign-in made (the computer's auth key, and the managing
-  // key unless `useOnly`), sealed together with the server's secret key,
-  // until the first poll hands them out and clears this.
-  keyCiphertext     String?  @map("key_ciphertext")
-  managingKeyId     String?  @map("managing_key_id")
+  id            String   @id @default(uuid())
+  code          String   @unique
+  status        String   @default("pending") // "pending" | "confirmed" | "consumed" | "expired"
+  // The device key the sign-in made, sealed with the server's secret key,
+  // until the first poll hands it out and clears this.
+  keyCiphertext String?  @map("key_ciphertext")
+  // Read by nothing: a sign-in made a managing key too before device keys.
+  // Dropped once no deployed server reads it.
+  managingKeyId String?  @map("managing_key_id")
   // Which agent ran `onecli login` (claude, codex, ...), as the CLI said.
-  // A label only: it is copied to the key and never decides access.
-  agentKind         String?  @map("agent_kind")
-  // `onecli login --use-only`: confirm makes the computer's auth key and no
-  // managing key.
-  useOnly           Boolean  @default(false) @map("use_only")
-  // What the terminal calls its computer. A label for a new identity.
-  computerName      String?  @map("computer_name")
-  // The computer the terminal says it already is. A hint, never a
+  // A label only: it is copied to the device key and never decides access.
+  agentKind     String?  @map("agent_kind")
+  // `onecli login --use-only`: the device key only starts agent sessions.
+  useOnly       Boolean  @default(false) @map("use_only")
+  // What the terminal calls its device. A label for a new device.
+  deviceName    String?  @map("computer_name")
+  // The device the terminal says it already is. A hint, never a
   // credential: confirm keeps it only when it is the confirming person's.
-  identityId        String?  @map("identity_id")
-  // The auth key confirm made.
-  identityAuthKeyId String?  @map("identity_auth_key_id")
-  expiresAt         DateTime @map("expires_at")
-  createdAt         DateTime @default(now()) @map("created_at")
+  deviceId      String?  @map("identity_id")
+  // The device key confirm made.
+  deviceKeyId   String?  @map("identity_auth_key_id")
+  expiresAt     DateTime @map("expires_at")
+  createdAt     DateTime @default(now()) @map("created_at")
 
   @@map("cli_auth_sessions")
 }

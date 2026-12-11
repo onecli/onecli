@@ -7,7 +7,8 @@
 //! |---------------|-------------------------|--------------------------------|
 //! | `oc_agent_`   | an agent session's token | the proxy only               |
 //! | `oc_key_`     | a person's managing key | nowhere                        |
-//! | `oc_auth_`    | an identity's auth key  | nowhere                        |
+//! | `oc_auth_`    | a machine's auth key    | nowhere                        |
+//! | `oc_device_`  | a device key            | nowhere                        |
 //! | `oc_org_`     | an old organization key | the browser routes             |
 //! | `oc_`         | an old workspace key    | the browser routes             |
 //!
@@ -41,9 +42,14 @@ pub enum Family {
     Session,
     /// `oc_key_`: a person's managing key.
     Key,
-    /// `oc_auth_`: an identity's auth key. It starts agent sessions at the
-    /// API and is never looked up here, so it has no parser and no hash.
+    /// `oc_auth_`: a machine identity's auth key. It starts agent sessions
+    /// at the API and is never looked up here, so it has no parser and no
+    /// hash.
     AuthKey,
+    /// `oc_device_`: the key `onecli login` keeps on a person's device. It
+    /// manages and starts agent sessions at the API and is never looked up
+    /// here, so it has no parser and no hash.
+    DeviceKey,
     /// `oc_org_`: an old organization key.
     OldOrgKey,
     /// `oc_`: an old workspace key.
@@ -64,6 +70,8 @@ impl Family {
             Self::Key
         } else if token.starts_with("oc_auth_") {
             Self::AuthKey
+        } else if token.starts_with("oc_device_") {
+            Self::DeviceKey
         } else if token.starts_with("oc_org_") {
             Self::OldOrgKey
         } else if token.starts_with("oc_") {
@@ -80,6 +88,7 @@ impl Family {
             Self::Session => "session_token",
             Self::Key => "managing_key",
             Self::AuthKey => "auth_key",
+            Self::DeviceKey => "device_key",
             Self::OldOrgKey => "old_org_key",
             Self::OldWorkspaceKey => "old_workspace_key",
             Self::Unknown => "unknown",
@@ -402,6 +411,8 @@ mod tests {
             ("oc_key_x", Family::Key),
             ("oc_auth_x", Family::AuthKey),
             ("oc_auth_", Family::AuthKey),
+            ("oc_device_x", Family::DeviceKey),
+            ("oc_device_", Family::DeviceKey),
             ("oc_org_x", Family::OldOrgKey),
             ("oc_x", Family::OldWorkspaceKey),
             ("oc_", Family::OldWorkspaceKey),

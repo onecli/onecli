@@ -8,12 +8,12 @@ import type {
   AgentSessionListQuery,
   AgentSessionSummary,
   ChangeAgentSession,
-  SessionListState,
   StartAgentSession,
   StartedAgentSession,
 } from "@/lib/api/v2-agent-sessions";
 import type { App } from "@/lib/api/v2-apps";
 import type { V2Page } from "@/lib/api/v2-client";
+import type { SessionListTab } from "./session-words";
 import type { Service } from "@/lib/api/v2-services";
 import { aService } from "@/lib/screens/services/service-fixtures";
 import { stubMatchMedia } from "@/test/match-media";
@@ -72,6 +72,7 @@ vi.mock("@/lib/api/v2-apps", async (original) => ({
 }));
 
 const { SessionList } = await import("./session-list");
+const { SessionListSkeleton } = await import("./session-list-skeleton");
 const { aSession, aSessionSummary } = await import("./session-fixtures");
 const { V2ApiError } = await import("@/lib/api/v2-client");
 
@@ -95,7 +96,7 @@ const page = <T,>(data: T[], nextCursor: string | null = null) => ({
 });
 
 const show = (
-  state: SessionListState = "live",
+  state: SessionListTab = "live",
   over: Partial<React.ComponentProps<typeof SessionList>> = {},
 ) =>
   render(
@@ -226,7 +227,7 @@ describe("a row's End session", () => {
   });
 });
 
-describe("the ended half", () => {
+describe("the sessions that are over, under All sessions", () => {
   const ENDED = aSessionSummary({
     id: "s4",
     name: "old-run",
@@ -250,10 +251,11 @@ describe("the ended half", () => {
   });
 
   it("says of each row why it stopped: ended by someone, or expired", async () => {
-    show("ended");
+    show("all");
     await screen.findByRole("link", { name: "old-run" });
+    // Every session: the API is asked for no status.
     expect(sessionsApi.list).toHaveBeenCalledWith(
-      expect.objectContaining({ vaultId: "v1", status: "ended" }),
+      expect.objectContaining({ vaultId: "v1", status: null }),
     );
     expect(rowOf("old-run").getByText("Ended")).toBeInTheDocument();
     expect(rowOf("old-run").queryByText("Expired")).toBeNull();
@@ -267,7 +269,7 @@ describe("the ended half", () => {
   // read first, and the fields open from that read.
   it("Start again opens the dialog for the row that was pressed, filled from its own read", async () => {
     sessionsApi.get.mockResolvedValue(aSession({ ...EXPIRED }));
-    show("ended");
+    show("all");
     await userEvent.click(
       await screen.findByRole("button", { name: "Start again: timed-out" }),
     );
@@ -291,13 +293,13 @@ describe("the sessions one identity started", () => {
     identityId: "idn1",
     start: undefined,
     words: {
-      noneLive: {
+      none: () => ({
         title: "None of its own",
         description: "Its keys start one.",
-      },
+      }),
       loadFailed: "Could not load its sessions",
-      noMatch: (state: SessionListState, q: string) =>
-        `It started no ${state} session named ${q}.`,
+      noMatch: (tab: SessionListTab, q: string) =>
+        `It started no ${tab} session named ${q}.`,
     },
   };
 
@@ -356,24 +358,24 @@ describe("the sessions one identity started", () => {
   // identity's were searched.
   it("a search with no match is said of the identity, and of the vault where none is named", async () => {
     sessionsApi.list.mockResolvedValue(page([]));
-    const place = { state: "ended" as const, q: "zzz", cursor: null };
-    const first = show("ended", { ...OF_IDENTITY, place });
+    const place = { state: "all" as const, q: "zzz", cursor: null };
+    const first = show("all", { ...OF_IDENTITY, place });
     expect(
-      await screen.findByText("It started no ended session named zzz."),
+      await screen.findByText("It started no all session named zzz."),
     ).toBeVisible();
     first.unmount();
 
-    show("ended", { place });
+    show("all", { place });
     expect(
       await screen.findByText(
-        "No ended session on this vault has “zzz” in its name.",
+        "No session on this vault has “zzz” in its name.",
       ),
     ).toBeVisible();
   });
 
   // Start again would start a session as the person in the dashboard,
   // which this list never shows. And every row's starter is the page's own.
-  it("has no Start again and no Started by column, which the vault's list has", async () => {
+  it("has no Start again and no action column, which the vault's list has", async () => {
     const over = aSessionSummary({
       id: "s4",
       name: "old-run",
@@ -381,12 +383,9 @@ describe("the sessions one identity started", () => {
       endedAt: "2026-11-20T10:00:00.000Z",
     });
     sessionsApi.list.mockResolvedValue(page([over]));
-    const first = show("ended", OF_IDENTITY);
+    const first = show("all", OF_IDENTITY);
     await screen.findByRole("link", { name: "old-run" });
     expect(screen.queryByRole("button", { name: /^Start again/ })).toBeNull();
-    expect(
-      screen.queryByRole("columnheader", { name: "Started by" }),
-    ).toBeNull();
     expect(screen.queryByRole("columnheader", { name: "Actions" })).toBeNull();
     expect(screen.getAllByRole("columnheader")).toHaveLength(
       within(
@@ -396,13 +395,10 @@ describe("the sessions one identity started", () => {
     );
     first.unmount();
 
-    show("ended");
+    show("all");
     await screen.findByRole("link", { name: "old-run" });
     expect(
       screen.getByRole("button", { name: "Start again: old-run" }),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("columnheader", { name: "Started by", hidden: true }),
     ).toBeInTheDocument();
   });
 
@@ -412,15 +408,12 @@ describe("the sessions one identity started", () => {
     expect(
       await screen.findByRole("button", { name: "More actions for alpha" }),
     ).toBeVisible();
-    expect(
-      screen.queryByRole("columnheader", { name: "Started by" }),
-    ).toBeNull();
   });
 
   it("says the vault's words, with its button, where the page gives none", async () => {
     sessionsApi.list.mockResolvedValue(page([]));
     show();
-    expect(await screen.findByText("No live agent sessions")).toBeVisible();
+    expect(await screen.findByText("No active agent sessions")).toBeVisible();
     expect(
       screen.getByRole("button", { name: "New agent session" }),
     ).toBeVisible();
@@ -466,9 +459,9 @@ describe("the list's other states", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("req-7")).toBeInTheDocument();
     expect(screen.queryByText("from the api")).toBeNull();
-    // The toolbar stays: the other half is one click away.
+    // The tabs stay: the other one is one click away.
     expect(
-      screen.getByRole("group", { name: "Which sessions" }),
+      screen.getByRole("navigation", { name: "Which sessions" }),
     ).toBeInTheDocument();
 
     sessionsApi.list.mockResolvedValue(page([ALPHA]));
@@ -481,15 +474,82 @@ describe("the list's other states", () => {
     ).toBeNull();
   });
 
-  it("the other half is a move in place with its own history entry, never a navigation", async () => {
+  it("All sessions and Active sessions are links, each its own address, the open one marked", async () => {
     show();
     await screen.findByRole("link", { name: "alpha" });
-    await userEvent.click(screen.getByRole("radio", { name: "Ended" }));
-    expect(nav.pushUrl.mock.calls).toEqual([
-      ["/o/o1/v/v1/sessions?status=ended&q="],
+    const tabs = within(
+      screen.getByRole("navigation", { name: "Which sessions" }),
+    );
+    expect(
+      tabs
+        .getAllByRole("link")
+        .map((link) => [link.textContent, link.getAttribute("href")]),
+    ).toEqual([
+      ["All sessions", "/o/o1/v/v1/sessions?status=all&q="],
+      ["Active sessions", "/o/o1/v/v1/sessions?status=live&q="],
     ]);
-    expect(nav.replaceUrl).not.toHaveBeenCalled();
-    expect(nav.routerPush).not.toHaveBeenCalled();
-    expect(nav.routerReplace).not.toHaveBeenCalled();
+    expect(tabs.getByRole("link", { name: "Active sessions" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(
+      tabs.getByRole("link", { name: "All sessions" }),
+    ).not.toHaveAttribute("aria-current");
+  });
+});
+
+// The pages' loading screens draw the list's skeleton, and the list, while
+// its first page loads, draws its own bar and search over the table's
+// skeleton. The two agree, or the page moves when the list arrives.
+describe("the list's skeleton", () => {
+  /** A table's columns: each one's name (the one only a screen reader
+   *  hears included) and its width and the widths it shows from. */
+  const columnsIn = (root: HTMLElement) =>
+    Array.from(root.querySelectorAll("th"), (head) => [
+      head.textContent,
+      head.className,
+    ]);
+
+  it.each([
+    { list: "vault", state: "all", identityId: undefined },
+    { list: "vault", state: "live", identityId: undefined },
+    { list: "identity", state: "all", identityId: "idn1" },
+    { list: "identity", state: "live", identityId: "idn1" },
+  ] as const)(
+    "has the columns of the $list list on $state while its first page loads",
+    async ({ state, identityId }) => {
+      sessionsApi.list.mockReturnValue(new Promise(() => {}));
+      const list = show(state, { identityId, start: undefined });
+      await screen.findByText("Loading agent sessions");
+      const loading = columnsIn(list.container);
+      list.unmount();
+
+      const { container } = render(
+        <SessionListSkeleton
+          state={state}
+          canStartAgain={identityId === undefined}
+        />,
+      );
+      expect(columnsIn(container)).toEqual(loading);
+    },
+  );
+
+  it.each([
+    { state: "all", open: "All sessions", other: "Active sessions" },
+    { state: "live", open: "Active sessions", other: "All sessions" },
+  ] as const)(
+    "marks $open, the tab the list opens on",
+    ({ state, open, other }) => {
+      render(<SessionListSkeleton state={state} />);
+      expect(screen.getByText(open)).toHaveClass("text-foreground");
+      expect(screen.getByText(other)).not.toHaveClass("text-foreground");
+    },
+  );
+
+  it("draws what the page puts beside the search", () => {
+    render(
+      <SessionListSkeleton toolbarEnd={<span>A button beside it</span>} />,
+    );
+    expect(screen.getByText("A button beside it")).toBeInTheDocument();
   });
 });

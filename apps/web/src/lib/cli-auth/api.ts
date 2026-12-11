@@ -10,13 +10,16 @@ export interface CliConnectOrg {
 
 export interface CliConnectOptions {
   organizations: CliConnectOrg[];
-  /** The terminal asked for an auth key only, with no API key (`--use-only`). */
+  /** The terminal asked to only start agent sessions (`--use-only`). */
   useOnly: boolean;
+  /** The name the terminal gave its device, when it gave one. */
+  deviceName?: string | null;
 }
 
 /**
- * Lists the user's organizations for the CLI connect screen, and whether the
- * terminal behind `code` asked for a use-only key.
+ * Lists the user's organizations for the CLI connect screen, whether the
+ * terminal behind `code` asked to only start agent sessions, and the name
+ * it gave its device.
  */
 export const getCliConnectOptions = (code?: string) =>
   apiGet<CliConnectOptions>(
@@ -85,8 +88,9 @@ const firstRunVaultOf = (body: unknown): string | null =>
     : null;
 
 /**
- * Confirms a CLI device-auth session for the chosen organization. The server
- * makes a new key for the person there and hands it to the terminal once.
+ * Confirms a CLI device sign-in for the chosen organization. The server
+ * signs the person's device in there with one new device key and hands it
+ * to the terminal once.
  * Sends the organization via `X-Organization-Id` (the page has no scope in
  * its URL). Uses raw `apiFetch` because it needs that header; the refusal
  * parse is the typed client's own (`refusalMessage`), so a body that is not

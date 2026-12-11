@@ -86,10 +86,6 @@ describe("v2Route", () => {
     expect(v2Route({ ...base, auth: "agentSession" }).security).toEqual([
       { agentSessionBearer: [] },
     ]);
-    expect(v2Route({ ...base, auth: "agentSessionOrUser" }).security).toEqual([
-      { agentSessionBearer: [] },
-      { userBearer: [] },
-    ]);
     expect(v2Route({ ...base, auth: "identity" }).security).toEqual([
       { identityBearer: [] },
     ]);
@@ -109,7 +105,6 @@ describe("v2Route", () => {
       JSON.stringify(Reflect.get(route, "parameters"));
     for (const mode of [
       "agentSession",
-      "agentSessionOrUser",
       "identity",
       "userOrIdentity",
       "person",
@@ -148,7 +143,7 @@ describe("v2Route", () => {
     const post = { method: "post", path: "/a", responses: {} } as const;
     const access = (route: object) => Reflect.get(route, "x-onecli-access");
     expect(access(v2Route({ ...get, auth: "user" }))).toEqual({
-      credentials: ["key", "personSession"],
+      credentials: ["key", "deviceKey", "personSession"],
       role: "member",
       keyPermission: "manage",
     });
@@ -172,7 +167,7 @@ describe("v2Route", () => {
         }),
       ),
     ).toEqual({
-      credentials: ["key", "personSession"],
+      credentials: ["key", "deviceKey", "personSession"],
       role: "admin",
       keyPermission: "approve",
     });
@@ -185,22 +180,20 @@ describe("v2Route", () => {
         }),
       ),
     ).toEqual({
-      credentials: ["key", "personSession"],
+      credentials: ["key", "deviceKey", "personSession"],
       keyPermission: "manage",
     });
     expect(access(v2Route({ ...get, auth: "agentSession" }))).toEqual({
       credentials: ["agentSession"],
     });
-    expect(access(v2Route({ ...get, auth: "agentSessionOrUser" }))).toEqual({
-      credentials: ["agentSession", "key", "personSession"],
-      role: "member",
-      keyPermission: "manage",
-    });
     expect(access(v2Route({ ...get, auth: "identity" }))).toEqual({
-      credentials: ["identity"],
+      credentials: ["authKey", "deviceKey"],
+    });
+    expect(access(v2Route({ ...post, auth: "device" }))).toEqual({
+      credentials: ["deviceKey"],
     });
     expect(access(v2Route({ ...post, auth: "userOrIdentity" }))).toEqual({
-      credentials: ["key", "personSession", "identity"],
+      credentials: ["key", "deviceKey", "personSession", "authKey"],
       role: "member",
       keyPermission: "manage",
     });

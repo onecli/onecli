@@ -1,4 +1,3 @@
-import { noRequestsClosedYet } from "../services/access-request-expiry";
 import { Hono } from "hono";
 import type { ApiEnv } from "../types";
 import { authMiddleware, requireWorkspaceId } from "../middleware/auth";
@@ -123,9 +122,8 @@ export const secretRoutes = () => {
     const auth = c.get("auth");
     const secretId = c.req.param("secretId");
     const workspaceId = requireWorkspaceId(auth);
-    const closed = noRequestsClosedYet();
     await withAudit(
-      () => deleteSecret({ workspaceId }, secretId, closed),
+      () => deleteSecret({ workspaceId }, secretId),
       () => ({
         workspaceId,
         userId: auth.userId,
@@ -134,7 +132,7 @@ export const secretRoutes = () => {
         resource: AUDIT_RESOURCES.SECRET,
         source: AUDIT_SOURCE.API,
         // The id only, never the name or the value.
-        metadata: { secretId, closedRequests: closed.count },
+        metadata: { secretId },
       }),
     );
     // The audited write has flushed this vault at the gateway already.

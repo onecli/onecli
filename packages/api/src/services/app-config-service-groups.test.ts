@@ -15,7 +15,6 @@ await vi.hoisted(async () => {
 type Where = Record<string, unknown>;
 
 const store = vi.hoisted(() => ({
-  requestWheres: [] as unknown[],
   configs: [] as {
     id: string;
     key: string;
@@ -45,17 +44,6 @@ const inProviders = (where: Where) =>
 
 vi.mock("@onecli/db", () => {
   const db = {
-    // A delete of connections runs in a transaction that first closes the
-    // access requests waiting for them. Here: the same stand-in, in order.
-    $transaction: async (
-      work: (tx: unknown) => Promise<unknown>,
-    ): Promise<unknown> => work(db),
-    accessRequest: {
-      updateMany: async ({ where }: { where: unknown }) => {
-        store.requestWheres.push(where);
-        return { count: 0 };
-      },
-    },
     // Every workspace here is org-1's (the ciphertext owner lookup).
     workspace: { findUnique: async () => ({ organizationId: "org-1" }) },
     appConfig: {
@@ -115,7 +103,6 @@ beforeEach(() => {
   store.connDeletes = [];
   store.configDeletes = [];
   store.calls = [];
-  store.requestWheres = [];
 });
 
 describe("upsertAppConfig on a grouped app", () => {
@@ -125,7 +112,6 @@ describe("upsertAppConfig on a grouped app", () => {
       "gmail",
       values,
       googleConfigFields,
-      { count: 0 },
     );
     expect(store.upserts).toHaveLength(1);
     expect(store.upserts[0]!.create.provider).toBe("google");
@@ -138,7 +124,6 @@ describe("upsertAppConfig on a grouped app", () => {
       "google-drive",
       values,
       googleConfigFields,
-      { count: 0 },
     );
     expect(store.connDeletes[0]).toEqual({
       workspaceId: "ws-1",
@@ -152,7 +137,6 @@ describe("upsertAppConfig on a grouped app", () => {
       "gmail",
       values,
       googleConfigFields,
-      { count: 0 },
     );
     expect(store.configDeletes).toEqual([
       { workspaceId: "ws-1", provider: { in: vendorApps("google") } },
@@ -168,20 +152,10 @@ describe("upsertAppConfig on a grouped app", () => {
       "gmail",
       values,
       googleConfigFields,
-      { count: 0 },
     );
     expect(store.connDeletes).toContainEqual({
       appConfigId: { in: ["legacy-gmail"] },
       scope: "workspace",
-    });
-    // The requests waiting for those connections are closed with them:
-    // the organization's own, still pending, by the same connections.
-    expect(store.requestWheres).toContainEqual({
-      organizationId: "org-1",
-      status: "pending",
-      appConnection: {
-        is: { appConfigId: { in: ["legacy-gmail"] }, scope: "workspace" },
-      },
     });
     const sweep = store.calls.lastIndexOf("connDeleteMany");
     expect(sweep).toBeLessThan(store.calls.indexOf("configDeleteMany"));
@@ -206,7 +180,6 @@ describe("upsertAppConfig on a grouped app", () => {
       "gmail",
       { clientId: "cid", clientSecret: "" },
       googleConfigFields,
-      { count: 0 },
     );
     // Sealed again for the new group row (a fresh id), never copied as is.
     expect(store.upserts[0]!.create).toMatchObject({
@@ -236,7 +209,6 @@ describe("upsertAppConfig on a grouped app", () => {
       "gmail",
       { clientId: "cid", clientSecret: "" },
       googleConfigFields,
-      { count: 0 },
     );
     expect(store.upserts[0]!.create.credentials).toBe("enc:group-secret");
   });

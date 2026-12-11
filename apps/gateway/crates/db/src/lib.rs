@@ -20,18 +20,18 @@ pub async fn create_pool(database_url: &str) -> Result<PgPool> {
 
 // ── Row types ───────────────────────────────────────────────────────────
 
-/// What started an agent session: a person, or an identity. Read from the
-/// lookup's starter columns, so a session is never held with no starter or
-/// with a mix of two.
+/// What started an agent session: a person, or an identity (a machine or a
+/// device). Read from the lookup's starter columns, so a session is never
+/// held with no starter or with a mix of two.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Starter {
     /// A person, by hand or through their key.
     Person { user_id: String },
-    /// A vault's identity. It reaches its own vault, which the lookup
+    /// A machine identity. It reaches its own vault, which the lookup
     /// already checked.
-    VaultIdentity { identity_id: String, paused: bool },
-    /// A person's computer. It reaches what its person can use now.
-    Computer {
+    Machine { identity_id: String, paused: bool },
+    /// A person's device. It reaches what its person can use now.
+    Device {
         identity_id: String,
         user_id: String,
         paused: bool,
@@ -40,27 +40,26 @@ pub enum Starter {
 
 impl Starter {
     /// The starter the lookup's columns name: the account behind the
-    /// session, its identity, whether that identity is a vault's, and
-    /// whether it is paused. Each kind is read from its own columns, never
-    /// guessed from a missing one: a vault's identity has a vault and no
-    /// account, a computer has an account and no vault. `None` for every
+    /// session, its identity, whether that identity is a machine (it has a
+    /// vault), and whether it is paused. Each kind is read from its own
+    /// columns, never guessed from a missing one: a machine has a vault and
+    /// no account, a device has an account and no vault. `None` for every
     /// other mix (nobody at all, an identity's facts with no identity, a
-    /// vault's identity with an account, a computer with none), so a
-    /// session whose starter is unclear is never read as one that reaches
-    /// its vault.
+    /// machine with an account, a device with none), so a session whose
+    /// starter is unclear is never read as one that reaches its vault.
     fn from_columns(
         user_id: Option<String>,
         identity_id: Option<String>,
-        identity_of_vault: bool,
+        identity_is_machine: bool,
         identity_paused: bool,
     ) -> Option<Self> {
-        match (user_id, identity_id, identity_of_vault) {
+        match (user_id, identity_id, identity_is_machine) {
             (Some(user_id), None, false) if !identity_paused => Some(Self::Person { user_id }),
-            (None, Some(identity_id), true) => Some(Self::VaultIdentity {
+            (None, Some(identity_id), true) => Some(Self::Machine {
                 identity_id,
                 paused: identity_paused,
             }),
-            (Some(user_id), Some(identity_id), false) => Some(Self::Computer {
+            (Some(user_id), Some(identity_id), false) => Some(Self::Device {
                 identity_id,
                 user_id,
                 paused: identity_paused,
@@ -74,8 +73,8 @@ impl Starter {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Person { .. } => "person",
-            Self::VaultIdentity { .. } => "vault_identity",
-            Self::Computer { .. } => "computer",
+            Self::Machine { .. } => "machine",
+            Self::Device { .. } => "device",
         }
     }
 
@@ -86,7 +85,7 @@ impl Starter {
     pub fn identity_id(&self) -> Option<&str> {
         match self {
             Self::Person { .. } => None,
-            Self::VaultIdentity { identity_id, .. } | Self::Computer { identity_id, .. } => {
+            Self::Machine { identity_id, .. } | Self::Device { identity_id, .. } => {
                 Some(identity_id)
             }
         }
@@ -111,7 +110,7 @@ impl<'r> FromRow<'r, sqlx::postgres::PgRow> for Starter {
         Self::from_columns(
             row.try_get("starter_user_id")?,
             row.try_get("identity_id")?,
-            row.try_get("identity_of_vault")?,
+            row.try_get("identity_is_machine")?,
             row.try_get("identity_paused")?,
         )
         .ok_or_else(|| sqlx::Error::Decode("an agent session's columns name no starter".into()))
@@ -585,8 +584,8 @@ pub async fn user_is_active_org_member(
 ///
 /// The starter is a person, or an identity (the table allows one at most).
 /// An identity is joined only when it is not deleted, in the session's own
-/// organization, and, when it is a vault's, of the session's own vault. The
-/// account behind the session is the person's, or the person a computer
+/// organization, and, when it is a machine, of the session's own vault. The
+/// account behind the session is the person's, or the person a device
 /// belongs to, read from the identity on every lookup. So none of these is
 /// ever found: a session whose identity is deleted, of another
 /// organization or of another vault, one whose account is gone, and one
@@ -594,7 +593,7 @@ pub async fn user_is_active_org_member(
 /// the vault now is the caller's question (`starter_may_use_vault`).
 ///
 /// Of the two starter lines in the `WHERE`, the second (an account, or a
-/// vault's identity) refuses every one of those cases. The first (an
+/// machine) refuses every one of those cases. The first (an
 /// identity's session needs its identity joined) guards only a row naming
 /// both a person and an identity, which the table's CHECK forbids, so no
 /// test can reach it.
@@ -608,7 +607,7 @@ macro_rules! session_lookup_sql {
                   (floor(extract(epoch FROM s.expires_at) * 1000))::bigint AS expires_at_ms,
                   u.id AS starter_user_id,
                   i.id AS identity_id,
-                  (i.vault_id IS NOT NULL) AS identity_of_vault,
+                  (i.vault_id IS NOT NULL) AS identity_is_machine,
                   (i.disabled_at IS NOT NULL) AS identity_paused",
             $columns,
             " FROM agent_sessions s
@@ -2078,14 +2077,14 @@ mod session_access_tests {
         for paused in [false, true] {
             assert_eq!(
                 Starter::from_columns(None, some("i1"), true, paused),
-                Some(Starter::VaultIdentity {
+                Some(Starter::Machine {
                     identity_id: "i1".to_string(),
                     paused
                 })
             );
             assert_eq!(
                 Starter::from_columns(some("u1"), some("i1"), false, paused),
-                Some(Starter::Computer {
+                Some(Starter::Device {
                     identity_id: "i1".to_string(),
                     user_id: "u1".to_string(),
                     paused
@@ -2096,24 +2095,26 @@ mod session_access_tests {
 
     /// Columns the lookup's `WHERE` cannot produce name no starter, and the
     /// read fails: never a session with a default starter. A kind is never
-    /// guessed from a missing column: a computer whose account is not
-    /// joined is no vault's identity, and a vault's identity with an
-    /// account is no computer.
+    /// guessed from a missing column: a device whose account is not joined
+    /// is no machine, and a machine with an account is no device.
     #[test]
     fn columns_that_name_no_starter_fail_closed() {
-        for (user_id, of_vault, paused) in [
+        for (user_id, is_machine, paused) in [
             (None, false, false),
             (None, false, true),
             (None, true, false),
             (some("u1"), false, true),
             (some("u1"), true, false),
         ] {
-            assert_eq!(Starter::from_columns(user_id, None, of_vault, paused), None);
+            assert_eq!(
+                Starter::from_columns(user_id, None, is_machine, paused),
+                None
+            );
         }
         for paused in [false, true] {
-            // A computer with no account behind it.
+            // A device with no account behind it.
             assert_eq!(Starter::from_columns(None, some("i1"), false, paused), None);
-            // A vault's identity with an account behind it.
+            // A machine with an account behind it.
             assert_eq!(
                 Starter::from_columns(some("u1"), some("i1"), true, paused),
                 None
@@ -2145,11 +2146,11 @@ mod session_access_tests {
         }
         assert_eq!(
             Starter::from_columns(None, some("i1"), true, false).map(|s| s.kind()),
-            Some("vault_identity")
+            Some("machine")
         );
         assert_eq!(
             Starter::from_columns(some("u1"), some("i1"), false, false).map(|s| s.kind()),
-            Some("computer")
+            Some("device")
         );
     }
 }

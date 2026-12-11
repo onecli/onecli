@@ -176,8 +176,11 @@ export const auth = (options?: AuthOptions) => {
     }
 
     // API key (workspace or org)
-    const apiKeyAuth = await authenticateApiKey(request, requireWorkspace, () =>
-      clientAddress(c),
+    const apiKeyAuth = await authenticateApiKey(
+      request,
+      requireWorkspace,
+      () => clientAddress(c),
+      c.get("checkedIdentityKey"),
     );
     if (isAuthKeyTriesBlocked(apiKeyAuth)) {
       return tooManyAuthKeyTries(c, apiKeyAuth);

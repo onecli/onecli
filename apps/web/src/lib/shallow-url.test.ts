@@ -18,6 +18,16 @@ describe("shallow URL moves", () => {
     expect(window.history.length).toBe(before + 1);
   });
 
+  it("pushUrl to the address already shown adds no entry, so one click is one step back", () => {
+    window.history.replaceState(null, "", "/o/o1/v/v1/access");
+    const before = window.history.length;
+    pushUrl("/o/o1/v/v1/access?tab=machines");
+    // A tab reports its change twice for one click.
+    pushUrl("/o/o1/v/v1/access?tab=machines");
+    expect(window.location.search).toBe("?tab=machines");
+    expect(window.history.length).toBe(before + 1);
+  });
+
   it("replaceUrl rewrites the entry it is on", () => {
     window.history.replaceState(null, "", "/o/o1/vaults");
     const before = window.history.length;

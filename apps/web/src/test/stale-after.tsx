@@ -16,11 +16,11 @@ import type { QueryKeys } from "@/lib/api/keys";
 
 /** One read under each root, by a name a test can list. */
 const seededReads = (keys: QueryKeys["v2"]): Record<string, QueryKey> => ({
-  "access requests": [...keys.accessRequests.root(), "seed"],
   activity: [...keys.activity.root(), "seed"],
   "api keys": [...keys.apiKeys.root(), "seed"],
   approvals: [...keys.approvals.root(), "seed"],
-  identities: [...keys.identities.root(), "seed"],
+  devices: [...keys.devices.root(), "seed"],
+  machines: [...keys.machines.root(), "seed"],
   permissions: [...keys.permissions.root(), "seed"],
   services: [...keys.services.root(), "seed"],
   "session s1": keys.agentSessions.detail("s1"),

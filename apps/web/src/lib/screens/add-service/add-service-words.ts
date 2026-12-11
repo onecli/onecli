@@ -138,18 +138,16 @@ export interface ApiKeyFields {
  * What Add service opens on, when a link asked for something: an app of
  * the catalogue by its id, a host for a custom key, or the LLM key tab
  * (every provider is on it, each with its ways to pay, so the link names
- * no provider and no way). All come from a link or from an
- * agent's request, so the app is only looked for in the list and the host
- * only fills a field the person can change.
+ * no provider and no way), or the tab of a kind with nothing picked (an
+ * empty Apps or API keys list). All come from a link or a button, so the
+ * app is only looked for in the list and the host only fills a field the
+ * person can change.
  */
 export type AddServiceStart =
   | { app: string }
   | { host: string }
-  | { llm: true };
-
-/** The LLM provider of that id, when it is one. */
-export const llmProviderById = (id: string) =>
-  LLM_PROVIDERS.find((provider) => provider.id === id);
+  | { llm: true }
+  | { kind: "app" | "api_key" };
 
 export const EMPTY_API_KEY: ApiKeyFields = {
   name: "",

@@ -40,7 +40,7 @@ describe("@private client entries", () => {
         provider: "openai",
         label: "ChatGPT subscription",
         planUrl: "https://chatgpt.com/pricing",
-        vault: { id: "v1", name: "Engineering" },
+        vault: { id: "v1", name: "Engineering", color: "navy" },
         onAdded: () => undefined,
         onBusy: () => undefined,
       }),

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createdKeySchema, keySchema } from "@onecli/api/lib/openapi/keys";
 import { V2ApiError } from "@/lib/api/v2-client";
+import { dateLabel } from "@/lib/screens/dates";
 import {
   DEFAULT_KEY_EXPIRY,
   DEFAULT_KEY_PERMISSIONS,
@@ -31,7 +32,6 @@ describe("what the keys screen may read", () => {
   // screen draws every field of `Key`, so a new one would be drawn too.
   it("a listed key has exactly these fields, none of them a key's text", () => {
     expect(Object.keys(keySchema.shape).sort()).toEqual([
-      "agentKind",
       "authKeyCount",
       "createdAt",
       "createdVia",
@@ -113,20 +113,18 @@ describe("a key's row", () => {
   it("shows words where there is no day", () => {
     expect(dayOrWords(null, "Never")).toBe("Never");
     expect(dayOrWords("not a date", "No expiry")).toBe("No expiry");
-    // The day as this machine writes it: the format is the browser's own.
+    // The day as the design writes it, day first, as on every other page.
     expect(dayOrWords("2026-11-01T10:00:00.000Z", "Never")).toBe(
-      new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(
-        new Date("2026-11-01T10:00:00.000Z"),
-      ),
+      dateLabel("2026-11-01T10:00:00.000Z"),
+    );
+    expect(dayOrWords("2026-11-01T10:00:00.000Z", "Never")).toMatch(
+      /^1 \S+ 2026$/,
     );
   });
 
   it("says how a key was made only when the person did not make it here", () => {
     expect(madeByWords({ createdVia: "dashboard" })).toBeNull();
     expect(madeByWords({ createdVia: "api" })).toBeNull();
-    expect(madeByWords({ createdVia: "cli_login" })).toBe(
-      "Made by onecli login",
-    );
     expect(madeByWords({ createdVia: "migrated" })).toBe(
       "Made before keys had names",
     );

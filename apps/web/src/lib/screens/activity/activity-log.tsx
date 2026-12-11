@@ -11,7 +11,11 @@ import {
   EmptyHeader,
   EmptyTitle,
 } from "@onecli/ui/components/empty";
-import { useActivity, useSessionNames } from "@/hooks/use-v2-activity";
+import {
+  useActivity,
+  useSessionNames,
+  useVaultNames,
+} from "@/hooks/use-v2-activity";
 import { ACTIVITY_PAGE_SIZE, ACTIVITY_RESULTS } from "@/lib/api/v2-activity";
 import { ListPager } from "@/lib/screens/list-pager";
 import {
@@ -27,14 +31,21 @@ import { pushUrl } from "@/lib/shallow-url";
 import { ActivityFilters, type ActivityFiltersValue } from "./activity-filters";
 import { ActivityTable } from "./activity-table";
 import { fromOf, rangeLabel, timeSpanFrom } from "./activity-words";
-import { logHref, type LogChanges } from "./log-href";
+import {
+  logHref,
+  logParam,
+  type LogChanges,
+  type UsageChanges,
+} from "./log-href";
 import { WaitingBox } from "./waiting-box";
 
 export interface ActivityLogProps {
   orgId: string;
-  /** The vault whose requests these are. Activity is a vault's page, so
-   *  the log has no Vault filter and no Vault column. */
-  vaultId: string;
+  /** Set where every row is one vault's (a session's panel): the log has
+   *  no Vault filter then. Left out: the log is over every vault the
+   *  person can use, with a Vault filter kept in `?vault=`, each row
+   *  names its vault, and so do a request's details. */
+  vaultId?: string;
   /** Set on a session's Activity tab: every row is this session's, and the
    *  Session filter and column are not shown. */
   fixedSession?: string;
@@ -42,6 +53,16 @@ export interface ActivityLogProps {
    *  the box keeps to that vault), so a request waiting there can be
    *  decided where it shows. */
   waiting?: boolean;
+  /** Set where the log is drawn over another list (a session's panel
+   *  over the sessions): its filters and page go in the URL under this
+   *  prefix, apart from that list's. */
+  paramPrefix?: string;
+  /** A narrow place: the table drops Provider and Latency. A row's
+   *  details still show both. */
+  compact?: boolean;
+  /** Given where the page opens a session's panel over itself (Usage):
+   *  a session's name moves the address in place, to this. */
+  sessionHref?: (sessionId: string) => string;
 }
 
 const resultFrom = (value: string | null) =>
@@ -58,11 +79,22 @@ export const ActivityLog = ({
   vaultId,
   fixedSession,
   waiting = false,
+  paramPrefix = "",
+  compact = false,
+  sessionHref,
 }: ActivityLogProps) => {
   const pathname = usePathname();
-  const params = useSearchParams();
+  const all = useSearchParams();
+  const params = {
+    get: (key: string) => all.get(logParam(key, paramPrefix)),
+  };
 
+  const everyVault = vaultId === undefined;
+  const vault = vaultId ?? (params.get("vault") || null);
+  // Read only where the log has a Vault filter.
+  const vaults = useVaultNames(everyVault);
   const filters: ActivityFiltersValue = {
+    vault,
     session: fixedSession ?? (params.get("session") || null),
     result: resultFrom(params.get("result")),
     time: timeSpanFrom(params.get("time")),
@@ -74,7 +106,7 @@ export const ActivityLog = ({
 
   const log = useActivity(
     {
-      vault: vaultId,
+      vault,
       session: filters.session,
       result: filters.result,
       from,
@@ -82,10 +114,11 @@ export const ActivityLog = ({
     },
     cursor,
   );
-  const sessions = useSessionNames(vaultId);
+  // With a vault picked, the Session filter lists that vault's own.
+  const sessions = useSessionNames(vault ?? undefined);
 
   // The cursors walked through in this visit, for this one list.
-  const listKey = JSON.stringify({ vault: vaultId, ...filters, from, to });
+  const listKey = JSON.stringify({ ...filters, from, to });
   const [walked, setWalked] = useState<{ listKey: string; trail: PageTrail }>({
     listKey,
     trail: FIRST_PAGE_TRAIL,
@@ -93,11 +126,19 @@ export const ActivityLog = ({
   const trail = walked.listKey === listKey ? walked.trail : FIRST_PAGE_TRAIL;
   const place = pagePlace(trail, cursor);
 
-  const href = (changes: LogChanges) => logHref(pathname, params, changes);
+  const href = (changes: LogChanges & UsageChanges) =>
+    logHref(pathname, all, changes, paramPrefix);
   const firstHref = href({ cursor: null });
 
   const change = (next: Partial<ActivityFiltersValue>) => {
-    const changes: LogChanges = {};
+    const changes: LogChanges & UsageChanges = {};
+    // A session is one vault's. Picking a vault drops a picked session in
+    // the same move: it may be another vault's, and would then match
+    // nothing.
+    if ("vault" in next) {
+      changes.vault = next.vault;
+      changes.session = null;
+    }
     if ("session" in next) changes.session = next.session;
     if ("result" in next) changes.result = next.result;
     if (next.time !== undefined) {
@@ -113,6 +154,7 @@ export const ActivityLog = ({
   const rows = log.data?.data;
   const nextCursor = log.data?.nextCursor ?? null;
   const filtered =
+    (everyVault && vault !== null) ||
     (fixedSession === undefined && filters.session !== null) ||
     filters.result !== null ||
     from !== null;
@@ -167,6 +209,10 @@ export const ActivityLog = ({
           rows={rows}
           stale={log.isPlaceholderData}
           showSession={fixedSession === undefined}
+          compact={compact}
+          vaults={everyVault && vault === null ? vaults.data : undefined}
+          showVault={everyVault}
+          sessionHref={sessionHref}
         />
         {rows && (cursor !== null || nextCursor !== null) ? (
           <ListPager
@@ -204,12 +250,11 @@ export const ActivityLog = ({
           value={filters}
           rangeLabel={rangeLabel(from, to)}
           onChange={change}
+          vaults={everyVault ? (vaults.data ?? []) : null}
           sessions={fixedSession === undefined ? (sessions.data ?? []) : null}
         />
       </div>
-      {waiting ? (
-        <WaitingBox vault={vaultId} session={filters.session} />
-      ) : null}
+      {waiting ? <WaitingBox vault={vault} session={filters.session} /> : null}
       {body()}
     </div>
   );

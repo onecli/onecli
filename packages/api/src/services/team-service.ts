@@ -5,10 +5,10 @@ import {
   turnOffKeysInTx,
 } from "./agent-session-end";
 import { liveSessionWhere } from "./agent-session-live";
-import { lockComputersOf } from "./computers-lock";
+import { lockDevicesOf } from "./devices-lock";
 import {
   departingSoleVaults,
-  removeDepartingComputersInTx,
+  removeDepartingDevicesInTx,
   revokeDepartingGrants,
 } from "./departure-revocation";
 import {
@@ -144,7 +144,7 @@ export const findDeletableWorkspaces = departingSoleVaults;
 
 /**
  * How many live agent sessions `removeMember` will end: the ones the person
- * started in this organization, and the ones their computers here started.
+ * started in this organization, and the ones their devices here started.
  */
 export const countSessionsEndedByRemoval = (
   organizationId: string,
@@ -229,15 +229,15 @@ export const removeMember = async (
   // The row may have become an owner since the read above. The delete
   // itself refuses that row, so an organization never loses an owner here.
   // The agent sessions they started here end with the row, and their
-  // computers here are removed with it, in one transaction: a session
-  // never reads live while its starter is gone.
-  let ended: { sessionVaultIds: string[]; computersRemoved: boolean };
+  // devices here are removed with it, in one transaction: a session never
+  // reads live while its starter is gone.
+  let ended: { sessionVaultIds: string[]; devicesRemoved: boolean };
   try {
     ended = await db.$transaction(async (tx) => {
       // First: a sign-in of theirs that crosses this either made its
-      // computer before, and it is removed below, or waits and then finds
-      // no member.
-      await lockComputersOf(tx, { organizationId, userId: targetUserId });
+      // device before, and it is removed below, or waits and then finds no
+      // member.
+      await lockDevicesOf(tx, { organizationId, userId: targetUserId });
       const now = new Date();
       const sessionVaultIds = await endSessionsOfUserInOrgInTx(
         tx,
@@ -245,7 +245,7 @@ export const removeMember = async (
         targetUserId,
         now,
       );
-      const computersRemoved = await removeDepartingComputersInTx(
+      const devicesRemoved = await removeDepartingDevicesInTx(
         tx,
         { organizationId, userId: targetUserId },
         now,
@@ -256,7 +256,7 @@ export const removeMember = async (
           role: { not: "owner" },
         },
       });
-      return { sessionVaultIds, computersRemoved };
+      return { sessionVaultIds, devicesRemoved };
     });
   } catch (err) {
     if (isRowGone(err)) {
@@ -267,8 +267,8 @@ export const removeMember = async (
   ended.sessionVaultIds.forEach((workspaceId) => {
     flushGatewayCache({ workspaceId });
   });
-  // A computer has no vault: its organization is told.
-  if (ended.computersRemoved) flushGatewayCache({ organizationId });
+  // A device has no vault: its organization is told.
+  if (ended.devicesRemoved) flushGatewayCache({ organizationId });
 
   // Best-effort sign-out AFTER the removal succeeded — never disable a login
   // for a removal that then failed.

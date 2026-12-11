@@ -1,6 +1,6 @@
 /** What the person must be sure of before going on, word for word. */
 export const ONLY_IF_YOURS =
-  "Only go on if you started this yourself, on your own computer, just now. Check the code matches the one your agent shows.";
+  "Only go on if you started this yourself, on your own device, just now. Check the code matches the one your agent shows.";
 
 /** For a code that finds no request, whatever the reason. */
 export const NO_SUCH_CODE =

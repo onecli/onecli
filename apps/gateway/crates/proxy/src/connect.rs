@@ -4631,6 +4631,7 @@ mod tests {
         for token in [
             format!("oc_key_abcdefgh2345_{body}"),
             format!("oc_auth_abcdefgh2345_{body}"),
+            format!("oc_device_abcdefgh2345_{body}"),
             format!("oc_{hex}"),
             // Tokens of prefixes nobody makes.
             "not-a-onecli-token".to_string(),

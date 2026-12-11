@@ -1,4 +1,3 @@
-import { noRequestsClosedYet } from "../services/access-request-expiry";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import type { ApiEnv } from "../types";
@@ -161,7 +160,6 @@ export const orgAppRoutes = () => {
       return c.json({ error: "Invalid request body" }, 400);
     }
 
-    const closed = noRequestsClosedYet();
     await withAudit(
       () =>
         upsertAppConfig(
@@ -169,7 +167,6 @@ export const orgAppRoutes = () => {
           provider,
           values,
           appDef.configurable!.fields,
-          closed,
         ),
       () => ({
         organizationId: authCtx.organizationId,
@@ -181,7 +178,6 @@ export const orgAppRoutes = () => {
         metadata: {
           provider,
           scope: "organization",
-          closedRequests: closed.count,
         },
       }),
     );
@@ -191,14 +187,9 @@ export const orgAppRoutes = () => {
   app.delete("/:provider/config", admin, async (c) => {
     const authCtx = c.get("auth");
     const provider = c.req.param("provider");
-    const closed = noRequestsClosedYet();
     await withAudit(
       () =>
-        deleteAppConfig(
-          { organizationId: authCtx.organizationId },
-          provider,
-          closed,
-        ),
+        deleteAppConfig({ organizationId: authCtx.organizationId }, provider),
       () => ({
         organizationId: authCtx.organizationId,
         userId: authCtx.userId,
@@ -209,7 +200,6 @@ export const orgAppRoutes = () => {
         metadata: {
           provider,
           scope: "organization",
-          closedRequests: closed.count,
         },
       }),
     );
@@ -228,14 +218,12 @@ export const orgAppRoutes = () => {
       );
     }
 
-    const closed = noRequestsClosedYet();
     await withAudit(
       () =>
         toggleAppConfigEnabled(
           { organizationId: authCtx.organizationId },
           provider,
           parsed.data.enabled,
-          closed,
         ),
       () => ({
         organizationId: authCtx.organizationId,
@@ -248,7 +236,6 @@ export const orgAppRoutes = () => {
           provider,
           enabled: parsed.data.enabled,
           scope: "organization",
-          closedRequests: closed.count,
         },
       }),
     );

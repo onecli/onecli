@@ -8,10 +8,6 @@ import {
   versionConfigOf,
   writeVersionInTx,
 } from "./service-version-service";
-import {
-  expireServiceRequestsInTx,
-  type ClosedRequests,
-} from "./access-request-expiry";
 import { ServiceError } from "./errors";
 import { allowLlmKeyOnKeylessVault } from "./llm-key-vault-allow";
 import { isLlmProviderId } from "../llm/registry";
@@ -490,48 +486,13 @@ export const createSecret = async (
  * organization key (a shared service, where the build has them) has no
  * restore, so it goes at once.
  */
-export const deleteSecret = async (
-  scope: TenantScope,
-  secretId: string,
-  /** Told how many waiting access requests the delete closed. Required: a caller that forgot it would audit 0. */
-  closed: ClosedRequests,
-) => {
+export const deleteSecret = async (scope: TenantScope, secretId: string) => {
   const where = { ...scopeOwnership(scope, secretId), deletedAt: null };
-  const service = { table: "secret", id: secretId } as const;
-  const closedInside = await db.$transaction(async (tx) => {
-    let count = 0;
-    // The access requests that wait for it close with it, in this
-    // transaction: an organization's secret in every vault, a vault's in
-    // that vault. Before the row goes, while they still name it.
-    if (scope.organizationId) {
-      count = await expireServiceRequestsInTx(
-        tx,
-        { organizationId: scope.organizationId, vaultId: null },
-        service,
-      );
-    } else if (scope.workspaceId) {
-      const vault = await tx.workspace.findUnique({
-        where: { id: scope.workspaceId },
-        select: { organizationId: true },
-      });
-      if (vault) {
-        count = await expireServiceRequestsInTx(
-          tx,
-          { organizationId: vault.organizationId, vaultId: scope.workspaceId },
-          service,
-        );
-      }
-    }
-    const gone = scope.organizationId
-      ? await tx.secret.deleteMany({ where })
-      : await tx.secret.updateMany({ where, data: { deletedAt: new Date() } });
-    // Thrown inside, so a secret that is not there closes no request.
-    if (gone.count === 0) {
-      throw new ServiceError("NOT_FOUND", "Secret not found");
-    }
-    return count;
-  });
-  closed.count += closedInside;
+  const { count } = scope.organizationId
+    ? await db.secret.deleteMany({ where })
+    : await db.secret.updateMany({ where, data: { deletedAt: new Date() } });
+
+  if (count === 0) throw new ServiceError("NOT_FOUND", "Secret not found");
 };
 
 /**

@@ -94,9 +94,10 @@ const CLI_CODE = `${P}cli-code`;
 const HELD_REQUEST = `${P}held-request`;
 const CLI_SESSION = `${P}cli-session`;
 const CLI_TOKEN = known("clihand");
-/** The computer's auth key, handed off beside the API key. */
-const CLI_AUTH_TOKEN = known("cliauth");
-const CLI_COMPUTER = `${P}cli-computer`;
+/** A machine of the seeded vault, so the walk also calls as a machine. */
+const MACHINE = `${P}machine`;
+/** The person's device, signed in by `onecli login`. */
+const CLI_DEVICE = `${P}cli-device`;
 
 /** Every 8-character slice of a value (8 is the shortest the rule bans). */
 const slicesOf = (value: string) =>
@@ -133,10 +134,10 @@ const PARAMS_FOR: Record<string, Record<string, string>> = {
   "/v2/services/:id/permissions": { id: SECRET_WS },
   "/v2/services/:id/versions": { id: SECRET_WS },
   "/v2/agent-sessions/:id": { id: SEEDED_SESSION },
-  "/v2/access-requests/:id": { id: SEEDED_SESSION },
-  "/v2/vaults/:id/identities": { id: WS },
-  "/v2/identities/:id": { id: CLI_COMPUTER },
-  "/v2/identities/:id/auth-keys": { id: CLI_COMPUTER },
+  "/v2/vaults/:id/machines": { id: WS },
+  "/v2/machines/:id": { id: MACHINE },
+  "/v2/machines/:id/auth-keys": { id: MACHINE },
+  "/v2/me/devices/:id": { id: CLI_DEVICE },
   "/v2/org/rules/:id": { id: RULE_ORG },
   "/v2/organization-logos/:organizationId/:key": {
     organizationId: ORG,
@@ -198,9 +199,9 @@ const RETURNS_A_CREDENTIAL: Record<
   { returns: string[]; reason: string; removedBy: string }
 > = {
   "/v1/auth/cli/poll": {
-    returns: ["cliAuthHandOff", "cliHandOff"],
+    returns: ["cliHandOff"],
     reason:
-      "A terminal sign-in collects its new keys here, once, with the code it holds. The stored copy is cleared by that read.",
+      "A terminal sign-in collects its new device key here, once, with the code it holds. The stored copy is cleared by that read.",
     removedBy: "Nothing: the install scripts still sign in through it.",
   },
 };
@@ -220,11 +221,14 @@ let app: Hono<ApiEnv>;
 let managingKeyId = "";
 let managingKeyToken = "";
 let authKeyToken = "";
+let deviceKeyToken = "";
 
 const cleanup = async () => {
   await db.auditLog.deleteMany({ where: { userId: USER } });
   await db.cliAuthSession.deleteMany({ where: { code: CLI_CODE } });
-  await db.identity.deleteMany({ where: { id: CLI_COMPUTER } });
+  await db.identity.deleteMany({
+    where: { id: { in: [MACHINE, CLI_DEVICE] } },
+  });
   await db.managingKey.deleteMany({ where: { userId: USER } });
   await db.policyRuleV2.deleteMany({ where: { organizationId: ORG } });
   await db.appConnection.deleteMany({
@@ -416,29 +420,50 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
     });
     managingKeyId = made.key.id;
     managingKeyToken = made.token;
-    // A sign-in from the CLI that was confirmed and not yet collected:
-    // the person's computer, its auth key, and both keys sealed together.
+    // A machine of the vault with a real auth key, so the walk also calls
+    // as the machine.
     await db.identity.create({
-      data: {
-        id: CLI_COMPUTER,
-        organizationId: ORG,
-        userId: USER,
-        name: "Computer",
-      },
+      data: { id: MACHINE, organizationId: ORG, vaultId: WS, name: "ci" },
     });
-    // A real auth key, so the walk also calls as the computer.
     const { createAuthKeyInTx } =
       await import("../services/auth-key-service.js");
     const authKey = await db.$transaction((tx) =>
       createAuthKeyInTx(tx, {
-        identity: { id: CLI_COMPUTER, organizationId: ORG },
-        name: "onecli login on a terminal",
+        machine: { id: MACHINE, organizationId: ORG },
+        name: "ci key",
         expiresAt: new Date(Date.now() + 600_000),
         createdByUserId: USER,
         createdByKeyId: null,
       }),
     );
     authKeyToken = authKey.token;
+    // A sign-in from the CLI that was confirmed and not yet collected:
+    // the person's device, its device key, sealed until the poll. A real
+    // device key, so the walk also calls as the device.
+    await db.identity.create({
+      data: {
+        id: CLI_DEVICE,
+        organizationId: ORG,
+        userId: USER,
+        name: "Device",
+      },
+    });
+    const { signInDeviceInTx } = await import("../services/device-service.js");
+    const signedIn = await db.$transaction((tx) =>
+      signInDeviceInTx(
+        tx,
+        {
+          organizationId: ORG,
+          userId: USER,
+          deviceId: CLI_DEVICE,
+          deviceName: null,
+          agentKind: null,
+          useOnly: false,
+        },
+        new Date(),
+      ),
+    );
+    deviceKeyToken = signedIn.token;
     await db.cliAuthSession.create({
       data: {
         // The id is set here so the copy is sealed for its own row.
@@ -446,11 +471,10 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
         code: CLI_CODE,
         status: "confirmed",
         keyCiphertext: await crypto.encrypt(
-          JSON.stringify({ apiKey: CLI_TOKEN, authKey: CLI_AUTH_TOKEN }),
+          JSON.stringify({ deviceKey: CLI_TOKEN }),
           ciphertextOwner("cliAuthSession", ORG, CLI_SESSION),
         ),
-        managingKeyId,
-        identityAuthKeyId: authKey.key.id,
+        deviceKeyId: signedIn.key.id,
         expiresAt: new Date(Date.now() + 600_000),
       },
     });
@@ -568,7 +592,6 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
       ...SENT,
       apiKey: API_KEY,
       cliHandOff: CLI_TOKEN,
-      cliAuthHandOff: CLI_AUTH_TOKEN,
       gatewaySecret: GATEWAY_SECRET,
     };
     const owner = new Map<string, string>();
@@ -776,36 +799,22 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
     expect(sessionTokenSecret.length).toBeGreaterThanOrEqual(32);
     const asSession = { authorization: `Bearer ${sessionToken}` };
 
-    // What that session asked for: a request that names a stored key, so
-    // its answers join the key's row.
-    const { id: accessRequestId } = await db.accessRequest.create({
-      data: {
-        organizationId: ORG,
-        vaultId: WS,
-        sessionId,
-        kind: "service",
-        secretId: SECRET_WS,
-        reason: "walker",
-        expiresAt: new Date(Date.now() + 60 * 60 * 1000),
-      },
-      select: { id: true },
-    });
-
     const callers: Record<string, string>[] = [
       asWorkspace,
       asOrganization,
       { "x-gateway-secret": GATEWAY_SECRET },
       asSession,
       { authorization: `Bearer ${authKeyToken}` },
+      { authorization: `Bearer ${deviceKeyToken}` },
     ];
     const credentials: Record<string, string[]> = {
       apiKey: slicesOf(API_KEY),
       managingKey: slicesOf(managingKeyToken),
       agentSessionToken: slicesOf(sessionTokenSecret),
       cliHandOff: slicesOf(CLI_TOKEN),
-      cliAuthHandOff: slicesOf(CLI_AUTH_TOKEN),
-      // Its secret part, as the session token's above.
+      // Their secret parts, as the session token's above.
       authKey: slicesOf(authKeyToken.split("_").at(-1) ?? ""),
+      deviceKey: slicesOf(deviceKeyToken.split("_").at(-1) ?? ""),
     };
 
     const leaks: string[] = [];
@@ -820,9 +829,7 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
             ? { id: managingKeyId }
             : path === "/v2/agent-sessions/:id"
               ? { id: sessionId }
-              : path === "/v2/access-requests/:id"
-                ? { id: accessRequestId }
-                : {},
+              : {},
         ) + (QUERY_FOR[path] ?? "");
       const statuses: number[] = [];
       for (const headers of callers) {

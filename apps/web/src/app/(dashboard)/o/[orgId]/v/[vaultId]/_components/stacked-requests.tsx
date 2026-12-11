@@ -41,8 +41,7 @@ export interface StackedRequestsProps {
 
 const Y_AXIS_WIDTH = 36;
 
-/** The least room between two day labels, in pixels. 48 keeps the step
- *  even from Today back at every width ("Today" is narrower than a date). */
+/** The least room between two day labels, in pixels. */
 const DAY_LABEL_GAP = 48;
 
 /** The axis with no requests: a few grid lines over an empty plot, not a
@@ -90,10 +89,10 @@ export const StackedRequests = ({
             tickLine={false}
             axisLine={false}
             tickMargin={8}
-            // Today, then back as many days as fit at an even step: recharts
-            // drops a label that would come within the gap of the next. A
-            // laptop shows every other day, a phone one in five.
-            interval="preserveEnd"
+            // The first day and Today always, so the axis says where the 14
+            // days start, then as many between as fit: recharts drops a label
+            // that would come within the gap of the next.
+            interval="preserveStartEnd"
             minTickGap={DAY_LABEL_GAP}
           />
           <YAxis
@@ -103,10 +102,10 @@ export const StackedRequests = ({
             width={Y_AXIS_WIDTH}
             domain={empty ? EMPTY_DOMAIN : [0, "auto"]}
             allowDataOverflow={empty}
-            // The baseline is the axis, so no 0 tick. With no requests, no
-            // number at all: the grid holds no scale yet.
+            // 0 on the baseline, as Usage's chart reads. With no requests,
+            // no other number: the grid holds no scale yet.
             tickFormatter={(value: number) =>
-              value === 0 || empty ? "" : String(value)
+              value === 0 || !empty ? String(value) : ""
             }
           />
           <ChartTooltip content={<ChartTooltipContent />} />

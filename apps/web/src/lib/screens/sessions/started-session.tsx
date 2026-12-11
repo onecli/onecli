@@ -101,7 +101,7 @@ export const StartedSession = ({ token, onDone }: StartedSessionProps) => {
       )}
 
       <p className="text-muted-foreground text-sm">
-        On your own computer you need no token:{" "}
+        On your own device you need no token:{" "}
         <code className="text-foreground font-mono text-xs" translate="no">
           onecli run -- claude
         </code>

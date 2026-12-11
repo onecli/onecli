@@ -2,7 +2,6 @@
 
 import Link from "next/link";
 import { ChevronsUpDown, Settings } from "lucide-react";
-import { Avatar, AvatarFallback } from "@onecli/ui/components/avatar";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -18,8 +17,8 @@ import {
 import { Skeleton } from "@onecli/ui/components/skeleton";
 import { useMe } from "@/hooks/use-me";
 import { AccountMenuItems } from "@/lib/account/account-menu-items";
+import { PersonInitials } from "@/lib/components/person-initials";
 import { screenPath } from "@/lib/navigation";
-import { getInitials } from "@/lib/user-display";
 
 export interface ScreensAccountMenuProps {
   orgId: string;
@@ -40,7 +39,7 @@ export const ScreensAccountMenu = ({ orgId }: ScreensAccountMenuProps) => {
     return (
       <div aria-busy="true" className="flex h-12 items-center gap-2 px-2">
         <span className="sr-only">Loading your account</span>
-        <Skeleton className="size-8 shrink-0 rounded-lg" />
+        <Skeleton className="size-8 shrink-0 rounded-full" />
         <Skeleton className="h-4 flex-1 group-data-[collapsible=icon]:hidden" />
       </div>
     );
@@ -61,11 +60,7 @@ export const ScreensAccountMenu = ({ orgId }: ScreensAccountMenuProps) => {
               tooltip="Account"
               className="border-sidebar-border bg-background h-auto border py-2 group-data-[collapsible=icon]:border-0"
             >
-              <Avatar aria-hidden="true" className="size-8 rounded-full">
-                <AvatarFallback className="bg-primary text-primary-foreground rounded-full text-xs font-medium">
-                  {getInitials(me?.user.name ?? null, email)}
-                </AvatarFallback>
-              </Avatar>
+              <PersonInitials name={me?.user.name ?? null} email={email} />
               <span className="grid min-w-0 flex-1 text-left leading-tight">
                 {/* Both lines are cut to the sidebar's width: each title
                     carries all of it. */}

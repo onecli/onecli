@@ -1,4 +1,3 @@
-import { noRequestsClosedYet } from "../services/access-request-expiry";
 import { Hono } from "hono";
 import type { ApiEnv } from "../types";
 import { auth } from "../middleware/auth";
@@ -113,14 +112,8 @@ export const orgSecretRoutes = () => {
   app.delete("/:secretId", admin, async (c) => {
     const authCtx = c.get("auth");
     const secretId = c.req.param("secretId");
-    const closed = noRequestsClosedYet();
     await withAudit(
-      () =>
-        deleteSecret(
-          { organizationId: authCtx.organizationId },
-          secretId,
-          closed,
-        ),
+      () => deleteSecret({ organizationId: authCtx.organizationId }, secretId),
       () => ({
         organizationId: authCtx.organizationId,
         userId: authCtx.userId,
@@ -131,7 +124,6 @@ export const orgSecretRoutes = () => {
         metadata: {
           secretId,
           scope: "organization",
-          closedRequests: closed.count,
         },
       }),
     );

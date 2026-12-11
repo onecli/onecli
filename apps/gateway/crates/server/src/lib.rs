@@ -2481,6 +2481,7 @@ mod tests {
             "tkn_older",
             "oc_key_x_y",
             "oc_auth_x_y",
+            "oc_device_x_y",
             "oc_x",
             "junk",
         ] {

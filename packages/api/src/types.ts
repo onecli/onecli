@@ -1,6 +1,7 @@
 import type { AuthContext } from "./providers";
 import type { SessionUserContext } from "./middleware/auth/session";
 import type { AgentSessionPrincipal } from "./services/agent-session-auth";
+import type { CheckedIdentityKey } from "./services/auth-key-check";
 import type { IdentityPrincipal } from "./services/identity-auth";
 
 export type ApiEnv = {
@@ -8,8 +9,8 @@ export type ApiEnv = {
     /**
      * The person or key that called. Unset when an agent session or an
      * identity called (see `agentSession`, `identity`): the type says it is
-     * always there, so a handler on an `agentSessionOrUser` or a
-     * `userOrIdentity` route must ask for the other caller first.
+     * always there, so a handler on a `userOrIdentity` route must ask for
+     * the other caller first.
      */
     auth: AuthContext;
     /** Set by `sessionAuth()` — the person only, no tenancy. */
@@ -26,18 +27,24 @@ export type ApiEnv = {
      */
     auditCaller: AuthContext;
     /**
-     * Set on a `/v2` route with `auth: "agentSession"`, and on one with
-     * `agentSessionOrUser` when a session called: the agent session whose
-     * own token the caller sent. `auth` is then unset: a session is never a
-     * person.
+     * Set on a `/v2` route with `auth: "agentSession"`: the agent session
+     * whose own token the caller sent. `auth` is then unset: a session is
+     * never a person.
      */
     agentSession: AgentSessionPrincipal;
     /**
-     * Set on a `/v2` route with `auth: "identity"`, and on one with
-     * `userOrIdentity` when an identity called: the identity whose auth key
-     * the caller sent. `auth` is then unset: an identity is never a person.
-     * Unset when a person called.
+     * Set on a `/v2` route with `auth: "identity"` or `"device"`, and on
+     * one with `userOrIdentity` when an identity called: the machine whose
+     * auth key, or the device whose device key, the caller sent. `auth` is
+     * then unset: an identity is never a person. Unset when a person called
+     * (a device key that may `manage` calls as its person there).
      */
     identity?: IdentityPrincipal;
+    /**
+     * An identity key's check a `/v2` route's middleware made before it
+     * handed the call to the person's path, so `auth()` reads it instead
+     * of looking the key up again. Never read for access on its own.
+     */
+    checkedIdentityKey?: CheckedIdentityKey;
   };
 };

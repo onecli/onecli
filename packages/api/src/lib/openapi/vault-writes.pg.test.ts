@@ -363,7 +363,6 @@ describe.skipIf(!PROOF_URL)(
             name: key.name,
             fromVaultId: VAULT,
             vaultId: second,
-            closedRequests: 0,
           },
         },
       ]);

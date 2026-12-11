@@ -146,7 +146,7 @@ const Harness = ({ start }: { start?: AddServiceStart }) => {
         Open it
       </button>
       <AddServiceDialog
-        vault={{ id: "v1", name: "Engineering" }}
+        vault={{ id: "v1", name: "Engineering", color: "navy" }}
         open={open}
         onOpenChange={setOpen}
         start={start}
@@ -428,23 +428,6 @@ describe("Add service: opened from a link", () => {
     // Only the host is filled in: the rest is the person's to type.
     expect(panel.getByLabelText("Name")).toHaveValue("");
     expect(panel.getByLabelText("API key or secret")).toHaveValue("");
-    expect(servicesApi.create).not.toHaveBeenCalled();
-  });
-
-  it("a link for an LLM key opens the LLM key tab, and nothing is sent", async () => {
-    ready();
-    const { dialog } = await show({ llm: true });
-    expect(dialog.getByRole("tab", { name: "LLM key" })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
-    for (const name of ["Connected app", "API key"]) {
-      expect(dialog.getByRole("tab", { name })).toHaveAttribute(
-        "aria-selected",
-        "false",
-      );
-    }
-    expect(dialog.getByRole("tabpanel", { name: "LLM key" })).toBeVisible();
     expect(servicesApi.create).not.toHaveBeenCalled();
   });
 

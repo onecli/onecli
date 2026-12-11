@@ -3,11 +3,9 @@ import { proofDatabaseUrl } from "../testing/pg-proof";
 
 /**
  * The daily clean-up of agent sessions on REAL PostgreSQL. A session that
- * ended, or ran out, more than 30 days ago is deleted with its access rows
- * and its access requests. One inside the 30 days, and a live one, stay. A
- * pending access request past its time is closed, and one still in time or
- * already answered is left as it is. Another organization's rows follow the
- * same lines, each by its own dates.
+ * ended, or ran out, more than 30 days ago is deleted with its access rows.
+ * One inside the 30 days, and a live one, stay. Another organization's rows
+ * follow the same lines, each by its own dates.
  *
  * The job reads every organization, so `NOW` is years back: no other
  * suite's rows are that old, and none of them is touched or counted.
@@ -67,26 +65,6 @@ const session = (
     },
   });
 
-const request = (
-  id: string,
-  sessionId: string,
-  vault: string,
-  status: string,
-  expiresAt: Date,
-) =>
-  db.accessRequest.create({
-    data: {
-      id: `${P}${id}`,
-      organizationId: orgOf(vault),
-      vaultId: vault,
-      sessionId: `${P}${sessionId}`,
-      kind: "time",
-      moreSeconds: 3600,
-      status,
-      expiresAt,
-    },
-  });
-
 const sessionIds = async () =>
   (
     await db.agentSession.findMany({
@@ -95,9 +73,6 @@ const sessionIds = async () =>
       orderBy: { id: "asc" },
     })
   ).map((row) => row.id.slice(P.length));
-
-const statusOf = async (id: string) =>
-  (await db.accessRequest.findUnique({ where: { id: `${P}${id}` } }))?.status;
 
 describe.skipIf(!url)(
   "the daily clean-up of agent sessions (real PostgreSQL)",
@@ -173,7 +148,6 @@ describe.skipIf(!url)(
       expect(run).toEqual({
         endedDeleted: 2,
         expiredDeleted: 1,
-        requestsClosed: 0,
         starterlessEnded: 0,
       });
       expect(await sessionIds()).toEqual([
@@ -206,7 +180,6 @@ describe.skipIf(!url)(
             secretId: secret.id,
           },
         });
-        await request(`${id}-asked`, id, V, "allowed", ago(40));
       }
       await db.demoSandbox.create({
         data: {
@@ -232,8 +205,6 @@ describe.skipIf(!url)(
           })
         ).map((row) => row.sessionId),
       ).toEqual([`${P}stays`]);
-      expect(await statusOf("gone-asked")).toBeUndefined();
-      expect(await statusOf("stays-asked")).toBe("allowed");
       // The key the session could use is not the session's: it stays.
       expect(await db.secret.count({ where: { id: secret.id } })).toBe(1);
       // The sandbox row stays as a record, with no session to name.
@@ -242,54 +213,11 @@ describe.skipIf(!url)(
       ).toMatchObject({ agentSessionId: null });
     });
 
-    it("closes a pending access request past its time, and no other", async () => {
-      await session("live", V, {});
-      await session("other-live", OV, {});
-      await request("late", "live", V, "pending", new Date(NOW.getTime()));
-      await request(
-        "in-time",
-        "live",
-        V,
-        "pending",
-        new Date(NOW.getTime() + MINUTE),
-      );
-      await request("allowed", "live", V, "allowed", ago(3));
-      await request("denied", "live", V, "denied", ago(3));
-      await request("other-late", "other-live", OV, "pending", ago(1));
-      await request(
-        "other-in-time",
-        "other-live",
-        OV,
-        "pending",
-        new Date(NOW.getTime() + DAY),
-      );
-
-      const run = await retention.runAgentSessionRetention(NOW);
-
-      expect(run).toEqual({
-        endedDeleted: 0,
-        expiredDeleted: 0,
-        requestsClosed: 2,
-        starterlessEnded: 0,
-      });
-      expect(await statusOf("late")).toBe("expired");
-      expect(await statusOf("in-time")).toBe("pending");
-      expect(await statusOf("allowed")).toBe("allowed");
-      expect(await statusOf("denied")).toBe("denied");
-      expect(await statusOf("other-late")).toBe("expired");
-      expect(await statusOf("other-in-time")).toBe("pending");
-      // Closing is not answering: nobody decided.
-      expect(
-        await db.accessRequest.findUnique({ where: { id: `${P}late` } }),
-      ).toMatchObject({ decidedAt: null, decidedByUserId: null });
-    });
-
     it("works through more rows than one batch holds", async () => {
       await session("live", V, {});
       for (let i = 0; i < 5; i++) {
         await session(`old-${i}`, V, { endedAt: ago(40 + i) });
         await session(`out-${i}`, OV, { expiresAt: ago(40 + i) });
-        await request(`late-${i}`, "live", V, "pending", ago(1 + i));
       }
 
       const run = await retention.runAgentSessionRetention(NOW, 2);
@@ -297,7 +225,6 @@ describe.skipIf(!url)(
       expect(run).toEqual({
         endedDeleted: 5,
         expiredDeleted: 5,
-        requestsClosed: 5,
         starterlessEnded: 0,
       });
       expect(await sessionIds()).toEqual(["live"]);
@@ -338,7 +265,6 @@ describe.skipIf(!url)(
       expect(run).toEqual({
         endedDeleted: 0,
         expiredDeleted: 0,
-        requestsClosed: 0,
         starterlessEnded: 3,
       });
       const ended = await db.agentSession.findMany({
@@ -408,7 +334,6 @@ describe.skipIf(!url)(
     it("a second run finds nothing left to do", async () => {
       await session("old", V, { endedAt: ago(31) });
       await session("live", V, {});
-      await request("late", "live", V, "pending", ago(1));
 
       await retention.runAgentSessionRetention(NOW);
       const again = await retention.runAgentSessionRetention(NOW);
@@ -416,7 +341,6 @@ describe.skipIf(!url)(
       expect(again).toEqual({
         endedDeleted: 0,
         expiredDeleted: 0,
-        requestsClosed: 0,
         starterlessEnded: 0,
       });
     });

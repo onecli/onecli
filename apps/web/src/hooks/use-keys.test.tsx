@@ -39,7 +39,6 @@ const key = (n: number): Key => ({
   name: `Key ${n}`,
   permissions: ["manage"],
   createdVia: "dashboard",
-  agentKind: null,
   createdAt: "2026-11-01T10:00:00.000Z",
   expiresAt: null,
   lastUsedAt: null,
@@ -234,14 +233,14 @@ describe("useRevokeApiKey", () => {
     client.setQueryData(k().agentSessions.list(null, "live", "", null), {
       seeded: 1,
     });
-    client.setQueryData(k().identities.ownComputers(), { seeded: 1 });
+    client.setQueryData(k().machines.list("v1", null), { seeded: 1 });
     const { result } = renderHook(() => useRevokeApiKey(), { wrapper });
     await act(async () => {
       await result.current.mutateAsync(REVOKE);
     });
     // The auth keys it made may have gone with it.
     expect(
-      client.getQueryState(k().identities.ownComputers())?.isInvalidated,
+      client.getQueryState(k().machines.list("v1", null))?.isInvalidated,
     ).toBe(true);
     expect(api.revoke.mock.calls).toEqual([["k1", { revokeAuthKeys: true }]]);
     expect(toast.success).toHaveBeenCalledWith("Key revoked");

@@ -1,7 +1,5 @@
 "use client";
 
-import { useWaitingAccessRequests } from "@/hooks/use-access-requests";
-import { useV2Approvals } from "@/hooks/use-v2-approvals";
 import { useUsage } from "@/hooks/use-v2-activity";
 import type { UsageDays } from "@/lib/api/v2-usage";
 import { useVault } from "@/hooks/use-vaults";
@@ -14,8 +12,6 @@ import { useVault } from "@/hooks/use-vaults";
 export interface VaultNumber {
   value: number | undefined;
   isError: boolean;
-  /** The count is of a first page and the API has more: shown as "50+". */
-  more?: boolean;
 }
 
 /** How many services the vault holds: its own answer's count. */
@@ -44,25 +40,5 @@ export const useRequestsToday = (
   return {
     value: usage.data ? (usage.data.byDay.at(-1)?.count ?? 0) : undefined,
     isError: usage.isError,
-  };
-};
-
-/**
- * How many things on the vault wait on the person: the calls the gateway
- * holds for their answer, and the access requests of its agent sessions.
- * Known once both reads answer, so the number never grows as it loads.
- * The access requests are a first page: when the API has more, so does
- * the number. One vault's held calls are never cut.
- */
-export const useWaitingCount = (vaultId: string): VaultNumber => {
-  const held = useV2Approvals(vaultId);
-  const asked = useWaitingAccessRequests(vaultId);
-  return {
-    value:
-      held.data && asked.data
-        ? held.data.data.length + asked.data.data.length
-        : undefined,
-    isError: held.isError || asked.isError,
-    more: (asked.data?.nextCursor ?? null) !== null,
   };
 };

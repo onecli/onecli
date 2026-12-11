@@ -8,17 +8,13 @@ export interface VaultNumberTileProps {
   number: VaultNumber;
 }
 
-/** One of the Overview's four numbers: its skeleton while it is read, "?"
- *  when it could not be, else the count ("50+" when the API has more than
- *  the page that was counted). */
+/** One of the Overview's three numbers: its skeleton while it is read, "?"
+ *  when it could not be, else the count. */
 export const VaultNumberTile = ({ label, number }: VaultNumberTileProps) =>
   number.isError ? (
     <StatTile label={label} value="?" detail="Could not load" />
   ) : number.value === undefined ? (
     <TileSkeleton label={label} />
   ) : (
-    <StatTile
-      label={label}
-      value={`${formatCount(number.value)}${number.more ? "+" : ""}`}
-    />
+    <StatTile label={label} value={formatCount(number.value)} />
   );

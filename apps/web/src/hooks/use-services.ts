@@ -12,6 +12,7 @@ import {
 import { useCallback } from "react";
 import { toast } from "sonner";
 import { useQueryKeys } from "@/hooks/use-query-keys";
+import { keepPreviousWithin } from "@/lib/api/keep-previous";
 import type { QueryKeys } from "@/lib/api/keys";
 import { rowFromCachedLists } from "@/lib/api/row-from-cached-lists";
 import { SESSION_SERVICES_MAX } from "@/lib/api/v2-agent-sessions";
@@ -41,18 +42,19 @@ import { retryUnlessRefused } from "@/lib/screens/refusals";
 /**
  * One page of a vault's services (`GET /v2/vaults/{id}/services`). The last page
  * of the SAME vault stays on screen while the next one loads. Another
- * vault's rows never do.
+ * vault's rows never do. `kind`: the services of that kind alone.
  */
-export const useVaultServices = (vaultId: string, cursor: string | null) => {
+export const useVaultServices = (
+  vaultId: string,
+  cursor: string | null,
+  kind: Service["kind"] | null = null,
+) => {
   const queryKeys = useQueryKeys();
   const listKey = queryKeys.v2.services.list(vaultId);
   return useQuery<V2Page<Service>>({
-    queryKey: queryKeys.v2.services.page(vaultId, cursor),
-    queryFn: () => list(vaultId, cursor),
-    placeholderData: (previous, previousQuery) =>
-      previousQuery?.queryKey[listKey.length - 1] === vaultId
-        ? previous
-        : undefined,
+    queryKey: queryKeys.v2.services.page(vaultId, cursor, kind),
+    queryFn: () => list(vaultId, cursor, kind),
+    placeholderData: keepPreviousWithin(listKey),
     retry: retryUnlessRefused,
   });
 };
@@ -150,22 +152,16 @@ const afterServiceWrite = (queryClient: QueryClient, queryKeys: QueryKeys) =>
 
 /**
  * A service that left a vault (moved, deleted, or a shared one taken away)
- * left every session that could use it, and the server closed the access
- * requests that waited for it. So what the sessions list, count and offer
- * is asked again, and so is what waits for an answer.
+ * left every session that could use it. So what the sessions list, count
+ * and offer is asked again.
  */
 export const sessionReadsStale = (
   queryClient: QueryClient,
   queryKeys: QueryKeys,
 ) =>
-  Promise.all([
-    queryClient.invalidateQueries({
-      queryKey: queryKeys.v2.agentSessions.root(),
-    }),
-    queryClient.invalidateQueries({
-      queryKey: queryKeys.v2.accessRequests.root(),
-    }),
-  ]);
+  queryClient.invalidateQueries({
+    queryKey: queryKeys.v2.agentSessions.root(),
+  });
 
 /**
  * The three writes show their own refusals where they were made (the

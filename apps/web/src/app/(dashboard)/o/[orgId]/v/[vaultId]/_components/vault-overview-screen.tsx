@@ -11,9 +11,9 @@ export interface VaultOverviewScreenProps {
 
 /**
  * A vault's Overview: its name, image, menu and Share. Then, while no
- * agent session is live on it, how to start one. Four numbers, what waits
- * on the person (access requests, then held calls) with Allow and Deny,
- * the requests of the last 14 days by result, and the newest requests. Each part loads and
+ * agent session is active on it, how to start one. Three numbers, what waits
+ * on the person (held calls) with Approve and Deny, the requests of the
+ * last 14 days by result, and the newest requests. Each part loads and
  * fails on its own, so the page never waits on the slowest.
  */
 export const VaultOverviewScreen = ({

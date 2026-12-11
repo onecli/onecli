@@ -249,7 +249,7 @@ describe("StartSessionPage", () => {
     // The sentence, word for word, and the code to hold against the agent's.
     expect(
       screen.getByText(
-        "Only go on if you started this yourself, on your own computer, just now. Check the code matches the one your agent shows.",
+        "Only go on if you started this yourself, on your own device, just now. Check the code matches the one your agent shows.",
       ),
     ).toBeTruthy();
     expect(screen.getByText("KTRM-DQWX")).toBeTruthy();

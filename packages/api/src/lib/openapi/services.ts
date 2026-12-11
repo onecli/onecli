@@ -1,4 +1,3 @@
-import { noRequestsClosedYet } from "../../services/access-request-expiry";
 import { z } from "@hono/zod-openapi";
 import type { OpenAPIHono } from "@hono/zod-openapi";
 import type { ApiEnv } from "../../types";
@@ -249,13 +248,17 @@ export const listServicesRoute = v2Route({
   authOptions: VAULT_AUTH,
   summary: "List a vault's services",
   description:
-    "The apps and keys in one vault, newest first. Never a value, and nothing derived from one. With deleted=true, the vault's deleted services instead (Recently deleted), the last deleted first. An identity reads the services of a vault it reaches, to choose them for a session, and not the deleted ones (403).",
+    "The apps and keys in one vault, newest first. Never a value, and nothing derived from one. With kind, services of that kind alone. With deleted=true, the vault's deleted services instead (Recently deleted), the last deleted first. An identity reads the services of a vault it reaches, to choose them for a session, and not the deleted ones (403).",
   request: {
     params: idParams("The vault's id."),
     query: pageQuerySchema.extend({
       deleted: z.enum(["true", "false"]).optional().openapi({
         description:
           "true: list the deleted services, each restorable until its purgeAt.",
+      }),
+      kind: z.enum(SERVICE_KINDS).optional().openapi({
+        description:
+          "Only services of this kind. Not taken together with deleted=true.",
       }),
     }),
   },
@@ -704,9 +707,8 @@ export const registerServiceRoutes = (app: OpenAPIHono<ApiEnv>) => {
       await assertServiceVersion(auth, id, ifMatch);
     }
     if ("vaultId" in body) {
-      const closed = noRequestsClosedYet();
       const moved = await withAudit(
-        () => moveService(auth, id, body.vaultId, ifMatch, closed),
+        () => moveService(auth, id, body.vaultId, ifMatch),
         (m) => ({
           organizationId: auth.organizationId,
           workspaceId: m.service.vaultId,
@@ -720,7 +722,6 @@ export const registerServiceRoutes = (app: OpenAPIHono<ApiEnv>) => {
             name: m.service.name,
             fromVaultId: m.fromVaultId,
             vaultId: m.service.vaultId,
-            closedRequests: closed.count,
           },
         }),
       );
@@ -802,9 +803,8 @@ export const registerServiceRoutes = (app: OpenAPIHono<ApiEnv>) => {
       await destroyService(auth, id);
       return c.body(null, 204);
     }
-    const closed = noRequestsClosedYet();
     await withAudit(
-      () => deleteService(auth, id, closed),
+      () => deleteService(auth, id),
       (gone) => ({
         organizationId: auth.organizationId,
         workspaceId: gone.vaultId,
@@ -817,7 +817,6 @@ export const registerServiceRoutes = (app: OpenAPIHono<ApiEnv>) => {
           serviceId: gone.id,
           vaultId: gone.vaultId,
           name: gone.name,
-          closedRequests: closed.count,
         },
       }),
     );
@@ -964,18 +963,25 @@ export const registerServiceRoutes = (app: OpenAPIHono<ApiEnv>) => {
     const { id } = c.req.valid("param");
     const query = c.req.valid("query");
     const deleted = query.deleted === "true";
+    const kind = query.kind ?? null;
+    if (deleted && kind)
+      throw new ServiceError(
+        "BAD_REQUEST",
+        "kind cannot be used with deleted=true.",
+      );
     // A cursor names its list: a page of live services never continues the
-    // deleted list, or the other way round.
+    // deleted list, or the other way round, and a page of one kind never
+    // continues another's.
     const scope = {
       list: deleted ? "vault_deleted_services" : "vault_services",
       organizationId: auth.organizationId,
-      filters: { vault: id },
+      filters: { vault: id, ...(kind ? { kind } : {}) },
     };
     const after = query.cursor ? decodeCursor(query.cursor, scope) : null;
     const read = { after, take: query.limit + 1 };
     let rows;
     if (!deleted) {
-      rows = await listVaultServices(auth, id, read);
+      rows = await listVaultServices(auth, id, read, kind);
     } else if (isCallingIdentity(auth)) {
       throw new ServiceError(
         "FORBIDDEN",

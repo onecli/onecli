@@ -27,7 +27,6 @@ import {
 } from "@/lib/api/v2-agent-sessions";
 import type { V2Page } from "@/lib/api/v2-client";
 import { retryUnlessRefused } from "@/lib/screens/refusals";
-import { usePollUntilFound } from "./use-poll-until-found";
 
 /**
  * One page of a vault's agent sessions (`GET /v2/agent-sessions?vault=`),
@@ -38,7 +37,7 @@ import { usePollUntilFound } from "./use-poll-until-found";
  */
 export const useVaultSessions = (
   vaultId: string,
-  status: SessionListState,
+  status: SessionListState | null,
   q: string,
   cursor: string | null,
   identityId: string | null = null,
@@ -85,21 +84,6 @@ export const useServiceSessions = (vaultId: string, serviceId: string) => {
 };
 
 /**
- * The first-run check for a live agent session on a vault: the newest one,
- * asked for every 2 s until there is one. It reads what is true now, so a
- * reload keeps its progress.
- */
-export const useFirstLiveSession = (vaultId: string, enabled: boolean) => {
-  const queryKeys = useQueryKeys();
-  return usePollUntilFound(
-    queryKeys.v2.agentSessions.firstLive(vaultId),
-    async () =>
-      (await list({ vaultId, status: "live", limit: 1 })).data[0] ?? null,
-    enabled,
-  );
-};
-
-/**
  * One session (`GET /v2/agent-sessions/{id}`). Opened from a list, its row
  * draws the page's header on the click: the row has everything but the
  * services by name, which come with the page's own read.
@@ -125,9 +109,8 @@ export const useAgentSession = (id: string, enabled = true) => {
 
 /**
  * What a session write makes stale: every session read, the vaults (whose
- * rows count their live sessions), the identities (whose rows count theirs
- * too), what sessions asked for (an ended
- * session's requests expire with it), and usage (its filter lists the
+ * rows count their live sessions), the machines and devices (whose rows
+ * count theirs too), and usage (its filter lists the
  * sessions by name, a new one too). The API tells the gateway itself.
  */
 const afterSessionWrite = (queryClient: QueryClient, queryKeys: QueryKeys) =>
@@ -137,10 +120,10 @@ const afterSessionWrite = (queryClient: QueryClient, queryKeys: QueryKeys) =>
     }),
     queryClient.invalidateQueries({ queryKey: queryKeys.v2.vaults.root() }),
     queryClient.invalidateQueries({
-      queryKey: queryKeys.v2.identities.root(),
+      queryKey: queryKeys.v2.machines.root(),
     }),
     queryClient.invalidateQueries({
-      queryKey: queryKeys.v2.accessRequests.root(),
+      queryKey: queryKeys.v2.devices.root(),
     }),
     queryClient.invalidateQueries({ queryKey: queryKeys.v2.usage.root() }),
   ]);

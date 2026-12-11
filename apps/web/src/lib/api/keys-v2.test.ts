@@ -82,19 +82,18 @@ describe("queryKeys.v2", () => {
       null,
       "idn1",
     ]);
-    expect(k().identities.list("v1", "computer", "c2")).toEqual([
+    expect(k().machines.list("v1", "c2")).toEqual([
       "v2",
       "org-1",
-      "identities",
+      "machines",
       "list",
       "v1",
-      "computer",
       "c2",
     ]);
-    expect(k().identities.authKeys("idn1")).toEqual([
+    expect(k().machines.authKeys("idn1")).toEqual([
       "v2",
       "org-1",
-      "identities",
+      "machines",
       "auth-keys",
       "idn1",
     ]);
@@ -172,14 +171,14 @@ describe("queryKeys.v2", () => {
       "permissions",
       "apps",
       "apiKeys",
-      "identities",
+      "machines",
+      "devices",
       "orgApps",
       "sources",
       "activity",
       "usage",
       "approvals",
       "agentSessions",
-      "accessRequests",
     ]);
     for (const { name, root, keys } of groups) {
       expect(startsWith(root, k().root()), name).toBe(true);

@@ -4,6 +4,7 @@ import { cn } from "@onecli/ui/lib/utils";
 import type { ServiceDetails } from "@/lib/api/v2-services";
 import { Fact } from "@/lib/components/fact";
 import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
+import type { VaultColor } from "@onecli/api/lib/vault-colors";
 import { VaultTile } from "@/lib/screens/vaults/vault-tile";
 import { dayOf, lastUsedWords } from "@/lib/screens/services/service-words";
 
@@ -26,6 +27,8 @@ export interface ServiceFactsProps {
   vaultName: string | null;
   /** The vault's image, drawn in its tile. */
   vaultLogoUrl?: string | null;
+  /** The vault's colour. Null while it is not known. */
+  vaultColor?: VaultColor | null;
   vaultHref: string;
   /** Opens Replace for a key. Absent: no Replace button. */
   onReplace?: () => void;
@@ -46,6 +49,7 @@ export const ServiceFacts = ({
   appName,
   vaultName,
   vaultLogoUrl = null,
+  vaultColor = null,
   vaultHref,
   onReplace,
   replaceRef,
@@ -112,7 +116,12 @@ export const ServiceFacts = ({
         )}
       >
         {vaultName ? (
-          <VaultTile name={vaultName} logoUrl={vaultLogoUrl} size="sm" />
+          <VaultTile
+            name={vaultName}
+            logoUrl={vaultLogoUrl}
+            color={vaultColor}
+            size="sm"
+          />
         ) : null}
         <span className="truncate">{vaultName ?? "Open the vault"}</span>
       </Link>

@@ -3,11 +3,7 @@ import type { Prisma } from "@onecli/db";
 import { getApp } from "../apps/registry";
 import { hostPatternsOf } from "../apps/app-permissions";
 import { getAppPermissionDefinition } from "../apps/app-permissions";
-import { isLlmProviderId } from "../llm/registry";
-import {
-  expireServiceRequestsInTx,
-  type ClosedRequests,
-} from "./access-request-expiry";
+import { isLlmProviderId, LLM_PROVIDER_IDS } from "../llm/registry";
 import { ServiceError } from "./errors";
 import { getServiceLinkHooks } from "../providers/hooks/service-link-hooks";
 import {
@@ -268,6 +264,7 @@ const readServices = async (
   page: { after: ServicePosition | null; take: number },
   shared: SharedIds | null,
   only: SharedIds | null = null,
+  kind: ServiceKind | null = null,
 ): Promise<ServiceWithPermissions[]> => {
   const own = {
     workspaceId: vaultId,
@@ -307,23 +304,37 @@ const readServices = async (
   const connectionWhere: Prisma.AppConnectionWhereInput = only
     ? { AND: [connectionFence, { id: { in: only.connectionIds } }] }
     : connectionFence;
+  // `kind`: one kind alone, decided in the query so a page is full of it.
+  // An app is a connection. A key's kind is its type, as `secretKind` says:
+  // an LLM provider's is an `llm_key`, every other an `api_key`.
+  const llmTypes: string[] = [...LLM_PROVIDER_IDS];
+  const secretOfKind: Prisma.SecretWhereInput =
+    kind === "llm_key"
+      ? { AND: [secretWhere, { type: { in: llmTypes } }] }
+      : kind === "api_key"
+        ? { AND: [secretWhere, { type: { notIn: llmTypes } }] }
+        : secretWhere;
   const [secrets, connections, rules] = await Promise.all([
-    db.secret.findMany({
-      where: page.after
-        ? { AND: [secretWhere, secretAfter(page.after)] }
-        : secretWhere,
-      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-      take: page.take,
-      select: secretSelect,
-    }),
-    db.appConnection.findMany({
-      where: page.after
-        ? { AND: [connectionWhere, connectionAfter(page.after)] }
-        : connectionWhere,
-      orderBy: [{ connectedAt: "desc" }, { id: "desc" }],
-      take: page.take,
-      select: connectionSelect,
-    }),
+    kind === "app"
+      ? []
+      : db.secret.findMany({
+          where: page.after
+            ? { AND: [secretOfKind, secretAfter(page.after)] }
+            : secretOfKind,
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+          take: page.take,
+          select: secretSelect,
+        }),
+    kind === null || kind === "app"
+      ? db.appConnection.findMany({
+          where: page.after
+            ? { AND: [connectionWhere, connectionAfter(page.after)] }
+            : connectionWhere,
+          orderBy: [{ connectedAt: "desc" }, { id: "desc" }],
+          take: page.take,
+          select: connectionSelect,
+        })
+      : [],
     loadVaultPermissionRules(organizationId, vaultId),
   ]);
   const services: ServiceWithPermissions[] = [
@@ -352,14 +363,15 @@ const readServices = async (
  * most. Both tables are read from the same position and merged, so the
  * order is total across them. Fenced by the organization in each query. It
  * checks no caller: whoever calls it has already shown the vault is theirs
- * to read.
+ * to read. `kind`: services of that kind alone.
  */
 export const readVaultServices = (
   organizationId: string,
   vaultId: string,
   page: { after: ServicePosition | null; take: number },
+  kind: ServiceKind | null = null,
 ): Promise<ServiceWithPermissions[]> =>
-  readServices(organizationId, vaultId, page, null);
+  readServices(organizationId, vaultId, page, null, null, kind);
 
 /**
  * Everything a vault's agent sessions may use: the vault's own services, and the
@@ -487,12 +499,14 @@ export const listVaultServices = async (
   caller: VaultReader,
   vaultId: string,
   page: { after: ServicePosition | null; take: number },
+  kind: ServiceKind | null = null,
 ): Promise<ServiceView[]> => {
   await assertVaultAccess(caller, vaultId);
   const services = await readVaultServices(
     caller.organizationId,
     vaultId,
     page,
+    kind,
   );
   return services.map((service) => service.view);
 };
@@ -990,10 +1004,7 @@ export const moveService = async (
   serviceId: string,
   toVaultId: string,
   ifVersion: number | undefined,
-  /** Told how many waiting access requests the move closed. Required: a caller that forgot it would audit 0. */
-  closed: ClosedRequests,
 ): Promise<{ service: ServiceView; fromVaultId: string }> => {
-  let closedInside = 0;
   const found = await findService(caller, serviceId);
   if (found.table === "connection") {
     // A connection carries a sign-in, copies and app settings tied to its
@@ -1056,13 +1067,6 @@ export const moveService = async (
       await tx.agentSessionAccess.deleteMany({
         where: { organizationId: caller.organizationId, secretId: serviceId },
       });
-      // And a request that still waits for it there can no longer be
-      // allowed: it closes with the move.
-      closedInside = await expireServiceRequestsInTx(
-        tx,
-        { organizationId: caller.organizationId, vaultId: fromVaultId },
-        service,
-      );
       await writeServicePermissionsInTx(
         tx,
         caller.organizationId,
@@ -1074,7 +1078,6 @@ export const moveService = async (
     },
     [fromVaultId],
   );
-  closed.count += closedInside;
   return { service: await getService(caller, serviceId), fromVaultId };
 };
 
@@ -1085,15 +1088,10 @@ export const moveService = async (
  * nothing, and a restore brings the service back with the access it had. A
  * key is marked in its vault's policy transaction. An app goes through the
  * connection delete (its copies get their own key first).
- *
- * An access request that still waits for the service is closed in the same
- * transaction: nobody could allow it. A restore does not reopen it.
  */
 export const deleteService = async (
   caller: VaultCaller,
   serviceId: string,
-  /** Told how many waiting access requests the delete closed. Required, as in `moveService`. */
-  closed: ClosedRequests,
 ): Promise<{
   id: string;
   name: string;
@@ -1103,7 +1101,6 @@ export const deleteService = async (
   const found = await findService(caller, serviceId);
   const vaultId = found.vaultId;
   if (found.table === "secret") {
-    let closedInside = 0;
     await withVaultPolicyTx(vaultId, caller.userId, async (tx) => {
       const { count } = await tx.secret.updateMany({
         where: {
@@ -1116,13 +1113,7 @@ export const deleteService = async (
         data: { deletedAt: new Date() },
       });
       if (count === 0) throw serviceNotFound();
-      closedInside = await expireServiceRequestsInTx(
-        tx,
-        { organizationId: caller.organizationId, vaultId },
-        { table: "secret", id: serviceId },
-      );
     });
-    closed.count += closedInside;
     return {
       id: serviceId,
       name: found.row.name,
@@ -1130,13 +1121,7 @@ export const deleteService = async (
       kind: secretKind(found.row.type),
     };
   }
-  // The connection delete closes its waiting requests itself.
-  await deleteConnection(
-    { workspaceId: vaultId },
-    serviceId,
-    undefined,
-    closed,
-  );
+  await deleteConnection({ workspaceId: vaultId }, serviceId);
   return {
     id: serviceId,
     name: found.row.label ?? found.row.provider,
