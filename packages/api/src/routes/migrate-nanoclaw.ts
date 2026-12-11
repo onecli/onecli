@@ -182,8 +182,13 @@ const main = async () => {
   const skipped = [];
   for (const r of rows) {
     if (r.isPlatform) continue; // platform-owned, never the user's to migrate
-    if (r.valueSource === "onepassword" || !r.encryptedValue) {
-      skipped.push(r.name + " (1Password-sourced; re-add after migrating)");
+    if (
+      r.valueSource === "onepassword" ||
+      r.valueSource === "keepersecurity" ||
+      !r.encryptedValue
+    ) {
+      const from = r.valueSource === "keepersecurity" ? "Keeper" : "1Password";
+      skipped.push(r.name + " (" + from + "-sourced; re-add after migrating)");
       continue;
     }
     if (have.has(r.name)) {

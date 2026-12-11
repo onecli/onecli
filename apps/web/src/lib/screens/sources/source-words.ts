@@ -1,5 +1,6 @@
 import {
   GatewaySourceError,
+  type KeeperMethod,
   type SourceFailure,
   type SourceProvider,
   type SourceStatus,
@@ -11,11 +12,13 @@ import { dayOf } from "@/lib/screens/services/service-words";
 export const SOURCE_NAMES: Record<SourceProvider, string> = {
   bitwarden: "Bitwarden",
   onepassword: "1Password",
+  keepersecurity: "Keeper Security",
 };
 
 export const SOURCE_ICONS: Record<SourceProvider, string> = {
   bitwarden: "/icons/bitwarden.svg",
   onepassword: "/icons/onepassword.svg",
+  keepersecurity: "/icons/keeper-security.png",
 };
 
 /** The field each password manager is paired with. */
@@ -34,6 +37,38 @@ export const SOURCE_FIELDS: Record<
     placeholder: "ops_...",
     help: "Create a service account in 1Password and give it the vaults to use.",
     guide: "https://developer.1password.com/docs/service-accounts/",
+  },
+  keepersecurity: {
+    label: "One-time access token",
+    placeholder: "US:...",
+    help: "Create a Secrets Manager application in Keeper and share the folders to use with it.",
+    guide:
+      "https://docs.keeper.io/keeperpam/secrets-manager/integrations/onecli-external-source",
+  },
+};
+
+/** Keeper's connection methods: the choice, then its field. */
+export const KEEPER_METHOD_WORDS: Record<
+  KeeperMethod,
+  { option: string; label: string; placeholder: string; help: string }
+> = {
+  one_time_token: {
+    option: "One-time access token",
+    label: "One-time access token",
+    placeholder: "US:...",
+    help: "Paste the token Keeper shows when you add a device to the Secrets Manager application. It works once: OneCLI exchanges it for a configuration.",
+  },
+  base64: {
+    option: "Base64 configuration",
+    label: "Base64 configuration",
+    placeholder: "ewogICJob3N0bmFtZSI6...",
+    help: "Paste the configuration Keeper gives as base64 when you add a device to the Secrets Manager application.",
+  },
+  json: {
+    option: "JSON configuration",
+    label: "JSON configuration",
+    placeholder: '{ "hostname": "...", "clientId": "..." }',
+    help: "Paste the configuration Keeper gives as JSON when you add a device to the Secrets Manager application.",
   },
 };
 
@@ -105,18 +140,27 @@ export const pairProblem = (
   error: unknown,
 ): string => {
   const name = SOURCE_NAMES[provider];
-  const typed = provider === "bitwarden" ? "pairing code" : "token";
+  const typed =
+    provider === "bitwarden"
+      ? "pairing code"
+      : provider === "keepersecurity"
+        ? "token or configuration"
+        : "token";
   switch (kindOf(error)) {
     case "rejected":
       return `${name} did not accept this ${typed}. Check it and try again.`;
     case "malformed":
       return provider === "bitwarden"
         ? "This is not a whole pairing code. Paste all of it."
-        : "Enter a service account token.";
+        : provider === "keepersecurity"
+          ? "Enter the one-time access token or configuration."
+          : "Enter a service account token.";
     case "not_yours":
       return "You cannot change this vault's external sources.";
     case "no_answer":
-      return `${name} did not answer. Check that it is running and try again.`;
+      return provider === "keepersecurity"
+        ? `${name} did not answer. Try again in a moment.`
+        : `${name} did not answer. Check that it is running and try again.`;
     case "unreachable":
       return "Could not reach the gateway. Nothing changed. Try again.";
     case "failed":

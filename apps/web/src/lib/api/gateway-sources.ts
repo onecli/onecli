@@ -17,13 +17,26 @@ import { getGatewayFetchOptions } from "@/lib/gateway-auth";
  * to one of a few kinds and the sentence is dropped.
  */
 
-export const SOURCE_PROVIDERS = ["bitwarden", "onepassword"] as const;
+export const SOURCE_PROVIDERS = [
+  "bitwarden",
+  "onepassword",
+  "keepersecurity",
+] as const;
 export type SourceProvider = (typeof SOURCE_PROVIDERS)[number];
 
 /** What is typed to pair each password manager. */
 export type PairInput =
   | { provider: "bitwarden"; pairingCode: string }
-  | { provider: "onepassword"; token: string };
+  | { provider: "onepassword"; token: string }
+  | { provider: "keepersecurity"; method: KeeperMethod; value: string };
+
+/**
+ * How a Keeper Secrets Manager application is connected, as Keeper names
+ * them: its one-time access token, or its config as base64 or as JSON.
+ * The person picks one, so the value is never guessed at.
+ */
+export const KEEPER_METHODS = ["one_time_token", "base64", "json"] as const;
+export type KeeperMethod = (typeof KEEPER_METHODS)[number];
 
 /** Why a call to the gateway failed, as the screens word it. */
 export type SourceFailure =
@@ -71,6 +84,8 @@ const pathOf = (provider: SourceProvider, leaf: "status" | "pair"): string =>
  */
 const KNOWN_REFUSALS: readonly (readonly [string, SourceFailure])[] = [
   ["token validation failed", "rejected"],
+  ["one-time token binding failed", "rejected"],
+  ["config validation failed", "rejected"],
   ["PSK pairing failed", "rejected"],
   ["failed to connect remote client", "no_answer"],
   ["missing ", "malformed"],
@@ -151,7 +166,27 @@ export const pairingCodeParts = (
   return { psk, fingerprint };
 };
 
+/**
+ * The gateway's fields for a Keeper pairing, by the method picked. Only
+ * an empty value is refused here: whether the token or config is valid is
+ * for the gateway and the Keeper SDK to say.
+ */
+export const keeperPairFields = (
+  method: KeeperMethod,
+  typed: string,
+): Record<string, string> | null => {
+  const value = typed.trim();
+  if (!value) return null;
+  return method === "one_time_token"
+    ? { one_time_token: value }
+    : { ksm_config: value, ksm_config_format: method };
+};
+
 const pairBody = (input: PairInput): string | null => {
+  if (input.provider === "keepersecurity") {
+    const fields = keeperPairFields(input.method, input.value);
+    return fields ? JSON.stringify(fields) : null;
+  }
   if (input.provider === "onepassword") {
     const token = input.token.trim();
     return token ? JSON.stringify({ service_account_token: token }) : null;

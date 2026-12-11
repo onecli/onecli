@@ -266,7 +266,8 @@ pub struct SecretRow {
     #[sqlx(rename = "type")]
     pub type_: String,
     /// "inline" (value stored in `encrypted_value`) | "onepassword" (value
-    /// resolved from `op_ref` via the 1Password connection at request time).
+    /// resolved from `op_ref` via the 1Password connection at request time) |
+    /// "keepersecurity" (resolved from `keepersecurity_ref` via the Keeper connection).
     pub value_source: String,
     /// Present for inline secrets; `None` for 1Password-sourced ones.
     pub encrypted_value: Option<String>,
@@ -274,6 +275,8 @@ pub struct SecretRow {
     /// The column is `onepassword_ref`.
     #[sqlx(rename = "onepassword_ref")]
     pub op_ref: Option<String>,
+    /// `keeper://<record-uid>/field/<name>` reference, set for Keeper-Security-sourced secrets.
+    pub keepersecurity_ref: Option<String>,
     pub host_pattern: String,
     pub path_pattern: Option<String>,
     pub injection_config: Option<serde_json::Value>,
@@ -836,7 +839,7 @@ pub async fn find_secrets_by_workspace(
     workspace_id: &str,
 ) -> Result<Vec<SecretRow>> {
     sqlx::query_as::<_, SecretRow>(
-        r#"SELECT id, name, scope, type, value_source, encrypted_value, onepassword_ref, host_pattern, path_pattern, injection_config, metadata, vault_id, allow_plain_http FROM secrets WHERE vault_id = $1 AND enabled AND deleted_at IS NULL"#,
+        r#"SELECT id, name, scope, type, value_source, encrypted_value, onepassword_ref, keepersecurity_ref, host_pattern, path_pattern, injection_config, metadata, vault_id, allow_plain_http FROM secrets WHERE vault_id = $1 AND enabled AND deleted_at IS NULL"#,
     )
     .bind(workspace_id)
     .fetch_all(pool)
@@ -856,7 +859,7 @@ pub async fn find_org_secrets_by_ids(
         return Ok(Vec::new());
     }
     sqlx::query_as::<_, SecretRow>(
-        r#"SELECT id, name, scope, type, value_source, encrypted_value, onepassword_ref, host_pattern, path_pattern, injection_config, metadata, vault_id, allow_plain_http
+        r#"SELECT id, name, scope, type, value_source, encrypted_value, onepassword_ref, keepersecurity_ref, host_pattern, path_pattern, injection_config, metadata, vault_id, allow_plain_http
            FROM secrets
            WHERE organization_id = $1 AND scope = 'organization' AND vault_id IS NULL
              AND enabled AND deleted_at IS NULL AND id = ANY($2)"#,

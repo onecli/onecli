@@ -24,6 +24,7 @@ use tracing_subscriber::EnvFilter;
 use ca::CertificateAuthority;
 use context::{PolicyEngine, RefreshGate};
 use external_source::bitwarden::{BitwardenConfig, BitwardenSourceProvider};
+use external_source::keepersecurity::KeeperSecuritySourceProvider;
 use external_source::onepassword::OnePasswordSourceProvider;
 use external_source::{ExternalSourceProvider, ExternalSourceService};
 use server::{Entrypoint, GatewayServer};
@@ -251,6 +252,12 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
         pool.clone(),
         Arc::clone(&crypto),
     ));
+    // Keeper is shared the same way: `keeper://` values resolve through the
+    // PolicyEngine's copy, pair/status/picker through the service's.
+    let keepersecurity = Arc::new(KeeperSecuritySourceProvider::new(
+        pool.clone(),
+        Arc::clone(&crypto),
+    ));
 
     // OAuth refreshes run on their own small, lazily-opened pool so one slow
     // provider can never park the shared pool's connections (see RefreshGate).
@@ -261,6 +268,7 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
         pool,
         crypto: Arc::clone(&crypto),
         onepassword: Arc::clone(&onepassword),
+        keepersecurity: Arc::clone(&keepersecurity),
         refresh_gate,
         credentials: Arc::new(credential_hasher()),
     });
@@ -275,7 +283,8 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
         policy_engine.pool.clone(),
         Arc::clone(&crypto),
     );
-    let providers: Vec<Arc<dyn ExternalSourceProvider>> = vec![Arc::new(bitwarden), onepassword];
+    let providers: Vec<Arc<dyn ExternalSourceProvider>> =
+        vec![Arc::new(bitwarden), onepassword, keepersecurity];
     let external_source_service = Arc::new(ExternalSourceService::new(
         providers,
         policy_engine.pool.clone(),

@@ -181,7 +181,7 @@ describe("the panel, closed and opening", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("shows skeleton rows, then both password managers, for this vault", async () => {
+  it("shows skeleton rows, then every password manager, for this vault", async () => {
     api.list.mockResolvedValue(page([]));
     show();
     expect(
@@ -196,7 +196,7 @@ describe("the panel, closed and opening", () => {
         "The password managers Engineering can fetch credentials from. They are fetched on demand. Nothing is stored in OneCLI.",
       ),
     ).toBeInTheDocument();
-    expect(await panel.findAllByRole("listitem")).toHaveLength(2);
+    expect(await panel.findAllByRole("listitem")).toHaveLength(3);
     expect(screen.queryByRole("status")).toBeNull();
     expect(api.list).toHaveBeenCalledTimes(1);
     expect(api.list).toHaveBeenCalledWith("v1");
@@ -358,7 +358,7 @@ describe("a list the API does not give", () => {
     const before = api.list.mock.calls.length;
     api.list.mockResolvedValue(page([]));
     await user.click(screen.getByRole("button", { name: "Try again" }));
-    expect(await screen.findAllByRole("listitem")).toHaveLength(2);
+    expect(await screen.findAllByRole("listitem")).toHaveLength(3);
     expect(api.list.mock.calls.length).toBe(before + 1);
   });
 });
@@ -436,6 +436,68 @@ describe("connecting", () => {
     expect(toast.success).toHaveBeenCalledWith("Bitwarden connected");
     expect(document.body.innerHTML).not.toContain(PSK);
     expect(held(client)).not.toContain(PSK);
+  });
+
+  it("pairs Keeper Security from a one-time access token, the default method", async () => {
+    api.list.mockResolvedValueOnce(page([]));
+    api.list.mockResolvedValue(page([source("keepersecurity")]));
+    const { user } = show();
+    const keeper = await row("Keeper Security");
+    await user.click(
+      keeper.getByRole("button", { name: "Connect Keeper Security" }),
+    );
+    expect(keeper.getByLabelText("Configuration method")).toHaveTextContent(
+      "One-time access token",
+    );
+    const field = keeper.getByLabelText("One-time access token");
+    expect(field).toHaveAttribute("type", "password");
+    await user.click(field);
+    await user.paste("US:planted-one-time-token");
+    await user.click(
+      keeper.getByRole("button", { name: "Connect Keeper Security" }),
+    );
+    expect(
+      await keeper.findByRole("button", {
+        name: "Disconnect Keeper Security",
+      }),
+    ).toBeInTheDocument();
+    const posts = sentTo("/v1/vault/keepersecurity/pair", "POST");
+    expect(posts).toHaveLength(1);
+    expect(posts[0]?.vault).toBe("v1");
+    expect(JSON.parse(posts[0]?.body ?? "null")).toEqual({
+      one_time_token: "US:planted-one-time-token",
+    });
+  });
+
+  it("pairs Keeper Security from a configuration, as the method picked", async () => {
+    api.list.mockResolvedValueOnce(page([]));
+    api.list.mockResolvedValue(page([source("keepersecurity")]));
+    const { user } = show();
+    const keeper = await row("Keeper Security");
+    await user.click(
+      keeper.getByRole("button", { name: "Connect Keeper Security" }),
+    );
+    await user.click(keeper.getByLabelText("Configuration method"));
+    await user.click(
+      await screen.findByRole("option", { name: "Base64 configuration" }),
+    );
+    const field = keeper.getByLabelText("Base64 configuration");
+    await user.click(field);
+    await user.paste("eyJob3N0bmFtZSI6In0=");
+    await user.click(
+      keeper.getByRole("button", { name: "Connect Keeper Security" }),
+    );
+    await waitFor(() =>
+      expect(sentTo("/v1/vault/keepersecurity/pair", "POST")).toHaveLength(1),
+    );
+    expect(
+      JSON.parse(
+        sentTo("/v1/vault/keepersecurity/pair", "POST")[0]?.body ?? "null",
+      ),
+    ).toEqual({
+      ksm_config: "eyJob3N0bmFtZSI6In0=",
+      ksm_config_format: "base64",
+    });
   });
 
   it("sends nothing for half a pairing code, and says what is wrong", async () => {

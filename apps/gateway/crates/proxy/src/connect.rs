@@ -1887,7 +1887,7 @@ pub trait PolicyEngineExt {
     ) -> Result<SecretInjections, ConnectError>;
 
     /// Produce a secret's plaintext value from its source — the encrypted column
-    /// (inline) or a live 1Password reference. Returns `None` (after logging) when
+    /// (inline) or a live 1Password / Keeper reference. Returns `None` (after logging) when
     /// the value can't be produced, so the caller skips the secret exactly as it
     /// always has on a decrypt failure.
     async fn resolve_secret_value(
@@ -2386,8 +2386,8 @@ impl PolicyEngineExt for PolicyEngine {
         let mut rules = Vec::with_capacity(injectable.len());
         let mut unavailable = None;
         for secret in injectable {
-            // Resolve the value from its source (inline column or live 1Password
-            // reference); a failure skips the secret, exactly as a decrypt
+            // Resolve the value from its source (inline column, or a live
+            // 1Password / Keeper reference); a failure skips the secret, exactly as a decrypt
             // failure always has, and is remembered so an upstream auth failure
             // is answered with the truth (a selected credential that could not
             // be read) instead of "this session has no access".
@@ -2397,8 +2397,9 @@ impl PolicyEngineExt for PolicyEngine {
             };
 
             // OAuth token refresh applies only to inline OpenAI secrets; a
-            // 1Password-sourced value is always a raw API key (api-key metadata).
+            // 1Password- or Keeper-sourced value is always a raw API key (api-key metadata).
             let is_openai_oauth = secret.value_source != "onepassword"
+                && secret.value_source != "keepersecurity"
                 && secret.type_ == "openai"
                 && secret_inject::is_oauth_mode(secret.metadata.as_ref());
 
@@ -2425,7 +2426,7 @@ impl PolicyEngineExt for PolicyEngine {
         Ok(SecretInjections { rules, unavailable })
     }
     /// Produce a secret's plaintext value from its source — the encrypted column
-    /// (inline) or a live 1Password reference. Returns `None` (after logging) when
+    /// (inline) or a live 1Password / Keeper reference. Returns `None` (after logging) when
     /// the value can't be produced, so the caller skips the secret exactly as it
     /// always has on a decrypt failure.
     async fn resolve_secret_value(
@@ -2452,6 +2453,32 @@ impl PolicyEngineExt for PolicyEngine {
                             secret_type = %secret.type_,
                             error = %e,
                             "skipping secret: 1Password resolution failed"
+                        );
+                        None
+                    }
+                }
+            }
+            "keepersecurity" => {
+                let Some(keepersecurity_ref) = secret.keepersecurity_ref.as_deref() else {
+                    warn!(
+                        host_pattern = %secret.host_pattern,
+                        secret_type = %secret.type_,
+                        "skipping keepersecurity secret: missing keepersecurity_ref"
+                    );
+                    return None;
+                };
+                match self
+                    .keepersecurity
+                    .resolve_ref(workspace_id, keepersecurity_ref)
+                    .await
+                {
+                    Ok(v) => Some(Secret::new(v)),
+                    Err(e) => {
+                        warn!(
+                            host_pattern = %secret.host_pattern,
+                            secret_type = %secret.type_,
+                            error = %e,
+                            "skipping secret: keepersecurity resolution failed"
                         );
                         None
                     }
@@ -4760,6 +4787,7 @@ mod tests {
             value_source: "inline".to_string(),
             encrypted_value: None,
             op_ref: None,
+            keepersecurity_ref: None,
             host_pattern: host_pattern.to_string(),
             path_pattern: None,
             injection_config: None,

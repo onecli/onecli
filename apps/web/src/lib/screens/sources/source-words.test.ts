@@ -30,13 +30,14 @@ const KINDS: SourceFailure[] = [
 const PLANTED = "ops_planted-service-account-token-0123456789";
 
 describe("the names and fields", () => {
-  it("names both password managers, each with an icon of the dashboard's own", () => {
+  it("names every password manager, each with an icon of the dashboard's own", () => {
     expect(SOURCE_NAMES).toEqual({
       bitwarden: "Bitwarden",
       onepassword: "1Password",
+      keepersecurity: "Keeper Security",
     });
     for (const provider of SOURCE_PROVIDERS) {
-      expect(SOURCE_ICONS[provider]).toMatch(/^\/icons\/[a-z]+\.svg$/);
+      expect(SOURCE_ICONS[provider]).toMatch(/^\/icons\/[a-z-]+\.(svg|png)$/);
       expect(SOURCE_FIELDS[provider].guide).toMatch(/^https:\/\//);
     }
   });
@@ -158,13 +159,43 @@ describe("pairProblem", () => {
       "failed",
       "Could not connect Bitwarden. Nothing changed. Try again.",
     ],
+    [
+      "keepersecurity",
+      "rejected",
+      "Keeper Security did not accept this token or configuration. Check it and try again.",
+    ],
+    [
+      "keepersecurity",
+      "malformed",
+      "Enter the one-time access token or configuration.",
+    ],
+    [
+      "keepersecurity",
+      "not_yours",
+      "You cannot change this vault's external sources.",
+    ],
+    [
+      "keepersecurity",
+      "no_answer",
+      "Keeper Security did not answer. Try again in a moment.",
+    ],
+    [
+      "keepersecurity",
+      "unreachable",
+      "Could not reach the gateway. Nothing changed. Try again.",
+    ],
+    [
+      "keepersecurity",
+      "failed",
+      "Could not connect Keeper Security. Nothing changed. Try again.",
+    ],
   ] as const;
 
   it.each(SAYS)("%s, %s", (provider, kind, says) => {
     expect(pairProblem(provider, new GatewaySourceError(kind))).toBe(says);
   });
 
-  it("the table above holds every kind for both password managers", () => {
+  it("the table above holds every kind for every password manager", () => {
     const pinned = SAYS.map(([provider, kind]) => `${provider} ${kind}`);
     const every = SOURCE_PROVIDERS.flatMap((provider) =>
       KINDS.map((kind) => `${provider} ${kind}`),
