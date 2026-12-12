@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.3.1](https://github.com/onecli/onecli/compare/v3.3.0...v3.3.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* revoke unclaimed sign-ins, scope machine cursors, finish the devices rollout, update dependencies ([#678](https://github.com/onecli/onecli/issues/678)) ([7ee0b0e](https://github.com/onecli/onecli/commit/7ee0b0e5807a082b086e87d3bfae7030376817a8))
+
 ## [3.3.0](https://github.com/onecli/onecli/compare/v3.2.0...v3.3.0) (2026-12-11)
 
 
