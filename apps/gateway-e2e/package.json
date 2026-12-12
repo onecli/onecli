@@ -15,7 +15,7 @@
     "@onecli/api": "workspace:*",
     "@onecli/db": "workspace:*",
     "@prisma/client": "^6.9.0",
-    "undici": "^8.0.0"
+    "undici": "^8.14.1"
   },
   "devDependencies": {
     "@onecli/eslint-config": "workspace:*",

@@ -18,6 +18,7 @@ import {
 } from "../../services/identity-auth";
 import {
   AUTH_KEY_TRIES_MESSAGE,
+  authKeyRefusalMessage,
   checkIdentityKey,
 } from "../../services/auth-key-check";
 import type { IdentityKeyCheck } from "../../services/auth-key-check";
@@ -368,7 +369,11 @@ const identityFrom = async (
   }
   if (standing.is === "blocked") {
     c.header("Retry-After", String(standing.retryAfterSeconds));
-    return errorResponse(c, "rate_limited", AUTH_KEY_TRIES_MESSAGE);
+    return errorResponse(
+      c,
+      "rate_limited",
+      authKeyRefusalMessage(standing.why),
+    );
   }
   if (standing.is === "paused") {
     const paused = identityPausedError();
@@ -493,7 +498,7 @@ const sharedErrors = (mode: V2Auth): SharedErrors => ({
                   : "Not allowed.",
               ),
               429: errorJson(
-                "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries. Retry-After is the seconds to wait. Only a build that counts failed tries answers this.",
+                "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries, or with too many tries at once (then Retry-After is 1 and the message says so). Retry-After is the seconds to wait. Only a build that counts failed tries answers this.",
               ),
             }),
       }),

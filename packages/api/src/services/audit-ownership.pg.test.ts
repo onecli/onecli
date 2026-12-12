@@ -186,7 +186,8 @@ describe.skipIf(!PROOF_URL)("audit ownership (real PostgreSQL)", () => {
     ).toEqual([
       [OWNER, ORG, null],
       [MEMBER, ORG, WS],
-      [MEMBER, null, WS],
+      // A vault-only row stores the vault's organization.
+      [MEMBER, ORG, WS],
     ]);
     expect(written[0]).toMatchObject({
       status: "success",

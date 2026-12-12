@@ -12,6 +12,7 @@ import {
 import { startIdempotencyCleanup } from "@onecli/api/lib/openapi/idempotency";
 import { startSessionRequestCleanup } from "@onecli/api/services/agent-session-request-service";
 import { startAgentSessionRetention } from "@onecli/api/services/agent-session-retention-service";
+import { startCliSignInCleanup } from "@onecli/api/services/cli-auth-service";
 import { startServiceRetention } from "@onecli/api/services/service-retention-service";
 import { apiHooks, startJobs } from "@private/server";
 import { createServerApp } from "./app";
@@ -61,6 +62,9 @@ export const serveApiServer = (): void => {
   // Daily: delete agent sessions that ended or ran out more than 30 days
   // ago.
   startAgentSessionRetention();
+  // Every 10 minutes: revoke the device key of a confirmed `onecli login`
+  // nobody picked up, and delete sign-ins whose code ended an hour ago.
+  startCliSignInCleanup();
 
   // Must exceed a fronting load balancer's idle timeout (commonly 60–65s) or it
   // reuses connections Node has already closed → sporadic 502s.

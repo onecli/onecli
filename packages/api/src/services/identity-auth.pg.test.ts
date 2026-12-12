@@ -175,18 +175,25 @@ describe.skipIf(!PROOF_URL)("an identity's auth key (real PostgreSQL)", () => {
     });
   });
 
-  it("gives a use-only device key no rights, and never approve, whatever is stored", async () => {
+  it("gives a use-only device key no rights, and a device key manage", async () => {
     const useOnly = await deviceKey({ permissions: [] });
-    const planted = await deviceKey({
-      permissions: ["approve", "manage", "not-a-right"],
-    });
+    const manages = await deviceKey();
     const rights = async (token: string) => {
       const got = await standing(token);
       return got?.is === "works" ? got.principal.permissions : null;
     };
     expect(await rights(useOnly.token)).toEqual([]);
-    expect(await rights(planted.token)).toEqual(["manage"]);
+    expect(await rights(manages.token)).toEqual(["manage"]);
   });
+
+  it.each([["approve"], ["not-a-right"]])(
+    "refuses to store a device key with %s",
+    async (word) => {
+      await expect(
+        deviceKey({ permissions: ["manage", word] }),
+      ).rejects.toThrow(/identity_auth_keys_known_permissions_check/);
+    },
+  );
 
   it("never lets a key of one family stand for an identity of the other", async () => {
     // An auth key on a device, and a device key on a machine.

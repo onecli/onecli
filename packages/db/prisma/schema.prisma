@@ -155,6 +155,7 @@ model AwsMarketplaceLicense {
 
   subscription AwsMarketplaceSubscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
 
+  @@index([subscriptionId])
   @@map("aws_marketplace_licenses")
 }
 
@@ -227,6 +228,7 @@ model Invitation {
   invitedBy    User         @relation("InvitationCreator", fields: [invitedById], references: [id])
 
   @@unique([organizationId, email])
+  @@index([invitedById])
   @@map("invitations")
 }
 
@@ -248,6 +250,7 @@ model OrganizationDomain {
   createdByUser User?        @relation("OrganizationDomainCreator", fields: [createdByUserId], references: [id])
 
   @@index([organizationId])
+  @@index([createdByUserId])
   @@map("organization_domains")
 }
 
@@ -272,6 +275,7 @@ model OrganizationSsoConnection {
   createdByUser User?        @relation("OrganizationSsoConnectionCreator", fields: [createdByUserId], references: [id])
 
   @@index([organizationId])
+  @@index([createdByUserId])
   @@map("organization_sso_connections")
 }
 
@@ -293,6 +297,7 @@ model OrganizationScimToken {
   createdByUser User?        @relation("OrganizationScimTokenCreator", fields: [createdByUserId], references: [id])
 
   @@index([organizationId])
+  @@index([createdByUserId])
   @@map("organization_scim_tokens")
 }
 
@@ -309,13 +314,12 @@ model ManagingKey {
   tokenId           String?   @unique @map("token_id")
   secretHash        String    @unique @map("secret_hash")
   name              String
-  // "manage" and/or "approve". Neither includes the other.
+  // "manage" and/or "approve". Neither includes the other. Nothing else
+  // (a CHECK, in SQL).
   permissions       String[]
-  // "dashboard" | "api" | "cli_login" | "migrated"
+  // "dashboard" | "api" | "migrated". "cli_login" on a revoked key only:
+  // `onecli login` made one before device keys.
   createdVia        String    @map("created_via")
-  // For a `cli_login` key: which agent signed in (claude, codex, ...), as
-  // the CLI said. A label only, shown by the API. Null: unknown.
-  agentKind         String?   @map("agent_kind")
   // The one workspace a moved old `oc_` key reached. Null otherwise.
   legacyWorkspaceId String?   @map("legacy_workspace_id")
   expiresAt         DateTime? @map("expires_at")
@@ -328,6 +332,7 @@ model ManagingKey {
 
   @@index([organizationId])
   @@index([organizationId, userId])
+  @@index([userId])
   @@map("managing_keys")
 }
 
@@ -364,6 +369,8 @@ model DemoSandbox {
   @@index([organizationId, userId])
   @@index([userId])
   @@index([state, endsAt])
+  @@index([agentSessionId])
+  @@index([vaultId, organizationId])
   @@map("demo_sandboxes")
 }
 
@@ -405,6 +412,7 @@ model Workspace {
   // The target of the vault link's composite key.
   @@unique([id, organizationId])
   @@index([organizationId])
+  @@index([createdByUserId])
   @@map("vaults")
 }
 
@@ -570,6 +578,7 @@ model Identity {
   @@index([vaultId, createdAt, id])
   // A person's devices in an organization.
   @@index([organizationId, userId])
+  @@index([userId])
   @@map("identities")
 }
 
@@ -590,7 +599,7 @@ model IdentityAuthKey {
   name            String
   // A device key's rights as its person: "manage", or none for a key that
   // only starts agent sessions (`onecli login --use-only`). Never
-  // "approve". Always empty for a machine's auth key.
+  // "approve" (a CHECK, in SQL). Always empty for a machine's auth key.
   permissions     String[]  @default([])
   // For a device key: which agent ran `onecli login` (claude, codex, ...),
   // as the CLI said. A label only. Null: unknown, and for an auth key.
@@ -722,6 +731,7 @@ model ServiceVersion {
 
   @@unique([secretId, version])
   @@index([organizationId])
+  @@index([createdByUserId])
   @@map("service_versions")
 }
 
@@ -774,6 +784,7 @@ model PolicyRuleV2 {
   @@index([scope, organizationId, workspaceId, status, priority])
   @@index([organizationId])
   @@index([workspaceId])
+  @@index([createdByUserId])
   @@map("policy_rules")
 }
 
@@ -900,6 +911,9 @@ model ServiceVaultLink {
 
   @@index([organizationId])
   @@index([vaultId])
+  @@index([createdByUserId])
+  @@index([secretId])
+  @@index([appConnectionId])
   @@map("service_vault_links")
 }
 
@@ -973,7 +987,12 @@ model AuditLog {
   user           User?         @relation(fields: [userId], references: [id], onDelete: Restrict)
 
   @@index([workspaceId, createdAt])
+  // The audit page reads this alone in a later release. Before that switch,
+  // a migration runs the backfill of
+  // `20261211183221_backfill_audit_organization` once more, for the
+  // vault-only rows the servers before it wrote while it deployed.
   @@index([organizationId, createdAt])
+  @@index([userId])
   @@map("audit_logs")
 }
 
@@ -1038,6 +1057,7 @@ model OnboardingSurvey {
   workspace   Workspace @relation(fields: [workspaceId], references: [id])
   user        User      @relation(fields: [userId], references: [id])
 
+  @@index([userId])
   @@map("onboarding_surveys")
 }
 
@@ -1167,6 +1187,7 @@ model GroupMember {
 
   @@id([groupId, userId])
   @@index([userId])
+  @@index([createdByUserId])
   @@map("group_members")
 }
 
@@ -1196,6 +1217,7 @@ model WorkspaceAccess {
   @@unique([workspaceId, groupId])
   @@index([userId])
   @@index([groupId])
+  @@index([createdByUserId])
   @@map("vault_access")
 }
 
@@ -1218,6 +1240,7 @@ model AppAvailabilityRule {
   identities    AppAvailabilityRuleIdentity[]
 
   @@index([organizationId])
+  @@index([createdByUserId])
   @@map("app_availability_rules")
 }
 
@@ -1292,7 +1315,8 @@ model CliAuthSession {
   // until the first poll hands it out and clears this.
   keyCiphertext String?  @map("key_ciphertext")
   // Read by nothing: a sign-in made a managing key too before device keys.
-  // Dropped once no deployed server reads it.
+  // Dropped by the release after the one that gave every create of this
+  // table a `select`: an older create still returns every column.
   managingKeyId String?  @map("managing_key_id")
   // Which agent ran `onecli login` (claude, codex, ...), as the CLI said.
   // A label only: it is copied to the device key and never decides access.

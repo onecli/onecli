@@ -1,7 +1,16 @@
 import { randomBytes } from "crypto";
 import { z } from "zod";
 import { db, type Prisma } from "@onecli/db";
-import { inTx } from "./audit-service";
+import { flushGatewayCache } from "../lib/gateway-invalidate";
+import { logger } from "../lib/logger";
+import {
+  AUDIT_ACTIONS,
+  AUDIT_RESOURCES,
+  AUDIT_SOURCE,
+  AUDIT_STATUS,
+  inTx,
+  writeSystemAuditRowOrThrow,
+} from "./audit-service";
 import { getCrypto } from "../providers/crypto";
 import { ciphertextOwner } from "../lib/ciphertext-owners";
 import { ServiceError } from "./errors";
@@ -21,7 +30,15 @@ const SESSION_TTL_MS = 5 * 60 * 1000; // 5 minutes
  *  out: a confirm in the code's last second leaves the terminal this long
  *  to poll. After it the sealed copy is cleared and never handed out. */
 const HAND_OUT_GRACE_MS = SESSION_TTL_MS;
+/** How long a sign-in's row is kept after its code's end. */
 const CLEANUP_AGE_MS = 60 * 60 * 1000; // 1 hour
+/** How often the clean-up runs. */
+const CLEANUP_EVERY_MS = 10 * 60 * 1000;
+/** Rows one read of the clean-up takes at most. A test passes fewer. */
+const BATCH = 500;
+
+/** The audit row's `systemActor` when a key nobody picked up is revoked. */
+export const CLI_SIGN_IN_CLEANUP_ACTOR = "cli-login-cleanup";
 
 /** The device key, as it is sealed on the sign-in's row until the poll. */
 const sealedKeySchema = z.object({ deviceKey: z.string() });
@@ -44,18 +61,14 @@ export interface CliAuthAsk {
  * The caller receives a code and auth URL to show the user.
  */
 export const createCliAuthSession = async (appUrl: string, ask: CliAuthAsk) => {
-  // Lazy cleanup of old sessions (fire-and-forget, don't block the response)
-  void db.cliAuthSession
-    .deleteMany({
-      where: { expiresAt: { lt: new Date(Date.now() - CLEANUP_AGE_MS) } },
-    })
-    .catch(() => {});
-
   const code = randomBytes(16).toString("hex");
   const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
 
+  // A `select`, so the create reads back one column, not every column, and
+  // a column dropped later cannot fail it.
   await db.cliAuthSession.create({
     data: { code, expiresAt, ...ask },
+    select: { code: true },
   });
 
   return {
@@ -138,8 +151,8 @@ const confirmedDeviceOf = async (session: { deviceKeyId: string | null }) => {
  * Poll a CLI auth session by code. On the first poll after confirm it hands
  * out the device key once: the stored copy is decrypted, then cleared in
  * the same conditional write, so a second poll finds nothing. A poll that
- * comes too long after the code's end is handed nothing, and clears the
- * copy.
+ * comes too long after the code's end is handed nothing, and gives the
+ * sign-in up (`abandonCliSignIn`): the copy is cleared and its key revoked.
  */
 export const pollCliAuthSession = async (code: string): Promise<PollResult> => {
   const session = await db.cliAuthSession.findUnique({
@@ -168,8 +181,19 @@ export const pollCliAuthSession = async (code: string): Promise<PollResult> => {
   }
 
   if (session.status === "confirmed" && session.keyCiphertext) {
-    const tooLate = session.expiresAt.getTime() + HAND_OUT_GRACE_MS < now;
-    const made = tooLate ? null : await confirmedDeviceOf(session);
+    if (session.expiresAt.getTime() + HAND_OUT_GRACE_MS < now) {
+      // Nobody picked the key up in time: nobody may, ever. A give-up that
+      // fails is left to the clean-up, which tries again: this terminal
+      // gets nothing either way.
+      await abandonCliSignIn(session.id, new Date(now)).catch((err: unknown) =>
+        logger.warn(
+          { err, cliAuthSessionId: session.id },
+          "cli sign-in: a late poll could not give the sign-in up",
+        ),
+      );
+      return { status: "expired" };
+    }
+    const made = await confirmedDeviceOf(session);
     if (!made) {
       // The sealed copy must not outlive what it holds, or its own time:
       // clear it with the status, if the row is still confirmed.
@@ -367,4 +391,138 @@ export const confirmCliAuthSession = async (
     }
     return signedIn;
   });
+};
+
+/**
+ * Gives up a confirmed sign-in whose key nobody picked up: clears its sealed
+ * copy and revokes the device key the confirm made, with an audit row, in
+ * one transaction. The copy is cleared by the same conditional write as the
+ * poll's hand-out, so exactly one of them wins it: a poll that got the key
+ * keeps it, and a key revoked here was never handed out. A key a later
+ * sign-in already replaced is not revoked twice. The device stays. Answers
+ * whether this call cleared the copy.
+ */
+const abandonCliSignIn = async (id: string, now: Date): Promise<boolean> => {
+  const revoked = await db.$transaction(async (tx) => {
+    const [cleared] = await tx.cliAuthSession.updateManyAndReturn({
+      where: { id, status: "confirmed", keyCiphertext: { not: null } },
+      data: { keyCiphertext: null, status: "expired" },
+      select: { deviceKeyId: true },
+    });
+    if (!cleared) return { cleared: false, organizationId: null };
+    if (!cleared.deviceKeyId) return { cleared: true, organizationId: null };
+    const [key] = await tx.identityAuthKey.updateManyAndReturn({
+      where: { id: cleared.deviceKeyId, revokedAt: null },
+      data: { revokedAt: now },
+      select: { id: true, organizationId: true, identityId: true },
+    });
+    if (!key) return { cleared: true, organizationId: null };
+    await writeSystemAuditRowOrThrow(
+      tx,
+      {
+        organizationId: key.organizationId,
+        action: AUDIT_ACTIONS.DELETE,
+        resource: AUDIT_RESOURCES.DEVICE_KEY,
+        status: AUDIT_STATUS.SUCCESS,
+        source: AUDIT_SOURCE.API,
+        // Ids only: never the key.
+        metadata: {
+          deviceKeyId: key.id,
+          deviceId: key.identityId,
+          reason: "not_picked_up",
+        },
+      },
+      CLI_SIGN_IN_CLEANUP_ACTOR,
+    );
+    return { cleared: true, organizationId: key.organizationId };
+  });
+  // A device has no vault: its organization's flush covers it.
+  if (revoked.organizationId) {
+    await flushGatewayCache({ organizationId: revoked.organizationId });
+  }
+  return revoked.cleared;
+};
+
+/** What one run of the sign-in clean-up did. */
+export interface CliSignInCleanupRun {
+  /** Sign-ins whose key nobody picked up, given up and their key revoked. */
+  abandoned: number;
+  /** Rows deleted, an hour after their code's end. */
+  deleted: number;
+}
+
+/**
+ * One run of the sign-in clean-up: gives up every confirmed sign-in whose
+ * key was not picked up within its wait (`abandonCliSignIn`), a batch at a
+ * time by id, then deletes the rows whose code ended over an hour ago. A
+ * row that still holds a sealed copy (its give-up failed) is kept for the
+ * next run.
+ */
+export const runCliSignInCleanup = async (
+  now: Date = new Date(),
+  batch: number = BATCH,
+): Promise<CliSignInCleanupRun> => {
+  let abandoned = 0;
+  let after: string | undefined;
+  for (;;) {
+    // No index serves this scan. Rows are deleted an hour after their
+    // code's end, so the table stays small: index it if that changes.
+    const page = await db.cliAuthSession.findMany({
+      where: {
+        status: "confirmed",
+        keyCiphertext: { not: null },
+        expiresAt: { lt: new Date(now.getTime() - HAND_OUT_GRACE_MS) },
+        ...(after ? { id: { gt: after } } : {}),
+      },
+      orderBy: { id: "asc" },
+      select: { id: true },
+      take: batch,
+    });
+    for (const { id } of page) {
+      try {
+        if (await abandonCliSignIn(id, now)) abandoned += 1;
+      } catch (err) {
+        logger.warn(
+          { err, cliAuthSessionId: id },
+          "cli sign-in clean-up: a sign-in nobody picked up was not given up",
+        );
+      }
+    }
+    if (page.length < batch) break;
+    after = page[page.length - 1]?.id;
+  }
+  const { count: deleted } = await db.cliAuthSession.deleteMany({
+    where: {
+      expiresAt: { lt: new Date(now.getTime() - CLEANUP_AGE_MS) },
+      keyCiphertext: null,
+    },
+  });
+  return { abandoned, deleted };
+};
+
+/**
+ * The sign-in clean-up, started once by the api-server: shortly after
+ * boot, then every ten minutes, so a key nobody picked up is revoked
+ * within minutes of its wait. Timers are unref'd so they never hold the
+ * process. The log line holds counts only.
+ */
+export const startCliSignInCleanup = (): (() => void) => {
+  const run = () =>
+    runCliSignInCleanup()
+      .then((counts) => {
+        if (counts.abandoned > 0 || counts.deleted > 0) {
+          logger.info(counts, "cli sign-in clean-up: old sign-ins cleared");
+        }
+      })
+      .catch((err: unknown) =>
+        logger.error({ err }, "cli sign-in clean-up failed"),
+      );
+  const first = setTimeout(run, 60_000);
+  first.unref();
+  const interval = setInterval(run, CLEANUP_EVERY_MS);
+  interval.unref();
+  return () => {
+    clearTimeout(first);
+    clearInterval(interval);
+  };
 };

@@ -211,6 +211,9 @@ describe.skipIf(!PROOF_URL)("onecli login hand-off (real PostgreSQL)", () => {
     confirmedAt = new Date();
     await db.cliAuthSession.deleteMany({});
     await db.auditLog.deleteMany({ where: { userId: USER } });
+    await db.auditLog.deleteMany({
+      where: { systemActor: "cli-login-cleanup", organizationId: ORG },
+    });
     await db.onboardingSurvey.deleteMany({ where: { workspaceId: WS } });
     await db.managingKey.deleteMany({ where: { userId: USER } });
     await db.identity.deleteMany({
@@ -823,8 +826,153 @@ describe.skipIf(!PROOF_URL)("onecli login hand-off (real PostgreSQL)", () => {
       await db.cliAuthSession.findUniqueOrThrow({ where: { code: late } }),
     ).toMatchObject({ status: "expired", keyCiphertext: null });
     expect(await poll(late)).toEqual({ status: "expired" });
+    // Nobody may ever pick its key up: the key is revoked too.
+    expect(await liveKeyOf(late)).toBe(false);
+    expect(await cleanupRows()).toHaveLength(1);
     // The control: the same sign-in inside the wait is handed out.
     expect((await poll(inTime)).status).toBe("ok");
+  });
+
+  /** Whether the device key a sign-in's confirm made is still live. */
+  const liveKeyOf = async (code: string) => {
+    const { deviceKeyId } = await db.cliAuthSession.findUniqueOrThrow({
+      where: { code },
+    });
+    const key = await db.identityAuthKey.findUniqueOrThrow({
+      where: { id: deviceKeyId ?? "" },
+    });
+    return key.revokedAt === null;
+  };
+
+  /** The audit rows the clean-up wrote in ORG. */
+  const cleanupRows = () =>
+    db.auditLog.findMany({
+      where: { systemActor: "cli-login-cleanup", organizationId: ORG },
+    });
+
+  const cleanup = async (at: Date = new Date()) => {
+    const { runCliSignInCleanup } =
+      await import("../services/cli-auth-service.js");
+    return runCliSignInCleanup(at);
+  };
+
+  describe("the clean-up of sign-ins nobody picked up", () => {
+    const MINUTE_MS = 60_000;
+
+    it("revokes the key of a sign-in past its wait, with an audit row, and keeps the device", async () => {
+      const late = await openSession();
+      const inTime = await openSession();
+      expect(await confirmStatus(late)).toBe(200);
+      expect(await confirmStatus(inTime)).toBe(200);
+      await endCode(late, 6 * MINUTE_MS);
+      await endCode(inTime, 4 * MINUTE_MS);
+
+      expect(await cleanup()).toEqual({ abandoned: 1, deleted: 0 });
+
+      expect(
+        await db.cliAuthSession.findUniqueOrThrow({ where: { code: late } }),
+      ).toMatchObject({ status: "expired", keyCiphertext: null });
+      expect(await liveKeyOf(late)).toBe(false);
+      const [row, ...more] = await cleanupRows();
+      expect(more).toEqual([]);
+      const { deviceKeyId } = await db.cliAuthSession.findUniqueOrThrow({
+        where: { code: late },
+      });
+      expect(row).toMatchObject({
+        actorKind: "system",
+        action: "delete",
+        resource: "device-key",
+        userId: null,
+        metadata: { deviceKeyId, reason: "not_picked_up" },
+      });
+      expect(JSON.stringify(row?.metadata)).not.toContain("oc_device_");
+      // The device stays: only its key goes.
+      expect(await deviceNames()).toHaveLength(2);
+      expect(await poll(late)).toEqual({ status: "expired" });
+      // The sign-in inside its wait is left whole.
+      expect(await liveKeyOf(inTime)).toBe(true);
+      expect((await poll(inTime)).status).toBe("ok");
+    });
+
+    it("leaves a key a poll picked up alone", async () => {
+      const code = await openSession();
+      expect(await confirmStatus(code)).toBe(200);
+      const got = await poll(code);
+      expect(got.status).toBe("ok");
+      await endCode(code, 6 * MINUTE_MS);
+
+      expect(await cleanup()).toEqual({ abandoned: 0, deleted: 0 });
+      expect((await identityCall(got.device_key)).status).toBe(200);
+      expect(await cleanupRows()).toEqual([]);
+    });
+
+    it("a poll and the clean-up at the same instant: the key is either handed out or revoked, never both", async () => {
+      for (let round = 0; round < 5; round += 1) {
+        const code = await openSession();
+        expect(await confirmStatus(code)).toBe(200);
+        // The poll is inside its wait, the clean-up runs as if after it.
+        const [got] = await Promise.all([
+          poll(code),
+          cleanup(new Date(Date.now() + 11 * MINUTE_MS)),
+        ]);
+        const live = await liveKeyOf(code);
+        if (got.status === "ok") {
+          expect(live).toBe(true);
+          expect((await identityCall(got.device_key)).status).toBe(200);
+        } else {
+          expect(got).toEqual({ status: "expired" });
+          expect(live).toBe(false);
+        }
+      }
+    });
+
+    it("a key a later sign-in already replaced is cleared without a second revoke or row", async () => {
+      const code = await openSession();
+      expect(await confirmStatus(code)).toBe(200);
+      const { deviceKeyId } = await db.cliAuthSession.findUniqueOrThrow({
+        where: { code },
+      });
+      const revokedAt = new Date(Date.now() - MINUTE_MS);
+      await db.identityAuthKey.update({
+        where: { id: deviceKeyId ?? "" },
+        data: { revokedAt },
+      });
+      await endCode(code, 6 * MINUTE_MS);
+
+      expect(await cleanup()).toEqual({ abandoned: 1, deleted: 0 });
+      expect(
+        await db.identityAuthKey.findUniqueOrThrow({
+          where: { id: deviceKeyId ?? "" },
+        }),
+      ).toMatchObject({ revokedAt });
+      expect(await cleanupRows()).toEqual([]);
+    });
+
+    it("deletes a sign-in an hour after its code's end, its key revoked first when nobody picked it up", async () => {
+      const pending = await openSession();
+      const confirmed = await openSession();
+      const recent = await openSession();
+      expect(await confirmStatus(confirmed)).toBe(200);
+      await endCode(pending, 61 * MINUTE_MS);
+      await endCode(confirmed, 61 * MINUTE_MS);
+      const { deviceKeyId } = await db.cliAuthSession.findUniqueOrThrow({
+        where: { code: confirmed },
+      });
+
+      expect(await cleanup()).toEqual({ abandoned: 1, deleted: 2 });
+      expect(
+        (await db.cliAuthSession.findMany({ select: { code: true } })).map(
+          (row) => row.code,
+        ),
+      ).toEqual([recent]);
+      expect(
+        (
+          await db.identityAuthKey.findUniqueOrThrow({
+            where: { id: deviceKeyId ?? "" },
+          })
+        ).revokedAt,
+      ).not.toBeNull();
+    });
   });
 
   it("two sign-ins of one person confirmed at once each make their own device, numbered", async () => {

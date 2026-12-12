@@ -90,8 +90,12 @@ const FAMILY_OWNER = {
   device: "device",
 } as const satisfies Record<string, IdentityOwner["kind"]>;
 
-/** A device key's rights, as stored. `approve` is never one of them. */
-const deviceRights = (stored: readonly string[]): KeyPermission[] =>
+/**
+ * A device key's rights, as stored. `approve` is never one of them. The
+ * database refuses any other word too (a CHECK), so this keeps that rule in
+ * the code as well, and gives the stored words their type.
+ */
+export const deviceRights = (stored: readonly string[]): KeyPermission[] =>
   stored.filter(
     (p): p is KeyPermission => isKeyPermission(p) && p !== "approve",
   );

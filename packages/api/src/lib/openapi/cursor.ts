@@ -58,6 +58,16 @@ export interface PageScope {
   filters?: Record<string, string | undefined>;
 }
 
+/**
+ * A scope with no key outside {@link PageScope}. A key beside `filters`
+ * would not be signed into the cursor, so a cursor made for one vault or
+ * identity would page another: what narrows a list goes in `filters`, and
+ * anything else fails to compile.
+ */
+export type ExactPageScope<S extends PageScope> = S & {
+  [K in Exclude<keyof S, keyof PageScope>]: never;
+};
+
 /** Where a page starts: strictly after this row. */
 export interface PagePosition {
   createdAt: Date;
@@ -90,8 +100,8 @@ const canonicalFilters = (
 const sign = (body: string): Buffer =>
   createHmac("sha256", cursorKey()).update(body).digest();
 
-export const encodeCursor = (
-  scope: PageScope,
+export const encodeCursor = <S extends PageScope>(
+  scope: ExactPageScope<S>,
   position: PagePosition,
 ): string => {
   const payload: Payload = {
@@ -114,7 +124,10 @@ const badCursor = () =>
  * `bad_request` on `/v2`) when the signature, the list, the organization or
  * the filters do not match.
  */
-export const decodeCursor = (raw: string, scope: PageScope): PagePosition => {
+export const decodeCursor = <S extends PageScope>(
+  raw: string,
+  scope: ExactPageScope<S>,
+): PagePosition => {
   const [body, sig, extra] = raw.split(".");
   if (!body || !sig || extra !== undefined) throw badCursor();
   const expected = sign(body);
@@ -208,10 +221,13 @@ export interface PageArgs<D extends PageDirection = "desc"> {
  * cursor made for the other direction is refused (400) and never walks the
  * wrong way.
  */
-export function pageArgs(query: PageQuery, scope: PageScope): PageArgs;
-export function pageArgs<D extends PageDirection>(
+export function pageArgs<S extends PageScope>(
   query: PageQuery,
-  scope: PageScope,
+  scope: ExactPageScope<S>,
+): PageArgs;
+export function pageArgs<S extends PageScope, D extends PageDirection>(
+  query: PageQuery,
+  scope: ExactPageScope<S>,
   direction: D,
 ): PageArgs<D>;
 export function pageArgs(
@@ -236,10 +252,10 @@ export function pageArgs(
 }
 
 /** Turns the `take: limit + 1` rows into `{ data, nextCursor }`. */
-export const toPage = <T extends PagePosition>(
+export const toPage = <T extends PagePosition, S extends PageScope>(
   rows: T[],
   query: PageQuery,
-  scope: PageScope,
+  scope: ExactPageScope<S>,
 ): { data: T[]; nextCursor: string | null } => {
   const data = rows.slice(0, query.limit);
   const last = data[data.length - 1];
