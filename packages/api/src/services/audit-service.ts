@@ -273,6 +273,10 @@ const actorColumns = (
  *     identity names no vault but its own. A row with no scope is refused.
  *   - the system: the organization exists, and the vault named sits in it.
  *
+ * A row that names a vault and no organization stores the vault's
+ * organization, the one the check above proved, so every row of a vault
+ * can be read through `(organization_id, created_at)`.
+ *
  * It is one fixed statement, with no SQL built in pieces, so a suite that
  * mocks the database needs only `$executeRaw`.
  *
@@ -295,7 +299,11 @@ const insertOwnedAuditRow = async (
       (id, vault_id, organization_id, user_id, user_email, action,
        resource, status, source, metadata, actor_kind, system_actor,
        identity_id, created_at)
-    SELECT ${randomUUID()}, ${workspaceId}, ${organizationId}, ${actor.userId},
+    SELECT ${randomUUID()}, ${workspaceId},
+           COALESCE(${organizationId}::text,
+                    (SELECT w.organization_id FROM vaults w
+                     WHERE w.id = ${workspaceId})),
+           ${actor.userId},
            ${actor.userEmail}, ${row.action}, ${row.resource},
            ${row.status}, ${source}, ${metadata}::jsonb, ${actor.actorKind},
            ${actor.systemActor}, ${actor.identityId}, now()

@@ -61,22 +61,30 @@ export interface MigrationReplay<Tx extends ReplayTx> {
    * never `public`.
    */
   onOldShape: (work: (tx: Tx) => Promise<void>) => Promise<void>;
-  /** Runs the file that ships, statement by statement. */
-  migrate: (tx: Tx) => Promise<void>;
+  /**
+   * Runs the files that ship, statement by statement: all of them, or the
+   * first `files` of them.
+   */
+  migrate: (tx: Tx, files?: number) => Promise<void>;
 }
 
 /**
- * @param migration the migration's folder name
+ * @param migration the migration's folder name, or the folder names of
+ *   migrations that ship together, oldest first
  * @param schema a schema name no other suite uses
  */
 export const migrationReplay = <Tx extends ReplayTx>(
   db: ReplayDb<Tx>,
   proofUrl: string,
-  migration: string,
+  migration: string | readonly string[],
   schema: string,
 ): MigrationReplay<Tx> => {
-  const shipped = migrationStatements(
-    readFileSync(join(MIGRATIONS, migration, "migration.sql"), "utf8"),
+  const names = typeof migration === "string" ? [migration] : migration;
+  const first = names[0] ?? "";
+  const shipped = names.map((name) =>
+    migrationStatements(
+      readFileSync(join(MIGRATIONS, name, "migration.sql"), "utf8"),
+    ),
   );
   /** The copy of the earlier migrations: its folder, kept to remove it. */
   let folder = "";
@@ -86,7 +94,7 @@ export const migrationReplay = <Tx extends ReplayTx>(
       folder = mkdtempSync(join(tmpdir(), "onecli-migration-proof-"));
       mkdirSync(join(folder, "migrations"));
       for (const name of readdirSync(MIGRATIONS)) {
-        if (name === "migration_lock.toml" || name < migration) {
+        if (name === "migration_lock.toml" || name < first) {
           cpSync(join(MIGRATIONS, name), join(folder, "migrations", name), {
             recursive: true,
           });
@@ -134,8 +142,10 @@ export const migrationReplay = <Tx extends ReplayTx>(
       }
     },
 
-    migrate: async (tx) => {
-      for (const statement of shipped) await tx.$executeRawUnsafe(statement);
+    migrate: async (tx, files = shipped.length) => {
+      for (const statement of shipped.slice(0, files).flat()) {
+        await tx.$executeRawUnsafe(statement);
+      }
     },
   };
 };

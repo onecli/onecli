@@ -10,6 +10,7 @@ import type { ManagingKeyPrincipal } from "../../services/managing-key-service";
 import { authenticateAgentSession } from "../../services/agent-session-auth";
 import { checkIdentityKey } from "../../services/auth-key-check";
 import type { CheckedIdentityKey } from "../../services/auth-key-check";
+import type { AuthKeyRefusal } from "../../providers/types";
 import { recordAuthKeyUse } from "../../services/identity-auth";
 import type { IdentityPrincipal } from "../../services/identity-auth";
 import { hasActiveMembership, resolveUserEmail } from "./resolve";
@@ -32,7 +33,8 @@ import { hasActiveMembership, resolveUserEmail } from "./resolve";
  *   route that is not for an identity. Strict mode answers 403. A device's
  *   key (`oc_device_`) that checks out is its person's `AuthContext`.
  * - `AuthKeyTriesBlocked`: an auth key or a device key from an address that
- *   failed too often. The key was not looked up. Answered 429 in every mode.
+ *   failed too often, or has too many tries in flight (`why`). The key was
+ *   not looked up. Answered 429 in every mode.
  * - `null` — the request carried no `oc_` bearer at all (no header, another
  *   scheme, or a non-OneCLI token) — nothing here to authenticate.
  *
@@ -51,6 +53,7 @@ export type ApiKeyAuthResult =
 /** An auth key was sent from an address that must wait before it tries. */
 export interface AuthKeyTriesBlocked {
   authKeyRetryAfterSeconds: number;
+  why: AuthKeyRefusal;
 }
 
 export const isAuthKeyTriesBlocked = (
@@ -229,7 +232,10 @@ export const authenticateApiKey = async (
     // does not is a bad key like any other, and counts as a failed try.
     const checked = await checkIdentity();
     if (checked?.is === "blocked") {
-      return { authKeyRetryAfterSeconds: checked.retryAfterSeconds };
+      return {
+        authKeyRetryAfterSeconds: checked.retryAfterSeconds,
+        why: checked.why,
+      };
     }
     return checked ? "auth-key" : "invalid-key";
   }
@@ -240,7 +246,10 @@ export const authenticateApiKey = async (
     // nowhere: it can only be signed out.
     const checked = await checkIdentity();
     if (checked?.is === "blocked") {
-      return { authKeyRetryAfterSeconds: checked.retryAfterSeconds };
+      return {
+        authKeyRetryAfterSeconds: checked.retryAfterSeconds,
+        why: checked.why,
+      };
     }
     if (checked?.is !== "works" || checked.principal.kind !== "device") {
       return "invalid-key";

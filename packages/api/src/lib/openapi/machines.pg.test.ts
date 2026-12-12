@@ -512,6 +512,26 @@ describe.skipIf(!PROOF_URL)("machine routes (real PostgreSQL)", () => {
       expect(next.json.nextCursor).toBeNull();
     });
 
+    it("refuses a vault's cursor on another vault's list", async () => {
+      for (const name of ["a", "b", "c"]) await makeIdentity(name);
+      for (const name of ["d", "e", "f"]) await makeIdentity(name, VAULT_2);
+      const first = await call(
+        as(OWNER),
+        "GET",
+        `/vaults/${VAULT}/machines?limit=2`,
+      );
+      const cursor = encodeURIComponent(String(first.json.nextCursor));
+      const elsewhere = await call(
+        as(OWNER),
+        "GET",
+        `/vaults/${VAULT_2}/machines?limit=2&cursor=${cursor}`,
+      );
+      expect([elsewhere.status, elsewhere.json.error]).toMatchObject([
+        400,
+        { code: "bad_request" },
+      ]);
+    });
+
     it("answers 404 for an identity the caller cannot reach, as for one that does not exist", async () => {
       const mine = await makeIdentity();
       const onVault2 = await makeIdentity("two", VAULT_2);
@@ -873,6 +893,28 @@ describe.skipIf(!PROOF_URL)("machine routes (real PostgreSQL)", () => {
       );
       // A revoked key's name is free.
       await makeAuthKey(id, "revoked");
+    });
+
+    it("refuses one machine's cursor on another machine's keys", async () => {
+      const id = await makeIdentity("one");
+      const other = await makeIdentity("two");
+      for (const name of ["a", "b", "c"]) await makeAuthKey(id, name);
+      for (const name of ["d", "e", "f"]) await makeAuthKey(other, name);
+      const first = await call(
+        as(OWNER),
+        "GET",
+        `/machines/${id}/auth-keys?limit=2`,
+      );
+      const cursor = encodeURIComponent(String(first.json.nextCursor));
+      const elsewhere = await call(
+        as(OWNER),
+        "GET",
+        `/machines/${other}/auth-keys?limit=2&cursor=${cursor}`,
+      );
+      expect([elsewhere.status, elsewhere.json.error]).toMatchObject([
+        400,
+        { code: "bad_request" },
+      ]);
     });
 
     it("revoke stops the key at once and leaves its sessions, unless asked to end them", async () => {

@@ -6,6 +6,7 @@ import { errorBodySchema } from "./errors";
 import { createV2Router, v2AuthDenial, v2Route } from "./route";
 import { IDENTITY_PAUSED_MESSAGE } from "../../services/identity-auth";
 import { initAuthKeyFailureLimit } from "../../providers/auth-key-failure-limit";
+import type { AuthKeyRefusal } from "../../providers/types";
 import { initSession } from "../../providers/session";
 import { initSessionEnforcer } from "../../providers/session-enforcer";
 import { ensureEditionDefaults } from "../../edition-defaults";
@@ -53,6 +54,8 @@ const authKeyToken = (id: string) =>
 const LIVE_AUTH_KEY = authKeyToken("a");
 const PAUSED_AUTH_KEY = authKeyToken("b");
 const DEAD_AUTH_KEY = authKeyToken("c");
+// Its lookup throws, as when the database is down.
+const BROKEN_LOOKUP_AUTH_KEY = authKeyToken("d");
 const IDENTITY = {
   kind: "machine",
   vaultId: "vault-1",
@@ -66,12 +69,14 @@ const IDENTITY = {
 const recordAuthKeyUse = vi.hoisted(() => vi.fn());
 vi.mock("../../services/identity-auth", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../services/identity-auth")>()),
-  identityKeyStanding: async (token: string) =>
-    token === LIVE_AUTH_KEY
+  identityKeyStanding: async (token: string) => {
+    if (token === BROKEN_LOOKUP_AUTH_KEY) throw new Error("database down");
+    return token === LIVE_AUTH_KEY
       ? { is: "works", principal: IDENTITY }
       : token === PAUSED_AUTH_KEY
         ? { is: "paused" }
-        : null,
+        : null;
+  },
   // The database stand-in has no key tables. Who is counted as used is the
   // question here, the write itself is held by identity-auth.pg.test.ts.
   recordAuthKeyUse,
@@ -321,16 +326,36 @@ describe("/v2 and an identity's auth key", () => {
   });
 
   describe("where the build counts failed tries", () => {
-    const limiter = (blocked: boolean) => {
+    const limiter = (blocked: boolean, why: AuthKeyRefusal = "failures") => {
       const failed: string[] = [];
+      const givenBack: string[] = [];
       initAuthKeyFailureLimit({
-        blockedFor: async () => (blocked ? 60 : null),
-        failed: async (address) => {
-          failed.push(address);
-        },
+        reserve: async (address) =>
+          blocked
+            ? {
+                is: "refused",
+                retryAfterSeconds: why === "busy" ? 1 : 60,
+                why,
+              }
+            : {
+                is: "reserved",
+                settle: async (outcome) => {
+                  (outcome.failed ? failed : givenBack).push(address);
+                },
+              },
       });
-      return { failed };
+      return { failed, givenBack };
     };
+
+    it("gives back the try of a good key, and of a lookup that broke", async () => {
+      const { failed, givenBack } = limiter(false);
+      expect((await call("/identity-only", LIVE_AUTH_KEY)).status).toBe(200);
+      expect(
+        (await call("/identity-only", BROKEN_LOOKUP_AUTH_KEY)).status,
+      ).toBe(500);
+      expect(failed).toEqual([]);
+      expect(givenBack).toHaveLength(2);
+    });
 
     it("counts a try that failed, and not one that worked or was paused", async () => {
       const { failed } = limiter(false);
@@ -371,6 +396,24 @@ describe("/v2 and an identity's auth key", () => {
         }
         // A refused try is not one more failure: the wait does not grow
         // while a client keeps asking.
+        expect(failed).toEqual([]);
+      },
+    );
+
+    it.each(["/person", "/person-or-identity", "/identity-only"])(
+      "tells an address refused only for its tries in flight so on %s, not that it failed",
+      async (path) => {
+        const { failed } = limiter(true, "busy");
+        for (const token of [LIVE_AUTH_KEY, DEAD_AUTH_KEY]) {
+          const res = await call(path, token);
+          expect(res.status).toBe(429);
+          expect(res.headers.get("retry-after")).toBe("1");
+          const body = await readError(res);
+          expect(body.error.code).toBe("rate_limited");
+          expect(body.error.message).toBe(
+            "Too many sign-in tries at once from this address. Retry shortly.",
+          );
+        }
         expect(failed).toEqual([]);
       },
     );

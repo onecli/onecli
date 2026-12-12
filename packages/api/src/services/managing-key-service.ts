@@ -21,14 +21,6 @@ export type KeyCreatedVia = "dashboard" | "api" | "migrated";
 /** How the row of an old plain key, kept hashed, is marked. */
 export const MOVED_KEY_CREATED_VIA = "migrated" satisfies KeyCreatedVia;
 
-/**
- * How a key `onecli login` made was marked, before a sign-in made a device
- * key instead. The migration revoked every such key. One a server of the
- * release before made while the migration ran is refused here all the
- * same: no read lists it and no call takes it.
- */
-const RETIRED_CREATED_VIA = "cli_login";
-
 /** What every read returns. Never the token or its hash. */
 export const managingKeySelect = {
   id: true,
@@ -124,7 +116,6 @@ const liveWhere = (organizationId: string, userId: string) => ({
   organizationId,
   userId,
   revokedAt: null,
-  createdVia: { not: RETIRED_CREATED_VIA },
 });
 
 /** One of the caller's live keys, or a 404. */
@@ -258,7 +249,6 @@ export const authenticateManagingKey = async (
   if (!match) return null;
   if (row.revokedAt) return null;
   if (row.expiresAt && row.expiresAt.getTime() <= now.getTime()) return null;
-  if (row.createdVia === RETIRED_CREATED_VIA) return null;
   // A moved old key must keep its old shape, and a new key its new one.
   if (
     (parsed.kind === "legacy") !==

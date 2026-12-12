@@ -164,8 +164,10 @@ describe.skipIf(!PROOF_URL)("GET /v2/audit (real PostgreSQL)", () => {
     db.auditLog.create({
       data: {
         id: `${P}${id}`,
-        userId,
-        userEmail: `${userId}@example.com`,
+        // A system row names no person (a CHECK).
+        ...(extra.actorKind === "system"
+          ? {}
+          : { userId, userEmail: `${userId}@example.com` }),
         action: extra.action ?? "create",
         resource: extra.resource ?? "agent-session",
         status: "success",

@@ -450,7 +450,7 @@ export const registerMachineRoutes = (app: OpenAPIHono<ApiEnv>) => {
     const scope = {
       list: "vault-machines",
       organizationId: auth.organizationId,
-      vaultId: id,
+      filters: { vault: id },
     };
     const rows = await listVaultMachines(auth, id, pageArgs(query, scope));
     const page = toPage(rows, query, scope);
@@ -564,7 +564,7 @@ export const registerMachineRoutes = (app: OpenAPIHono<ApiEnv>) => {
     const scope = {
       list: "auth-keys",
       organizationId: auth.organizationId,
-      identityId: machine.id,
+      filters: { identity: machine.id },
     };
     const rows = await listAuthKeys(machine, pageArgs(query, scope));
     const page = toPage(rows, query, scope);
