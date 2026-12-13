@@ -356,8 +356,10 @@ test("only 3.2 and later (and latest) refuse a database the vault move skipped",
  * A `docker` and a `curl` on PATH that act out an install's database.
  * `docker` logs each call (with the ONECLI_VERSION it ran under) to
  * calls.log and answers the database's questions from the fixture: `tables`
- * is the to_regclass row (migrations|vaults|profiles), `applied`
- * whether the 3.2 migration ran, `unmoved` the vaults with no profile.
+ * is the to_regclass row (migrations|vaults|profiles), `anyTable` whether
+ * the schema holds any table (asked only with no migrations table),
+ * `applied` whether the 3.2 migration ran, `unmoved` the vaults with no
+ * profile.
  * Once the vault move has run, `after` (a moved database by default)
  * answers instead.
  */
@@ -368,6 +370,7 @@ const stubDatabase = (fixture) => {
   const after = fixture.after ?? { tables: "t|t|t", unmoved: 0 };
   const answers = (f) => `case "$sql" in
       *to_regclass*) echo "${f.tables}" ;;
+      *pg_tables*) echo "sql:any-table" >> "${log}"; echo "${f.anyTable ?? "f"}" ;;
       *_prisma_migrations*) echo "${f.applied ?? 0}" ;;
       *access_profile_vaults*) echo "sql:unmoved" >> "${log}"; echo "${f.unmoved ?? 0}" ;;
       *'"vaults"'*) echo "sql:vaults" >> "${log}"; echo "${f.unmoved ?? 0}" ;;
@@ -417,7 +420,7 @@ test("a database past the 3.2 migration, moved, or empty skips the vault move", 
   for (const fixture of [
     { tables: "t|t|t", applied: 1 },
     { tables: "t|t|t", applied: 0, unmoved: 0 },
-    { tables: "f|f|f" },
+    { tables: "f|f|f", anyTable: "f" },
   ]) {
     const db = stubDatabase(fixture);
     const r = run(["--upgrade-database"], { PATH: db.PATH });
@@ -485,6 +488,26 @@ test("a 3.0 database whose vaults never moved takes the step too", () => {
   }
 });
 
+test("a database from before the migration history takes the step too", () => {
+  // Early 1.x: tables, but no _prisma_migrations. 3.2 and later would
+  // baseline it (P3005) and then refuse its unmoved vaults.
+  const db = stubDatabase({ tables: "f|f|f", anyTable: "t" });
+  const r = run(["--upgrade-database"], {
+    PATH: db.PATH,
+    ONECLI_VERSION: "3.3.1",
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /Moving it to vaults with 3\.1\.0 first/);
+  assert.match(r.stdout, /Vaults moved\./);
+  const calls = db.calls();
+  const moveAt = calls.findIndex((c) => c.includes("vault-move.mjs"));
+  const askedAt = calls.indexOf("sql:any-table");
+  assert.ok(askedAt >= 0 && askedAt < moveAt, "asked before the move");
+  assert.equal(stepCalls(calls).length, 4);
+  rmSync(r.home, { recursive: true, force: true });
+  rmSync(db.bin, { recursive: true, force: true });
+});
+
 test("a move that refuses stops the upgrade at 3.1.0, saying how to run it", () => {
   const db = stubDatabase({ tables: "t|f|f", move: 1 });
   const r = run(["--upgrade-database"], { PATH: db.PATH });
@@ -527,6 +550,7 @@ test("3.1.0 failing to start stops the upgrade before any move", () => {
 test("a database that cannot be read stops the upgrade instead of guessing", () => {
   for (const fixture of [
     { tables: "ERROR" },
+    { tables: "f|f|f", anyTable: "ERROR" },
     { tables: "t|t|t", applied: "ERROR" },
     { tables: "t|t|t", unmoved: "ERROR" },
   ]) {

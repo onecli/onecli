@@ -11,11 +11,7 @@ import {
   PROVIDER_TOKEN_PATHS,
   readExternalAuthId,
 } from "./better-auth-contract";
-import {
-  BETTER_AUTH_SECRET,
-  GOOGLE_CLIENT_ID,
-  GOOGLE_CLIENT_SECRET,
-} from "./env";
+import { GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET } from "./env";
 import { logger } from "./logger";
 import { configuredApiUrl, configuredAppUrl } from "./app-origin";
 import {
@@ -26,7 +22,7 @@ import {
   resolveOriginsFromEnv,
 } from "./public-origins";
 import { resolveCookieDomain } from "./cookie-domain";
-import { assertOneSessionSecret } from "./session-secret";
+import { assertOneSessionSecret, sessionSecret } from "./session-secret";
 import { CALLER_ADDRESS_HEADERS } from "./auth-peer-address";
 import { assertOnePersonFree, assertUpgradeWindowClear } from "./registration";
 import { sendPasswordResetEmail } from "../services/password-reset-email";
@@ -417,7 +413,9 @@ export const getOnpremAuth = (): OnpremAuth => {
     }
 
     cached = createOnpremAuth({
-      secret: BETTER_AUTH_SECRET,
+      // The rule the gateway checks cookies with: BETTER_AUTH_SECRET, or
+      // AUTH_SECRET. Neither set is refused by createOnpremAuth, by name.
+      secret: sessionSecret() ?? "",
       baseURL: apiOrigin(),
       trustedOrigins: trustedOrigins(),
       cookieDomain: cookie.kind === "shared" ? cookie.domain : undefined,

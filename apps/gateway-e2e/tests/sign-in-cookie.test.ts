@@ -163,6 +163,33 @@ describe("self-hosted session cookies at the gateway", () => {
     expect(res.status).toBe(401);
   });
 
+  scenario(
+    "takes the secret from AUTH_SECRET when BETTER_AUTH_SECRET is blank, as the API does",
+    async (cx) => {
+      await cx.seed({ withApiKey: true });
+
+      // An install configured with AUTH_SECRET alone can still list
+      // BETTER_AUTH_SECRET empty (an env file's `BETTER_AUTH_SECRET=` line).
+      // The API signs with AUTH_SECRET then (`sessionSecret`), and the
+      // gateway must check with the same value. Before, it took the empty
+      // BETTER_AUTH_SECRET, found no secret, and admitted nobody.
+      const gw = await cx.startGateway({
+        expectedEdition: "Onprem",
+        env: {
+          SHARED_STORE_URL: "",
+          BETTER_AUTH_SECRET: "",
+          AUTH_SECRET: SECRET,
+        },
+      });
+
+      const cookie = await signInSeededUser(cx);
+      const res = await fetch(`${gw.origin}/me`, { headers: { cookie } });
+
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe(cx.ids.user);
+    },
+  );
+
   scenario("an unconfigured install admits nobody", async (cx) => {
     await cx.seed({ withApiKey: true });
 
