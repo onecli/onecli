@@ -1,0 +1,137 @@
+{
+  "_comment": "Which browser origins a deployment trusts for credentialed CORS. The API (trusted-origins-vectors.test.ts, through trustedBrowserOrigin) and the gateway (context/src/origins.rs) both assert every case, so the two rules cannot drift apart. env lists the settings a case sets; every other origin setting is unset. Origins are written as a browser sends them. The gateway's answer must be exactly the trusted list.",
+  "cases": [
+    {
+      "name": "nothing configured: the default dashboard and its loopback twin",
+      "env": {},
+      "trusted": ["http://localhost:10254", "http://127.0.0.1:10254"],
+      "refused": [
+        "http://localhost:10255",
+        "http://localhost:9999",
+        "https://localhost:10254",
+        "http://evil.127.0.0.1.nip.io:10254",
+        "http://127.0.0.1:10254.evil.example",
+        "https://evil.example",
+        "null"
+      ]
+    },
+    {
+      "name": "ONECLI_APP_PORT moves the default dashboard",
+      "env": { "ONECLI_APP_PORT": "8080" },
+      "trusted": ["http://localhost:8080", "http://127.0.0.1:8080"],
+      "refused": ["http://localhost:10254", "http://127.0.0.1:10254"]
+    },
+    {
+      "name": "a public URL is trusted alone",
+      "env": { "ONECLI_EXTERNAL_URL": "https://onecli.acme.example" },
+      "trusted": ["https://onecli.acme.example"],
+      "refused": [
+        "https://blog.acme.example",
+        "https://onecli.acme.example:8443",
+        "http://onecli.acme.example",
+        "https://onecli.acme.example.evil.example",
+        "https://evil-onecli.acme.example",
+        "http://localhost:10254"
+      ]
+    },
+    {
+      "name": "the public URL's scheme and trailing slash are normalized",
+      "env": { "ONECLI_EXTERNAL_URL": "HTTPS://onecli.acme.example/" },
+      "trusted": ["https://onecli.acme.example"],
+      "refused": ["http://onecli.acme.example"]
+    },
+    {
+      "name": "the APP_URL alias",
+      "env": { "APP_URL": "http://192.0.2.10:10254" },
+      "trusted": ["http://192.0.2.10:10254"],
+      "refused": ["http://localhost:10254", "http://192.0.2.10:10256"]
+    },
+    {
+      "name": "the NEXT_PUBLIC_APP_URL alias",
+      "env": { "NEXT_PUBLIC_APP_URL": "http://192.0.2.10:10254/" },
+      "trusted": ["http://192.0.2.10:10254"],
+      "refused": ["http://localhost:10254"]
+    },
+    {
+      "name": "the public URL wins over a disagreeing alias",
+      "env": {
+        "ONECLI_EXTERNAL_URL": "https://onecli.acme.example",
+        "APP_URL": "https://old.acme.example"
+      },
+      "trusted": ["https://onecli.acme.example"],
+      "refused": ["https://old.acme.example"]
+    },
+    {
+      "name": "an API on another host joins",
+      "env": {
+        "ONECLI_EXTERNAL_URL": "https://app.acme.example",
+        "API_URL": "https://api.acme.example/"
+      },
+      "trusted": ["https://app.acme.example", "https://api.acme.example"],
+      "refused": ["https://gw.acme.example", "https://acme.example"]
+    },
+    {
+      "name": "NEXT_PUBLIC_API_URL stands in for API_URL",
+      "env": {
+        "ONECLI_EXTERNAL_URL": "https://app.acme.example",
+        "NEXT_PUBLIC_API_URL": "https://api.acme.example"
+      },
+      "trusted": ["https://app.acme.example", "https://api.acme.example"],
+      "refused": ["https://gw.acme.example"]
+    },
+    {
+      "name": "an API on the dashboard's host adds nothing",
+      "env": {
+        "ONECLI_EXTERNAL_URL": "http://192.0.2.10:10254",
+        "API_URL": "http://192.0.2.10:10256"
+      },
+      "trusted": ["http://192.0.2.10:10254"],
+      "refused": ["http://192.0.2.10:10256"]
+    },
+    {
+      "name": "a loopback API brings its twin",
+      "env": {
+        "ONECLI_EXTERNAL_URL": "http://192.0.2.10:10254",
+        "API_URL": "http://localhost:10256"
+      },
+      "trusted": [
+        "http://192.0.2.10:10254",
+        "http://localhost:10256",
+        "http://127.0.0.1:10256"
+      ],
+      "refused": ["http://localhost:10254"]
+    },
+    {
+      "name": "ONECLI_TRUSTED_ORIGINS extras, with what is not an origin ignored",
+      "env": {
+        "ONECLI_EXTERNAL_URL": "https://onecli.acme.example",
+        "ONECLI_TRUSTED_ORIGINS": " http://onecli.lan:10254 , HTTPS://alt.acme.example/,https://bad.acme.example/path,*,javascript:alert(1),,https://user@cred.acme.example,http://localhost:3000"
+      },
+      "trusted": [
+        "https://onecli.acme.example",
+        "http://onecli.lan:10254",
+        "https://alt.acme.example",
+        "http://localhost:3000"
+      ],
+      "refused": [
+        "https://bad.acme.example",
+        "https://cred.acme.example",
+        "http://127.0.0.1:3000",
+        "https://evil.example",
+        "*"
+      ]
+    },
+    {
+      "name": "an alias that is not an origin trusts nothing",
+      "env": { "APP_URL": "*" },
+      "trusted": [],
+      "refused": ["*", "null", "http://localhost:10254"]
+    },
+    {
+      "name": "an alias with a path is kept as written and matches no browser",
+      "env": { "APP_URL": "https://onecli.acme.example/app" },
+      "trusted": [],
+      "refused": ["https://onecli.acme.example"]
+    }
+  ]
+}

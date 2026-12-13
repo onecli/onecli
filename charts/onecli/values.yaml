@@ -20,8 +20,8 @@ externalUrl: ""
 # nothing serves on Kubernetes, so the dashboard cannot sign in through it.
 allowInsecureExternalUrl: false
 
-# -- Extra browser origins the sign-in layer should trust (comma-separated),
-# for an install reachable at more than one address.
+# -- Extra browser origins the sign-in layer and the gateway should trust
+# (comma-separated), for an install reachable at more than one address.
 trustedOrigins: ""
 
 # -- Reverse proxies whose X-Forwarded-For the api believes (comma-separated

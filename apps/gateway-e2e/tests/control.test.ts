@@ -146,17 +146,13 @@ describe("control-plane routes", () => {
   });
 
   /**
-   * The credentialed-CORS boundary, against the real binary.
-   *
-   * The control plane authenticates browsers with the same session cookie the
-   * API issues, and runs with `allow_credentials(true)`. It used to reflect
-   * whatever `Origin` arrived, which made every page the operator visited an
-   * authenticated caller of the approvals API (read pending requests, submit
-   * decisions), vault pairing, and cache invalidation.
-   *
-   * `SameSite=lax` does not cover it: SameSite is SITE-scoped while CORS is
-   * ORIGIN-scoped, so a sibling subdomain — the first case below — is
-   * same-site and its fetch carries the cookie. The allow-list is the fence.
+   * The credentialed-CORS boundary, against the real binary (cases from
+   * onecli/onecli#473). A self-hosted browser calls these routes with its
+   * session cookie, so an origin that gets `Access-Control-Allow-Origin` can
+   * read pending approvals and decide them. `SameSite=Lax` does not cover
+   * it: it is site-scoped, so another port of the same host, or a sibling
+   * subdomain, sends the cookie. Only the origins the API trusts get the
+   * header (`trusted-origins-vectors.json` holds the rule itself).
    */
   scenario(
     "refuses CORS for origins this deployment does not serve",
@@ -166,16 +162,14 @@ describe("control-plane routes", () => {
 
       const untrusted = [
         // Same-site with the dashboard host, so the session cookie would ride
-        // along. This is the case the reflection actually exposed.
+        // along: the case an echoed origin actually exposed.
         "http://evil.127.0.0.1.nip.io:10254",
-        "https://evil.example",
-        // Allow-list bypass shapes.
-        "http://127.0.0.1:10254.evil.example",
         "http://127.0.0.1:9999",
-        // Scheme downgrade of the dashboard origin.
+        "https://evil.example",
+        "http://127.0.0.1:10254.evil.example",
+        // The dashboard origin over another scheme.
         "https://127.0.0.1:10254",
       ];
-
       for (const origin of untrusted) {
         for (const method of ["OPTIONS", "GET"] as const) {
           const res = await fetch(`${gw.origin}/v1/approvals/pending`, {
@@ -187,60 +181,69 @@ describe("control-plane routes", () => {
                 : {}),
             },
           });
-          const allow = res.headers.get("access-control-allow-origin");
-          // No header at all — never a wildcard, never the origin echoed back.
           expect(
-            allow,
-            `${method} from ${origin} must get no allow-origin header`,
+            res.headers.get("access-control-allow-origin"),
+            `${method} from ${origin}`,
           ).toBeNull();
         }
       }
     },
   );
 
-  /**
-   * The other half of the same boundary: an install reachable at a second
-   * address stays usable by listing it, the same `ONECLI_TRUSTED_ORIGINS` line
-   * that already unblocks its sign-in on the API side (docs/self-hosting.md).
-   */
   scenario(
-    "honours ONECLI_TRUSTED_ORIGINS for a second address",
+    "answers the origins listed in ONECLI_TRUSTED_ORIGINS",
     async (cx) => {
       await cx.seed({ withApiKey: true });
       const extra = "http://onecli.lan:10254";
       const gw = await cx.startGateway({
         env: { ONECLI_TRUSTED_ORIGINS: extra },
       });
+      const preflight = (origin: string) =>
+        fetch(`${gw.origin}/v1/approvals/pending`, {
+          method: "OPTIONS",
+          headers: { origin, "access-control-request-method": "GET" },
+        });
 
-      const allowed = await fetch(`${gw.origin}/v1/approvals/pending`, {
-        method: "OPTIONS",
-        headers: { origin: extra, "access-control-request-method": "GET" },
-      });
-      expect(allowed.headers.get("access-control-allow-origin")).toBe(extra);
-
-      // The configured dashboard origin keeps working beside the extra.
-      const dashboard = await fetch(`${gw.origin}/v1/approvals/pending`, {
-        method: "OPTIONS",
-        headers: {
-          origin: "http://127.0.0.1:10254",
-          "access-control-request-method": "GET",
-        },
-      });
-      expect(dashboard.headers.get("access-control-allow-origin")).toBe(
-        "http://127.0.0.1:10254",
-      );
-
-      // Listing one extra must not open the door to anything else.
-      const refused = await fetch(`${gw.origin}/v1/approvals/pending`, {
-        method: "OPTIONS",
-        headers: {
-          origin: "https://evil.example",
-          "access-control-request-method": "GET",
-        },
-      });
-      expect(refused.headers.get("access-control-allow-origin")).toBeNull();
+      expect(
+        (await preflight(extra)).headers.get("access-control-allow-origin"),
+      ).toBe(extra);
+      // The dashboard keeps working beside the extra.
+      expect(
+        (await preflight("http://localhost:10254")).headers.get(
+          "access-control-allow-origin",
+        ),
+      ).toBe("http://localhost:10254");
+      // One extra opens nothing else.
+      expect(
+        (await preflight("https://evil.example")).headers.get(
+          "access-control-allow-origin",
+        ),
+      ).toBeNull();
     },
   );
+
+  /**
+   * CORS only tells a browser whether a page may read the answer. The gateway
+   * still serves the call, so a caller that is not a browser (the CLI, the
+   * SDKs) gets the same answer with or without an origin.
+   */
+  scenario("serves a call from any origin, without the header", async (cx) => {
+    await cx.seed({ withApiKey: true });
+    const gw = await cx.startGateway();
+    const me = (headers: Record<string, string>) =>
+      fetch(`${gw.origin}/me`, {
+        headers: { authorization: `Bearer ${cx.ids.apiKey}`, ...headers },
+      });
+
+    for (const res of [
+      await me({}),
+      await me({ origin: "https://evil.example" }),
+    ]) {
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe(cx.ids.user);
+      expect(res.headers.get("access-control-allow-origin")).toBeNull();
+    }
+  });
 
   scenario("keeps the legacy X-Project-Id scope header working", async (cx) => {
     await cx.seed({ withOrgApiKey: true });
