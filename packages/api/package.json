@@ -33,7 +33,7 @@
     "@1password/sdk": "^0.4.0",
     "@hono/zod-openapi": "1.6.3",
     "@onecli/db": "workspace:*",
-    "better-auth": "1.6.26",
+    "better-auth": "1.7.30",
     "hono": "^4.13.23",
     "nanoid": "^5.1.16",
     "pino": "^10.3.1",

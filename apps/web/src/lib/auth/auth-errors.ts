@@ -61,7 +61,7 @@ const MESSAGES = new Map<string, string>([
   // absorb (linking requires the existing account's email to be verified;
   // stock self-hosts send no verification mail). The password still works.
   // Only ever reaches us lowercase, via the social-refusal `?error=`
-  // redirect — better-auth 1.6.26 has no uppercase API-body twin.
+  // redirect: better-auth 1.7.30 has no uppercase API-body twin.
   [
     "account_not_linked",
     "This email already has a password account. Sign in with your password instead.",

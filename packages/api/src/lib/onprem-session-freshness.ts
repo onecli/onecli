@@ -6,6 +6,7 @@ import type {
 } from "../providers/session-freshness";
 import { getOnpremAuth } from "./better-auth";
 import { logger } from "./logger";
+import { logSessionReadFailure } from "./onprem-session-provider";
 
 /**
  * The self-hosted "confirm it's you". The session row is better-auth's
@@ -70,7 +71,8 @@ const currentSession = async (request: Request): Promise<SessionLookup> => {
       headers: request.headers,
     });
     return found ? { id: found.session.id, userId: found.user.id } : null;
-  } catch {
+  } catch (err) {
+    logSessionReadFailure(err);
     return null;
   }
 };
