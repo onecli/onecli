@@ -4,7 +4,7 @@ import { createApiApp } from "@onecli/api";
 import { buildCapability } from "@onecli/api/lib/build-capabilities";
 import {
   apiOrigin,
-  appOrigin,
+  browserAppOrigin,
   trustedBrowserOrigin,
 } from "@onecli/api/lib/public-origins";
 import { forwardToApi } from "@onecli/api/lib/request-log";
@@ -27,7 +27,9 @@ import { requestLogger } from "./middleware/request-logger";
 import { peerAddressOf } from "./peer-address";
 import { peerAddressMiddleware } from "@onecli/api/lib/auth-peer-address";
 
-const appUrl = appOrigin();
+// The dashboard origin in the spelling a browser sends, as the trusted set
+// and the gateway's pin hold it.
+const appUrl = browserAppOrigin();
 
 /** The docs index an agent reads first. */
 const DOCS_INDEX = "https://onecli.sh/docs/llms.txt";

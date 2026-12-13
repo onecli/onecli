@@ -1063,6 +1063,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "url",
 ]
 
 [[package]]

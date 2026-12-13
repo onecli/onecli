@@ -132,6 +132,77 @@
       "env": { "APP_URL": "https://onecli.acme.example/app" },
       "trusted": [],
       "refused": ["https://onecli.acme.example"]
+    },
+    {
+      "name": "the public URL is matched as a browser spells it: lowercase host, no default port",
+      "env": { "ONECLI_EXTERNAL_URL": "HTTPS://OneCLI.Acme.example:443/" },
+      "trusted": ["https://onecli.acme.example"],
+      "refused": [
+        "http://onecli.acme.example",
+        "https://onecli.acme.example:8443"
+      ]
+    },
+    {
+      "name": "an uppercase localhost brings its twin",
+      "env": { "ONECLI_EXTERNAL_URL": "http://LOCALHOST:10254" },
+      "trusted": ["http://localhost:10254", "http://127.0.0.1:10254"],
+      "refused": ["http://localhost:10255", "https://localhost:10254"]
+    },
+    {
+      "name": "a short IPv4 alias is matched as the browser's dotted quad, with its twin",
+      "env": { "APP_URL": "http://127.1:10254" },
+      "trusted": ["http://127.0.0.1:10254", "http://localhost:10254"],
+      "refused": ["http://127.1:10254", "http://127.0.0.1:10255"]
+    },
+    {
+      "name": "extras are matched as a browser spells them",
+      "env": {
+        "ONECLI_TRUSTED_ORIGINS": "HTTP://Extra.Acme.example:80,https://[0:0:0:0:0:0:0:1]:10254,http://[::FFFF:127.0.0.1]:8080,http://onecli.lan:8080"
+      },
+      "trusted": [
+        "http://localhost:10254",
+        "http://127.0.0.1:10254",
+        "http://extra.acme.example",
+        "https://[::1]:10254",
+        "http://[::ffff:7f00:1]:8080",
+        "http://onecli.lan:8080"
+      ],
+      "refused": [
+        "http://extra.acme.example:8080",
+        "http://[::1]:10254",
+        "http://onecli.lan"
+      ]
+    },
+    {
+      "name": "an API on another host joins as a browser spells it",
+      "env": {
+        "ONECLI_EXTERNAL_URL": "https://app.acme.example",
+        "API_URL": "HTTPS://API.Acme.example:443/"
+      },
+      "trusted": ["https://app.acme.example", "https://api.acme.example"],
+      "refused": ["http://api.acme.example"]
+    },
+    {
+      "name": "an API on the dashboard's host, spelled differently, adds nothing",
+      "env": {
+        "ONECLI_EXTERNAL_URL": "https://onecli.acme.example",
+        "API_URL": "https://ONECLI.acme.example:8443"
+      },
+      "trusted": ["https://onecli.acme.example"],
+      "refused": ["https://onecli.acme.example:8443"]
+    },
+    {
+      "name": "values the URL standard refuses are kept as written",
+      "env": {
+        "ONECLI_TRUSTED_ORIGINS": "http://foo.123:10254,http://onecli.acme.example:99999"
+      },
+      "trusted": [
+        "http://localhost:10254",
+        "http://127.0.0.1:10254",
+        "http://foo.123:10254",
+        "http://onecli.acme.example:99999"
+      ],
+      "refused": ["http://foo.123", "http://onecli.acme.example"]
     }
   ]
 }

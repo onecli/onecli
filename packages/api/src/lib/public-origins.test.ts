@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   OriginConfigError,
+  browserAppOrigin,
   buildTrustedOrigins,
   configuredApiUrl,
   configuredAppUrl,
@@ -696,6 +697,17 @@ describe("trustedBrowserOrigin", () => {
       trustedBrowserOrigin("https://onecli.acme.com:8443"),
     ).toBeUndefined();
     expect(trustedBrowserOrigin("http://onecli.acme.com")).toBeUndefined();
+  });
+
+  // The pinned allow-list holds this, so it must be the trusted set's spelling.
+  it("browserAppOrigin is the dashboard origin as a browser sends it", () => {
+    clearAll();
+    process.env.ONECLI_EXTERNAL_URL = "HTTPS://OneCLI.Acme.com:443/";
+    expect(browserAppOrigin()).toBe("https://onecli.acme.com");
+    expect(trustedBrowserOrigin(browserAppOrigin())).toBe(browserAppOrigin());
+    clearAll();
+    process.env.APP_URL = "https://onecli.acme.com/app";
+    expect(browserAppOrigin()).toBe("https://onecli.acme.com/app");
   });
 
   // Env is read per call, never frozen at module load: the api-server builds

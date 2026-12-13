@@ -473,6 +473,10 @@ const originHost = (origin: string) => parseOrigin(origin)?.[2];
  * else (a legacy alias with a path, a port `URL` rejects) stays as written, so
  * no origin that wasn't configured can join the set, the opaque "null" least
  * of all. Advertised URLs keep the operator's spelling; only matching changes.
+ *
+ * The gateway's `browser_origin` (`apps/gateway/crates/context/src/origins.rs`)
+ * spells them the same way, by the same URL standard, so a dashboard the API
+ * trusts is one the gateway answers (`trusted-origins-vectors.json`).
  */
 const browserOrigin = (origin: string): string => {
   const normalized = normalizeOrigin(origin);
@@ -619,6 +623,13 @@ export const resolveOriginsFromEnv = (): ResolvedPublicOrigins =>
 
 /** The dashboard origin — where a browser opens OneCLI. */
 export const appOrigin = (): string => resolveOriginsFromEnv().app;
+
+/**
+ * The dashboard origin as a browser sends it in `Origin`: the spelling the
+ * trusted set holds, for an allow-list pinned to the dashboard alone. Links
+ * keep {@link appOrigin}'s spelling.
+ */
+export const browserAppOrigin = (): string => browserOrigin(appOrigin());
 
 /** The api-server origin — OAuth redirect base, CLI api-host, /v1 calls. */
 export const apiOrigin = (): string => resolveOriginsFromEnv().api;
