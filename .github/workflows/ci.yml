@@ -150,6 +150,8 @@ jobs:
               - 'packages/api/src/testing/gateway-enforce-seed.ts'
               # The corpus and TS evaluator are shared with two Rust tests.
               - 'packages/api/src/services/policy-translation/**'
+              # The gateway's origin test runs these cases, as the API's does.
+              - 'packages/api/src/lib/trusted-origins-vectors.json'
               - '.github/workflows/ci.yml'
 
       - name: Free runner disk

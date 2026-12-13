@@ -145,6 +145,106 @@ describe("control-plane routes", () => {
     );
   });
 
+  /**
+   * The credentialed-CORS boundary, against the real binary (cases from
+   * onecli/onecli#473). A self-hosted browser calls these routes with its
+   * session cookie, so an origin that gets `Access-Control-Allow-Origin` can
+   * read pending approvals and decide them. `SameSite=Lax` does not cover
+   * it: it is site-scoped, so another port of the same host, or a sibling
+   * subdomain, sends the cookie. Only the origins the API trusts get the
+   * header (`trusted-origins-vectors.json` holds the rule itself).
+   */
+  scenario(
+    "refuses CORS for origins this deployment does not serve",
+    async (cx) => {
+      await cx.seed({ withApiKey: true });
+      const gw = await cx.startGateway();
+
+      const untrusted = [
+        // Same-site with the dashboard host, so the session cookie would ride
+        // along: the case an echoed origin actually exposed.
+        "http://evil.127.0.0.1.nip.io:10254",
+        "http://127.0.0.1:9999",
+        "https://evil.example",
+        "http://127.0.0.1:10254.evil.example",
+        // The dashboard origin over another scheme.
+        "https://127.0.0.1:10254",
+      ];
+      for (const origin of untrusted) {
+        for (const method of ["OPTIONS", "GET"] as const) {
+          const res = await fetch(`${gw.origin}/v1/approvals/pending`, {
+            method,
+            headers: {
+              origin,
+              ...(method === "OPTIONS"
+                ? { "access-control-request-method": "GET" }
+                : {}),
+            },
+          });
+          expect(
+            res.headers.get("access-control-allow-origin"),
+            `${method} from ${origin}`,
+          ).toBeNull();
+        }
+      }
+    },
+  );
+
+  scenario(
+    "answers the origins listed in ONECLI_TRUSTED_ORIGINS",
+    async (cx) => {
+      await cx.seed({ withApiKey: true });
+      const extra = "http://onecli.lan:10254";
+      const gw = await cx.startGateway({
+        env: { ONECLI_TRUSTED_ORIGINS: extra },
+      });
+      const preflight = (origin: string) =>
+        fetch(`${gw.origin}/v1/approvals/pending`, {
+          method: "OPTIONS",
+          headers: { origin, "access-control-request-method": "GET" },
+        });
+
+      expect(
+        (await preflight(extra)).headers.get("access-control-allow-origin"),
+      ).toBe(extra);
+      // The dashboard keeps working beside the extra.
+      expect(
+        (await preflight("http://localhost:10254")).headers.get(
+          "access-control-allow-origin",
+        ),
+      ).toBe("http://localhost:10254");
+      // One extra opens nothing else.
+      expect(
+        (await preflight("https://evil.example")).headers.get(
+          "access-control-allow-origin",
+        ),
+      ).toBeNull();
+    },
+  );
+
+  /**
+   * CORS only tells a browser whether a page may read the answer. The gateway
+   * still serves the call, so a caller that is not a browser (the CLI, the
+   * SDKs) gets the same answer with or without an origin.
+   */
+  scenario("serves a call from any origin, without the header", async (cx) => {
+    await cx.seed({ withApiKey: true });
+    const gw = await cx.startGateway();
+    const me = (headers: Record<string, string>) =>
+      fetch(`${gw.origin}/me`, {
+        headers: { authorization: `Bearer ${cx.ids.apiKey}`, ...headers },
+      });
+
+    for (const res of [
+      await me({}),
+      await me({ origin: "https://evil.example" }),
+    ]) {
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe(cx.ids.user);
+      expect(res.headers.get("access-control-allow-origin")).toBeNull();
+    }
+  });
+
   scenario("keeps the legacy X-Project-Id scope header working", async (cx) => {
     await cx.seed({ withOrgApiKey: true });
     const gw = await cx.startGateway();
