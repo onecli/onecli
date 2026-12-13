@@ -7,8 +7,10 @@
 //! database nothing. A good credential does not reset the count: a caller
 //! that holds one good token cannot use it to hide guesses.
 //!
-//! What counts is a guess: no credential, a credential of another family, a
-//! session token whose id or secret is wrong. The right token of a session
+//! A forward proxy client can wait for the 407 challenge before sending
+//! Proxy-Authorization. That first request is not a guess. A supplied but
+//! malformed header, a credential of another family or a session token with
+//! a wrong id or secret still counts. The right token of a session
 //! that has stopped does not count ([`Refusal::Stopped`]). Sessions are
 //! short, and an agent that calls on after its own ended is the ordinary
 //! case, not an attack.
@@ -140,6 +142,17 @@ impl Throttle {
         let until = self.entries.get(&ip)?.blocked_until?;
         let left = until.checked_duration_since(now).filter(|d| !d.is_zero())?;
         Some(left.as_secs().max(1))
+    }
+
+    /// No usable session token on a forward proxy request. Keep the missing
+    /// metric for every challenge, but charge the address only if the client
+    /// actually sent a Proxy-Authorization header.
+    pub fn missing_proxy_token(&self, ip: IpAddr, headers: &hyper::HeaderMap, now: Instant) {
+        if headers.contains_key(hyper::header::PROXY_AUTHORIZATION) {
+            self.refused(ip, Refusal::Missing, now);
+        } else {
+            self.count(Refusal::Missing);
+        }
     }
 
     /// Count one refusal from `ip`. Logs the kind and the address, and

@@ -53,6 +53,48 @@ const withoutDate = (reply: string): string =>
 
 describe("the bad-credential throttle", () => {
   scenario(
+    "a 407 challenge is not a guess, but a malformed credential is",
+    async (cx) => {
+      const upstream = await cx.upstream();
+      await cx.seed();
+      const gw = await cx.startGateway({ env: REQUIRED });
+      const url = upstream.url("/v1/models");
+      const host = new URL(url).host;
+      const client = "198.51.100.7";
+      const challenge = async (method: string, auth = "") => {
+        const { reply } = await rawExchange(
+          gw.port,
+          Buffer.concat([
+            proxyHeaderV4(client, 40_100),
+            Buffer.from(
+              `${method} HTTP/1.1\r\nHost: ${host}\r\n${auth}Connection: close\r\n\r\n`,
+            ),
+          ]),
+        );
+        expect(statusOf(reply)).toBe(407);
+        expect(headerOf(reply, "proxy-authenticate")).toMatch(/^Basic /);
+      };
+
+      // An explicitly empty header counts. An absent one does not.
+      for (let i = 0; i < 18; i++) {
+        expect(statusOf(await from(gw.port, client, url, "tok_bad"))).toBe(407);
+      }
+      await challenge(`CONNECT ${host}`, "Proxy-Authorization:\r\n");
+      await challenge(`CONNECT ${host}`);
+      await challenge(`GET ${url}`);
+      expect(upstream.requests()).toHaveLength(0);
+      const valid = () => from(gw.port, client, url, cx.ids.sessionToken);
+      expect(statusOf(await valid())).toBe(200);
+      expect(gw.logs().split('"kind":"missing"').length - 1).toBe(3);
+
+      // A success doesn't reset the count. The bad header is guess twenty.
+      await challenge(`GET ${url}`, "Proxy-Authorization: Basic !\r\n");
+      expect(statusOf(await valid())).toBe(429);
+      expect(upstream.requests()).toHaveLength(1);
+    },
+  );
+
+  scenario(
     "21 bad tokens from one address: 20 times 407, then 429; another address is not blocked",
     async (cx) => {
       const upstream = await cx.upstream();
