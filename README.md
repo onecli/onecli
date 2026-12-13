@@ -16,7 +16,7 @@
 
 ### <img alt="" src="assets/icons/logo.svg" width="24" height="29" align="absmiddle"> OneCLI
 
-**OneCLI is an open-source vault for the keys your AI agents use.**
+**[OneCLI](https://onecli.sh) is an open-source vault for the keys your AI agents use.**
 
 Put your API keys, LLM keys and connected apps in a vault as services, then start an agent session for the ones an agent needs. The agent keeps calling GitHub, Stripe or OpenAI exactly as it does today, and the OneCLI gateway attaches the right key on the way out. The agent never gets the key itself, so there's nothing for it to print, log or leak.
 
