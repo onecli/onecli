@@ -85,12 +85,15 @@ describe("the bad-credential throttle", () => {
       expect(upstream.requests()).toHaveLength(0);
       const valid = () => from(gw.port, client, url, cx.ids.sessionToken);
       expect(statusOf(await valid())).toBe(200);
-      expect(gw.logs().split('"kind":"missing"').length - 1).toBe(3);
 
       // A success doesn't reset the count. The bad header is guess twenty.
       await challenge(`GET ${url}`, "Proxy-Authorization: Basic !\r\n");
       expect(statusOf(await valid())).toBe(429);
       expect(upstream.requests()).toHaveLength(1);
+
+      // Drain the log pipe before counting the two challenges and two bad headers.
+      expect((await gw.terminate()).code).toBe(0);
+      expect(gw.logs().split('"kind":"missing"').length - 1).toBe(4);
     },
   );
 
