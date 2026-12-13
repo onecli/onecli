@@ -206,7 +206,8 @@ database_query() {
 # when it cannot be read. The check is the 3.2 migration's own guard: every
 # vault has an access profile in its organization. A database from before
 # 3.0 has no vaults table yet (its vaults were projects, then workspaces),
-# and none of them moved, so it always takes the step.
+# and none of them moved, so it always takes the step. That includes one
+# from before the migration history (early 1.x).
 database_needs_vault_move() {
   _tables=$(printf '%s\n' "SELECT to_regclass('public._prisma_migrations') IS NOT NULL, to_regclass('public.vaults') IS NOT NULL, to_regclass('public.access_profile_vaults') IS NOT NULL;" | database_query) || return 2
   case "$_tables" in
@@ -216,8 +217,17 @@ database_needs_vault_move() {
   _has_migrations=$(echo "$_tables" | cut -d'|' -f1)
   _has_vaults=$(echo "$_tables" | cut -d'|' -f2)
   _has_profiles=$(echo "$_tables" | cut -d'|' -f3)
-  # No migrations table: a database nothing has installed into yet.
-  [ "$_has_migrations" = t ] || return 1
+  # No migrations table: empty, or from before the migration history. A
+  # table in the schema means the latter: Prisma refuses it as not empty
+  # (P3005), and docker/migrate.sh baselines it.
+  if [ "$_has_migrations" != t ]; then
+    _any_table=$(printf '%s\n' "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_tables WHERE schemaname = 'public');" | database_query) || return 2
+    case "$_any_table" in
+      t) return 0 ;;
+      f) return 1 ;;
+      *) return 2 ;;
+    esac
+  fi
   _applied=$(printf '%s\n' "SELECT count(*) FROM \"_prisma_migrations\" WHERE \"migration_name\" = '$SERVICES_MIGRATION' AND \"finished_at\" IS NOT NULL AND \"rolled_back_at\" IS NULL;" | database_query) || return 2
   case "$_applied" in
     0) ;;
