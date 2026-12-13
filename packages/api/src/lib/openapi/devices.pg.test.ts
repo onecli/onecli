@@ -197,10 +197,6 @@ describe.skipIf(!PROOF_URL)("devices (real PostgreSQL)", () => {
         },
       },
       {
-        sessionFreshness: {
-          lastConfirmedAt: async () => new Date(Date.now() - 1_000),
-          confirm: async () => "unsupported",
-        },
         hooks: { accessCheck: membershipAccessCheck },
       },
     );

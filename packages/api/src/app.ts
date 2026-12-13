@@ -60,8 +60,6 @@ import { alwaysAllowRoutes } from "./routes/always-allow";
 import { orgSecretRoutes } from "./routes/org-secrets";
 import { orgConnectionRoutes } from "./routes/org-connections";
 import { orgAppRoutes, orgAppRoutesLegacy } from "./routes/org-apps";
-import { initSessionFreshness } from "./providers/session-freshness";
-import type { SessionFreshness } from "./providers/session-freshness";
 
 /**
  * Host-level overrides of the edition defaults. Every provider seam resolves
@@ -86,11 +84,6 @@ export interface CreateApiAppOptions {
    * onprem: group rules need the build's access check). */
   ruleActionGate?: RuleActionGate;
   sessionHooks?: Partial<SessionHooks>;
-  /**
-   * Where "confirm it's you" is read and recorded for this host's sign-in.
-   * No value: nothing counts as recent, so keys cannot be made.
-   */
-  sessionFreshness?: SessionFreshness;
   version?: string;
   /**
    * What this build adds to the shared API, routes included (`hooks.routes`,
@@ -111,9 +104,6 @@ export const createApiApp = (
   if (options?.policyValidator) initPolicyValidator(options.policyValidator);
   if (options?.ruleActionGate) initRuleActionGate(options.ruleActionGate);
   if (options?.sessionHooks) initSessionHooks(options.sessionHooks);
-  if (options?.sessionFreshness) {
-    initSessionFreshness(options.sessionFreshness);
-  }
 
   // One router, two surfaces (`API_SURFACE_PREFIXES`). `/v1` is the clone
   // below, unchanged. `/v2` is mounted on the root and shares the router, so

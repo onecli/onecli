@@ -1465,19 +1465,6 @@
         ],
         "type": "object"
       },
-      "ConfirmIdentity": {
-        "properties": {
-          "password": {
-            "maxLength": 1024,
-            "minLength": 1,
-            "type": "string"
-          }
-        },
-        "required": [
-          "password"
-        ],
-        "type": "object"
-      },
       "Counts": {
         "properties": {
           "serviceVaults": {
@@ -7832,7 +7819,7 @@
         }
       },
       "post": {
-        "description": "Makes a managing key and returns it once. Needs a signed-in session that confirmed it's you in the last 10 minutes (403 with reauthentication_required otherwise). A key can never make a key.",
+        "description": "Makes a managing key and returns it once. Needs a signed-in session: a key can never make a key (403 session_required).",
         "parameters": [
           {
             "description": "Not accepted on this call: its answer shows a secret once and is never stored. Sending it is 400 bad_request.",
@@ -12575,111 +12562,6 @@
             "personSession"
           ],
           "keyPermission": "manage",
-          "role": "member"
-        }
-      }
-    },
-    "/v2/session/confirmation": {
-      "post": {
-        "description": "Checks your password again. For 10 minutes after, this session may make a key. Where the sign-in has no password here, sign in again instead.",
-        "parameters": [
-          {
-            "description": "Not accepted on this call: its answer is never stored. Sending it is 400 bad_request.",
-            "in": "header",
-            "name": "Idempotency-Key",
-            "required": false,
-            "schema": {
-              "maxLength": 255,
-              "minLength": 1,
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ConfirmIdentity"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "204": {
-            "description": "Confirmed."
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Bad request."
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Not signed in."
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Not allowed."
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Validation failed."
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Too many wrong passwords. Wait and try again."
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Unexpected error."
-          }
-        },
-        "security": [
-          {
-            "userBearer": []
-          }
-        ],
-        "summary": "Confirm it's you",
-        "x-onecli-access": {
-          "credentials": [
-            "personSession"
-          ],
           "role": "member"
         }
       }

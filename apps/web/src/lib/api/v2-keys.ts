@@ -43,10 +43,3 @@ export const revoke = (
   v2Delete(
     `/keys/${encodeURIComponent(id)}${revokeAuthKeys ? "?revokeAuthKeys=true" : ""}`,
   );
-
-/**
- * "Confirm it's you": checks the person's password again, so for 10
- * minutes this session may make a key.
- */
-export const confirm = (password: string): Promise<void> =>
-  v2Post<void>("/session/confirmation", { password });

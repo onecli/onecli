@@ -132,10 +132,6 @@ describe.skipIf(!PROOF_URL)("/v2/vaults/{id}/logo (real PostgreSQL)", () => {
         },
       },
       {
-        sessionFreshness: {
-          lastConfirmedAt: async () => new Date(Date.now() - 1_000),
-          confirm: async () => "unsupported",
-        },
         hooks: {
           accessCheck: {
             roleOf,

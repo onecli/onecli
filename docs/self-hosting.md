@@ -86,6 +86,21 @@ curl -fsSL https://onecli.sh/install | sh
 git pull && pnpm install && pnpm run setup --upgrade
 ```
 
+### From a release before 3.2
+
+OneCLI 3.2 needs every vault moved to the 3.0 model, and its database
+upgrade refuses one that was not, changing nothing. The one-liner checks
+first. When the database is from 1.x, 2.x, or a 3.0 or 3.1 install whose
+vault move never ran, it runs OneCLI 3.1.0 and its vault move, then goes on
+to the version you asked for. When the move refuses an organization, it
+prints why and stops with the database at 3.1.0, which still runs
+(`ONECLI_VERSION=3.1.0`). The same run gives the gateway its certificate
+files, which the pre-2.0 image wrote as another user.
+
+The checkout's `pnpm run setup --upgrade` does not take this step yet. Run
+such an install at 3.1.0 first, then the move, from `docker/`:
+`docker compose exec api node apps/api-server/dist/vault-move.mjs --apply`.
+
 ### The database password
 
 The bundled PostgreSQL is reachable only on the compose network: no host

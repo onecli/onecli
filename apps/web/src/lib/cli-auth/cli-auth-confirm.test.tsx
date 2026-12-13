@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const me = vi.hoisted(() => ({
@@ -11,16 +11,8 @@ const options = vi.hoisted(() => ({
   useOnly: false,
   deviceName: null as string | null,
 }));
-const auth = vi.hoisted(() => ({
-  signOut: vi.fn(async () => {}),
-  signInWithPassword: undefined as (() => Promise<void>) | undefined,
-}));
-vi.mock("@/providers/auth-provider", () => ({ useAuth: () => auth }));
-// What the server said to "Sign in this device", and to a typed password.
-const refusal = vi.hoisted(() => ({
-  confirm: null as Error | null,
-  identity: null as Error | null,
-}));
+// What the server said to "Sign in this device".
+const refusal = vi.hoisted(() => ({ confirm: null as Error | null }));
 // The approval went through, and the first-run vault the server named for
 // a brand-new account (none for everyone else).
 const approved = vi.hoisted(() => ({
@@ -43,10 +35,6 @@ const mutate = vi.hoisted(() =>
 );
 const nav = vi.hoisted(() => ({ replace: vi.fn() }));
 vi.mock("next/navigation", () => ({ useRouter: () => nav }));
-vi.mock("./api", () => {
-  class ReauthenticationRequiredError extends Error {}
-  return { ReauthenticationRequiredError };
-});
 vi.mock("./hooks", () => ({
   useCliConnectOptions: () => ({
     data: options.isError
@@ -71,40 +59,17 @@ vi.mock("./hooks", () => ({
     isPending: false,
     error: refusal.confirm,
   }),
-  useConfirmIdentity: () => ({
-    mutate: (_input: unknown, on: { onError?: (error: Error) => void }) => {
-      if (refusal.identity) on.onError?.(refusal.identity);
-    },
-    isPending: false,
-    isError: refusal.identity !== null,
-    error: refusal.identity,
-  }),
 }));
 
 const { CliAuthConfirm } = await import("./cli-auth-confirm");
-const { ReauthenticationRequiredError } = await import("./api");
-const { V2ApiError } = await import("@/lib/api/v2-client");
 const CODE = "4ab3b525909d0f626d0ddc0c8d254c41";
-
-/** The `/v2/session/confirmation` refusal, as the `/v2` client throws it. */
-const confirmRefused = (issue: string) =>
-  new V2ApiError({
-    status: 403,
-    code: "forbidden",
-    message: "Refused.",
-    details: [{ field: "", issue, message: "Refused." }],
-    requestId: null,
-  });
 
 beforeEach(() => {
   me.data = { user: { email: "dana@acme.test" } };
   options.isError = false;
   options.useOnly = false;
   options.deviceName = null;
-  auth.signOut.mockClear();
-  auth.signInWithPassword = undefined;
   refusal.confirm = null;
-  refusal.identity = null;
   approved.done = false;
   approved.firstRunVaultId = null;
   mutate.mockReset();
@@ -246,107 +211,17 @@ describe("the terminal approval page", () => {
     });
   });
 
-  describe("when the server wants a sign-in from the last 10 minutes", () => {
-    beforeEach(() => {
-      refusal.confirm = new ReauthenticationRequiredError("Confirm it's you");
-    });
-
-    it("gives a person with no password one button and no password box", () => {
-      render(<CliAuthConfirm code={CODE} />);
-      expect(document.querySelector('input[type="password"]')).toBeNull();
-      expect(
-        screen.getByRole("button", { name: "Sign in again to confirm" }),
-      ).toBeEnabled();
-      // The refusal is the next step here, not an error to read.
-      expect(screen.queryByText("Confirm it's you")).toBeNull();
-    });
-
-    it("parks this same link, then signs out so the next sign-in is new", async () => {
-      auth.signOut.mockImplementation(async () => {
-        // Parked before the sign-out leaves the page.
-        expect(localStorage.getItem("postAuthCallbackUrl")).toBe(
-          `/auth/cli?code=${CODE}`,
-        );
-      });
-      render(<CliAuthConfirm code={CODE} />);
-      fireEvent.click(
-        screen.getByRole("button", { name: "Sign in again to confirm" }),
-      );
-      await waitFor(() => expect(auth.signOut).toHaveBeenCalledTimes(1));
-      expect(localStorage.getItem("postAuthCallbackUrl")).toBe(
-        `/auth/cli?code=${CODE}`,
-      );
-      // Busy until the sign-out navigates away: no second click.
-      expect(
-        screen.getByRole("button", { name: /Signing out/ }),
-      ).toBeDisabled();
-    });
-
-    it("says so and lets the person retry when the sign-out fails", async () => {
-      auth.signOut.mockRejectedValueOnce(new Error("offline"));
-      render(<CliAuthConfirm code={CODE} />);
-      fireEvent.click(
-        screen.getByRole("button", { name: "Sign in again to confirm" }),
-      );
-      expect(await screen.findByRole("alert")).toHaveTextContent(
-        "Could not sign you out. Try again.",
-      );
-      expect(
-        screen.getByRole("button", { name: "Sign in again to confirm" }),
-      ).toBeEnabled();
-    });
-
-    it("keeps the password box where the sign-in has passwords", () => {
-      auth.signInWithPassword = async () => {};
-      render(<CliAuthConfirm code={CODE} />);
-      expect(screen.getByLabelText("Confirm it's you")).toHaveAttribute(
-        "type",
-        "password",
-      );
-      expect(
-        screen.queryByRole("button", { name: "Sign in again to confirm" }),
-      ).toBeNull();
-    });
-
-    it("moves to the button when this person turns out to have no password", () => {
-      auth.signInWithPassword = async () => {};
-      refusal.identity = confirmRefused("reauthentication_required");
-      render(<CliAuthConfirm code={CODE} />);
-      fireEvent.change(screen.getByLabelText("Confirm it's you"), {
-        target: { value: "hunter2" },
-      });
-      fireEvent.click(
-        screen.getByRole("button", { name: "Confirm and connect" }),
-      );
-      expect(document.querySelector('input[type="password"]')).toBeNull();
-      expect(
-        screen.getByRole("button", { name: "Sign in again to confirm" }),
-      ).toBeEnabled();
-    });
-
-    it("keeps the box and says so when the password is wrong", () => {
-      auth.signInWithPassword = async () => {};
-      refusal.identity = confirmRefused("wrong_password");
-      render(<CliAuthConfirm code={CODE} />);
-      expect(screen.getByRole("alert")).toHaveTextContent(
-        "That password is not right.",
-      );
-      expect(screen.getByLabelText("Confirm it's you")).toHaveAttribute(
-        "type",
-        "password",
-      );
-    });
-
-    it("lets a person who knows they have no password skip the box", () => {
-      auth.signInWithPassword = async () => {};
-      render(<CliAuthConfirm code={CODE} />);
-      fireEvent.click(
-        screen.getByRole("button", { name: "Sign in again instead" }),
-      );
-      expect(document.querySelector('input[type="password"]')).toBeNull();
-      expect(
-        screen.getByRole("button", { name: "Sign in again to confirm" }),
-      ).toBeEnabled();
-    });
+  // A signed-in person is never sent to sign in again or asked for their
+  // password: whatever the server refuses is said, and the button stays.
+  it("says a refusal in the server's words and keeps the button, with no sign-in step", () => {
+    refusal.confirm = new Error("This code has expired.");
+    render(<CliAuthConfirm code={CODE} />);
+    expect(screen.getByText("This code has expired.")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Sign in this device" }),
+    ).toBeEnabled();
+    expect(document.querySelector('input[type="password"]')).toBeNull();
+    expect(screen.queryByRole("button", { name: /sign in again/i })).toBeNull();
+    expect(screen.queryByText(/confirm it's you/i)).toBeNull();
   });
 });

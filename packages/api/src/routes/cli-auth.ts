@@ -19,7 +19,6 @@ import { isForeignOrigin } from "../lib/better-auth";
 import { ServiceError } from "../services/errors";
 import { withLegacyProjectLists } from "../lib/legacy-project-compat";
 import { logger } from "../lib/logger";
-import { requireRecentSignIn } from "../lib/recent-sign-in";
 import {
   canHashCredentials,
   CREDENTIAL_PEPPER_MISSING_MESSAGE,
@@ -147,9 +146,8 @@ export const cliAuthRoutes = () => {
 
   // POST /confirm: sign the person's device in, in the chosen organization
   // (X-Organization-Id): keep or make the device, replace its key with one
-  // new device key, and hand that to the terminal on its first poll. Needs
-  // a session that confirmed it's them in the last 10 minutes, since it
-  // makes a key. No key may confirm: a key never makes a key.
+  // new device key, and hand that to the terminal on its first poll. Any
+  // signed-in session may confirm. No key may: a key never makes a key.
   app.post(
     "/confirm",
     auth({ requireWorkspace: false, keys: false }),
@@ -163,20 +161,6 @@ export const cliAuthRoutes = () => {
         }
 
         const authCtx = c.get("auth");
-        const fresh = await requireRecentSignIn(authCtx, c.req.raw);
-        if (!fresh.ok) {
-          return c.json(
-            {
-              error: {
-                message: "Confirm it's you, then try again.",
-                type: "authentication_error",
-                code: "reauthentication_required",
-              },
-            },
-            403,
-          );
-        }
-
         const parsed = confirmBodySchema.safeParse(
           await c.req.json().catch(() => null),
         );

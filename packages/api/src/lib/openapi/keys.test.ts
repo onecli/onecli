@@ -2,9 +2,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // The managing-key branches of `/v2/keys` and `auth()`, with the database
 // and the key check stubbed: the permission check, the session-only rule,
-// the recent sign-in rule, the refused Idempotency-Key, and which token
-// families reach a person's routes at all. The real lookups are proven on
-// PostgreSQL in keys.pg.test.ts.
+// the refused Idempotency-Key, and which token families reach a person's
+// routes at all. The real lookups are proven on PostgreSQL in
+// keys.pg.test.ts.
 
 vi.hoisted(() => {
   process.env.CREDENTIAL_PEPPER_SECRET =
@@ -103,10 +103,6 @@ vi.mock("../../services/managing-key-service", async (importOriginal) => {
 });
 
 const { createApiApp } = await import("../../app");
-const { initSessionFreshness } =
-  await import("../../providers/session-freshness");
-const { requireRecentSignIn, RECENT_SIGN_IN_SECONDS } =
-  await import("../recent-sign-in");
 const { initSessionEnforcer } =
   await import("../../providers/session-enforcer");
 
@@ -118,22 +114,14 @@ const { initAccessCheck } = await import("../../providers/access-check");
 const { fixedAccessCheck } = await import("../../testing/fixed-access-check");
 initAccessCheck(fixedAccessCheck("owner"));
 
-let confirmedAt: Date | null = null;
-
-const app = createApiApp(
-  {
-    getSession: async (request) =>
-      request.headers.get("authorization") === SESSION
-        ? { id: "ext-1", email: "a@example.test" }
-        : null,
-  },
-  {
-    sessionFreshness: {
-      lastConfirmedAt: async () => confirmedAt,
-      confirm: async () => "unsupported",
-    },
-  },
-);
+// The session carries no sign-in time at all: making a key never asks when
+// the person signed in.
+const app = createApiApp({
+  getSession: async (request) =>
+    request.headers.get("authorization") === SESSION
+      ? { id: "ext-1", email: "a@example.test" }
+      : null,
+});
 
 const headers = (auth: string, extra: Record<string, string> = {}) => ({
   authorization: auth,
@@ -155,7 +143,6 @@ const issueOf = async (res: Response) =>
 
 describe("/v2/keys auth", () => {
   beforeEach(() => {
-    confirmedAt = new Date();
     created.calls = 0;
     pepper.on = true;
   });
@@ -175,7 +162,7 @@ describe("/v2/keys auth", () => {
     expect(created.calls).toBe(0);
   });
 
-  it("a confirmed session makes a key (positive control)", async () => {
+  it("a signed-in session makes a key, with no new sign-in first", async () => {
     const res = await post(SESSION);
     expect(res.status).toBe(201);
     const body = (await res.json()) as { key: string };
@@ -187,16 +174,6 @@ describe("/v2/keys auth", () => {
     const res = await post(`Bearer ${MANAGE_KEY}`);
     expect(res.status).toBe(403);
     expect(await issueOf(res)).toBe("session_required");
-    expect(created.calls).toBe(0);
-  });
-
-  it("a session that has not confirmed is refused with reauthentication_required", async () => {
-    confirmedAt = null;
-    const res = await post(SESSION);
-    expect(res.status).toBe(403);
-    expect(await issueOf(res)).toBe("reauthentication_required");
-    confirmedAt = new Date(Date.now() - (RECENT_SIGN_IN_SECONDS + 1) * 1000);
-    expect((await post(SESSION)).status).toBe(403);
     expect(created.calls).toBe(0);
   });
 
@@ -248,58 +225,5 @@ describe("/v2/keys auth", () => {
       });
       expect(await res.text()).not.toContain(token);
     }
-  });
-});
-
-describe("requireRecentSignIn", () => {
-  const req = new Request("http://x");
-
-  it("passes inside the window and fails at its edge", async () => {
-    const now = new Date("2026-11-24T12:00:00Z");
-    initSessionFreshness({
-      lastConfirmedAt: async () => new Date(now.getTime() - 599_000),
-      confirm: async () => "unsupported",
-    });
-    expect(
-      await requireRecentSignIn({ scope: "session" }, req, 600, now),
-    ).toEqual({ ok: true });
-    initSessionFreshness({
-      lastConfirmedAt: async () => new Date(now.getTime() - 601_000),
-      confirm: async () => "unsupported",
-    });
-    expect(
-      await requireRecentSignIn({ scope: "session" }, req, 600, now),
-    ).toEqual({
-      ok: false,
-      reason: "reauthentication_required",
-    });
-  });
-
-  it("refuses a time in the future and any key", async () => {
-    const now = new Date("2026-11-24T12:00:00Z");
-    initSessionFreshness({
-      lastConfirmedAt: async () => new Date(now.getTime() + 60_000),
-      confirm: async () => "unsupported",
-    });
-    expect(
-      (await requireRecentSignIn({ scope: "session" }, req, 600, now)).ok,
-    ).toBe(false);
-    initSessionFreshness({
-      lastConfirmedAt: async () => now,
-      confirm: async () => "unsupported",
-    });
-    expect(
-      await requireRecentSignIn({ scope: "organization" }, req, 600, now),
-    ).toEqual({
-      ok: false,
-      reason: "key",
-    });
-  });
-
-  it("with no host value, nothing is recent (fails closed)", async () => {
-    initSessionFreshness(null);
-    expect((await requireRecentSignIn({ scope: "session" }, req)).ok).toBe(
-      false,
-    );
   });
 });

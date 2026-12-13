@@ -6,7 +6,7 @@ const apiFetch = vi.hoisted(() =>
 );
 vi.mock("@/lib/api-fetch", () => ({ apiFetch }));
 
-const { confirm, create, list, revoke } = await import("./v2-keys");
+const { create, list, revoke } = await import("./v2-keys");
 const { V2ApiError } = await import("./v2-client");
 
 const KEY = {
@@ -105,16 +105,6 @@ describe("/v2/keys client", () => {
     expect(call().init?.body).toBeUndefined();
   });
 
-  it("confirms with the password in the body and nowhere in the URL", async () => {
-    apiFetch.mockResolvedValue(new Response(null, { status: 204 }));
-    await expect(confirm("hunter2 &x")).resolves.toBeUndefined();
-    expect(call().path).toBe("/v2/session/confirmation");
-    expect(call().init?.method).toBe("POST");
-    expect(JSON.parse(String(call().init?.body))).toEqual({
-      password: "hunter2 &x",
-    });
-  });
-
   // Every call keeps the organization `apiFetch` reads off the URL.
   it("never overrides the organization or the vault header", async () => {
     apiFetch.mockImplementation(async () =>
@@ -123,8 +113,7 @@ describe("/v2/keys client", () => {
     await list();
     await create({ name: "n", permissions: ["manage"], expiresInDays: 30 });
     await revoke("k1", { revokeAuthKeys: true });
-    await confirm("p");
-    expect(apiFetch).toHaveBeenCalledTimes(4);
+    expect(apiFetch).toHaveBeenCalledTimes(3);
     for (const [, init] of apiFetch.mock.calls) {
       expect(headerNames(init)).not.toContain("x-organization-id");
       expect(headerNames(init)).not.toContain("x-workspace-id");
@@ -137,12 +126,12 @@ describe("/v2/keys client", () => {
         {
           error: {
             code: "forbidden",
-            message: "Confirm it's you to make a key.",
+            message: "Only a signed-in session can make a key.",
             details: [
               {
                 field: "",
-                issue: "reauthentication_required",
-                message: "Confirm it's you, then try again.",
+                issue: "session_required",
+                message: "Only a signed-in session can make a key.",
               },
             ],
             requestId: "req-9",
@@ -160,7 +149,7 @@ describe("/v2/keys client", () => {
     expect(error).toMatchObject({
       status: 403,
       requestId: "req-9",
-      details: [{ issue: "reauthentication_required" }],
+      details: [{ issue: "session_required" }],
     });
   });
 });

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { BetterAuthOptions } from "better-auth";
+import { betterAuth, type BetterAuthOptions } from "better-auth";
 import {
   createOnpremAuth,
   isForeignOrigin,
@@ -391,5 +391,47 @@ describe("Google account linking posture", () => {
       auth.options.account?.accountLinking;
     expect(linking?.trustedProviders).toBeUndefined();
     expect(linking?.requireLocalEmailVerified).toBeUndefined();
+  });
+});
+
+// The library reads BETTER_AUTH_SECRETS (a versioned list, for rotating the
+// secret) on its own, and signs with the list's first entry over the
+// `secret` it is given. The gateway checks session cookies with
+// BETTER_AUTH_SECRET alone, so a list would sign every cookie with a key the
+// gateway does not know. The identity layer refuses to build instead.
+describe("a BETTER_AUTH_SECRETS list", () => {
+  const listSecret = "list-secret-list-secret-list-secret-list";
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("is what the library signs with, over the secret it is given", async () => {
+    // The reason for the refusal below. When a library version stops
+    // reading the list, this fails, and the refusal can go.
+    vi.stubEnv("BETTER_AUTH_SECRETS", `1:${listSecret}`);
+    const context = await betterAuth({
+      secret,
+      baseURL: "http://localhost:10256",
+      telemetry: { enabled: false },
+    }).$context;
+    expect(context.secret).toBe(listSecret);
+    expect(context.secret).not.toBe(secret);
+  });
+
+  it("stops the identity layer from building", () => {
+    vi.stubEnv("BETTER_AUTH_SECRETS", `1:${listSecret}`);
+    expect(() =>
+      createOnpremAuth({ secret, baseURL: "http://localhost:10256" }),
+    ).toThrow(/BETTER_AUTH_SECRETS is set/);
+  });
+
+  it("leaves the identity layer signing with the secret it is given when unset", async () => {
+    vi.stubEnv("BETTER_AUTH_SECRETS", "");
+    const context = await createOnpremAuth({
+      secret,
+      baseURL: "http://localhost:10256",
+    }).$context;
+    expect(context.secret).toBe(secret);
   });
 });
