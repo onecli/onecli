@@ -9,6 +9,7 @@ publish = false
 anyhow = { workspace = true }
 futures-util = { workspace = true }
 cache = { path = "../cache" }
+common = { path = "../common" }
 inject = { path = "../inject" }
 http-body-util = { workspace = true }
 hyper = { workspace = true }

@@ -27,8 +27,9 @@ describe("root layout browser-origin injection", () => {
     expect(source).toContain('from "@onecli/api/lib/public-origins"');
   });
 
-  it("injection is gated to self-host — cloud trusts the build-time bakes", () => {
-    expect(source).toContain("{!IS_CLOUD && (");
+  it("injection is gated on the build's origins: pinned builds trust their bakes", () => {
+    expect(source).toContain("{!pinnedOrigins && (");
+    expect(source).toContain('from "@private/browser-auth"');
   });
 });
 

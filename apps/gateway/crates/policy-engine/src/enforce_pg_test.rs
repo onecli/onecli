@@ -1,6 +1,6 @@
-//! EE enforce sanity suite over a REAL Postgres, driving the production loaders
+//! Enforce sanity suite over a REAL Postgres, driving the production loaders
 //! (`find_secret_hosts` et al.) → real `assemble_v2` → real `evaluate_new` against
-//! fixtures seeded by `packages/api/src/ee/testing/gateway-enforce-seed.ts`.
+//! fixtures seeded by `packages/api/src/testing/gateway-enforce-seed.ts`.
 //!
 //! This is the permanent, CI-run guard for the credential-injection host-bypass class:
 //! a rule's enforcement must cover EVERY host the credential injects on (the reported
@@ -12,7 +12,7 @@
 //! otherwise). The CI `rust` job seeds the fixtures right after `prisma migrate
 //! deploy`; run locally with:
 //!   pnpm --filter @onecli/api-server exec tsx \
-//!     ../../packages/api/src/ee/testing/gateway-enforce-seed.ts   # DATABASE_URL set
+//!     ../../packages/api/src/testing/gateway-enforce-seed.ts   # DATABASE_URL set
 //!   GATEWAY_TEST_DATABASE_URL=… cargo test -p policy-engine enforce_pg
 use super::assemble::assemble_v2;
 use super::enforce::needs_body_buffer;
@@ -37,13 +37,13 @@ const SECRET_OPENAI_KEY: &str = "gwenf-sec-openai-key";
 /// the pair that makes the per-connection differential falsifiable.
 const CONN_GITHUB: &str = "gwenf-conn-github";
 const CONN_GITHUB2: &str = "gwenf-conn-github2";
-/// The calendar connection whose grant stack the seed authors via the REAL
-/// grants compiler (allow list_events, ask create_event) — these assertions
+/// The calendar connection whose permission stack the seed authors via the REAL
+/// permission compiler (allow list_events, ask create_event): these assertions
 /// prove the gateway enforces genuine service output.
 const CONN_GCAL: &str = "gwenf-conn-gcal";
-/// The github connection carrying the GraphQL-discrimination grant stack
-/// (allow graphql_query + list_pulls; mutations/create_pull in the blocked
-/// complement) - also authored via the REAL grants service.
+/// The github connection carrying the GraphQL-discrimination permission stack
+/// (allow graphql_query + search; mutations/create_pull in the blocked
+/// complement) - also authored via the REAL permission service.
 const CONN_GH_GRAPHQL: &str = "gwenf-conn-gh-graphql";
 /// Row id of the seed's DISABLED block rule (`${P}rule-disabled`).
 const RULE_DISABLED: &str = "gwenf-rule-disabled";
@@ -69,12 +69,13 @@ fn req_via(host: &str, method: &str, path: &str, winner: Option<&str>) -> Policy
         host: host.to_string(),
         path: path.to_string(),
         method: method.to_string(),
-        agent_id: "gwenf-agent".to_string(),
         user_ids: Vec::new(),
         group_ids: Vec::new(),
         has_injections: true,
         is_llm_host: false,
         winning_connection_id: winner.map(str::to_string),
+        profile_id: Some("gwenf-profile".to_string()),
+        injected_secret_ids: Vec::new(),
     }
 }
 
@@ -247,13 +248,12 @@ async fn enforce_over_seeded_fixtures_closes_the_injection_host_bypass() {
     // mentions, so on its own it cannot tell "the disabled rule was skipped" from
     // "there is no such rule". Pin the difference directly: the row EXISTS in the
     // database and the loader still did not return it.
-    let disabled_rows: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM policy_rules_v2 WHERE id = $1 AND enabled = false",
-    )
-    .bind(RULE_DISABLED)
-    .fetch_one(&pool)
-    .await
-    .expect("count the disabled fixture row");
+    let disabled_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM policy_rules WHERE id = $1 AND enabled = false")
+            .bind(RULE_DISABLED)
+            .fetch_one(&pool)
+            .await
+            .expect("count the disabled fixture row");
     assert_eq!(
         disabled_rows, 1,
         "fixture missing: the disabled-rule row must exist for its skip to mean anything"
@@ -311,7 +311,7 @@ async fn enforce_over_seeded_fixtures_closes_the_injection_host_bypass() {
         "no winning connection → the connection-target block does not bind"
     );
 
-    // The COMPILER-AUTHORED grant stack (seeded through the real grants
+    // The COMPILER-AUTHORED permission stack (seeded through the real permission
     // service): allow list_events, ask create_event, delete_event in the
     // blocked complement — all bound to the calendar connection's winner.
     assert_eq!(
@@ -322,7 +322,7 @@ async fn enforce_over_seeded_fixtures_closes_the_injection_host_bypass() {
             Some(CONN_GCAL),
         )),
         Decision::allow(),
-        "grant stack: the allowed tool's endpoint permits via its winner"
+        "permission stack: the allowed tool's endpoint permits via its winner"
     );
     assert_eq!(
         decide(&req_via(
@@ -332,7 +332,7 @@ async fn enforce_over_seeded_fixtures_closes_the_injection_host_bypass() {
             Some(CONN_GCAL),
         )),
         Decision::allow_approval(),
-        "grant stack: the ask tool's endpoint requires approval"
+        "permission stack: the ask tool's endpoint requires approval"
     );
     assert_eq!(
         decide(&req_via(
@@ -342,7 +342,7 @@ async fn enforce_over_seeded_fixtures_closes_the_injection_host_bypass() {
             Some(CONN_GCAL),
         )),
         Decision::block(),
-        "grant stack: an un-chosen tool dies on the explicit blocked complement"
+        "permission stack: an un-chosen tool dies on the explicit blocked complement"
     );
     assert_eq!(
         decide(&req_via(
@@ -352,11 +352,11 @@ async fn enforce_over_seeded_fixtures_closes_the_injection_host_bypass() {
             None,
         )),
         Decision::allow(),
-        "grant stack: without its winner the stack does not bind (default rides)"
+        "permission stack: without its winner the stack does not bind (default rides)"
     );
 
-    // The GraphQL-discrimination stack (seeded through the REAL grants
-    // service on its own github connection: allow graphql_query + list_pulls,
+    // The GraphQL-discrimination stack (seeded through the REAL permission
+    // service on its own github connection: allow graphql_query + search,
     // everything else in the blocked complement). Decided with REAL request
     // bodies through the same evaluate path the proxy calls - the end-to-end
     // proof that a Never'd mutation cannot ride the query allow, and that the
@@ -401,11 +401,11 @@ async fn enforce_over_seeded_fixtures_closes_the_injection_host_bypass() {
         decide(&req_via(
             "api.github.com",
             "GET",
-            "/repos/o/r/pulls",
+            "/search/issues",
             Some(CONN_GH_GRAPHQL),
         )),
         Decision::allow(),
-        "graphql stack: the allowed REST tool (list_pulls) still permits"
+        "graphql stack: the allowed REST tool (search) still permits"
     );
     assert_eq!(
         decide(&req_via(
@@ -429,7 +429,7 @@ async fn enforce_over_seeded_fixtures_closes_the_injection_host_bypass() {
     };
     assert!(
         needs_body_buffer(&graphql_v2, "api.github.com", "/graphql"),
-        "needs_body_buffer must arm for the seeded graphql grant stack"
+        "needs_body_buffer must arm for the seeded graphql permission stack"
     );
     // The host-narrowed signal (#999) must NOT arm for unrelated large-bodied
     // traffic through the same workspace — the regression that dragged LLM

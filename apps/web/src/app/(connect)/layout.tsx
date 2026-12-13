@@ -1,8 +1,9 @@
 "use client";
 
 import { useEffect } from "react";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useAuth } from "@/providers/auth-provider";
+import { parkReturn } from "@/lib/auth/post-auth-return";
 
 /**
  * Minimal layout for the app-connect popup window.
@@ -15,12 +16,15 @@ export default function ConnectLayout({
 }) {
   const { isAuthenticated, isLoading } = useAuth();
   const router = useRouter();
+  const pathname = usePathname();
 
   useEffect(() => {
     if (!isLoading && !isAuthenticated) {
+      // Back here after sign-in: the path only, never the query.
+      parkReturn(pathname);
       router.replace("/auth/login");
     }
-  }, [isLoading, isAuthenticated, router]);
+  }, [isLoading, isAuthenticated, router, pathname]);
 
   if (isLoading || !isAuthenticated) {
     return (

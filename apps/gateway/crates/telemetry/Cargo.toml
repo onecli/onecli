@@ -6,7 +6,6 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
-async-trait = { workspace = true }
 futures-util = { workspace = true }
 cache = { path = "../cache" }
 common = { path = "../common" }

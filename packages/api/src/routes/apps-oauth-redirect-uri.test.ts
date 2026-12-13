@@ -15,49 +15,72 @@ import type { ApiEnv } from "../types";
  * which no other test observes (every other registry mock ignores
  * `redirectUri`).
  *
- * Onprem-pinned in its own file: the edition is read at module load, and the
- * siblings pin their own (`apps.test.ts` onprem for Location origins,
- * `apps-callback-origin.test.ts` cloud for the split-host browser redirect).
+ * This file selects request-derived origins before loading the routes.
+ * The sibling callback-origin suite selects pinned browser origins instead.
  */
 
-const WORKSPACE_KEY = "oc_test-workspace-key";
-
-// Hermetic to the ambient edition (CI runs with NEXT_PUBLIC_EDITION=cloud):
-// pin everything before any import evaluates (vi.hoisted runs first).
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+// Select behaviour before any import evaluates (vi.hoisted runs first).
+const keys = await vi.hoisted(async () => {
+  const { installTestCapabilities } =
+    await import("../testing/build-capabilities");
+  installTestCapabilities(false);
   process.env.SECRET_ENCRYPTION_KEY = "test-oauth-state-secret";
   process.env.OAUTH_STATE_SECRET = "test-oauth-state-secret";
+  // A key is found by its hash, and a hash needs the pepper. A test
+  // value, in parts so the file holds no key-shaped literal.
+  process.env.CREDENTIAL_PEPPER_SECRET = [
+    "unit-credential-pepper",
+    "0123456789abcdef",
+  ].join("-");
+  // Made here, so the database stand-in below can read it: it is built
+  // before the rest of this file runs.
+  const { oldKeyToken } = await import("../testing/old-key");
+  return { workspace: oldKeyToken("e2") };
 });
 
-vi.mock("@onecli/db", () => ({
-  Prisma: {},
-  db: {
-    apiKey: {
-      findUnique: async ({ where }: { where: { key: string } }) =>
-        where.key === WORKSPACE_KEY
-          ? { userId: "user-1", workspaceId: "proj-1" }
-          : null,
-    },
-    workspace: {
-      findUnique: async () => ({ id: "proj-1", organizationId: "org-1" }),
-      findFirst: async () => ({ id: "proj-1" }),
-    },
-    user: {
-      findUnique: async () => ({ email: "admin@example.com" }),
-    },
-  },
-}));
+const WORKSPACE_KEY = keys.workspace;
 
-vi.mock("../services/workspace-access-check", () => ({
-  canAccessWorkspaceAsUser: async () => true,
+vi.mock("@onecli/db", async () => {
+  const { mockedOldKeys } = await import("../testing/old-key-mock");
+  return {
+    Prisma: {},
+    db: {
+      // The key's row holds its hash. The real sign-in code finds it.
+      managingKey: mockedOldKeys([
+        {
+          key: keys.workspace,
+          userId: "user-1",
+          organizationId: "org-1",
+          workspaceId: "proj-1",
+        },
+      ]),
+      // The key's person is an active member of its organization.
+      organizationMember: {
+        findFirst: async () => ({ userId: "user-1" }),
+      },
+      workspace: {
+        findUnique: async () => ({ id: "proj-1", organizationId: "org-1" }),
+        findFirst: async () => ({ id: "proj-1", organizationId: "org-1" }),
+      },
+      user: {
+        findUnique: async () => ({ email: "admin@example.com" }),
+      },
+    },
+  };
+});
+
+vi.mock("../providers/access-check", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../providers/access-check")>()),
+  canUseVault: async () => true,
 }));
 
 // The observation point: capture the `redirectUri` each leg passes the
-// provider adapter — the value under test.
-const captured: { authUrl: string[]; exchange: string[] } = {
+// provider adapter — the value under test. `granted` is what the provider
+// reports back (both requested scopes unless a test narrows it).
+const captured: { authUrl: string[]; exchange: string[]; granted: string[] } = {
   authUrl: [],
   exchange: [],
+  granted: ["read", "write"],
 };
 
 vi.mock("../apps/registry", () => ({
@@ -68,7 +91,15 @@ vi.mock("../apps/registry", () => ({
           name: "OAuth App",
           connectionMethod: {
             type: "oauth",
-            defaultScopes: ["read"],
+            defaultScopes: ["read", "write"],
+            permissions: [
+              {
+                scope: "write",
+                name: "Write",
+                description: "Change things",
+                access: "write",
+              },
+            ],
             buildAuthUrl: async ({ redirectUri }: { redirectUri: string }) => {
               captured.authUrl.push(redirectUri);
               return `https://provider.example/auth?redirect=${encodeURIComponent(redirectUri)}`;
@@ -77,7 +108,7 @@ vi.mock("../apps/registry", () => ({
               captured.exchange.push(redirectUri);
               return {
                 credentials: { access_token: "tok" },
-                scopes: ["read"],
+                scopes: captured.granted,
                 metadata: { email: "acct@example.com" },
               };
             },
@@ -100,12 +131,11 @@ vi.mock("../services/connection-service", () => ({
   createConnection: async () => ({ id: "conn-new" }),
   reconnectConnection: async () => ({ id: "conn-old" }),
   linkConnectionToAppConfig: async () => undefined,
-  extractLabel: () => undefined,
+  findInstallationConnection: async () => null,
 }));
 
 vi.mock("../lib/gateway-invalidate", () => ({
-  invalidateGatewayCache: () => undefined,
-  invalidateGatewayCacheForAccount: () => undefined,
+  flushGatewayCache: async () => undefined,
 }));
 
 import { createApiApp } from "../app";
@@ -135,6 +165,7 @@ describe("oauth redirect_uri resolves to the API origin", () => {
     }
     captured.authUrl.length = 0;
     captured.exchange.length = 0;
+    captured.granted = ["read", "write"];
   });
 
   const splitHostEnv = () => {
@@ -268,5 +299,54 @@ describe("oauth redirect_uri resolves to the API origin", () => {
     expect(cb.headers.get("location")).toContain(
       "http://localhost:10254/app-connect/oauthapp?status=success",
     );
+  });
+});
+
+describe("oauth callback success redirect: partial grants", () => {
+  let app: Hono<ApiEnv>;
+
+  beforeAll(() => {
+    app = createApiApp({ getSession: async () => null });
+  });
+  afterEach(() => {
+    captured.granted = ["read", "write"];
+  });
+
+  // A re-authentication of an existing connection (the signed connectionId):
+  // the leg "Try again" runs, and the one whose landing must say what's still
+  // missing.
+  const reconnectLanding = async () => {
+    const state = signOAuthState({
+      workspaceId: "proj-1",
+      provider: "oauthapp",
+      nonce: generateNonce(),
+      origin: "https://dashboard.example.com",
+      connectionId: "conn-old",
+    });
+    const res = await app.request(
+      `/v1/apps/oauthapp/callback?code=abc123&state=${encodeURIComponent(state)}`,
+      { headers: { host: "arrived.example.com" } },
+    );
+    expect(res.status).toBe(302);
+    return Object.fromEntries(
+      new URL(res.headers.get("location") ?? "").searchParams,
+    );
+  };
+
+  // A reconnect makes no new connection, so this is the only place the
+  // address names the vault. "Try again" in the connect window authorizes
+  // with what the address carries, and the window reads `vaultId` only.
+  it("names what wasn't granted and the connection to retry, in its vault", async () => {
+    captured.granted = ["read"];
+    expect(await reconnectLanding()).toEqual({
+      status: "success",
+      missing: "write",
+      connectionId: "conn-old",
+      vaultId: "proj-1",
+    });
+  });
+
+  it("adds nothing once everything requested is granted", async () => {
+    expect(await reconnectLanding()).toEqual({ status: "success" });
   });
 });

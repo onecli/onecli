@@ -1,9 +1,12 @@
+import { completeCodeExchange } from "./oauth/code-exchange";
 import type { AppDefinition } from "./types";
 
 export const github: AppDefinition = {
   id: "github",
+  setupGuideUrl: "https://onecli.sh/docs/integrations/github",
   name: "GitHub",
   icon: "/icons/github.svg",
+  apiDocsUrl: "https://docs.github.com/en/rest",
   darkIcon: "/icons/github-light.svg",
   description: "Repositories, issues, pull requests, and GitHub Actions.",
   connectionMethod: {
@@ -94,45 +97,15 @@ export const github: AppDefinition = {
         );
       }
 
-      const tokenData = (await tokenRes.json()) as {
-        access_token?: string;
-        scope?: string;
-        token_type?: string;
-        error?: string;
-        error_description?: string;
-      };
-
-      if (tokenData.error || !tokenData.access_token) {
-        throw new Error(
-          tokenData.error_description ?? "Failed to exchange code for token",
-        );
-      }
-
-      const credentials: Record<string, unknown> = {
-        access_token: tokenData.access_token,
-        token_type: tokenData.token_type,
-      };
-      const scopes = tokenData.scope?.split(",").filter(Boolean) ?? [];
-
-      let metadata: Record<string, unknown> | undefined;
-      const userRes = await fetch("https://api.github.com/user", {
-        headers: { Authorization: `Bearer ${tokenData.access_token}` },
-      });
-
-      if (userRes.ok) {
-        const user = (await userRes.json()) as {
-          login?: string;
-          name?: string;
-          avatar_url?: string;
-        };
-        metadata = {
+      return completeCodeExchange(
+        tokenRes,
+        "https://api.github.com/user",
+        (user: { login?: string; name?: string; avatar_url?: string }) => ({
           username: user.login,
           name: user.name,
           avatarUrl: user.avatar_url,
-        };
-      }
-
-      return { credentials, scopes, metadata };
+        }),
+      );
     },
   },
   configurable: {

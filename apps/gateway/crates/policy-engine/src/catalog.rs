@@ -44,12 +44,10 @@ struct CatalogTool {
 
 type Catalog = HashMap<String, HashMap<String, CatalogTool>>;
 
-// Compile-time embed of the local generated catalog (this file's dir). The JSON
-// is the gateway's own build artifact — derived from the shared TS catalog by
-// `pnpm generate:catalog` and drift-checked (`ee/apps/catalog-json.test.ts`).
-// One generated catalog for every edition (shared + cloud providers), derived
-// from the TS registry by `cloud-scripts/generate-catalog.ts` and drift-checked
-// by `catalog-json.test.ts`.
+// Compile-time embed of the local generated catalog (this file's dir): one
+// catalog for every edition (shared + cloud providers), derived from the TS
+// registry by `pnpm generate:catalog` and drift-checked by
+// `packages/api/src/apps/app-permissions/catalog-json.test.ts`.
 const CATALOG_JSON: &str = include_str!("catalog.generated.json");
 
 fn catalog() -> &'static Catalog {
@@ -202,6 +200,80 @@ pub(super) fn app_target_matches(
             .any(|tool| tool.hosts.iter().any(|h| host_matches(request_host, h)))
             || apps::provider_matches_host_and_path(provider, request_host, request_path);
     }
+    matched_tool(
+        provider,
+        tools,
+        request_host,
+        request_method,
+        request_path,
+        body,
+        conditions,
+        polarity,
+    )
+    .is_some()
+}
+
+/// Whether `tool_id` is the ONE catalog tool of `provider` (of all its tools,
+/// not a rule's list) that describes this request, and not one of several
+/// tools sharing a GraphQL endpoint. An "Always allow" click flips one tool
+/// for every future request it covers, so the tool must be the request's
+/// alone: when two tools describe it, or the operation lives in a body the
+/// card does not show (every Linear mutation is `POST /graphql`), flipping
+/// the listed one could allow more than the reviewer saw.
+pub(super) fn is_sole_tool(
+    provider: &str,
+    tool_id: &str,
+    request_host: &str,
+    request_method: &str,
+    request_path: &str,
+) -> bool {
+    let Some(provider_tools) = catalog().get(provider) else {
+        return false;
+    };
+    if provider_tools
+        .get(tool_id)
+        .is_none_or(|tool| tool.graphql_ops.is_some())
+    {
+        return false;
+    }
+    let mut hits = provider_tools.keys().filter(|id| {
+        matched_tool(
+            provider,
+            std::slice::from_ref(*id),
+            request_host,
+            request_method,
+            request_path,
+            ConditionBody::None,
+            &None,
+            PolicyAction::Allow,
+        )
+        .is_some()
+    });
+    hits.next().is_some_and(|id| id == tool_id) && hits.next().is_none()
+}
+
+/// Which of a tool-scoped app target's `tools` the request hits, in the
+/// target's listed order: the catalog tool a permission row's "needs approval" list
+/// names for this request, so the pending row can say which permission an
+/// "Always allow" click flips. The same fan-out as `app_target_matches`
+/// (hosts + mirrors, graphql discrimination, paths × methods); `None` for an
+/// empty tool list (the whole-app shape names no tool), an unknown provider,
+/// or a miss.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn matched_tool<'t>(
+    provider: &str,
+    tools: &'t [String],
+    request_host: &str,
+    request_method: &str,
+    request_path: &str,
+    body: ConditionBody<'_>,
+    conditions: &Option<serde_json::Value>,
+    polarity: PolicyAction,
+) -> Option<&'t String> {
+    let provider_tools = catalog().get(provider)?;
+    if tools.is_empty() {
+        return None;
+    }
     // The host is the app's per-tool catalog host OR an injection MIRROR of the
     // app (tool-independent → computed once): a path-scoped mirror (Gmail's
     // `www.googleapis.com/gmail/`), or — for a single-host-family app (all its
@@ -213,8 +285,8 @@ pub(super) fn app_target_matches(
     let host_via_mirror = apps::provider_matches_path_scoped(provider, request_host, request_path)
         || (single_host_family(provider_tools)
             && apps::provider_matches_host_and_path(provider, request_host, request_path));
-    tools.iter().any(|tool_id| {
-        let Some(tool) = provider_tools.get(tool_id) else {
+    tools.iter().find(|tool_id| {
+        let Some(tool) = provider_tools.get(tool_id.as_str()) else {
             return false;
         };
         let host_ok = tool.hosts.iter().any(|h| host_matches(request_host, h));
@@ -266,6 +338,206 @@ pub(super) fn app_target_matches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each Attio write shape is ONE tool's alone, so "Always allow" on it
+    /// flips exactly that permission. The assert (`PUT .../records`, which
+    /// can create) is never "Update record"; a PUT on a record id is.
+    #[test]
+    fn attio_write_shapes_each_name_one_sole_tool() {
+        let host = "api.attio.com";
+        let cases = [
+            (
+                "PUT",
+                "/v2/objects/people/records?matching_attribute=email_addresses",
+                "upsert_record",
+            ),
+            (
+                "PUT",
+                "/v2/objects/people/records/4f9c2d1e",
+                "update_record",
+            ),
+            (
+                "PATCH",
+                "/v2/objects/people/records/4f9c2d1e",
+                "update_record",
+            ),
+            ("POST", "/v2/objects/people/records", "create_record"),
+            ("PUT", "/v2/lists/deals/entries", "upsert_list_entry"),
+            ("PUT", "/v2/lists/deals/entries/7a1b", "update_list_entry"),
+            ("PATCH", "/v2/lists/deals/entries/7a1b", "update_list_entry"),
+        ];
+        for (method, path, tool) in cases {
+            assert!(
+                is_sole_tool("attio", tool, host, method, path),
+                "{method} {path} is {tool} alone"
+            );
+        }
+        assert!(!is_sole_tool(
+            "attio",
+            "update_record",
+            host,
+            "PUT",
+            "/v2/objects/people/records?matching_attribute=email_addresses"
+        ));
+    }
+
+    #[test]
+    fn zendesk_documented_endpoints_keep_method_host_and_depth_fences() {
+        // Mirrors zendesk-permissions.test.ts against the generated catalog.
+        let cases = [
+            ("GET", "/api/v2/tickets", "list_tickets"),
+            ("GET", "/api/v2/tickets/12", "get_ticket"),
+            ("GET", "/api/v2/tickets/12/comments", "list_ticket_comments"),
+            ("GET", "/api/v2/users", "list_users"),
+            ("GET", "/api/v2/users/42", "get_user"),
+            ("GET", "/api/v2/users/me", "get_user"),
+            ("GET", "/api/v2/organizations", "list_organizations"),
+            ("GET", "/api/v2/organizations/42", "get_organization"),
+            ("GET", "/api/v2/search", "search"),
+            ("GET", "/api/v2/help_center/en-us/articles", "list_articles"),
+            ("GET", "/api/v2/job_statuses/abc123", "get_job_status"),
+            ("POST", "/api/v2/tickets", "create_ticket"),
+            ("PUT", "/api/v2/tickets/12", "update_ticket"),
+            ("PUT", "/api/v2/tickets/update_many", "update_ticket"),
+            ("POST", "/api/v2/tickets/12/merge", "merge_tickets"),
+            ("PUT", "/api/v2/tickets/12/mark_as_spam", "mark_ticket_spam"),
+            (
+                "PUT",
+                "/api/v2/tickets/mark_many_as_spam",
+                "mark_ticket_spam",
+            ),
+            ("DELETE", "/api/v2/tickets/12", "delete_tickets"),
+            ("DELETE", "/api/v2/tickets/destroy_many", "delete_tickets"),
+            ("POST", "/api/v2/users", "create_user"),
+            ("PUT", "/api/v2/users/42", "update_user"),
+            ("DELETE", "/api/v2/users/42", "delete_user"),
+            (
+                "POST",
+                "/api/v2/help_center/en-us/sections/42/articles",
+                "create_article",
+            ),
+        ];
+        for (method, path, tool) in cases {
+            for suffix in ["", ".json"] {
+                let endpoint = format!("{path}{suffix}");
+                for id in catalog().get("zendesk").unwrap().keys() {
+                    assert_eq!(
+                        matches("zendesk", &[id], "acme.zendesk.com", method, &endpoint),
+                        id == tool,
+                        "{method} {endpoint}: {id}"
+                    );
+                }
+                assert!(matches(
+                    "zendesk",
+                    &[tool],
+                    "acme.zendesk.com",
+                    method,
+                    &format!("{endpoint}?ids=1,2")
+                ));
+                assert!(!matches(
+                    "zendesk",
+                    &[tool],
+                    "acme.zendesk.com",
+                    method,
+                    &format!("{endpoint}/nested")
+                ));
+                for other in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+                    if other != method {
+                        assert!(!matches(
+                            "zendesk",
+                            &[tool],
+                            "acme.zendesk.com",
+                            other,
+                            &endpoint
+                        ));
+                    }
+                }
+                for host in ["zendesk.com", "evil.test", "acme.zendesk.com.evil.test"] {
+                    assert!(!matches("zendesk", &[tool], host, method, &endpoint));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zendesk_singular_reads_exclude_named_collection_actions() {
+        for (resource, tool) in [
+            ("tickets", "get_ticket"),
+            ("users", "get_user"),
+            ("organizations", "get_organization"),
+        ] {
+            for suffix in ["", ".json"] {
+                for action in ["show_many", "count", "autocomplete"] {
+                    assert!(!matches(
+                        "zendesk",
+                        &[tool],
+                        "acme.zendesk.com",
+                        "GET",
+                        &format!("/api/v2/{resource}/{action}{suffix}")
+                    ));
+                }
+                for digit in 0..10 {
+                    assert!(matches(
+                        "zendesk",
+                        &[tool],
+                        "acme.zendesk.com",
+                        "GET",
+                        &format!("/api/v2/{resource}/{digit}42{suffix}")
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zendesk_item_writes_exclude_named_actions_and_bulk_user_routes() {
+        for suffix in ["", ".json"] {
+            for digit in 0..10 {
+                for (method, resource, tool) in [
+                    ("PUT", "tickets", "update_ticket"),
+                    ("DELETE", "tickets", "delete_tickets"),
+                    ("PUT", "users", "update_user"),
+                    ("DELETE", "users", "delete_user"),
+                ] {
+                    assert!(matches(
+                        "zendesk",
+                        &[tool],
+                        "acme.zendesk.com",
+                        method,
+                        &format!("/api/v2/{resource}/{digit}42{suffix}")
+                    ));
+                }
+            }
+            for route in ["update_many", "destroy_many", "create_or_update"] {
+                for (method, tool) in [("PUT", "update_user"), ("DELETE", "delete_user")] {
+                    assert!(!matches(
+                        "zendesk",
+                        &[tool],
+                        "acme.zendesk.com",
+                        method,
+                        &format!("/api/v2/users/{route}{suffix}")
+                    ));
+                }
+            }
+            for route in ["12/mark_as_spam", "mark_many_as_spam"] {
+                let path = format!("/api/v2/tickets/{route}{suffix}?ids=12,13");
+                assert!(!matches(
+                    "zendesk",
+                    &["update_ticket"],
+                    "acme.zendesk.com",
+                    "PUT",
+                    &path
+                ));
+                assert!(matches(
+                    "zendesk",
+                    &["mark_ticket_spam"],
+                    "acme.zendesk.com",
+                    "PUT",
+                    &path
+                ));
+            }
+        }
+    }
 
     // ── AWS endpoint coverage: the Rust half of the TS
     // `aws-endpoint-coverage.test.ts` table. Both ports read the SAME generated
@@ -469,7 +741,7 @@ mod tests {
     }
 
     // The app-target enforcement path — the primary path for app-permission rules,
-    // yet NEVER exercised by the step-4 shadow/corpus (which emit only network
+    // yet NEVER exercised by the shadow mode or the corpus (which emit only network
     // targets). These pin the equivalence the cutover's behavior-preservation
     // relies on: an app target matches EXACTLY the (host, path, method) fan-out the
     // shared catalog defines for its tools — no more, no less. Anchored on stable
@@ -638,6 +910,44 @@ mod tests {
             "/graphql",
             &mutation
         ));
+        // Monday: the same shape on POST /v2. The read tool admits the
+        // shorthand (anonymous) query Monday's own docs use, and nothing
+        // else; the write tool takes the mutation.
+        let shorthand = graphql_envelope("{ boards (limit: 5) { id name } }");
+        let create_item =
+            graphql_envelope("mutation { create_item (board_id: 1, item_name: \"x\") { id } }");
+        assert!(matches_with_body(
+            "monday",
+            &["query_boards"],
+            "api.monday.com",
+            "POST",
+            "/v2",
+            &shorthand
+        ));
+        assert!(!matches_with_body(
+            "monday",
+            &["query_boards"],
+            "api.monday.com",
+            "POST",
+            "/v2",
+            &create_item
+        ));
+        assert!(matches_with_body(
+            "monday",
+            &["mutate_boards"],
+            "api.monday.com",
+            "POST",
+            "/v2",
+            &create_item
+        ));
+        assert!(!matches_with_body(
+            "monday",
+            &["mutate_boards"],
+            "api.monday.com",
+            "POST",
+            "/v2",
+            &shorthand
+        ));
         // Non-GraphQL tools are untouched by the discrimination: a REST tool
         // matches with or without a body.
         assert!(matches_with_body(
@@ -663,6 +973,289 @@ mod tests {
             "/graphql",
             &mutation
         ));
+    }
+
+    // Webflow nests items under collections, so a collection-level tool must
+    // never match an item path (that would let "Delete collection" approvals
+    // or blocks miss item deletes, or vice versa). The trailing-slash patterns
+    // in `webflow.ts` pin depth; this proves the gateway honours it.
+    #[test]
+    fn webflow_collection_tools_keep_their_depth() {
+        let host = "api.webflow.com";
+        assert!(matches(
+            "webflow",
+            &["delete_collection"],
+            host,
+            "DELETE",
+            "/v2/collections/abc"
+        ));
+        assert!(!matches(
+            "webflow",
+            &["delete_collection"],
+            host,
+            "DELETE",
+            "/v2/collections/abc/items"
+        ));
+        assert!(matches(
+            "webflow",
+            &["delete_items"],
+            host,
+            "DELETE",
+            "/v2/collections/abc/items"
+        ));
+        assert!(matches(
+            "webflow",
+            &["get_item"],
+            host,
+            "GET",
+            "/v2/collections/abc/items/def"
+        ));
+        assert!(!matches(
+            "webflow",
+            &["get_collection"],
+            host,
+            "GET",
+            "/v2/collections/abc/items/def"
+        ));
+        // Read tools never admit a write method on the same path.
+        assert!(!matches(
+            "webflow",
+            &["list_items"],
+            host,
+            "DELETE",
+            "/v2/collections/abc/items"
+        ));
+        assert!(matches(
+            "webflow",
+            &["publish_site"],
+            host,
+            "POST",
+            "/v2/sites/s1/publish"
+        ));
+        // Items addressed one at a time (`/items/<id>`, `/items/<id>/live`)
+        // belong to the same write tool as the bulk endpoints, and the
+        // single-item GET never admits them.
+        assert!(matches(
+            "webflow",
+            &["update_items"],
+            host,
+            "PATCH",
+            "/v2/collections/abc/items/def"
+        ));
+        assert!(matches(
+            "webflow",
+            &["delete_items"],
+            host,
+            "DELETE",
+            "/v2/collections/abc/items/def/live"
+        ));
+        assert!(!matches(
+            "webflow",
+            &["get_item"],
+            host,
+            "DELETE",
+            "/v2/collections/abc/items/def"
+        ));
+        // The older create endpoints Webflow still serves.
+        assert!(matches(
+            "webflow",
+            &["create_items"],
+            host,
+            "POST",
+            "/v2/collections/abc/items"
+        ));
+        assert!(matches(
+            "webflow",
+            &["create_items"],
+            host,
+            "POST",
+            "/v2/collections/abc/items/bulk"
+        ));
+        // Form submissions in the site-less spelling the official SDK uses.
+        assert!(matches(
+            "webflow",
+            &["delete_form_submission"],
+            host,
+            "DELETE",
+            "/v2/form_submissions/fs1"
+        ));
+        assert!(!matches(
+            "webflow",
+            &["get_form_submission"],
+            host,
+            "DELETE",
+            "/v2/form_submissions/fs1"
+        ));
+    }
+
+    // Gateway-side twin of `salesforce-path-scope.test.ts`. The TS catalog is
+    // authored and this JSON is derived from it, but the GATEWAY is what
+    // enforces a permission, so the exclusion is pinned on both sides of the
+    // generated artifact, not just where it is written.
+    #[test]
+    fn salesforce_tools_never_reach_the_surfaces_the_catalog_excludes() {
+        let host = "acme.my.salesforce.com";
+        let all = &[
+            "list_versions",
+            "list_resources",
+            "list_objects",
+            "describe_object",
+            "get_record",
+            "query",
+            "query_more",
+            "query_all",
+            "query_all_more",
+            "search",
+            "create_record",
+            "update_record",
+            "delete_record",
+        ];
+        // Composite/Bulk/GraphQL/Apex express arbitrary multi-object work that
+        // no tool here describes. A slashless `v*` pattern would swallow them.
+        for path in [
+            "/services/data/v66.0/composite",
+            "/services/data/v66.0/composite/batch",
+            "/services/data/v66.0/composite/tree/Account",
+            "/services/data/v66.0/jobs/query",
+            "/services/data/v66.0/jobs/ingest",
+            "/services/data/v66.0/graphql",
+            "/services/data/v66.0/tooling/query",
+            "/services/apexrest/custom",
+        ] {
+            for method in ["GET", "POST", "PATCH", "DELETE"] {
+                assert!(
+                    !matches("salesforce", all, host, method, path),
+                    "{method} {path} reached a tool"
+                );
+            }
+        }
+        // sObject Collections is the single-record update/delete in bulk, in
+        // both documented spellings; a POST (create, or any `_HttpMethod`
+        // override) reaches no tool, nor does any deeper collections path.
+        for path in [
+            "/services/data/v66.0/composite/sobjects",
+            "/services/data/v66.0/composite/sobjects/",
+        ] {
+            assert!(matches(
+                "salesforce",
+                &["update_record"],
+                host,
+                "PATCH",
+                path
+            ));
+            assert!(matches(
+                "salesforce",
+                &["delete_record"],
+                host,
+                "DELETE",
+                path
+            ));
+            for method in ["GET", "POST"] {
+                assert!(
+                    !matches("salesforce", all, host, method, path),
+                    "{method} {path} reached a tool"
+                );
+            }
+        }
+        for path in [
+            "/services/data/v66.0/composite/sobjects/Contact",
+            "/services/data/v66.0/composite/sobjects/Contact/Ext_Id__c",
+        ] {
+            for method in ["GET", "POST", "PATCH", "DELETE"] {
+                assert!(
+                    !matches("salesforce", all, host, method, path),
+                    "{method} {path} reached a tool"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn salesforce_each_tool_keeps_its_own_endpoint_and_method() {
+        let host = "acme.my.salesforce.com";
+        for (tool, method, path) in [
+            ("list_versions", "GET", "/services/data"),
+            ("list_versions", "GET", "/services/data/"),
+            ("list_resources", "GET", "/services/data/v66.0/"),
+            ("list_objects", "GET", "/services/data/v66.0/sobjects"),
+            (
+                "describe_object",
+                "GET",
+                "/services/data/v66.0/sobjects/Account/describe",
+            ),
+            (
+                "get_record",
+                "GET",
+                "/services/data/v66.0/sobjects/Account/001000000000001",
+            ),
+            ("query", "GET", "/services/data/v66.0/query"),
+            (
+                "query_more",
+                "GET",
+                "/services/data/v66.0/query/01g000000000000-2000",
+            ),
+            ("query_all", "GET", "/services/data/v66.0/queryAll"),
+            ("search", "GET", "/services/data/v66.0/search"),
+            (
+                "create_record",
+                "POST",
+                "/services/data/v66.0/sobjects/Account/",
+            ),
+            // Salesforce also accepts the slashless create URL.
+            (
+                "create_record",
+                "POST",
+                "/services/data/v59.0/sobjects/Contact",
+            ),
+            (
+                "update_record",
+                "PATCH",
+                "/services/data/v66.0/sobjects/Account/001000000000001",
+            ),
+            (
+                "delete_record",
+                "DELETE",
+                "/services/data/v66.0/sobjects/Account/001000000000001",
+            ),
+        ] {
+            assert!(
+                matches("salesforce", &[tool], host, method, path),
+                "{tool} lost {method} {path}"
+            );
+            // The method split is the read/write boundary: a GET tool must not
+            // answer a mutation on the same path, and vice versa.
+            for other in ["GET", "POST", "PATCH", "DELETE"] {
+                if other != method {
+                    assert!(
+                        !matches("salesforce", &[tool], host, other, path),
+                        "{tool} accepted {other} {path}"
+                    );
+                }
+            }
+        }
+        // A create permission must not reach an existing record's path, or a
+        // `_HttpMethod` override could turn it into an update or a delete.
+        for path in [
+            "/services/data/v66.0/sobjects/Account/001000000000001",
+            "/services/data/v66.0/sobjects/Account/001000000000001/",
+            "/services/data/v66.0/sobjects",
+            "/services/data/v66.0/sobjects/",
+        ] {
+            assert!(
+                !matches("salesforce", &["create_record"], host, "POST", path),
+                "create_record reached {path}"
+            );
+        }
+        // Salesforce's login hosts are never org API hosts.
+        for other_host in ["login.salesforce.com", "acme.my.salesforce.com.evil.test"] {
+            assert!(!matches(
+                "salesforce",
+                &["query"],
+                other_host,
+                "GET",
+                "/services/data/v66.0/query"
+            ));
+        }
     }
 
     #[test]
@@ -696,6 +1289,41 @@ mod tests {
             "api.github.com",
             "POST",
             "/repos/o/r/pulls"
+        ));
+    }
+
+    #[test]
+    fn update_issue_matches_patch_on_one_issue_and_nothing_wider() {
+        // update_issue = PATCH api.github.com /repos/*/*/issues/* — the
+        // close/reopen/edit surface (issue #1029's blocked PATCH /issues).
+        assert!(matches(
+            "github",
+            &["update_issue"],
+            "api.github.com",
+            "PATCH",
+            "/repos/o/r/issues/123"
+        ));
+        // Not the collection (that is create_issue's POST), not other methods.
+        assert!(!matches(
+            "github",
+            &["update_issue"],
+            "api.github.com",
+            "PATCH",
+            "/repos/o/r/issues"
+        ));
+        assert!(!matches(
+            "github",
+            &["update_issue"],
+            "api.github.com",
+            "POST",
+            "/repos/o/r/issues/123"
+        ));
+        assert!(!matches(
+            "github",
+            &["update_issue"],
+            "api.github.com",
+            "GET",
+            "/repos/o/r/issues/123"
         ));
     }
 
@@ -765,6 +1393,197 @@ mod tests {
             "www.googleapis.com",
             "POST",
             probe
+        ));
+    }
+
+    // ── Apollo.io / PostHog / Clay (API-key apps) ─────────────────────
+    // Endpoint shapes verified against each provider's published OpenAPI.
+
+    #[test]
+    fn posthog_get_project_covers_the_current_project_probe() {
+        // Every project-scoped PostHog tool needs a project id, and
+        // `/api/projects/@current/` is how agents discover it. `get_project`
+        // must cover it on all three hosts, and stay fenced to one segment:
+        // it must never widen into `/api/projects/{id}/<resource>/`.
+        for host in ["us.posthog.com", "eu.posthog.com", "app.posthog.com"] {
+            assert!(matches(
+                "posthog",
+                &["get_project"],
+                host,
+                "GET",
+                "/api/projects/@current/"
+            ));
+            assert!(matches(
+                "posthog",
+                &["get_project"],
+                host,
+                "GET",
+                "/api/projects/12345/"
+            ));
+        }
+        assert!(!matches(
+            "posthog",
+            &["get_project"],
+            "us.posthog.com",
+            "GET",
+            "/api/projects/12345/feature_flags/"
+        ));
+        assert!(!matches(
+            "posthog",
+            &["get_project"],
+            "us.posthog.com",
+            "PATCH",
+            "/api/projects/12345/"
+        ));
+        // Org discovery rides `list_projects`; `@current` included.
+        assert!(matches(
+            "posthog",
+            &["list_projects"],
+            "eu.posthog.com",
+            "GET",
+            "/api/organizations/@current/"
+        ));
+        assert!(matches(
+            "posthog",
+            &["list_projects"],
+            "eu.posthog.com",
+            "GET",
+            "/api/organizations/"
+        ));
+    }
+
+    #[test]
+    fn apollo_bulk_and_task_state_endpoints_are_their_own_tools() {
+        // Bulk updates are POSTs on a fixed sub-path. They live in dedicated
+        // tools rather than as aliases of the PATCH `update_*` tools, so that
+        // granting "update one contact" never widens to "update every
+        // contact" — and vice versa.
+        assert!(matches(
+            "apollo-io",
+            &["bulk_update_contacts"],
+            "api.apollo.io",
+            "POST",
+            "/api/v1/contacts/bulk_update"
+        ));
+        assert!(matches(
+            "apollo-io",
+            &["bulk_update_contacts"],
+            "api.apollo.io",
+            "POST",
+            "/api/v1/contacts/update_owners"
+        ));
+        assert!(!matches(
+            "apollo-io",
+            &["update_contact"],
+            "api.apollo.io",
+            "POST",
+            "/api/v1/contacts/bulk_update"
+        ));
+        assert!(!matches(
+            "apollo-io",
+            &["bulk_update_contacts"],
+            "api.apollo.io",
+            "PATCH",
+            "/api/v1/contacts/abc123"
+        ));
+        // `bulk_update_contacts` must not swallow the create/search POSTs.
+        assert!(!matches(
+            "apollo-io",
+            &["bulk_update_contacts"],
+            "api.apollo.io",
+            "POST",
+            "/api/v1/contacts"
+        ));
+        assert!(!matches(
+            "apollo-io",
+            &["bulk_update_contacts"],
+            "api.apollo.io",
+            "POST",
+            "/api/v1/contacts/search"
+        ));
+        // Complete/skip are POSTs under a task id; `update_task` (PATCH on the
+        // id) does not cover them and they do not cover it.
+        assert!(matches(
+            "apollo-io",
+            &["complete_task"],
+            "api.apollo.io",
+            "POST",
+            "/api/v1/tasks/t1/skip"
+        ));
+        assert!(!matches(
+            "apollo-io",
+            &["update_task"],
+            "api.apollo.io",
+            "POST",
+            "/api/v1/tasks/t1/complete"
+        ));
+        assert!(!matches(
+            "apollo-io",
+            &["complete_task"],
+            "api.apollo.io",
+            "PATCH",
+            "/api/v1/tasks/t1"
+        ));
+    }
+
+    #[test]
+    fn apollo_enrich_tools_cover_the_credit_spending_lookups() {
+        // "Get complete person/organization info" spend credits exactly like
+        // enrichment, so they ride the enrich tools; the credit-free search
+        // and job-postings endpoints stay outside them.
+        assert!(matches(
+            "apollo-io",
+            &["enrich_person"],
+            "api.apollo.io",
+            "GET",
+            "/api/v1/people/66c8db577ed7f201b25c0eef"
+        ));
+        assert!(matches(
+            "apollo-io",
+            &["enrich_company"],
+            "api.apollo.io",
+            "GET",
+            "/api/v1/organizations/5e66b6381e05b4008c8331b8"
+        ));
+        assert!(!matches(
+            "apollo-io",
+            &["enrich_company"],
+            "api.apollo.io",
+            "GET",
+            "/api/v1/organizations/5e66b6381e05b4008c8331b8/job_postings"
+        ));
+        assert!(!matches(
+            "apollo-io",
+            &["enrich_person"],
+            "api.apollo.io",
+            "POST",
+            "/api/v1/mixed_people/api_search"
+        ));
+    }
+
+    #[test]
+    fn clay_search_reference_covers_both_query_grammars() {
+        assert!(matches(
+            "clay",
+            &["search_reference"],
+            "api.clay.com",
+            "GET",
+            "/public/v0/workflows/runs/query/reference"
+        ));
+        // The reference is read-only; running the query is a separate tool.
+        assert!(!matches(
+            "clay",
+            &["search_reference"],
+            "api.clay.com",
+            "POST",
+            "/public/v0/workflows/runs/query"
+        ));
+        assert!(matches(
+            "clay",
+            &["search_workflow_runs"],
+            "api.clay.com",
+            "POST",
+            "/public/v0/workflows/runs/query"
         ));
     }
 
@@ -888,6 +1707,171 @@ mod tests {
     }
 
     #[test]
+    fn navan_tools_scope_to_their_endpoints() {
+        // "Require approval for every write" compiles to write_all; it must
+        // catch every documented Navan write through the REAL matcher.
+        for (method, path) in [
+            ("PATCH", "/v1/expense/transactions"),
+            ("POST", "/v1/expense/custom-fields/customField1/options"),
+            ("PUT", "/v1/expense/gl-codes"),
+            ("PATCH", "/v1/expense/gl-codes/4000"),
+            ("PATCH", "/v1/expense/gl-code-settings"),
+            ("DELETE", "/v1/expense/gl-code-exclusions/4000"),
+            ("POST", "/v1/expense/tax-mappings/confirm"),
+            ("DELETE", "/v1/expense/tax-mappings/pending"),
+        ] {
+            assert!(
+                matches("navan", &["write_all"], "api.navan.com", method, path),
+                "write_all must gate {method} {path}"
+            );
+        }
+        // read_all is GET-only: it never covers a write.
+        assert!(!matches(
+            "navan",
+            &["read_all"],
+            "api.navan.com",
+            "PATCH",
+            "/v1/expense/transactions"
+        ));
+        // get_transaction covers the receipt sub-resources under one id.
+        for path in [
+            "/v1/expense/transactions/txn_1",
+            "/v1/expense/transactions/txn_1/receipt",
+            "/v1/expense/transactions/txn_1/receipt/download",
+        ] {
+            assert!(matches(
+                "navan",
+                &["get_transaction"],
+                "api.navan.com",
+                "GET",
+                path
+            ));
+        }
+        // A bookings permission does not open expense data.
+        assert!(!matches(
+            "navan",
+            &["list_bookings"],
+            "api.navan.com",
+            "GET",
+            "/v1/expense/card-transactions"
+        ));
+        // A GL-code permission covers both the collection and one code, and only
+        // its own methods: the exclusions endpoint is a separate tool.
+        assert!(matches(
+            "navan",
+            &["manage_gl_codes"],
+            "api.navan.com",
+            "PATCH",
+            "/v1/expense/gl-codes/4000"
+        ));
+        assert!(!matches(
+            "navan",
+            &["manage_gl_codes"],
+            "api.navan.com",
+            "POST",
+            "/v1/expense/gl-code-exclusions"
+        ));
+    }
+
+    #[test]
+    fn stripe_rules_cover_the_files_upload_host() {
+        // Stripe injects on api.stripe.com AND files.stripe.com (the Files API's
+        // separate upload host), but every catalog tool lists api.stripe.com
+        // only. Stripe is therefore a SINGLE-host-family app, so both whole-app
+        // and tool-scoped rules must still govern files.stripe.com — otherwise a
+        // request would carry the injected key while no rule matched it, the
+        // exact credentialed-but-ungoverned class this deferral closes.
+        assert!(matches(
+            "stripe",
+            &[],
+            "files.stripe.com",
+            "POST",
+            "/v1/files"
+        ));
+        assert!(matches(
+            "stripe",
+            &["write_all"],
+            "files.stripe.com",
+            "POST",
+            "/v1/files"
+        ));
+        assert!(matches(
+            "stripe",
+            &[],
+            "api.stripe.com",
+            "GET",
+            "/v1/charges"
+        ));
+    }
+
+    #[test]
+    fn stripe_write_gate_covers_both_api_namespaces() {
+        // The "require approval for every write" toggle compiles to the
+        // write_all wildcard. Stripe serves TWO namespaces and /v2 already
+        // carries money-moving writes, so a /v1-only gate would silently let
+        // every v2 write through. Assert through the REAL matcher, not the
+        // authored patterns.
+        for (method, path) in [
+            ("POST", "/v1/refunds"),
+            ("POST", "/v1/payouts"),
+            ("DELETE", "/v1/subscriptions/sub_123"),
+            ("POST", "/v2/money_management/payout_methods"),
+            ("POST", "/v2/core/accounts"),
+        ] {
+            assert!(
+                matches("stripe", &["write_all"], "api.stripe.com", method, path),
+                "write gate must cover {method} {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn stripe_read_only_permission_never_authorizes_a_write() {
+        // A read-scoped permission must not match a mutating request: read_all is
+        // GET-only, so the money-moving calls fall through to the rest of the
+        // compiled stack and are never admitted by the read allow.
+        for (method, path) in [
+            ("POST", "/v1/refunds"),
+            ("POST", "/v1/payouts"),
+            ("DELETE", "/v1/customers/cus_123"),
+            ("POST", "/v2/money_management/payout_methods"),
+        ] {
+            assert!(
+                !matches("stripe", &["read_all"], "api.stripe.com", method, path),
+                "a read-only permission must NOT authorize {method} {path}"
+            );
+        }
+        assert!(matches(
+            "stripe",
+            &["read_all"],
+            "api.stripe.com",
+            "GET",
+            "/v1/charges"
+        ));
+    }
+
+    #[test]
+    fn stripe_rules_never_reach_a_foreign_host() {
+        // A Stripe rule must not govern (or imply credentials for) hosts the
+        // provider does not inject on — including Stripe's own browser-facing
+        // hosts and a lookalike suffix an attacker could register.
+        for host in [
+            "dashboard.stripe.com",
+            "checkout.stripe.com",
+            "api.stripe.com.evil.example",
+        ] {
+            assert!(
+                !matches("stripe", &[], host, "GET", "/v1/charges"),
+                "whole-app rule must not reach {host}"
+            );
+            assert!(
+                !matches("stripe", &["read_all"], host, "GET", "/v1/charges"),
+                "tool rule must not reach {host}"
+            );
+        }
+    }
+
+    #[test]
     fn datadog_whole_app_covers_the_eu_region() {
         // EE-only provider: Datadog injects on .datadoghq.com AND .datadoghq.eu
         // but the catalog lists only *.datadoghq.com. A whole-app rule must
@@ -963,6 +1947,46 @@ mod tests {
             "api.affinity.co",
             "GET",
             "/v2/persons"
+        ));
+    }
+
+    #[test]
+    fn timeless_mcp_shares_the_rest_host_but_stays_its_own_tool() {
+        // Unlike Affinity, the Timeless MCP server lives on the SAME host as
+        // the REST API (the one injection host rule covers both), so the fence
+        // is the path alone: `/mcp/*` with or without the trailing slash, any
+        // method, and never a REST path or a lookalike prefix.
+        for (method, path) in [("POST", "/mcp/"), ("POST", "/mcp"), ("GET", "/mcp/")] {
+            assert!(
+                matches(
+                    "timeless",
+                    &["mcp_access"],
+                    "api.timeless.day",
+                    method,
+                    path
+                ),
+                "{method} {path}"
+            );
+        }
+        for path in ["/v1/meetings", "/mcpx", "/v1/mcp"] {
+            assert!(
+                !matches(
+                    "timeless",
+                    &["mcp_access"],
+                    "api.timeless.day",
+                    "POST",
+                    path
+                ),
+                "{path}"
+            );
+        }
+        // And the REST tools do not reach the MCP server.
+        assert!(!matches(
+            "timeless",
+            &["send_bot_to_link", "manage_webhooks"],
+            "api.timeless.day",
+            "POST",
+            "/mcp/"
         ));
     }
 

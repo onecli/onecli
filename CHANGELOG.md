@@ -1,5 +1,205 @@
 # Changelog
 
+## [3.4.0](https://github.com/onecli/onecli/compare/v3.3.1...v3.4.0) (2026-12-13)
+
+
+### Features
+
+* drop the recent sign-in check, refuse BETTER_AUTH_SECRETS, upgrade old databases through 3.1.0 ([#685](https://github.com/onecli/onecli/issues/685)) ([2fc68d4](https://github.com/onecli/onecli/commit/2fc68d4e251a4d42d79e22a8d56b872755edfa58))
+
+
+### Bug Fixes
+
+* refresh GitHub user tokens that expire ([#683](https://github.com/onecli/onecli/issues/683)) ([08fbf4f](https://github.com/onecli/onecli/commit/08fbf4fb8982903ad84603f0b65b079762ac3923))
+* scope gateway cors to the dashboard origin ([#473](https://github.com/onecli/onecli/issues/473)) ([5b82afe](https://github.com/onecli/onecli/commit/5b82afe4e4d5331b291cecbd68b8846a50a669f5))
+* sign in with AUTH_SECRET alone, and upgrade 1.x databases from before the migration history ([#688](https://github.com/onecli/onecli/issues/688)) ([cec026e](https://github.com/onecli/onecli/commit/cec026ec9070a935eb6eb25fd79659b765003e51))
+* upgrade better-auth to 1.7.30, clearing its four advisories ([#681](https://github.com/onecli/onecli/issues/681)) ([f430bd5](https://github.com/onecli/onecli/commit/f430bd509601d822978d4dc92c6d9f9db0c5a136))
+
+## [3.3.1](https://github.com/onecli/onecli/compare/v3.3.0...v3.3.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* revoke unclaimed sign-ins, scope machine cursors, finish the devices rollout, update dependencies ([#678](https://github.com/onecli/onecli/issues/678)) ([7ee0b0e](https://github.com/onecli/onecli/commit/7ee0b0e5807a082b086e87d3bfae7030376817a8))
+
+## [3.3.0](https://github.com/onecli/onecli/compare/v3.2.0...v3.3.0) (2026-12-11)
+
+
+### Features
+
+* devices and machines, the vault Access page, and access requests removed ([#675](https://github.com/onecli/onecli/issues/675)) ([9aabc7b](https://github.com/onecli/onecli/commit/9aabc7b2b59f63bfbca536ae47e952fd7c19deca))
+
+## [3.2.0](https://github.com/onecli/onecli/compare/v3.1.0...v3.2.0) (2026-12-10)
+
+
+### Features
+
+* agent sessions and services replace agents and items, identities and post-quantum TLS ([#670](https://github.com/onecli/onecli/issues/670)) ([e459039](https://github.com/onecli/onecli/commit/e459039cccc6ea0615a7778ef51fe8b0d5b1f0ac))
+
+## [3.1.0](https://github.com/onecli/onecli/compare/v3.0.0...v3.1.0) (2026-12-04)
+
+
+### Features
+
+* vault images, auth.md for agents, and request details in Activity ([#663](https://github.com/onecli/onecli/issues/663)) ([f58bfdb](https://github.com/onecli/onecli/commit/f58bfdb0406e877903ff3b46fac963f9ccd05fe8))
+
+## [3.0.0](https://github.com/onecli/onecli/compare/v2.20.0...v3.0.0) (2026-12-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* The hosted agent routes are gone from /v1: /agents runs, crons, channels, webhooks, memory, usage, evals, approval outcomes, library skills and sandbox ports, and /runs, /turns, /conversations, /usage, /skills, /runner, /runners, /channels, /channel-adapter, /hooks, /ssh-terminator, /preview-auth, /preview-relay, /org/channels, /org/skills and /org/skill-library.
+* Invitations are no longer part of this edition: /v1/invitations and /v1/org/invitations are not served.
+* An agent's credential (oc_agent_) on a route that is for a person now gets 403 with code person_required ("This call is for a person, not an agent."), where it used to get 401. Scripts that read 401 as "sign in again" should treat person_required as "use a person's key".
+* The self-hosted agent runner is gone: the runner, ssh-terminator and channel-adapter services leave docker-compose.yml, and the chart drops runner, sandboxes, channelAdapter and slackSharedApp with their RUNNER_*, TERMINATOR_*, CHANNEL_ADAPTER_* and SLACK_SHARED_* settings.
+* ENTERPRISE_ENABLED is no longer read: it leaves docker-compose.yml and the chart's enterpriseEnabled value, and everything in this repo is Apache-2.0.
+* API keys made before 3.0 (oc_ and oc_org_) stop working when the 3.0 migrations run: the table that held them is dropped. Make a new key at Settings > API keys and move the CLI, the SDK and your scripts to it (with a new key, the /v1 calls that act in a workspace need the X-Workspace-Id header).
+* Agent tokens made before 3.0 (aoc_) stop working: the gateway no longer takes them and the 3.0 migrations drop the column that held them. Connect each agent to its vault again (Connect agent in the dashboard, POST /v2/agents or a connect token) so it gets its own credential (oc_agent_), then remove the agents from before 3.0, which stay listed.
+* GET and POST /v1/agents and GET /v1/container-config answer 410 with the way forward: an agent connects with POST /v2/agents, GET /v2/agents lists the agents and an agent reads its gateway settings from GET /v2/agents/me. CLI and SDK releases that still call them fail with that message: update them.
+
+### Features
+
+* OneCLI 3.0, the agent vault ([#661](https://github.com/onecli/onecli/issues/661)) ([ba695ba](https://github.com/onecli/onecli/commit/ba695baefc249cc5c80e354293faa99726bf7ce3))
+
+## [2.20.0](https://github.com/onecli/onecli/compare/v2.19.0...v2.20.0) (2026-11-09)
+
+
+### Features
+
+* Settings modal, DM threads, Slack reactions, smooth chat streaming, browser dialogs ([#644](https://github.com/onecli/onecli/issues/644)) ([9d5c600](https://github.com/onecli/onecli/commit/9d5c6008f8c89de22d8dce7c0802c5952b9306e3))
+
+## [2.19.0](https://github.com/onecli/onecli/compare/v2.18.0...v2.19.0) (2026-11-05)
+
+
+### Features
+
+* context sizing, Approve similar, honest refusals, read-only home restarts, faster wakes ([#640](https://github.com/onecli/onecli/issues/640)) ([1d63469](https://github.com/onecli/onecli/commit/1d6346933ba0615fc5a313afcbb1c2a30f54dd0a))
+
+## [2.18.0](https://github.com/onecli/onecli/compare/v2.17.0...v2.18.0) (2026-11-03)
+
+
+### Features
+
+* Bitbucket Cloud, schedule checks, agents send files and post into threads, Codex logins ([#635](https://github.com/onecli/onecli/issues/635)) ([e98119c](https://github.com/onecli/onecli/commit/e98119cdd54b01d6a391e1664bd8a4d1b316d755))
+
+## [2.17.0](https://github.com/onecli/onecli/compare/v2.16.0...v2.17.0) (2026-10-31)
+
+
+### Features
+
+* PostgreSQL through the gateway, Zendesk and HeyReach, readable approval cards, Slack as you ([#631](https://github.com/onecli/onecli/issues/631)) ([4692e04](https://github.com/onecli/onecli/commit/4692e04a2068021d28c9073d68100b0bc96bfab8))
+
+## [2.16.0](https://github.com/onecli/onecli/compare/v2.15.0...v2.16.0) (2026-10-22)
+
+
+### Features
+
+* agents manage their webhooks, failed channel replies alert the owner, image previews in chat ([#622](https://github.com/onecli/onecli/issues/622)) ([903f2cf](https://github.com/onecli/onecli/commit/903f2cfad35000d92a470f8aa8b52d468f750b3e))
+
+## [2.15.0](https://github.com/onecli/onecli/compare/v2.14.0...v2.15.0) (2026-10-21)
+
+
+### Features
+
+* GitHub skill library, browser steps, private preview links, custom connections, multi-replica runner ([#620](https://github.com/onecli/onecli/issues/620)) ([bb78529](https://github.com/onecli/onecli/commit/bb78529a2cacbe96b22c64fc0c01a4b7de8a1b92))
+
+## [2.14.0](https://github.com/onecli/onecli/compare/v2.13.0...v2.14.0) (2026-10-14)
+
+
+### Features
+
+* missing OAuth permission warnings, Drive "Shared with me", Slack on Kubernetes ([#615](https://github.com/onecli/onecli/issues/615)) ([6a31200](https://github.com/onecli/onecli/commit/6a31200839dcf107303c829892333fd54a0ff8df))
+
+## [2.13.0](https://github.com/onecli/onecli/compare/v2.12.0...v2.13.0) (2026-10-14)
+
+
+### Features
+
+* Send now, live replies, workspace timezone, desktop browser, shared connections ([#613](https://github.com/onecli/onecli/issues/613)) ([6297366](https://github.com/onecli/onecli/commit/6297366dbe4b35f7176526a7399e30dd82eead43))
+
+## [2.12.0](https://github.com/onecli/onecli/compare/v2.11.2...v2.12.0) (2026-10-08)
+
+
+### Features
+
+* open tunnel lane for browsers, Runs and Network tabs in Activity ([#611](https://github.com/onecli/onecli/issues/611)) ([2174a54](https://github.com/onecli/onecli/commit/2174a54d1d48b26c0459bd612625584092a1c5c2))
+
+## [2.11.2](https://github.com/onecli/onecli/compare/v2.11.1...v2.11.2) (2026-10-08)
+
+
+### Bug Fixes
+
+* **publish:** log the chart job in through docker/login-action so cosign can sign ([#609](https://github.com/onecli/onecli/issues/609)) ([998e1fa](https://github.com/onecli/onecli/commit/998e1fa06c779ec0673680589d967c9d709990f0))
+
+## [2.11.1](https://github.com/onecli/onecli/compare/v2.11.0...v2.11.1) (2026-10-08)
+
+
+### Bug Fixes
+
+* **publish:** pin cosign-installer to an exact v4 tag so the chart job can start ([#607](https://github.com/onecli/onecli/issues/607)) ([d7c7c5f](https://github.com/onecli/onecli/commit/d7c7c5f8b25b971097d53763077de9e4705341bb))
+
+## [2.11.0](https://github.com/onecli/onecli/compare/v2.10.0...v2.11.0) (2026-10-08)
+
+
+### Features
+
+* Helm chart for Kubernetes self-hosting, agent webhooks, evals and run history ([#605](https://github.com/onecli/onecli/issues/605)) ([9a730fb](https://github.com/onecli/onecli/commit/9a730fb592671b49654be18c62204dfa8d298a4d))
+
+## [2.10.0](https://github.com/onecli/onecli/compare/v2.9.0...v2.10.0) (2026-10-07)
+
+
+### Features
+
+* Pylon integration, setup-guide links on every connect surface, and a two-image agent sandbox ([#603](https://github.com/onecli/onecli/issues/603)) ([c378134](https://github.com/onecli/onecli/commit/c378134e06213644845c98f28009deb370fb9ab1))
+
+## [2.9.0](https://github.com/onecli/onecli/compare/v2.8.0...v2.9.0) (2026-10-06)
+
+
+### Features
+
+* Circleback integration, Navan paste cleaning and agent API-docs hints ([#601](https://github.com/onecli/onecli/issues/601)) ([37e0e21](https://github.com/onecli/onecli/commit/37e0e21d41cb0b22cc3dc32e4c3ca2736ee72e73))
+
+## [2.8.0](https://github.com/onecli/onecli/compare/v2.7.0...v2.8.0) (2026-10-06)
+
+
+### Features
+
+* Google Drive folder permissions, Navan + Timeless apps, grouped Slack approvals, OAuth refresh hardening, egress guard ([#599](https://github.com/onecli/onecli/issues/599)) ([93a639b](https://github.com/onecli/onecli/commit/93a639b9ab1c626a86786413a24339e738d8933c))
+
+## [2.7.0](https://github.com/onecli/onecli/compare/v2.6.0...v2.7.0) (2026-10-03)
+
+
+### Features
+
+* Salesforce and new apps, readable approval cards, send_file, agent-to-agent messaging ([#596](https://github.com/onecli/onecli/issues/596)) ([33ad3d3](https://github.com/onecli/onecli/commit/33ad3d3e8f561658cc84b310a10824207d69fe32))
+
+
+### Bug Fixes
+
+* invite dead ends, apps in agent channels, and a browser-ready agent image ([#554](https://github.com/onecli/onecli/issues/554)) ([3e595ef](https://github.com/onecli/onecli/commit/3e595ef04d1af420aab35bbe014967d1024e3d86))
+* **web:** preserve API status for malformed error bodies ([#559](https://github.com/onecli/onecli/issues/559)) ([8ea47cd](https://github.com/onecli/onecli/commit/8ea47cd88973742e482791600f71199834b54b22))
+
+## [2.6.0](https://github.com/onecli/onecli/compare/v2.5.0...v2.6.0) (2026-09-07)
+
+
+### Features
+
+* outbound channel capabilities on an approval loop ([#550](https://github.com/onecli/onecli/issues/550)) ([2a891f1](https://github.com/onecli/onecli/commit/2a891f1b79882b18064f3b228ad8a037df52addc))
+
+## [2.5.0](https://github.com/onecli/onecli/compare/v2.4.0...v2.5.0) (2026-09-03)
+
+
+### Features
+
+* Slack reach grants, Stripe integration, and live turn narration ([#547](https://github.com/onecli/onecli/issues/547)) ([d34bad9](https://github.com/onecli/onecli/commit/d34bad9ba78c74db8fcfbfcc11eb3613ea571301))
+
+
+### Bug Fixes
+
+* AWS Marketplace billing, person reach grants, and the Slack progress card ([#548](https://github.com/onecli/onecli/issues/548)) ([a747a8e](https://github.com/onecli/onecli/commit/a747a8eafe792f6b264003de8ce884dd368ca702))
+* **gateway:** bound upstream response-header wait and rotate suspect client pools ([#541](https://github.com/onecli/onecli/issues/541)) ([630a8ce](https://github.com/onecli/onecli/commit/630a8cec514c64232c29d0c53b05667d52841728))
+* **security:** restrict credentialed CORS to trusted origins ([#520](https://github.com/onecli/onecli/issues/520)) ([51eb53f](https://github.com/onecli/onecli/commit/51eb53ff97046f17dd66de2255106c2b01242f04))
+
 ## [2.4.0](https://github.com/onecli/onecli/compare/v2.3.1...v2.4.0) (2026-09-01)
 
 
@@ -196,7 +396,7 @@
 ### Features
 
 * per-agent granular access for app connections ([#366](https://github.com/onecli/onecli/issues/366)) ([622cb26](https://github.com/onecli/onecli/commit/622cb267c61e4769ed7bfd70499ad45bf816ea63))
-* sync shared changes from cloud ([#368](https://github.com/onecli/onecli/issues/368)) ([a05782b](https://github.com/onecli/onecli/commit/a05782b83c47b3025593a7c09459d37e0a36dc03))
+* platform updates ([#368](https://github.com/onecli/onecli/issues/368)) ([a05782b](https://github.com/onecli/onecli/commit/a05782b83c47b3025593a7c09459d37e0a36dc03))
 * **vault:** 1Password as a secret value source ([#113](https://github.com/onecli/onecli/issues/113)) ([ccdfe8d](https://github.com/onecli/onecli/commit/ccdfe8daf09203c169afc2f50d5b7d754c6a8dde))
 
 ## [1.36.0](https://github.com/onecli/onecli/compare/v1.35.1...v1.36.0) (2026-06-10)
@@ -257,7 +457,7 @@
 
 ### Bug Fixes
 
-* sync shared changes from cloud repo ([#328](https://github.com/onecli/onecli/issues/328)) ([c9932a4](https://github.com/onecli/onecli/commit/c9932a4457a9c5bf872b4472e9ad5d40908aaad0))
+* platform updates ([#328](https://github.com/onecli/onecli/issues/328)) ([c9932a4](https://github.com/onecli/onecli/commit/c9932a4457a9c5bf872b4472e9ad5d40908aaad0))
 
 ## [1.32.1](https://github.com/onecli/onecli/compare/v1.32.0...v1.32.1) (2026-05-29)
 
@@ -271,7 +471,7 @@
 
 ### Features
 
-* sync shared changes from cloud repo ([#323](https://github.com/onecli/onecli/issues/323)) ([55629b1](https://github.com/onecli/onecli/commit/55629b1cb2de7db16e7ad922c195ad1eb6cb3935))
+* platform updates ([#323](https://github.com/onecli/onecli/issues/323)) ([55629b1](https://github.com/onecli/onecli/commit/55629b1cb2de7db16e7ad922c195ad1eb6cb3935))
 
 
 ### Bug Fixes
@@ -497,7 +697,7 @@
 
 ### Bug Fixes
 
-* sync shared changes - deploy pages, migration export, schema updates ([#196](https://github.com/onecli/onecli/issues/196)) ([1747791](https://github.com/onecli/onecli/commit/1747791016bc2bf8f8445682ab51e2d72eee1abb))
+* deploy pages, migration export, schema updates ([#196](https://github.com/onecli/onecli/issues/196)) ([1747791](https://github.com/onecli/onecli/commit/1747791016bc2bf8f8445682ab51e2d72eee1abb))
 
 ## [1.18.0](https://github.com/onecli/onecli/compare/v1.17.0...v1.18.0) (2026-04-16)
 

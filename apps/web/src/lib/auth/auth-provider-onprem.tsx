@@ -4,7 +4,7 @@ import { useCallback, useMemo, type ReactNode } from "react";
 import { readExternalAuthId } from "@onecli/api/lib/better-auth-contract";
 import { AuthContext } from "@/providers/auth-provider";
 import type { AuthUser, AuthContextValue } from "@/lib/auth/types";
-import { createOnpremAuthClient } from "@/lib/auth/auth-client";
+import { getOnpremAuthClient } from "@/lib/auth/auth-client";
 import { authErrorMessage } from "@/lib/auth/auth-errors";
 
 /**
@@ -17,9 +17,9 @@ import { authErrorMessage } from "@/lib/auth/auth-errors";
  * so the redirect that follows a login would never fire.
  */
 export const OnpremAuthProvider = ({ children }: { children: ReactNode }) => {
-  // Built here rather than at module scope: the client is pointed at the API
-  // origin, which a prebuilt image learns at runtime from the page.
-  const client = useMemo(() => createOnpremAuthClient(), []);
+  // The tab's one client (see getOnpremAuthClient): a client per render
+  // sent a session request for every render React threw away.
+  const client = getOnpremAuthClient();
   const { data, isPending } = client.useSession();
 
   const user = useMemo<AuthUser | null>(() => {

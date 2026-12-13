@@ -301,7 +301,7 @@ export const AppToolsPicker = ({
                     <span className="flex min-w-0 flex-col gap-0.5">
                       <span className="flex items-center gap-2 text-xs font-semibold">
                         {headerLabel}
-                        <span className="bg-muted text-muted-foreground inline-flex items-center rounded-full px-1.5 py-0.5 text-[11px] font-medium tabular-nums">
+                        <span className="bg-muted text-muted-foreground inline-flex items-center rounded-none px-1.5 py-0.5 text-[11px] font-medium tabular-nums">
                           {/* Fraction only while STRICTLY partial-concrete; once
                               a complete umbrella covers the group, the bare total
                               shows. */}

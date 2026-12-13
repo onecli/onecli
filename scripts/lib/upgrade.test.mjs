@@ -1,6 +1,6 @@
-// The Node half of the upgrade decisions. Both guards here were previously
-// mutation-invisible: rewriting isPullableRef to `return true`, or deleting the
-// whole ownership check, left the suite green because nothing imported them.
+// The Node half of the upgrade decisions. The ownership guard was previously
+// mutation-invisible: deleting the whole check left the suite green because
+// nothing imported it.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -14,70 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import {
-  agentImageRef,
-  composeProjectOwner,
-  isPullableRef,
-} from "./upgrade.mjs";
-
-const envStub = (values) => ({ get: (k) => values[k] });
-
-test("only references naming a registry host are pulled", () => {
-  // Everything else is a Docker Hub shorthand: `onecli-agent:dev` becomes
-  // docker.io/library/onecli-agent, so pulling it would fetch whatever a
-  // squatter published there over a locally built image.
-  for (const ref of [
-    "ghcr.io/onecli/onecli-agent:2.1.0",
-    "ghcr.io/o/a@sha256:abc",
-    "localhost:5000/foo:1",
-    "myreg:5000/team/img:1",
-    "docker.io/library/onecli-agent:dev",
-  ])
-    assert.equal(isPullableRef(ref), true, ref);
-
-  for (const ref of [
-    "onecli-agent:dev",
-    "onecli-agent",
-    "onecli/onecli-agent:dev",
-    "localhost/foo:1",
-    "/foo:1",
-    "",
-  ])
-    assert.equal(isPullableRef(ref), false, JSON.stringify(ref));
-});
-
-test("the agent image defaults to the compose default", () => {
-  assert.equal(
-    agentImageRef(envStub({}), {}),
-    "ghcr.io/onecli/onecli-agent:latest",
-  );
-  assert.equal(
-    agentImageRef(envStub({ ONECLI_VERSION: "2.1.0" }), {}),
-    "ghcr.io/onecli/onecli-agent:2.1.0",
-  );
-  assert.equal(
-    agentImageRef(envStub({ RUNNER_AGENT_IMAGE: "onecli-agent:dev" }), {}),
-    "onecli-agent:dev",
-  );
-});
-
-test("a shell value beats the env file, exactly as compose interpolates", () => {
-  // The runner reads RUNNER_AGENT_IMAGE through compose, so resolving it by a
-  // different precedence here would pull one image and start agents on
-  // another. This is the mismatch the parity test now also checks live.
-  assert.equal(
-    agentImageRef(envStub({ RUNNER_AGENT_IMAGE: "ghcr.io/acme/file:1" }), {
-      RUNNER_AGENT_IMAGE: "ghcr.io/acme/shell:2",
-    }),
-    "ghcr.io/acme/shell:2",
-  );
-  assert.equal(
-    agentImageRef(envStub({ ONECLI_VERSION: "2.0.0" }), {
-      ONECLI_VERSION: "2.1.0",
-    }),
-    "ghcr.io/onecli/onecli-agent:2.1.0",
-  );
-});
+import { composeProjectOwner } from "./upgrade.mjs";
 
 const withCheckout = (fn) => {
   const root = mkdtempSync(join(tmpdir(), "onecli-owner-"));

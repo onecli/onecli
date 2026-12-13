@@ -22,14 +22,16 @@
 //! (non-secret) workspace id — the sunset criterion is those log counts
 //! going quiet, attributable per workspace/org.
 //!
+//! LEFT ON PURPOSE by the services and agent sessions change (December 2026).
+//! It was looked at and not missed: it goes together with its API sibling,
+//! in a change of its own, with notice to the people on those releases.
+//!
 //! TEMPORARY — delete this module at sunset: remove `pub mod compat` from
 //! this crate's `lib.rs`, the two `.or_else(...legacy_workspace_header...)`
 //! fallbacks in `context`'s `auth` (session + org-key header reads),
 //! the [`LEGACY_WORKSPACE_HEADER`] element in `server`'s CORS
 //! `allow_headers`, the [`dual_emit_legacy_workspace`] call inside
-//! `approval::pending_approval_row`, the
-//! `#[serde(alias = "project_id")]` on
-//! `approval::PendingApproval::workspace_id`, and the
+//! `approval::pending_approval_row`, and the
 //! `"(formerly X-Project-Id)"` hint in the three `AuthError` messages in
 //! `context`'s `auth` (plus their pinned e2e assertions). The sibling
 //! Node layer is `packages/api/src/lib/legacy-project-compat.ts`.

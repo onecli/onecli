@@ -29,7 +29,7 @@ use tracing::{info, warn};
 /// Sized against the tightest real budget — the all-in-one container gets
 /// Docker's default 10s between SIGTERM and SIGKILL — with a second of
 /// headroom, so even a fully-burned shutdown still gets to log that it
-/// finished. ECS allows 30s.
+/// finished. Orchestrators commonly allow 30s.
 const DEFAULT_SHUTDOWN_SECS: u64 = 9;
 
 const SHUTDOWN_SECS_ENV: &str = "GATEWAY_SHUTDOWN_TIMEOUT_SECS";
@@ -126,6 +126,19 @@ impl Signal {
         // Err is unreachable: the sender is a `'static` that is never dropped.
         let _ = self.0.wait_for(|&down| down).await;
     }
+}
+
+/// Test-only signal on a channel of its own, with the call that fires it.
+/// It never touches the process's signal, so firing it leaves every
+/// [`subscribe`]d connection alone, and tests in one binary do not see each
+/// other's. Not `#[cfg(test)]`: a dependency's test cfg is invisible to a
+/// dependent's test build. Hidden instead: test support, not API.
+#[doc(hidden)]
+pub fn test_signal() -> (Signal, impl FnOnce()) {
+    let (tx, rx) = watch::channel(false);
+    (Signal(rx), move || {
+        let _ = tx.send(true);
+    })
 }
 
 /// Keeps [`drain_connections`] waiting for as long as it is alive.
@@ -235,6 +248,28 @@ mod tests {
             .map(|_| TaskGuard { _tx: tx.clone() })
             .collect::<Vec<_>>();
         ((tx, rx), guards)
+    }
+
+    /// Whether `signal` has fired, without waiting for it.
+    async fn fired(signal: &mut Signal) -> bool {
+        tokio::select! {
+            biased;
+            () = signal.wait() => true,
+            () = std::future::ready(()) => false,
+        }
+    }
+
+    /// The test signal fires alone: the process's own signal stays unfired.
+    #[tokio::test]
+    async fn a_test_signal_fires_without_the_process_signal() {
+        let (mut test, fire) = test_signal();
+        let mut process = subscribe();
+
+        assert!(!fired(&mut test).await);
+        fire();
+        assert!(fired(&mut test).await);
+        assert!(!fired(&mut process).await);
+        assert!(!*signal_tx().borrow());
     }
 
     #[tokio::test]

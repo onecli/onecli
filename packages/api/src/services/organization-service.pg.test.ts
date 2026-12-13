@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 
-import { proofDatabaseUrl } from "../testing/pg-proof.js";
+import { proofDatabaseUrl, waitForLockWaiters } from "../testing/pg-proof.js";
+import { orgNameFromEmail } from "../lib/email-org-name";
 
 /**
  * `ensureUserOrganization` on REAL PostgreSQL — the first-registration
@@ -14,8 +15,9 @@ import { proofDatabaseUrl } from "../testing/pg-proof.js";
  *    org slug → a 500 on first registration);
  *  - the crashed-bootstrap partial state (owner membership whose org has zero
  *    workspaces) is repaired in place — pre-fix it wedged every session sync;
- *  - any other membership-without-workspace shape falls through to a fresh
- *    personal org (today's behavior, no new grants inside admin-managed orgs);
+ *  - any other active membership (a person who joined an organization)
+ *    gets their organization and no vault: nothing is made, and never a
+ *    second organization of their own;
  *  - a slug collision against a writer that does NOT take the lock still
  *    rethrows when there is nothing to converge on (the EE duplicate-name 409
  *    depends on P2002 escaping).
@@ -32,8 +34,6 @@ let db: Db;
 let svc: OrgService;
 
 const P = "orgboot-";
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 let userSeq = 0;
 /** A P-keyed user row; everything else this suite creates hangs off one. */
@@ -83,9 +83,6 @@ const reset = async () => {
     where: { userId: { in: userIds } },
   });
   if (orgIds.length > 0) {
-    await db.apiKey.deleteMany({
-      where: { workspace: { organizationId: { in: orgIds } } },
-    });
     await db.workspaceAccess.deleteMany({
       where: { workspace: { organizationId: { in: orgIds } } },
     });
@@ -99,6 +96,12 @@ const reset = async () => {
   }
   if (userIds.length > 0)
     await db.user.deleteMany({ where: { id: { in: userIds } } });
+};
+
+/** The vault a bootstrap made. A bootstrap that made none fails the test. */
+const vaultIdOf = (made: { workspace: { id: string } | null }): string => {
+  if (!made.workspace) throw new Error("the bootstrap made no vault");
+  return made.workspace.id;
 };
 
 describe.skipIf(!PROOF_URL)(
@@ -132,16 +135,24 @@ describe.skipIf(!PROOF_URL)(
       expect(membership?.role).toBe("owner");
       expect(membership?.organizationId).toBe(result.organization.id);
       const workspace = await db.workspace.findUniqueOrThrow({
-        where: { id: result.workspace.id },
+        where: { id: vaultIdOf(result) },
       });
       expect(workspace.organizationId).toBe(result.organization.id);
       expect(workspace.createdByUserId).toBe(user.id);
-      // The workspace is born seeded: personal API key + owner access binding.
+      // An ordinary vault, named after its person. Nothing marks it as
+      // theirs alone.
+      expect(workspace.name).toBe(`${user.id}'s vault`);
+      expect(workspace.slug).toBe(`${user.id}-s-vault`);
       expect(
-        await db.apiKey.count({
-          where: { userId: user.id, workspaceId: workspace.id, kind: "user" },
+        await db.workspace.count({
+          where: { organizationId: result.organization.id },
         }),
       ).toBe(1);
+      // The workspace is born with its owner access binding and no key: a
+      // key is made only when a person asks for one.
+      expect(await db.managingKey.count({ where: { userId: user.id } })).toBe(
+        0,
+      );
       expect(
         await db.workspaceAccess.count({
           where: { userId: user.id, workspaceId: workspace.id },
@@ -156,7 +167,7 @@ describe.skipIf(!PROOF_URL)(
       const second = await svc.ensureUserOrganization(user.id, user.email);
 
       expect(second.created).toBe(false);
-      expect(second.workspace.id).toBe(first.workspace.id);
+      expect(second.workspace?.id).toBe(first.workspace?.id);
       expect(
         await db.organizationMember.count({ where: { userId: user.id } }),
       ).toBe(1);
@@ -170,7 +181,7 @@ describe.skipIf(!PROOF_URL)(
         svc.ensureUserOrganization(user.id, user.email),
       ]);
 
-      expect(a.workspace.id).toBe(b.workspace.id);
+      expect(a.workspace?.id).toBe(b.workspace?.id);
       expect([a.created, b.created].sort()).toEqual([false, true]);
       expect(
         await db.organizationMember.count({ where: { userId: user.id } }),
@@ -219,13 +230,15 @@ describe.skipIf(!PROOF_URL)(
       );
 
       const winnerWorkspaceId = await winnerReady;
+      let settledEarly = false;
       const loser = svc.ensureUserOrganization(user.id, user.email);
+      void loser.then(
+        () => (settledEarly = true),
+        () => (settledEarly = true),
+      );
       // The loser must be WAITING on the advisory lock, not running ahead on
       // the pre-commit snapshot (which would re-create the P2002 race).
-      const settledEarly = await Promise.race([
-        loser.then(() => true),
-        sleep(400).then(() => false),
-      ]);
+      await waitForLockWaiters(db, { queryLike: "%pg_advisory_xact_lock%" });
       expect(settledEarly).toBe(false);
 
       release();
@@ -233,7 +246,7 @@ describe.skipIf(!PROOF_URL)(
       const converged = await loser;
 
       expect(converged.created).toBe(false);
-      expect(converged.workspace.id).toBe(winnerWorkspaceId);
+      expect(converged.workspace?.id).toBe(winnerWorkspaceId);
       expect(
         await db.organizationMember.count({ where: { userId: user.id } }),
       ).toBe(1);
@@ -257,24 +270,23 @@ describe.skipIf(!PROOF_URL)(
       expect(result.created).toBe(false);
       expect(result.organization.id).toBe(`${P}repair-org`);
       const workspace = await db.workspace.findUniqueOrThrow({
-        where: { id: result.workspace.id },
+        where: { id: vaultIdOf(result) },
       });
       expect(workspace.organizationId).toBe(`${P}repair-org`);
-      // Repair lands in an org with history — the slug carries the userId
-      // suffix so it can never collide.
-      expect(workspace.slug).toContain(user.id.slice(0, 8));
-      expect(
-        await db.apiKey.count({
-          where: { userId: user.id, workspaceId: workspace.id, kind: "user" },
-        }),
-      ).toBe(1);
+      // It is the same ordinary vault a fresh bootstrap makes.
+      expect(workspace.name).toBe(`${user.id}'s vault`);
+      expect(workspace.slug).toBe(`${user.id}-s-vault`);
+      // The repaired workspace is born with no key too.
+      expect(await db.managingKey.count({ where: { userId: user.id } })).toBe(
+        0,
+      );
       // No second organization was minted.
       expect(
         await db.organizationMember.count({ where: { userId: user.id } }),
       ).toBe(1);
     });
 
-    it("does NOT repair inside an org that still has other workspaces — fresh org instead", async () => {
+    it("makes nothing for an owner whose org has other workspaces: their org, no vault, no second org", async () => {
       const user = await makeUser("owner-other-ws");
       await db.organization.create({
         data: {
@@ -297,9 +309,13 @@ describe.skipIf(!PROOF_URL)(
 
       const result = await svc.ensureUserOrganization(user.id, user.email);
 
-      expect(result.created).toBe(true);
-      expect(result.organization.id).not.toBe(`${P}other-ws-org`);
-      // The admin-managed org gained nothing.
+      expect(result.created).toBe(false);
+      expect(result.organization.id).toBe(`${P}other-ws-org`);
+      expect(result.workspace).toBeNull();
+      expect(
+        await db.organizationMember.count({ where: { userId: user.id } }),
+      ).toBe(1);
+      // The org gained nothing.
       expect(
         await db.workspace.count({
           where: { organizationId: `${P}other-ws-org` },
@@ -307,7 +323,7 @@ describe.skipIf(!PROOF_URL)(
       ).toBe(1);
     });
 
-    it("does NOT repair for a non-owner membership — fresh org instead", async () => {
+    it("makes nothing for a person who joined an organization: no vault, and no organization of their own", async () => {
       const user = await makeUser("member");
       await db.organization.create({
         data: {
@@ -322,8 +338,17 @@ describe.skipIf(!PROOF_URL)(
 
       const result = await svc.ensureUserOrganization(user.id, user.email);
 
-      expect(result.created).toBe(true);
-      expect(result.organization.id).not.toBe(`${P}member-org`);
+      // Joining makes no vault. A second organization for someone who
+      // already has one is never made.
+      expect(result.created).toBe(false);
+      expect(result.organization.id).toBe(`${P}member-org`);
+      expect(result.workspace).toBeNull();
+      expect(
+        await db.organizationMember.count({ where: { userId: user.id } }),
+      ).toBe(1);
+      expect(
+        await db.workspace.count({ where: { createdByUserId: user.id } }),
+      ).toBe(0);
       expect(
         await db.workspace.count({
           where: { organizationId: `${P}member-org` },
@@ -359,12 +384,13 @@ describe.skipIf(!PROOF_URL)(
       const user = await makeUser("collide");
       // A foreign org already holds this user's deterministic slug — the shape
       // an unlocked writer (EE create, a pre-fix install) can leave behind.
-      const localPart = user.email.split("@")[0];
+      // The slug comes from the org name, which comes from the email.
+      const orgName = orgNameFromEmail(user.email) ?? "personal";
       await db.organization.create({
         data: {
           id: `${P}collide-org`,
           name: "squatter",
-          slug: `${localPart}-${user.id.slice(0, 8)}`,
+          slug: `${svc.slugify(orgName)}-${user.id.slice(0, 8)}`,
         },
       });
 

@@ -97,7 +97,7 @@ describe("upstream response-header deadline", () => {
       const res = await throughProxy(gw.origin, {
         method: "POST",
         url: dead.url("/orders"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         body: '{"charge":true}',
         headers: { "content-type": "application/json" },
         timeoutMs: 15_000,
@@ -140,7 +140,7 @@ describe("upstream response-header deadline", () => {
       const started = Date.now();
       const res = await throughProxy(gw.origin, {
         url: slow.url("/download"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         timeoutMs: 30_000,
       });
       const elapsed = Date.now() - started;

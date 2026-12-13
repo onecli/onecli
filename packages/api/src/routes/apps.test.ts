@@ -6,41 +6,53 @@ import type { ApiEnv } from "../types";
 // only the public projection (id/name/description) — the endpoint mapping
 // (hostPattern/pathPattern/method/aliasPatterns) never leaves the server.
 
-const ORG_KEY = "oc_org_test-key";
-
-// Hermetic to the ambient edition (CI runs with NEXT_PUBLIC_EDITION=cloud):
-// pin everything before any import evaluates (vi.hoisted runs first).
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+// Select default access checks before any import evaluates. The key is made
+// here too: this file imports the app at the top, so the stand-in database
+// is built before any plain `const` of the file is set.
+const ORG_KEY = await vi.hoisted(async () => {
+  const { installTestCapabilities } =
+    await import("../testing/build-capabilities");
+  installTestCapabilities(false);
   process.env.SECRET_ENCRYPTION_KEY = "test-oauth-state-secret";
   process.env.OAUTH_STATE_SECRET = "test-oauth-state-secret";
+  // A key is found by its hash, and a hash needs the pepper. A test
+  // value, in parts so the file holds no key-shaped literal.
+  process.env.CREDENTIAL_PEPPER_SECRET = [
+    "unit-credential-pepper",
+    "0123456789abcdef",
+  ].join("-");
+  const { oldKeyToken } = await import("../testing/old-key");
+  return oldKeyToken("46", "organization");
 });
 
-vi.mock("@onecli/db", () => ({
-  Prisma: {},
-  db: {
-    apiKey: {
-      findUnique: async ({ where }: { where: { key: string } }) =>
-        where.key === ORG_KEY
-          ? {
-              userId: "user-1",
-              organizationId: "org-1",
-              scope: "organization",
-            }
-          : null,
+vi.mock("@onecli/db", async () => {
+  const { mockedOldKeys } = await import("../testing/old-key-mock");
+  return {
+    Prisma: {},
+    db: {
+      managingKey: mockedOldKeys([
+        {
+          key: ORG_KEY,
+          userId: "user-1",
+          organizationId: "org-1",
+          workspaceId: null,
+        },
+      ]),
+      user: {
+        findUnique: async () => ({ email: "admin@example.com" }),
+      },
+      organizationMember: {
+        // The default access check asks for an active membership.
+        findFirst: async () => ({ userId: "user-1" }),
+        findUnique: async () => ({
+          organizationId: "org-1",
+          userId: "user-1",
+          role: "owner",
+        }),
+      },
     },
-    user: {
-      findUnique: async () => ({ email: "admin@example.com" }),
-    },
-    organizationMember: {
-      findUnique: async () => ({
-        organizationId: "org-1",
-        userId: "user-1",
-        role: "owner",
-      }),
-    },
-  },
-}));
+  };
+});
 
 // Two known apps: "keyapp" has a permission definition, "noperm" does not.
 // The "ghost" permission definition below has no app at all.

@@ -10,7 +10,8 @@
     "paths": {
       "@/*": ["./src/*"],
       "@dashboard/*": ["./src/app/(dashboard)/_components/*"],
-      "@onecli/ui/*": ["../../packages/ui/src/*"]
+      "@onecli/ui/*": ["../../packages/ui/src/*"],
+      "@private/*": ["./src/private/*", "./src/private-fallback/*"]
     }
   },
   "include": [

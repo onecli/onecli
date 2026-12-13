@@ -8,7 +8,7 @@
 # ──────────────────────────────────────────────
 # Stage 1: Prepare Node.js base
 # ──────────────────────────────────────────────
-FROM node:22.23.2-alpine3.24 AS base
+FROM node:22.23.4-alpine3.24 AS base
 RUN corepack enable && corepack prepare pnpm@9.0.0 --activate
 WORKDIR /app
 
@@ -61,11 +61,9 @@ RUN pnpm --filter @onecli/db generate
 # ──────────────────────────────────────────────
 # Stage 6: Production runner
 # ──────────────────────────────────────────────
-FROM node:22.23.2-alpine3.24 AS runner
-# Dual-licensed image contents: Apache-2.0 plus the enterprise-licensed ee/
-# paths compiled/bundled into every edition — see LICENSE and
-# LICENSE-ENTERPRISE at the repository root.
-LABEL org.opencontainers.image.licenses="Apache-2.0 AND LicenseRef-OneCLI-Enterprise"
+FROM node:22.23.4-alpine3.24 AS runner
+# Image contents are Apache-2.0, see LICENSE at the repository root.
+LABEL org.opencontainers.image.licenses="Apache-2.0"
 WORKDIR /app
 
 # tini as PID 1: Node is not an init (signal handling differs, orphans are

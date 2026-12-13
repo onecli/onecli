@@ -2,11 +2,21 @@ import { beforeAll, afterAll, describe, expect, it, vi } from "vitest";
 
 // Self-hosted only, and the code under test reaches Prisma at module load —
 // see the sibling adoption proof for why both pins have to be hoisted.
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+await vi.hoisted(async () => {
+  (await import("../testing/build-capabilities")).installTestCapabilities(
+    false,
+  );
   const proofUrl = process.env.POLICY_PROOF_DATABASE_URL;
   if (proofUrl) process.env.DATABASE_URL = proofUrl;
 });
+
+// This suite signs up several people to prove the identity library itself,
+// so it runs as a build with a team (an access check installed). One person
+// on a build without one is proven in one-person.pg.test.ts.
+vi.mock("./build-features", () => ({
+  buildFeaturesOn: () => true,
+  markBuildFeaturesOn: () => undefined,
+}));
 
 import { randomUUID } from "node:crypto";
 import { db } from "@onecli/db";

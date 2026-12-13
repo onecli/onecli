@@ -15,14 +15,29 @@ import { configuredAppUrl } from "./app-origin";
  * stays on the dashboard. Third-party redirect URLs (payment checkout/return)
  * are that case.
  */
-export const dashboardUrl = (
-  path: string,
-  scope?: { workspaceId?: string; organizationId?: string },
+export const dashboardUrl = (path: string, fallbackOrigin?: string): string =>
+  `${configuredAppUrl() ?? fallbackOrigin ?? appOrigin()}${path}`;
+
+/**
+ * A vault's short link, `/v/<vaultId>`: it names no organization, and the
+ * dashboard forwards it into the vault. The one address of a vault that the
+ * API, the gateway and the CLI print. `query` is a fixed string of our own,
+ * its values already encoded.
+ */
+export const vaultShortUrl = (
+  vaultId: string,
+  query = "",
   fallbackOrigin?: string,
-): string => {
-  const base = configuredAppUrl() ?? fallbackOrigin ?? appOrigin();
-  if (scope?.workspaceId) return `${base}/w/${scope.workspaceId}${path}`;
-  if (scope?.organizationId)
-    return `${base}/org/${scope.organizationId}${path}`;
-  return `${base}${path}`;
-};
+): string =>
+  dashboardUrl(`/v/${encodeURIComponent(vaultId)}${query}`, fallbackOrigin);
+
+/**
+ * The link that opens a vault with its Add service dialog on one app:
+ * `/v/<vaultId>?add=<app>`.
+ */
+export const addServiceUrl = (
+  vaultId: string,
+  app: string,
+  fallbackOrigin?: string,
+): string =>
+  vaultShortUrl(vaultId, `?add=${encodeURIComponent(app)}`, fallbackOrigin);

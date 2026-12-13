@@ -32,7 +32,8 @@ const onpremWorkspaceDefaultRule = (): BackfillRuleInput => ({
  * inverted at attach-model step 6: the workspace Default Rule has no UI any more,
  * so an inherited Block would be invisible AND unfixable — every workspace would
  * silently be allowlist-mode with nothing to show or change it. Access at
- * workspace level is expressed by agent credential grants now; a workspace's
+ * workspace level is expressed by each service's permission and by what an
+ * agent session is given now; a workspace's
  * terminal rule is not a posture dial.
  */
 export const onpremNewWorkspacePolicySeeder = {

@@ -1,5 +1,8 @@
 import { request as httpRequest } from "node:http";
 import { connect as netConnect } from "node:net";
+import { inject } from "vitest";
+
+import { isLookupTimeout, noteLookupRetry } from "./lookup-retry.js";
 
 /**
  * Driving the gateway as an agent does.
@@ -18,22 +21,45 @@ export interface ProxyResponse {
   json(): unknown;
 }
 
+/**
+ * The string fields of a JSON answer, read with no cast. A field that is
+ * not a string reads as missing. A body that is not an object fails the
+ * scene.
+ */
+export const stringFields = (
+  body: unknown,
+): Readonly<Record<string, string | undefined>> => {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new Error("the answer is not a JSON object");
+  }
+  return Object.fromEntries(
+    Object.entries(body).filter(
+      (field): field is [string, string] => typeof field[1] === "string",
+    ),
+  );
+};
+
 export interface ProxyRequestOptions {
   readonly method?: string;
   /** Absolute target URL, e.g. `http://127.0.0.1:41234/v1/models`. */
   readonly url: string;
-  /** Agent token. Omitted means an unauthenticated proxy request. */
+  /** The session's token. Omitted means an unauthenticated proxy request. */
   readonly token?: string;
+  /**
+   * Proxy username sent with `token`. Defaults to `x`, which names nothing;
+   * `service-<id>` names a service for the request.
+   */
+  readonly user?: string;
   readonly headers?: Readonly<Record<string, string>>;
   readonly body?: string;
   readonly timeoutMs?: number;
 }
 
-/** The convention the gateway parses: `Basic base64("x:<token>")`. */
-export const proxyAuthHeader = (token: string): string =>
-  `Basic ${Buffer.from(`x:${token}`).toString("base64")}`;
+/** The convention the gateway parses: `Basic base64("<user>:<token>")`, `x` by default. */
+export const proxyAuthHeader = (token: string, user = "x"): string =>
+  `Basic ${Buffer.from(`${user}:${token}`).toString("base64")}`;
 
-export const throughProxy = (
+const sendOnce = (
   gatewayOrigin: string,
   options: ProxyRequestOptions,
 ): Promise<ProxyResponse> => {
@@ -46,7 +72,10 @@ export const throughProxy = (
     ...options.headers,
   };
   if (options.token !== undefined) {
-    headers["proxy-authorization"] = proxyAuthHeader(options.token);
+    headers["proxy-authorization"] = proxyAuthHeader(
+      options.token,
+      options.user,
+    );
   }
   if (options.body !== undefined) {
     headers["content-length"] = String(Buffer.byteLength(options.body));
@@ -92,6 +121,38 @@ export const throughProxy = (
   });
 };
 
+/**
+ * {@link throughProxy} with the retry reported to `onRetry`. Exported for the
+ * harness's own test, which counts retries itself so that it adds nothing to
+ * the run's count.
+ */
+export const throughProxyReporting = async (
+  gatewayOrigin: string,
+  options: ProxyRequestOptions,
+  onRetry: (host: string) => void,
+): Promise<ProxyResponse> => {
+  const first = await sendOnce(gatewayOrigin, options);
+  if (!isLookupTimeout(first.status, first.body)) return first;
+  onRetry(new URL(options.url).hostname);
+  return sendOnce(gatewayOrigin, options);
+};
+
+/**
+ * Send one request through the gateway, as an agent's HTTP client would.
+ *
+ * Sent once more, and only once, when the gateway answers that its name
+ * lookup for the target timed out (see `lookup-retry.ts`). The gateway sent
+ * nothing in that case. Any other answer, and any transport error, is
+ * returned or thrown as it came.
+ */
+export const throughProxy = (
+  gatewayOrigin: string,
+  options: ProxyRequestOptions,
+): Promise<ProxyResponse> =>
+  throughProxyReporting(gatewayOrigin, options, (host) =>
+    noteLookupRetry(inject("lookupRetryLog"), host),
+  );
+
 /** A response body as the client actually received it, chunk by chunk. */
 export interface StreamedResponse {
   readonly status: number;
@@ -124,7 +185,10 @@ export const streamThroughProxy = (
     ...options.headers,
   };
   if (options.token !== undefined) {
-    headers["proxy-authorization"] = proxyAuthHeader(options.token);
+    headers["proxy-authorization"] = proxyAuthHeader(
+      options.token,
+      options.user,
+    );
   }
 
   return new Promise<StreamedResponse>((resolve, reject) => {
@@ -186,16 +250,25 @@ export interface ConnectResult {
 export const connectThroughProxy = (
   gatewayOrigin: string,
   authority: string,
-  options: { readonly token?: string; readonly timeoutMs?: number } = {},
+  options: {
+    readonly token?: string;
+    /** A whole `Proxy-Authorization` value, sent as it is. For shapes the
+     * token option cannot make, such as an empty token. */
+    readonly proxyAuthorization?: string;
+    readonly timeoutMs?: number;
+  } = {},
 ): Promise<ConnectResult> => {
   const gateway = new URL(gatewayOrigin);
 
   return new Promise<ConnectResult>((resolve, reject) => {
     const socket = netConnect(Number(gateway.port), gateway.hostname, () => {
+      const value =
+        options.proxyAuthorization ??
+        (options.token !== undefined
+          ? proxyAuthHeader(options.token)
+          : undefined);
       const auth =
-        options.token !== undefined
-          ? `Proxy-Authorization: ${proxyAuthHeader(options.token)}\r\n`
-          : "";
+        value !== undefined ? `Proxy-Authorization: ${value}\r\n` : "";
       socket.write(
         `CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n${auth}\r\n`,
       );
@@ -253,7 +326,7 @@ export const startHeldRequest = async (
 ): Promise<HeldRequest> => {
   const inFlight = throughProxy(gatewayOrigin, {
     ...options,
-    timeoutMs: 120_000,
+    timeoutMs: options.timeoutMs ?? 120_000,
   });
   let settled = false;
   // Attach a no-op rejection handler so a later failure is never an unhandled

@@ -8,16 +8,53 @@
 //! - [`forward`]: request forwarding, header filtering, policy enforcement,
 //!   unconnected-app interception
 //! - [`websocket`]: the upgrade leg, credential-injected and piped
-//! - [`hooks`]: the licensed pre/post-forward extension points
+//! - [`hooks`]: the pre/post-forward extension points
 //! - [`finalizers`] / [`transforms`]: request signing and body transforms
 //! - [`response`]: pre-built gateway responses
+//! - [`egress`]: the destination guard — no non-public upstream without an
+//!   operator allowlist entry
+#[cfg(test)]
+mod allow_plain_http_pg_test;
+pub mod approval_enrich;
 pub mod body;
+#[cfg(test)]
+mod byoc_groups_pg_test;
 pub mod connect;
+pub mod egress;
 pub mod finalizers;
 pub mod forward;
+pub mod github_org_access;
+#[cfg(test)]
+mod guidance_connections_pg_test;
 pub mod hints;
 pub mod hooks;
+mod log_redact;
+pub mod method_override;
 pub mod mitm;
+#[cfg(test)]
+mod open_call_check_pg_test;
+pub mod refresh;
+pub mod relay;
+#[cfg(test)]
+mod release_check_pg_test;
 pub mod response;
+#[cfg(test)]
+mod service_deleted_pg_test;
+#[cfg(test)]
+mod service_enabled_pg_test;
+#[cfg(test)]
+mod session_pg_test;
+mod session_stream;
+#[cfg(test)]
+mod shared_github_source_pg_test;
+pub mod stale_token;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+pub mod throttle;
 pub mod transforms;
+pub mod tunnel;
+#[cfg(test)]
+mod vault_borrow_pg_test;
+#[cfg(test)]
+mod vault_fence_pg_test;
 pub mod websocket;

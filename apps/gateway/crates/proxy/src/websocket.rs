@@ -5,7 +5,7 @@
 //! service. When a WebSocket upgrade is detected, the request is routed here
 //! instead of the normal reqwest-based forwarding path.
 
-use std::time::Duration;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use http_body_util::{Either, Full};
@@ -14,7 +14,7 @@ use hyper::client::conn::http1;
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tracing::{info, warn};
@@ -24,10 +24,9 @@ use policy::PolicyDecision;
 
 use super::hooks;
 use super::mitm::ResolvedRules;
+use super::relay;
 use super::response;
 use context::ProxyContext;
-
-const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
 const WEBSOCKET_HANDSHAKE_HEADERS: &[&str] = &[
     "upgrade",
@@ -65,7 +64,11 @@ pub fn is_websocket_upgrade(req: &Request<Incoming>) -> bool {
 
 fn is_websocket_forwarded_header(name: &HeaderName) -> bool {
     let s = name.as_str();
-    if s == "host" || s == "content-length" || s == crate::connect::CONNECTION_ID_HEADER {
+    if s == "host" || s == "content-length" || s == crate::connect::SERVICE_ID_HEADER {
+        return false;
+    }
+    // The agent's batch-grouping headers never leave the gateway.
+    if approval::BATCH_HEADERS.contains(&s) {
         return false;
     }
     if WEBSOCKET_HANDSHAKE_HEADERS.contains(&s) {
@@ -94,46 +97,57 @@ pub async fn handle_websocket(
     // `host` may be app-rewritten) — mirrors `forward_request`'s `policy_host`.
     policy_host: &str,
     rules: &ResolvedRules,
-    cache: &dyn CacheStore,
-    engine: &crate::connect::PolicyEngine,
-    proxy_ctx: &ProxyContext,
+    // Shared, so an open socket can check its services again later.
+    shared_cache: &Arc<dyn CacheStore>,
+    engine: &Arc<crate::connect::PolicyEngine>,
+    proxy_ctx: &Arc<ProxyContext>,
     // Resolved at CONNECT time against the operator's skip-verify configuration,
     // so this leg trusts exactly what the HTTP leg trusts.
     connector: &TlsConnector,
 ) -> Result<Response<Either<Full<Bytes>, http_body_util::StreamBody<hooks::BodyStream>>>> {
     let start = std::time::Instant::now();
+    let cache: &dyn CacheStore = shared_cache.as_ref();
     let path = req
         .uri()
         .path_and_query()
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
+    // Upgrades routinely carry their token in the query: log lines get this.
+    let log_path = super::log_redact::redact_for_log(&path);
 
-    let has_injections = rules.injects();
-
-    // An empty resource scope reaches nothing — refuse the upgrade outright
-    // (the HTTP path does the same in forward.rs).
-    if let Some(resp) = hooks::refuse_empty_scope(rules, proxy_ctx, policy_host, "GET", &path) {
-        warn!(host = %policy_host, path = %path, "empty resource scope — WebSocket upgrade denied");
+    // An upgrade is judged as GET everywhere below; one asking the upstream to
+    // run another method is refused (the HTTP path does the same in forward.rs).
+    if let Some(resp) = super::method_override::refuse(
+        proxy_ctx,
+        policy_host,
+        &hyper::Method::GET,
+        &path,
+        req.headers(),
+    ) {
         return Ok(resp);
     }
 
-    // Step-7 app-availability pre-check (DB-free — resolved at connect; see
+    let has_injections = rules.injects();
+
+    // An access limit that allows nothing reaches nothing: refuse the upgrade outright
+    // (the HTTP path does the same in forward.rs).
+    if let Some(resp) = hooks::refuse_empty_scope(rules, proxy_ctx, policy_host, "GET", &path) {
+        warn!(host = %policy_host, path = %log_path, "access limit allows nothing, WebSocket upgrade denied");
+        return Ok(resp);
+    }
+
+    // Reachable-apps pre-check (DB-free, resolved at connect; see
     // forward.rs). Governs only identifiable app providers, so raw/LLM hosts are
     // never blocked. WebSocket upgrades are GET. Matches on `policy_host`
     // (pre-rewrite + port-stripped), NOT the port-bearing/rewritten `host`.
     if let Some(provider) =
-        ee::principals::app_availability_block(policy_host, &path, &rules.available_apps)
+        context::hooks::app_access().refused_provider(policy_host, &path, &rules.reachable_apps)
     {
-        warn!(host = %policy_host, path = %path, provider = %provider, "WebSocket app unavailable to workspace — refusing request");
-        return Ok(ee::response::app_unavailable(
-            &provider,
-            "GET",
-            &path,
-            policy_host,
-        ));
+        warn!(host = %policy_host, path = %log_path, provider = %provider, "WebSocket app unavailable to workspace — refusing request");
+        return Ok(context::hooks::app_access().refusal(&provider, "GET", &path, policy_host));
     }
 
-    // The first-match engine over `policy_rules_v2` is authoritative. WebSocket
+    // The first-match engine over `policy_rules` is authoritative. WebSocket
     // blocks emit no telemetry today, so the matched rule is not attributed here
     // (allow-attribution for ws is out of scope) — only the decision is consumed.
     let (decision, _matched) = policy_engine::evaluate(
@@ -145,6 +159,7 @@ pub async fn handle_websocket(
         has_injections,
         policy::is_llm_host(host),
         rules.winning_connection_id.as_deref(),
+        &inject::secret_ids_on_path(&rules.injection_rules, &path),
         cache,
         &rules.policy_rules_v2,
     )
@@ -152,20 +167,22 @@ pub async fn handle_websocket(
 
     match &decision {
         PolicyDecision::BlockedByDefaultPolicy => {
-            warn!(host = %host, path = %path, "WebSocket BLOCKED by default deny policy");
+            warn!(host = %host, path = %log_path, "WebSocket BLOCKED by default deny policy");
             return Ok(response::blocked_by_default_policy(
                 "GET",
                 &path,
                 host,
+                proxy_ctx.session_id.as_deref(),
                 proxy_ctx.workspace_id.as_deref(),
             ));
         }
         PolicyDecision::Blocked { rule_name } => {
-            warn!(host = %host, path = %path, rule = %rule_name, "WebSocket BLOCKED by policy rule");
+            warn!(host = %host, path = %log_path, rule = %rule_name, "WebSocket BLOCKED by policy rule");
             return Ok(response::blocked_by_policy(
                 "GET",
                 &path,
                 rule_name,
+                proxy_ctx.session_id.as_deref(),
                 proxy_ctx.workspace_id.as_deref(),
             ));
         }
@@ -175,32 +192,32 @@ pub async fn handle_websocket(
             retry_after_secs,
             ..
         } => {
-            warn!(host = %host, path = %path, limit, window, "WebSocket RATE LIMITED");
+            warn!(host = %host, path = %log_path, limit, window, "WebSocket RATE LIMITED");
             return Ok(response::rate_limited(*limit, window, *retry_after_secs));
         }
         PolicyDecision::ManualApproval { .. } => {
-            warn!(host = %host, path = %path, "WebSocket blocked: manual approval not supported for WebSocket");
+            warn!(host = %host, path = %log_path, "WebSocket blocked: manual approval not supported for WebSocket");
             return Ok(response::blocked_by_policy(
                 "GET",
                 &path,
                 "Manual approval required",
+                proxy_ctx.session_id.as_deref(),
                 proxy_ctx.workspace_id.as_deref(),
             ));
         }
         PolicyDecision::Allow => {}
     }
 
-    // Run the pre-forward guards (budget, granular access) on the upgrade.
-    // injection_count is 0 here, so quota is skipped. WebSocket upgrades are
-    // GET with no inspectable body (the resource guard is a no-op here;
-    // Dropbox/folder traffic never arrives over WebSocket).
+    // Run the request scope check on the upgrade. An upgrade is a GET with
+    // no body to inspect (folder-guarded traffic never arrives over
+    // WebSocket).
+    //
+    // The usage meter is neither asked about nor told of an upgrade: a
+    // WebSocket open is not metered.
     if let Some(resp) = hooks::pre_forward(
         rules,
         proxy_ctx,
         host,
-        cache,
-        &engine.pool,
-        0,
         req.method().as_str(),
         &path,
         req.headers(),
@@ -232,8 +249,8 @@ pub async fn handle_websocket(
         };
 
     let mut upstream_path = path.clone();
-    let injection_count =
-        inject::apply_injections(&mut headers, &mut upstream_path, &injection_rules);
+    let (injection_count, service_refs) =
+        inject::apply_injections_tracked(&mut headers, &mut upstream_path, &injection_rules);
 
     let hostname = common::util::strip_port(host);
     let port = host
@@ -242,9 +259,33 @@ pub async fn handle_websocket(
         .and_then(|p| p.parse::<u16>().ok())
         .unwrap_or(443);
 
-    let upstream_io = connect_upstream_tls(hostname, port, connector)
-        .await
-        .context("WebSocket: connecting to upstream")?;
+    let upstream_io = match connect_upstream_tls(hostname, port, connector).await {
+        Ok(io) => io,
+        Err(e) => {
+            let Some(refusal) = super::egress::find_guard_refusal_anyhow(&e) else {
+                let closed_during_handshake = crate::forward::peer_closed(e.as_ref());
+                return Err(e.context(UpstreamUnreached {
+                    closed_during_handshake,
+                }));
+            };
+            if let Some(explained) = crate::forward::mismatch_for_timed_out_lookup(
+                rules,
+                proxy_ctx,
+                policy_host,
+                "GET",
+                &path,
+                start,
+                &refusal,
+            ) {
+                return Ok(explained);
+            }
+            if let super::egress::GuardRefusal::NotAllowed(_) = refusal {
+                warn!(host = %hostname, "egress guard: refused non-public WebSocket destination");
+            }
+            hooks::record_destination_refused(proxy_ctx, host, "GET", &path, &refusal);
+            return Ok(response::guard_refusal(&refusal));
+        }
+    };
 
     let (mut sender, conn) = http1::Builder::new()
         .handshake(upstream_io)
@@ -312,26 +353,113 @@ pub async fn handle_websocket(
         }
     }
 
-    emit_telemetry(proxy_ctx, host, &path, injection_count, start);
+    emit_telemetry(
+        proxy_ctx,
+        host,
+        &path,
+        rules,
+        injection_count,
+        service_refs,
+        start,
+    );
 
     let host_owned = host.to_string();
+    // The socket does not outlive its session. The handshake carried the
+    // session's credential, and frames are not requests: nothing would ask
+    // again. So the session is watched for as long as the socket is open
+    // ([`crate::connect::open_connection_stopped`]: one watch a session,
+    // which reads when the vault is flushed, at the session's end date and
+    // once a minute).
+    //
+    // Nor does it outlive what it was let through with: when its vault
+    // changes, and once a minute, the upgrade is decided again as a new one
+    // would be ([`crate::connect::open_call_no_longer_allowed`]), with the
+    // services it carries.
+    let open_call = crate::connect::OpenCall {
+        proxy_ctx: Arc::clone(proxy_ctx),
+        policy_host: policy_host.to_string(),
+        path: path.clone(),
+        has_injections,
+        is_llm_host: policy::is_llm_host(host),
+        winning_connection_id: rules.winning_connection_id.clone(),
+        injected_secret_ids: inject::secret_ids_on_path(&rules.injection_rules, &path),
+    };
+    let (check_engine, check_cache) = (Arc::clone(engine), Arc::clone(shared_cache));
+    let watched = match (
+        &proxy_ctx.organization_id,
+        &proxy_ctx.workspace_id,
+        &proxy_ctx.session_id,
+    ) {
+        (Some(organization_id), Some(vault_id), Some(session_id)) => Some((
+            engine.pool.clone(),
+            organization_id.clone(),
+            vault_id.clone(),
+            session_id.clone(),
+        )),
+        _ => None,
+    };
     tokio::spawn(async move {
         match client_upgrade.await {
             Ok(client_io) => {
                 let mut client = TokioIo::new(client_io);
                 let mut upstream = TokioIo::new(upstream_upgraded);
+                let meter = relay::Meter::default();
 
-                match pipe_websocket(&mut client, &mut upstream, WS_IDLE_TIMEOUT).await {
-                    Ok((c2s, s2c)) => {
+                let stopped = async {
+                    match &watched {
+                        Some((pool, organization_id, vault_id, session_id)) => {
+                            crate::connect::open_connection_stopped(
+                                pool,
+                                organization_id,
+                                vault_id,
+                                session_id,
+                            )
+                            .await
+                        }
+                        None => std::future::pending().await,
+                    }
+                };
+                let no_longer_allowed = crate::connect::open_call_no_longer_allowed(
+                    check_engine,
+                    check_cache,
+                    open_call,
+                );
+                let ended = tokio::select! {
+                    outcome = relay::relay(&mut client, &mut upstream, relay::IDLE_TIMEOUT, &meter) => Ok(outcome),
+                    why = stopped => Err(Closed::Session(why)),
+                    () = no_longer_allowed => Err(Closed::NoLongerAllowed),
+                };
+                match ended {
+                    Ok(Ok(())) => {
                         info!(
                             host = %host_owned,
-                            client_to_server = c2s,
-                            server_to_client = s2c,
+                            client_to_server = meter.to_server(),
+                            server_to_client = meter.to_client(),
                             "WebSocket closed"
                         );
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         info!(host = %host_owned, error = %e, "WebSocket pipe ended");
+                    }
+                    Err(why) => {
+                        let code = close_reason(why);
+                        match why {
+                            Closed::Session(_) => warn!(
+                                host = %host_owned,
+                                reason = code,
+                                client_to_server = meter.to_server(),
+                                server_to_client = meter.to_client(),
+                                "WebSocket closed: its session stopped"
+                            ),
+                            Closed::NoLongerAllowed => warn!(
+                                host = %host_owned,
+                                reason = code,
+                                client_to_server = meter.to_server(),
+                                server_to_client = meter.to_client(),
+                                "WebSocket closed: its services are no longer allowed"
+                            ),
+                        }
+                        close_stopped(client, upstream, code).await;
                     }
                 }
             }
@@ -344,6 +472,100 @@ pub async fn handle_websocket(
     Ok(client_resp)
 }
 
+/// Why the gateway closed an open socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Closed {
+    /// Its session is over or paused.
+    Session(crate::connect::Stopped),
+    /// A new upgrade would no longer be let through with the services it
+    /// carries.
+    NoLongerAllowed,
+}
+
+/// The word a socket the gateway closed carries as its reason. For its
+/// session, the code a request in an open connection is answered with for
+/// the same reason.
+fn close_reason(why: Closed) -> &'static str {
+    match why {
+        Closed::Session(crate::connect::Stopped::Over) => response::ERROR_SESSION_OVER,
+        Closed::Session(crate::connect::Stopped::Paused) => response::ERROR_SESSION_PAUSED,
+        Closed::NoLongerAllowed => response::ERROR_SERVICE_NO_LONGER_ALLOWED,
+    }
+}
+
+/// How long closing a socket the gateway stops may take, both ends
+/// together. A peer that has stopped reading would otherwise hold the task
+/// and its two sockets for ever.
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Close a socket the gateway stops: its session stopped, or its services
+/// are no longer allowed. The upstream is shut, and the client is sent the
+/// close frame and shut, both at once: neither waits on the other, since a
+/// session may open a socket to a host of its own choosing and that host
+/// may never read. All of it is best effort inside one time limit. Both
+/// ends are owned here and dropped on return, which closes whatever the
+/// limit cut short.
+async fn close_stopped<C, U>(mut client: C, mut upstream: U, code: &str)
+where
+    C: tokio::io::AsyncWrite + Unpin,
+    U: tokio::io::AsyncWrite + Unpin,
+{
+    let frame = close_frame(code);
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+        tokio::join!(
+            async {
+                let _ = upstream.shutdown().await;
+            },
+            async {
+                let _ = client.write_all(&frame).await;
+                let _ = client.shutdown().await;
+            },
+        );
+    })
+    .await;
+}
+
+/// A WebSocket close frame from the server side: status 1008 (policy
+/// violation, the code for "this endpoint ends the connection by its own
+/// rule") and `reason` as its text. Unmasked, as a server's frames are.
+///
+/// The relay moves bytes, not frames, so this lands on a frame boundary only
+/// when the upstream's last frame went out whole. A client that was in the
+/// middle of one reads a broken frame and then the close of the connection,
+/// which ends the socket all the same.
+fn close_frame(reason: &str) -> Vec<u8> {
+    const FIN_CLOSE: u8 = 0x88;
+    const POLICY_VIOLATION: u16 = 1008;
+    // A control frame's payload is at most 125 bytes: the status and a
+    // reason cut to fit. The reasons there are take 25 at most.
+    let reason = &reason.as_bytes()[..reason.len().min(123)];
+    let mut frame = Vec::with_capacity(4 + reason.len());
+    frame.push(FIN_CLOSE);
+    // 2..=125, so the cast cannot truncate and the mask bit stays clear.
+    frame.push((2 + reason.len()) as u8);
+    frame.extend_from_slice(&POLICY_VIOLATION.to_be_bytes());
+    frame.extend_from_slice(reason);
+    frame
+}
+
+/// Typed error context for an upgrade that never reached its upstream: the
+/// dial failed, or the TLS handshake did not finish. The tunnel lane answers
+/// it as it answers an HTTP request that never arrived.
+#[derive(Debug)]
+pub(crate) struct UpstreamUnreached {
+    /// The upstream took the connection, then reset or closed it during the
+    /// TLS handshake.
+    pub(crate) closed_during_handshake: bool,
+}
+
+impl std::fmt::Display for UpstreamUnreached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WebSocket: connecting to upstream")
+    }
+}
+
+impl std::error::Error for UpstreamUnreached {}
+
 /// Dial the upstream over TLS with the connection's resolved configuration.
 ///
 /// The config is built once at startup and handed down, so this neither
@@ -355,7 +577,9 @@ async fn connect_upstream_tls(
     port: u16,
     connector: &TlsConnector,
 ) -> Result<TokioIo<tokio_rustls::client::TlsStream<TcpStream>>> {
-    let tcp = TcpStream::connect((hostname, port))
+    // Guarded dial: resolves, drops non-public addresses, connects to a
+    // checked one — never `TcpStream::connect((host, port))` directly.
+    let tcp = super::egress::connect_tcp(hostname, port)
         .await
         .context("TCP connect to upstream")?;
 
@@ -370,109 +594,339 @@ async fn connect_upstream_tls(
     Ok(TokioIo::new(tls_stream))
 }
 
-async fn pipe_websocket<C, S>(
-    client: &mut C,
-    server: &mut S,
-    timeout: Duration,
-) -> std::io::Result<(u64, u64)>
-where
-    C: AsyncRead + AsyncWrite + Unpin,
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let (cr, cw) = tokio::io::split(client);
-    let (sr, sw) = tokio::io::split(server);
-
-    let c2s = copy_with_idle_timeout(cr, sw, timeout);
-    let s2c = copy_with_idle_timeout(sr, cw, timeout);
-
-    tokio::try_join!(c2s, s2c)
-}
-
-async fn copy_with_idle_timeout<R, W>(
-    mut reader: R,
-    mut writer: W,
-    timeout: Duration,
-) -> std::io::Result<u64>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut buf = vec![0u8; 8192];
-    let mut total = 0u64;
-
-    loop {
-        let n = match tokio::time::timeout(timeout, reader.read(&mut buf)).await {
-            Ok(Ok(0)) => return Ok(total),
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => return Ok(total),
-        };
-        writer.write_all(&buf[..n]).await?;
-        total += n as u64;
-    }
-}
-
 fn emit_telemetry(
     proxy_ctx: &ProxyContext,
     host: &str,
     path: &str,
+    rules: &ResolvedRules,
     injection_count: usize,
+    service_refs: Vec<common::service_ref::ServiceRef>,
     start: std::time::Instant,
 ) {
+    let log_path = super::log_redact::redact_for_log(path);
     info!(
         method = "WEBSOCKET",
         host = %host,
-        path = %path,
+        path = %log_path,
         injections_applied = injection_count,
         latency_ms = start.elapsed().as_millis() as u32,
         "WebSocket upgrade"
     );
 
-    if let (Some(pid), Some(aid)) = (
-        proxy_ctx.workspace_id.as_deref(),
-        proxy_ctx.agent_id.as_deref(),
-    ) {
-        let hostname = common::util::strip_port(host);
-        let (provider, _) =
-            apps::provider_for_host_and_path(hostname, path).unwrap_or((hostname, hostname));
-
-        telemetry::on_request(telemetry::RequestEvent {
-            org_id: proxy_ctx
-                .organization_id
-                .as_deref()
-                .unwrap_or("")
-                .to_string(),
-            workspace_id: pid.to_string(),
-            agent_id: aid.to_string(),
-            agent_name: proxy_ctx
-                .agent_name
-                .as_deref()
-                .unwrap_or("unknown")
-                .to_string(),
-            method: "WEBSOCKET".to_string(),
-            host: host.to_string(),
-            path: path.to_string(),
-            provider: provider.to_string(),
-            status: 101,
-            latency_ms: start.elapsed().as_millis() as u32,
-            injection_count: injection_count as u16,
-            timestamp: time::OffsetDateTime::now_utc()
-                .format(&time::format_description::well_known::Iso8601::DEFAULT)
-                .unwrap_or_default(),
-            injected: injection_count > 0,
-            decision: telemetry::core::RequestDecision::Allowed,
-            connection_label: None,
-            existing_log_id: None,
-            log_id: None,
-            budget_charge: None,
-            matched_rule: None,
-        });
-    }
+    // A completed upgrade is logged as a 101 with the injections the
+    // handshake carried.
+    let Some(mut meta) = hooks::request_meta(
+        proxy_ctx,
+        host,
+        "WEBSOCKET",
+        path,
+        101,
+        start.elapsed().as_millis() as u32,
+    ) else {
+        return;
+    };
+    meta.injection_count = injection_count as u16;
+    meta.injected = injection_count > 0;
+    meta.service_refs = service_refs;
+    hooks::attribute_to_connection(&mut meta, rules, injection_count);
+    telemetry::on_request(meta.into_event());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A writer that takes bytes and never finishes shutting: a TLS peer
+    /// that stopped reading with its buffer full.
+    struct NeverShuts(tokio::io::DuplexStream);
+
+    impl tokio::io::AsyncWrite for NeverShuts {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    /// Neither end reads: the close still returns inside its limit, and
+    /// both far sides then see their end, because both ends were dropped.
+    /// The outer limit turns a close that hangs into a failure.
+    #[tokio::test(start_paused = true)]
+    async fn closing_a_stopped_socket_is_bounded_when_neither_end_reads() {
+        use tokio::io::AsyncReadExt;
+        // One byte of room: the close frame cannot be written whole.
+        let (client, mut client_far) = tokio::io::duplex(1);
+        let (upstream, mut upstream_far) = tokio::io::duplex(1);
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(
+            CLOSE_TIMEOUT * 10,
+            close_stopped(client, NeverShuts(upstream), "session_over"),
+        )
+        .await
+        .expect("the close returns");
+        assert_eq!(started.elapsed(), CLOSE_TIMEOUT);
+
+        let mut rest = Vec::new();
+        upstream_far.read_to_end(&mut rest).await.expect("its end");
+        assert!(rest.is_empty(), "nothing is written to the upstream");
+        client_far.read_to_end(&mut rest).await.expect("its end");
+        assert_eq!(rest, [0x88], "only what fitted before the limit");
+    }
+
+    /// An upstream that never shuts does not keep the client waiting: the
+    /// client has its whole close frame and its end at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_upstream_does_not_delay_telling_the_client() {
+        use tokio::io::AsyncReadExt;
+        let (client, mut client_far) = tokio::io::duplex(1024);
+        let (upstream, _upstream_far) = tokio::io::duplex(1);
+        let closing = tokio::spawn(close_stopped(
+            client,
+            NeverShuts(upstream),
+            "session_paused",
+        ));
+        let expected = close_frame("session_paused");
+        let mut got = vec![0u8; expected.len()];
+        let started = tokio::time::Instant::now();
+        client_far.read_exact(&mut got).await.expect("the frame");
+        assert_eq!(got, expected);
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+        closing.await.expect("the close returns");
+    }
+
+    /// Both ends well: the close takes no time and each side sees its end.
+    #[tokio::test(start_paused = true)]
+    async fn closing_a_stopped_socket_tells_the_client_and_ends_both_sides() {
+        use tokio::io::AsyncReadExt;
+        let (client, mut client_far) = tokio::io::duplex(1024);
+        let (upstream, mut upstream_far) = tokio::io::duplex(1024);
+        let started = tokio::time::Instant::now();
+        close_stopped(client, upstream, "session_over").await;
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+        let mut got = Vec::new();
+        client_far.read_to_end(&mut got).await.expect("its end");
+        assert_eq!(got, close_frame("session_over"));
+        got.clear();
+        upstream_far.read_to_end(&mut got).await.expect("its end");
+        assert!(got.is_empty());
+    }
+
+    /// The close a socket the gateway stops gets: one whole frame, FIN and
+    /// the close opcode, unmasked, 1008, and the code as its reason.
+    #[test]
+    fn a_socket_the_gateway_stops_is_closed_with_1008_and_the_code() {
+        for (why, code) in [
+            (
+                Closed::Session(crate::connect::Stopped::Over),
+                "session_over",
+            ),
+            (
+                Closed::Session(crate::connect::Stopped::Paused),
+                "session_paused",
+            ),
+            (Closed::NoLongerAllowed, "service_no_longer_allowed"),
+        ] {
+            let frame = close_frame(close_reason(why));
+            assert_eq!(frame[0], 0x88);
+            assert_eq!(usize::from(frame[1]), 2 + code.len());
+            assert_eq!(frame[1] & 0x80, 0, "a server's frame is not masked");
+            assert_eq!(u16::from_be_bytes([frame[2], frame[3]]), 1008);
+            assert_eq!(&frame[4..], code.as_bytes());
+        }
+        // A reason too long for a control frame is cut, never sent long.
+        let long = close_frame(&"x".repeat(500));
+        assert_eq!(long.len(), 2 + 125);
+        assert_eq!(long[1], 125);
+    }
+
+    use crate::forward::tests::{
+        assert_names_the_bound_host, closed_port, get_in_memory, host_mismatch_rules,
+        permissive_rules, upstream_closing_in_the_handshake, within_the_limit,
+    };
+
+    /// This lane's own dial reports the peer cutting the TLS handshake in a
+    /// way the shared rule reads, and a refused dial in a way it does not.
+    #[tokio::test]
+    async fn an_upstream_that_closes_in_the_tls_handshake_is_told_from_a_refused_dial() {
+        ca::install_crypto_provider();
+        let connector = TlsConnector::from(std::sync::Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+        ));
+        let peer_closed = |upstream: std::net::SocketAddr| {
+            let connector = connector.clone();
+            async move {
+                let Err(error) =
+                    connect_upstream_tls("127.0.0.1", upstream.port(), &connector).await
+                else {
+                    panic!("connected to an upstream that never finishes a handshake");
+                };
+                crate::forward::peer_closed(error.as_ref())
+            }
+        };
+
+        for with_the_hello_unread in [false, true] {
+            assert!(peer_closed(upstream_closing_in_the_handshake(with_the_hello_unread)).await);
+        }
+        assert!(!peer_closed(closed_port()).await);
+    }
+
+    /// Serve one upgrade through the real `handle_websocket`, addressed to
+    /// `host`. Returns the address a client should call.
+    async fn gateway_serving_one_upgrade_to(host: &'static str) -> std::net::SocketAddr {
+        ca::install_crypto_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind gateway");
+        let gateway_addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept client");
+            let io = TokioIo::new(stream);
+            let service = hyper::service::service_fn(move |req: Request<Incoming>| async move {
+                let cache = cache::in_memory();
+                let engine = std::sync::Arc::new(crate::connect::PolicyEngine::test_stub());
+                // A whole identity: an upgrade with a missing part is blocked
+                // before any dial, and this test is about the dial.
+                let proxy_ctx = std::sync::Arc::new(ProxyContext {
+                    workspace_id: Some("ws_1".into()),
+                    organization_id: Some("org_1".into()),
+                    session_id: Some("session_1".into()),
+                    session_name: None,
+                    session_token: "test-token".to_string(),
+                });
+                // Never reached: the lookup is refused before any handshake.
+                let connector = TlsConnector::from(std::sync::Arc::new(
+                    rustls::ClientConfig::builder()
+                        .with_root_certificates(rustls::RootCertStore::empty())
+                        .with_no_client_auth(),
+                ));
+                handle_websocket(
+                    req,
+                    host,
+                    host,
+                    &permissive_rules(),
+                    &cache,
+                    &engine,
+                    &proxy_ctx,
+                    &connector,
+                )
+                .await
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, service)
+                .await;
+        });
+        gateway_addr
+    }
+
+    /// This lane's own dial: a resolver that never answers refuses the
+    /// upgrade with the lookup's 504 rather than waiting on the resolver
+    /// (this lane has no dial bound of its own).
+    ///
+    /// Real time, so it waits the limit out. No network: the name's lookup is
+    /// replaced before the resolver is asked.
+    #[tokio::test]
+    async fn a_lookup_that_never_answers_refuses_the_upgrade_with_a_504() {
+        let limit = crate::egress::LOOKUP_TIMEOUT;
+        let gateway = gateway_serving_one_upgrade_to(crate::egress::NEVER_ANSWERS).await;
+
+        let started = std::time::Instant::now();
+        let response = tokio::time::timeout(
+            limit * 3,
+            reqwest::Client::new()
+                .get(format!("http://{gateway}/socket?token=abc"))
+                .send(),
+        )
+        .await
+        .expect("the lookup has no time limit: the gateway never answered")
+        .expect("gateway responded");
+
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(
+            started.elapsed() >= limit,
+            "the limit must be waited out, answered after {:?}",
+            started.elapsed(),
+        );
+        let body: serde_json::Value = response.json().await.expect("JSON body");
+        assert_eq!(body["error"], "destination_lookup_timeout");
+        assert_eq!(body["host"], crate::egress::NEVER_ANSWERS);
+        let rendered = body.to_string();
+        for leak in ["/socket", "token", "abc"] {
+            assert!(
+                !rendered.contains(leak),
+                "the body names the host only, found {leak:?}: {rendered}",
+            );
+        }
+    }
+
+    /// The same dial for a host no connection is bound to: the agent is told
+    /// the bound host, as it is on the HTTP path, in place of the lookup's
+    /// 504.
+    ///
+    /// Over an in-memory pipe with the clock paused: the limit passes without
+    /// a real wait. No network: the name's lookup is replaced before the
+    /// resolver is asked.
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_timeout_on_a_mismatched_host_names_the_bound_host() {
+        ca::install_crypto_provider();
+        let host = crate::egress::NEVER_ANSWERS;
+        let path = "/services/data/v60.0/sobjects/Opportunity";
+        let (client_io, gateway_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |req: Request<Incoming>| async move {
+                let cache = cache::in_memory();
+                let engine = std::sync::Arc::new(crate::connect::PolicyEngine::test_stub());
+                let proxy_ctx = std::sync::Arc::new(ProxyContext {
+                    workspace_id: Some("ws_1".into()),
+                    organization_id: Some("org_1".into()),
+                    session_id: Some("session_1".into()),
+                    session_name: None,
+                    session_token: "test-token".to_string(),
+                });
+                // Never reached: the lookup is refused before any handshake.
+                let connector = TlsConnector::from(std::sync::Arc::new(
+                    rustls::ClientConfig::builder()
+                        .with_root_certificates(rustls::RootCertStore::empty())
+                        .with_no_client_auth(),
+                ));
+                handle_websocket(
+                    req,
+                    host,
+                    host,
+                    &host_mismatch_rules(),
+                    &cache,
+                    &engine,
+                    &proxy_ctx,
+                    &connector,
+                )
+                .await
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(gateway_io), service)
+                .await;
+        });
+
+        let asked = tokio::time::Instant::now();
+        let answer = within_the_limit(get_in_memory(client_io, host, path)).await;
+
+        assert_eq!(asked.elapsed(), crate::egress::LOOKUP_TIMEOUT);
+        assert_names_the_bound_host(&answer, host, path);
+    }
 
     #[test]
     fn websocket_header_preserved() {
@@ -499,6 +953,13 @@ mod tests {
 
         let name = HeaderName::from_static("transfer-encoding");
         assert!(!is_websocket_forwarded_header(&name));
+
+        for name in approval::BATCH_HEADERS {
+            assert!(
+                !is_websocket_forwarded_header(&HeaderName::from_static(name)),
+                "{name} must never reach the upstream API"
+            );
+        }
     }
 
     #[test]

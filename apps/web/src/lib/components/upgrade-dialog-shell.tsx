@@ -25,9 +25,9 @@ export interface UpgradeDialogShellProps {
 }
 
 /**
- * The shared chrome for every upgrade/paywall modal: a centered icon tile,
+ * The shared chrome for every upgrade modal: a centered icon tile,
  * title, optional plan pill, description, an optional body slot, and a footer.
- * Used by the feature paywall, the team-app upsell, and the quota dialog so
+ * Used by the feature upgrade, the team-app upsell, and the limit dialog so
  * they all look identical.
  */
 export const UpgradeDialogShell = ({
@@ -52,7 +52,7 @@ export const UpgradeDialogShell = ({
         </DialogHeader>
 
         {pill ? (
-          <span className="border-brand/20 bg-brand/5 text-brand mt-2 inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-semibold tracking-wide">
+          <span className="border-brand/20 bg-brand/5 text-brand mt-2 inline-flex items-center rounded-none border px-2.5 py-0.5 text-[11px] font-semibold tracking-wide">
             {pill}
           </span>
         ) : null}

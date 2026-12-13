@@ -11,13 +11,16 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const edition = vi.hoisted(() => ({ isCloud: false }));
 
-vi.mock("./env", async () => {
-  const actual = await vi.importActual<typeof import("./env")>("./env");
+vi.mock("./build-capabilities", async () => {
+  const actual = await vi.importActual<typeof import("./build-capabilities")>(
+    "./build-capabilities",
+  );
   return {
     ...actual,
-    get IS_CLOUD() {
-      return edition.isCloud;
-    },
+    buildCapability: (name: string) =>
+      name === "localSignIn"
+        ? !edition.isCloud
+        : actual.buildCapability(name as "localSignIn"),
   };
 });
 
@@ -88,12 +91,6 @@ const tx = {
       return {};
     },
   },
-  apiKey: {
-    updateMany: async () => {
-      writes.push("rewrite api key email");
-      return {};
-    },
-  },
   workspace: {
     updateMany: async () => {
       writes.push("rewrite workspace email");
@@ -144,7 +141,6 @@ describe("adoptLegacyInstall — the one state it runs in", () => {
       "delete fresh user",
       "update legacy user",
       "rewrite member email",
-      "rewrite api key email",
       "rewrite workspace email",
     ]);
   });
@@ -163,7 +159,7 @@ describe("adoptLegacyInstall — the six conditions", () => {
   };
 
   it("(1) never runs on cloud", async () => {
-    // Cloud identities come from Cognito and there is no local mode to upgrade
+    // Cloud identities come from the hosted sign-in and there is no local mode to upgrade
     // from, so this code has no business touching a cloud database at all.
     edition.isCloud = true;
     await refuses();
@@ -194,8 +190,8 @@ describe("adoptLegacyInstall — the six conditions", () => {
   });
 
   it("(5) refuses an identity this deployment did not mint", async () => {
-    // Anything without the identity layer's prefix came from somewhere else —
-    // a Cognito subject, a hand-inserted row — and is not a registration this
+    // Anything without the identity layer's prefix came from somewhere else
+    // (a hosted sign-in subject, a hand-inserted row) and is not a registration this
     // request just made.
     fixture.fresh = { ...fixture.fresh!, externalAuthId: "sub-from-elsewhere" };
     await refuses();

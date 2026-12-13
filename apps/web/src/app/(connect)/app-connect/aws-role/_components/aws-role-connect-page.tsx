@@ -21,16 +21,16 @@ const app = getApp("aws-role")!;
  *
  * The scope comes from the QUERY STRING, and must be threaded explicitly into
  * the read. This page's pathname is `/app-connect/aws-role`, which matches
- * neither `/w/<id>` nor `/org/<id>`, so `apiFetch`'s pathname-derived tenancy
- * headers come out empty — and a cloud session with no workspace and no org
- * resolves to no tenant at all, which 401s. The popup is opened from both the
- * workspace Connections page (`?workspaceId=`) and the org Global Connections
- * page (`?orgId=`); both must work.
+ * neither `/o/<id>` nor `/org/<id>`, so `apiFetch`'s pathname-derived tenancy
+ * headers come out empty, and a signed-in person with no vault and no
+ * organization resolves to no tenant at all, which 401s. The popup is opened
+ * from a vault's Add service (`?vaultId=`) and from Settings > Shared services
+ * (`?orgId=`). Both must work.
  */
 const AwsRoleConnectPage = () => {
   const searchParams = useSearchParams();
   const scope = {
-    workspaceId: searchParams.get("workspaceId") ?? undefined,
+    vaultId: searchParams.get("vaultId") ?? undefined,
     orgId: searchParams.get("orgId") ?? undefined,
   };
   const { data: externalId, isPending, isError } = useAwsExternalId(scope);
@@ -42,6 +42,7 @@ const AwsRoleConnectPage = () => {
         name: app.name,
         icon: app.icon,
         darkIcon: app.darkIcon,
+        setupGuideUrl: app.setupGuideUrl,
         connectionType: app.connectionMethod.type,
         fields:
           app.connectionMethod.type === "credentials_import"
@@ -49,7 +50,7 @@ const AwsRoleConnectPage = () => {
             : undefined,
       }}
       hasDefaults={true}
-      workspaceId={scope.workspaceId}
+      vaultId={scope.vaultId}
       orgId={scope.orgId}
       preContent={
         <AwsTrustPolicyInfo

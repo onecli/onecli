@@ -1,5 +1,6 @@
 import { db, Prisma } from "@onecli/db";
 import type { PolicyScopeBase } from "../../services/policy-service";
+import { POLICY_RULE_ORDER } from "../../lib/policy-rule-order";
 
 // The rule read behind the reflections — mirrors the
 // GATEWAY's load, not the editor's (`listPolicyRules` excludes Default Rules,
@@ -14,8 +15,9 @@ import type { PolicyScopeBase } from "../../services/policy-service";
 //   - DECISION (`assemble_v2`)   → `equipment` rows DROPPED. They inject a
 //     credential without permitting its host, so letting one into the decision
 //     set would silently allow traffic nothing granted.
-//   - INJECTION (`inject_select`) → `equipment` rows KEPT. They are what a
-//     selective agent's credentials are actually made of.
+//   - INJECTION (`inject_select`) → `equipment` rows KEPT. Nothing writes
+//     one now, and a database moved from before 3.0 still holds them: each
+//     selects a credential for the sessions of its vault's profile.
 // Asking one question of the other set is the bug this split exists to make
 // impossible; every caller must name which it wants.
 
@@ -50,7 +52,7 @@ const loadRules = async (
   return db.policyRuleV2.findMany({
     where,
     include: SIM_INCLUDE,
-    orderBy: [{ priority: "asc" }, { id: "asc" }],
+    orderBy: POLICY_RULE_ORDER,
   });
 };
 

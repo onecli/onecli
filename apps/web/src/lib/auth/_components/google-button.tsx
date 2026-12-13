@@ -28,6 +28,6 @@ export const GoogleButton = ({
     {/* Omitted while loading: the button prepends its own spinner, and both
         would show at once. */}
     {!pending && <GoogleIcon />}
-    {pending ? "Redirecting..." : label}
+    {pending ? "Redirecting…" : label}
   </Button>
 );

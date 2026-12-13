@@ -1,4 +1,5 @@
 import { db } from "@onecli/db";
+import { findOldKeyOwner } from "./old-key-owner";
 
 /**
  * Mark a user's onboarding complete. Idempotent: only writes when it hasn't been
@@ -18,14 +19,12 @@ export const markOnboardingCompleteForUser = async (
  * moment the user RUNS it. Used by the script-serving routes (`/v1/install/cli`,
  * `/v1/migrate/nanoclaw`) and `/v1/onboarding/install-complete` so that running
  * any flow — for any agent, even if the script later errors — takes the user out
- * of onboarding mode. No-op if the key is unknown.
+ * of onboarding mode. No-op if the key is unknown. The key is found where it
+ * is stored: hashed, or in the plain table.
  */
 export const markOnboardingCompleteByApiKey = async (
   apiKey: string,
 ): Promise<void> => {
-  const record = await db.apiKey.findUnique({
-    where: { key: apiKey },
-    select: { userId: true },
-  });
-  if (record) await markOnboardingCompleteForUser(record.userId);
+  const owner = await findOldKeyOwner(apiKey);
+  if (owner) await markOnboardingCompleteForUser(owner.userId);
 };

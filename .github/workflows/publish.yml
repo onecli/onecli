@@ -6,9 +6,8 @@
 # images with no source build.
 #
 # Maintainer-owned, kept in lockstep with release.yml: the repository guard on
-# every job makes this workflow a no-op anywhere but onecli/onecli (forks and
-# mirrored copies included). Never delete this file — synced copies propagate
-# a deletion.
+# every job makes this workflow a no-op anywhere but onecli/onecli (forks
+# included). Never delete this file.
 name: Publish
 
 on:
@@ -22,17 +21,15 @@ env:
 
 jobs:
   build:
-    # Display name only — without it every run shows 14 rows of
+    # Display name only — without it every run shows 8 rows of
     # "build (<service>, <arch>)"; this renders "gateway (amd64)" instead.
     name: ${{ matrix.service }} (${{ matrix.arch }})
     if: github.repository == 'onecli/onecli'
     strategy:
       matrix:
-        # `agent` and `runner` join the stack with hosted agents: the agent image is
-        # the sandbox base, the runner is the daemon that spawns it. `migrations`
-        # is the one-shot schema runner the api gates on. Paths derive by
-        # convention (docker/<service>.Dockerfile).
-        service: [web, gateway, api, migrations, runner, agent, channel-adapter, ssh-terminator]
+        # `migrations` is the one-shot schema runner the api gates on. Paths
+        # derive by convention (docker/<service>.Dockerfile).
+        service: [web, gateway, api, migrations]
         arch: [amd64, arm64]
         include:
           - arch: amd64
@@ -48,21 +45,21 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Log in to the Container registry
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Extract metadata (tags, labels) for Docker
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-${{ matrix.service }}
 
@@ -70,13 +67,21 @@ jobs:
         id: appversion
         run: echo "value=$(jq -r .version package.json)" >> "$GITHUB_OUTPUT"
 
+      # Build provenance (which commit, which workflow, which build inputs)
+      # and an SPDX package list, both stored beside the image. Set here
+      # rather than left to the action's defaults, which differ by the
+      # repository's visibility. `mode=max` records the build
+      # arguments, so nothing private may ever be passed as one: today the
+      # only argument is the version number.
       - name: Build and push by digest
         id: build
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: docker/${{ matrix.service }}.Dockerfile
           platforms: ${{ matrix.platform }}
+          provenance: mode=max
+          sbom: true
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             APP_VERSION=${{ steps.appversion.outputs.value }}
@@ -91,7 +96,7 @@ jobs:
           touch "/tmp/digests/${digest#sha256:}"
 
       - name: Upload digest
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digest-${{ matrix.service }}-${{ matrix.arch }}
           path: /tmp/digests/*
@@ -105,36 +110,38 @@ jobs:
     needs: build
     strategy:
       matrix:
-        # `agent` and `runner` join the stack with hosted agents: the agent image is
-        # the sandbox base, the runner is the daemon that spawns it. `migrations`
-        # is the one-shot schema runner the api gates on. Paths derive by
-        # convention (docker/<service>.Dockerfile).
-        service: [web, gateway, api, migrations, runner, agent, channel-adapter, ssh-terminator]
+        # `migrations` is the one-shot schema runner the api gates on. Paths
+        # derive by convention (docker/<service>.Dockerfile).
+        service: [web, gateway, api, migrations]
+    # `id-token: write` lets this job ask GitHub for a short-lived identity
+    # token, which is what the signature is issued against. The build jobs
+    # run the Dockerfiles and must never hold it.
     permissions:
       contents: read
       packages: write
+      id-token: write
 
     steps:
       - name: Download digests
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: /tmp/digests
           pattern: digest-${{ matrix.service }}-*
           merge-multiple: true
 
       - name: Log in to the Container registry
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Extract metadata (tags, labels) for Docker
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-${{ matrix.service }}
           tags: |
@@ -151,3 +158,139 @@ jobs:
       - name: Inspect image
         run: |
           docker buildx imagetools inspect ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-${{ matrix.service }}:${{ steps.meta.outputs.version }}
+
+      # A signature names a digest, never a tag: a tag can be moved after
+      # signing, a digest cannot. This is the digest of the multi-arch
+      # manifest, the one every tag pushed above points at.
+      - name: Resolve manifest digest
+        id: digest
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-${{ matrix.service }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          digest=$(docker buildx imagetools inspect "${IMAGE}:${VERSION}" --format '{{json .Manifest}}' | jq -r .digest)
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::no manifest digest for ${IMAGE}:${VERSION} (got '${digest}')"
+            exit 1
+          fi
+          echo "value=$digest" >> "$GITHUB_OUTPUT"
+
+      # Same pinned release as the chart job below.
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      # Keyless: there is no signing key to store or leak. The certificate
+      # names this workflow file and the tag it ran on, and the signature is
+      # written to the public transparency log. It reaches the registry
+      # through the login above, with the job's own GITHUB_TOKEN.
+      - name: Sign (cosign keyless)
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-${{ matrix.service }}
+          DIGEST: ${{ steps.digest.outputs.value }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      # Read the signature back with the exact identity a self-hoster is
+      # told to expect, so a signature nobody can verify fails the release
+      # here instead of on their machine.
+      - name: Verify
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-${{ matrix.service }}
+          DIGEST: ${{ steps.digest.outputs.value }}
+          IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/publish.yml@${{ github.ref }}
+        run: |
+          cosign verify \
+            --certificate-identity "$IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "${IMAGE}@${DIGEST}"
+
+  # The Helm chart, pushed as an OCI artifact beside the images it pulls
+  # (oci://ghcr.io/onecli/charts/onecli) and signed with cosign keyless
+  # (Sigstore, GitHub OIDC). Both chart version and appVersion are stamped
+  # from the tag, so `helm install ... --version 2.11.0` pulls the 2.11.0
+  # images: one version to reason about. Waits for every image manifest so
+  # a chart version never exists before the images it pulls do.
+  #
+  # ONE-TIME after the first run: GHCR creates the `charts/onecli` package
+  # PRIVATE (every package a workflow creates starts that way; the image
+  # packages were flipped once, by hand). Open
+  # https://github.com/orgs/onecli/packages/container/charts%2Fonecli/settings
+  # and set the visibility to Public, or `helm pull` fails with 403 for
+  # everyone outside the org.
+  chart:
+    name: chart (oci)
+    if: github.repository == 'onecli/onecli'
+    runs-on: ubuntu-latest
+    needs: [merge]
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Set up Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v3.21.4
+
+      # Exact release on purpose: sigstore publishes floating majors only up to
+      # v3; `@v4` does not resolve and fails the job at "Set up job"
+      # (release 2.11.0). The SHA is that release's commit, and
+      # publish-workflow.test.mjs pins the exact form.
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Resolve chart version
+        id: version
+        # The tag is `v<semver>`; the chart takes the semver verbatim.
+        run: echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Lint
+        run: |
+          helm lint charts/onecli \
+            --set externalUrl=https://onecli.example.com \
+            --set secrets.existingSecret=onecli-secrets
+
+      - name: Package
+        run: |
+          helm package charts/onecli \
+            --version "${{ steps.version.outputs.value }}" \
+            --app-version "${{ steps.version.outputs.value }}" \
+            --destination /tmp/chart
+
+      # docker/login-action, like the image jobs, not `helm registry login`:
+      # helm writes its own registry config, which cosign never reads, so
+      # the push succeeded and the signature upload got UNAUTHORIZED
+      # (release 2.11.1). Docker's credential store is read by both (helm
+      # falls back to it).
+      - name: Log in to the Container registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push
+        id: push
+        run: |
+          out=$(helm push /tmp/chart/onecli-${{ steps.version.outputs.value }}.tgz \
+            oci://${{ env.REGISTRY }}/${{ github.repository_owner }}/charts 2>&1)
+          echo "$out"
+          digest=$(sed -n 's/^Digest: //p' <<< "$out")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Sign (cosign keyless)
+        run: |
+          cosign sign --yes \
+            ${{ env.REGISTRY }}/${{ github.repository_owner }}/charts/onecli@${{ steps.push.outputs.digest }}
+
+      - name: Verify
+        run: |
+          cosign verify \
+            --certificate-identity-regexp '^https://github.com/${{ github.repository }}/' \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            ${{ env.REGISTRY }}/${{ github.repository_owner }}/charts/onecli@${{ steps.push.outputs.digest }}
+          helm show chart oci://${{ env.REGISTRY }}/${{ github.repository_owner }}/charts/onecli \
+            --version "${{ steps.version.outputs.value }}"

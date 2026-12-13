@@ -1,35 +1,54 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 /**
- * `getGatewayFetchOptions` branches on `IS_CLOUD` from `@/lib/env`, which is
- * resolved from `NEXT_PUBLIC_EDITION` at module evaluation — so each case
- * stubs the env and re-imports the module fresh.
+ * `getGatewayFetchOptions` branches on `bearerAuth` from
+ * `@private/browser-auth`, a build answer. Each case mocks that seam and
+ * re-imports the module fresh.
  */
-const loadGetGatewayFetchOptions = async (edition: string) => {
+const loadGetGatewayFetchOptions = async (bearerAuth: boolean) => {
   vi.resetModules();
-  vi.stubEnv("NEXT_PUBLIC_EDITION", edition);
+  vi.doMock("@private/browser-auth", () => ({
+    bearerAuth,
+    pinnedOrigins: bearerAuth,
+  }));
+  vi.doMock("@/lib/api-fetch", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("@/lib/api-fetch")>()),
+    getAuthToken: async () => "id-token",
+  }));
   const { getGatewayFetchOptions } = await import("./gateway-auth");
   return getGatewayFetchOptions;
 };
 
 afterEach(() => {
-  vi.unstubAllEnvs();
+  vi.doUnmock("@private/browser-auth");
+  vi.doUnmock("@/lib/api-fetch");
+  vi.unstubAllGlobals();
 });
 
 describe("getGatewayFetchOptions", () => {
-  it("onprem: rides the session cookie — no auth headers", async () => {
-    const getGatewayFetchOptions = await loadGetGatewayFetchOptions("onprem");
+  it("cookie build: rides the session cookie, no auth headers", async () => {
+    const getGatewayFetchOptions = await loadGetGatewayFetchOptions(false);
     await expect(getGatewayFetchOptions()).resolves.toEqual({
       headers: {},
       credentials: "include",
     });
   });
 
-  it("unset edition parses as onprem and behaves identically", async () => {
-    const getGatewayFetchOptions = await loadGetGatewayFetchOptions("");
-    await expect(getGatewayFetchOptions()).resolves.toEqual({
-      headers: {},
+  // Without the header the gateway falls back to the user's default
+  // workspace, so approvals in any other workspace would be invisible from
+  // that workspace's own pages.
+  it("cookie build: names the vault the call is about", async () => {
+    const getGatewayFetchOptions = await loadGetGatewayFetchOptions(false);
+    await expect(getGatewayFetchOptions("vlt-9")).resolves.toEqual({
+      headers: { "X-Workspace-Id": "vlt-9" },
       credentials: "include",
+    });
+  });
+
+  it("bearer build: sends the token and the vault, never the cookie", async () => {
+    const getGatewayFetchOptions = await loadGetGatewayFetchOptions(true);
+    await expect(getGatewayFetchOptions("vlt-9")).resolves.toEqual({
+      headers: { Authorization: "Bearer id-token", "X-Workspace-Id": "vlt-9" },
     });
   });
 });

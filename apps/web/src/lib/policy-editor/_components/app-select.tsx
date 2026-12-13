@@ -23,7 +23,7 @@ export interface AppSelectProps {
 
 /**
  * A single-select, searchable combobox over the app catalog — the provider a
- * rule targets. Mirrors the app-availability multi-select's search dropdown, but
+ * rule targets. Mirrors the reachable-apps multi-select's search dropdown, but
  * picks exactly one app: clicking a row selects it and closes the popover.
  */
 export const AppSelect = ({ value, onChange, id, invalid }: AppSelectProps) => {

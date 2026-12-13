@@ -2,7 +2,7 @@
 // generate what's missing, keep what's valid, and never print a value.
 //
 // Generation keys off the RESOLVED environment (file ∪ shell, shell wins), so
-// a developer with `export RUNNER_TOKEN=…` in their shell never gets a dead
+// a developer with `export BETTER_AUTH_SECRET=…` in their shell never gets a dead
 // shadowed line minted into the file.
 
 import { randomBytes } from "node:crypto";
@@ -43,32 +43,15 @@ export const SECRET_SPECS = [
     comment: "Authenticates the gateway's internal calls to the api-server.",
   },
   {
-    key: "RUNNER_TOKEN",
-    generate: () => `rnr_${randomBytes(32).toString("hex")}`,
-    isValid: nonEmpty,
-    comment:
-      "The api-server blesses a runner that presents this value, so both processes must read the same one.",
-  },
-  {
-    key: "CHANNEL_ADAPTER_TOKEN",
-    generate: () => `cha_${randomBytes(32).toString("hex")}`,
-    isValid: nonEmpty,
-    comment: "The channel adapter's rnr_ twin: same one-value-two-processes deal.",
-  },
-  {
-    key: "SSH_TERMINATOR_SECRET",
+    key: "CREDENTIAL_PEPPER_SECRET",
     generate: base64Key,
-    isValid: nonEmpty,
-    // The api and the ssh-terminator share this ONE value (the terminator's
-    // control-plane token = the api's SSH_TERMINATOR_SECRET). Cloud injects
-    // it from Secrets Manager, and the coupled SSH key material (CA key,
-    // host key) is provisioned only outside cloud by ensureSshEnv — so mint
-    // this only outside cloud too, or the surface half-arms (a live
-    // /v1/ssh-terminator with no CA behind it).
-    skipWhenAbsent: (resolved) =>
-      (resolved.EDITION ?? "").trim().toLowerCase() === "cloud",
+    // Mirrors packages/api/src/lib/credentials.ts: at least 32 characters, or
+    // the server cannot hash keys. A shorter value never hashed one, so
+    // replacing it orphans nothing.
+    isValid: (v) => v.trim().length >= 32,
+    replaceInvalid: true,
     comment:
-      "Shared api↔ssh-terminator secret (the terminator's control-plane token). One value, two processes.",
+      "Hashes stored keys. Rotate by moving the value to CREDENTIAL_PEPPER_SECRET_OLD and setting a new one. Losing it signs out every key.",
   },
 ];
 
@@ -122,7 +105,11 @@ export const ensureSecrets = (envFile, resolved, processEnv = process.env) => {
 export const DEV_DATABASE_URL =
   "postgresql://onecli:onecli@localhost:5432/onecli";
 
-export const ensureDatabaseUrl = (envFile, resolved, processEnv = process.env) => {
+export const ensureDatabaseUrl = (
+  envFile,
+  resolved,
+  processEnv = process.env,
+) => {
   const current = resolved.DATABASE_URL;
   if (current !== undefined && current !== "") return false;
   if ("DATABASE_URL" in processEnv) return false;

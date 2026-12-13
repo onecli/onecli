@@ -1,9 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-// Pin the edition before any import — lib/env captures env at first load and
-// CI runs the whole workflow with NEXT_PUBLIC_EDITION=cloud.
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "cloud";
+// Select strict credential handling before any import evaluates.
+await vi.hoisted(async () => {
+  const { installTestCapabilities } =
+    await import("../testing/build-capabilities");
+  installTestCapabilities(true);
 });
 
 interface Conn {
@@ -45,9 +46,8 @@ const matches = (conn: Conn, where: ConnWhere) =>
   (where.provider === undefined || conn.provider === where.provider) &&
   (where.appConfigId === undefined || conn.appConfigId === where.appConfigId);
 
-vi.mock("@onecli/db", () => ({
-  Prisma: {},
-  db: {
+vi.mock("@onecli/db", () => {
+  const db = {
     appConfig: {
       findUnique: async () => store.appConfigRow,
       delete: async () => {
@@ -71,14 +71,18 @@ vi.mock("@onecli/db", () => ({
         store.countWheres.push(where);
         return store.connections.filter((c) => matches(c, where)).length;
       },
-      // Step 8: the coherence pre-capture reads the doomed connections (via an
+      // The coherence pre-capture reads the doomed connections (via an
       // OR of the two delete predicates) before deleting them.
       findMany: async ({
         where,
       }: {
-        where: { OR?: ConnWhere[] } & ConnWhere;
+        where: { OR?: ConnWhere[]; AND?: [ConnWhere, unknown] } & ConnWhere;
       }) => {
-        const conds = where.OR ?? [where];
+        // The close of waiting requests reads the live connections it is
+        // about to lose (`AND: [the delete's where, not deleted]`), to
+        // hold their rows.
+        const asked = where.AND ? where.AND[0] : where;
+        const conds = (asked as { OR?: ConnWhere[] }).OR ?? [asked];
         return store.connections
           .filter((c) => conds.some((w) => matches(c, w)))
           .map((c) => ({ id: c.id }));
@@ -89,8 +93,9 @@ vi.mock("@onecli/db", () => ({
     agentAppConnection: {
       findMany: async () => [] as { agent: { workspaceId: string } }[],
     },
-  },
-}));
+  };
+  return { Prisma: {}, db };
+});
 
 vi.mock("../providers", () => ({
   getCrypto: () => ({
@@ -179,20 +184,6 @@ describe("disconnectIfConnected via deleteAppConfig — org scope", () => {
 
     const survivors = store.connections.map((c) => c.id).sort();
     expect(survivors).toEqual(["proj-other", "proj-unlinked"]);
-  });
-
-  it("runs the wholesale org delete then the FK sweep with the right predicates", async () => {
-    await deleteAppConfig({ organizationId: "org-1" }, "prov");
-
-    expect(store.deleteManyWheres[0]).toEqual({
-      organizationId: "org-1",
-      scope: "organization",
-      provider: "prov",
-    });
-    expect(store.deleteManyWheres[1]).toEqual({
-      appConfigId: "cfg-1",
-      scope: "workspace",
-    });
   });
 
   it("disconnects BEFORE deleting the config row (SetNull would blind the sweep)", async () => {
@@ -293,11 +284,13 @@ describe("countAppConfigDependents", () => {
 
     expect(dependents).toEqual({ orgConnections: 2, workspaceConnections: 1 });
     expect(store.countWheres).toContainEqual({
+      deletedAt: null,
       organizationId: "org-1",
       scope: "organization",
       provider: "prov",
     });
     expect(store.countWheres).toContainEqual({
+      deletedAt: null,
       appConfigId: "cfg-1",
       scope: "workspace",
     });
