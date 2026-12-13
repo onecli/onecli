@@ -21,7 +21,7 @@
     "@onecli/eslint-config": "workspace:*",
     "@onecli/typescript-config": "workspace:*",
     "@types/node": "^22.15.3",
-    "better-auth": "1.6.26",
+    "better-auth": "1.7.30",
     "typescript": "5.9.2",
     "vitest": "^3.2.6"
   }

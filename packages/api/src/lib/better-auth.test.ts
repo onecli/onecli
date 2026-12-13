@@ -71,6 +71,21 @@ describe("onprem auth configuration", () => {
     );
   });
 
+  it("keeps a refused sign-up an error, never a 200 with no session", () => {
+    // Either flag makes the library answer a sign-up for a taken address
+    // with 200 and a null token, and since 1.7 it answers our creation
+    // hook's own 403 (the one-person and upgrade-window refusals) that way
+    // too: the dashboard would show a refused sign-up as done.
+    const auth = createOnpremAuth({
+      secret,
+      baseURL: "http://localhost:10256",
+    });
+    const signUp: BetterAuthOptions["emailAndPassword"] =
+      auth.options.emailAndPassword;
+    expect(signUp?.requireEmailVerification).toBeUndefined();
+    expect(signUp?.autoSignIn).toBeUndefined();
+  });
+
   it("stamps cookieDomain into the cookie attributes without touching the rest", async () => {
     // The Domain attribute is what lets sibling subdomains (dashboard on the
     // parent, API on api.*) share a session. Everything else is a contract
@@ -349,7 +364,7 @@ describe("Google account linking posture", () => {
     expect(linking?.allowDifferentEmails).toBe(true);
   });
 
-  // Mutation-style pins for the two linking fences (better-auth 1.6.26,
+  // Mutation-style pins for the two linking fences (better-auth 1.7.30,
   // oauth2/link-account.mjs). Both keys must stay ABSENT — each has exactly
   // one effect, and it is the dangerous one:
   //

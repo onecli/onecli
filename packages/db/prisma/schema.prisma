@@ -1421,8 +1421,10 @@ model Account {
 
   // Indexed, deliberately NOT unique: better-auth's own schema declares no
   // uniqueness here and its link path has no conflict handling, so a
-  // constraint would turn a harmless duplicate into a 500. This is the lookup
-  // it actually performs.
+  // constraint would turn a racing second link into a failed sign-in. A
+  // duplicate is no better: since 1.7 the library refuses a sign-in through
+  // a provider account that two rows name, until one of them goes. This is
+  // the lookup it actually performs.
   @@index([providerId, accountId])
   @@index([userId])
   @@map("accounts")

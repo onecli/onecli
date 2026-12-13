@@ -113,6 +113,13 @@ export const createOnpremAuth = (options: OnpremAuthOptions) => {
     // cookie sessions: it stops writing `sessions` rows, and the gateway —
     // which authenticates by reading them — would reject every browser. The
     // adapter is passed unconditionally so that branch is unreachable.
+    //
+    // The adapter also compares the generated Prisma client with the
+    // tables the library writes, and refuses EVERY auth request while they
+    // differ: a required column it never fills, on `users` say, would stop
+    // every sign-in. It stays on: that refusal is the honest answer, and
+    // `better-auth-schema.test.ts` proves our schema passes, so a change
+    // that breaks it fails in CI instead.
     database: prismaAdapter(options.prisma ?? db, { provider: "postgresql" }),
     secret: options.secret,
     baseURL: options.baseURL,
@@ -162,19 +169,17 @@ export const createOnpremAuth = (options: OnpremAuthOptions) => {
       user: {
         create: {
           before: async (user) => {
-            // Registration is open on self-host; the ONE refusal left is the
-            // pre-2.0 upgrade window (`registration.ts`). This hook is the
-            // only place every route that can create a user passes through —
-            // the password sign-up and the social callback both reach the
-            // adapter here — so a configured Google provider cannot become a
-            // way around it.
+            // The hook refuses a new person in two cases (`registration.ts`):
+            // the pre-2.0 upgrade window, and a second person on a build
+            // with no team. It is the only place every route that can
+            // create a user passes through (the password sign-up and the
+            // social callback both reach the adapter here), so a configured
+            // Google provider cannot become a way around either.
             //
             // It throws rather than returning `false`; see
             // `signupBlockedByUpgradeError` for why that distinction is
             // load-bearing.
             await assertUpgradeWindowClear(options.prisma ?? db);
-            // A build with no team takes one person: a second sign-up is
-            // refused here, on every route that creates a user.
             await assertOnePersonFree(options.prisma ?? db);
 
             // Merged into the insert (better-auth spreads the returned
@@ -200,16 +205,18 @@ export const createOnpremAuth = (options: OnpremAuthOptions) => {
     },
 
     emailAndPassword: {
-      // Registration is open on self-host, so there is nothing for
-      // `disableSignUp` to do — and the one refusal that does exist (the
-      // pre-2.0 upgrade window) is a per-REQUEST question the user-creation
-      // hook above answers, for the social path too, which `disableSignUp`
-      // would not have covered at all.
+      // There is nothing for `disableSignUp` to do: both refusals (above)
+      // are per-REQUEST questions the user-creation hook answers, for the
+      // social path too, which `disableSignUp` would not have covered at
+      // all.
       //
       // Neither `requireEmailVerification` nor `autoSignIn: false` is set,
       // and both must stay unset: either one makes a sign-up for a taken
       // address return 200 with a null token instead of an error, and skips
       // the creation hook entirely — a refusal that looks like a success.
+      // Since 1.7 it also turns the creation hook's own 403 into that same
+      // 200, so a refused sign-up would read as done. The posture test pins
+      // both unset.
       enabled: true,
 
       // A password reset is how an account is RECLAIMED. Registration is
@@ -329,7 +336,7 @@ export const createOnpremAuth = (options: OnpremAuthOptions) => {
     // to match would refuse exactly the case linking exists for.
     //
     // TWO FENCES STAY AT THE LIBRARY DEFAULT, DELIBERATELY (better-auth
-    // 1.6.26, oauth2/link-account.mjs):
+    // 1.7.30, oauth2/link-account.mjs):
     //
     // - No `trustedProviders`. Naming a provider there does exactly one
     //   thing: it waives the check that the PROVIDER-side email is verified

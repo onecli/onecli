@@ -107,4 +107,20 @@ describe("onprem last confirmed", () => {
     vi.mocked(db.session.findUnique).mockResolvedValue(null);
     expect(await onpremSessionFreshness.lastConfirmedAt(request)).toBeNull();
   });
+
+  it("fails closed when the session cannot be read, and says so in the log", async () => {
+    const { logger } = await import("./logger");
+    const logged = vi.spyOn(logger, "error").mockImplementation(() => {});
+    getSession.mockRejectedValue(new Error("Prisma schema mismatch\n  user.x"));
+
+    expect(await onpremSessionFreshness.lastConfirmedAt(request)).toBeNull();
+    expect(await onpremSessionFreshness.confirm(request, "pw")).toBe(
+      "unsupported",
+    );
+    expect(logged).toHaveBeenCalledTimes(2);
+    expect(logged.mock.calls[0]?.[0]).toMatchObject({
+      reason: "Prisma schema mismatch",
+    });
+    logged.mockRestore();
+  });
 });

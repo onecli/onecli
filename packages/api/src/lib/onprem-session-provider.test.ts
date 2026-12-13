@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { APIError } from "better-auth/api";
 
 // Proof the standalone api-server can authenticate self-hosted browsers: a
 // better-auth session becomes the SessionUser shape the auth middleware
@@ -96,15 +97,66 @@ describe("onprem session provider", () => {
     await expect(provider.getSession(request())).resolves.toBeNull();
   });
 
-  it("no session and unreadable cookies are anonymous, not errors", async () => {
+  it("no session is anonymous", async () => {
     vi.stubEnv("BETTER_AUTH_SECRET", SECRET);
     const provider = await loadProvider();
 
     sessionResult = null;
     await expect(provider.getSession(request())).resolves.toBeNull();
+  });
 
-    sessionError = new Error("malformed cookie");
+  it("a session read that throws is anonymous, and logged without the request", async () => {
+    // The library throws only when it cannot read at all (the database, or
+    // since 1.7 a schema mismatch). A Prisma error's later lines can quote
+    // the query, whose argument is the session token: never logged.
+    vi.stubEnv("BETTER_AUTH_SECRET", SECRET);
+    const provider = await loadProvider();
+    const { logger } = await import("./logger");
+    const logged = vi.spyOn(logger, "error").mockImplementation(() => {});
+
+    sessionError = Object.assign(
+      new Error(
+        "\nInvalid `prisma.session.findFirst()` invocation:\n{ where: { token: 'the-session-token' } }",
+      ),
+      { code: "P2024" },
+    );
     await expect(provider.getSession(request())).resolves.toBeNull();
+
+    expect(logged).toHaveBeenCalledOnce();
+    expect(logged.mock.calls[0]).toEqual([
+      {
+        errName: "Error",
+        errCode: "P2024",
+        reason: "Invalid `prisma.session.findFirst()` invocation:",
+      },
+      "session read failed, treating as anonymous",
+    ]);
+    expect(JSON.stringify(logged.mock.calls)).not.toContain(
+      "the-session-token",
+    );
+    logged.mockRestore();
+  });
+
+  it("a session ended while it was being refreshed is anonymous, and not logged", async () => {
+    // The library's one refusal of its own: a sign-out racing this read.
+    vi.stubEnv("BETTER_AUTH_SECRET", SECRET);
+    const provider = await loadProvider();
+    const { logger } = await import("./logger");
+    const logged = vi.spyOn(logger, "error").mockImplementation(() => {});
+
+    sessionError = new APIError("UNAUTHORIZED", {
+      message: "Failed to get session",
+    });
+    await expect(provider.getSession(request())).resolves.toBeNull();
+    expect(logged).not.toHaveBeenCalled();
+
+    // Control: the library's own 500 is a fault, and is logged.
+    sessionError = new APIError("INTERNAL_SERVER_ERROR", {
+      message: "Failed to get session",
+    });
+    await expect(provider.getSession(request())).resolves.toBeNull();
+    expect(logged).toHaveBeenCalledOnce();
+    logged.mockRestore();
   });
 
   it("an unconfigured deployment authenticates NOBODY", async () => {
