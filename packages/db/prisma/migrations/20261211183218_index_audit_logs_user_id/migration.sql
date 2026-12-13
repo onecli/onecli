@@ -1,0 +1,14 @@
+-- The index of `audit_logs.user_id`, the one foreign key of the table with
+-- none. Deleting a person checks the table for their rows (the key
+-- refuses the delete while a row names them), and account deletion deletes
+-- their rows first: both read the whole table without it.
+--
+-- Made by `prisma migrate dev --create-only`, then made CONCURRENTLY by
+-- hand, so writes to the table keep flowing while it builds. CONCURRENTLY
+-- cannot run in a transaction: Prisma only skips the wrapping transaction
+-- for a single-statement migration, so this file must stay one statement.
+-- If a build fails it leaves an INVALID index that IF NOT EXISTS would
+-- accept: drop it with DROP INDEX CONCURRENTLY IF EXISTS
+-- "audit_logs_user_id_idx", then `prisma migrate resolve --rolled-back`
+-- this migration and deploy again.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "audit_logs_user_id_idx" ON "audit_logs"("user_id");

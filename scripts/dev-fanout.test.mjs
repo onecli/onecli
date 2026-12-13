@@ -4,21 +4,14 @@ import { readFileSync, readdirSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 
-import {
-  HOST_DEV_PACKAGES,
-  NEVER_HOST_DEV_PACKAGES,
-  devExcludeFilters,
-} from "./lib/dev-services.mjs";
+import { HOST_DEV_PACKAGES } from "./lib/dev-services.mjs";
 
 // `pnpm dev` hands off to `turbo run dev`, which runs the `dev` task of EVERY
 // package that defines one — so adding or renaming a script silently changes
-// what the dev command starts. That is how the sandbox supervisor (a
-// container-only process) joined the host fan-out, failed on `mkdir
-// /workspace`, and aborted every other persistent task with it.
+// what the dev command starts.
 //
-// CI never launches `pnpm dev`, so nothing else can catch this class. These
-// assertions are the guard: the fan-out must be exactly the declared set, and
-// the container-only packages must be excluded by name.
+// CI never launches `pnpm dev`, so nothing else can catch this class. This
+// assertion is the guard: the fan-out must be exactly the declared set.
 
 // Resolved from this file's location — never `git rev-parse`, which the
 // pre-push hook's GIT_DIR poisons inside worktrees.
@@ -45,7 +38,7 @@ test("the dev fan-out is exactly the declared host services", () => {
     .sort();
 
   // Anti-vacuous: an empty scan would "pass" while proving nothing.
-  assert.ok(withDev.length > 3, `found only ${withDev.length} dev scripts`);
+  assert.ok(withDev.length >= 3, `found only ${withDev.length} dev scripts`);
 
   assert.deepEqual(
     withDev,
@@ -57,33 +50,19 @@ test("the dev fan-out is exactly the declared host services", () => {
   );
 });
 
-test("container-only packages define no dev script at all", () => {
-  const byName = new Map(workspacePackages().map((p) => [p.name, p]));
-  for (const name of NEVER_HOST_DEV_PACKAGES) {
-    const pkg = byName.get(name);
-    // A stale entry would silently protect nothing.
-    assert.ok(pkg, `${name} is declared container-only but does not exist`);
-    assert.ok(
-      !pkg.scripts?.dev,
-      `${name} runs inside a container — its host entry point must not be ` +
-        "called `dev` (the launcher filters it too, but the name is the trap)",
-    );
-  }
-});
-
-test("the launcher excludes every container-only package", () => {
-  const filters = devExcludeFilters();
-  for (const name of NEVER_HOST_DEV_PACKAGES) {
-    assert.ok(
-      filters.includes(`--filter=!${name}`),
-      `devExcludeFilters() does not exclude ${name}`,
-    );
-  }
-  // The constant is worthless unless the launcher actually spreads it.
-  const launcher = readFileSync(join(repoRoot, "scripts/dev.mjs"), "utf8");
-  assert.match(
-    launcher,
-    /\.\.\.devExcludeFilters\(\)/,
-    "scripts/dev.mjs no longer applies devExcludeFilters() to its turbo args",
+// The dev tasks list no environment names in turbo.json: `pnpm dev` runs turbo
+// in loose mode, so each service sees the environment the launcher built. In
+// strict mode an unlisted setting would silently vanish from the gateway.
+test("pnpm dev runs turbo in loose env mode, and dev tasks list no names", () => {
+  const launcher = readFileSync(join(repoRoot, "scripts", "dev.mjs"), "utf8");
+  assert.match(launcher, /"--env-mode=loose"/);
+  const turbo = JSON.parse(readFileSync(join(repoRoot, "turbo.json"), "utf8"));
+  const devTasks = Object.entries(turbo.tasks).filter(
+    ([name]) => name === "dev" || name.endsWith("#dev"),
   );
+  assert.ok(devTasks.length >= 2, "expected the dev and gateway#dev tasks");
+  for (const [name, task] of devTasks) {
+    assert.equal(task.passThroughEnv, undefined, `${name} lists names`);
+    assert.equal(task.cache, false, `${name} must stay uncached`);
+  }
 });

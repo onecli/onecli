@@ -45,6 +45,15 @@ const githubGroups: AppToolGroup[] = [
         method: "GET",
       },
       {
+        id: "search",
+        name: "Search",
+        description:
+          "Search issues, pull requests, code, repositories, and users",
+        hostPattern: "api.github.com",
+        pathPattern: "/search/*",
+        method: "GET",
+      },
+      {
         id: "graphql_query",
         name: "GraphQL API (queries)",
         description:
@@ -100,6 +109,24 @@ const githubGroups: AppToolGroup[] = [
         method: "POST",
       },
       {
+        id: "update_issue",
+        name: "Update issue",
+        description:
+          "Edit, close, or reopen an issue, or edit an issue comment",
+        hostPattern: "api.github.com",
+        pathPattern: "/repos/*/*/issues/*",
+        method: "PATCH",
+      },
+      {
+        id: "update_pull",
+        name: "Update pull request",
+        description:
+          "Edit, close, or reopen a pull request, or edit a review comment",
+        hostPattern: "api.github.com",
+        pathPattern: "/repos/*/*/pulls/*",
+        method: "PATCH",
+      },
+      {
         id: "graphql_mutation",
         name: "GraphQL API (mutations)",
         description:
@@ -121,12 +148,17 @@ const githubGroups: AppToolGroup[] = [
   },
 ];
 
+// Other reads stay on Always allow: the one GET family that returns a secret
+// (secret scanning alerts) is held by the gateway whatever a grant allows
+// (`catalog-unlisted-reads.test.ts`).
 export const githubPermissions: AppPermissionDefinition = {
   provider: "github",
+  unlistedReads: "allow",
   groups: githubGroups,
 };
 
 export const githubAppPermissions: AppPermissionDefinition = {
   provider: "github-app",
+  unlistedReads: "allow",
   groups: githubGroups,
 };

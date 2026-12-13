@@ -9,10 +9,12 @@ import { useAuth } from "@/providers/auth-provider";
 import { AuthScreen } from "@/lib/auth/_components/auth-screen";
 import { AuthDivider } from "@/lib/auth/_components/auth-divider";
 import { AuthFormError } from "@/lib/auth/_components/auth-form-error";
+import { AgentAuthLink } from "@/lib/auth/_components/agent-auth-link";
 import { GoogleButton } from "@/lib/auth/_components/google-button";
 import { redirectErrorMessage } from "@/lib/auth/auth-errors";
 import { usePostAuthRedirect } from "@/lib/auth/use-post-auth-redirect";
-import { AuthPending } from "@/lib/auth/_components/auth-pending";
+import { AuthSyncError } from "@/lib/auth/_components/auth-sync-error";
+import { PendingLanding } from "@/lib/dashboard/shell/pending-landing";
 
 export interface OnpremLoginContentProps {
   /** Whether a "Continue with Google" button should be offered. */
@@ -22,14 +24,20 @@ export interface OnpremLoginContentProps {
    * without a provider the link would promise a message nobody can receive.
    */
   emailConfigured: boolean;
+  /**
+   * Where this install serves `auth.md`, for an agent that reached the
+   * screen. Null when the install's API address cannot be read.
+   */
+  authMdUrl: string | null;
 }
 
 /** The self-hosted sign-in screen: email and password, plus Google if wired. */
 export const OnpremLoginContent = ({
   googleConfigured,
   emailConfigured,
+  authMdUrl,
 }: OnpremLoginContentProps) => {
-  const { isAuthenticated, isLoading, signIn, signInWithPassword } = useAuth();
+  const { isAuthenticated, signIn, signInWithPassword } = useAuth();
   const searchParams = useSearchParams();
 
   const [email, setEmail] = useState("");
@@ -58,31 +66,24 @@ export const OnpremLoginContent = ({
     }
   };
 
-  if (isLoading || isAuthenticated) {
-    // The spinner must never outlive the failure: someone whose sign-in
-    // succeeded but whose account could not be resolved would otherwise wait
-    // on it indefinitely.
-    return (
-      <AuthPending
-        label={isAuthenticated ? "Signing you in..." : null}
-        error={syncError}
-      />
+  // Signed in: the dashboard's skeleton holds the screen while the landing
+  // is looked up, so the form gives way straight to the dashboard filling
+  // in. A failure replaces it: someone whose sign-in succeeded but whose
+  // account could not be resolved must not wait on it indefinitely. While
+  // the session is still being checked the form stands, as the server drew
+  // it: nearly everyone on this page is signed out.
+  if (isAuthenticated) {
+    return syncError ? (
+      <AuthSyncError message={syncError} />
+    ) : (
+      <PendingLanding />
     );
   }
 
   const canSubmit = email.trim() !== "" && password !== "" && !submitting;
 
   return (
-    <AuthScreen
-      title="Log in"
-      subtitle={
-        <>
-          Continue with your account to
-          <br />
-          authenticate connections
-        </>
-      }
-    >
+    <AuthScreen title="Log in">
       {googleConfigured && (
         <>
           <GoogleButton
@@ -107,6 +108,7 @@ export const OnpremLoginContent = ({
       >
         <Input
           type="email"
+          aria-label="Email"
           placeholder="Email"
           value={email}
           onChange={(e) => setEmail(e.target.value)}
@@ -115,6 +117,7 @@ export const OnpremLoginContent = ({
           disabled={submitting}
         />
         <PasswordInput
+          aria-label="Password"
           placeholder="Password"
           value={password}
           onChange={(e) => setPassword(e.target.value)}
@@ -128,7 +131,7 @@ export const OnpremLoginContent = ({
           loading={submitting}
           disabled={!canSubmit}
         >
-          {submitting ? "Signing in..." : "Sign in"}
+          {submitting ? "Signing in…" : "Sign in"}
         </Button>
       </form>
 
@@ -149,6 +152,8 @@ export const OnpremLoginContent = ({
           Create an account
         </a>
       </p>
+
+      <AgentAuthLink href={authMdUrl} className="mt-4" />
 
       <AuthFormError
         message={

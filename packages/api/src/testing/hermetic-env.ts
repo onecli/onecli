@@ -35,10 +35,31 @@
  * `POLICY_PROOF_DATABASE_URL` — `testing/pg-proof.ts`'s opt-in/loud-fail
  * contract; `LOG_LEVEL`, `HOME`, `PATH`.
  *
- * Scope caveat: with default per-file isolation each worker runs the setup
- * fresh. Under `--no-isolate`/`singleFork` the setup runs once per worker,
- * so suites that mutate env without restoring can still leak forward —
- * identical to the pre-existing behavior, not a regression.
+ * One worker, many files: the setup runs before EVERY test file, but a
+ * worker that runs several files (the pg project's `singleFork`, where all
+ * of them share one process) also shares `process.env` between them, and
+ * vitest restores none of it. Suites pin their edition by writing
+ * `process.env` and never undo it, so without a reset the NEXT file loaded
+ * under the PREVIOUS file's pin: a suite could pass only because whatever
+ * ran before it happened to pin the edition it needed, and fail the day the
+ * file order changed. `applyHermeticEnv` closes that: the first file in a
+ * worker records the normalized env as the worker's baseline, and every
+ * later file starts from exactly that baseline (5. below).
+ *
+ *  5. Restore the worker baseline before each later file: drop vars a
+ *     previous file added, put back ones it changed or deleted. The
+ *     runner's own bookkeeping (`VITEST*`, `TEST`) is left to vitest.
+ *
+ *  6. The pg project only (`pg-proof-env.setup.ts`): right after the reset,
+ *     in the same synchronous step, point `DATABASE_URL` back at the opted-in
+ *     proof database (`pinProofDatabaseUrl`). Every pg suite sets exactly
+ *     that URL in its own `beforeAll`, so this adds no reach. What it closes
+ *     is the gap between files: work a suite started but never awaited (a
+ *     detached poll) can query the shared Prisma client after the suite's
+ *     `$disconnect`. With `DATABASE_URL` deleted, Prisma's lazy reconnect
+ *     fails and the singleton stays broken for every later file in the fork
+ *     ("Environment variable not found: DATABASE_URL" across ~50 suites).
+ *     With the URL kept, the stray query just reconnects.
  *
  * This module must stay dependency-free: importing anything from `src/`
  * here would freeze `lib/env.ts` before the normalization runs.
@@ -54,48 +75,28 @@
  * or deliberately preserved — a new env read fails the suite until placed.
  */
 export const AMBIENT_HAZARD_VARS: readonly string[] = [
-  // Entitlement — flips CAPS.rbac at module load on onprem
-  "ENTERPRISE_ENABLED",
-  // Platform trial credit — presence flips container-config advertisement
-  "PLATFORM_ANTHROPIC_API_KEY",
   // Secrets
   "BETTER_AUTH_SECRET",
   "AUTH_SECRET",
   "UNSUBSCRIBE_TOKEN_SECRET",
   "SECRET_ENCRYPTION_KEY",
+  "SECRET_ENCRYPTION_KEYS_OLD",
+  "SECRET_ENCRYPTION_FORMAT",
   "GATEWAY_INTERNAL_SECRET",
+  "CREDENTIAL_PEPPER_SECRET",
+  "CREDENTIAL_PEPPER_SECRET_OLD",
   "OAUTH_STATE_SECRET",
-  "KMS_KEY_ARN",
-  // Cognito
+  // Hosted sign-in provider (private build only)
   "COGNITO_CLIENT_ID",
   "NEXT_PUBLIC_COGNITO_CLIENT_ID",
   "COGNITO_DOMAIN",
   "NEXT_PUBLIC_COGNITO_DOMAIN",
   "COGNITO_USER_POOL_ID",
   "NEXT_PUBLIC_COGNITO_USER_POOL_ID",
-  // Stripe (lib/env.ts + ee/billing/env.ts)
-  "STRIPE_SECRET_KEY",
-  "STRIPE_WEBHOOK_SECRET",
-  "STRIPE_PRO_PRICE_ID",
-  "STRIPE_PRO_YEARLY_PRICE_ID",
-  "STRIPE_TEAM_BASE_PRICE_ID",
-  "STRIPE_TEAM_YEARLY_PRICE_ID",
-  "STRIPE_TEAM_LEGACY_199_PRICE_ID",
-  "STRIPE_TEAM_LEGACY_199_YEARLY_PRICE_ID",
-  "STRIPE_TEAM_LEGACY_PRICE_ID",
-  "STRIPE_TEAM_HOSTED_PRICE_ID",
-  "STRIPE_TEAM_HOSTED_YEARLY_PRICE_ID",
-  "STRIPE_SCALE_PRICE_ID",
-  "STRIPE_SCALE_YEARLY_PRICE_ID",
-  "STRIPE_SCALE_SELF_HOSTED_PRICE_ID",
-  "STRIPE_SCALE_SELF_HOSTED_YEARLY_PRICE_ID",
-  "STRIPE_ENTERPRISE_PRICE_ID",
   // Outbound comms
   "RESEND_API_KEY",
   "RESEND_WEBHOOK_SECRET",
   "RESEND_INBOUND_WEBHOOK_SECRET",
-  "DISCORD_WEBHOOK_URL",
-  "DISCORD_REVIEW_WEBHOOK_URL",
   "ENVIRONMENT",
   // Stores — ambient values reach real infrastructure
   "REDIS_HOST",
@@ -117,11 +118,18 @@ export const AMBIENT_HAZARD_VARS: readonly string[] = [
   "GATEWAY_API_URL",
   "NEXT_PUBLIC_GATEWAY_API_URL",
   "GATEWAY_INTERNAL_URL",
+  "API_INTERNAL_URL",
   "GATEWAY_BASE_URL",
   "ONECLI_AGENT_PROXY_ADDRESS",
+  "ONECLI_AGENT_PROXY_SCHEME",
+  "ONECLI_AGENT_PROXY_TLS_ADDRESS",
   "ONECLI_TRUSTED_ORIGINS",
-  // Publish plane, read only by the resolver's legacy bind seed and the
-  // ports-mode derivation (public-origins.ts).
+  // Which peers' X-Forwarded-For counts (client-address.ts): an ambient
+  // value would change which address a test is counted under.
+  "ONECLI_TRUSTED_PROXIES",
+  // Publish plane: the bind address tells client-address.ts whether the api
+  // port is on loopback, and the ports number the resolver's ports-mode
+  // origins (public-origins.ts).
   "ONECLI_BIND_HOST",
   "ONECLI_APP_PORT",
   "ONECLI_API_PORT",
@@ -131,39 +139,11 @@ export const AMBIENT_HAZARD_VARS: readonly string[] = [
   "DEV_TRUST_ANY_AUTH_ORIGIN",
   "BETTER_AUTH_COOKIE_DOMAIN",
   "MAX_ORGS_PER_USER",
-  "RUNNER_TOKEN",
-  "CHANNEL_ADAPTER_TOKEN",
-  "RUNNER_ONLINE_THRESHOLD_SECONDS",
-  "SANDBOX_IDLE_STOP_SECONDS",
-  "TURN_CEILING_SECONDS",
-  "TURN_CEILING_WARNING_SECONDS",
-  "TURN_STALL_SECONDS",
-  "MAX_HELD_AWAKE_SANDBOXES",
-  // SSH front door (sandbox-platform step 5)
-  "SSH_TERMINATOR_SECRET",
-  "SSH_CA_KMS_KEY_ARN",
-  "SSH_CA_PRIVATE_KEY",
-  "SSH_HOST",
-  "SSH_PORT",
-  "SSH_CERT_TTL_SECONDS",
-  "SSH_CERT_MINTS_PER_HOUR",
-  "SSH_MAX_SESSIONS_PER_AGENT",
-  "SSH_MAX_SESSION_SECONDS",
-  "SSH_IDLE_TIMEOUT_SECONDS",
-  "SSH_SESSION_LEASE_SECONDS",
-  // Provider base URLs (test doubles point these at fakes per suite)
-  "SLACK_API_BASE_URL",
-  "SLACK_CDN_BASE_URL",
-  "ANTHROPIC_API_BASE_URL",
-  "OPENAI_API_BASE_URL",
-  // The shared Slack app (deployment config): ambient real credentials would
-  // make the shared arm exist inside tests — the routes and posture helpers
-  // branch on presence, so these must never leak in from a dev shell.
-  "SLACK_SHARED_CLIENT_ID",
-  "SLACK_SHARED_CLIENT_SECRET",
-  "SLACK_SHARED_SIGNING_SECRET",
-  "SLACK_SHARED_APP_ID",
-  "SLACK_SHARED_APP_MANAGER_APPROVED",
+  // Published egress identity (plans/stable-egress-identity.md) — presence
+  // flips GET /v1/instance/egress from 404 to a live feed at module load,
+  // and a malformed ambient value throws at import.
+  "EGRESS_IPV4_ADDRESSES",
+  "EGRESS_REGION",
   // AWS default credential chain — read inside the SDK, not via a literal
   // process.env, so the source-scan guard can't see these; a dev's live AWS
   // credentials must not be reachable from a test process. AWS_REGION stays
@@ -178,11 +158,15 @@ export const AMBIENT_HAZARD_VARS: readonly string[] = [
   "ATTIO_CLIENT_SECRET",
   "ATLASSIAN_CLIENT_ID",
   "ATLASSIAN_CLIENT_SECRET",
+  "BITBUCKET_CLIENT_ID",
+  "BITBUCKET_CLIENT_SECRET",
   "DROPBOX_CLIENT_ID",
   "DROPBOX_CLIENT_SECRET",
   "FATHOM_CLIENT_ID",
   "FATHOM_CLIENT_SECRET",
   "GITHUB_APP_ID",
+  "GITHUB_APP_CLIENT_ID",
+  "GITHUB_APP_CLIENT_SECRET",
   "GITHUB_APP_PRIVATE_KEY",
   "GITHUB_APP_SLUG",
   "GITHUB_CLIENT_ID",
@@ -203,19 +187,57 @@ export const AMBIENT_HAZARD_VARS: readonly string[] = [
   "NOTION_CLIENT_SECRET",
   "SENTRY_CLIENT_ID",
   "SENTRY_CLIENT_SECRET",
-  "SLACK_CLIENT_ID",
-  "SLACK_CLIENT_SECRET",
   "SUPABASE_CLIENT_ID",
   "SUPABASE_CLIENT_SECRET",
   "TODOIST_CLIENT_ID",
   "TODOIST_CLIENT_SECRET",
   "TRELLO_API_KEY",
   "TRELLO_API_SECRET",
+  "WEBFLOW_CLIENT_ID",
+  "WEBFLOW_CLIENT_SECRET",
   "ZOHO_CRM_CLIENT_ID",
   "ZOHO_CRM_CLIENT_SECRET",
   "ZOOM_CLIENT_ID",
   "ZOOM_CLIENT_SECRET",
 ];
+
+/**
+ * Hazards named by prefix: every ambient variable whose name starts with
+ * one is deleted, and a production read of such a name is classified. For a
+ * family of settings read together, where one left ambient changes what
+ * the others mean: the envelope backend's key, its key map and the id new
+ * values name (`KMS_`), the team chat hooks the private build posts
+ * notices to (`DISCORD_`), which an ambient value would aim at a live channel,
+ * and the payment provider and cloud marketplace listing (`STRIPE_`,
+ * `AWS_MARKETPLACE_`, private code only), whose keys and ids would aim tests
+ * at live accounts, and the demo sandbox's provider key and limits (`BOAT_`,
+ * `DEMO_SANDBOX_`, private code only): an ambient key would make real
+ * sandboxes on the live Boat account.
+ */
+export const AMBIENT_HAZARD_PREFIXES: readonly string[] = [
+  "KMS_",
+  "DISCORD_",
+  "STRIPE_",
+  "AWS_MARKETPLACE_",
+  "BOAT_",
+  "DEMO_SANDBOX_",
+];
+
+/** The prefixes above that only private code reads: a build without the
+ *  private folders has no read under them. */
+export const PRIVATE_ONLY_PREFIXES: readonly string[] = [
+  "KMS_",
+  "DISCORD_",
+  "STRIPE_",
+  "AWS_MARKETPLACE_",
+  "BOAT_",
+  "DEMO_SANDBOX_",
+];
+
+/** Whether a name is a hazard: listed, or under a listed prefix. */
+export const isAmbientHazard = (name: string): boolean =>
+  AMBIENT_HAZARD_VARS.includes(name) ||
+  AMBIENT_HAZARD_PREFIXES.some((prefix) => name.startsWith(prefix));
 
 /**
  * Nonexistent path pinned into `GATEWAY_CA_PEM_FILE` so the CA loader's
@@ -250,6 +272,54 @@ export const PRESERVED_AMBIENT_VARS: readonly string[] = [
   "HOME",
 ];
 
+/**
+ * Where the worker baseline lives between files: on `globalThis`, because
+ * the setup module itself is re-evaluated per file (isolated module
+ * registries) while the worker process, and its `process.env`, carry over.
+ */
+export const HERMETIC_BASELINE_KEY = "__onecliHermeticBaseline";
+
+/** The holder `applyHermeticEnv` keeps the baseline on (`globalThis`). */
+export type HermeticBaselineHolder = {
+  [HERMETIC_BASELINE_KEY]?: Readonly<Record<string, string>>;
+};
+
+/** The worker's holder: `globalThis`, typed the way `@onecli/db`'s Prisma
+ * singleton and `providers/edition-state.ts` type theirs. */
+export const workerBaselineHolder = (): HermeticBaselineHolder =>
+  globalThis as unknown as HermeticBaselineHolder;
+
+/** Vars vitest itself owns and sets per worker; never restored by us. */
+const isRunnerOwned = (name: string): boolean =>
+  name === "TEST" || name.startsWith("VITEST");
+
+/**
+ * The per-file entry point (`hermetic-env.setup.ts`): normalize the first
+ * file's env and record it as the worker baseline, then reset every later
+ * file in the same worker to that baseline (see module doc, step 5).
+ */
+export const applyHermeticEnv = (
+  env: NodeJS.ProcessEnv,
+  holder: HermeticBaselineHolder,
+): void => {
+  const baseline = holder[HERMETIC_BASELINE_KEY];
+  if (baseline === undefined) {
+    normalizeTestEnv(env);
+    const snapshot: Record<string, string> = {};
+    for (const [name, value] of Object.entries(env)) {
+      if (value !== undefined && !isRunnerOwned(name)) snapshot[name] = value;
+    }
+    holder[HERMETIC_BASELINE_KEY] = snapshot;
+    return;
+  }
+  for (const name of Object.keys(env)) {
+    if (!isRunnerOwned(name) && !Object.hasOwn(baseline, name)) {
+      delete env[name];
+    }
+  }
+  for (const [name, value] of Object.entries(baseline)) env[name] = value;
+};
+
 /** Normalize `env` in place to the clean-CI test baseline (see module doc). */
 export const normalizeTestEnv = (env: NodeJS.ProcessEnv): void => {
   // Production resolves `EDITION ?? NEXT_PUBLIC_EDITION`, so a set EDITION —
@@ -262,8 +332,25 @@ export const normalizeTestEnv = (env: NodeJS.ProcessEnv): void => {
   for (const name of AMBIENT_HAZARD_VARS) {
     delete env[name];
   }
+  for (const name of Object.keys(env)) {
+    if (AMBIENT_HAZARD_PREFIXES.some((prefix) => name.startsWith(prefix))) {
+      delete env[name];
+    }
+  }
 
   env.NODE_ENV = "test";
   env.GATEWAY_CA_PEM_FILE = HERMETIC_CA_PEM_SENTINEL;
   env[HERMETIC_MARKER_VAR] = "1";
+};
+
+/**
+ * The pg project's step after the reset (module doc, step 6): keep
+ * `DATABASE_URL` on the opted-in proof database between files, so a query a
+ * previous suite left running reconnects instead of breaking the shared
+ * Prisma client for the rest of the fork. A no-op without a proof database
+ * (the suites skip then), so an ambient `DATABASE_URL` is never revived.
+ */
+export const pinProofDatabaseUrl = (env: NodeJS.ProcessEnv): void => {
+  const url = env.POLICY_PROOF_DATABASE_URL;
+  if (url !== undefined && url !== "") env.DATABASE_URL = url;
 };

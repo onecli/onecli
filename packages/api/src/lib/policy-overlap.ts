@@ -23,10 +23,10 @@ import { asciiLower, hostMatches, pathMatches } from "./path-match";
 // (modifier-only); a conflict under an OPPOSITE-action head is fenced too,
 // since the block head contributes no injection while the allow victim does.
 // Known caveat, unreachable via current callers: a connection target's
-// injected sessionPolicy is the rule's RAW conditions while the signature
+// injected access limit is the rule's RAW conditions while the signature
 // canonicalizes them (sorted/deduped) — set-equal-but-raw-different twins
 // would be called duplicates; the editor excludes equipment rules (the only
-// sessionPolicy-shaped carriers) and custom conditions are Zod-shaped, where
+// access-limit carriers) and custom conditions are Zod-shaped, where
 // order/duplication are semantically inert.
 //
 // CONDITIONS ASYMMETRY GUARD: whole-app (empty-tools app) and secret targets

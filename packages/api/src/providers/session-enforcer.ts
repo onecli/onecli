@@ -1,9 +1,9 @@
 import type { SessionEnforcer } from "./types";
 import { createEditionSlot } from "./edition-state";
 
-// Edition default: cloud applies enterprise "require SSO" to every
-// authenticated session — injected by `ensureEditionDefaults()`, keeping the
-// SSO module out of client bundles; onprem never enforces.
+// Default: no enforcer, so every authenticated session is allowed. A build
+// may install one through `ensureEditionDefaults()`, which keeps its module
+// out of client bundles.
 const slot = createEditionSlot<SessionEnforcer | null>("sessionEnforcer", null);
 
 /** Null resets to the edition default — used by tests. */

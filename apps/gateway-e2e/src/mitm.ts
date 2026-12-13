@@ -24,21 +24,54 @@ export interface MitmRequestOptions {
   readonly method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   /** Required: the gateway refuses an untokened CONNECT outright. */
   readonly token: string;
+  /**
+   * Proxy username sent with `token`. Defaults to `x`, which names nothing;
+   * `service-<id>` names a service for every request of the tunnel.
+   */
+  readonly user?: string;
   /** The gateway's CA, from its data dir — the client's only root of trust. */
   readonly caPath: string;
   readonly headers?: Readonly<Record<string, string>>;
   readonly body?: string;
 }
 
+/**
+ * One client and one tunnel of `token`, kept open between requests, so a
+ * second request is answered inside the connection the first one opened.
+ * The caller closes it.
+ */
+export const openTunnel = (
+  gw: { readonly origin: string; readonly caPath: string },
+  token: string,
+  user?: string,
+): ProxyAgent =>
+  new ProxyAgent({
+    uri: gw.origin,
+    token: proxyAuthHeader(token, user),
+    requestTls: { ca: readFileSync(gw.caPath, "utf8") },
+  });
+
+/** One `GET /v1/models` to `authority` on a tunnel that stays open. */
+export const callOnTunnel = async (tunnel: ProxyAgent, authority: string) => {
+  const res = await request(`https://${authority}/v1/models`, {
+    dispatcher: tunnel,
+  });
+  return {
+    status: res.statusCode,
+    headers: res.headers,
+    body: await res.body.text(),
+  };
+};
+
 export const throughMitm = async (
   gatewayOrigin: string,
   options: MitmRequestOptions,
 ): Promise<HttpResponse> => {
-  const agent = new ProxyAgent({
-    uri: gatewayOrigin,
-    token: proxyAuthHeader(options.token),
-    requestTls: { ca: readFileSync(options.caPath, "utf8") },
-  });
+  const agent = openTunnel(
+    { origin: gatewayOrigin, caPath: options.caPath },
+    options.token,
+    options.user,
+  );
 
   try {
     const res = await request(`https://${options.authority}${options.path}`, {

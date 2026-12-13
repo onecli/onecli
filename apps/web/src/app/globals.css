@@ -1,44 +1,22 @@
-/* App-specific styles (base styles are in @onecli/ui/globals.css) */
-
-@keyframes pulse-ring {
-  0% {
-    transform: scale(0.4);
-    opacity: 0.8;
-  }
-  80%,
-  100% {
-    transform: scale(1);
-    opacity: 0;
-  }
-}
-
-.animate-pulse-ring {
-  animation: pulse-ring 2s ease-out infinite;
-}
-
-/*
- * The agent's live activity caption (ActivityLine): a slow highlight
- * travelling across the glyphs, so a line of model text reads as "being
- * worked on" rather than as content that has settled.
+/* App-specific styles (base styles are in @onecli/ui/globals.css).
  *
- * Rides a 200%-wide background under `bg-clip-text`, so it animates
- * `background-position` only — no layout, no paint of the text itself.
- * 2.4s is deliberately unhurried: this sits in a chat the user is reading,
- * and a fast shimmer would pull the eye away from the answer above it.
- *
- * The component applies it via `motion-safe:`, so `prefers-reduced-motion`
- * removes the motion entirely (and restores a flat color) rather than
- * leaving a frozen gradient tinting the line.
- */
-@keyframes activity-shimmer {
-  from {
-    background-position: 200% 0;
-  }
-  to {
-    background-position: -200% 0;
-  }
-}
+ * NOTE: this file is NOT a Tailwind entry point (no `@import "tailwindcss"`),
+ * so `@theme`, `@utility` and hand-written `.animate-*` classes here can
+ * never back a Tailwind variant like `motion-safe:animate-foo` — register
+ * animation tokens in packages/ui/src/styles/globals.css instead. */
 
-.animate-shimmer {
-  animation: activity-shimmer 2.4s linear infinite;
+/* The page keeps the scrollbar's room at all times (`scrollbar-gutter-stable`
+   on <html>), so nothing moves between a page that scrolls and one that does
+   not. A menu, a select or a dialog locks the page's scroll. Kept then too,
+   the room would leave an overlay (`fixed inset-0`) short of the screen's
+   edge, its strip undimmed. So while the page is locked the room is given
+   back, and the body holds the page still with a margin of exactly that
+   width (`--scrollbar-gutter-width`, measured by `ScrollbarGutterWidth`).
+   The lock's own margin is not used: it measures the scrollbar, which a
+   page that does not scroll has none of, though its room is kept. */
+html.scrollbar-gutter-stable:has(> body[data-scroll-locked]) {
+  scrollbar-gutter: auto;
+}
+html.scrollbar-gutter-stable > body[data-scroll-locked] {
+  margin-right: var(--scrollbar-gutter-width, 0px) !important;
 }

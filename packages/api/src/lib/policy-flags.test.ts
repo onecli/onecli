@@ -1,36 +1,41 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { isOnpremEdition } from "./policy-flags";
+import {
+  forgetBuildCapabilities,
+  installBuildCapabilities,
+  notePrivateBuild,
+  PUBLIC_CAPABILITIES,
+  restoreBuildCapabilities,
+  type CapabilityStore,
+} from "./build-capabilities";
+import { rejectionsPointToCloud } from "./policy-flags";
 
-// The onprem edition drives how the shared policy service phrases capability
-// rejections (a OneCLI Cloud pointer there, byte-identical everywhere else), so
-// the edition resolution itself is pinned: EDITION first, NEXT_PUBLIC_EDITION as
-// the fallback, and an unset/unknown value parsing as onprem.
-describe("isOnpremEdition", () => {
-  const originalEdition = process.env.EDITION;
-  const originalPublicEdition = process.env.NEXT_PUBLIC_EDITION;
-
+// How the shared policy service phrases a capability rejection follows the
+// build's answer: the public build points to OneCLI Cloud, the hosted
+// behaviour keeps the scope-shaped message.
+describe("rejectionsPointToCloud", () => {
+  let saved: CapabilityStore | null = null;
   afterEach(() => {
-    if (originalEdition === undefined) delete process.env.EDITION;
-    else process.env.EDITION = originalEdition;
-    if (originalPublicEdition === undefined)
-      delete process.env.NEXT_PUBLIC_EDITION;
-    else process.env.NEXT_PUBLIC_EDITION = originalPublicEdition;
+    if (saved) restoreBuildCapabilities(saved);
+    saved = null;
   });
 
-  it.each([
-    ["onprem", true],
-    ["oss", true], // legacy value parses as onprem
-    ["cloud", false],
-    ["", true], // unset edition parses as onprem
-  ])("edition %s → %s", (edition, expected) => {
-    delete process.env.NEXT_PUBLIC_EDITION;
-    process.env.EDITION = edition;
-    expect(isOnpremEdition()).toBe(expected);
+  it.each([true, false])("installed %s -> %s", (answer) => {
+    saved = forgetBuildCapabilities();
+    installBuildCapabilities({
+      ...PUBLIC_CAPABILITIES,
+      rejectionsPointToCloud: answer,
+    });
+    expect(rejectionsPointToCloud()).toBe(answer);
   });
 
-  it("falls back to NEXT_PUBLIC_EDITION when EDITION is unset", () => {
-    delete process.env.EDITION;
-    process.env.NEXT_PUBLIC_EDITION = "cloud";
-    expect(isOnpremEdition()).toBe(false);
+  it("public build: points to OneCLI Cloud", () => {
+    saved = forgetBuildCapabilities();
+    expect(rejectionsPointToCloud()).toBe(true);
+  });
+
+  it("private code, nothing installed: the public phrasing too", () => {
+    saved = forgetBuildCapabilities();
+    notePrivateBuild();
+    expect(rejectionsPointToCloud()).toBe(true);
   });
 });

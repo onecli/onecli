@@ -17,14 +17,6 @@ export const createWorkspaceSchema = z.object({
   name: nameSchema,
 });
 
-export type CreateWorkspaceInput = z.infer<typeof createWorkspaceSchema>;
-
-export const updateWorkspaceSchema = z
-  .object({
-    name: nameSchema.optional(),
-  })
-  .refine((data) => data.name !== undefined, {
-    message: "At least one field must be provided",
-  });
-
-export type UpdateWorkspaceInput = z.infer<typeof updateWorkspaceSchema>;
+export const updateWorkspaceSchema = z.object({
+  name: nameSchema,
+});

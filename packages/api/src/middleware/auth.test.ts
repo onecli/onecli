@@ -8,27 +8,21 @@ import type { ApiEnv } from "../types";
 // redirect — still resolve the right workspace. The regression these guard: with
 // local auth the session is ambient (no _token JWT), so before the fix the
 // _workspace param was ignored and the authorize fell back to the user's default
-// workspace. Pin to oss so header-less requests fall back to the default workspace
-// (CAPS.tenancy is org-per-user) and CAPS.rbac is off.
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
-});
-
-// The role gate branches on CAPS.rbac (flat team vs enforced roles). CAPS is
-// captured at lib/env load, so the tests flip it through a mutable getter.
-const caps = vi.hoisted(() => ({ rbac: false }));
-
-vi.mock("../lib/env", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../lib/env")>();
-  return {
-    ...actual,
-    CAPS: {
-      ...actual.CAPS,
-      get rbac() {
-        return caps.rbac;
-      },
-    },
-  };
+// workspace.
+const keys = await vi.hoisted(async () => {
+  const { installTestCapabilities } =
+    await import("../testing/build-capabilities");
+  installTestCapabilities(false);
+  // A key is found by its hash, and a hash needs the pepper. A test
+  // value, in parts so the file holds no key-shaped literal.
+  process.env.CREDENTIAL_PEPPER_SECRET = [
+    "unit-credential-pepper",
+    "0123456789abcdef",
+  ].join("-");
+  // Made here, so the database stand-in below can read it: it is built
+  // before the rest of this file runs.
+  const { oldKeyToken } = await import("../testing/old-key");
+  return { org: oldKeyToken("58", "organization") };
 });
 
 const USER = "user-1";
@@ -36,50 +30,60 @@ const ORG = "org-1";
 const TARGET_WORKSPACE = "proj-target";
 const DEFAULT_WORKSPACE = "proj-default";
 
-// Togglable membership: the role-gate tests plant a NON-member to prove the
-// membership fence (org/workspace resolution), not the role comparison, is
-// what keeps outsiders off flat-team deployments.
+// Togglable membership: the gate tests plant a NON-member to prove that a
+// person with no membership is refused by the default access check too.
 const membership = vi.hoisted(() => ({ active: true }));
 
-vi.mock("@onecli/db", () => ({
-  Prisma: {},
-  db: {
-    apiKey: {
-      findUnique: async ({ where }: { where: { key: string } }) =>
-        where.key === "oc_org_k1"
-          ? { userId: USER, organizationId: ORG, scope: "organization" }
-          : null,
+vi.mock("@onecli/db", async () => {
+  const { mockedOldKeys } = await import("../testing/old-key-mock");
+  return {
+    Prisma: {},
+    db: {
+      managingKey: mockedOldKeys([
+        {
+          key: keys.org,
+          userId: "user-1",
+          organizationId: "org-1",
+          workspaceId: null,
+        },
+      ]),
+      user: {
+        findUnique: async ({ select }: { select?: Record<string, unknown> }) =>
+          select?.organizationMemberships
+            ? {
+                organizationMemberships: membership.active
+                  ? [{ organizationId: ORG }]
+                  : [],
+              }
+            : { id: USER, email: "owner@example.test" },
+      },
+      organizationMember: {
+        findFirst: async () =>
+          membership.active ? { organizationId: ORG } : null,
+        // The default-workspace fallback reads the role when the person's own
+        // workspace is refused, to look for another one they can use.
+        findUnique: async () =>
+          membership.active ? { role: "member", status: "active" } : null,
+      },
+      workspace: {
+        // Header path (resolveWorkspaceId) queries by id; the default-workspace
+        // fallback (findUserDefaultWorkspace) queries by createdByUserId.
+        findFirst: async ({ where }: { where: { id?: string } }) =>
+          where?.id
+            ? { id: where.id, organizationId: ORG, createdByUserId: USER }
+            : { id: DEFAULT_WORKSPACE, organizationId: ORG },
+        findUnique: async () => ({ organizationId: ORG }),
+      },
     },
-    user: {
-      findUnique: async ({ select }: { select?: Record<string, unknown> }) =>
-        select?.organizationMemberships
-          ? {
-              organizationMemberships: membership.active
-                ? [{ organizationId: ORG }]
-                : [],
-            }
-          : { id: USER, email: "owner@example.test" },
-    },
-    organizationMember: {
-      findFirst: async () =>
-        membership.active ? { organizationId: ORG } : null,
-    },
-    workspace: {
-      // Header path (resolveWorkspaceId) queries by id; the default-workspace
-      // fallback (findUserDefaultWorkspace) queries by createdByUserId.
-      findFirst: async ({ where }: { where: { id?: string } }) =>
-        where?.id
-          ? { id: where.id, organizationId: ORG, createdByUserId: USER }
-          : { id: DEFAULT_WORKSPACE, organizationId: ORG },
-      findUnique: async () => ({ organizationId: ORG }),
-    },
-  },
-}));
+  };
+});
 
 import { auth } from "./auth";
 import { initSession } from "../providers/session";
+import { requestOrg } from "../lib/request-log";
 import { initSessionEnforcer } from "../providers/session-enforcer";
-import { initRoleResolver } from "../providers/role-resolver";
+import { initAccessCheck } from "../providers/access-check";
+import { fixedAccessCheck } from "../testing/fixed-access-check";
 
 const makeApp = () => {
   const app = new Hono<ApiEnv>();
@@ -196,6 +200,13 @@ describe("auth middleware — session-enforcer denial", () => {
     const res = await makeApp().request("/echo");
     expect(res.status).toBe(200);
   });
+
+  it("records the organization for the request log", async () => {
+    const request = new Request("http://localhost/echo");
+    const res = await makeApp().fetch(request);
+    expect(res.status).toBe(200);
+    expect(requestOrg(request)).toBe(ORG);
+  });
 });
 
 describe("auth middleware — role gate", () => {
@@ -217,17 +228,16 @@ describe("auth middleware — role gate", () => {
   });
 
   afterEach(() => {
-    initRoleResolver(null);
-    caps.rbac = false;
+    initAccessCheck(null);
     membership.active = true;
   });
 
-  it("flat team: a caller with NO active membership never reaches the gate", async () => {
-    // The planted negative control for the flat-team arm: skipping the role
-    // comparison must never admit an outsider, because org resolution itself
-    // (the active-membership fences in resolve.ts) refuses them first — with
-    // or without an explicit x-organization-id.
-    caps.rbac = false;
+  // The first four run on the default access check: a person is the owner
+  // of their own organization, and anyone else has no standing.
+  it("default: a caller with NO active membership never reaches the gate", async () => {
+    // The planted negative control: org resolution itself (the
+    // active-membership fences in resolve.ts) refuses an outsider first,
+    // with or without an explicit x-organization-id.
     membership.active = false;
 
     const headerless = await makeAdminApp().request("/admin");
@@ -239,45 +249,35 @@ describe("auth middleware — role gate", () => {
     expect(withHeader.status).toBe(401);
   });
 
-  it("flat team: an ORG KEY whose holder left the org is re-fenced at the gate", async () => {
-    // API-key principals carry their org from the KEY row, not from a
-    // membership-fenced resolution — the role gate's flat-team arm must
-    // verify active membership itself or a departed holder's key keeps
-    // exercising admin surfaces.
-    caps.rbac = false;
+  it("default: an ORG KEY whose holder left the org stops working", async () => {
+    // A key carries its org from the KEY row, not from a membership-fenced
+    // resolution. The key's own re-check asks the access check, which has
+    // no standing for a departed holder, so the key no longer signs in.
     membership.active = false;
 
     const res = await makeAdminApp().request("/admin", {
-      headers: { authorization: "Bearer oc_org_k1" },
+      headers: { authorization: `Bearer ${keys.org}` },
     });
-    expect(res.status).toBe(403);
-    expect(await res.json()).toEqual({
-      error: {
-        message: "Not a member of this organization",
-        type: "authentication_error",
-      },
-    });
+    expect(res.status).toBe(401);
   });
 
-  it("flat team: an ORG KEY with an active holder passes", async () => {
-    caps.rbac = false;
+  it("default: an ORG KEY with an active holder passes", async () => {
     const res = await makeAdminApp().request("/admin", {
-      headers: { authorization: "Bearer oc_org_k1" },
+      headers: { authorization: `Bearer ${keys.org}` },
     });
     expect(res.status).toBe(200);
   });
 
-  it("flat team (no RBAC): an active member passes admin gates with no resolver", async () => {
-    // Membership is proven by org resolution itself (active-membership fences
-    // in resolve.ts), so the flat-team arm skips only the role comparison.
-    caps.rbac = false;
+  it("default: an active member is the owner and passes an admin gate", async () => {
     const res = await makeAdminApp().request("/admin");
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ role: null });
+    expect(await res.json()).toEqual({ role: "owner" });
   });
 
-  it("RBAC with no resolver fails closed (host wiring bug, not flat team)", async () => {
-    caps.rbac = true;
+  it("a check with no standing for the caller refuses at the gate", async () => {
+    // The session resolved (the membership row exists), but the access
+    // check answers no standing: the gate refuses, it never lets through.
+    initAccessCheck(fixedAccessCheck(null));
     const res = await makeAdminApp().request("/admin");
     expect(res.status).toBe(403);
     expect(await res.json()).toEqual({
@@ -288,9 +288,8 @@ describe("auth middleware — role gate", () => {
     });
   });
 
-  it("RBAC: a member below the threshold is refused", async () => {
-    caps.rbac = true;
-    initRoleResolver({ getUserRole: async () => "member" });
+  it("a member below the threshold is refused", async () => {
+    initAccessCheck(fixedAccessCheck("member"));
     const res = await makeAdminApp().request("/admin");
     expect(res.status).toBe(403);
     expect(await res.json()).toEqual({
@@ -301,11 +300,21 @@ describe("auth middleware — role gate", () => {
     });
   });
 
-  it("RBAC: an admin passes and the role lands on the auth context", async () => {
-    caps.rbac = true;
-    initRoleResolver({ getUserRole: async () => "admin" });
+  it("an admin passes and the role lands on the auth context", async () => {
+    initAccessCheck(fixedAccessCheck("admin"));
     const res = await makeAdminApp().request("/admin");
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ role: "admin" });
+  });
+
+  it("an admin does not pass an owner gate", async () => {
+    initAccessCheck(fixedAccessCheck("admin"));
+    const app = new Hono<ApiEnv>();
+    app.get("/owner", auth({ requireWorkspace: false, role: "owner" }), (c) =>
+      c.json({ ok: true }),
+    );
+    expect((await app.request("/owner")).status).toBe(403);
+    initAccessCheck(fixedAccessCheck("owner"));
+    expect((await app.request("/owner")).status).toBe(200);
   });
 });

@@ -5,7 +5,10 @@
     "moduleResolution": "Bundler",
     "rootDir": "src",
     "outDir": "dist",
-    "noEmit": true
+    "noEmit": true,
+    "paths": {
+      "@private/*": ["./src/private/*", "./src/private-fallback/*"]
+    }
   },
   "include": ["src"],
   "exclude": ["node_modules", "dist"]

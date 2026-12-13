@@ -1,0 +1,11 @@
+import type { V2Approval } from "@/lib/api/v2-approvals";
+
+/** A waiting request that Always allow can answer: it names the tool of
+ *  an app it uses, and the service that tool is on. */
+export type AlwaysAllowable = V2Approval & { serviceId: string; tool: string };
+
+/** Whether the API's row offers Always allow (`serviceId` and `tool`). */
+export const canAlwaysAllow = (
+  approval: V2Approval,
+): approval is AlwaysAllowable =>
+  approval.serviceId !== null && approval.tool !== null;

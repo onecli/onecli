@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import type { Hono } from "hono";
 import type { ApiEnv } from "../types";
+import { oldKeyToken } from "../testing/old-key";
 
 // The rename-compat layer must keep OLD released clients working against the
 // renamed server without weakening any fence. Top-priority surface: an org
@@ -13,61 +14,72 @@ import type { ApiEnv } from "../types";
 const ORG = "org-1";
 const WORKSPACE = "ws-1";
 const OUTSIDE_WORKSPACE = "ws-outside-org";
-const ORG_KEY = "oc_org_test-key";
+const ORG_KEY = oldKeyToken("50", "organization");
 
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+await vi.hoisted(async () => {
+  (await import("../testing/build-capabilities")).installTestCapabilities(
+    false,
+  );
   process.env.SECRET_ENCRYPTION_KEY = "test-secret";
   process.env.OAUTH_STATE_SECRET = "test-secret";
+  // A key is found by its hash, and a hash needs the pepper. A test
+  // value, in parts so the file holds no key-shaped literal.
+  process.env.CREDENTIAL_PEPPER_SECRET = [
+    "unit-credential-pepper",
+    "0123456789abcdef",
+  ].join("-");
 });
 
-vi.mock("@onecli/db", () => ({
-  Prisma: {},
-  db: {
-    apiKey: {
-      findUnique: async ({ where }: { where: { key?: string } }) =>
-        where.key === ORG_KEY
-          ? { userId: "user-1", organizationId: ORG, scope: "organization" }
-          : null,
-      findFirst: async () => null,
-      findMany: async () => [],
+vi.mock("@onecli/db", async () => {
+  const { mockedOldKeys } = await import("../testing/old-key-mock");
+  return {
+    Prisma: {},
+    db: {
+      managingKey: mockedOldKeys([
+        {
+          key: ORG_KEY,
+          userId: "user-1",
+          organizationId: ORG,
+          workspaceId: null,
+        },
+      ]),
+      user: {
+        findUnique: async ({ select }: { select?: Record<string, unknown> }) =>
+          select?.organizationMemberships
+            ? { organizationMemberships: [{ organizationId: ORG }] }
+            : { id: "user-1", email: "admin@example.com" },
+      },
+      organizationMember: {
+        findFirst: async () => ({ organizationId: ORG }),
+        findUnique: async () => ({ organizationId: ORG, role: "admin" }),
+        findMany: async () => [{ organization: { id: ORG, name: "Org One" } }],
+      },
+      workspace: {
+        // The org fence: only WORKSPACE exists inside ORG — any other id
+        // resolves to null exactly like a foreign org's workspace would.
+        findFirst: async ({ where }: { where?: { id?: string } }) =>
+          where?.id
+            ? where.id === WORKSPACE
+              ? { id: where.id, organizationId: ORG, createdByUserId: "user-1" }
+              : null
+            : { id: WORKSPACE, organizationId: ORG },
+        findUnique: async () => ({ organizationId: ORG }),
+        findMany: async () => [
+          { id: WORKSPACE, name: "Workspace One", organizationId: ORG },
+        ],
+      },
+      agent: { findMany: async () => [], findFirst: async () => null },
+      requestLog: { groupBy: async () => [] },
+      appConnection: { findMany: async () => [], findFirst: async () => null },
+      secret: { findMany: async () => [] },
+      policyRuleV2: {
+        findMany: async () => [],
+        aggregate: async () => ({ _max: { generation: null } }),
+      },
+      auditLog: { create: async () => ({}) },
     },
-    user: {
-      findUnique: async ({ select }: { select?: Record<string, unknown> }) =>
-        select?.organizationMemberships
-          ? { organizationMemberships: [{ organizationId: ORG }] }
-          : { id: "user-1", email: "admin@example.com" },
-    },
-    organizationMember: {
-      findFirst: async () => ({ organizationId: ORG }),
-      findUnique: async () => ({ organizationId: ORG, role: "admin" }),
-      findMany: async () => [{ organization: { id: ORG, name: "Org One" } }],
-    },
-    workspace: {
-      // The org fence: only WORKSPACE exists inside ORG — any other id
-      // resolves to null exactly like a foreign org's workspace would.
-      findFirst: async ({ where }: { where?: { id?: string } }) =>
-        where?.id
-          ? where.id === WORKSPACE
-            ? { id: where.id, organizationId: ORG, createdByUserId: "user-1" }
-            : null
-          : { id: WORKSPACE, organizationId: ORG },
-      findUnique: async () => ({ organizationId: ORG }),
-      findMany: async () => [
-        { id: WORKSPACE, name: "Workspace One", organizationId: ORG },
-      ],
-    },
-    agent: { findMany: async () => [], findFirst: async () => null },
-    requestLog: { groupBy: async () => [] },
-    appConnection: { findMany: async () => [], findFirst: async () => null },
-    secret: { findMany: async () => [] },
-    policyRuleV2: {
-      findMany: async () => [],
-      aggregate: async () => ({ _max: { generation: null } }),
-    },
-    auditLog: { create: async () => ({}) },
-  },
-}));
+  };
+});
 
 let app: Hono<ApiEnv>;
 
@@ -76,12 +88,26 @@ beforeAll(async () => {
   const { auth } = await import("../middleware/auth");
   // Session only when a test opts in via marker header — Bearer-key tests
   // must stay anonymous on the session path (strict key auth commits first).
-  app = createApiApp({
-    getSession: async (request: Request) =>
-      request.headers.get("x-test-session")
-        ? { id: "ext-user-1", email: "admin@example.com" }
-        : null,
-  });
+  // The build's extra routes compose onto the shared `/workspaces` base path
+  // after it (a build with workspace sharing mounts `/workspaces/:id/access`
+  // there). A stand-in at the same place proves the alias reaches them.
+  app = createApiApp(
+    {
+      getSession: async (request: Request) =>
+        request.headers.get("x-test-session")
+          ? { id: "ext-user-1", email: "admin@example.com" }
+          : null,
+    },
+    {
+      hooks: {
+        routes: (a) => {
+          a.get("/workspaces/:workspaceId/extra", auth(), (c) =>
+            c.json({ workspaceId: c.req.param("workspaceId") }),
+          );
+        },
+      },
+    },
+  );
   // Echoes the workspace the REAL middleware chain resolved (compat bridge →
   // auth bridge → org-key resolver → org fence).
   app.get("/echo-auth", auth(), (c) =>
@@ -181,8 +207,8 @@ describe("the /v1/projects alias answers byte-identically to /v1/workspaces", ()
     ["GET", `/v1/projects/${WORKSPACE}`, `/v1/workspaces/${WORKSPACE}`],
     [
       "GET",
-      `/v1/projects/${WORKSPACE}/access`,
-      `/v1/workspaces/${WORKSPACE}/access`,
+      `/v1/projects/${WORKSPACE}/extra`,
+      `/v1/workspaces/${WORKSPACE}/extra`,
     ],
     [
       "GET",
@@ -195,9 +221,10 @@ describe("the /v1/projects alias answers byte-identically to /v1/workspaces", ()
     expect(await fromAlias.text()).toBe(await fromCanonical.text());
   });
 
-  it("reaches the EE access surface through the alias (never the router's 404)", async () => {
-    const res = await app.request(`/v1/projects/${WORKSPACE}/access`, scoped);
-    expect(res.status).not.toBe(404);
+  it("reaches a route the build composes onto /workspaces (never the router's 404)", async () => {
+    const res = await app.request(`/v1/projects/${WORKSPACE}/extra`, scoped);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ workspaceId: WORKSPACE });
   });
 
   it("marks every aliased response deprecated", async () => {

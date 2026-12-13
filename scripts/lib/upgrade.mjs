@@ -1,52 +1,10 @@
 // The Node half of the self-host upgrade decisions, kept pure and
 // dependency-free so it is testable without @clack/prompts (which
-// scripts/setup/ui.mjs pulls in transitively) and so scripts/install.sh's
-// shell half can be compared against it byte for byte.
-//
-// The shell half lives in scripts/install.sh (`ref_is_pullable`,
-// `agent_image_ref`); scripts/upgrade-parity.test.mjs runs both over the same
-// inputs and asserts they agree.
+// scripts/setup/ui.mjs pulls in transitively). scripts/install.sh's
+// ownership check mirrors it, and scripts/upgrade-parity.test.mjs pins that
+// the wizard actually consults it.
 
 import { realpathSync } from "node:fs";
-
-/**
- * Whether a reference names a registry we may pull from.
- *
- * Docker treats the first path segment as a registry only when it contains a
- * "." or a ":". Everything else is a Docker Hub shorthand: `onecli-agent:dev`
- * becomes docker.io/library/onecli-agent, and `myorg/agent:1` becomes
- * docker.io/myorg/agent. Pulling either would fetch whoever owns that name
- * upstream, over the top of a locally built image. Refusing costs a skipped
- * pull and a printed line; accepting runs a stranger's code as the agent
- * sandbox.
- *
- * `localhost/foo` is refused too. That is a real (if unusual) local-registry
- * reference, so this is a false negative, but it fails in the safe direction
- * and the caller says so out loud.
- */
-export const isPullableRef = (ref) => {
-  if (typeof ref !== "string" || !ref.includes("/")) return false;
-  const host = ref.slice(0, ref.indexOf("/"));
-  return host.includes(".") || host.includes(":");
-};
-
-/**
- * The agent sandbox image this install starts agents from.
- *
- * Precedence matches docker compose interpolation exactly: a shell value beats
- * the env file, for both keys. Getting this wrong is not cosmetic -- the
- * runner reads RUNNER_AGENT_IMAGE through compose, so resolving it differently
- * here would pull one image and then start agents from another.
- *
- * `env` is anything with a `.get(key)` (an EnvFile, or a plain stub in tests).
- */
-export const agentImageRef = (env, procEnv = {}) => {
-  const fromEnv = (key) => procEnv[key] || env.get(key) || "";
-  return (
-    fromEnv("RUNNER_AGENT_IMAGE") ||
-    `ghcr.io/onecli/onecli-agent:${fromEnv("ONECLI_VERSION") || "latest"}`
-  );
-};
 
 const realOrSelf = (p) => {
   try {

@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 import type { ApiEnv } from "../types";
 import type { AuthContext } from "../providers";
-import type { ResourceScope } from "../services/resource-scope";
+import type { TenantScope } from "../services/tenant-scope";
 import { ServiceError } from "../services/errors";
 import {
   listPolicyRules,
@@ -24,20 +24,21 @@ import {
   policyStatusSchema,
 } from "../validations/policy";
 import {
-  withAudit,
+  withAuditTx,
   AUDIT_ACTIONS,
-  AUDIT_SERVICES,
+  AUDIT_RESOURCES,
   AUDIT_SOURCE,
 } from "../services/audit-service";
 
 // ── Unified policy engine routes (/v1/policy, /v1/org/policy) ───────────────
 // A scope's policy is a singleton aggregate: a `/rules` sub-collection (CRUD +
-// reorder), a terminal `/default`, and a `/publish` action. The workspace and org
-// routers share these handlers, differing only in scope + auth. Inert in step 2.
+// reorder) and a terminal `/default`. Every write is enforced immediately (the
+// service publishes inside the write's transaction). `/publish` and
+// `/last-publish` remain only for older CLIs.
 
 interface PolicyRouteScope {
   /** Resolve the write/read scope from the request's auth context. */
-  resolveScope: (auth: AuthContext) => ResourceScope;
+  resolveScope: (auth: AuthContext) => TenantScope;
   /** The scope keys the audit log + gateway-cache flush key off. */
   auditScope: (auth: AuthContext) => {
     workspaceId?: string;
@@ -71,7 +72,7 @@ export const registerPolicyRoutes = (
     ...cfg.auditScope(auth),
     userId: auth.userId,
     userEmail: auth.userEmail,
-    service: AUDIT_SERVICES.POLICY,
+    resource: AUDIT_RESOURCES.POLICY,
     source: AUDIT_SOURCE.API,
   });
 
@@ -85,8 +86,8 @@ export const registerPolicyRoutes = (
   app.post("/rules", async (c) => {
     const auth = c.get("auth");
     const input = parse(createPolicyRuleSchema, await jsonBody(c));
-    const rule = await withAudit(
-      () => createPolicyRule(cfg.resolveScope(auth), input, auth.userId),
+    const rule = await withAuditTx(
+      (tx) => createPolicyRule(cfg.resolveScope(auth), input, auth.userId, tx),
       (r) => ({
         ...auditBase(auth),
         action: AUDIT_ACTIONS.CREATE,
@@ -100,8 +101,9 @@ export const registerPolicyRoutes = (
   app.put("/rules/order", async (c) => {
     const auth = c.get("auth");
     const { orderedIds } = parse(reorderPolicyRulesSchema, await jsonBody(c));
-    const rules = await withAudit(
-      () => reorderPolicyRules(cfg.resolveScope(auth), orderedIds),
+    const rules = await withAuditTx(
+      (tx) =>
+        reorderPolicyRules(cfg.resolveScope(auth), orderedIds, auth.userId, tx),
       () => ({
         ...auditBase(auth),
         action: AUDIT_ACTIONS.UPDATE,
@@ -122,8 +124,9 @@ export const registerPolicyRoutes = (
     const auth = c.get("auth");
     const id = c.req.param("id");
     const input = parse(updatePolicyRuleSchema, await jsonBody(c));
-    const rule = await withAudit(
-      () => updatePolicyRule(cfg.resolveScope(auth), id, input),
+    const rule = await withAuditTx(
+      (tx) =>
+        updatePolicyRule(cfg.resolveScope(auth), id, input, auth.userId, tx),
       () => ({
         ...auditBase(auth),
         action: AUDIT_ACTIONS.UPDATE,
@@ -136,8 +139,8 @@ export const registerPolicyRoutes = (
   app.delete("/rules/:id", async (c) => {
     const auth = c.get("auth");
     const id = c.req.param("id");
-    await withAudit(
-      () => deletePolicyRule(cfg.resolveScope(auth), id),
+    await withAuditTx(
+      (tx) => deletePolicyRule(cfg.resolveScope(auth), id, auth.userId, tx),
       () => ({
         ...auditBase(auth),
         action: AUDIT_ACTIONS.DELETE,
@@ -157,8 +160,9 @@ export const registerPolicyRoutes = (
   app.patch("/default", async (c) => {
     const auth = c.get("auth");
     const { action } = parse(setDefaultRuleSchema, await jsonBody(c));
-    const rule = await withAudit(
-      () => setPolicyDefaultAction(cfg.resolveScope(auth), action),
+    const rule = await withAuditTx(
+      (tx) =>
+        setPolicyDefaultAction(cfg.resolveScope(auth), action, auth.userId, tx),
       () => ({
         ...auditBase(auth),
         action: AUDIT_ACTIONS.UPDATE,
@@ -168,10 +172,12 @@ export const registerPolicyRoutes = (
     return c.json(rule);
   });
 
+  // Compatibility for older CLIs (`onecli org policy publish`): writes already
+  // publish, so this only re-snapshots an identical draft.
   app.post("/publish", async (c) => {
     const auth = c.get("auth");
-    const result = await withAudit(
-      () => publishPolicy(cfg.resolveScope(auth), auth.userId),
+    const result = await withAuditTx(
+      (tx) => publishPolicy(cfg.resolveScope(auth), auth.userId, tx),
       (r) => ({
         ...auditBase(auth),
         action: AUDIT_ACTIONS.PUBLISH,
@@ -181,15 +187,14 @@ export const registerPolicyRoutes = (
     return c.json(result);
   });
 
-  // Who last applied this scope's policy, and when — null when never published.
+  // Compatibility for older CLIs (`onecli org policy status`).
   app.get("/last-publish", async (c) => {
     const auth = c.get("auth");
     return c.json(await getLastPublish(cfg.resolveScope(auth)));
   });
 };
 
-// The WORKSPACE mounting of this factory retired in attach-model step 6: workspace
-// scope has exactly one writer now, the grants API, and `/v1/policy/*` answers
-// 410 there (`removedWorkspacePolicyRoutes`). The factory itself stays — the ORG
-// mirror (`routes/org-policy.ts`) registers the identical ten handlers with
-// an organization scope.
+// This factory is mounted once, for the organization
+// (`routes/org-policy.ts`). A vault has no `/v1/policy` rule path: what
+// agents may do in a vault is its services' permissions, written through
+// `/v2`.

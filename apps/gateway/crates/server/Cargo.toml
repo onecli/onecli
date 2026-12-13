@@ -15,12 +15,14 @@ ca = { path = "../ca" }
 cache = { path = "../cache" }
 common = { path = "../common" }
 context = { path = "../context" }
+crypto = { path = "../crypto" }
 db = { path = "../db" }
-ee = { path = "../ee/ee" }
+dbproxy = { path = "../dbproxy" }
+dbproxy-postgres = { path = "../dbproxy-postgres" }
+external-source = { path = "../external-source" }
 inject = { path = "../inject" }
 proxy = { path = "../proxy" }
 shutdown = { path = "../shutdown" }
-vault = { path = "../vault" }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 reqwest = { workspace = true }
@@ -33,3 +35,11 @@ tower = { workspace = true }
 tower-http = { workspace = true }
 tracing = { workspace = true }
 webpki-roots = { workspace = true }
+
+[dev-dependencies]
+base64 = { workspace = true }
+# The proxy crate's Postgres fixtures and cache seed, for the door tests.
+proxy = { path = "../proxy", features = ["test-support"] }
+# For a pool that never connects: `ExternalSourceService::new` takes one,
+# and the test of who may ask a password manager builds the service.
+sqlx = { workspace = true }

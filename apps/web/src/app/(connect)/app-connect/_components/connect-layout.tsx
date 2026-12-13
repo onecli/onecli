@@ -94,7 +94,7 @@ const LogoConnector = ({ variant }: { variant: string }) => {
   if (variant === "success") {
     return (
       <div className="flex items-center justify-center w-8">
-        <div className="flex size-6 items-center justify-center rounded-full bg-brand animate-in zoom-in-50 duration-300">
+        <div className="flex size-6 items-center justify-center rounded-none bg-brand animate-in zoom-in-50 duration-300">
           <svg
             viewBox="0 0 12 12"
             className="size-3 text-white"
@@ -114,7 +114,7 @@ const LogoConnector = ({ variant }: { variant: string }) => {
   if (variant === "error") {
     return (
       <div className="flex items-center justify-center w-8">
-        <div className="flex size-6 items-center justify-center rounded-full bg-destructive/10">
+        <div className="flex size-6 items-center justify-center rounded-none bg-destructive/10">
           <svg
             viewBox="0 0 12 12"
             className="size-3 text-destructive"

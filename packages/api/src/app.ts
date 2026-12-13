@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import type {
   SessionProvider,
   OrgAppConfigProvider,
-  RoleResolver,
+  AccessCheck,
   PolicyValidator,
   RuleActionGate,
 } from "./providers";
@@ -11,95 +11,65 @@ import {
   initSession,
   initOrgAppConfig,
   initSelfUrl,
-  initRoleResolver,
   initPolicyValidator,
   initRuleActionGate,
 } from "./providers";
+import { initAccessCheck } from "./providers/access-check";
 import { ensureEditionDefaults } from "./edition-defaults";
-import { registerEeRoutes } from "./ee";
+import type { ApiHooks } from "./hooks";
 import { installLegacyProjectCompat } from "./lib/legacy-project-compat";
 import { errorHandler, notFoundHandler } from "./middleware/error-handler";
+import { mountV2 } from "./lib/openapi/mount";
+import { API_V1_PREFIX, API_V2_PREFIX } from "./lib/api-surface";
+import { failureAudit } from "./middleware/failure-audit";
+import {
+  agentDiscoveryRoutes,
+  authDiscoveryHeaders,
+} from "./routes/agent-discovery";
 import { healthRoutes } from "./routes/health";
 import { instanceRoutes } from "./routes/instance";
-import { agentRoutes } from "./routes/agents";
-import { agentImageRoutes } from "./routes/agent-images";
 import { secretRoutes } from "./routes/secrets";
 import {
   policyReflectRoutes,
-  agentReflectRoutes,
-  connectionReflectRoutes,
   orgPolicyReflectRoutes,
 } from "./routes/policy-reflect";
 import { unsubscribeRoutes } from "./routes/unsubscribe";
-import { agentGrantsRoutes, connectionGrantsRoutes } from "./routes/grants";
-import {
-  removedAgentEquipmentRoutes,
-  removedAgentGroupsLookupRoutes,
-  removedConnectionAgentRoutes,
-  removedOrgAgentGroupRoutes,
-  removedOrgAgentRoutes,
-  removedWorkspacePolicyRoutes,
-  removedRuleRoutes,
-} from "./routes/removed-routes";
 import { userRoutes } from "./routes/user";
 import { appRoutes } from "./routes/apps";
 import { connectionRoutes } from "./routes/connections";
 import { vaultRoutes } from "./routes/vaults";
 import { gatewayUrlRoutes, gatewayCaRoutes } from "./routes/gateway";
-import { containerConfigRoutes } from "./routes/container-config";
 import { countsRoutes } from "./routes/counts";
 import { skillRoutes } from "./routes/skill";
 import { credentialStubRoutes } from "./routes/credential-stubs";
 import { migrateNanoclawRoutes } from "./routes/migrate-nanoclaw";
 import { orgRoutes } from "./routes/org";
 import { internalRoutes } from "./routes/internal";
-import { runnerRoutes } from "./routes/runner";
-import { conversationRoutes, turnRoutes } from "./routes/conversations";
-import { orgChannelRoutes } from "./routes/org-channels";
-import { agentChannelRoutes } from "./routes/agent-channels";
-import { agentCronRoutes } from "./routes/agent-crons";
-import { agentMemoryRoutes } from "./routes/agent-memories";
-import { userSkillRoutes } from "./routes/skills";
-import { orgSkillRoutes } from "./routes/org-skills";
-import { channelAdapterRoutes } from "./routes/channel-adapter";
-import { sshTerminatorRoutes } from "./routes/ssh-terminator";
-import { channelInboundRoutes } from "./routes/channel-inbound";
-import { runnersRoutes } from "./routes/runners";
 import {
   authSessionRoutes,
   initSessionHooks,
   type SessionHooks,
 } from "./routes/auth-session";
-import {
-  orgInvitationRoutes,
-  invitationAcceptRoutes,
-} from "./routes/invitations";
 import { cliAuthRoutes } from "./routes/cli-auth";
 import { installRoutes } from "./routes/install";
 import { onboardingRoutes } from "./routes/onboarding";
 import { faviconRoutes } from "./routes/favicon";
 import { workspaceRoutes } from "./routes/workspaces";
 import { orgPolicyRoutes } from "./routes/org-policy";
+import { alwaysAllowRoutes } from "./routes/always-allow";
 import { orgSecretRoutes } from "./routes/org-secrets";
 import { orgConnectionRoutes } from "./routes/org-connections";
 import { orgAppRoutes, orgAppRoutesLegacy } from "./routes/org-apps";
+import { initSessionFreshness } from "./providers/session-freshness";
+import type { SessionFreshness } from "./providers/session-freshness";
 
 /**
  * Host-level overrides of the edition defaults. Every provider seam resolves
- * its own implementation from the runtime edition (`IS_CLOUD`) — these options
+ * its own implementation from the build's answers. These options
  * exist only where a host genuinely varies (selfUrl, sessionHooks, version) or
  * where tests need an injection point (the rest).
  */
 export interface CreateApiAppOptions {
-  /**
-   * Extra route registration, mounted after the shared routes. Default when
-   * absent: BOTH editions mount the full EE surface (`registerEeRoutes`) —
-   * onprem serves the same org-scoped web surface (/v1/workspaces, /v1/org/*),
-   * and behavior inside degrades per-edition via the providers (roles no-op,
-   * quotas unlimited, SSO absent). An explicit value always wins — tests use
-   * it to mount a single router under test.
-   */
-  eeRoutes?: (app: Hono<ApiEnv>) => void;
   /** Override of the edition default (cloud: org-level app-config reads). */
   orgAppConfig?: OrgAppConfigProvider;
   /**
@@ -107,32 +77,57 @@ export interface CreateApiAppOptions {
    * APP_URL — the api-server passes its API origin instead.
    */
   selfUrl?: string;
-  /** Override of the edition default (cloud: membership-table RBAC). */
-  roleResolver?: RoleResolver;
-  /** Override of the edition default (cloud: plan-gated granular access;
-   * onprem: the granular-scoping lock). */
+  /** Override of the access check (`providers/access-check.ts`), for tests. */
+  accessCheck?: AccessCheck;
+  /** Override of the edition default (cloud: plan and shape check;
+   * onprem: the shared validator). */
   policyValidator?: PolicyValidator;
-  /** Override of the edition default (cloud: plan-gated rule actions;
-   * onprem: allow-all). */
+  /** Override of the edition default (hosted: tier-limited rule actions;
+   * onprem: group rules need the build's access check). */
   ruleActionGate?: RuleActionGate;
   sessionHooks?: Partial<SessionHooks>;
+  /**
+   * Where "confirm it's you" is read and recorded for this host's sign-in.
+   * No value: nothing counts as recent, so keys cannot be made.
+   */
+  sessionFreshness?: SessionFreshness;
   version?: string;
+  /**
+   * What this build adds to the shared API, routes included (`hooks.routes`,
+   * mounted after the shared ones). Tests pass a single router there.
+   */
+  hooks?: ApiHooks;
 }
 
 export const createApiApp = (
   session: SessionProvider,
   options?: CreateApiAppOptions,
 ) => {
-  ensureEditionDefaults();
+  ensureEditionDefaults(options?.hooks);
   initSession(session);
   if (options?.orgAppConfig) initOrgAppConfig(options.orgAppConfig);
   if (options?.selfUrl) initSelfUrl(options.selfUrl);
-  if (options?.roleResolver) initRoleResolver(options.roleResolver);
+  if (options?.accessCheck) initAccessCheck(options.accessCheck);
   if (options?.policyValidator) initPolicyValidator(options.policyValidator);
   if (options?.ruleActionGate) initRuleActionGate(options.ruleActionGate);
   if (options?.sessionHooks) initSessionHooks(options.sessionHooks);
+  if (options?.sessionFreshness) {
+    initSessionFreshness(options.sessionFreshness);
+  }
 
-  const app = new Hono<ApiEnv>().basePath("/v1");
+  // One router, two surfaces (`API_SURFACE_PREFIXES`). `/v1` is the clone
+  // below, unchanged. `/v2` is mounted on the root and shares the router, so
+  // this app's fetch serves both.
+  const root = new Hono<ApiEnv>();
+  // Before every route, so it sees the finished response of both surfaces.
+  root.use(`${API_V1_PREFIX}/*`, failureAudit);
+  root.use(`${API_V2_PREFIX}/*`, failureAudit);
+  // Every 401 of both surfaces says where an agent gets an agent session.
+  root.use(`${API_V1_PREFIX}/*`, authDiscoveryHeaders);
+  root.use(`${API_V2_PREFIX}/*`, authDiscoveryHeaders);
+  // `auth.md` and its RFC 9728 metadata, on the root beside both surfaces.
+  root.route("/", agentDiscoveryRoutes());
+  const app = root.basePath(API_V1_PREFIX);
   app.onError(errorHandler);
   app.notFound(notFoundHandler);
 
@@ -145,52 +140,39 @@ export const createApiApp = (
   app.route("/instance", instanceRoutes(options?.version));
   app.route("/auth/session", authSessionRoutes());
   app.route("/auth/cli", cliAuthRoutes());
-  // Invitations are free on every edition — mounted from the shared app, not
-  // from registerEeRoutes.
-  app.route("/org/invitations", orgInvitationRoutes());
-  app.route("/invitations", invitationAcceptRoutes());
-  app.route("/agents", agentRoutes());
-  // The PUBLIC avatar read — sessionless on purpose (Slack fetches icon_url
-  // with no credentials); the fence is the unguessable imageKey in the path.
-  app.route("/agent-images", agentImageRoutes());
   app.route("/secrets", secretRoutes());
   app.route("/user", userRoutes());
   app.route("/apps", appRoutes());
   app.route("/connections", connectionRoutes());
   // Read-only policy reflections (step 9.7b) compose onto the same base paths.
-  // Since step 10 they are SHARED — onprem shows the credential-access dialog
-  // too — and each route redacts org-rule details via the roleResolver provider
-  // (null in onprem → fail-safe non-admin).
+  // Since step 10 they are SHARED: a self-host shows effective access too,
+  // and each route redacts org-rule details unless the access check says
+  // the caller may read them.
   app.route("/policy", policyReflectRoutes());
-  app.route("/agents", agentReflectRoutes());
-  app.route("/connections", connectionReflectRoutes());
+  // A card's "Always allow" (approve + allow that tool on the vault).
+  // Auth is per route, like the reflections above: this base has no
+  // middleware of its own, so each route on it names its caller.
+  app.route("/policy", alwaysAllowRoutes());
   // The org-scoped reflection is FREE like the rest (decided 2026-08-17):
-  // org-scope rules bind free deployments (only their group arms are
-  // licensed), so the admins they bind can see them. Admin-only via auth.
+  // org-scope rules bind every deployment (only their group arms need the
+  // private features), so the admins they bind can see them. Admin-only via
+  // auth.
   app.route("/org/policy", orgPolicyReflectRoutes());
   // One-click unsubscribe (RFC 8058) — free shared behavior: any deployment
   // that sends email links here. Token-only; sessionless by nature.
   app.route("/webhooks/unsubscribe", unsubscribeRoutes());
-  // The attach-model grants surface (step 2): agent⇄credential grants compiled
-  // into source:"grant" policy rules, composed onto the same base paths.
-  app.route("/agents", agentGrantsRoutes());
-  app.route("/connections", connectionGrantsRoutes());
   app.route("/vaults", vaultRoutes());
   app.route("/gateway-url", gatewayUrlRoutes());
   app.route("/gateway", gatewayCaRoutes());
-  app.route("/container-config", containerConfigRoutes());
   app.route("/counts", countsRoutes());
   app.route("/skill", skillRoutes());
   app.route("/credential-stubs", credentialStubRoutes());
-  // User-authored skills (step 9) — /skills, distinct from the gateway
-  // skill's untouched /skill mount above.
-  app.route("/skills", userSkillRoutes());
   app.route("/migrate", migrateNanoclawRoutes());
   app.route("/install", installRoutes());
   app.route("/onboarding", onboardingRoutes());
   app.route("/favicon", faviconRoutes());
-  // Workspace CRUD; the org-scoped access surface (`workspaceAccessRoutes`)
-  // composes onto this same base path from the EE block below.
+  // Workspace CRUD; the org-scoped access surface composes onto this same
+  // base path from the build's extra routes, when it has them.
   app.route("/workspaces", workspaceRoutes());
   // The current-org read (bare /v1/org). Its middleware is per-handler, never
   // `use("*")`, so it cannot shadow the /org/<segment> routers around it.
@@ -199,11 +181,6 @@ export const createApiApp = (
   // (mounted with the other reflections above) — the two define disjoint
   // sub-paths, and both apply the same org-admin auth.
   app.route("/org/policy", orgPolicyRoutes());
-  // Channels (step 6, FREE — §3.16): org integrations beside org-policy in
-  // the free block, ahead of the EE /org/* routers.
-  app.route("/org/channels", orgChannelRoutes());
-  // Org-tier skills (step 9) — free like channels, admin-gated writes.
-  app.route("/org/skills", orgSkillRoutes());
   // Org credentials (secrets, connections, apps): free on every edition —
   // one org-level connection/secret serves every workspace. Admin-gated
   // writes like the other free /org routers.
@@ -212,56 +189,13 @@ export const createApiApp = (
   app.route("/org/apps", orgAppRoutes());
   // Wire-compat forwards for deployed CLIs (/org/app-config/* → /org/apps/*).
   orgAppRoutesLegacy(app);
-  // The channel providers' inbound HTTP arms: signature-trusted webhooks +
-  // OAuth install callbacks, mounted per provider id from the inbound-route
-  // registry. No session auth by design — see each file's trust model.
-  app.route("/channels", channelInboundRoutes());
   app.route("/internal", internalRoutes());
-  // The compute plane (hosted agents, §3.3): `/runner` is the daemon's own
-  // outbound surface, authenticated by the `rnr_` family alone; `/runners` is
-  // the read-only human view, on the normal user auth.
-  // The conversation plane (step 4): conversations own their turns and
-  // transcript; `/turns` exists only for the abort verb, kept shallow.
-  app.route("/conversations", conversationRoutes());
-  app.route("/turns", turnRoutes());
-  app.route("/runner", runnerRoutes());
-  app.route("/runners", runnersRoutes());
-  // The channel adapter's own surface (step 6): `cha_` family only, the
-  // runner-daemon pattern.
-  app.route("/channel-adapter", channelAdapterRoutes());
-  // The SSH terminator's own surface (sandbox-platform step 5): static
-  // terminator secret only — the narrow terminator↔control-plane channel.
-  // Dark (blanket 401) until SSH_TERMINATOR_SECRET is configured.
-  app.route("/ssh-terminator", sshTerminatorRoutes());
-  // The agent's channel presences, composed onto /agents ahead of the 410
-  // shims (every path here is 2+ segments, so the agents router's
-  // single-segment `/:agentId` routes never shadow it).
-  app.route("/agents", agentChannelRoutes());
-  // The agent's schedules (step 7) — same composition rule as channels.
-  app.route("/agents", agentCronRoutes());
-  // The agent's memory (step 8) — same composition rule as channels.
-  app.route("/agents", agentMemoryRoutes());
-  // 410 Gone for the old-model paths step 10 removed. LAST, so every live route
-  // above wins the first-match — these only catch what no longer exists.
-  app.route("/rules", removedRuleRoutes());
-  app.route("/agents", removedAgentEquipmentRoutes());
-  app.route("/connections", removedConnectionAgentRoutes());
-  // Workspace-scope policy CRUD retired in attach-model step 6. Mounted on the
-  // same base path as `policyReflectRoutes` above, which is why the shim
-  // enumerates exact sub-paths instead of a wildcard: the reflections
-  // (`/v1/policy/effective-app-permissions`) must keep answering.
-  app.route("/policy", removedWorkspacePolicyRoutes());
-  // 410 Gone — the agent-groups directory surface (feature removed 2026-07).
-  // The `/agents` lookup shim mounts after every live `/agents` router above.
-  app.route("/org/agent-groups", removedOrgAgentGroupRoutes());
-  app.route("/org/agents", removedOrgAgentRoutes());
-  app.route("/agents", removedAgentGroupsLookupRoutes());
+  options?.hooks?.routes?.(app);
 
-  if (options?.eeRoutes) {
-    options.eeRoutes(app);
-  } else {
-    registerEeRoutes(app);
-  }
+  mountV2(root, {
+    version: options?.version,
+    routes: options?.hooks?.v2Routes,
+  });
 
   return app;
 };

@@ -5,7 +5,7 @@
   "license": "Apache-2.0",
   "scripts": {
     "build": "cargo build --release --bin onecli-gateway",
-    "dev": "cargo run",
+    "dev": "node dev.mjs",
     "check": "cargo clippy --workspace --all-targets -- -D warnings && cargo fmt --all --check && RUSTDOCFLAGS=\"-D warnings\" cargo doc --workspace --no-deps --quiet",
     "lint": "cargo fmt --all --check",
     "format:check": "cargo fmt --all --check",

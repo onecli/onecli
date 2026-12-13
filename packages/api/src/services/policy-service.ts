@@ -1,7 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { db, Prisma } from "@onecli/db";
 import { ServiceError } from "./errors";
-import { isOnpremEdition } from "../lib/policy-flags";
-import { type ResourceScope } from "./resource-scope";
+import { rejectionsPointToCloud } from "../lib/policy-flags";
+import { type TenantScope } from "./tenant-scope";
 import { getPolicyValidator, getRuleActionGate } from "../providers";
 import type {
   CreatePolicyRuleInput,
@@ -9,13 +10,16 @@ import type {
   PolicyIdentityInput,
   PolicyTargetInput,
 } from "../validations/policy";
-import { isSessionPolicy } from "../validations/policy";
+import { isAccessLimit } from "../validations/policy";
+import { inTx } from "./audit-service";
+import { POLICY_RULE_ORDER } from "../lib/policy-rule-order";
 
-// ── Unified policy engine service (policy_rules_v2) ─────────────────────────
-// CRUD + reorder + publish over the priority-ordered, first-match rule model.
-// Each scope has a draft (editable) set and published (active) snapshots; the
-// gateway will read only the active published generation — this service is
-// otherwise inert in step 2.
+// ── Unified policy engine service (policy_rules) ────────────────────────────
+// CRUD + reorder over the priority-ordered, first-match rule model. Each scope
+// keeps a draft (working copy) and published snapshots; the gateway reads only
+// the active published generation. Every write here publishes the draft in the
+// same locked transaction (`publishDraftInTx`), so an edit is enforced the
+// moment the request returns. There is no staged state.
 
 type PolicyStatus = "draft" | "published";
 
@@ -25,10 +29,6 @@ export const RULE_INCLUDE = {
 } satisfies Prisma.PolicyRuleV2Include;
 
 type RuleRow = Prisma.PolicyRuleV2GetPayload<{ include: typeof RULE_INCLUDE }>;
-
-/** A full policy rule row (identities + targets included) — the currency of the
- * publish/generation machinery. */
-export type PolicyRuleRow = RuleRow;
 
 export interface PolicyRuleDto {
   id: string;
@@ -82,7 +82,7 @@ export type PolicyTargetDto =
 
 // A rule is scoped to exactly one of org/workspace (mirrors the scope_shape CHECK);
 // the routes always pass exactly one.
-export const policyScope = (scope: ResourceScope) => {
+export const policyScope = (scope: TenantScope) => {
   if (scope.organizationId) {
     return {
       scope: "organization" as const,
@@ -94,11 +94,97 @@ export const policyScope = (scope: ResourceScope) => {
   }
   throw new ServiceError(
     "BAD_REQUEST",
-    "A policy scope requires a workspace or organization.",
+    "A policy scope requires a vault or organization.",
   );
 };
 
 export type PolicyScopeBase = ReturnType<typeof policyScope>;
+
+/**
+ * The `source` of a `/v2` service permission: a rule on a vault's hidden access
+ * record. `/v1` never lists, edits or deletes one (they belong to `/v2`
+ * service permissions): a `/v1` editor that saw it with its hidden identity
+ * dropped would read "every agent", and saving it would widen it so.
+ */
+export const PERMISSION_SOURCE = "permission";
+
+/** The `where` part that keeps `/v1` off permission rules. */
+const NOT_PERMISSION = { source: { not: PERMISSION_SOURCE } } as const;
+
+/** What `/v1` answers when an edit would replace a vault's identity. */
+export const PROFILE_RULE_EDIT_MESSAGE = "Edit this rule in its vault.";
+
+/**
+ * Refuses a `/v1` edit that sends identities for a rule naming a vault's
+ * profile. The `/v1` rule shape has no profile identity, so the list it
+ * sends never holds it, and replacing the rule's identities would drop it:
+ * the rule would stop applying to that vault, or apply to everyone. Fenced
+ * by the rule's scope in the query, so a rule of another scope is never
+ * reported, whatever the caller checked before.
+ */
+export const assertNoProfileIdentity = async (
+  client: Prisma.TransactionClient | typeof db,
+  base: PolicyScopeBase,
+  ruleId: string,
+): Promise<void> => {
+  const held = await client.policyRuleIdentity.count({
+    where: {
+      ruleId,
+      profileId: { not: null },
+      rule: { ...base, status: "draft" },
+    },
+  });
+  if (held > 0) {
+    throw new ServiceError("CONFLICT", PROFILE_RULE_EDIT_MESSAGE);
+  }
+};
+
+/**
+ * Keeps a vault's permission rules in the tail band of its draft, after
+ * every rule of another source, in their own order: custom rules keep
+ * first-match precedence over them. Renumbers the rest 1..n in their
+ * current order, then the permission rules n+1... Callers hold the lock.
+ */
+export const keepPermissionTail = async (
+  tx: Prisma.TransactionClient,
+  base: PolicyScopeBase,
+): Promise<void> => {
+  // Most scopes hold no permission rule: nothing to sweep or order.
+  const permissions = await tx.policyRuleV2.count({
+    where: { ...base, status: "draft", source: PERMISSION_SOURCE },
+  });
+  if (permissions === 0) return;
+  // A permission rule whose service was deleted lost its target to the FK
+  // cascade. It names no service any more, so it is swept before a publish.
+  // The gateway matches a rule with no target to nothing (fail closed), so
+  // a leftover would decide no call. It would still be a published row that
+  // names no service, and every reader of the rules would have to skip it.
+  await tx.policyRuleV2.deleteMany({
+    where: {
+      ...base,
+      status: "draft",
+      source: PERMISSION_SOURCE,
+      targets: { none: {} },
+    },
+  });
+  const draft = await tx.policyRuleV2.findMany({
+    where: { ...base, status: "draft", isDefault: false },
+    orderBy: POLICY_RULE_ORDER,
+    select: { id: true, priority: true, source: true },
+  });
+  const ordered = [
+    ...draft.filter((r) => r.source !== PERMISSION_SOURCE),
+    ...draft.filter((r) => r.source === PERMISSION_SOURCE),
+  ];
+  for (const [i, rule] of ordered.entries()) {
+    if (rule.priority !== i + 1) {
+      await tx.policyRuleV2.update({
+        where: { id: rule.id },
+        data: { priority: i + 1 },
+      });
+    }
+  }
+};
 
 const scopeKeyOf = (base: PolicyScopeBase) =>
   base.scope === "organization" ? base.organizationId : base.workspaceId;
@@ -115,10 +201,13 @@ export const lockScope = (
 
 const toIdentityDto = (
   row: RuleRow["identities"][number],
-): PolicyIdentityInput => {
-  if (row.agentId) return { type: "agent", id: row.agentId };
+): PolicyIdentityInput | null => {
   if (row.userId) return { type: "user", id: row.userId };
   if (row.groupId) return { type: "group", id: row.groupId };
+  // A vault's hidden access record: only `/v2` service permissions carry it,
+  // and `/v1` never lists those rules (NOT_PERMISSION below). Returned
+  // as null, never thrown, and dropped from the DTO.
+  if (row.profileId) return null;
   throw new Error("policy identity row names no principal");
 };
 
@@ -183,7 +272,10 @@ const toRuleDto = (rule: RuleRow): PolicyRuleDto => ({
   rateLimitWindow: rule.rateLimitWindow,
   requireApproval: rule.requireApproval,
   conditions: rule.conditions,
-  identities: rule.identities.map(toIdentityDto),
+  identities: rule.identities.flatMap((i) => {
+    const dto = toIdentityDto(i);
+    return dto ? [dto] : [];
+  }),
   targets: rule.targets.map(toTargetDto),
   createdAt: rule.createdAt,
 });
@@ -192,14 +284,20 @@ const identityCreate = (
   i: PolicyIdentityInput,
 ): Prisma.PolicyRuleIdentityCreateWithoutRuleInput => {
   switch (i.type) {
-    case "agent":
-      return { agent: { connect: { id: i.id } } };
     case "user":
       return { user: { connect: { id: i.id } } };
     case "group":
       return { group: { connect: { id: i.id } } };
   }
 };
+
+/** A vault's profile rows, each once (the (rule, profile) unique). */
+const profileCreates = (
+  profileIds: string[] | undefined,
+): Prisma.PolicyRuleIdentityCreateWithoutRuleInput[] =>
+  [...new Set(profileIds ?? [])].map((id) => ({
+    profile: { connect: { id } },
+  }));
 
 const targetCreate = (
   t: PolicyTargetInput,
@@ -236,33 +334,6 @@ const targetCreate = (
   }
 };
 
-// Copy an existing identity/target row into a new rule (the publish snapshot).
-const identityRowToCreate = (
-  i: RuleRow["identities"][number],
-): Prisma.PolicyRuleIdentityCreateWithoutRuleInput => {
-  if (i.agentId) return { agent: { connect: { id: i.agentId } } };
-  if (i.userId) return { user: { connect: { id: i.userId } } };
-  if (i.groupId) return { group: { connect: { id: i.groupId } } };
-  throw new Error("policy identity row names no principal");
-};
-
-const targetRowToCreate = (
-  t: RuleRow["targets"][number],
-): Prisma.PolicyRuleTargetCreateWithoutRuleInput => ({
-  kind: t.kind,
-  appProvider: t.appProvider,
-  appTools: t.appTools,
-  appConnectionScope: t.appConnectionScope,
-  secretScope: t.secretScope,
-  hostPattern: t.hostPattern,
-  pathPattern: t.pathPattern,
-  method: t.method,
-  ...(t.appConnectionId
-    ? { appConnection: { connect: { id: t.appConnectionId } } }
-    : {}),
-  ...(t.secretId ? { secret: { connect: { id: t.secretId } } } : {}),
-});
-
 // Drop redundant entries whose (rule, principal) / (rule, connection|secret)
 // pair the DB would reject as a UNIQUE violation. Same-key entries are
 // redundant, not an error (§2.6); app/network rows carry no such unique.
@@ -296,23 +367,18 @@ const dedupeTargets = (items: PolicyTargetInput[]): PolicyTargetInput[] => {
 };
 
 // True if any identity targets the directory (user / user-group) — the
-// enterprise-gated "groups" capability. A plain agent / "any" rule is not.
+// enterprise-gated "groups" capability. An "any" rule is not.
 const hasDirectoryIdentity = (
   identities: PolicyIdentityInput[] | undefined,
-): boolean => (identities ?? []).some((i) => i.type !== "agent");
+): boolean => (identities ?? []).length > 0;
 
-// True only for GROUP identities — the self-host license splits the directory
-// arm: rules targeting individual users are free, group targeting is licensed.
+// True only for GROUP identities. A build without the private features splits
+// the directory arm: rules targeting individual users work everywhere, group
+// targeting needs those features.
 // Cloud keeps gating both through "identity_directory" (its plan dial).
 const hasGroupIdentity = (
   identities: PolicyIdentityInput[] | undefined,
 ): boolean => (identities ?? []).some((i) => i.type === "group");
-
-export const rowHasDirectoryIdentity = (rows: RuleRow["identities"]): boolean =>
-  rows.some((i) => i.userId != null || i.groupId != null);
-
-export const rowHasGroupIdentity = (rows: RuleRow["identities"]): boolean =>
-  rows.some((i) => i.groupId != null);
 
 // The paid-plan gate keys off the modifiers + directory identities, reusing the
 // existing RuleActionGate (requireApproval → "manual_approval" [team], rateLimit
@@ -359,12 +425,12 @@ const asReferenceError = (err: unknown): never => {
 };
 
 // Validate a rule's identities before write: (1) the LEVEL restriction — a
-// WORKSPACE rule targets a specific agent or "any"; an ORG rule targets a user /
-// user-group or "any"; and (2) OWNERSHIP — every referenced
-// principal must belong to the acting org (agents to the acting workspace). The
+// WORKSPACE rule is for every session of the vault and names no user or
+// group; an ORG rule targets a user / user-group or "any"; and (2) OWNERSHIP: every referenced
+// principal must belong to the acting org. The
 // ownership check is a security invariant that closes the IDOR gap
 // `asReferenceError` alone leaves open (it only proves existence, in any org).
-// Reads the shared schema only (no `ee/` dependency), so it runs in every
+// Reads the shared schema only (no private code), so it runs in every
 // edition. "any" (empty identities) always passes.
 export const assertIdentitiesValid = async (
   base: PolicyScopeBase,
@@ -375,7 +441,6 @@ export const assertIdentitiesValid = async (
 
   const idsOf = (type: PolicyIdentityInput["type"]) =>
     deduped.filter((i) => i.type === type).map((i) => i.id);
-  const agentIds = idsOf("agent");
   const userIds = idsOf("user");
   const groupIds = idsOf("group");
 
@@ -385,20 +450,13 @@ export const assertIdentitiesValid = async (
   if (base.scope === "workspace" && (userIds.length || groupIds.length)) {
     throw new ServiceError(
       "UNPROCESSABLE",
-      isOnpremEdition()
+      rejectionsPointToCloud()
         ? "Group and user identities are available on OneCLI Cloud."
-        : "A workspace rule can target a specific agent or all agents.",
-    );
-  }
-  if (base.scope === "organization" && agentIds.length) {
-    throw new ServiceError(
-      "UNPROCESSABLE",
-      "An organization rule targets users or user-groups, not a specific agent.",
+        : "A vault rule applies to every agent session on the vault. It cannot name a user or a group.",
     );
   }
 
-  // Ownership — resolve the acting org (agents are additionally scoped to the
-  // acting workspace).
+  // Ownership: resolve the acting org.
   const organizationId =
     base.scope === "organization"
       ? base.organizationId
@@ -414,7 +472,6 @@ export const assertIdentitiesValid = async (
       "Could not resolve the acting organization.",
     );
   }
-  const workspaceId = base.scope === "workspace" ? base.workspaceId : null;
 
   const orgReferenceError = (): never => {
     throw new ServiceError(
@@ -429,16 +486,6 @@ export const assertIdentitiesValid = async (
   };
 
   await Promise.all([
-    verify(agentIds, () =>
-      db.agent.count({
-        where: {
-          id: { in: agentIds },
-          ...(workspaceId
-            ? { workspaceId }
-            : { workspace: { organizationId } }),
-        },
-      }),
-    ),
     verify(userIds, () =>
       db.organizationMember.count({
         // Suspended members are non-members for every authz check (and the
@@ -459,13 +506,12 @@ export const assertIdentitiesValid = async (
 
 // Validate a rule's connection/secret TARGET references before write: every
 // referenced connection / secret must belong to the acting org — a WORKSPACE rule
-// may name its own workspace's resources or org-level ones (mirrors the equipment
-// reference check in `agent-service`); an ORG rule may name org-level resources
+// may name its own workspace's resources or org-level ones; an ORG rule may name org-level resources
 // only. This is the same OWNERSHIP invariant `assertIdentitiesValid` enforces for
 // identities, and it closes the IDOR gap `asReferenceError` leaves open (it only
 // proves existence, in ANY org). `app`/`network` targets carry no owned id, so
 // they're skipped; "no connection/secret targets" always passes. Reads the shared
-// schema only (no `ee/` dependency), so it runs in every edition.
+// schema only (no private code), so it runs in every edition.
 export const assertTargetsValid = async (
   base: PolicyScopeBase,
   targets: PolicyTargetInput[],
@@ -499,7 +545,7 @@ export const assertTargetsValid = async (
   ) {
     throw new ServiceError(
       "UNPROCESSABLE",
-      "A workspace rule's target can't scope to organization-level resources.",
+      "A vault rule's target can't scope to organization-level resources.",
     );
   }
 
@@ -563,43 +609,45 @@ export const assertTargetsValid = async (
   await Promise.all([
     verify(connectionIds, () =>
       db.appConnection.count({
-        where: { id: { in: connectionIds }, ...ownerScope },
+        where: { deletedAt: null, id: { in: connectionIds }, ...ownerScope },
       }),
     ),
     verify(secretIds, () =>
-      db.secret.count({ where: { id: { in: secretIds }, ...ownerScope } }),
+      db.secret.count({
+        where: { deletedAt: null, id: { in: secretIds }, ...ownerScope },
+      }),
     ),
   ]);
 };
 
 /**
- * Validate a rule's granular session policy (object `conditions` — repos/folders
- * scoping a connection's injected credential). Enforces the two invariants the
+ * Validate a rule's access limit (object `conditions` — repos/folders
+ * limiting a connection's injected credential). Enforces the two invariants the
  * dialog encodes — it applies only to an ALLOW (a Block injects nothing) and only
  * with a connection target — then runs the wired policy validator per
- * connection target. EE deep-checks the shape against the provider (repos
- * exist on the installation, absolute Dropbox paths) and gates the team+
- * entitlement; OSS wires a validator that REJECTS session policies outright
- * (granular scoping is a OneCLI Cloud capability — step 9.5). A no-op for
+ * connection target. The private validator deep-checks the shape against the
+ * provider (repos exist on the installation, absolute Dropbox paths) and gates
+ * the plan; the shared validator REFUSES access limits outright when no shape
+ * check is installed. A no-op for
  * behavioral / absent conditions. Same org fence as `assertTargetsValid`.
  *
  * Callers pass the MERGED (post-update) action/targets/conditions, so no PATCH
  * ordering can pair an object policy with a connection while skipping these gates.
  */
-export const assertSessionPolicyValid = async (
+export const assertAccessLimitValid = async (
   base: PolicyScopeBase,
   targets: PolicyTargetInput[] | undefined,
   conditions: unknown,
   action: "allow" | "block",
 ): Promise<void> => {
-  if (!isSessionPolicy(conditions)) return;
+  if (!isAccessLimit(conditions)) return;
   if (action !== "allow") {
     // A session policy scopes an INJECTED credential; a Block injects nothing, so
     // the scope would be silently inert. Reject it (mirrors `modifiersRequireAllow`
     // and the dialog, which offers Resources only on an Allow).
     throw new ServiceError(
       "UNPROCESSABLE",
-      "resource scoping (repositories/folders) applies only to Allow rules",
+      "access limits (repositories/folders) apply only to Allow rules",
     );
   }
   const connectionIds = [
@@ -618,7 +666,7 @@ export const assertSessionPolicyValid = async (
     // the team-tier entitlement gate below (which lives only in the loop).
     throw new ServiceError(
       "UNPROCESSABLE",
-      "resource scoping (repositories/folders) requires a connection target",
+      "an access limit (repositories/folders) requires a connection target",
     );
   }
   const organizationId =
@@ -641,7 +689,7 @@ export const assertSessionPolicyValid = async (
       ? { workspaceId: base.workspaceId }
       : { organizationId, scope: "organization" as const };
   const conns = await db.appConnection.findMany({
-    where: { id: { in: connectionIds }, ...ownerScope },
+    where: { deletedAt: null, id: { in: connectionIds }, ...ownerScope },
     select: { provider: true, metadata: true },
   });
   const validator = getPolicyValidator();
@@ -656,48 +704,68 @@ export const assertSessionPolicyValid = async (
 };
 
 export const listPolicyRules = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   status: PolicyStatus,
+  client: Prisma.TransactionClient = db,
 ): Promise<PolicyRuleDto[]> => {
   const base = policyScope(scope);
   const where: Prisma.PolicyRuleV2WhereInput = {
     ...base,
     status,
     isDefault: false,
+    ...NOT_PERMISSION,
   };
   // Published rows accumulate per generation; return only the active one.
   if (status === "published") {
-    const agg = await db.policyRuleV2.aggregate({
+    const agg = await client.policyRuleV2.aggregate({
       where: { ...base, status: "published" },
       _max: { generation: true },
     });
     if (agg._max.generation === null) return [];
     where.generation = agg._max.generation;
   }
-  const rules = await db.policyRuleV2.findMany({
+  const rules = await client.policyRuleV2.findMany({
     where,
-    orderBy: [{ priority: "asc" }, { id: "asc" }],
+    orderBy: POLICY_RULE_ORDER,
     include: RULE_INCLUDE,
   });
   return rules.map(toRuleDto);
 };
 
 export const getPolicyRule = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   id: string,
 ): Promise<PolicyRuleDto> => {
   const rule = await db.policyRuleV2.findFirst({
-    where: { id, ...policyScope(scope), status: "draft", isDefault: false },
+    where: {
+      id,
+      ...policyScope(scope),
+      status: "draft",
+      isDefault: false,
+      ...NOT_PERMISSION,
+    },
     include: RULE_INCLUDE,
   });
   if (!rule) throw new ServiceError("NOT_FOUND", "Policy rule not found.");
   return toRuleDto(rule);
 };
 
+/**
+ * What only `/v2` writes: the access profiles of the vaults a rule names
+ * (`/v2/org/rules` "Chosen vaults"). The caller has already resolved them
+ * inside the rule's organization (`rule-vault-identities.ts`). `/v1` never
+ * passes it, so a `/v1` write is unchanged.
+ */
+export interface ProfileIdentities {
+  profileIds?: string[];
+}
+
 export const createPolicyRule = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   input: CreatePolicyRuleInput,
   userId: string,
+  tx?: Prisma.TransactionClient,
+  options: ProfileIdentities = {},
 ): Promise<PolicyRuleDto> => {
   const base = policyScope(scope);
   await assertIdentitiesValid(base, input.identities ?? []);
@@ -714,7 +782,7 @@ export const createPolicyRule = async (
   }
   await assertTargetsValid(base, input.targets);
   await getPolicyValidator().validateTargets?.(input.targets);
-  await assertSessionPolicyValid(
+  await assertAccessLimitValid(
     base,
     input.targets,
     input.conditions,
@@ -731,17 +799,15 @@ export const createPolicyRule = async (
   );
   try {
     // The max-read + insert run under the per-scope advisory lock every other
-    // priority writer (reorder / publish) takes — without the
-    // retired auto-resort re-densifying after every write, an unlocked
-    // read-then-append could mint DUPLICATE priorities under concurrency, and
-    // tied priorities make the gateway's first-match order nondeterministic.
-    const rule = await db.$transaction(async (tx) => {
+    // priority writer takes, so concurrent appends can't mint DUPLICATE
+    // priorities (tied priorities make first-match order nondeterministic).
+    const rule = await inTx(tx, async (tx) => {
       await lockScope(tx, base);
       const agg = await tx.policyRuleV2.aggregate({
         where: { ...base, status: "draft", isDefault: false },
         _max: { priority: true },
       });
-      return tx.policyRuleV2.create({
+      const created = await tx.policyRuleV2.create({
         data: {
           ...base,
           status: "draft",
@@ -758,9 +824,10 @@ export const createPolicyRule = async (
           conditions: jsonInput(input.conditions),
           createdByUserId: userId,
           identities: {
-            create: dedupeIdentities(input.identities ?? []).map(
-              identityCreate,
-            ),
+            create: [
+              ...dedupeIdentities(input.identities ?? []).map(identityCreate),
+              ...profileCreates(options.profileIds),
+            ],
           },
           targets: {
             create: dedupeTargets(input.targets ?? []).map(targetCreate),
@@ -768,6 +835,8 @@ export const createPolicyRule = async (
         },
         include: RULE_INCLUDE,
       });
+      await publishDraftInTx(tx, base, userId);
+      return created;
     });
     // Manual ordering: a new rule APPENDS (max+1 priority above) and stays
     // where the user can see it; order changes only via explicit reorder.
@@ -778,16 +847,32 @@ export const createPolicyRule = async (
 };
 
 export const updatePolicyRule = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   id: string,
   input: UpdatePolicyRuleInput,
+  userId: string,
+  tx?: Prisma.TransactionClient,
+  options: ProfileIdentities = {},
 ): Promise<PolicyRuleDto> => {
   const base = policyScope(scope);
-  const existing = await db.policyRuleV2.findFirst({
-    where: { id, ...base, status: "draft", isDefault: false },
+  const existing = await (tx ?? db).policyRuleV2.findFirst({
+    where: {
+      id,
+      ...base,
+      status: "draft",
+      isDefault: false,
+      ...NOT_PERMISSION,
+    },
     include: { targets: true },
   });
   if (!existing) throw new ServiceError("NOT_FOUND", "Policy rule not found.");
+  // Before every other check, so the caller learns why this rule cannot be
+  // edited here. Checked again under the lock below. A `/v2` edit sends the
+  // vaults with the rest (`profileIds`), so it replaces them knowingly.
+  const keepsProfiles = options.profileIds !== undefined;
+  if (input.identities !== undefined && !keepsProfiles) {
+    await assertNoProfileIdentity(tx ?? db, base, id);
+  }
 
   const nextAction = input.action ?? existing.action;
   const nextRateLimit =
@@ -836,7 +921,7 @@ export const updatePolicyRule = async (
     await assertTargetsValid(base, input.targets);
     await getPolicyValidator().validateTargets?.(input.targets);
   }
-  // A granular session policy (object conditions) is validated against the rule's
+  // An access limit (object conditions) is validated against the rule's
   // MERGED state — re-checked whenever conditions, targets, OR action change, so a
   // connection target (or a flip to Allow) added in a LATER PATCH can't pair with a
   // stored object policy while skipping the allow/connection/entitlement gates.
@@ -855,7 +940,7 @@ export const updatePolicyRule = async (
           kind: "connection" as const,
           connectionId: t.appConnectionId as string,
         }));
-    await assertSessionPolicyValid(
+    await assertAccessLimitValid(
       base,
       mergedTargets,
       mergedConditions,
@@ -875,14 +960,18 @@ export const updatePolicyRule = async (
   );
 
   try {
-    const rule = await db.$transaction(async (tx) => {
+    const rule = await inTx(tx, async (tx) => {
+      await lockScope(tx, base);
       if (input.identities !== undefined) {
+        // Under the lock: a write that gave the rule a profile identity
+        // since the check above is seen.
+        if (!keepsProfiles) await assertNoProfileIdentity(tx, base, id);
         await tx.policyRuleIdentity.deleteMany({ where: { ruleId: id } });
       }
       if (input.targets !== undefined) {
         await tx.policyRuleTarget.deleteMany({ where: { ruleId: id } });
       }
-      return tx.policyRuleV2.update({
+      const updated = await tx.policyRuleV2.update({
         where: { id },
         data: {
           ...(input.name !== undefined ? { name: input.name } : {}),
@@ -906,9 +995,10 @@ export const updatePolicyRule = async (
           ...(input.identities !== undefined
             ? {
                 identities: {
-                  create: dedupeIdentities(input.identities).map(
-                    identityCreate,
-                  ),
+                  create: [
+                    ...dedupeIdentities(input.identities).map(identityCreate),
+                    ...profileCreates(options.profileIds),
+                  ],
                 },
               }
             : {}),
@@ -922,6 +1012,8 @@ export const updatePolicyRule = async (
         },
         include: RULE_INCLUDE,
       });
+      await publishDraftInTx(tx, base, userId);
+      return updated;
     });
     // Manual ordering: an edit NEVER moves the rule (priority is not written
     // here) — the position the user chose is part of the policy.
@@ -932,33 +1024,56 @@ export const updatePolicyRule = async (
 };
 
 export const deletePolicyRule = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   id: string,
+  userId: string,
+  tx?: Prisma.TransactionClient,
 ): Promise<void> => {
-  const existing = await db.policyRuleV2.findFirst({
-    where: { id, ...policyScope(scope), status: "draft", isDefault: false },
-    select: { id: true },
+  const base = policyScope(scope);
+  await inTx(tx, async (tx) => {
+    await lockScope(tx, base);
+    // The scope fence and the existence check are the delete itself, under the
+    // lock: a rule gone between a pre-check and the delete would otherwise
+    // surface as P2025 (a 500) instead of a 404, and a foreign id must never
+    // match. Zero rows = not found, nothing published.
+    const { count } = await tx.policyRuleV2.deleteMany({
+      where: {
+        id,
+        ...base,
+        status: "draft",
+        isDefault: false,
+        ...NOT_PERMISSION,
+      },
+    });
+    if (count === 0) {
+      throw new ServiceError("NOT_FOUND", "Policy rule not found.");
+    }
+    await publishDraftInTx(tx, base, userId);
   });
-  if (!existing) throw new ServiceError("NOT_FOUND", "Policy rule not found.");
-  await db.policyRuleV2.delete({ where: { id } });
   // Manual ordering: deleting leaves a priority gap — harmless (only relative
   // order matters to first-match; the UI numbers rows by index) and renumbered
   // densely by the next explicit reorder.
 };
 
 export const reorderPolicyRules = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   orderedIds: string[],
+  userId: string,
+  tx?: Prisma.TransactionClient,
 ): Promise<PolicyRuleDto[]> => {
   const base = policyScope(scope);
   try {
-    await db.$transaction(async (tx) => {
-      // Validate + write under the per-scope advisory lock publish and the
-      // publish path takes, so a reorder can't interleave with a concurrent
-      // snapshot rewriting the same draft.
+    await inTx(tx, async (tx) => {
+      // Validate + write under the per-scope advisory lock, so a reorder can't
+      // interleave with a concurrent write rewriting the same draft.
       await lockScope(tx, base);
       const draft = await tx.policyRuleV2.findMany({
-        where: { ...base, status: "draft", isDefault: false },
+        where: {
+          ...base,
+          status: "draft",
+          isDefault: false,
+          ...NOT_PERMISSION,
+        },
         select: { id: true },
       });
       const draftIds = new Set(draft.map((r) => r.id));
@@ -980,10 +1095,15 @@ export const reorderPolicyRules = async (
           data: { priority: i + 1 },
         });
       }
+      // Permission rules are not in the editor's list: publish puts them
+      // after it, in their own order.
+      await publishDraftInTx(tx, base, userId);
     });
   } catch (err) {
-    // A delete committed between the in-tx read and an update (deletes don't
-    // take the scope lock) surfaces as P2025 — same staleness, same 409.
+    // Every rule writer holds the scope lock, so the in-tx read is current; a
+    // row that still vanishes before its update (the scope itself being
+    // deleted cascades without the lock) surfaces as P2025 — same staleness,
+    // same 409.
     if (
       err instanceof Prisma.PrismaClientKnownRequestError &&
       err.code === "P2025"
@@ -995,7 +1115,7 @@ export const reorderPolicyRules = async (
     }
     throw err;
   }
-  return listPolicyRules(scope, "draft");
+  return listPolicyRules(scope, "draft", tx);
 };
 
 // The terminal Default Rule is a per-scope singleton (isDefault). Both scopes
@@ -1031,9 +1151,7 @@ const findDefault = async (
 };
 
 // Create the default if absent — callers hold the per-scope lock (writes only).
-// Exported for feature-owned rule compilers (grants) that publish atomically
-// inside their own locked transaction.
-export const ensureDefault = async (
+const ensureDefault = async (
   tx: Prisma.TransactionClient,
   base: PolicyScopeBase,
 ): Promise<RuleRow> => {
@@ -1081,7 +1199,7 @@ const virtualDefault = (base: PolicyScopeBase): PolicyRuleDto => ({
 });
 
 export const getPolicyDefault = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   status: PolicyStatus = "draft",
 ): Promise<PolicyRuleDto> => {
   const base = policyScope(scope);
@@ -1090,20 +1208,168 @@ export const getPolicyDefault = async (
 };
 
 export const setPolicyDefaultAction = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   action: "allow" | "block",
+  userId: string,
+  tx?: Prisma.TransactionClient,
 ): Promise<PolicyRuleDto> => {
   const base = policyScope(scope);
-  const updated = await db.$transaction(async (tx) => {
+  const updated = await inTx(tx, async (tx) => {
     await lockScope(tx, base);
     const def = await ensureDefault(tx, base);
-    return tx.policyRuleV2.update({
+    const row = await tx.policyRuleV2.update({
       where: { id: def.id },
       data: { action },
       include: RULE_INCLUDE,
     });
+    await publishDraftInTx(tx, base, userId);
+    return row;
   });
   return toRuleDto(updated);
+};
+
+/**
+ * A principal about to be deleted, with the policy scope its rules live in.
+ * A group is
+ * named only in its organization's. A user can be named in the rules
+ * of every organization they ever belonged to, so a user carries no scope.
+ * A vault is named through its access record, in its own rules and in any
+ * rule of its organization that was given that record.
+ */
+export type DeletedPrincipal =
+  | { kind: "group"; id: string; organizationId: string }
+  | { kind: "user"; id: string }
+  | { kind: "vault"; id: string; organizationId: string };
+
+/**
+ * Forget a principal in the policy rules, in the draft and in every retained
+ * published generation alike. Runs INSIDE the caller's transaction, BEFORE the
+ * principal's row goes.
+ *
+ * Why it must: the identity's `user_id` / `group_id` /
+ * `access_profile_id` cascades,
+ * and a rule left with NO identity does not vanish. In the block/allow engine
+ * an empty identity means "everyone", so a rule that named only this
+ * principal would silently start applying to everyone: an org "only this group may reach X"
+ * allow opening X past a deny default, a "block this user" blocking all users.
+ * So a rule whose ONLY identity is this principal goes with it (its targets
+ * and conditions cascade), whatever its source; a rule naming other principals
+ * too just loses this one by the cascade, which is exactly right.
+ *
+ * Deleted, not turned off: a rule that is off and has no identity would be
+ * for everyone the day someone turned it on, and nothing on the row would
+ * say it once named one principal.
+ *
+ * Applied to the live generation in place rather than by republishing: this
+ * is a system cleanup riding the principal's own delete, not a policy edit,
+ * so it mints no generation (and no publish provenance) of its own. Retained
+ * generations are rollback targets, so they are cleaned too (rolling back to
+ * one would otherwise resurrect the rule identity-less).
+ *
+ * Locking: what closes the race is the principal's ROW lock. Inserting an
+ * identity takes a share lock on the row it references (the FK check), so
+ * once the delete holds `FOR UPDATE` on that row, no new identity naming the
+ * principal can commit before the row is gone; it waits, then fails the FK.
+ * An identity written before the lock was taken is visible to the delete
+ * below. The scope locks (taken first, sorted) order this against the writers
+ * that take them, so they never deadlock with it. A group's arm, a user's
+ * arm and a vault's arm take theirs here. A vault's arm takes the organization's scope lock when an
+ * organization rule names the vault's record, then the vault's own scope
+ * lock, then the record's row lock: scope locks before row locks, as every
+ * other writer of a vault does. A writer that holds a vault's scope lock
+ * may then need a share lock on the record for a row it writes. A delete
+ * that locked the record first would wait on that writer while the writer
+ * waits on it.
+ *
+ * Returns the organizations whose rules changed, so the caller can flush
+ * their gateway caches after the commit.
+ */
+export const dropPrincipalFromPolicyInTx = async (
+  tx: Prisma.TransactionClient,
+  principal: DeletedPrincipal,
+): Promise<string[]> => {
+  switch (principal.kind) {
+    case "vault": {
+      const { organizationId, id: vaultId } = principal;
+      // The vault's access record, read inside the caller's organization.
+      const link = await tx.accessProfileVault.findFirst({
+        where: { vaultId, organizationId },
+        select: { profileId: true },
+      });
+      if (!link) return [];
+      const { profileId } = link;
+      const only = { some: { profileId }, every: { profileId } };
+      // Every rule of this organization whose one identity is the record:
+      // the organization's own, and any workspace's. The vault's own rules
+      // go with the vault anyway.
+      const where: Prisma.PolicyRuleV2WhereInput = {
+        OR: [
+          { scope: "organization", organizationId, identities: only },
+          {
+            scope: "workspace",
+            workspace: { organizationId },
+            identities: only,
+          },
+        ],
+      };
+      const organizationRules: Prisma.PolicyRuleV2WhereInput = {
+        scope: "organization",
+        organizationId,
+        identities: { some: { profileId } },
+      };
+      if ((await tx.policyRuleV2.count({ where: organizationRules })) > 0) {
+        await lockScope(tx, { scope: "organization", organizationId });
+      }
+      // Before any row lock: whoever holds this vault's scope lock (a
+      // permission write) finishes first.
+      await lockScope(tx, { scope: "workspace", workspaceId: vaultId });
+      await tx.$queryRaw`SELECT id FROM access_profiles WHERE id = ${profileId} AND organization_id = ${organizationId} FOR UPDATE`;
+      // Counted under the row lock: whether an organization rule goes.
+      const organizationRulesGone = await tx.policyRuleV2.count({
+        where: { scope: "organization", organizationId, identities: only },
+      });
+      await tx.policyRuleV2.deleteMany({ where });
+      return organizationRulesGone > 0 ? [organizationId] : [];
+    }
+    case "group": {
+      const { organizationId, id: groupId } = principal;
+      await lockScope(tx, { scope: "organization", organizationId });
+      await tx.$queryRaw`SELECT id FROM groups WHERE id = ${groupId} FOR UPDATE`;
+      const { count } = await tx.policyRuleV2.deleteMany({
+        where: {
+          scope: "organization",
+          organizationId,
+          identities: { some: { groupId }, every: { groupId } },
+        },
+      });
+      return count > 0 ? [organizationId] : [];
+    }
+    case "user": {
+      const userId = principal.id;
+      const where: Prisma.PolicyRuleV2WhereInput = {
+        scope: "organization",
+        identities: { some: { userId }, every: { userId } },
+      };
+      const organizationsOf = async () =>
+        (
+          await tx.policyRuleV2.findMany({
+            where,
+            select: { organizationId: true },
+            distinct: ["organizationId"],
+          })
+        )
+          .flatMap((r) => (r.organizationId ? [r.organizationId] : []))
+          .sort();
+      for (const organizationId of await organizationsOf()) {
+        await lockScope(tx, { scope: "organization", organizationId });
+      }
+      await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
+      // Re-read under the row lock: the set the delete below actually covers.
+      const organizationIds = await organizationsOf();
+      await tx.policyRuleV2.deleteMany({ where });
+      return organizationIds;
+    }
+  }
 };
 
 export interface PublishResult {
@@ -1112,15 +1378,14 @@ export interface PublishResult {
 }
 
 // How many published generations to retain per scope for rollback; older ones
-// are pruned on publish so frequent republishes don't grow the table unbounded.
+// are pruned on publish. Every write publishes, so this window is what keeps
+// the table bounded under steady editing.
 const PUBLISHED_GENERATION_RETENTION = 10;
 
 // Gate-less snapshot of the given draft rows into a fresh published generation
 // (active published set = max(generation)). Callers hold the scope lock and have
-// already read `draftRules`; the plan gate — if any — is the caller's job.
-// Exported for feature-owned rule compilers (grants) that publish atomically
-// inside their own locked transaction.
-export const snapshotDraftRules = async (
+// already read `draftRules`.
+const snapshotDraftRules = async (
   tx: Prisma.TransactionClient,
   base: PolicyScopeBase,
   draftRules: RuleRow[],
@@ -1131,34 +1396,61 @@ export const snapshotDraftRules = async (
     _max: { generation: true },
   });
   const generation = (maxGen._max.generation ?? 0) + 1;
-  for (const r of draftRules) {
-    await tx.policyRuleV2.create({
-      data: {
-        ...base,
-        status: "published",
-        generation,
-        priority: r.priority,
-        isDefault: r.isDefault,
-        source: r.source,
-        // Stable across generations — the rate counter keys on it.
-        logicalId: r.logicalId,
-        enabled: r.enabled,
-        name: r.name,
-        description: r.description,
-        action: r.action,
-        rateLimit: r.rateLimit,
-        rateLimitWindow: r.rateLimitWindow,
-        requireApproval: r.requireApproval,
-        conditions: jsonInput(r.conditions),
-        createdByUserId: userId,
-        identities: { create: r.identities.map(identityRowToCreate) },
-        targets: { create: r.targets.map(targetRowToCreate) },
-      },
-    });
-  }
-  // Prune published generations beyond the rollback retention window so frequent
-  // republishes (every coherence-bridge run) can't grow the table unbounded. The
-  // gateway reads only max(generation); older ones exist only for rollback.
+  // Three inserts for the whole draft, not three per rule: every write
+  // publishes, so this runs on every policy edit of a scope.
+  const copies = draftRules.map((rule) => ({ id: randomUUID(), rule }));
+  await tx.policyRuleV2.createMany({
+    data: copies.map(({ id, rule: r }) => ({
+      ...base,
+      id,
+      status: "published",
+      generation,
+      priority: r.priority,
+      isDefault: r.isDefault,
+      source: r.source,
+      // Stable across generations: the rate counter keys on it.
+      logicalId: r.logicalId,
+      enabled: r.enabled,
+      name: r.name,
+      description: r.description,
+      action: r.action,
+      rateLimit: r.rateLimit,
+      rateLimitWindow: r.rateLimitWindow,
+      requireApproval: r.requireApproval,
+      conditions: jsonInput(r.conditions),
+      createdByUserId: userId,
+    })),
+  });
+  await tx.policyRuleIdentity.createMany({
+    data: copies.flatMap(({ id, rule }) =>
+      rule.identities.map((i) => ({
+        ruleId: id,
+        userId: i.userId,
+        groupId: i.groupId,
+        profileId: i.profileId,
+      })),
+    ),
+  });
+  await tx.policyRuleTarget.createMany({
+    data: copies.flatMap(({ id, rule }) =>
+      rule.targets.map((t) => ({
+        ruleId: id,
+        kind: t.kind,
+        appProvider: t.appProvider,
+        appTools: t.appTools,
+        appConnectionScope: t.appConnectionScope,
+        appConnectionId: t.appConnectionId,
+        secretId: t.secretId,
+        secretScope: t.secretScope,
+        hostPattern: t.hostPattern,
+        pathPattern: t.pathPattern,
+        method: t.method,
+      })),
+    ),
+  });
+  // Prune published generations beyond the rollback retention window so the
+  // per-write publish can't grow the table unbounded. The gateway reads only
+  // max(generation); older ones exist only for rollback.
   if (generation > PUBLISHED_GENERATION_RETENTION) {
     await tx.policyRuleV2.deleteMany({
       where: {
@@ -1171,59 +1463,44 @@ export const snapshotDraftRules = async (
   return { generation, ruleCount: draftRules.length };
 };
 
-// "Apply Changes": snapshot the scope's draft set into a fresh published
-// generation. Active published set = max(generation); rollback (later) =
-// re-snapshot a prior generation. Draft rows keep their ids (the working copy).
+/**
+ * Publish the scope's whole draft as a fresh generation, inside the caller's
+ * transaction. Callers hold the scope lock. Every policy write ends here, so the draft and the live generation never drift:
+ * there is nothing staged to review. Gate-less on purpose: each write already
+ * gated exactly what it changed, and re-gating the whole draft would block a
+ * downgraded org from even deleting a grandfathered rule.
+ */
+export const publishDraftInTx = async (
+  tx: Prisma.TransactionClient,
+  base: PolicyScopeBase,
+  userId: string | null,
+): Promise<PublishResult> => {
+  await ensureDefault(tx, base);
+  // Every writer ends here, so the tail band holds for all of them (custom
+  // rules, blocklist toggles): a vault's permission rules always
+  // follow every other rule. A no-op where there are none.
+  await keepPermissionTail(tx, base);
+  // The draft publishes exactly as the user arranged it: the priorities ARE
+  // the policy (top-down first-match).
+  const draftRules = await tx.policyRuleV2.findMany({
+    where: { ...base, status: "draft" },
+    include: RULE_INCLUDE,
+    orderBy: POLICY_RULE_ORDER,
+  });
+  return snapshotDraftRules(tx, base, draftRules, userId);
+};
+
+/** Republish the draft on demand. Writes already publish, so this is only a
+ * compatibility endpoint for older CLIs (`onecli org policy publish`). */
 export const publishPolicy = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   userId: string,
+  tx?: Prisma.TransactionClient,
 ): Promise<PublishResult> => {
   const base = policyScope(scope);
-  // Manual ordering: the draft publishes exactly as the user arranged it —
-  // the priorities ARE the policy (top-down first-match).
-  return db.$transaction(async (tx) => {
+  return inTx(tx, async (tx) => {
     await lockScope(tx, base);
-    await ensureDefault(tx, base);
-    const draftRules = await tx.policyRuleV2.findMany({
-      where: { ...base, status: "draft" },
-      include: RULE_INCLUDE,
-    });
-    // Re-assert the plan gate: what's about to go live must still be entitled.
-    const actions = [
-      ...new Set(
-        draftRules.flatMap((r) =>
-          gatedActions({
-            rateLimit: r.rateLimit,
-            requireApproval: r.requireApproval,
-            hasDirectoryIdentity: rowHasDirectoryIdentity(r.identities),
-            hasGroupIdentity: rowHasGroupIdentity(r.identities),
-          }),
-        ),
-      ),
-    ];
-    if (actions.length > 0) {
-      await getRuleActionGate().assertAllowed(scope, actions);
-    }
-    // Re-assert the granular-scoping entitlement too — symmetric with the plan
-    // gate above: a session policy entitled at author time must still be entitled
-    // (and still valid against the connection) to go live. No-ops for behavioral /
-    // absent conditions; the per-provider validator is a cheap metadata check.
-    for (const r of draftRules) {
-      if (!isSessionPolicy(r.conditions)) continue;
-      const connTargets = r.targets
-        .filter((t) => t.kind === "connection" && t.appConnectionId != null)
-        .map((t) => ({
-          kind: "connection" as const,
-          connectionId: t.appConnectionId as string,
-        }));
-      await assertSessionPolicyValid(
-        base,
-        connTargets,
-        r.conditions,
-        r.action as "allow" | "block",
-      );
-    }
-    return snapshotDraftRules(tx, base, draftRules, userId);
+    return publishDraftInTx(tx, base, userId);
   });
 };
 
@@ -1251,8 +1528,8 @@ export type BackfillTargetInput =
   | { kind: "connection"; connectionId: string; tools: string[] }
   | { kind: "secret"; secretId: string };
 
-/** One translated rule to materialize (the translator's `NewRule`, structurally
- * — agent identities + network/app/connection/secret targets). */
+/** One translated rule to materialize (the translator's `NewRule`, structurally:
+ * identities + network/app/connection/secret targets). */
 export interface BackfillRuleInput {
   priority: number;
   isDefault: boolean;
@@ -1322,7 +1599,7 @@ export interface BackfillResult {
  * create/update/publish. Callers preserve the translator's `priority` order.
  */
 export const backfillPublishScope = async (
-  scope: ResourceScope,
+  scope: TenantScope,
   rules: BackfillRuleInput[],
 ): Promise<BackfillResult> => {
   const base = policyScope(scope);
@@ -1397,17 +1674,18 @@ export interface LastPublishDto {
   generation: number;
   ruleCount: number;
   appliedAt: Date;
-  /** Who clicked Apply — null for a system publish (the new-scope seeder) or a
-   * pre-provenance generation. */
+  /** Who made the write that minted the live generation — null for a system
+   * publish (the new-scope seeder) or a pre-provenance generation. */
   appliedBy: { name: string | null; email: string } | null;
 }
 
-/** The scope's most recent publish — who applied it and when. Null = never
- * published. A zero-schema read: the newest generation's rows already carry the
- * author (`createdByUserId` → the `createdByUser` relation) and the publish
- * instant (`createdAt`). */
+/** The scope's most recent publish — who made the last write and when. Null =
+ * never published. Served to older CLIs (`onecli org policy status`). A
+ * zero-schema read: the newest generation's rows already carry the author
+ * (`createdByUserId` → the `createdByUser` relation) and the publish instant
+ * (`createdAt`). */
 export const getLastPublish = async (
-  scope: ResourceScope,
+  scope: TenantScope,
 ): Promise<LastPublishDto | null> => {
   const base = policyScope(scope);
   const newest = await db.policyRuleV2.findFirst({

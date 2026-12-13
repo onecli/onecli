@@ -9,6 +9,7 @@ import {
   formatOriginsBanner,
   resolveOriginsFromEnv,
   resolvePublicOrigins,
+  trustedBrowserOrigin,
 } from "./public-origins";
 
 describe("resolvePublicOrigins — derivation", () => {
@@ -141,7 +142,6 @@ describe("resolvePublicOrigins — derivation", () => {
       appUrl: "   ",
       apiUrl: "",
       gatewayApiUrl: " ",
-      bindHost: "",
       agentProxyAddress: "",
       gatewayBaseUrl: "  ",
     });
@@ -199,46 +199,6 @@ describe("resolvePublicOrigins — ONECLI_EXTERNAL_URL validation", () => {
   });
 });
 
-describe("resolvePublicOrigins — legacy bind seed", () => {
-  it("seeds the external URL from a non-loopback bind host, warned", () => {
-    const r = resolvePublicOrigins({ bindHost: "172.17.0.1" });
-    expect(r.external).toBe("http://172.17.0.1:10254");
-    expect(r.externalConfigured).toBe(true);
-    expect(r.sources.external).toEqual({
-      source: "legacy-bind",
-      envVar: "ONECLI_BIND_HOST",
-    });
-    expect(
-      r.warnings.some((w) =>
-        w.includes("ONECLI_EXTERNAL_URL=http://172.17.0.1:10254"),
-      ),
-    ).toBe(true);
-  });
-
-  it("respects a custom app port in the seeded URL", () => {
-    const r = resolvePublicOrigins({ bindHost: "10.0.0.5", appPort: "24812" });
-    expect(r.external).toBe("http://10.0.0.5:24812");
-    expect(r.api).toBe("http://10.0.0.5:10256");
-  });
-
-  it("never seeds from loopback or wildcard binds", () => {
-    for (const bindHost of ["127.0.0.1", "localhost", "::1", "0.0.0.0", "::"]) {
-      const r = resolvePublicOrigins({ bindHost });
-      expect(r.external).toBe("http://localhost:10254");
-      expect(r.externalConfigured).toBe(false);
-    }
-  });
-
-  it("loses to any configured URL head", () => {
-    const r = resolvePublicOrigins({
-      bindHost: "172.17.0.1",
-      appUrl: "http://real.example:10254",
-    });
-    expect(r.external).toBe("http://real.example:10254");
-    expect(r.warnings).toEqual([]);
-  });
-});
-
 describe("resolvePublicOrigins — agent proxy address", () => {
   it("prefers the new name and validates it", () => {
     const r = resolvePublicOrigins({
@@ -270,6 +230,94 @@ describe("resolvePublicOrigins — agent proxy address", () => {
   it("defaults to host.docker.internal regardless of the external URL", () => {
     const r = resolvePublicOrigins({ externalUrl: "http://192.0.2.9:10254" });
     expect(r.agentProxyAddress).toBe("host.docker.internal:10255");
+  });
+});
+
+describe("resolvePublicOrigins: where agents are told to go", () => {
+  it("http and the plain address when unset, so a plain self-host keeps working", () => {
+    const r = resolvePublicOrigins({ agentProxyAddress: "gateway:10255" });
+    expect(r.agentGateway).toEqual({
+      scheme: "http",
+      address: "gateway:10255",
+    });
+    expect(r.sources.agentProxyScheme).toEqual({ source: "default" });
+  });
+
+  // The hosted shape: the plain address stays as it is and agents are sent
+  // to the TLS listener.
+  it("https sends agents to the TLS address, and leaves the plain one as it is", () => {
+    const r = resolvePublicOrigins({
+      agentProxyAddress: "gw.example:10255",
+      agentProxyScheme: " HTTPS ",
+      agentProxyTlsAddress: "gw.example:443",
+    });
+    expect(r.agentGateway).toEqual({
+      scheme: "https",
+      address: "gw.example:443",
+    });
+    expect(r.agentProxyAddress).toBe("gw.example:10255");
+    expect(r.sources.agentProxyScheme).toEqual({
+      source: "set",
+      envVar: "ONECLI_AGENT_PROXY_SCHEME",
+    });
+    expect(r.sources.agentProxyTlsAddress).toEqual({
+      source: "set",
+      envVar: "ONECLI_AGENT_PROXY_TLS_ADDRESS",
+    });
+  });
+
+  // A self-hosted gateway with its own TLS pair serves both on one port.
+  it("https with no TLS address uses the plain address", () => {
+    const r = resolvePublicOrigins({
+      agentProxyAddress: "gateway:10255",
+      agentProxyScheme: "https",
+    });
+    expect(r.agentGateway).toEqual({
+      scheme: "https",
+      address: "gateway:10255",
+    });
+  });
+
+  it("treats blank values as unset", () => {
+    const r = resolvePublicOrigins({
+      agentProxyScheme: "",
+      agentProxyTlsAddress: " ",
+    });
+    expect(r.agentGateway.scheme).toBe("http");
+  });
+
+  it("refuses a scheme that is not http or https", () => {
+    for (const bad of ["tls", "https://", "socks5", "http s"]) {
+      expect(() =>
+        resolvePublicOrigins({ agentProxyScheme: bad }),
+      ).toThrowError(/ONECLI_AGENT_PROXY_SCHEME/);
+    }
+  });
+
+  it("refuses a TLS address with a scheme or that is not host:port", () => {
+    for (const bad of ["https://gw.example:443", "gw example:443"]) {
+      expect(() =>
+        resolvePublicOrigins({
+          agentProxyScheme: "https",
+          agentProxyTlsAddress: bad,
+        }),
+      ).toThrowError(/ONECLI_AGENT_PROXY_TLS_ADDRESS/);
+    }
+  });
+
+  // An ignored setting is a trap: refuse to start instead.
+  it("refuses a TLS address while the scheme is http", () => {
+    expect(() =>
+      resolvePublicOrigins({ agentProxyTlsAddress: "gw.example:443" }),
+    ).toThrowError(/ONECLI_AGENT_PROXY_SCHEME is http/);
+  });
+
+  // Never guessed from the address: a scheme there is refused and names
+  // the scheme setting, so the two halves are set on purpose.
+  it("a scheme in the address is refused and points at the scheme setting", () => {
+    expect(() =>
+      resolvePublicOrigins({ agentProxyAddress: "https://gw.example:443" }),
+    ).toThrowError(/ONECLI_AGENT_PROXY_SCHEME/);
   });
 });
 
@@ -375,6 +423,8 @@ const ENV_KEYS = [
   "ONECLI_API_PORT",
   "ONECLI_GATEWAY_PORT",
   "ONECLI_AGENT_PROXY_ADDRESS",
+  "ONECLI_AGENT_PROXY_SCHEME",
+  "ONECLI_AGENT_PROXY_TLS_ADDRESS",
   "ONECLI_TRUSTED_ORIGINS",
   "GATEWAY_BASE_URL",
 ] as const;
@@ -406,16 +456,35 @@ describe("env wrapper and facades", () => {
     expect(configuredAppUrl()).toBeUndefined();
   });
 
-  it("configuredAppUrl answers for each head, legacy bind seed included", () => {
+  it("configuredAppUrl answers for each head", () => {
     clearAll();
     process.env.ONECLI_EXTERNAL_URL = "http://a.example:10254";
     expect(configuredAppUrl()).toBe("http://a.example:10254");
     clearAll();
     process.env.APP_URL = "http://b.example:10254";
     expect(configuredAppUrl()).toBe("http://b.example:10254");
+  });
+
+  // The bind address is where ports publish, never an address to advertise:
+  // a LAN bind alone leaves every origin on its default, with no warning.
+  it("never makes a URL from ONECLI_BIND_HOST", () => {
     clearAll();
     process.env.ONECLI_BIND_HOST = "172.17.0.1";
-    expect(configuredAppUrl()).toBe("http://172.17.0.1:10254");
+    expect(configuredAppUrl()).toBeUndefined();
+    const r = resolveOriginsFromEnv();
+    expect(r.external).toBe("http://localhost:10254");
+    expect(r.api).toBe("http://localhost:10256");
+    expect(r.gateway).toBe("http://localhost:10255");
+    expect(r.warnings).toEqual([]);
+  });
+
+  // An APP_URL that is present but blank must not shadow a real
+  // NEXT_PUBLIC_APP_URL, otherwise a stray `APP_URL=` line silently wins.
+  it("configuredAppUrl skips a blank APP_URL in favor of NEXT_PUBLIC_APP_URL", () => {
+    clearAll();
+    process.env.APP_URL = "";
+    process.env.NEXT_PUBLIC_APP_URL = "https://public.example.com";
+    expect(configuredAppUrl()).toBe("https://public.example.com");
   });
 
   it("configuredApiUrl is undefined when nothing is configured", () => {
@@ -427,6 +496,12 @@ describe("env wrapper and facades", () => {
     clearAll();
     process.env.API_URL = "https://api.acme.com/";
     expect(configuredApiUrl()).toBe("https://api.acme.com");
+  });
+
+  it("configuredApiUrl falls back to NEXT_PUBLIC_API_URL when API_URL is unset", () => {
+    clearAll();
+    process.env.NEXT_PUBLIC_API_URL = "https://api-public.example.com";
+    expect(configuredApiUrl()).toBe("https://api-public.example.com");
   });
 
   // Frozen legacy semantics: APP_URL alone never answers for the api —
@@ -446,6 +521,134 @@ describe("env wrapper and facades", () => {
     expect(configuredApiUrl()).toBe("http://192.0.2.10:10256");
     process.env.ONECLI_EXTERNAL_URL = "https://onecli.acme.com";
     expect(configuredApiUrl()).toBe("https://onecli.acme.com");
+  });
+});
+
+// The credentialed-CORS allow-list and the OAuth trusted-referer step both
+// resolve through this. Fail-closed is the whole point: a `undefined` here
+// means no `Access-Control-Allow-Origin` header, so an attacker's page cannot
+// read an authenticated response (SameSite=lax does not cover it — it is
+// site-scoped, so a sibling subdomain is same-site and sends the cookie).
+describe("trustedBrowserOrigin", () => {
+  const orig: Record<string, string | undefined> = {};
+  for (const key of ENV_KEYS) orig[key] = process.env[key];
+  afterEach(() => {
+    for (const key of ENV_KEYS) {
+      if (orig[key] === undefined) delete process.env[key];
+      else process.env[key] = orig[key];
+    }
+  });
+  const clearAll = () => {
+    for (const key of ENV_KEYS) delete process.env[key];
+  };
+
+  it("echoes the configured app origin", () => {
+    clearAll();
+    process.env.ONECLI_EXTERNAL_URL = "https://onecli.acme.com";
+    expect(trustedBrowserOrigin("https://onecli.acme.com")).toBe(
+      "https://onecli.acme.com",
+    );
+  });
+
+  it("refuses an arbitrary origin", () => {
+    clearAll();
+    process.env.ONECLI_EXTERNAL_URL = "https://onecli.acme.com";
+    expect(trustedBrowserOrigin("https://evil.example")).toBeUndefined();
+  });
+
+  // Hono hands the callback "" when the request carries no Origin (a CLI, a
+  // curl, a server-side caller); null/undefined arrive from other callers.
+  it("refuses an absent, empty or null origin", () => {
+    clearAll();
+    expect(trustedBrowserOrigin(undefined)).toBeUndefined();
+    expect(trustedBrowserOrigin("")).toBeUndefined();
+    expect(trustedBrowserOrigin(null)).toBeUndefined();
+  });
+
+  it("refuses a malformed origin", () => {
+    clearAll();
+    expect(trustedBrowserOrigin("not-an-origin")).toBeUndefined();
+    expect(trustedBrowserOrigin("javascript:alert(1)")).toBeUndefined();
+  });
+
+  // The classic allow-list bypass: a substring match would admit both.
+  it("does not match on a host prefix or suffix", () => {
+    clearAll();
+    process.env.ONECLI_EXTERNAL_URL = "https://onecli.acme.com";
+    expect(
+      trustedBrowserOrigin("https://onecli.acme.com.evil.example"),
+    ).toBeUndefined();
+    expect(
+      trustedBrowserOrigin("https://evil-onecli.acme.com"),
+    ).toBeUndefined();
+  });
+
+  // A sibling subdomain is SAME-SITE, so the session cookie rides along on a
+  // credentialed fetch. The allow-list is the only fence, and a shared cookie
+  // domain (BETTER_AUTH_COOKIE_DOMAIN) does not widen it.
+  it("refuses a sibling subdomain of the dashboard", () => {
+    clearAll();
+    process.env.ONECLI_EXTERNAL_URL = "https://onecli.acme.com";
+    expect(trustedBrowserOrigin("https://blog.acme.com")).toBeUndefined();
+  });
+
+  // Same host, different port is same-site too — and not the dashboard.
+  it("refuses another port on the dashboard's own host", () => {
+    clearAll();
+    process.env.ONECLI_EXTERNAL_URL = "http://192.0.2.10:10254";
+    expect(trustedBrowserOrigin("http://192.0.2.10:9999")).toBeUndefined();
+  });
+
+  it("accepts an ONECLI_TRUSTED_ORIGINS extra", () => {
+    clearAll();
+    process.env.ONECLI_EXTERNAL_URL = "http://192.0.2.10:10254";
+    process.env.ONECLI_TRUSTED_ORIGINS = "http://192.168.1.50:10254";
+    expect(trustedBrowserOrigin("http://192.168.1.50:10254")).toBe(
+      "http://192.168.1.50:10254",
+    );
+  });
+
+  it("accepts the loopback twin of a zero-config install", () => {
+    clearAll();
+    expect(trustedBrowserOrigin("http://127.0.0.1:10254")).toBe(
+      "http://127.0.0.1:10254",
+    );
+  });
+
+  // The split-host shape: the dashboard calls an api on its own hostname, so
+  // that origin has to be answerable too.
+  it("accepts the configured split-host api origin", () => {
+    clearAll();
+    process.env.ONECLI_EXTERNAL_URL = "https://app.acme.com";
+    process.env.API_URL = "https://api.acme.com";
+    expect(trustedBrowserOrigin("https://api.acme.com")).toBe(
+      "https://api.acme.com",
+    );
+  });
+
+  // Trailing-slash and case differences are normalization, not new trust.
+  it("normalizes before comparing", () => {
+    clearAll();
+    process.env.ONECLI_EXTERNAL_URL = "https://onecli.acme.com";
+    expect(trustedBrowserOrigin("https://onecli.acme.com/")).toBe(
+      "https://onecli.acme.com",
+    );
+    expect(trustedBrowserOrigin("HTTPS://onecli.acme.com")).toBe(
+      "https://onecli.acme.com",
+    );
+  });
+
+  // Env is read per call, never frozen at module load: the api-server builds
+  // its CORS middleware once at import, so a cached set would pin whatever
+  // the environment looked like then.
+  it("reads the environment per call", () => {
+    clearAll();
+    process.env.ONECLI_EXTERNAL_URL = "https://first.example";
+    expect(trustedBrowserOrigin("https://second.example")).toBeUndefined();
+    process.env.ONECLI_EXTERNAL_URL = "https://second.example";
+    expect(trustedBrowserOrigin("https://second.example")).toBe(
+      "https://second.example",
+    );
   });
 });
 

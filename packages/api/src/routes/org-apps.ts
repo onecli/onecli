@@ -9,6 +9,7 @@ import {
 } from "../apps/connect-credentials";
 import { orgAuthorize, orgConnect } from "../apps/oauth-org";
 import { orgConnectionRoutes } from "./org-connections";
+import { registerGitHubAppShareRoutes } from "./github-app-share";
 import {
   getAppConfig,
   upsertAppConfig,
@@ -25,11 +26,11 @@ import {
 } from "../services/app-blocklist-service";
 import { parseConfigBody } from "../validations/app-config";
 import { ensureOrgAwsExternalId } from "../services/aws-external-id-service";
-import { invalidateGatewayCache } from "../lib/gateway-invalidate";
+import { flushGatewayCache } from "../lib/gateway-invalidate";
 import {
   withAudit,
   AUDIT_ACTIONS,
-  AUDIT_SERVICES,
+  AUDIT_RESOURCES,
   AUDIT_SOURCE,
 } from "../services/audit-service";
 
@@ -47,6 +48,9 @@ export const orgAppRoutes = () => {
   // keeps /v1/org/apps/connections* working for deployed CLIs. Remove once
   // all clients (CLI ≥ next release) migrate.
   app.route("/connections", orgConnectionRoutes());
+
+  // ── Shared GitHub App installations (org level) ──────────────────────
+  registerGitHubAppShareRoutes(app, admin, "organization");
 
   // ── Connect ─────────────────────────────────────────────────────────
   // Canonical org-scoped connection creation. The same cores back the legacy
@@ -169,9 +173,12 @@ export const orgAppRoutes = () => {
         userId: authCtx.userId,
         userEmail: authCtx.userEmail,
         action: AUDIT_ACTIONS.UPDATE,
-        service: AUDIT_SERVICES.APP_CONFIG,
+        resource: AUDIT_RESOURCES.APP_CONFIG,
         source: AUDIT_SOURCE.API,
-        metadata: { provider, scope: "organization" },
+        metadata: {
+          provider,
+          scope: "organization",
+        },
       }),
     );
     return c.json({ success: true }, 201);
@@ -188,9 +195,12 @@ export const orgAppRoutes = () => {
         userId: authCtx.userId,
         userEmail: authCtx.userEmail,
         action: AUDIT_ACTIONS.DELETE,
-        service: AUDIT_SERVICES.APP_CONFIG,
+        resource: AUDIT_RESOURCES.APP_CONFIG,
         source: AUDIT_SOURCE.API,
-        metadata: { provider, scope: "organization" },
+        metadata: {
+          provider,
+          scope: "organization",
+        },
       }),
     );
     return c.body(null, 204);
@@ -220,7 +230,7 @@ export const orgAppRoutes = () => {
         userId: authCtx.userId,
         userEmail: authCtx.userEmail,
         action: AUDIT_ACTIONS.UPDATE,
-        service: AUDIT_SERVICES.APP_CONFIG,
+        resource: AUDIT_RESOURCES.APP_CONFIG,
         source: AUDIT_SOURCE.API,
         metadata: {
           provider,
@@ -269,7 +279,7 @@ export const orgAppRoutes = () => {
       appDef.blocklist ?? [],
     );
 
-    invalidateGatewayCache(c.req.raw);
+    await flushGatewayCache({ organizationId });
     return c.json(result, 201);
   });
 
@@ -282,7 +292,7 @@ export const orgAppRoutes = () => {
       return c.json({ error: "enabled is required" }, 400);
 
     await toggleBlocklistRule({ organizationId }, ruleId, body.enabled);
-    invalidateGatewayCache(c.req.raw);
+    await flushGatewayCache({ organizationId });
     return c.json({ success: true });
   });
 
@@ -291,7 +301,7 @@ export const orgAppRoutes = () => {
     const ruleId = c.req.param("ruleId")!;
 
     await removeBlocklistRule({ organizationId }, ruleId);
-    invalidateGatewayCache(c.req.raw);
+    await flushGatewayCache({ organizationId });
     return c.body(null, 204);
   });
 

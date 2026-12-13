@@ -1,12 +1,13 @@
 //! Request injection and agent authentication.
 //!
 //! This crate handles:
-//! - Extracting agent tokens from `Proxy-Authorization` headers
+//! - Extracting session tokens from `Proxy-Authorization` headers
 //! - Applying injection rules (set_header, remove_header, set_param, set_path,
 //!   replace_path_regex) to forwarded requests
 //! - Path pattern matching for injection rules
 
 pub mod default_interceptions;
+pub mod secret_choice;
 pub mod secret_inject;
 
 use std::borrow::Cow;
@@ -17,28 +18,31 @@ use dashmap::DashMap;
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::Request;
 use regex::Regex;
-use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use vault::VaultCredential;
+use external_source::ExternalSourceCredential;
+pub use secret::Secret;
 
 // ── Data types ──────────────────────────────────────────────────────────
 
-/// A single injection instruction returned by the API.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "action", rename_all = "snake_case")]
+/// A single injection instruction.
+///
+/// Each value is a [`Secret`]: printed redacted, never serialized, wiped on
+/// drop. So an `Injection` (and an [`InjectionRule`]) cannot be written to a
+/// cache or a log by accident: the compiler refuses.
+#[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::enum_variant_names)]
 pub enum Injection {
     SetHeader {
         name: String,
-        value: String,
+        value: Secret,
     },
     /// Replace a header only if it already exists in the request.
     /// Used for OAuth: replace Authorization when the SDK sends the exchange
     /// request, but leave x-api-key untouched on subsequent requests.
     ReplaceHeader {
         name: String,
-        value: String,
+        value: Secret,
     },
     RemoveHeader {
         name: String,
@@ -46,7 +50,7 @@ pub enum Injection {
     /// Add or replace a URL query parameter.
     SetParam {
         name: String,
-        value: String,
+        value: Secret,
     },
     /// Substitute the secret into a `{value}` hole in the URL path (template mode).
     /// The agent emits the natural URL shape with any/empty filler in the secret's
@@ -56,7 +60,7 @@ pub enum Injection {
         /// Path template containing exactly one `{value}` hole, e.g. `/bot{value}`.
         template: String,
         /// The resolved secret value substituted into the hole.
-        value: String,
+        value: Secret,
     },
     /// Rewrite the URL path via a regex (advanced mode). `replacement` may use
     /// `$N` capture references and a literal `{value}` token for the secret.
@@ -67,37 +71,167 @@ pub enum Injection {
         /// is replaced with the secret (so a `$` in the secret is never reinterpreted).
         replacement: String,
         /// The resolved secret value.
-        value: String,
+        value: Secret,
     },
 }
 
 /// A rule matching a path pattern with injection instructions.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct InjectionRule {
     pub path_pattern: String,
     pub injections: Vec<Injection>,
+    /// The custom (generic) secret this rule came from, if any. Drives
+    /// per-request disambiguation (`secret_choice`).
+    pub secret: Option<secret_choice::SecretRef>,
+    /// The service whose value this rule carries (any secret, or an app
+    /// connection), for the request log. Ids only: the event copies this
+    /// ref out and never holds the rule.
+    pub service: Option<common::service_ref::ServiceRef>,
+    /// The service's person allowed it over plain `http://`. False for
+    /// vault rules and for anything with no such setting: the gateway then
+    /// refuses to send this rule over clear text.
+    pub allow_plain_http: bool,
 }
 
-// ── Agent token extraction ──────────────────────────────────────────────
+/// Whether a plain `http://` request may go out with these rules and
+/// mints: yes only when it carries no credential at all, or when
+/// every credential it would carry was allowed over clear text. A skipped
+/// credential refuses too, so the answer does not change when it comes back.
+pub fn cleartext_allowed<'a>(
+    rules: &[InjectionRule],
+    pending_allowed: impl IntoIterator<Item = &'a bool>,
+    credential_skipped: bool,
+) -> bool {
+    !credential_skipped
+        && rules.iter().all(|r| r.allow_plain_http)
+        && pending_allowed.into_iter().all(|allowed| *allowed)
+}
 
-/// Extract the agent access token from the `Proxy-Authorization: Basic base64({token}:)` header.
+// ── Session token extraction ──────────────────────────────────────────────
+
+/// The proxy username that selects the open lane (`open:<session token>`).
+///
+/// A declaration, not a detection: the gateway cannot tell a browser from
+/// `curl` at CONNECT time, and does not try. Anything inside the sandbox can
+/// send this username, and gains nothing by doing so, because the open lane
+/// never injects a credential. It only changes what the gateway does with
+/// bytes it would otherwise decrypt: relay them. Not "browser": other clients
+/// that need an untouched TLS session (a client-certificate dance, a pinned
+/// certificate, an SSH-over-443) belong on the same lane.
+pub const OPEN_LANE_USER: &str = "open";
+
+/// The proxy username prefix that names one service for a whole proxy connection
+/// (`service-<id>:<session token>`). It makes the choice the
+/// `x-onecli-service-id` header makes on one request, for a client that
+/// can set a proxy but not a header: any tool that only reads `HTTPS_PROXY`.
+///
+/// A preference, not an order: the proxy applies it only on a host where it
+/// names one of the session's own services, and a request's header outranks it.
+/// Like the header, it can only ever choose among services the session may
+/// already use, so sending it gains nothing the header would not.
+pub const SERVICE_USER_PREFIX: &str = "service-";
+
+/// The longest id a `service-<id>` username carries.
+const MAX_SERVICE_USER_ID_LEN: usize = 128;
+
+/// Which path a CONNECT takes once its token is accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyLane {
+    /// Terminate TLS, inject credentials, enforce per-request policy, log
+    /// every request. The default: every username but [`OPEN_LANE_USER`].
+    Mitm,
+    /// Relay the client's bytes to the host untouched: no injection, no
+    /// per-request policy, one activity row per tunnel. Host block rules and
+    /// the destination guard still apply at CONNECT.
+    Open,
+}
+
+impl ProxyLane {
+    /// The lane a proxy username selects. Exact match only (`open`, not
+    /// `Open` or `open-browser`): a lane is a protocol switch, and a loose
+    /// match would let a typo silently change what happens to the bytes.
+    #[must_use]
+    pub fn from_user(user: Option<&str>) -> Self {
+        match user {
+            Some(OPEN_LANE_USER) => Self::Open,
+            _ => Self::Mitm,
+        }
+    }
+}
+
+/// The `Proxy-Authorization: Basic` pair an agent presents.
+///
+/// `Debug` redacts the token: this value sits one `?` away from a log line,
+/// and a proxy token in the logs is a credential leak.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProxyCredential {
+    /// The username, when the pair had one. Carries no identity (the token
+    /// does): it selects the [`ProxyLane`], and a service for the connection
+    /// ([`Self::connection_id`]).
+    pub user: Option<String>,
+    /// The session token. May be empty; callers reject that.
+    pub token: String,
+}
+
+impl std::fmt::Debug for ProxyCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyCredential")
+            .field("user", &self.user)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl ProxyCredential {
+    #[must_use]
+    pub fn lane(&self) -> ProxyLane {
+        ProxyLane::from_user(self.user.as_deref())
+    }
+
+    /// The service the username names for every request of its connection
+    /// ([`SERVICE_USER_PREFIX`]). The id is 1 to 128 ASCII letters,
+    /// digits, `_` or `-`. Any other username names none, and means what it
+    /// meant before: nothing but the lane.
+    #[must_use]
+    pub fn service_id(&self) -> Option<&str> {
+        let id = self.user.as_deref()?.strip_prefix(SERVICE_USER_PREFIX)?;
+        let well_formed = !id.is_empty()
+            && id.len() <= MAX_SERVICE_USER_ID_LEN
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        well_formed.then_some(id)
+    }
+}
+
+/// Extract the session token from `Proxy-Authorization: Basic base64({user}:{token})`.
 /// Returns `None` if the header is missing or malformed.
-pub fn extract_agent_token<T>(req: &Request<T>) -> Option<String> {
+#[must_use]
+pub fn extract_proxy_credential<T>(req: &Request<T>) -> Option<ProxyCredential> {
     let value = req.headers().get("proxy-authorization")?.to_str().ok()?;
     let encoded = value.strip_prefix("Basic ")?.trim();
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .ok()?;
     let decoded_str = String::from_utf8(decoded).ok()?;
-    // Format is "{username}:{token}" — extract the token from the password field.
+    // Format is "{username}:{token}": the token rides in the password field.
     // Follows the convention of GitHub/GitLab/Bitbucket: dummy username, token as password.
     // Also handles legacy "{token}:" format (token as username, empty password).
-    let token = match decoded_str.split_once(':') {
-        Some((_, pass)) if !pass.is_empty() => pass,
-        Some((user, _)) => user, // empty password → token is the username
-        None => &decoded_str,
-    };
-    Some(token.to_string())
+    Some(match decoded_str.split_once(':') {
+        Some((user, pass)) if !pass.is_empty() => ProxyCredential {
+            user: Some(user.to_string()),
+            token: pass.to_string(),
+        },
+        // Empty password → the token is the username, and there is no username.
+        Some((user, _)) => ProxyCredential {
+            user: None,
+            token: user.to_string(),
+        },
+        None => ProxyCredential {
+            user: None,
+            token: decoded_str,
+        },
+    })
 }
 
 // ── Injection application ───────────────────────────────────────────────
@@ -110,19 +244,31 @@ pub fn apply_injections(
     request_path: &mut String,
     rules: &[InjectionRule],
 ) -> usize {
+    apply_injections_tracked(headers, request_path, rules).0
+}
+
+/// [`apply_injections`], plus the services of the rules that applied at least
+/// one action: deduplicated, in rule order. What the request log records.
+pub fn apply_injections_tracked(
+    headers: &mut hyper::HeaderMap,
+    request_path: &mut String,
+    rules: &[InjectionRule],
+) -> (usize, Vec<common::service_ref::ServiceRef>) {
     let mut count = 0;
+    let mut services = Vec::new();
 
     for rule in rules {
         if !path_matches(request_path, &rule.path_pattern) {
             continue;
         }
+        let before = count;
 
         for injection in &rule.injections {
             match injection {
                 Injection::SetHeader { name, value } => {
                     if let (Ok(header_name), Ok(header_value)) = (
                         HeaderName::from_bytes(name.as_bytes()),
-                        HeaderValue::from_str(value),
+                        HeaderValue::from_str(value.expose()),
                     ) {
                         headers.insert(header_name, header_value);
                         count += 1;
@@ -136,7 +282,7 @@ pub fn apply_injections(
                 Injection::ReplaceHeader { name, value } => {
                     if let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) {
                         if headers.contains_key(&header_name) {
-                            if let Ok(header_value) = HeaderValue::from_str(value) {
+                            if let Ok(header_value) = HeaderValue::from_str(value.expose()) {
                                 headers.insert(header_name, header_value);
                                 count += 1;
                             }
@@ -151,11 +297,11 @@ pub fn apply_injections(
                     }
                 }
                 Injection::SetParam { name, value } => {
-                    apply_set_param(request_path, name, value);
+                    apply_set_param(request_path, name, value.expose());
                     count += 1;
                 }
                 Injection::SetPath { template, value } => {
-                    if apply_set_path(request_path, template, value) {
+                    if apply_set_path(request_path, template, value.expose()) {
                         count += 1;
                     }
                 }
@@ -164,15 +310,83 @@ pub fn apply_injections(
                     replacement,
                     value,
                 } => {
-                    if apply_replace_path_regex(request_path, pattern, replacement, value) {
+                    if apply_replace_path_regex(request_path, pattern, replacement, value.expose())
+                    {
                         count += 1;
                     }
                 }
             }
         }
+        if count > before {
+            if let Some(service) = &rule.service {
+                common::service_ref::push_unique(&mut services, service);
+            }
+        }
     }
 
-    count
+    (count, services)
+}
+
+/// The rules whose path pattern covers `request_path`, in order: the filter
+/// [`apply_injections_tracked`] runs on the request's path before injecting.
+pub fn rules_on_path<'a>(
+    rules: &'a [InjectionRule],
+    request_path: &'a str,
+) -> impl Iterator<Item = &'a InjectionRule> + 'a {
+    rules
+        .iter()
+        .filter(move |rule| path_matches(request_path, &rule.path_pattern))
+}
+
+/// The ids of the secrets a request on `request_path` carries: the secret
+/// services of [`rules_on_path`], deduplicated in rule order. `rules` must be
+/// the request's final set (after secret disambiguation), the same one
+/// [`apply_injections_tracked`] is given. The policy decides a service
+/// permission only for a secret in this set.
+pub fn secret_ids_on_path(rules: &[InjectionRule], request_path: &str) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for rule in rules_on_path(rules, request_path) {
+        if let Some(service) = &rule.service {
+            if service.kind == common::service_ref::ServiceKind::Secret
+                && !ids.contains(&service.id)
+            {
+                ids.push(service.id.clone());
+            }
+        }
+    }
+    ids
+}
+
+/// The names of the headers [`apply_injections`] sets on `request_path`:
+/// every `SetHeader` / `ReplaceHeader` of a matching rule whose value is a
+/// valid header value (one that is not is skipped there, and would leave the
+/// agent's own header in place). A replace of an absent header sets nothing,
+/// and there is nothing under its name to carry. What a request carries in
+/// these after injection is the credential, and only that.
+pub fn injected_header_names(rules: &[InjectionRule], request_path: &str) -> Vec<HeaderName> {
+    let mut names: Vec<HeaderName> = Vec::new();
+    for rule in rules {
+        if !path_matches(request_path, &rule.path_pattern) {
+            continue;
+        }
+        for injection in &rule.injections {
+            let (Injection::SetHeader { name, value } | Injection::ReplaceHeader { name, value }) =
+                injection
+            else {
+                continue;
+            };
+            let (Ok(name), Ok(_)) = (
+                HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_str(value.expose()),
+            ) else {
+                continue;
+            };
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
 }
 
 /// True for the two host-wide catch-all shapes (`*` and `/*`) that
@@ -371,17 +585,28 @@ fn apply_set_path(request_path: &mut String, template: &str, value: &str) -> boo
     true
 }
 
-/// Process-global cache of compiled path-rewrite regexes. Patterns come from
-/// stored secrets (a small, finite set), so the cache stays bounded. Compile
-/// *failures* (`None`) are cached too, so an invalid pattern isn't recompiled on
-/// every request.
-fn regex_cache() -> &'static DashMap<String, Option<Arc<Regex>>> {
-    static CACHE: OnceLock<DashMap<String, Option<Arc<Regex>>>> = OnceLock::new();
+type RegexCache = DashMap<String, Option<Arc<Regex>>>;
+
+/// At most this many compiled patterns per process. Patterns come from
+/// stored secrets, which a tenant can add and rotate without end, so the
+/// cache has a bound. A full cache is emptied: every pattern still in use
+/// is compiled once more on its next request.
+const MAX_CACHED_REGEXES: usize = 4096;
+
+/// Process-global cache of compiled path-rewrite regexes. Compile *failures*
+/// (`None`) are cached too, so an invalid pattern isn't recompiled on every
+/// request.
+fn regex_cache() -> &'static RegexCache {
+    static CACHE: OnceLock<RegexCache> = OnceLock::new();
     CACHE.get_or_init(DashMap::new)
 }
 
 fn compiled_regex(pattern: &str) -> Option<Arc<Regex>> {
-    if let Some(entry) = regex_cache().get(pattern) {
+    compiled_regex_in(regex_cache(), MAX_CACHED_REGEXES, pattern)
+}
+
+fn compiled_regex_in(cache: &RegexCache, max_entries: usize, pattern: &str) -> Option<Arc<Regex>> {
+    if let Some(entry) = cache.get(pattern) {
         return entry.clone();
     }
     let compiled = match Regex::new(pattern) {
@@ -391,7 +616,10 @@ fn compiled_regex(pattern: &str) -> Option<Arc<Regex>> {
             None
         }
     };
-    regex_cache().insert(pattern.to_string(), compiled.clone());
+    if cache.len() >= max_entries {
+        cache.clear();
+    }
+    cache.insert(pattern.to_string(), compiled.clone());
     compiled
 }
 
@@ -451,6 +679,8 @@ fn apply_replace_path_regex(
 /// Supported patterns (checked in order):
 /// - `"*"` — matches any path
 /// - `"/a/*/b"` — segment wildcard (`*` matches one segment, e.g. `/repos/*/issues`)
+/// - `"/a/*/b/"` — segment wildcard ending in `/`: also matches `/a/x/b` (same
+///   depth, never deeper; see `segment_wildcard_matches`)
 /// - `"/a/*/b/*:action"` — segment wildcard with in-segment glob (`*:predict` matches `ep123:predict`)
 /// - `"/foo/*/bar/*"` — mixed (segment globs + trailing wildcard matches 1+ segments)
 /// - `"/prefix/*"` — prefix with path boundary (`/v1/*` matches `/v1/foo` but not `/v1beta`)
@@ -487,9 +717,27 @@ fn has_mid_path_wildcard(pattern: &str) -> bool {
 /// - `*` as a full segment matches any segment
 /// - `*:predict` matches `abc:predict` (glob within a segment)
 /// - trailing `*` matches 1+ remaining segments
+/// - a pattern ending in `/` matches with OR without that trailing slash, at
+///   the SAME depth: `/sobjects/*/` matches `/sobjects/Contact/` and
+///   `/sobjects/Contact`, never `/sobjects/Contact/003xx`. The trailing slash
+///   exists to pin depth (a terminal `*` would otherwise take 1+ segments),
+///   and APIs such as Salesforce and Sentry accept both spellings of the same
+///   endpoint. Mirrored in `packages/api/src/lib/path-match.ts`.
 fn segment_wildcard_matches(path: &str, pattern: &str) -> bool {
-    let path_segs: Vec<&str> = path.split('/').collect();
+    let mut path_segs: Vec<&str> = path.split('/').collect();
     let pat_segs: Vec<&str> = pattern.split('/').collect();
+
+    // Slash-optional: a pattern ending in `/` (last segment empty) also
+    // accepts the same path without its trailing slash, by matching as if the
+    // empty last segment were there. The depth check below stays exact, so
+    // this never lets the pattern reach one segment deeper.
+    if pat_segs.len() > 1
+        && pat_segs.last() == Some(&"")
+        && path_segs.last() != Some(&"")
+        && path_segs.len() + 1 == pat_segs.len()
+    {
+        path_segs.push("");
+    }
 
     let trailing_wild = pat_segs.last() == Some(&"*");
     let fixed_pats = if trailing_wild {
@@ -531,7 +779,10 @@ fn segment_matches(segment: &str, pattern: &str) -> bool {
 
 /// Convert a vault credential to injection rules for a given hostname.
 /// Anthropic uses `x-api-key`, everything else defaults to `Authorization: Bearer`.
-pub fn vault_credential_to_rules(hostname: &str, cred: &VaultCredential) -> Vec<InjectionRule> {
+pub fn external_source_credential_to_rules(
+    hostname: &str,
+    cred: &ExternalSourceCredential,
+) -> Vec<InjectionRule> {
     let password = match cred.password.as_deref() {
         Some(p) if !p.is_empty() => p,
         _ => return vec![],
@@ -541,7 +792,7 @@ pub fn vault_credential_to_rules(hostname: &str, cred: &VaultCredential) -> Vec<
         "api.anthropic.com" => vec![
             Injection::SetHeader {
                 name: "x-api-key".to_string(),
-                value: password.to_string(),
+                value: password.to_string().into(),
             },
             Injection::RemoveHeader {
                 name: "authorization".to_string(),
@@ -549,13 +800,18 @@ pub fn vault_credential_to_rules(hostname: &str, cred: &VaultCredential) -> Vec<
         ],
         _ => vec![Injection::SetHeader {
             name: "authorization".to_string(),
-            value: format!("Bearer {password}"),
+            value: format!("Bearer {password}").into(),
         }],
     };
 
     vec![InjectionRule {
         path_pattern: "*".to_string(),
         injections,
+        secret: None,
+        // An external vault's entry has no stored service id to name.
+        service: None,
+        // Nor a setting to allow it over clear text: never sent over http://.
+        allow_plain_http: false,
     }]
 }
 
@@ -563,11 +819,24 @@ pub fn vault_credential_to_rules(hostname: &str, cred: &VaultCredential) -> Vec<
 
 #[cfg(test)]
 mod tests {
+    /// A full regex cache is emptied before the next pattern goes in, so it
+    /// never holds more than its bound, and a pattern still compiles after.
+    #[test]
+    fn the_regex_cache_is_bounded() {
+        let cache = super::RegexCache::new();
+        for pattern in ["^/a$", "^/b$", "(", "^/c$", "^/d$"] {
+            super::compiled_regex_in(&cache, 2, pattern);
+            assert!(cache.len() <= 2, "{} entries", cache.len());
+        }
+        assert!(super::compiled_regex_in(&cache, 2, "^/a$").is_some());
+        assert!(super::compiled_regex_in(&cache, 2, "(").is_none());
+    }
+
     use hyper::Method;
 
     use super::*;
 
-    // ── Agent token extraction ──────────────────────────────────────────
+    // ── Session token extraction ──────────────────────────────────────────
 
     /// Helper: build a minimal request with an optional Proxy-Authorization header.
     fn request_with_proxy_auth(auth: Option<&str>) -> Request<()> {
@@ -586,45 +855,50 @@ mod tests {
         format!("Basic {encoded}")
     }
 
-    #[test]
-    fn extract_token_valid() {
-        // Standard format: x:token (token in password field)
-        let req = request_with_proxy_auth(Some(&encode_basic_auth("aoc_test123")));
-        assert_eq!(extract_agent_token(&req).as_deref(), Some("aoc_test123"));
+    /// The token the credential carries, for the shape tests below.
+    fn token_of<T>(req: &Request<T>) -> Option<String> {
+        extract_proxy_credential(req).map(|c| c.token)
     }
 
     #[test]
-    fn extract_token_legacy_username_format() {
-        // Legacy format: token: (token in username field, empty password)
-        let encoded = base64::engine::general_purpose::STANDARD.encode("aoc_legacy:");
+    fn extract_token_valid() {
+        // Standard format: x:token (token in password field)
+        let req = request_with_proxy_auth(Some(&encode_basic_auth("not-a-onecli-token")));
+        assert_eq!(token_of(&req).as_deref(), Some("not-a-onecli-token"));
+    }
+
+    #[test]
+    fn extract_token_from_the_username_with_an_empty_password() {
+        // The token in the username field, with an empty password.
+        let encoded = base64::engine::general_purpose::STANDARD.encode("not-a-onecli-token:");
         let req = request_with_proxy_auth(Some(&format!("Basic {encoded}")));
-        assert_eq!(extract_agent_token(&req).as_deref(), Some("aoc_legacy"));
+        assert_eq!(token_of(&req).as_deref(), Some("not-a-onecli-token"));
     }
 
     #[test]
     fn extract_token_without_colon() {
         // Some clients might send just the token without ":"
-        let encoded = base64::engine::general_purpose::STANDARD.encode("aoc_nocolon");
+        let encoded = base64::engine::general_purpose::STANDARD.encode("not-a-onecli-token");
         let req = request_with_proxy_auth(Some(&format!("Basic {encoded}")));
-        assert_eq!(extract_agent_token(&req).as_deref(), Some("aoc_nocolon"));
+        assert_eq!(token_of(&req).as_deref(), Some("not-a-onecli-token"));
     }
 
     #[test]
     fn extract_token_missing_header() {
         let req = request_with_proxy_auth(None);
-        assert_eq!(extract_agent_token(&req), None);
+        assert_eq!(extract_proxy_credential(&req), None);
     }
 
     #[test]
     fn extract_token_wrong_scheme() {
         let req = request_with_proxy_auth(Some("Bearer some_token"));
-        assert_eq!(extract_agent_token(&req), None);
+        assert_eq!(extract_proxy_credential(&req), None);
     }
 
     #[test]
     fn extract_token_invalid_base64() {
         let req = request_with_proxy_auth(Some("Basic !!!not-base64!!!"));
-        assert_eq!(extract_agent_token(&req), None);
+        assert_eq!(extract_proxy_credential(&req), None);
     }
 
     #[test]
@@ -632,7 +906,138 @@ mod tests {
         let encoded = base64::engine::general_purpose::STANDARD.encode(":");
         let req = request_with_proxy_auth(Some(&format!("Basic {encoded}")));
         // Empty token (just ":") → returns Some("") which the caller rejects
-        assert_eq!(extract_agent_token(&req).as_deref(), Some(""));
+        assert_eq!(token_of(&req).as_deref(), Some(""));
+    }
+
+    /// The username surfaces only when the pair really had one: the two
+    /// legacy shapes (token as username, bare token) carry no username, so
+    /// a token that happens to equal "open" can never select the lane.
+    #[test]
+    fn credential_surfaces_the_username_only_in_the_user_password_shape() {
+        let standard = request_with_proxy_auth(Some(&encode_basic_auth("not-a-onecli-token")));
+        assert_eq!(
+            extract_proxy_credential(&standard),
+            Some(ProxyCredential {
+                user: Some("x".to_string()),
+                token: "not-a-onecli-token".to_string(),
+            })
+        );
+
+        let legacy = base64::engine::general_purpose::STANDARD.encode("open:");
+        let legacy = request_with_proxy_auth(Some(&format!("Basic {legacy}")));
+        assert_eq!(
+            extract_proxy_credential(&legacy),
+            Some(ProxyCredential {
+                user: None,
+                token: "open".to_string(),
+            })
+        );
+
+        let bare = base64::engine::general_purpose::STANDARD.encode("open");
+        let bare = request_with_proxy_auth(Some(&format!("Basic {bare}")));
+        assert_eq!(
+            extract_proxy_credential(&bare),
+            Some(ProxyCredential {
+                user: None,
+                token: "open".to_string(),
+            })
+        );
+    }
+
+    /// The lane is an exact-match protocol switch: only the literal `open`
+    /// username opens it. Case, whitespace, prefixes and the legacy no-user
+    /// shapes all stay on the MITM lane: a lane change must never be the
+    /// side effect of a typo.
+    #[test]
+    fn lane_opens_only_on_the_exact_open_username() {
+        assert_eq!(ProxyLane::from_user(Some("open")), ProxyLane::Open);
+        for user in [
+            Some("x"),
+            Some("agent"),
+            Some("Open"),
+            Some("OPEN"),
+            Some(" open"),
+            Some("open "),
+            Some("open-browser"),
+            Some(""),
+            None,
+        ] {
+            assert_eq!(ProxyLane::from_user(user), ProxyLane::Mitm, "user {user:?}");
+        }
+
+        let open = base64::engine::general_purpose::STANDARD.encode("open:not-a-onecli-token");
+        let open = request_with_proxy_auth(Some(&format!("Basic {open}")));
+        assert_eq!(
+            extract_proxy_credential(&open).map(|c| c.lane()),
+            Some(ProxyLane::Open)
+        );
+        let x = request_with_proxy_auth(Some(&encode_basic_auth("not-a-onecli-token")));
+        assert_eq!(
+            extract_proxy_credential(&x).map(|c| c.lane()),
+            Some(ProxyLane::Mitm)
+        );
+    }
+
+    /// A `service-<id>` username names one service; every other shape names
+    /// none. The id never comes from the token, and a malformed one is
+    /// ignored rather than trusted.
+    #[test]
+    fn service_id_comes_only_from_a_well_formed_username() {
+        let with_user = |user: Option<&str>| ProxyCredential {
+            user: user.map(str::to_string),
+            token: "not-a-onecli-token".to_string(),
+        };
+        for (user, want) in [
+            (Some("service-conn_9f2c1b"), Some("conn_9f2c1b")),
+            (
+                Some("service-0d2c9a4e-8b1f-4c3a-9e7d-5a6b7c8d9e0f"),
+                Some("0d2c9a4e-8b1f-4c3a-9e7d-5a6b7c8d9e0f"),
+            ),
+            (Some("service-"), None),
+            (Some("service-a.b"), None),
+            (Some("service-a b"), None),
+            (Some("service-a/../b"), None),
+            (Some("Connection-abc"), None),
+            (Some("x"), None),
+            (Some("open"), None),
+            (None, None),
+        ] {
+            assert_eq!(with_user(user).service_id(), want, "user {user:?}");
+        }
+
+        let longest = format!("service-{}", "a".repeat(128));
+        assert_eq!(
+            with_user(Some(&longest)).service_id().map(str::len),
+            Some(128)
+        );
+        let too_long = format!("service-{}", "a".repeat(129));
+        assert_eq!(with_user(Some(&too_long)).service_id(), None);
+    }
+
+    /// Naming a service keeps the session on the MITM lane: the choice is
+    /// only meaningful where the gateway reads the requests.
+    #[test]
+    fn a_connection_username_stays_on_the_mitm_lane() {
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode("service-c1:not-a-onecli-token");
+        let req = request_with_proxy_auth(Some(&format!("Basic {encoded}")));
+        let cred = extract_proxy_credential(&req).expect("credential");
+        assert_eq!(cred.lane(), ProxyLane::Mitm);
+        assert_eq!(cred.service_id(), Some("c1"));
+        assert_eq!(cred.token, "not-a-onecli-token");
+    }
+
+    /// A credential one `?` away from a log line must never print its token.
+    #[test]
+    fn credential_debug_redacts_the_token() {
+        let cred = ProxyCredential {
+            user: Some("open".to_string()),
+            token: "not-a-onecli-token-secret".to_string(),
+        };
+        let shown = format!("{cred:?}");
+        assert!(shown.contains("open"), "{shown}");
+        assert!(shown.contains("<redacted>"), "{shown}");
+        assert!(!shown.contains("not-a-onecli-token-secret"), "{shown}");
     }
 
     // ── path_matches ────────────────────────────────────────────────────
@@ -721,6 +1126,77 @@ mod tests {
             "/repos/myrepo/issues?state=open",
             "/repos/*/issues"
         ));
+    }
+
+    #[test]
+    fn path_matches_shared_parity_corpus() {
+        // The SAME cases the TS port asserts (packages/api/src/lib/
+        // path-match-parity.test.ts). `include_str!` resolves relative to this
+        // file (apps/gateway/crates/inject/src/), so five `..` reach the repo
+        // root. A divergence means the gateway enforces something other than
+        // what the API believes it granted.
+        const CORPUS: &str =
+            include_str!("../../../../../packages/api/src/lib/path-match-cases.json");
+        #[derive(serde::Deserialize)]
+        struct Case {
+            path: String,
+            pattern: String,
+            want: bool,
+        }
+        #[derive(serde::Deserialize)]
+        struct Corpus {
+            cases: Vec<Case>,
+        }
+        let corpus: Corpus = serde_json::from_str(CORPUS).expect("parse path-match corpus");
+        assert!(corpus.cases.len() > 20, "corpus unexpectedly small");
+        for case in corpus.cases {
+            assert_eq!(
+                path_matches(&case.path, &case.pattern),
+                case.want,
+                "{} vs {}",
+                case.path,
+                case.pattern
+            );
+        }
+    }
+
+    #[test]
+    fn path_segment_wildcard_trailing_slash_is_optional_at_the_same_depth() {
+        let create = "/services/data/v*/sobjects/*/";
+        // Both spellings of Salesforce's create URL.
+        assert!(path_matches(
+            "/services/data/v59.0/sobjects/Contact/",
+            create
+        ));
+        assert!(path_matches(
+            "/services/data/v59.0/sobjects/Contact",
+            create
+        ));
+        assert!(path_matches(
+            "/services/data/v59.0/sobjects/Contact?x=1",
+            create
+        ));
+        // Never one segment deeper: a record id stays out of a create permission.
+        assert!(!path_matches(
+            "/services/data/v59.0/sobjects/Contact/003xx",
+            create
+        ));
+        assert!(!path_matches(
+            "/services/data/v59.0/sobjects/Contact/003xx/",
+            create
+        ));
+        assert!(!path_matches("/services/data/v59.0/sobjects", create));
+        // Sentry's slash-terminated endpoints accept the slashless spelling.
+        assert!(path_matches(
+            "/api/0/projects/acme/web/issues",
+            "/api/0/projects/*/*/issues/"
+        ));
+        assert!(!path_matches(
+            "/api/0/projects/acme/issues",
+            "/api/0/projects/*/*/issues/"
+        ));
+        // Patterns without a trailing slash are unchanged.
+        assert!(!path_matches("/repos/r/issues/", "/repos/*/issues"));
     }
 
     #[test]
@@ -946,14 +1422,155 @@ mod tests {
         InjectionRule {
             path_pattern: path_pattern.to_string(),
             injections,
+            secret: None,
+            service: None,
+            allow_plain_http: false,
         }
     }
 
     fn set_header(name: &str, value: &str) -> Injection {
         Injection::SetHeader {
             name: name.to_string(),
-            value: value.to_string(),
+            value: value.to_string().into(),
         }
+    }
+
+    // ── no credential over plain http:// ───────────────────────────────
+
+    fn allowed(mut rule: InjectionRule) -> InjectionRule {
+        rule.allow_plain_http = true;
+        rule
+    }
+
+    #[test]
+    fn cleartext_is_allowed_only_when_every_credential_allows_it() {
+        let off = make_rule("*", vec![set_header("authorization", "t")]);
+        let on = allowed(off.clone());
+        // Nothing to carry: nothing to protect.
+        assert!(cleartext_allowed(&[], &[], false));
+        assert!(cleartext_allowed(std::slice::from_ref(&on), &[true], false));
+        // Any one rule or mint not allowed refuses the whole request.
+        assert!(!cleartext_allowed(std::slice::from_ref(&off), &[], false));
+        assert!(!cleartext_allowed(&[on.clone(), off], &[], false));
+        assert!(!cleartext_allowed(
+            std::slice::from_ref(&on),
+            &[false],
+            false
+        ));
+        assert!(!cleartext_allowed(&[], &[true, false], false));
+        // A skipped credential refuses even when the rest allow it.
+        assert!(!cleartext_allowed(&[], &[], true));
+        assert!(!cleartext_allowed(&[on], &[true], true));
+    }
+
+    #[test]
+    fn a_vault_rule_is_never_allowed_over_cleartext() {
+        let rules = external_source_credential_to_rules(
+            "api.example.com",
+            &ExternalSourceCredential {
+                username: None,
+                password: Some("p".to_string()),
+            },
+        );
+        assert!(!rules.is_empty());
+        assert!(rules.iter().all(|r| !r.allow_plain_http));
+        assert!(!cleartext_allowed(&rules, &[], false));
+    }
+
+    // ── the services a request carried ────────────────────────────────────
+
+    use common::service_ref::ServiceRef;
+
+    fn from_service(pattern: &str, header: &str, service: ServiceRef) -> InjectionRule {
+        InjectionRule {
+            service: Some(service),
+            ..make_rule(pattern, vec![set_header(header, "v")])
+        }
+    }
+
+    #[test]
+    fn two_applied_rules_name_both_services_once_each_in_order() {
+        let rules = vec![
+            from_service("*", "x-a", ServiceRef::secret("s2")),
+            from_service("*", "x-b", ServiceRef::secret("s1")),
+            // A second rule of the first secret: named once.
+            from_service("/v1/*", "x-c", ServiceRef::secret("s2")),
+        ];
+        let mut headers = hyper::HeaderMap::new();
+        let (count, services) =
+            apply_injections_tracked(&mut headers, &mut "/v1/x".to_string(), &rules);
+        assert_eq!(count, 3);
+        assert_eq!(
+            services,
+            vec![ServiceRef::secret("s2"), ServiceRef::secret("s1")]
+        );
+    }
+
+    /// The secrets the policy decides on are the secrets the request carries:
+    /// `secret_ids_on_path` over the resolved rules equals the secret services
+    /// `apply_injections_tracked` applies, after app rules are merged in as
+    /// the forward path materializes them.
+    #[test]
+    fn the_secrets_decided_on_are_the_secrets_applied() {
+        let secret_rules = vec![
+            from_service("*", "x-a", ServiceRef::secret("s1")),
+            from_service("/v1/*", "x-b", ServiceRef::secret("s2")),
+            from_service("/v2/*", "x-c", ServiceRef::secret("s3")),
+        ];
+        let app_rules = vec![from_service("*", "x-d", ServiceRef::app_connection("c1"))];
+        let merged = merge_injection_rules(app_rules, secret_rules.clone());
+        for path in ["/v1/x", "/v2/y", "/other", "/v1/x?q=1"] {
+            let decided = secret_ids_on_path(&secret_rules, path);
+            let (_, services) = apply_injections_tracked(
+                &mut hyper::HeaderMap::new(),
+                &mut path.to_string(),
+                &merged,
+            );
+            let applied: Vec<String> = services
+                .into_iter()
+                .filter(|i| i.kind == common::service_ref::ServiceKind::Secret)
+                .map(|i| i.id)
+                .collect();
+            assert_eq!(decided, applied, "{path}");
+        }
+    }
+
+    #[test]
+    fn an_app_connection_rule_names_its_connection() {
+        let rules = vec![from_service(
+            "*",
+            "authorization",
+            ServiceRef::app_connection("conn_1"),
+        )];
+        let mut headers = hyper::HeaderMap::new();
+        let (_, services) = apply_injections_tracked(&mut headers, &mut "/".to_string(), &rules);
+        assert_eq!(services, vec![ServiceRef::app_connection("conn_1")]);
+    }
+
+    #[test]
+    fn a_rule_that_applied_nothing_names_nothing() {
+        let rules = vec![
+            // Path does not match.
+            from_service("/v2/*", "x-a", ServiceRef::secret("s1")),
+            // Matches, but a replace of an absent header does nothing.
+            InjectionRule {
+                service: Some(ServiceRef::secret("s2")),
+                ..make_rule(
+                    "*",
+                    vec![Injection::ReplaceHeader {
+                        name: "authorization".into(),
+                        value: "v".into(),
+                    }],
+                )
+            },
+            // Applies, but carries no service (an external vault's entry).
+            make_rule("*", vec![set_header("x-b", "v")]),
+        ];
+        let mut headers = hyper::HeaderMap::new();
+        let (count, services) =
+            apply_injections_tracked(&mut headers, &mut "/v1/x".to_string(), &rules);
+        assert_eq!(count, 1);
+        assert!(services.is_empty(), "{services:?}");
     }
 
     // ── merge_injection_rules / secret+app coexistence (#428) ───────────
@@ -984,6 +1601,44 @@ mod tests {
     }
 
     #[test]
+    fn injected_header_names_are_the_headers_a_path_gets() {
+        let rules = vec![
+            make_rule("/api/public/*", vec![set_header("X-API-KEY", "k")]),
+            make_rule(
+                "*",
+                vec![
+                    Injection::ReplaceHeader {
+                        name: "authorization".into(),
+                        value: "Bearer t".into(),
+                    },
+                    Injection::RemoveHeader {
+                        name: "cookie".into(),
+                    },
+                    Injection::SetParam {
+                        name: "key".into(),
+                        value: "p".into(),
+                    },
+                    set_header("x-api-key", "again"),
+                ],
+            ),
+        ];
+        assert_eq!(
+            injected_header_names(&rules, "/api/public/campaign/GetAll?x=1"),
+            vec!["x-api-key", "authorization"]
+        );
+        // The first rule's path does not match: only the catch-all's headers.
+        assert_eq!(
+            injected_header_names(&rules, "/UserConfiguration/GetAllExtended"),
+            vec!["authorization", "x-api-key"]
+        );
+        assert!(injected_header_names(&[], "/").is_empty());
+        // A value injection cannot set leaves the agent's own header there:
+        // never listed as the credential.
+        let bad = vec![make_rule("*", vec![set_header("x-api-key", "bad\nvalue")])];
+        assert!(injected_header_names(&bad, "/").is_empty());
+    }
+
+    #[test]
     fn merged_disjoint_secret_and_app_rules_coexist() {
         // #428: a /youtube/* API-key secret and a /calendar/* OAuth app share
         // www.googleapis.com; each request applies only its own rule.
@@ -991,7 +1646,7 @@ mod tests {
             "/youtube/*",
             vec![Injection::SetParam {
                 name: "key".to_string(),
-                value: "yt-key".to_string(),
+                value: "yt-key".to_string().into(),
             }],
         )];
         let apps = vec![make_rule(
@@ -1142,7 +1797,7 @@ mod tests {
             "*",
             vec![Injection::ReplaceHeader {
                 name: "authorization".to_string(),
-                value: "Bearer real-token".to_string(),
+                value: "Bearer real-token".to_string().into(),
             }],
         )];
 
@@ -1160,7 +1815,7 @@ mod tests {
             "*",
             vec![Injection::ReplaceHeader {
                 name: "authorization".to_string(),
-                value: "Bearer real-token".to_string(),
+                value: "Bearer real-token".to_string().into(),
             }],
         )];
 
@@ -1254,25 +1909,26 @@ mod tests {
         assert_eq!(count, 0);
     }
 
-    // ── vault_credential_to_rules ──────────────────────────────────────
+    // ── external_source_credential_to_rules ──────────────────────────────────────
 
-    fn cred(password: Option<&str>) -> VaultCredential {
-        VaultCredential {
+    fn cred(password: Option<&str>) -> ExternalSourceCredential {
+        ExternalSourceCredential {
             username: None,
             password: password.map(|s| s.to_string()),
         }
     }
 
     #[test]
-    fn vault_cred_anthropic_uses_x_api_key() {
-        let rules = vault_credential_to_rules("api.anthropic.com", &cred(Some("sk-ant-123")));
+    fn external_source_cred_anthropic_uses_x_api_key() {
+        let rules =
+            external_source_credential_to_rules("api.anthropic.com", &cred(Some("sk-ant-123")));
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].injections.len(), 2);
         assert_eq!(
             rules[0].injections[0],
             Injection::SetHeader {
                 name: "x-api-key".to_string(),
-                value: "sk-ant-123".to_string(),
+                value: "sk-ant-123".to_string().into(),
             }
         );
         assert_eq!(
@@ -1284,26 +1940,27 @@ mod tests {
     }
 
     #[test]
-    fn vault_cred_default_uses_bearer() {
-        let rules = vault_credential_to_rules("api.openai.com", &cred(Some("sk-proj-abc")));
+    fn external_source_cred_default_uses_bearer() {
+        let rules =
+            external_source_credential_to_rules("api.openai.com", &cred(Some("sk-proj-abc")));
         assert_eq!(rules.len(), 1);
         assert_eq!(
             rules[0].injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer sk-proj-abc".to_string(),
+                value: "Bearer sk-proj-abc".to_string().into(),
             }
         );
     }
 
     #[test]
-    fn vault_cred_no_password_returns_empty() {
-        assert!(vault_credential_to_rules("api.openai.com", &cred(None)).is_empty());
+    fn external_source_cred_no_password_returns_empty() {
+        assert!(external_source_credential_to_rules("api.openai.com", &cred(None)).is_empty());
     }
 
     #[test]
-    fn vault_cred_empty_password_returns_empty() {
-        assert!(vault_credential_to_rules("api.openai.com", &cred(Some(""))).is_empty());
+    fn external_source_cred_empty_password_returns_empty() {
+        assert!(external_source_credential_to_rules("api.openai.com", &cred(Some(""))).is_empty());
     }
 
     // ── SetParam ───────────────────────────────────────────────────────
@@ -1311,7 +1968,7 @@ mod tests {
     fn set_param(name: &str, value: &str) -> Injection {
         Injection::SetParam {
             name: name.to_string(),
-            value: value.to_string(),
+            value: value.to_string().into(),
         }
     }
 
@@ -1469,7 +2126,7 @@ mod tests {
     fn set_path(template: &str, value: &str) -> Injection {
         Injection::SetPath {
             template: template.to_string(),
-            value: value.to_string(),
+            value: value.to_string().into(),
         }
     }
 
@@ -1579,7 +2236,7 @@ mod tests {
         Injection::ReplacePathRegex {
             pattern: pattern.to_string(),
             replacement: replacement.to_string(),
-            value: value.to_string(),
+            value: value.to_string().into(),
         }
     }
 

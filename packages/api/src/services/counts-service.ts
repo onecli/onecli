@@ -1,5 +1,5 @@
 import { db } from "@onecli/db";
-import { agentIdsWithLiveBackgroundWork } from "./due-work";
+import { liveSessionWhere } from "./agent-session-live";
 
 export const getResourceCounts = async (
   workspaceId: string,
@@ -28,20 +28,22 @@ export const getResourceCounts = async (
       }
     : { workspaceId, status: "connected" };
 
-  const [agents, apps, llms, secrets, backgroundBusy] = await Promise.all([
-    db.agent.count({ where: { workspaceId } }),
-    db.appConnection.count({ where: appWhere }),
-    db.secret.count({ where: secretWhere("non-generic") }),
-    db.secret.count({ where: secretWhere("generic") }),
-    // The workspace-level held-awake signal (step 13), in agent vocabulary.
-    agentIdsWithLiveBackgroundWork(workspaceId),
+  const [sessions, apps, llms, secrets] = await Promise.all([
+    db.agentSession.count({
+      // The organization is in the query itself whenever the caller has
+      // one: a vault id alone is never the fence.
+      where: {
+        vaultId: workspaceId,
+        ...(organizationId ? { organizationId } : {}),
+        ...liveSessionWhere(new Date()),
+      },
+    }),
+    db.appConnection.count({ where: { ...appWhere, deletedAt: null } }),
+    db.secret.count({
+      where: { ...secretWhere("non-generic"), deletedAt: null },
+    }),
+    db.secret.count({ where: { ...secretWhere("generic"), deletedAt: null } }),
   ]);
 
-  return {
-    agents,
-    apps,
-    llms,
-    secrets,
-    agentsWorkingInBackground: backgroundBusy.size,
-  };
+  return { sessions, apps, llms, secrets };
 };

@@ -39,7 +39,7 @@ describe("lifecycle", () => {
     async (cx) => {
       const gw = await cx.startGateway();
 
-      // The image healthchecks (Dockerfile HEALTHCHECK, ECS task def) run
+      // The image healthchecks (Dockerfile HEALTHCHECK, orchestrator probes) run
       // exactly this invocation — the exit code is the contract.
       expect(await healthcheckExit(gw.port)).toBe(0);
 
@@ -69,6 +69,18 @@ describe("lifecycle", () => {
   });
 
   scenario(
+    "refuses to start without SECRET_ENCRYPTION_KEY, naming it",
+    async (cx) => {
+      // This binary has no other way to encrypt stored secrets, so a missing
+      // key must stop the process at startup, not surface on the first
+      // request that reads a secret.
+      await expect(
+        cx.startGateway({ unsetEnv: ["SECRET_ENCRYPTION_KEY"] }),
+      ).rejects.toThrow(/SECRET_ENCRYPTION_KEY is not set/);
+    },
+  );
+
+  scenario(
     "answers a managed OpenAI refresh without reaching the network",
     async (cx) => {
       await cx.seed();
@@ -80,7 +92,7 @@ describe("lifecycle", () => {
       const res = await throughProxy(gw.origin, {
         method: "POST",
         url: "http://auth.openai.com/oauth/token",
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           refresh_token: "onecli-managed",

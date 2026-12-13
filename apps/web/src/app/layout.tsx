@@ -1,28 +1,29 @@
 import type { Metadata, Viewport } from "next";
+import { Suspense } from "react";
 import localFont from "next/font/local";
-import { Source_Serif_4 } from "next/font/google";
+import { Inter } from "next/font/google";
 import { headers } from "next/headers";
 import "@onecli/ui/globals.css";
 import "./globals.css";
 import { AuthProvider } from "@/providers/auth-provider";
-import { IS_CLOUD } from "@/lib/env";
+import { pinnedOrigins } from "@private/browser-auth";
+import { buildCapability } from "@onecli/api/lib/build-capabilities";
 import { apiOrigin, gatewayHttpOrigin } from "@onecli/api/lib/public-origins";
 import { QueryProvider } from "@/providers/query-provider";
 import { ThemeProvider } from "@/providers/theme-provider";
 import { Toaster } from "@onecli/ui/components/sonner";
+import { NavigationProgress } from "@/lib/navigation-progress/navigation-progress";
+import { ScrollbarGutterWidth } from "./_components/scrollbar-gutter-width";
 import { ThemeColorSync } from "./_components/theme-color-sync";
 
-const geistSans = localFont({
-  src: "./fonts/GeistVF.woff",
-  variable: "--font-geist-sans",
+// Inter, as on onecli.sh, for the whole interface.
+const inter = Inter({
+  subsets: ["latin"],
+  variable: "--font-inter",
 });
 const geistMono = localFont({
   src: "./fonts/GeistMonoVF.woff",
   variable: "--font-geist-mono",
-});
-const sourceSerif = Source_Serif_4({
-  subsets: ["latin"],
-  variable: "--font-serif",
 });
 
 // The API/gateway origins are runtime decisions (env-derived), not build-time
@@ -76,8 +77,14 @@ export default async function RootLayout({
   const nonce = (await headers()).get("x-nonce") ?? undefined;
 
   return (
-    <html lang="en" suppressHydrationWarning className="bg-background">
-      {!IS_CLOUD && (
+    <html
+      lang="en"
+      suppressHydrationWarning
+      // The scrollbar's room is always kept, so a page that scrolls and one
+      // that does not sit in the same place.
+      className="bg-background scrollbar-gutter-stable"
+    >
+      {!pinnedOrigins && (
         <head>
           <script
             nonce={nonce}
@@ -88,10 +95,10 @@ export default async function RootLayout({
         </head>
       )}
       <body
-        className={`${geistSans.variable} ${geistMono.variable} ${sourceSerif.variable}`}
+        className={`${inter.variable} ${geistMono.variable} font-sans`}
         suppressHydrationWarning
       >
-        <AuthProvider>
+        <AuthProvider localSignIn={buildCapability("localSignIn")}>
           <QueryProvider>
             <ThemeProvider
               attribute="class"
@@ -101,6 +108,12 @@ export default async function RootLayout({
               nonce={nonce}
             >
               <ThemeColorSync />
+              <ScrollbarGutterWidth />
+              {/* Reads the URL: its own boundary, so it never holds the
+                  page back. */}
+              <Suspense fallback={null}>
+                <NavigationProgress />
+              </Suspense>
               {children}
               <Toaster />
             </ThemeProvider>

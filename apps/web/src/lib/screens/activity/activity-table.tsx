@@ -1,0 +1,235 @@
+"use client";
+
+import { useRef, useState } from "react";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableRow,
+} from "@onecli/ui/components/table";
+import { appById, useApps } from "@/hooks/use-apps";
+import type { Named } from "@/lib/api/v2-usage";
+import type { ActivityRow } from "@/lib/api/v2-activity";
+import { ActivityDetailDialog } from "./activity-detail-dialog";
+import { ActivitySessionLink } from "./activity-session-link";
+import { ActivityTableHeader } from "./activity-table-header";
+import { ActivityTableSkeleton } from "./activity-table-skeleton";
+import {
+  bareHost,
+  providerWords,
+  RESULT_WORDS,
+  requestWords,
+  steppedIn,
+} from "./activity-words";
+import { MethodBadge } from "./method-badge";
+import { OutcomeBadge } from "./outcome-badge";
+import { ProviderName } from "./provider-name";
+import { StatusCode } from "./status-code";
+import { TimeCell } from "./time-cell";
+
+export interface ActivityTableProps {
+  orgId: string;
+  /** The page's rows. `undefined` while the first answer is on its way. */
+  rows: ActivityRow[] | undefined;
+  /** The rows are the last answer's, and a new one is loading. */
+  stale?: boolean;
+  /** False on an agent's own tab, where every row is that agent's. */
+  showSession?: boolean;
+  /** A narrow place: no Provider and no Latency column. */
+  compact?: boolean;
+  /** Given where the rows are of several vaults: each row names its own,
+   *  under its session. */
+  vaults?: Named[];
+  /** True where the log is over every vault (Usage's Activity), even
+   *  when its Vault filter keeps it to one: a request's details name its
+   *  vault. */
+  showVault?: boolean;
+  /** Given where the page opens a session's panel over itself: a
+   *  session's name moves the address in place, to this. */
+  sessionHref?: (sessionId: string) => string;
+  /** How many rows the loading picture draws: as many as the page lists. */
+  loadingRows?: number;
+}
+
+/** The button in each row that opens its details. */
+const DETAILS_BUTTON = "button[aria-haspopup=dialog]";
+
+/** A click anywhere on a row opens its details, except on one of its own
+ *  links or buttons, and except the click that ends a text selection (a
+ *  path being copied). */
+const opensDetails = (event: React.MouseEvent): boolean =>
+  !(event.target instanceof Element && event.target.closest("a,button")) &&
+  (window.getSelection()?.isCollapsed ?? true);
+
+/**
+ * The request log, as the old one read: Time ("2h ago", the exact time on
+ * hover), Session, Method (an outlined mono badge), Endpoint (host, then path
+ * in mono), Provider (the app's icon and name), Status (the HTTP number,
+ * with the outcome when the gateway blocked, held or rate limited the
+ * request) and Latency. A row opens its details: the endpoint is the
+ * button, for the keyboard, and a click anywhere else on the row does the
+ * same. The route answers no header value and no body, and this draws none.
+ */
+export const ActivityTable = ({
+  orgId,
+  rows,
+  stale = false,
+  showSession = true,
+  compact = false,
+  vaults,
+  showVault = false,
+  sessionHref,
+  loadingRows,
+}: ActivityTableProps) => {
+  const apps = useApps();
+  // The request whose details are shown. It stays when they close, so the
+  // dialog fades out with its content.
+  const [details, setDetails] = useState<{
+    row: ActivityRow;
+    open: boolean;
+  } | null>(null);
+  // The row's details button: the keyboard goes back to it on close, even
+  // when a click elsewhere on the row (or Safari's click on a button,
+  // which does not focus it) opened them.
+  const opener = useRef<HTMLElement | null>(null);
+  const openDetails = (row: ActivityRow, from: HTMLElement | null) => {
+    opener.current = from;
+    setDetails({ row, open: true });
+  };
+  const returnFocus = (event: Event) => {
+    if (!opener.current?.isConnected) return;
+    event.preventDefault();
+    opener.current.focus();
+  };
+
+  if (rows === undefined)
+    return (
+      <div aria-busy="true">
+        <ActivityTableSkeleton
+          showSession={showSession}
+          compact={compact}
+          rows={loadingRows}
+        />
+        <span className="sr-only">Loading requests</span>
+      </div>
+    );
+
+  return (
+    <div
+      className="bg-card overflow-hidden rounded-lg border"
+      aria-busy={stale}
+    >
+      <Table>
+        <ActivityTableHeader showSession={showSession} compact={compact} />
+        <TableBody>
+          {rows.map((row) => {
+            const host = bareHost(row.host);
+            return (
+              <TableRow
+                key={row.id}
+                className="cursor-pointer"
+                onClick={(event) => {
+                  if (opensDetails(event))
+                    openDetails(
+                      row,
+                      event.currentTarget.querySelector(DETAILS_BUTTON),
+                    );
+                }}
+              >
+                <TableCell className="whitespace-nowrap">
+                  <TimeCell iso={row.createdAt} />
+                </TableCell>
+                {showSession ? (
+                  <TableCell className="max-w-36 truncate text-sm">
+                    <ActivitySessionLink
+                      orgId={orgId}
+                      row={row}
+                      sessionHref={sessionHref}
+                    />
+                    {vaults ? (
+                      <span className="text-muted-foreground block truncate text-xs">
+                        {vaults.find(({ id }) => id === row.vaultId)?.name ??
+                          ""}
+                      </span>
+                    ) : null}
+                  </TableCell>
+                ) : null}
+                <TableCell>
+                  <MethodBadge method={row.method} />
+                </TableCell>
+                {/* No width of its own (the header gives it the slack), so a
+                    long host or path is cut short here. */}
+                <TableCell className="max-w-0">
+                  <button
+                    type="button"
+                    aria-haspopup="dialog"
+                    aria-label={`Details of ${row.method} ${host}${row.path || "/"}`}
+                    title={`${requestWords(row)} · ${row.status} · ${row.latencyMs}ms`}
+                    className="focus-visible:ring-ring block w-full min-w-0 cursor-pointer rounded-sm text-left outline-none focus-visible:ring-2"
+                    onClick={(event) => openDetails(row, event.currentTarget)}
+                  >
+                    <span
+                      className="block truncate text-base font-medium"
+                      translate="no"
+                    >
+                      {host}
+                    </span>
+                    <span
+                      className="text-muted-foreground block truncate font-mono text-xs"
+                      translate="no"
+                    >
+                      {row.path || "/"}
+                    </span>
+                  </button>
+                </TableCell>
+                {compact ? null : (
+                  <TableCell className="max-w-40">
+                    <ProviderName
+                      provider={providerWords(
+                        row,
+                        appById(apps.data, row.provider),
+                      )}
+                    />
+                  </TableCell>
+                )}
+                <TableCell>
+                  <StatusCode status={row.status} />
+                </TableCell>
+                <TableCell className="whitespace-nowrap">
+                  {steppedIn(row.result) ? (
+                    <OutcomeBadge result={row.result} />
+                  ) : row.result === "allowed" ? (
+                    // Let through: said quietly, so the column never reads
+                    // as empty and the gateway's own steps stand out.
+                    <span className="text-muted-foreground text-sm">
+                      {RESULT_WORDS.allowed}
+                    </span>
+                  ) : null}
+                </TableCell>
+                {compact ? null : (
+                  <TableCell className="text-right">
+                    <span className="text-muted-foreground font-mono text-xs tabular-nums">
+                      {row.latencyMs}ms
+                    </span>
+                  </TableCell>
+                )}
+              </TableRow>
+            );
+          })}
+        </TableBody>
+      </Table>
+      <ActivityDetailDialog
+        orgId={orgId}
+        row={details?.row ?? null}
+        open={details?.open ?? false}
+        onOpenChange={(open) =>
+          setDetails((shown) => (shown ? { ...shown, open } : null))
+        }
+        onCloseAutoFocus={returnFocus}
+        showVault={showVault}
+        showSession={showSession}
+        sessionHref={sessionHref}
+      />
+    </div>
+  );
+};

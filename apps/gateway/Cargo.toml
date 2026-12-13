@@ -1,15 +1,10 @@
 # Workspace root for the gateway: a virtual manifest over a flat crates/
 # directory. The binary is crates/onecli-gateway (the composition root); every
 # other member is a library crate, layered so Cargo itself rejects a cycle.
-# See the "Gateway (Rust)" section of CLOUD-DEVELOPMENT.md for the layer map.
 [workspace]
 resolver = "2"
-# Members are listed explicitly, in two groups, because the split IS the
-# licence boundary and a glob would hide it: `crates/*` cannot express "except
-# the licensed ones", and `exclude` silently wins over an explicit glob (tried;
-# it dropped ee from the workspace).
-#
-# APACHE-2.0 — everything the free product needs.
+# Members are listed explicitly. The private workspace, which the open-source
+# build does not have, is never named here.
 members = [
   "crates/approval",
   "crates/apps",
@@ -19,22 +14,19 @@ members = [
   "crates/context",
   "crates/crypto",
   "crates/db",
+  "crates/dbproxy",
+  "crates/dbproxy-postgres",
+  "crates/external-source",
   "crates/inject",
   "crates/policy",
   "crates/policy-engine",
   "crates/proxy",
+  "crates/secret",
   "crates/server",
   "crates/shutdown",
   "crates/summary",
   "crates/telemetry",
-  "crates/vault",
   "crates/onecli-gateway",
-
-  # ENTERPRISE-LICENSED — see /LICENSE-ENTERPRISE and crates/ee/LICENSE.
-  # The licence is scoped by PATH SEGMENT here, the same shape as
-  # apps/web/src/ee/ and packages/api/src/ee/: anything under `crates/ee/`
-  # is licensed, everything above is not.
-  "crates/ee/ee",
 ]
 
 # Deliberately NO `default-members`: with it, a bare `cargo test` in this
@@ -46,7 +38,8 @@ members = [
 [workspace.dependencies]
 # Single version pin per external dependency; members write
 # `name = { workspace = true }`. Internal crates stay path-declared in
-# the members that use them, so the graph is readable per crate.
+# the members that use them, so the graph is readable per crate. The private
+# gateway workspace repeats the pins it shares with this list.
 anyhow = "1"
 ap-client = "0.9.0"
 ap-noise = "0.9.0"
@@ -55,13 +48,24 @@ ap-proxy-protocol = "0.9.0"
 async-trait = "0.1"
 aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-credential-types = "1"
-aws-sdk-kms = "1"
-aws-sdk-sts = "1"
+# Tests only: makes keys of the kinds rustls' aws-lc-rs provider loads, to
+# check which of them the gateway serves (ca::public). Same crate and
+# backend rustls already builds on.
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
+# Without the `rustls` default feature, which builds the SDK's legacy
+# hyper 0.14 client and its old h2 and rustls copies. Requests already go
+# through the default hyper 1 client.
+aws-sdk-sts = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sigv4 = "1"
 axum = "0.8"
 base64 = "0.22"
+bytes = "1"
 clap = { version = "4", features = ["derive"] }
 dashmap = "6"
+# gzip only (the default pure-Rust miniz_oxide backend): upstream error bodies
+# the gateway classifies (GitHub 403s, Salesforce 401s), which providers
+# compress whenever the client accepts gzip (proxy::body::decoded).
+flate2 = "1"
 form_urlencoded = "1"
 futures-util = "0.3"
 hex = "0.4"
@@ -70,19 +74,37 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 jsonwebtoken = "9"
+# One `setrlimit` call at start (no core dumps of a process that holds
+# decrypted values). Already in the tree through tokio and others.
+libc = "0.2.183"
 percent-encoding = "2"
+# The real PostgreSQL parser (libpg_query, vendored C built by `cc` + bindgen,
+# so the build images carry clang). The database front door classifies every
+# statement with the parser the server itself runs, so a comment, a quoted
+# `;` or an exotic syntax can never be read one way here and another there.
+pg_query = "6.2"
+# Postgres wire framing and SCRAM-SHA-256 for the database front door.
+postgres-protocol = "0.6"
 rcgen = "0.13"
-redis = { version = "1", features = ["tokio-comp", "connection-manager", "tokio-rustls-comp"] }
 regex = "1"
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream"], default-features = false }
 ring = "0.17"
-rustls = { version = "0.23", features = ["ring"] }
+# aws-lc-rs is the provider every TLS lane runs on, and `prefer-post-quantum`
+# puts the hybrid group X25519MLKEM768 first (ca::install_crypto_provider).
+# Both are rustls defaults today. They are named so a default cannot drop them.
+rustls = { version = "0.23", features = ["aws_lc_rs", "prefer-post-quantum"] }
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "postgres"] }
+# TCP keepalive tuning (idle, interval, retries) for long-lived database
+# sessions; already in the tree through tokio and hyper.
+socket2 = "0.6"
+# `tls-rustls-aws-lc-rs`, not `tls-rustls`: sqlx builds its own provider and
+# ignores the process default, and the plain feature is ring, which has no
+# post-quantum key exchange.
+sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres"] }
 tempfile = "3"
-time = { version = "0.3", features = ["parsing"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = "0.26"
 tower = { version = "0.5", features = ["util"] }
@@ -91,6 +113,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4"] }
 webpki-roots = "0.26"
+# Wipes a decrypted value's buffer on drop (crates/secret). Already in the
+# tree through rustls and ring's users, so the version is the one locked.
+zeroize = "1.8.2"
 
 # Profiles are only honored at the workspace root.
 [profile.release]

@@ -1,4 +1,4 @@
-//! The live enforce seam: decide a request against the published `policy_rules_v2`
+//! The live enforce seam: decide a request against the published `policy_rules`
 //! with the first-match engine, producing the `policy::PolicyDecision` the
 //! forward/websocket act-path understands.
 //!
@@ -7,8 +7,12 @@
 //! per-request decision path **never touches the DB** — it only decodes the
 //! already-resolved rows and evaluates.
 //!
-//! An empty rule set (a resolution-time load error, or an org with no published
-//! policy) decides `Allow` — the engine is authoritative, so there is no fallback.
+//! When the gateway cannot decide, it refuses. A resolution-time load error
+//! refuses the CONNECT (it never reaches here), a rule row that fails to parse
+//! is a load error, and a request with no organization, workspace or session id
+//! blocks. An empty rule set means "no rules published" and decides `Allow`:
+//! the vault's service permissions are enforced before these rules, so no rule
+//! never means every service open.
 
 use anyhow::Context;
 use sqlx::PgPool;
@@ -18,14 +22,15 @@ use cache::CacheStore;
 use common::util::strip_port;
 use context::ProxyContext;
 use db::{
-    find_connection_providers, find_published_policy_rules_v2_by_workspace, AvailableApps,
-    ConnectionProviders, PolicyRuleV2Row, PolicyV2Rules, PrincipalSet, SecretHosts,
+    find_connection_providers, find_published_policy_rules_v2_by_workspace, ConnectionProviders,
+    PolicyRuleV2Row, PolicyV2Rules, PrincipalSet, SecretHosts,
 };
 use inject::secret_inject::find_secret_hosts;
 use policy::{check_rate_limit, ConditionBody, MatchedRule, PolicyDecision};
 
 use super::assemble::assemble_v2;
-use super::evaluate::{evaluate_outcome, Outcome};
+use super::evaluate::{always_allow_tool_of, evaluate_outcome, Outcome};
+use super::secret_reads::secret_read;
 use super::types::{Action, NewRule, PolicyRequest, RateWindow, Scope};
 
 /// Whether any loaded v2 rule needs THIS request's body to evaluate - the
@@ -55,7 +60,7 @@ pub fn needs_body_buffer(v2: &PolicyV2Rules, policy_host: &str, path: &str) -> b
     v2.org
         .iter()
         .chain(v2.workspace.iter())
-        .filter(|r| r.source != "equipment")
+        .filter(|r| !r.is_injection_only())
         .any(|r| {
             let has_conditions = r
                 .conditions
@@ -73,8 +78,8 @@ pub fn needs_body_buffer(v2: &PolicyV2Rules, policy_host: &str, path: &str) -> b
                             .is_some_and(|p| common::util::host_matches(host, p))
                 }
                 "app" | "connection" => {
-                    // The provider is direct on `kind=app` targets; a grant
-                    // stack's `kind=connection` target carries only the
+                    // The provider is direct on `kind=app` targets; a
+                    // `kind=connection` target carries only the
                     // connection id - resolve it through the loaded provider map
                     // (the same lookup `assemble_v2` uses). Unresolvable → no
                     // buffer, matching the target's own fail-closed inertness.
@@ -115,18 +120,18 @@ pub fn needs_body_buffer(v2: &PolicyV2Rules, policy_host: &str, path: &str) -> b
 /// resolution time — cached with `ConnectResponse`, off the per-request hot path.
 /// Resolution is all-or-nothing: any failed sub-query PROPAGATES, so the caller
 /// refuses the CONNECT rather than caching a policy-free state (which would both
-/// allow every request and leave a selective agent with no credentials) for the
+/// allow every request and leave a selective session with no credentials) for the
 /// ~60s cache cycle. A partially-resolved policy is never enforced.
 ///
 /// When some loaded rule targets a directory identity (user/group), the
 /// workspace's principal set is resolved here too (one extra query, cached with
 /// the rules) so the engine can match it DB-free per request; the common
-/// agent-only case skips it.
+/// profile-only case skips it.
 pub async fn load_connect_v2(
     pool: &PgPool,
     org_id: &str,
     workspace_id: &str,
-    entitled: bool,
+    profile_id: Option<&str>,
 ) -> anyhow::Result<PolicyV2Rules> {
     let org = find_published_policy_rules_v2_by_org(pool, org_id)
         .await
@@ -134,30 +139,29 @@ pub async fn load_connect_v2(
     let workspace = find_published_policy_rules_v2_by_workspace(pool, workspace_id)
         .await
         .context("policy v2: workspace load failed at resolution")?;
-    // Resolve the agent's principal set ONLY when a loaded rule targets a
-    // non-agent identity — the common agent-only case skips the query, keeping
+    // A row the engine could only read in part is a load error too: the
+    // CONNECT is refused, never enforced on a partly read policy.
+    super::assemble::check_rows(&org)?;
+    super::assemble::check_rows(&workspace)?;
+    // Resolve the workspace's principal set ONLY when a loaded rule targets a
+    // directory identity: the common profile-only case skips the query, keeping
     // connection resolution light.
-    let principals = if has_non_agent_identity(&org, &workspace, entitled) {
-        // The GROUP arm of identity targeting is licensed (#51): entitled
-        // deployments resolve the full licensed principal set (direct users,
-        // members inherited through granted groups, and the groups to match);
-        // unlicensed deployments run the free direct-user twin instead, so
-        // no group SQL executes, group-bound rules never match — including
-        // group-bound BLOCK rules, which therefore stop firing (the decided
-        // posture: no EE behavior survives the flag being off; the console
-        // marks such rules "Not enforced") — and nothing is inherited through
-        // a group. Individual-user targeting stays free.
-        if entitled {
-            ee::principals::find_principal_set(pool, workspace_id, org_id)
-                .await
-                .context("policy v2: principal-set resolution failed at resolution")?
-        } else {
-            let user_ids = find_direct_user_principals(pool, workspace_id, org_id)
-                .await
-                .context("policy v2: principal-set resolution failed at resolution")?;
-            PrincipalSet {
-                user_ids,
-                group_ids: Vec::new(),
+    let identity = context::hooks::identity();
+    let principals = if has_directory_identity(&org, &workspace, identity.resolves_groups()) {
+        // Rules naming a user always resolve the users the workspace names
+        // directly. A build whose identity hook resolves more (groups, and
+        // the users they bring in) answers instead; without one, group-bound
+        // rules never match and nothing is inherited through a group.
+        match identity.principals(pool, workspace_id, org_id).await {
+            Some(set) => set.context("policy v2: principal-set resolution failed at resolution")?,
+            None => {
+                let user_ids = find_direct_user_principals(pool, workspace_id, org_id)
+                    .await
+                    .context("policy v2: principal-set resolution failed at resolution")?;
+                PrincipalSet {
+                    user_ids,
+                    group_ids: Vec::new(),
+                }
             }
         }
     } else {
@@ -185,6 +189,7 @@ pub async fn load_connect_v2(
         org,
         workspace,
         principals,
+        profile_id: profile_id.map(str::to_string),
         secret_hosts,
         connection_providers,
     })
@@ -192,20 +197,20 @@ pub async fn load_connect_v2(
 
 /// Whether any loaded rule carries a directory identity the deployment can
 /// actually match — the signal that the principal set must be resolved.
-/// Agent-only and "any" (empty-identity) rules never need it. Unlicensed,
-/// group identities don't count either (#51 — group principals are never
-/// resolved there), so a rule set whose only directory arm is groups skips
-/// the principal query entirely.
-fn has_non_agent_identity(
+/// Profile and "any" (empty-identity) rules never need it. Group
+/// identities count only when `groups` (the identity hook resolves them), so
+/// without it a rule set whose only directory arm is groups skips the
+/// principal query entirely.
+fn has_directory_identity(
     org: &[PolicyRuleV2Row],
     workspace: &[PolicyRuleV2Row],
-    entitled: bool,
+    groups: bool,
 ) -> bool {
     org.iter().chain(workspace.iter()).any(|r| {
         r.identities
             .0
             .iter()
-            .any(|i| i.user_id.is_some() || (entitled && i.group_id.is_some()))
+            .any(|i| i.user_id.is_some() || (groups && i.group_id.is_some()))
     })
 }
 
@@ -217,7 +222,7 @@ fn has_non_agent_identity(
 fn has_secret_target(org: &[PolicyRuleV2Row], workspace: &[PolicyRuleV2Row]) -> bool {
     org.iter()
         .chain(workspace.iter())
-        .filter(|r| r.source != "equipment")
+        .filter(|r| !r.is_injection_only())
         .any(|r| r.targets.0.iter().any(|t| t.kind == "secret"))
 }
 
@@ -229,29 +234,8 @@ fn has_secret_target(org: &[PolicyRuleV2Row], workspace: &[PolicyRuleV2Row]) -> 
 fn has_connection_target(org: &[PolicyRuleV2Row], workspace: &[PolicyRuleV2Row]) -> bool {
     org.iter()
         .chain(workspace.iter())
-        .filter(|r| r.source != "equipment")
+        .filter(|r| !r.is_injection_only())
         .any(|r| r.targets.0.iter().any(|t| t.kind == "connection"))
-}
-
-/// Resolve which apps a workspace may connect (step 7), cached with the rest of the
-/// connection state so the per-request pre-check is DB-free. "Open" orgs (the
-/// default) and any resolution error fail OPEN (all apps available) — availability
-/// is a provisioning gate (policy still governs use), so over-blocking would
-/// needlessly cut legitimate app traffic (and the LLM/un-managed carve already
-/// spares raw + LLM hosts regardless).
-pub async fn load_available_apps(
-    pool: &PgPool,
-    org_id: &str,
-    workspace_id: &str,
-    entitled: bool,
-) -> AvailableApps {
-    // The availability allowlist (#29) is licensed: unlicensed deployments are
-    // always "open" — the default, unrestricted state — and skip both queries
-    // (the licensed loader in `ee::principals` is never reached).
-    if !entitled {
-        return AvailableApps::default();
-    }
-    ee::principals::load_available_apps(pool, org_id, workspace_id).await
 }
 
 /// Map the winning rule to a `PolicyDecision`, running the rate counter for a
@@ -260,7 +244,6 @@ async fn decision_for_rule(
     rule: &NewRule,
     org_id: &str,
     workspace_id: &str,
-    agent_token: &str,
     cache: &dyn CacheStore,
 ) -> PolicyDecision {
     if rule.action == Action::Block {
@@ -286,7 +269,6 @@ async fn decision_for_rule(
             &rule.name,
             limit,
             window_secs,
-            agent_token,
             cache,
         )
         .await
@@ -302,6 +284,11 @@ async fn decision_for_rule(
 /// (pre-rewrite) rule-match host, stripped here as defense-in-depth. The decision
 /// comes back WITH the matched rule (rule- or default-decided; `None` for a plain
 /// allow) so telemetry can attribute it.
+///
+/// A request that returns a secret ([`secret_read`]) needs approval whenever
+/// the rules would let it through: no rule holds it, so it names none
+/// (an empty `rule_id`, no matched rule). A block still blocks, a rule that
+/// asks keeps its own approval, and a rate limit is never counted for it.
 #[allow(clippy::too_many_arguments)]
 pub async fn evaluate(
     proxy_ctx: &ProxyContext,
@@ -312,40 +299,30 @@ pub async fn evaluate(
     has_injections: bool,
     is_llm_host: bool,
     winning_connection_id: Option<&str>,
+    injected_secret_ids: &[String],
     cache: &dyn CacheStore,
     v2: &PolicyV2Rules,
 ) -> (PolicyDecision, Option<MatchedRule>) {
-    // The full identity is resolved at connect (before this runs). If it's somehow
-    // absent, no policy can be scoped → treat as unmanaged (allow), never a silent
-    // block. An empty rule set (e.g. a resolution-time load error left `v2` empty)
-    // falls through `evaluate_outcome` to `Allow`; the ~60s cache then refreshes.
-    let (Some(org_id), Some(workspace_id), Some(agent_id)) = (
-        proxy_ctx.organization_id.as_deref(),
-        proxy_ctx.workspace_id.as_deref(),
-        proxy_ctx.agent_id.as_deref(),
-    ) else {
-        return (PolicyDecision::Allow, None);
+    // The full identity is resolved at connect (before this runs), so a
+    // missing part should never happen. When it does, no policy can be
+    // scoped, and a request the gateway cannot decide is refused. A load error
+    // never reaches here (it refuses the CONNECT), so an empty `v2` means no
+    // rules are published, which `evaluate_outcome` decides `Allow`.
+    // The session id is required and not used: a rate counter is the
+    // vault's, shared by its sessions.
+    let Some((org_id, workspace_id, _)) = full_identity(proxy_ctx) else {
+        return (PolicyDecision::BlockedByDefaultPolicy, None);
     };
-    let agent_token = proxy_ctx.agent_token.as_str();
-
-    let rules = assemble_v2(
-        &v2.org,
-        &v2.workspace,
-        &v2.secret_hosts,
-        &v2.connection_providers,
-    );
-
-    let request = PolicyRequest {
-        host: strip_port(host).to_string(),
-        path: path.to_string(),
-        method: method.to_string(),
-        agent_id: agent_id.to_string(),
-        user_ids: v2.principals.user_ids.clone(),
-        group_ids: v2.principals.group_ids.clone(),
+    let (rules, request) = policy_input(
+        host,
+        method,
+        path,
         has_injections,
         is_llm_host,
-        winning_connection_id: winning_connection_id.map(str::to_string),
-    };
+        winning_connection_id,
+        injected_secret_ids,
+        v2,
+    );
 
     let matched_of = |rule: &NewRule| MatchedRule {
         logical_id: rule.logical_id.clone(),
@@ -354,10 +331,28 @@ pub async fn evaluate(
             Scope::Organization => "organization".to_string(),
             Scope::Workspace => "workspace".to_string(),
         },
+        // The tool a held request's card can flip to allowed: resolved
+        // here, where the winning rule and the request are both in hand.
+        always_allow_tool: always_allow_tool_of(rule, &request, body),
+    };
+    let returns_secret = secret_read(host, path, has_injections).is_some();
+    let held_for_secret = || {
+        (
+            PolicyDecision::ManualApproval {
+                rule_id: String::new(),
+            },
+            None,
+        )
     };
     match evaluate_outcome(&rules, &request, body) {
+        Outcome::Rule(rule)
+            if returns_secret && rule.action == Action::Allow && !rule.require_approval =>
+        {
+            held_for_secret()
+        }
+        Outcome::Allow if returns_secret => held_for_secret(),
         Outcome::Rule(rule) => (
-            decision_for_rule(rule, org_id, workspace_id, agent_token, cache).await,
+            decision_for_rule(rule, org_id, workspace_id, cache).await,
             Some(matched_of(rule)),
         ),
         Outcome::DenyDefault(default_rule) => (
@@ -366,6 +361,234 @@ pub async fn evaluate(
         ),
         Outcome::Allow => (PolicyDecision::Allow, None),
     }
+}
+
+/// Would the agent's own rules PLAINLY allow this request (no approval, no
+/// rate limit, no block, no deny-default)? For a gateway-internal read made on
+/// the agent's behalf (e.g. resolving a record id to a name for an approval
+/// card): the gateway may only read what the agent could read itself.
+///
+/// Side-effect free: a rate-limited allow is answered `false` WITHOUT touching
+/// its counter (so the probe never spends the agent's budget), and anything but
+/// an unconditional allow is `false` (fail closed), a request that returns a
+/// secret included ([`secret_read`]). Bodyless: the probe is a GET, so a rule
+/// whose conditions need a body resolves by its own polarity.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn would_allow(
+    proxy_ctx: &ProxyContext,
+    host: &str,
+    method: &str,
+    path: &str,
+    has_injections: bool,
+    is_llm_host: bool,
+    winning_connection_id: Option<&str>,
+    injected_secret_ids: &[String],
+    v2: &PolicyV2Rules,
+) -> bool {
+    let Some(_) = full_identity(proxy_ctx) else {
+        return false;
+    };
+    if secret_read(host, path, has_injections).is_some() {
+        return false;
+    }
+    let (rules, request) = policy_input(
+        host,
+        method,
+        path,
+        has_injections,
+        is_llm_host,
+        winning_connection_id,
+        injected_secret_ids,
+        v2,
+    );
+    match evaluate_outcome(&rules, &request, ConditionBody::None) {
+        Outcome::Rule(rule) => {
+            rule.action == Action::Allow && !rule.require_approval && rule.rate_limit.is_none()
+        }
+        Outcome::DenyDefault(_) => false,
+        Outcome::Allow => true,
+    }
+}
+
+/// What the rules would decide for a request, when nothing is counted,
+/// held or sent. See [`preview`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviewDecision {
+    /// The rules let it through.
+    Allow,
+    /// The rules let it through under a rate limit. Whether the limit is
+    /// already used up is not known here: the counter is never read.
+    AllowWithinLimit {
+        rule_name: String,
+        limit: u64,
+        window: &'static str,
+    },
+    /// A block rule refuses it.
+    Blocked { rule_name: String },
+    /// No allow rule matched where one is required.
+    BlockedByDefault,
+    /// A person must approve it. `rule_id` is empty when no rule holds it
+    /// and the request is one that returns a secret ([`secret_read`]).
+    NeedsApproval { rule_id: String },
+}
+
+/// The decision [`evaluate`] would reach, with no side effect: it takes no
+/// cache, so it cannot touch a rate counter, and it is not `async`. For a
+/// question asked on the agent's behalf that must not spend the agent's
+/// budget.
+///
+/// It reads the same rules and builds the same request as [`evaluate`]
+/// (the same two private steps: the policy input, then the first-match
+/// outcome). Two things it cannot know:
+/// - whether a rate limit is used up, so a rate-limited allow is
+///   [`PreviewDecision::AllowWithinLimit`], never a refusal;
+/// - the request's body, so a rule whose conditions need one resolves by
+///   its own polarity, as in [`would_allow`].
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn preview(
+    proxy_ctx: &ProxyContext,
+    host: &str,
+    method: &str,
+    path: &str,
+    has_injections: bool,
+    is_llm_host: bool,
+    winning_connection_id: Option<&str>,
+    injected_secret_ids: &[String],
+    v2: &PolicyV2Rules,
+) -> (PreviewDecision, Option<MatchedRule>) {
+    let Some(_) = full_identity(proxy_ctx) else {
+        return (PreviewDecision::BlockedByDefault, None);
+    };
+    let (rules, request) = policy_input(
+        host,
+        method,
+        path,
+        has_injections,
+        is_llm_host,
+        winning_connection_id,
+        injected_secret_ids,
+        v2,
+    );
+    let matched_of = |rule: &NewRule| MatchedRule {
+        logical_id: rule.logical_id.clone(),
+        name: rule.name.clone(),
+        scope: match rule.scope {
+            Scope::Organization => "organization".to_string(),
+            Scope::Workspace => "workspace".to_string(),
+        },
+        always_allow_tool: always_allow_tool_of(rule, &request, ConditionBody::None),
+    };
+    let returns_secret = secret_read(host, path, has_injections).is_some();
+    let held_for_secret = || {
+        (
+            PreviewDecision::NeedsApproval {
+                rule_id: String::new(),
+            },
+            None,
+        )
+    };
+    match evaluate_outcome(&rules, &request, ConditionBody::None) {
+        Outcome::Rule(rule)
+            if returns_secret && rule.action == Action::Allow && !rule.require_approval =>
+        {
+            held_for_secret()
+        }
+        Outcome::Allow if returns_secret => held_for_secret(),
+        Outcome::Rule(rule) => (preview_of_rule(rule), Some(matched_of(rule))),
+        Outcome::DenyDefault(default_rule) => (
+            PreviewDecision::BlockedByDefault,
+            default_rule.map(matched_of),
+        ),
+        Outcome::Allow => (PreviewDecision::Allow, None),
+    }
+}
+
+/// [`decision_for_rule`] with the rate counter left alone.
+fn preview_of_rule(rule: &NewRule) -> PreviewDecision {
+    if rule.action == Action::Block {
+        return PreviewDecision::Blocked {
+            rule_name: rule.name.clone(),
+        };
+    }
+    if rule.require_approval {
+        return PreviewDecision::NeedsApproval {
+            rule_id: rule.id.clone(),
+        };
+    }
+    if let (Some(limit), Some(window)) = (rule.rate_limit, rule.rate_limit_window) {
+        return PreviewDecision::AllowWithinLimit {
+            rule_name: rule.name.clone(),
+            limit,
+            window: match window {
+                RateWindow::Minute => "minute",
+                RateWindow::Hour => "hour",
+                RateWindow::Day => "day",
+            },
+        };
+    }
+    PreviewDecision::Allow
+}
+
+/// The organization, workspace and session ids a decision is scoped by, or
+/// `None` after one warn line naming each missing part (names only, no ids
+/// or tokens). Shared by [`evaluate`] and [`would_allow`], which both refuse.
+fn full_identity(proxy_ctx: &ProxyContext) -> Option<(&str, &str, &str)> {
+    let org = proxy_ctx.organization_id.as_deref();
+    let workspace = proxy_ctx.workspace_id.as_deref();
+    let session = proxy_ctx.session_id.as_deref();
+    if let (Some(o), Some(w), Some(s)) = (org, workspace, session) {
+        return Some((o, w, s));
+    }
+    let missing: Vec<&str> = [
+        ("organization", org.is_none()),
+        ("workspace", workspace.is_none()),
+        ("session", session.is_none()),
+    ]
+    .into_iter()
+    .filter_map(|(name, absent)| absent.then_some(name))
+    .collect();
+    tracing::warn!(
+        missing = %missing.join(","),
+        "policy: request has no full identity, refusing"
+    );
+    None
+}
+
+/// The rule set and request the first-match engine decides over, shared by
+/// [`evaluate`] and [`would_allow`] so the probe can never judge a different
+/// request than the real decision would.
+#[allow(clippy::too_many_arguments)]
+fn policy_input(
+    host: &str,
+    method: &str,
+    path: &str,
+    has_injections: bool,
+    is_llm_host: bool,
+    winning_connection_id: Option<&str>,
+    injected_secret_ids: &[String],
+    v2: &PolicyV2Rules,
+) -> (Vec<NewRule>, PolicyRequest) {
+    let rules = assemble_v2(
+        &v2.org,
+        &v2.workspace,
+        &v2.secret_hosts,
+        &v2.connection_providers,
+    );
+    let request = PolicyRequest {
+        host: strip_port(host).to_string(),
+        path: path.to_string(),
+        method: method.to_string(),
+        user_ids: v2.principals.user_ids.clone(),
+        group_ids: v2.principals.group_ids.clone(),
+        has_injections,
+        is_llm_host,
+        winning_connection_id: winning_connection_id.map(str::to_string),
+        profile_id: v2.profile_id.clone(),
+        injected_secret_ids: injected_secret_ids.to_vec(),
+    };
+    (rules, request)
 }
 
 #[cfg(test)]
@@ -392,30 +615,23 @@ mod entitlement_tests {
         }
     }
 
-    // #51: which identity mixes require the principal-set query, per
-    // entitlement. Unlicensed, a rule set whose only directory arm is GROUPS
-    // must skip the query entirely (the principals would be cleared anyway);
-    // USER identities keep it — individual-user targeting is free.
+    // Which identity mixes require the principal-set query. Without group
+    // resolution, a rule set whose only directory arm is GROUPS must skip the
+    // query entirely; USER identities keep it.
     #[test]
-    fn principal_query_signal_is_entitlement_aware() {
-        let agent_only = [row(
-            json!([{ "agentId": "a1", "userId": null, "groupId": null }]),
-        )];
-        let user = [row(
-            json!([{ "agentId": null, "userId": "u1", "groupId": null }]),
-        )];
-        let group = [row(
-            json!([{ "agentId": null, "userId": null, "groupId": "g1" }]),
-        )];
+    fn principal_query_signal_follows_group_resolution() {
+        let no_directory = [row(json!([{ "userId": null, "groupId": null }]))];
+        let user = [row(json!([{ "userId": "u1", "groupId": null }]))];
+        let group = [row(json!([{ "userId": null, "groupId": "g1" }]))];
 
-        for entitled in [true, false] {
-            assert!(!has_non_agent_identity(&agent_only, &[], entitled));
-            assert!(has_non_agent_identity(&user, &[], entitled));
-            assert!(has_non_agent_identity(&[], &user, entitled));
+        for groups in [true, false] {
+            assert!(!has_directory_identity(&no_directory, &[], groups));
+            assert!(has_directory_identity(&user, &[], groups));
+            assert!(has_directory_identity(&[], &user, groups));
         }
-        assert!(has_non_agent_identity(&group, &[], true));
-        assert!(!has_non_agent_identity(&group, &[], false));
-        assert!(!has_non_agent_identity(&[], &group, false));
+        assert!(has_directory_identity(&group, &[], true));
+        assert!(!has_directory_identity(&group, &[], false));
+        assert!(!has_directory_identity(&[], &group, false));
     }
 }
 
@@ -433,7 +649,7 @@ mod body_buffer_tests {
             id: "r1".to_string(),
             logical_id: "lr1".to_string(),
             name: "rule".to_string(),
-            source: "grant".to_string(),
+            source: "permission".to_string(),
             priority: 1,
             is_default: false,
             action: "allow".to_string(),
@@ -469,7 +685,7 @@ mod body_buffer_tests {
     }
 
     // The buffer must arm for every rule shape that needs the body: a body
-    // condition, a graphql-discriminated `app` target, and a grant stack's
+    // condition, a graphql-discriminated `app` target, and a permission stack's
     // `connection` target (provider resolved via the loaded map) - and must
     // NOT arm for non-graphql tools, unresolvable connections, or (#999)
     // requests on hosts none of the body-needing rules could match, keeping
@@ -564,7 +780,7 @@ mod body_buffer_tests {
             "/graphql"
         ));
 
-        // A grant stack's `connection` target resolves its provider through
+        // A permission stack's `connection` target resolves its provider through
         // the loaded map (the shape `setConnectionGrant` writes).
         let mut conn = target("connection");
         conn.app_connection_id = Some("conn-1".to_string());
@@ -650,5 +866,545 @@ mod body_buffer_tests {
             "api.anthropic.com",
             "/v1/messages"
         ));
+    }
+}
+
+#[cfg(test)]
+mod would_allow_tests {
+    use super::*;
+    use db::{PolicyIdentityRow, PolicyRuleV2Row, PolicyTargetRow};
+    use sqlx::types::Json;
+
+    const HOST: &str = "acme.my.salesforce.com";
+    const QUERY: &str = "/services/data/v60.0/query?q=SELECT+Id%2C+Name+FROM+Account";
+
+    fn ctx() -> ProxyContext {
+        ProxyContext {
+            workspace_id: Some("w1".into()),
+            organization_id: Some("o1".into()),
+            session_id: Some("s1".into()),
+            session_name: None,
+            session_token: "not-a-onecli-token".into(),
+        }
+    }
+
+    fn network_rule(
+        name: &str,
+        action: &str,
+        require_approval: bool,
+        rate_limit: Option<i32>,
+        is_default: bool,
+    ) -> PolicyRuleV2Row {
+        PolicyRuleV2Row {
+            id: name.into(),
+            logical_id: name.into(),
+            name: name.into(),
+            source: "custom".into(),
+            priority: 1,
+            is_default,
+            action: action.into(),
+            rate_limit,
+            rate_limit_window: rate_limit.map(|_| "minute".to_string()),
+            require_approval,
+            conditions: None,
+            identities: Json(vec![PolicyIdentityRow {
+                user_id: None,
+                group_id: None,
+                profile_id: Some("p1".into()),
+            }]),
+            targets: Json(if is_default {
+                Vec::new()
+            } else {
+                vec![PolicyTargetRow {
+                    kind: "network".into(),
+                    app_provider: None,
+                    app_tools: Vec::new(),
+                    app_connection_scope: None,
+                    app_connection_id: None,
+                    secret_id: None,
+                    secret_scope: None,
+                    host_pattern: Some(HOST.into()),
+                    path_pattern: Some("/services/data/v*/query*".into()),
+                    method: Some("GET".into()),
+                }]
+            }),
+        }
+    }
+
+    fn probe(workspace: Vec<PolicyRuleV2Row>) -> bool {
+        let v2 = PolicyV2Rules {
+            workspace,
+            profile_id: Some("p1".into()),
+            ..Default::default()
+        };
+        would_allow(&ctx(), HOST, "GET", QUERY, true, false, None, &[], &v2)
+    }
+
+    #[test]
+    fn only_a_plain_allow_permits_the_internal_read() {
+        assert!(probe(vec![network_rule(
+            "allow", "allow", false, None, false
+        )]));
+        assert!(!probe(vec![network_rule(
+            "ask", "allow", true, None, false
+        )]));
+        assert!(!probe(vec![network_rule(
+            "rate",
+            "allow",
+            false,
+            Some(5),
+            false
+        )]));
+        assert!(!probe(vec![network_rule(
+            "block", "block", false, None, false
+        )]));
+        assert!(!probe(vec![network_rule(
+            "deny", "block", false, None, true
+        )]));
+    }
+
+    #[test]
+    fn a_context_without_identity_never_reads() {
+        let mut c = ctx();
+        c.session_id = None;
+        let v2 = PolicyV2Rules {
+            workspace: vec![network_rule("allow", "allow", false, None, false)],
+            ..Default::default()
+        };
+        assert!(!would_allow(
+            &c,
+            HOST,
+            "GET",
+            QUERY,
+            true,
+            false,
+            None,
+            &[],
+            &v2
+        ));
+    }
+}
+
+#[cfg(test)]
+mod secret_read_floor_tests {
+    use super::*;
+    use db::{PolicyIdentityRow, PolicyRuleV2Row, PolicyTargetRow};
+    use sqlx::types::Json;
+
+    const GH: &str = "api.github.com";
+    const ALERTS: &str = "/repos/acme/web/secret-scanning/alerts?state=open";
+
+    fn ctx() -> ProxyContext {
+        ProxyContext {
+            workspace_id: Some("w1".into()),
+            organization_id: Some("o1".into()),
+            session_id: Some("s1".into()),
+            session_name: None,
+            session_token: "not-a-onecli-token".into(),
+        }
+    }
+
+    /// One rule for the session on every GitHub API path.
+    fn rule(action: &str, require_approval: bool, rate_limit: Option<i32>) -> PolicyRuleV2Row {
+        PolicyRuleV2Row {
+            id: "r1".into(),
+            logical_id: "lr1".into(),
+            name: "github".into(),
+            source: "custom".into(),
+            priority: 1,
+            is_default: false,
+            action: action.into(),
+            rate_limit,
+            rate_limit_window: rate_limit.map(|_| "minute".to_string()),
+            require_approval,
+            conditions: None,
+            identities: Json(vec![PolicyIdentityRow {
+                user_id: None,
+                group_id: None,
+                profile_id: Some("p1".into()),
+            }]),
+            targets: Json(vec![PolicyTargetRow {
+                kind: "network".into(),
+                app_provider: None,
+                app_tools: Vec::new(),
+                app_connection_scope: None,
+                app_connection_id: None,
+                secret_id: None,
+                secret_scope: None,
+                host_pattern: Some(GH.into()),
+                path_pattern: Some("/*".into()),
+                method: None,
+            }]),
+        }
+    }
+
+    fn rules(rows: Vec<PolicyRuleV2Row>) -> PolicyV2Rules {
+        PolicyV2Rules {
+            workspace: rows,
+            profile_id: Some("p1".into()),
+            ..Default::default()
+        }
+    }
+
+    /// The live decision on a GET of `path`, credentialed or not.
+    async fn decide(
+        rows: Vec<PolicyRuleV2Row>,
+        path: &str,
+        has_injections: bool,
+        cache: &dyn CacheStore,
+    ) -> (PolicyDecision, Option<MatchedRule>) {
+        let v2 = rules(rows);
+        let none = ConditionBody::None;
+        evaluate(
+            &ctx(),
+            GH,
+            "GET",
+            path,
+            none,
+            has_injections,
+            false,
+            None,
+            &[],
+            cache,
+            &v2,
+        )
+        .await
+    }
+
+    /// Held by the gateway itself: an approval no rule names.
+    fn held_by_floor(decision: &(PolicyDecision, Option<MatchedRule>)) -> bool {
+        matches!(&decision.0, PolicyDecision::ManualApproval { rule_id } if rule_id.is_empty())
+            && decision.1.is_none()
+    }
+
+    #[tokio::test]
+    async fn a_plain_allow_or_no_rule_at_all_still_asks() {
+        let cache = cache::in_memory();
+        let allow = || vec![rule("allow", false, None)];
+        assert!(held_by_floor(&decide(allow(), ALERTS, true, &*cache).await));
+        assert!(held_by_floor(
+            &decide(Vec::new(), ALERTS, true, &*cache).await
+        ));
+        // The same rule decides every other GitHub read alone.
+        let (decision, _) = decide(allow(), "/repos/acme/web", true, &*cache).await;
+        assert!(matches!(decision, PolicyDecision::Allow));
+    }
+
+    #[tokio::test]
+    async fn a_block_still_blocks_and_an_asking_rule_keeps_its_approval() {
+        let cache = cache::in_memory();
+        let (decision, _) = decide(vec![rule("block", false, None)], ALERTS, true, &*cache).await;
+        assert!(matches!(decision, PolicyDecision::Blocked { .. }));
+
+        let deny_default = PolicyRuleV2Row {
+            is_default: true,
+            targets: Json(Vec::new()),
+            ..rule("block", false, None)
+        };
+        let (decision, _) = decide(vec![deny_default], ALERTS, true, &*cache).await;
+        assert!(matches!(decision, PolicyDecision::BlockedByDefaultPolicy));
+
+        let (decision, matched) =
+            decide(vec![rule("allow", true, None)], ALERTS, true, &*cache).await;
+        assert!(matches!(decision, PolicyDecision::ManualApproval { rule_id } if rule_id == "r1"));
+        assert_eq!(matched.map(|m| m.logical_id).as_deref(), Some("lr1"));
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_allow_asks_without_spending_its_budget() {
+        let cache = cache::in_memory();
+        let limited = || vec![rule("allow", false, Some(1))];
+        for _ in 0..3 {
+            assert!(held_by_floor(
+                &decide(limited(), ALERTS, true, &*cache).await
+            ));
+        }
+        // The one request the limit allows is still unspent.
+        let (first, _) = decide(limited(), "/repos/acme/web", true, &*cache).await;
+        assert!(matches!(first, PolicyDecision::Allow));
+        let (second, _) = decide(limited(), "/repos/acme/web", true, &*cache).await;
+        assert!(matches!(second, PolicyDecision::RateLimited { .. }));
+    }
+
+    #[tokio::test]
+    async fn an_uncredentialed_request_is_decided_by_the_rules_alone() {
+        let cache = cache::in_memory();
+        let (decision, _) = decide(vec![rule("allow", false, None)], ALERTS, false, &*cache).await;
+        assert!(matches!(decision, PolicyDecision::Allow));
+    }
+
+    #[test]
+    fn the_gateway_never_reads_one_on_the_agents_behalf() {
+        let v2 = rules(vec![rule("allow", false, None)]);
+        let may_get = |path| would_allow(&ctx(), GH, "GET", path, true, false, None, &[], &v2);
+        assert!(!may_get(ALERTS));
+        assert!(may_get("/repos/acme/web"));
+    }
+
+    /// `ctx()` with one identity part removed, for each part.
+    fn without_each_part() -> Vec<(&'static str, ProxyContext)> {
+        let mut no_org = ctx();
+        no_org.organization_id = None;
+        let mut no_workspace = ctx();
+        no_workspace.workspace_id = None;
+        let mut no_session = ctx();
+        no_session.session_id = None;
+        vec![
+            ("organization", no_org),
+            ("workspace", no_workspace),
+            ("session", no_session),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_missing_identity_part_blocks_even_with_no_rules() {
+        let cache = cache::in_memory();
+        // No rules at all: the full identity decides Allow, the control.
+        let empty = rules(Vec::new());
+        let full = evaluate(
+            &ctx(),
+            GH,
+            "GET",
+            "/repos/acme/web",
+            ConditionBody::None,
+            false,
+            false,
+            None,
+            &[],
+            &*cache,
+            &empty,
+        )
+        .await;
+        assert!(matches!(full.0, PolicyDecision::Allow));
+        for (part, proxy_ctx) in without_each_part() {
+            for v2 in [rules(Vec::new()), rules(vec![rule("allow", false, None)])] {
+                let (decision, matched) = evaluate(
+                    &proxy_ctx,
+                    GH,
+                    "GET",
+                    "/repos/acme/web",
+                    ConditionBody::None,
+                    false,
+                    false,
+                    None,
+                    &[],
+                    &*cache,
+                    &v2,
+                )
+                .await;
+                assert!(
+                    matches!(decision, PolicyDecision::BlockedByDefaultPolicy),
+                    "missing {part} must block, got {decision:?}"
+                );
+                assert!(matched.is_none(), "missing {part} names no rule");
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_identity_part_is_never_a_plain_allow() {
+        let v2 = rules(vec![rule("allow", false, None)]);
+        assert!(would_allow(
+            &ctx(),
+            GH,
+            "GET",
+            "/repos/acme/web",
+            false,
+            false,
+            None,
+            &[],
+            &v2
+        ));
+        for (part, proxy_ctx) in without_each_part() {
+            assert!(
+                !would_allow(
+                    &proxy_ctx,
+                    GH,
+                    "GET",
+                    "/repos/acme/web",
+                    false,
+                    false,
+                    None,
+                    &[],
+                    &v2
+                ),
+                "missing {part} must not allow"
+            );
+        }
+    }
+
+    fn previewed(
+        rows: Vec<PolicyRuleV2Row>,
+        path: &str,
+        has_injections: bool,
+    ) -> (PreviewDecision, Option<MatchedRule>) {
+        preview(
+            &ctx(),
+            GH,
+            "GET",
+            path,
+            has_injections,
+            false,
+            None,
+            &[],
+            &rules(rows),
+        )
+    }
+
+    /// The real decision in the preview's words. A rate limit that is not
+    /// used up reads as a plain allow on the real side.
+    fn in_preview_words(decision: PolicyDecision) -> PreviewDecision {
+        match decision {
+            PolicyDecision::Allow => PreviewDecision::Allow,
+            PolicyDecision::Blocked { rule_name } => PreviewDecision::Blocked { rule_name },
+            PolicyDecision::BlockedByDefaultPolicy => PreviewDecision::BlockedByDefault,
+            PolicyDecision::ManualApproval { rule_id } => {
+                PreviewDecision::NeedsApproval { rule_id }
+            }
+            PolicyDecision::RateLimited {
+                rule_name,
+                limit,
+                window,
+                ..
+            } => PreviewDecision::AllowWithinLimit {
+                rule_name,
+                limit,
+                window,
+            },
+        }
+    }
+
+    /// For every kind of decision that has no rate limit in it, the preview
+    /// and the real decision are the same, and name the same rule.
+    #[tokio::test]
+    async fn a_preview_decides_as_the_real_decision_does() {
+        let deny_default = || PolicyRuleV2Row {
+            is_default: true,
+            targets: Json(Vec::new()),
+            ..rule("block", false, None)
+        };
+        let cases: Vec<(&str, Vec<PolicyRuleV2Row>, &str, bool)> = vec![
+            ("no rule", Vec::new(), "/repos/acme/web", true),
+            (
+                "allow",
+                vec![rule("allow", false, None)],
+                "/repos/acme/web",
+                true,
+            ),
+            (
+                "block",
+                vec![rule("block", false, None)],
+                "/repos/acme/web",
+                true,
+            ),
+            (
+                "deny default",
+                vec![deny_default()],
+                "/repos/acme/web",
+                true,
+            ),
+            (
+                "asks",
+                vec![rule("allow", true, None)],
+                "/repos/acme/web",
+                true,
+            ),
+            (
+                "secret read, allow",
+                vec![rule("allow", false, None)],
+                ALERTS,
+                true,
+            ),
+            ("secret read, no rule", Vec::new(), ALERTS, true),
+            (
+                "secret read, block",
+                vec![rule("block", false, None)],
+                ALERTS,
+                true,
+            ),
+            (
+                "secret read, asks",
+                vec![rule("allow", true, None)],
+                ALERTS,
+                true,
+            ),
+            (
+                "secret read, limited",
+                vec![rule("allow", false, Some(1))],
+                ALERTS,
+                true,
+            ),
+            (
+                "secret read, no credential",
+                vec![rule("allow", false, None)],
+                ALERTS,
+                false,
+            ),
+        ];
+        let mut kinds = std::collections::HashSet::new();
+        for (name, rows, path, has_injections) in cases {
+            let cache = cache::in_memory();
+            let (real, real_rule) = decide(rows.clone(), path, has_injections, &*cache).await;
+            let (seen, seen_rule) = previewed(rows, path, has_injections);
+            let real = in_preview_words(real);
+            assert_eq!(seen, real, "{name}");
+            assert_eq!(
+                seen_rule.map(|m| m.logical_id),
+                real_rule.map(|m| m.logical_id),
+                "{name}: the rule named"
+            );
+            kinds.insert(std::mem::discriminant(&seen));
+        }
+        // Allow, blocked, blocked by default and needs approval were all reached.
+        assert_eq!(kinds.len(), 4);
+    }
+
+    /// A rate-limited allow previews as an allow that names its limit, and
+    /// previewing never spends it: after many previews the one request the
+    /// limit allows is still there, and the next one is still refused.
+    #[tokio::test]
+    async fn a_preview_never_counts_against_a_rate_limit() {
+        let cache = cache::in_memory();
+        let limited = || vec![rule("allow", false, Some(1))];
+        for _ in 0..25 {
+            let (seen, matched) = previewed(limited(), "/repos/acme/web", true);
+            assert_eq!(
+                seen,
+                PreviewDecision::AllowWithinLimit {
+                    rule_name: "github".into(),
+                    limit: 1,
+                    window: "minute",
+                }
+            );
+            assert_eq!(matched.map(|m| m.logical_id).as_deref(), Some("lr1"));
+        }
+        let (first, _) = decide(limited(), "/repos/acme/web", true, &*cache).await;
+        assert!(matches!(first, PolicyDecision::Allow));
+        let (second, _) = decide(limited(), "/repos/acme/web", true, &*cache).await;
+        assert!(matches!(second, PolicyDecision::RateLimited { .. }));
+        // And a preview after the limit is used up says the same as before:
+        // it does not read the counter either.
+        let (after, _) = previewed(limited(), "/repos/acme/web", true);
+        assert!(matches!(after, PreviewDecision::AllowWithinLimit { .. }));
+    }
+
+    #[test]
+    fn a_preview_with_a_missing_identity_part_is_never_an_allow() {
+        let v2 = rules(vec![rule("allow", false, None)]);
+        for (part, proxy_ctx) in without_each_part() {
+            let (seen, matched) = preview(
+                &proxy_ctx,
+                GH,
+                "GET",
+                "/repos/acme/web",
+                false,
+                false,
+                None,
+                &[],
+                &v2,
+            );
+            assert_eq!(seen, PreviewDecision::BlockedByDefault, "missing {part}");
+            assert!(matched.is_none());
+        }
     }
 }

@@ -1,7 +1,11 @@
+import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { getApp } from "@onecli/api/apps/registry";
-import { checkAppConfigExists } from "@/lib/actions/app-config";
+import { describeScopes } from "@onecli/api/apps/missing-permissions";
+import { checkAppConfigExists } from "@/lib/server/app-config";
 import { ConnectFlow } from "../_components/connect-flow";
+import { ConnectLayout } from "../_components/connect-layout";
+import { ConnectUpdated } from "../_components/connect-updated";
 
 interface Props {
   params: Promise<{ provider: string }>;
@@ -12,11 +16,27 @@ interface Props {
     /** The freshly-created connection (the callback's success redirect) —
      * distinct from `connectionId`, which means "re-authenticate". */
     connected?: string;
-    agent_name?: string;
-    workspaceId?: string;
+    /** The vault the connect is for. */
+    vaultId?: string;
     orgId?: string;
+    /** The organization whose settings hold this app's OAuth app, for a
+     * full-page connect (an agent's link). Only ever a link target: it does
+     * not make the connection an organization's. */
+    settingsOrg?: string;
+    /** Space-joined scopes the user didn't grant (the OAuth callback's
+     * success redirect, beside the `connectionId` a retry re-authenticates).
+     * Resolved to the app's own permission names, so only scopes the app
+     * requests and describes are ever shown. */
+    missing?: string;
   }>;
 }
+
+export const generateMetadata = async ({
+  params,
+}: Pick<Props, "params">): Promise<Metadata> => {
+  const app = getApp((await params).provider);
+  return { title: app ? `Connect ${app.name}` : "Connect an app" };
+};
 
 export default async function ConnectPage({ params, searchParams }: Props) {
   const { provider } = await params;
@@ -25,13 +45,32 @@ export default async function ConnectPage({ params, searchParams }: Props) {
     message,
     connectionId,
     connected,
-    agent_name,
-    workspaceId,
+    vaultId,
     orgId,
+    settingsOrg,
+    missing,
   } = await searchParams;
 
   const app = getApp(provider);
   if (!app) notFound();
+
+  if (status === "updated") {
+    return (
+      <ConnectLayout
+        appName={app.name}
+        appIcon={app.icon}
+        appDarkIcon={app.darkIcon}
+        variant="success"
+      >
+        <ConnectUpdated appName={app.name} />
+      </ConnectLayout>
+    );
+  }
+
+  const missingScopes = new Set((missing ?? "").split(" "));
+  const missingPermissions = describeScopes(provider, (scope) =>
+    missingScopes.has(scope),
+  );
 
   // Check if platform defaults are available (server-only env var check)
   let hasEnvDefaults = false;
@@ -65,7 +104,10 @@ export default async function ConnectPage({ params, searchParams }: Props) {
         icon: app.icon,
         darkIcon: app.darkIcon,
         connectionType: app.connectionMethod.type,
+        database: app.database,
         labelHint: app.labelHint,
+        connectNote: app.connectNote,
+        setupGuideUrl: app.setupGuideUrl,
         fields:
           app.connectionMethod.type === "api_key" ||
           app.connectionMethod.type === "credentials_import"
@@ -76,15 +118,20 @@ export default async function ConnectPage({ params, searchParams }: Props) {
             ? app.connectionMethod.fileImport
             : undefined,
         apiKeyFields,
+        accessLevels:
+          app.connectionMethod.type === "oauth"
+            ? app.connectionMethod.accessLevels
+            : undefined,
       }}
       hasDefaults={hasEnvDefaults || hasAppConfig}
       status={status === "success" || status === "error" ? status : undefined}
       errorMessage={message}
       connectionId={connectionId}
       connectedId={connected}
-      agentName={agent_name}
-      workspaceId={workspaceId}
+      vaultId={vaultId}
       orgId={orgId}
+      settingsOrgId={settingsOrg ?? orgId}
+      missingPermissions={missingPermissions}
     />
   );
 }

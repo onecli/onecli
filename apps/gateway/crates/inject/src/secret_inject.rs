@@ -38,13 +38,13 @@ pub fn build_injections(
             if is_oauth {
                 vec![Injection::ReplaceHeader {
                     name: "authorization".to_string(),
-                    value: format!("Bearer {decrypted_value}"),
+                    value: format!("Bearer {decrypted_value}").into(),
                 }]
             } else {
                 vec![
                     Injection::SetHeader {
                         name: "x-api-key".to_string(),
-                        value: decrypted_value.to_string(),
+                        value: decrypted_value.to_string().into(),
                     },
                     Injection::RemoveHeader {
                         name: "authorization".to_string(),
@@ -77,19 +77,19 @@ pub fn build_injections(
                 }
                 let mut injections = vec![Injection::SetHeader {
                     name: "authorization".to_string(),
-                    value: format!("Bearer {access_token}"),
+                    value: format!("Bearer {access_token}").into(),
                 }];
                 if !account_id.is_empty() {
                     injections.push(Injection::SetHeader {
                         name: "chatgpt-account-id".to_string(),
-                        value: account_id.to_string(),
+                        value: account_id.to_string().into(),
                     });
                 }
                 injections
             } else {
                 vec![Injection::SetHeader {
                     name: "authorization".to_string(),
-                    value: format!("Bearer {decrypted_value}"),
+                    value: format!("Bearer {decrypted_value}").into(),
                 }]
             }
         }
@@ -121,7 +121,7 @@ pub fn build_injections(
 
                 vec![Injection::SetHeader {
                     name: header_name.to_string(),
-                    value,
+                    value: value.into(),
                 }]
             } else if let Some(param_name) = param_name {
                 let param_format = config
@@ -135,7 +135,7 @@ pub fn build_injections(
 
                 vec![Injection::SetParam {
                     name: param_name.to_string(),
-                    value,
+                    value: value.into(),
                 }]
             } else if let Some(path_template) = config
                 .and_then(|c| c.get("pathTemplate"))
@@ -143,7 +143,7 @@ pub fn build_injections(
             {
                 vec![Injection::SetPath {
                     template: path_template.to_string(),
-                    value: decrypted_value.to_string(),
+                    value: decrypted_value.to_string().into(),
                 }]
             } else if let (Some(path_regex), Some(path_replacement)) = (
                 config
@@ -156,7 +156,7 @@ pub fn build_injections(
                 vec![Injection::ReplacePathRegex {
                     pattern: path_regex.to_string(),
                     replacement: path_replacement.to_string(),
-                    value: decrypted_value.to_string(),
+                    value: decrypted_value.to_string().into(),
                 }]
             } else {
                 vec![]
@@ -170,7 +170,7 @@ pub fn build_injections(
 /// The host-match patterns a secret of `secret_type` injects its credential on,
 /// given its stored `host_pattern` and `metadata`. Single source of truth shared
 /// by the connect-time injection filter (`secret_injects_on_host`) AND policy
-/// enforcement (`db::find_secret_hosts` → v2 `Target::Secret`), so injection
+/// enforcement ([`find_secret_hosts`] → v2 `Target::Secret`), so injection
 /// coverage ⊆ enforcement coverage BY CONSTRUCTION — the secret analog of the
 /// provider-registry host fix. Every secret covers its own stored `host_pattern`;
 /// only an OAuth-mode `openai` secret (`metadata.authMode == "oauth"`) adds the
@@ -242,7 +242,7 @@ const OPENAI_AUTH_HOST: &str = "auth.openai.com";
 /// Whether a secret's credential is injected on `hostname` — the metadata-aware
 /// pattern match minus the `auth.openai.com` carve-out. The connect-time
 /// injection filter (`connect::resolve_secret_injections`) and the availability
-/// probe (`connect::has_available_credentials`) both go through here, so "would
+/// probe (`connect::out_of_session_secret`) both go through here, so "would
 /// inject" and "counts as an available credential" can never disagree.
 #[must_use]
 pub fn secret_injects_on_host(
@@ -260,6 +260,87 @@ pub fn secret_injects_on_host(
         .any(|p| common::util::host_matches(hostname, p))
 }
 
+/// Whether a secret `type` is one of the LLM provider types whose credential
+/// shape the gateway knows (`build_injections` derives the headers from the
+/// type alone). The one list every "is this an LLM key" check reads, so the
+/// per-provider collapse below and any other caller agree on which types count.
+#[must_use]
+pub fn is_llm_provider_type(secret_type: &str) -> bool {
+    matches!(secret_type, "anthropic" | "openai")
+}
+
+/// The secrets that may actually be INJECTED: at most one per LLM provider
+/// type, preferring a workspace-scoped credential over an organization-scoped
+/// one. Non-LLM secrets pass through untouched.
+///
+/// Two credentials of the same provider reach one session whenever the org and
+/// the workspace each hold one: `connect::resolve_secret_injections` fetches
+/// both pools and concatenates them, org first. The intended contract is that
+/// the workspace one wins, and while both credentials write the same header
+/// it holds incidentally: the workspace rule runs later and overwrites.
+///
+/// Anthropic breaks that assumption. An API key emits `SetHeader(x-api-key)`
+/// plus `RemoveHeader(authorization)`; an OAuth token emits
+/// `ReplaceHeader(authorization)`, which only fires when the header is
+/// already present. With an org API key and a workspace OAuth token, the org
+/// rule runs first, sets `x-api-key` and removes `authorization`, and the
+/// workspace rule then finds nothing to replace: the ORG credential goes
+/// upstream under a workspace agent's request. Selecting one credential up
+/// front makes the precedence real for every provider instead of
+/// special-casing header shapes.
+///
+/// Within one scope, two secrets of the same LLM type resolve to the lower
+/// `id`. The pool queries have no `ORDER BY`, so keeping "the first in pool
+/// order" left the choice to Postgres row order, and a caller set up for one
+/// key's auth mode could meet the other's rule. An Anthropic API-key request
+/// then met an OAuth rule that had no `authorization` header to replace, and
+/// went upstream with no credential at all. The tie is broken on the id, so
+/// the choice is the same every time.
+///
+/// The chosen credential is the only one for its provider: if its value
+/// cannot be resolved, nothing is injected for that provider. The
+/// lower-precedence one is deliberately not a fallback, since that would be
+/// the same cross-scope substitution this prevents.
+///
+/// Several generic secrets on one host are a legitimate configuration
+/// (different headers, different params) and are never collapsed.
+#[must_use]
+pub fn one_credential_per_llm_provider(secrets: &[db::SecretRow]) -> Vec<&db::SecretRow> {
+    let mut kept: Vec<&db::SecretRow> = Vec::with_capacity(secrets.len());
+    for secret in secrets {
+        if !is_llm_provider_type(&secret.type_) {
+            kept.push(secret);
+            continue;
+        }
+        match kept.iter().position(|k| k.type_ == secret.type_) {
+            None => kept.push(secret),
+            Some(index) => {
+                // `llm_rank` is total, so the pick never depends on which pool
+                // was concatenated first or on row order. `scope` is compared
+                // as a string to match how the rest of the gateway reads the
+                // column (`assemble.rs`, `enforce.rs`).
+                let replaces_incumbent = llm_rank(secret) < llm_rank(kept[index]);
+                if replaces_incumbent {
+                    kept[index] = secret;
+                }
+                debug!(
+                    secret_type = %secret.type_,
+                    chosen_scope = %kept[index].scope,
+                    "several credentials of one LLM provider reachable for this host; injecting one"
+                );
+            }
+        }
+    }
+    kept
+}
+
+/// Precedence key for two credentials of one LLM provider: workspace before
+/// organization, then the lower id, the same order as the API's
+/// `SCOPE_PRECEDENCE`. Lower sorts first and wins.
+fn llm_rank(secret: &db::SecretRow) -> (bool, &str) {
+    (secret.scope == "organization", secret.id.as_str())
+}
+
 /// If the OpenAI OAuth access_token is expired, refresh it and persist the
 /// updated credentials. Returns `Some(updated_json)` on successful refresh,
 /// or `None` to fall through with the original (possibly expired) value.
@@ -267,6 +348,7 @@ pub async fn refresh_openai_oauth_if_expired(
     crypto: &CryptoService,
     pool: &sqlx::PgPool,
     decrypted_json: &str,
+    org_id: &str,
     secret_id: &str,
 ) -> Option<String> {
     let mut auth: serde_json::Value = serde_json::from_str(decrypted_json).ok()?;
@@ -294,7 +376,8 @@ pub async fn refresh_openai_oauth_if_expired(
 
             let updated_json = serde_json::to_string(&auth).ok()?;
 
-            if let Ok(encrypted) = crypto.encrypt(&updated_json).await {
+            let owner = crypto::owners::SECRET_VALUE.owner(org_id, secret_id);
+            if let Ok(encrypted) = crypto.encrypt(&updated_json, &owner).await {
                 if let Err(e) = db::update_secret_value(pool, secret_id, &encrypted).await {
                     warn!(error = ?e, "failed to persist refreshed openai oauth token");
                 }
@@ -321,7 +404,7 @@ const OPENAI_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 /// A constant rather than configuration: it identifies OpenAI's own first-party
 /// CLI, is hardcoded in the open-source Codex client, and the vaulted
 /// `auth.json` has no `client_id` field to read it from. That is unlike the
-/// OAuth providers in `apps.rs`, which take a `client_id_env` because an
+/// OAuth providers in the `apps` crate, which take a `client_id_env` because an
 /// operator supplies their own app there.
 const OPENAI_CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 
@@ -339,7 +422,9 @@ fn refresh_token_form(refresh_token: &str) -> [(&'static str, &str); 3] {
 async fn refresh_openai_oauth_token(
     refresh_token: &str,
 ) -> anyhow::Result<(String, Option<String>)> {
-    let resp = reqwest::Client::new()
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let resp = CLIENT
+        .get_or_init(reqwest::Client::new)
         .post(OPENAI_TOKEN_URL)
         .timeout(std::time::Duration::from_secs(10))
         .form(&refresh_token_form(refresh_token))
@@ -385,7 +470,7 @@ struct SecretHostRow {
 }
 
 /// Resolve the host patterns of the acting org+workspace custom secrets so the
-/// block/allow engine can let a `secret` target permit/deny its host (step 8).
+/// block/allow engine can let a `secret` target permit/deny its host.
 /// ORG+WORKSPACE-FENCED on every arm — a workspace secret via `workspace_id = $2` (a
 /// workspace id is unique and belongs to one org, mirroring `find_secrets_by_workspace`),
 /// an org secret via `organization_id = $1 AND scope = 'organization'` — so a
@@ -400,8 +485,9 @@ pub async fn find_secret_hosts(
     let rows: Vec<SecretHostRow> = sqlx::query_as::<_, SecretHostRow>(
         r#"
         SELECT id, host_pattern, scope, type, metadata FROM secrets
-        WHERE workspace_id = $2
-           OR (organization_id = $1 AND scope = 'organization')
+        WHERE (vault_id = $2
+           OR (organization_id = $1 AND scope = 'organization'))
+          AND deleted_at IS NULL
         "#,
     )
     .bind(organization_id)
@@ -464,6 +550,121 @@ mod tests {
         assert_eq!(OPENAI_TOKEN_URL, "https://auth.openai.com/oauth/token");
     }
 
+    // ── one_credential_per_llm_provider ────────────────────────────────
+
+    fn secret_row(id: &str, type_: &str, scope: &str) -> db::SecretRow {
+        db::SecretRow {
+            id: id.to_string(),
+            name: id.to_string(),
+            scope: scope.to_string(),
+            type_: type_.to_string(),
+            value_source: "inline".to_string(),
+            encrypted_value: Some("enc".to_string()),
+            op_ref: None,
+            host_pattern: "api.anthropic.com".to_string(),
+            path_pattern: None,
+            injection_config: None,
+            metadata: None,
+            ..Default::default()
+        }
+    }
+
+    // The regression guard for a production bug: an org API key and a workspace
+    // OAuth token both reached one session. The org rule ran first, set
+    // `x-api-key` and removed `authorization`, and the workspace OAuth rule
+    // (a ReplaceHeader) then had nothing to replace, so the ORG credential went
+    // upstream and "workspace wins" silently became "org wins".
+    #[test]
+    fn two_anthropic_credentials_collapse_to_the_workspace_one() {
+        let secrets = vec![
+            secret_row("org-key", "anthropic", "organization"),
+            secret_row("ws-key", "anthropic", "workspace"),
+        ];
+        let kept = one_credential_per_llm_provider(&secrets);
+
+        assert_eq!(
+            kept.len(),
+            1,
+            "one credential per provider reaches the wire"
+        );
+        assert_eq!(kept[0].id, "ws-key", "workspace beats organization");
+    }
+
+    // Order must not decide the winner: the pools are concatenated org-first
+    // today, but the precedence is a property of the scopes, not of the
+    // concatenation, so the same inputs resolve the same way either way round.
+    #[test]
+    fn workspace_wins_regardless_of_pool_order() {
+        let secrets = vec![
+            secret_row("ws-key", "anthropic", "workspace"),
+            secret_row("org-key", "anthropic", "organization"),
+        ];
+        let kept = one_credential_per_llm_provider(&secrets);
+
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, "ws-key");
+    }
+
+    // Two Anthropic keys in ONE workspace: the lower id wins whatever the pool
+    // order (see `one_credential_per_llm_provider` for why the tie matters).
+    #[test]
+    fn same_scope_tie_resolves_to_the_lower_id_in_any_order() {
+        for secrets in [
+            vec![
+                secret_row("b-oauth", "anthropic", "workspace"),
+                secret_row("a-api-key", "anthropic", "workspace"),
+            ],
+            vec![
+                secret_row("a-api-key", "anthropic", "workspace"),
+                secret_row("b-oauth", "anthropic", "workspace"),
+            ],
+        ] {
+            let kept = one_credential_per_llm_provider(&secrets);
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].id, "a-api-key");
+        }
+    }
+
+    // Scope still outranks the id: an org key with a lower id never beats a
+    // workspace key.
+    #[test]
+    fn scope_outranks_the_id_tie_break() {
+        let secrets = vec![
+            secret_row("z-ws", "anthropic", "workspace"),
+            secret_row("a-org", "anthropic", "organization"),
+        ];
+        let kept = one_credential_per_llm_provider(&secrets);
+        assert_eq!(kept[0].id, "z-ws");
+    }
+
+    #[test]
+    fn each_llm_provider_keeps_its_own_credential() {
+        let secrets = vec![
+            secret_row("anthropic-ws", "anthropic", "workspace"),
+            secret_row("openai-ws", "openai", "workspace"),
+        ];
+        let kept = one_credential_per_llm_provider(&secrets);
+
+        assert_eq!(
+            kept.len(),
+            2,
+            "collapsing is per provider, not across providers"
+        );
+    }
+
+    // Several generic secrets on one host are a legitimate setup (different
+    // headers, different params), so the collapse must not touch them.
+    #[test]
+    fn generic_secrets_are_never_collapsed() {
+        let secrets = vec![
+            secret_row("generic-1", "generic", "workspace"),
+            secret_row("generic-2", "generic", "organization"),
+        ];
+        let kept = one_credential_per_llm_provider(&secrets);
+
+        assert_eq!(kept.len(), 2);
+    }
+
     // ── build_injections: anthropic ────────────────────────────────────
 
     #[test]
@@ -474,7 +675,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "x-api-key".to_string(),
-                value: "sk-ant-api03-test".to_string(),
+                value: "sk-ant-api03-test".to_string().into(),
             }
         );
         assert_eq!(
@@ -493,7 +694,7 @@ mod tests {
             injections[0],
             Injection::ReplaceHeader {
                 name: "authorization".to_string(),
-                value: "Bearer sk-ant-oat-test-token".to_string(),
+                value: "Bearer sk-ant-oat-test-token".to_string().into(),
             }
         );
     }
@@ -508,7 +709,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer sk-proj-abc123".to_string(),
+                value: "Bearer sk-proj-abc123".to_string().into(),
             }
         );
     }
@@ -525,14 +726,14 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer eyJhbGciOiJ".to_string(),
+                value: "Bearer eyJhbGciOiJ".to_string().into(),
             }
         );
         assert_eq!(
             injections[1],
             Injection::SetHeader {
                 name: "chatgpt-account-id".to_string(),
-                value: "acc_123".to_string(),
+                value: "acc_123".to_string().into(),
             }
         );
     }
@@ -559,7 +760,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: "Bearer my-secret".to_string(),
+                value: "Bearer my-secret".to_string().into(),
             }
         );
     }
@@ -575,7 +776,7 @@ mod tests {
             injections[0],
             Injection::SetHeader {
                 name: "x-custom-key".to_string(),
-                value: "raw-value".to_string(),
+                value: "raw-value".to_string().into(),
             }
         );
     }
@@ -604,7 +805,7 @@ mod tests {
             injections[0],
             Injection::SetParam {
                 name: "api_key".to_string(),
-                value: "my-secret".to_string(),
+                value: "my-secret".to_string().into(),
             }
         );
     }
@@ -618,7 +819,7 @@ mod tests {
             injections[0],
             Injection::SetParam {
                 name: "token".to_string(),
-                value: "Bearer-my-secret".to_string(),
+                value: "Bearer-my-secret".to_string().into(),
             }
         );
     }
@@ -645,7 +846,7 @@ mod tests {
             injections[0],
             Injection::SetPath {
                 template: "/bot{value}".to_string(),
-                value: "123:ABC".to_string(),
+                value: "123:ABC".to_string().into(),
             }
         );
     }
@@ -663,7 +864,7 @@ mod tests {
             Injection::ReplacePathRegex {
                 pattern: "^/bot[^/]+(/.*)?$".to_string(),
                 replacement: "/bot{value}$1".to_string(),
-                value: "123:ABC".to_string(),
+                value: "123:ABC".to_string().into(),
             }
         );
     }

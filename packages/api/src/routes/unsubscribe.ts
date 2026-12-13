@@ -1,13 +1,14 @@
 import { Hono } from "hono";
 import { db } from "@onecli/db";
+import { escapeHtml } from "../lib/escape-html";
 import { logger } from "../lib/logger";
 import { cancelScheduledEmails } from "../services/email-service";
 import { verifyUnsubscribeToken } from "../services/unsubscribe-token";
 
 /**
  * One-click unsubscribe (RFC 8058) — SHARED, not EE: any deployment that
- * sets RESEND_API_KEY sends invitation/password-reset email whose headers
- * and footers link here, self-hosts included.
+ * sets RESEND_API_KEY sends email (password reset, and whatever else the
+ * build sends) whose headers and footers link here, self-hosts included.
  *
  * Token-only by design: the email is accepted exclusively from the signed
  * unsubscribe token minted by the sender. A bare `?email=` parameter is
@@ -78,15 +79,6 @@ const resolveEmail = (request: Request): string | null => {
   if (!token) return null;
   return verifyUnsubscribeToken(token);
 };
-
-/** The email and the echoed URL land in HTML — escape both. */
-const escapeHtml = (value: string) =>
-  value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
 
 const markUnsubscribed = async (email: string) => {
   const exists = await db.resendBadEmail.findFirst({

@@ -1,8 +1,7 @@
 # Cuts OneCLI releases with release-please on every push to main: it maintains
 # the rolling release PR, and merging that PR creates the vX.Y.Z tag that
 # triggers publish.yml. The repository guard makes this workflow a no-op
-# anywhere but onecli/onecli (forks and mirrored copies included). Never
-# delete this file — synced copies propagate a deletion.
+# anywhere but onecli/onecli (forks included). Never delete this file.
 name: Release
 
 on:
@@ -21,7 +20,7 @@ jobs:
     steps:
       - name: release-please
         id: release
-        uses: googleapis/release-please-action@v4
+        uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
         with:
           release-type: node
           token: ${{ secrets.ONECLI_OSS_RELEASE }}
