@@ -77,6 +77,7 @@
 export const AMBIENT_HAZARD_VARS: readonly string[] = [
   // Secrets
   "BETTER_AUTH_SECRET",
+  "BETTER_AUTH_SECRETS",
   "AUTH_SECRET",
   "UNSUBSCRIBE_TOKEN_SECRET",
   "SECRET_ENCRYPTION_KEY",

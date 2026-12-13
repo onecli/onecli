@@ -6,7 +6,6 @@ import type { ApiHooks } from "@onecli/api/hooks";
 // sign-in is the only one.
 export { onpremSessionProvider as sessionProvider } from "@onecli/api/lib/onprem-session-provider";
 export { onpremSessionHooks as sessionHooks } from "@onecli/api/lib/onprem-session-hooks";
-export { onpremSessionFreshness as sessionFreshness } from "@onecli/api/lib/onprem-session-freshness";
 
 export const apiHooks: ApiHooks = {};
 

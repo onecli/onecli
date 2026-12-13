@@ -25,11 +25,10 @@ const api = vi.hoisted(() => ({
     vi.fn<
       (id: string, options: { revokeAuthKeys: boolean }) => Promise<void>
     >(),
-  confirm: vi.fn<(password: string) => Promise<void>>(),
 }));
 vi.mock("@/lib/api/v2-keys", () => api);
 
-const { useApiKeys, useConfirmItsYou, useCreateApiKey, useRevokeApiKey } =
+const { useApiKeys, useCreateApiKey, useRevokeApiKey } =
   await import("./use-keys");
 const { V2ApiError } = await import("@/lib/api/v2-client");
 const { toast } = await import("sonner");
@@ -47,7 +46,6 @@ const key = (n: number): Key => ({
 
 // Built from parts: a scanner reads the shape, not the word "planted".
 const PLANTED = ["oc", "key", "planted0123", "planted0123456789"].join("_");
-const PASSWORD = "planted-password-0123456789";
 const REVOKE = { id: "k1", revokeAuthKeys: true };
 const NEW: NewKey = {
   name: "Key 1",
@@ -311,35 +309,5 @@ describe("useRevokeApiKey, and a session list on screen", () => {
     });
     expect(client.getQueryState(sessionsKey)?.isInvalidated).toBe(true);
     expect(readSessions).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe("useConfirmItsYou", () => {
-  it("sends the password and marks nothing stale", async () => {
-    api.confirm.mockResolvedValue(undefined);
-    const { client, wrapper } = setup();
-    client.setQueryData(k().apiKeys.list(), { seeded: 1 });
-    const { result } = renderHook(() => useConfirmItsYou(), { wrapper });
-    await act(async () => {
-      await result.current.mutateAsync(PASSWORD);
-    });
-    expect(api.confirm.mock.calls).toEqual([[PASSWORD]]);
-    expect(client.getQueryState(k().apiKeys.list())?.isInvalidated).toBe(false);
-  });
-
-  // The password is the mutation's variable. Once its screen is gone, the
-  // client must not still hold it.
-  it("keeps the password nowhere once its screen is gone", async () => {
-    api.confirm.mockResolvedValue(undefined);
-    const { client, wrapper } = setup();
-    const { result, unmount } = renderHook(() => useConfirmItsYou(), {
-      wrapper,
-    });
-    await act(async () => {
-      await result.current.mutateAsync(PASSWORD);
-    });
-    unmount();
-    await waitFor(() => expect(client.getMutationCache().getAll()).toEqual([]));
-    expect(held(client)).not.toContain(PASSWORD);
   });
 });

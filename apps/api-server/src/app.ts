@@ -20,7 +20,6 @@ import {
 import {
   apiHooks,
   mountApps,
-  sessionFreshness,
   sessionHooks,
   sessionProvider,
 } from "@private/server";
@@ -45,7 +44,6 @@ export const createServerApp = (): Hono => {
   const apiApp = createApiApp(sessionProvider, {
     selfUrl: apiOrigin(),
     sessionHooks,
-    sessionFreshness,
     version: process.env.APP_VERSION || undefined,
     hooks: apiHooks,
   });

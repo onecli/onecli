@@ -160,14 +160,6 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
         },
       },
       {
-        sessionFreshness: {
-          // A second ago, never this instant: the check takes its own
-          // "now" before it asks, so an answer made after it reads as a
-          // time in the future and the key is refused (seen once in a
-          // few thousand calls).
-          lastConfirmedAt: async () => new Date(Date.now() - 1_000),
-          confirm: async () => "unsupported",
-        },
         hooks: {
           accessCheck: {
             roleOf: async (userId, organizationId) =>

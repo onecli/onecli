@@ -1,6 +1,5 @@
 import { apiGet, refusalMessage } from "@/lib/api/client";
 import { inOrganization } from "@/lib/api/in-organization";
-import { v2Post } from "@/lib/api/v2-client";
 import { apiFetch } from "@/lib/api-fetch";
 
 export interface CliConnectOrg {
@@ -28,30 +27,10 @@ export const getCliConnectOptions = (code?: string) =>
       : "/v1/auth/cli/options",
   );
 
-/** A refusal the confirm screen acts on: confirm it's you, then retry. */
-export class ReauthenticationRequiredError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "ReauthenticationRequiredError";
-  }
-}
-
-const refusalCode = (body: unknown): string | null => {
-  if (typeof body !== "object" || body === null || !("error" in body)) {
-    return null;
-  }
-  const error = body.error;
-  if (typeof error !== "object" || error === null) return null;
-  return "code" in error && typeof error.code === "string" ? error.code : null;
-};
-
 /** The refusal of a raw `apiFetch` call, as an Error a person can read. */
 const refusalError = async (res: Response, fallback: string) => {
   const body: unknown = await res.json().catch(() => null);
-  const message = refusalMessage(body) ?? fallback;
-  return refusalCode(body) === "reauthentication_required"
-    ? new ReauthenticationRequiredError(message)
-    : new Error(message);
+  return new Error(refusalMessage(body) ?? fallback);
 };
 
 /**
@@ -112,18 +91,3 @@ export const confirmCliSession = async (
   const body: unknown = await res.json().catch(() => null);
   return { firstRunVaultId: firstRunVaultOf(body) };
 };
-
-/**
- * "Confirm it's you": checks the person's password again, so for 10
- * minutes this session may make a key. A `/v2` call, so a refusal is a
- * `V2ApiError`: read it with `confirmProblem`.
- */
-export const confirmIdentity = async (
-  organizationId: string,
-  password: string,
-): Promise<void> =>
-  v2Post<void>(
-    "/session/confirmation",
-    { password },
-    { headers: organizationHeader(organizationId) },
-  );

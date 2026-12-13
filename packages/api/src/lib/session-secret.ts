@@ -24,3 +24,24 @@ const isSet = (name: string): boolean => Boolean(process.env[name]?.trim());
  */
 export const isMissingSessionSecret = (): boolean =>
   !SESSION_SECRET_VARS.some(isSet);
+
+/**
+ * Refuse a `BETTER_AUTH_SECRETS` list. better-auth reads it on its own (a
+ * versioned list, for rotating the secret) and signs with its first entry
+ * over the secret it is given. The gateway checks every session cookie
+ * with BETTER_AUTH_SECRET alone, so a list would sign each cookie with a key
+ * the gateway does not know, and no sign-in would work. A value of only
+ * spaces is refused too: the library acts on any value but an empty one,
+ * and so does this check. The message names the variables and never the
+ * value.
+ */
+export const assertOneSessionSecret = (): void => {
+  if (!process.env.BETTER_AUTH_SECRETS) return;
+  throw new Error(
+    "BETTER_AUTH_SECRETS is set, but OneCLI signs sessions with " +
+      "BETTER_AUTH_SECRET alone, the value the gateway checks them with. " +
+      "Unset BETTER_AUTH_SECRETS and keep the secret in BETTER_AUTH_SECRET. " +
+      "To change the secret, change BETTER_AUTH_SECRET on the API and the " +
+      "gateway together: everyone signs in again.",
+  );
+};

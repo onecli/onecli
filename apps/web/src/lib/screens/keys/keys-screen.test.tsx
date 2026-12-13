@@ -25,7 +25,6 @@ const api = vi.hoisted(() => ({
     vi.fn<
       (id: string, options: { revokeAuthKeys: boolean }) => Promise<void>
     >(),
-  confirm: vi.fn<(password: string) => Promise<void>>(),
 }));
 vi.mock("@/lib/api/v2-keys", () => api);
 
@@ -35,8 +34,6 @@ const { toast } = await import("sonner");
 
 // Built from parts: a scanner reads the shape, not the word "planted".
 const PLANTED = ["oc", "key", "planted0123", "planted0123456789"].join("_");
-const PASSWORD = "planted-password-0123456789";
-const DRAFT_KEY = "onecli:new-api-key-draft";
 
 const key = (n: number, over: Partial<Key> = {}): Key => ({
   id: `k${n}`,
@@ -64,9 +61,7 @@ const refusal = (status: number, issue?: string) =>
     requestId: "req-7",
   });
 
-const signInAgain = vi.fn<() => void>();
-
-const show = (canCheckPassword = true) => {
+const show = () => {
   // The hook's own rule stays: one more try after a server error, with no
   // wait between the two in a test.
   const client = new QueryClient({
@@ -74,11 +69,7 @@ const show = (canCheckPassword = true) => {
   });
   const view = render(
     <QueryClientProvider client={client}>
-      <KeysScreen
-        orgId="o1"
-        canCheckPassword={canCheckPassword}
-        onSignInAgain={signInAgain}
-      />
+      <KeysScreen />
     </QueryClientProvider>,
   );
   return { client, ...view };
@@ -142,7 +133,6 @@ afterEach(() => {
   for (const fn of Object.values(api)) fn.mockReset();
   network.mockReset();
   vi.unstubAllGlobals();
-  signInAgain.mockReset();
   vi.mocked(toast.success).mockClear();
   window.sessionStorage.clear();
 });
@@ -407,158 +397,20 @@ describe("the API keys screen: making a key", () => {
   });
 });
 
-describe("the API keys screen: confirm it's you", () => {
-  it("asks for the password, then makes the key with the values typed before", async () => {
+describe("the API keys screen: no new sign-in", () => {
+  it("makes the key on the first Create key, with no step to confirm it's you", async () => {
     api.list.mockResolvedValue(page([]));
-    api.create
-      .mockRejectedValueOnce(refusal(403, "reauthentication_required"))
-      .mockResolvedValue({ ...key(1), key: PLANTED });
-    api.confirm.mockResolvedValue(undefined);
+    api.create.mockResolvedValue({ ...key(1), key: PLANTED });
     show();
     await openNewKey();
     await typeName("CI deploy script");
-    await userEvent.click(screen.getByRole("checkbox", { name: "Approve" }));
     await createKey();
-    expect(
-      await screen.findByRole("heading", { name: "Confirm it's you" }),
-    ).toBeVisible();
-    await userEvent.type(screen.getByLabelText("Your password"), PASSWORD);
-    await userEvent.click(screen.getByRole("button", { name: "Confirm" }));
     expect(await screen.findByLabelText("Your new API key")).toHaveValue(
       PLANTED,
     );
-    expect(api.confirm.mock.calls).toEqual([[PASSWORD]]);
-    expect(api.create).toHaveBeenCalledTimes(2);
-    expect(api.create.mock.calls[1]).toEqual([
-      {
-        name: "CI deploy script",
-        permissions: ["manage", "approve"],
-        expiresInDays: 90,
-      },
-    ]);
-  });
-
-  it("Back returns to the fields with their values", async () => {
-    api.list.mockResolvedValue(page([]));
-    api.create.mockRejectedValue(refusal(403, "reauthentication_required"));
-    show();
-    await openNewKey();
-    await typeName("CI deploy script");
-    await createKey();
-    await screen.findByRole("heading", { name: "Confirm it's you" });
-    await userEvent.click(screen.getByRole("button", { name: "Back" }));
-    expect(screen.getByLabelText("Name")).toHaveValue("CI deploy script");
-  });
-
-  it("a wrong password: said under the field, the field emptied, no key made", async () => {
-    api.list.mockResolvedValue(page([]));
-    api.create.mockRejectedValue(refusal(403, "reauthentication_required"));
-    api.confirm.mockRejectedValue(refusal(403, "wrong_password"));
-    const { client } = show();
-    await openNewKey();
-    await typeName("n");
-    await createKey();
-    await userEvent.type(
-      await screen.findByLabelText("Your password"),
-      PASSWORD,
-    );
-    await userEvent.click(screen.getByRole("button", { name: "Confirm" }));
-    expect(
-      await screen.findByText("That password is not right."),
-    ).toBeInTheDocument();
-    expect(screen.getByLabelText("Your password")).toHaveValue("");
     expect(api.create).toHaveBeenCalledTimes(1);
-    expect(document.body.innerHTML).not.toContain(PASSWORD);
-    // The password is the failed call's variable until the next try, and
-    // must be gone once the dialog is.
-    await userEvent.click(screen.getByRole("button", { name: "Back" }));
-    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    await waitFor(() => expect(held(client)).not.toContain(PASSWORD));
-  });
-
-  it("an account with no password on a server that checks one: Sign in again keeps the draft and signs out", async () => {
-    api.list.mockResolvedValue(page([]));
-    api.create.mockRejectedValue(refusal(403, "reauthentication_required"));
-    api.confirm.mockRejectedValue(refusal(403, "reauthentication_required"));
-    show();
-    await openNewKey();
-    await typeName("n");
-    await createKey();
-    await userEvent.type(await screen.findByLabelText("Your password"), "x");
-    await userEvent.click(screen.getByRole("button", { name: "Confirm" }));
-    await userEvent.click(
-      await screen.findByRole("button", { name: "Sign in again" }),
-    );
-    expect(screen.queryByLabelText("Your password")).toBeNull();
-    expect(signInAgain).toHaveBeenCalledTimes(1);
-    expect(
-      JSON.parse(window.sessionStorage.getItem(DRAFT_KEY) ?? "null"),
-    ).toMatchObject({ orgId: "o1", name: "n" });
-  });
-
-  it("a sign-in with no password to check: no field, Sign in again keeps the draft and signs out", async () => {
-    api.list.mockResolvedValue(page([]));
-    api.create.mockRejectedValue(refusal(403, "reauthentication_required"));
-    show(false);
-    await openNewKey();
-    await typeName("CI deploy script");
-    await userEvent.click(screen.getByRole("checkbox", { name: "Approve" }));
-    await createKey();
-    await screen.findByRole("heading", { name: "Confirm it's you" });
-    expect(screen.queryByLabelText("Your password")).toBeNull();
-    expect(window.sessionStorage.getItem(DRAFT_KEY)).toBeNull();
-    await userEvent.click(
-      screen.getByRole("button", { name: "Sign in again" }),
-    );
-    expect(signInAgain).toHaveBeenCalledTimes(1);
-    expect(api.confirm).not.toHaveBeenCalled();
-    expect(
-      JSON.parse(window.sessionStorage.getItem(DRAFT_KEY) ?? "null"),
-    ).toEqual({
-      orgId: "o1",
-      name: "CI deploy script",
-      permissions: ["manage", "approve"],
-      expiry: "90",
-    });
-  });
-
-  it("back from signing in: the dialog opens by itself with the values kept, once", async () => {
-    window.sessionStorage.setItem(
-      DRAFT_KEY,
-      JSON.stringify({
-        orgId: "o1",
-        name: "CI deploy script",
-        permissions: ["manage", "approve"],
-        expiry: "365",
-      }),
-    );
-    api.list.mockResolvedValue(page([]));
-    show(false);
-    const dialog = within(await screen.findByRole("dialog"));
-    expect(dialog.getByLabelText("Name")).toHaveValue("CI deploy script");
-    expect(dialog.getByRole("checkbox", { name: "Approve" })).toBeChecked();
-    expect(dialog.getByRole("combobox", { name: "Expires" })).toHaveTextContent(
-      "One year",
-    );
-    expect(window.sessionStorage.getItem(DRAFT_KEY)).toBeNull();
-  });
-
-  it("a draft kept in another organization does not open here", async () => {
-    window.sessionStorage.setItem(
-      DRAFT_KEY,
-      JSON.stringify({
-        orgId: "o2",
-        name: "Other org key",
-        permissions: ["manage"],
-        expiry: "30",
-      }),
-    );
-    api.list.mockResolvedValue(page([]));
-    show(false);
-    await screen.findByText("No API keys yet");
-    expect(screen.queryByRole("dialog")).toBeNull();
-    expect(document.body.innerHTML).not.toContain("Other org key");
+    expect(screen.queryByText(/confirm it's you/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: /sign in again/i })).toBeNull();
   });
 });
 

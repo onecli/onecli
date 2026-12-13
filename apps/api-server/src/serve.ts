@@ -10,6 +10,8 @@ import {
   resolveOriginsFromEnv,
 } from "@onecli/api/lib/public-origins";
 import { startIdempotencyCleanup } from "@onecli/api/lib/openapi/idempotency";
+import { buildCapability } from "@onecli/api/lib/build-capabilities";
+import { assertOneSessionSecret } from "@onecli/api/lib/session-secret";
 import { startSessionRequestCleanup } from "@onecli/api/services/agent-session-request-service";
 import { startAgentSessionRetention } from "@onecli/api/services/agent-session-retention-service";
 import { startCliSignInCleanup } from "@onecli/api/services/cli-auth-service";
@@ -32,6 +34,12 @@ export const serveApiServer = (): void => {
   warnIfInternalSecretTooShort(logger);
 
   const app = createServerApp();
+  // The self-hosted sign-in signs sessions with BETTER_AUTH_SECRET alone,
+  // the value the gateway checks them with. A BETTER_AUTH_SECRETS list would
+  // make the library sign with another key: refuse it now, by name, before
+  // the first sign-in fails. After createServerApp, which installs the
+  // build's answers.
+  if (buildCapability("localSignIn")) assertOneSessionSecret();
   const port = Number(process.env.PORT || 10256);
 
   // The one boot-time report of every address this deployment advertises,

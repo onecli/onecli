@@ -1384,8 +1384,9 @@ model Session {
   expiresAt         DateTime  @map("expires_at")
   ipAddress         String?   @map("ip_address")
   userAgent         String?   @map("user_agent")
-  // When the person last typed their password again. Read by the recent
-  // sign-in check, beside created_at (the sign-in itself).
+  // No longer read or written: it held the last "confirm it's you", a check
+  // that is gone. Kept so a server still running the old code during an
+  // upgrade keeps working. Drop it in a later release.
   reauthenticatedAt DateTime? @map("reauthenticated_at")
   createdAt         DateTime  @default(now()) @map("created_at")
   updatedAt         DateTime  @updatedAt @map("updated_at")

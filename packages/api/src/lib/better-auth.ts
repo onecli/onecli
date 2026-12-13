@@ -26,6 +26,7 @@ import {
   resolveOriginsFromEnv,
 } from "./public-origins";
 import { resolveCookieDomain } from "./cookie-domain";
+import { assertOneSessionSecret } from "./session-secret";
 import { CALLER_ADDRESS_HEADERS } from "./auth-peer-address";
 import { assertOnePersonFree, assertUpgradeWindowClear } from "./registration";
 import { sendPasswordResetEmail } from "../services/password-reset-email";
@@ -100,6 +101,9 @@ export interface OnpremAuthOptions {
  * scratch database; production callers want [`getOnpremAuth`].
  */
 export const createOnpremAuth = (options: OnpremAuthOptions) => {
+  // A list would make the library sign with another key than the gateway
+  // checks with (see assertOneSessionSecret).
+  assertOneSessionSecret();
   if (!options.secret.trim()) {
     // better-auth would fall back to a well-known development secret, which
     // signs cookies anyone can forge. Refuse instead.

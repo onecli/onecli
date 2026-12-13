@@ -8,7 +8,6 @@ import {
 import { oldKeyToken, seedOldKey } from "../testing/old-key.js";
 import { useOwnPool } from "../testing/pg-own-pool.js";
 import { whileRefusingAuditRows } from "../testing/pg-refuse-audit-rows.js";
-import type { SessionFreshness } from "../providers/session-freshness.js";
 
 /**
  * The `onecli login` hand-off, on REAL PostgreSQL through the real HTTP
@@ -23,8 +22,7 @@ import type { SessionFreshness } from "../providers/session-freshness.js";
  * sends is a hint that only the person's own live, unpaused device
  * satisfies; signing in again on a device replaces its key; the row holds
  * the key sealed, never in plain, until the first poll; the poll hands it
- * out once and clears it; a stale session cannot confirm; nothing plain is
- * left in `cli_auth_sessions`.
+ * out once and clears it; nothing plain is left in `cli_auth_sessions`.
  *
  * Env-gated like the other proof suites (see `pg-proof.ts`).
  */
@@ -61,13 +59,6 @@ const OLD_KEY = oldKeyToken("2f");
 const SESSION = "Bearer session-of-cli-user";
 /** The person's managing keys made here: every one but the seeded old key. */
 const MADE_KEYS = { userId: USER, createdVia: { not: "migrated" } };
-
-let confirmedAt: Date | null = null;
-
-const freshness: SessionFreshness = {
-  lastConfirmedAt: async () => confirmedAt,
-  confirm: async () => "unsupported",
-};
 
 const browser = {
   authorization: SESSION,
@@ -192,7 +183,6 @@ describe.skipIf(!PROOF_URL)("onecli login hand-off (real PostgreSQL)", () => {
             : null,
       },
       {
-        sessionFreshness: freshness,
         hooks: {
           accessCheck: {
             roleOf: async (userId, organizationId) =>
@@ -208,7 +198,6 @@ describe.skipIf(!PROOF_URL)("onecli login hand-off (real PostgreSQL)", () => {
   });
 
   beforeEach(async () => {
-    confirmedAt = new Date();
     await db.cliAuthSession.deleteMany({});
     await db.auditLog.deleteMany({ where: { userId: USER } });
     await db.auditLog.deleteMany({
@@ -673,14 +662,6 @@ describe.skipIf(!PROOF_URL)("onecli login hand-off (real PostgreSQL)", () => {
       expect(await confirmStatus(code)).toBe(200);
     },
   );
-
-  it("a stale session cannot confirm, and no key is made", async () => {
-    confirmedAt = new Date(Date.now() - 11 * 60 * 1000);
-    const code = await openSession();
-    expect(await confirmStatus(code)).toBe(403);
-    expect(await db.identity.count({ where: { userId: USER } })).toBe(0);
-    expect(await poll(code)).toEqual({ status: "pending" });
-  });
 
   it("a key cannot confirm, a device key included", async () => {
     const device = await signIn();

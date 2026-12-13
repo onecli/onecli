@@ -1,13 +1,8 @@
 import type { Metadata } from "next";
-import { ApiKeysPageBody } from "./_components/api-keys-page-body";
+import { KeysScreen } from "@/lib/screens/keys/keys-screen";
 
 export const metadata: Metadata = { title: "API keys" };
 
-interface Props {
-  params: Promise<{ orgId: string }>;
-}
-
-export default async function ApiKeysPage({ params }: Props) {
-  const { orgId } = await params;
-  return <ApiKeysPageBody orgId={orgId} />;
+export default function ApiKeysPage() {
+  return <KeysScreen />;
 }
