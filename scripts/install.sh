@@ -474,6 +474,17 @@ main() {
     provision_agent_proxy_address || exit 1
   fi
 
+  # ── Pull ──
+  # Before anything stops: a failed pull (registry outage, rate limit, a
+  # version tag that does not exist) must leave a running install serving.
+
+  echo "  Pulling latest images..."
+  if ! docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" pull; then
+    echo "Error: Failed to pull OneCLI images. Check your network connection." >&2
+    echo "Nothing was stopped; any running OneCLI services are unchanged." >&2
+    exit 1
+  fi
+
   # ── Stop existing services ──
   # Label-gated so containers from a previous stack shape are seen too, and
   # --remove-orphans so upgrading past the all-in-one actually retires its
@@ -509,13 +520,7 @@ main() {
     done
   fi
 
-  # ── Pull and start ──
-
-  echo "  Pulling latest images..."
-  if ! docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" pull; then
-    echo "Error: Failed to pull OneCLI images. Check your network connection." >&2
-    exit 1
-  fi
+  # ── Start ──
 
   echo "  Starting OneCLI..."
   if ! docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" up -d --wait; then
