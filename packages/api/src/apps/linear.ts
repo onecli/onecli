@@ -37,7 +37,30 @@ export const linear: AppDefinition = {
         access: "write",
       },
     ],
-    buildAuthUrl: ({ appCredentials, redirectUri, scopes, state }) => {
+    accessLevels: {
+      label: "Act as",
+      defaultValue: "user",
+      options: [
+        {
+          value: "user",
+          label: "You",
+          description: "Issues and comments are created as you.",
+        },
+        {
+          value: "app",
+          label: "The app",
+          description:
+            "Issues and comments are created as the OAuth app itself. Needs a Linear admin.",
+        },
+      ],
+    },
+    buildAuthUrl: ({
+      appCredentials,
+      redirectUri,
+      scopes,
+      state,
+      accessLevel,
+    }) => {
       const url = new URL("https://linear.app/oauth/authorize");
       url.searchParams.set("client_id", appCredentials.clientId!);
       url.searchParams.set("redirect_uri", redirectUri);
@@ -45,9 +68,16 @@ export const linear: AppDefinition = {
       // Linear uses comma-separated scopes (non-standard)
       url.searchParams.set("scope", scopes.join(","));
       url.searchParams.set("state", state);
+      // https://linear.app/developers/oauth-actor-authorization
+      if (accessLevel === "app") url.searchParams.set("actor", "app");
       return url.toString();
     },
-    exchangeCode: async ({ appCredentials, callbackParams, redirectUri }) => {
+    exchangeCode: async ({
+      appCredentials,
+      callbackParams,
+      redirectUri,
+      accessLevel,
+    }) => {
       const tokenRes = await fetch("https://api.linear.app/oauth/token", {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -118,7 +148,8 @@ export const linear: AppDefinition = {
         }
       }
 
-      return { credentials, scopes, metadata };
+      // The connection card shows the access level, so both kinds can be told apart.
+      return { credentials, scopes, metadata: { ...metadata, accessLevel } };
     },
   },
   configurable: {
