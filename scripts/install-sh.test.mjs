@@ -326,3 +326,61 @@ test("an IPv6 bind with no host name refuses, after freezing a URL that parses",
   assert.equal(set.status, 0, set.stderr);
   rmSync(set.home, { recursive: true, force: true });
 });
+
+/**
+ * A PATH that runs the whole install offline. `docker` logs each call and
+ * reports a running stack when `running`; its `compose pull` exits with
+ * `pullCode`. `curl` writes a stub compose file, and `lsof` finds no port
+ * taken. `steps()` lists the compose subcommands in the order they ran.
+ */
+const stubUpdate = ({ running, pullCode }) => {
+  const bin = mkdtempSync(join(tmpdir(), "onecli-update-stub-"));
+  const log = join(bin, "docker.log");
+  writeFileSync(
+    join(bin, "docker"),
+    [
+      "#!/bin/sh",
+      `echo "$*" >> "${log}"`,
+      'case "$*" in',
+      `  "ps -aq"*) ${running ? "echo deadbeef; " : ""}exit 0 ;;`,
+      '  "volume inspect"*) exit 1 ;;',
+      `  *" pull") exit ${pullCode} ;;`,
+      "  *) exit 0 ;;",
+      "esac",
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  writeFileSync(
+    join(bin, "curl"),
+    '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && printf "services: {}\\n" > "$2"; shift; done\n',
+    { mode: 0o755 },
+  );
+  writeFileSync(join(bin, "lsof"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const steps = () =>
+    readFileSync(log, "utf8")
+      .split("\n")
+      .map((line) => line.split(" "))
+      .filter((words) => words[0] === "compose" && words[1] === "-p")
+      .map((words) => words[5]);
+  return { bin, PATH: `${bin}:${process.env.PATH}`, steps };
+};
+
+test("a failed pull exits before it stops a running install", () => {
+  const stub = stubUpdate({ running: true, pullCode: 1 });
+  const r = run([], { PATH: stub.PATH, ONECLI_BIND_HOST: "127.0.0.1" });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /Failed to pull OneCLI images/);
+  assert.deepEqual(stub.steps(), ["pull"]);
+  rmSync(r.home, { recursive: true, force: true });
+  rmSync(stub.bin, { recursive: true, force: true });
+});
+
+test("an update pulls, then stops the running stack, then starts it", () => {
+  const stub = stubUpdate({ running: true, pullCode: 0 });
+  const r = run([], { PATH: stub.PATH, ONECLI_BIND_HOST: "127.0.0.1" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(stub.steps(), ["pull", "down", "up"]);
+  rmSync(r.home, { recursive: true, force: true });
+  rmSync(stub.bin, { recursive: true, force: true });
+});
