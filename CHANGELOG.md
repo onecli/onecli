@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.4.1](https://github.com/onecli/onecli/compare/v3.4.0...v3.4.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* canonicalize configured origins in the API and the gateway ([#561](https://github.com/onecli/onecli/issues/561)) ([553f235](https://github.com/onecli/onecli/commit/553f235a1a645b67d21cd585be37fae360ef0040))
+* **gateway:** forward an unknown host's web page instead of the no_service nudge ([#545](https://github.com/onecli/onecli/issues/545)) ([45c3d31](https://github.com/onecli/onecli/commit/45c3d3149d82ae8551f3440326107b3517a8b55f))
+
 ## [3.4.0](https://github.com/onecli/onecli/compare/v3.3.1...v3.4.0) (2026-12-13)
 
 
