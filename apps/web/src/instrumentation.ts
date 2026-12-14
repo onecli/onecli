@@ -17,6 +17,10 @@ export async function register() {
   // env re-export the branch survives DCE and the dynamic imports below get
   // traced into node:crypto/node:fs, warning on every Edge build.
   if (process.env.NEXT_RUNTIME === "nodejs") {
+    // Server-side fetch honours HTTP(S)_PROXY and NO_PROXY (#677).
+    const { installEnvProxy } = await import("@onecli/api/lib/env-proxy");
+    installEnvProxy();
+
     // Fill the provider seams (access check, team hooks, policy seeder, …)
     // as a property of the PROCESS, before any request renders. Relying on
     // `@/lib/init/server` alone (sole importer: lib/server/resolve-user.ts)
