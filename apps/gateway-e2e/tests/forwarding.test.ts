@@ -1,5 +1,6 @@
 import { describe, expect } from "vitest";
 
+import { startForwardProxy } from "../src/forward-proxy.js";
 import { GATEWAY_APP_URL } from "../src/gateway.js";
 import { streamThroughProxy, throughProxy } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
@@ -238,5 +239,100 @@ describe("credential guidance", () => {
     expect(res.status).toBe(400);
     expect(res.json()).toMatchObject({ error: "no_service" });
     expect(res.header("x-should-retry")).toBe("false");
+  });
+
+  /**
+   * A web page is the site's own answer for a person, not an API asking for
+   * a key (onecli/onecli#650): a bot wall on an unknown host reaches the
+   * agent as the site sent it, so the agent can tell it hit a challenge
+   * instead of being told to add a key that would not get past it.
+   */
+  interface WebPage {
+    readonly name: string;
+    readonly status: number;
+    readonly headers: Readonly<Record<string, string>>;
+    readonly body: string;
+  }
+  const challengePage: WebPage = {
+    name: "a Cloudflare challenge page",
+    status: 403,
+    headers: {
+      "content-type": "text/html; charset=UTF-8",
+      "cf-mitigated": "challenge",
+    },
+    body: "<!DOCTYPE html><html><head><title>Just a moment...</title></head></html>",
+  };
+  const webPages: ReadonlyArray<WebPage> = [
+    challengePage,
+    {
+      // Cloudflare's header alone marks a challenge, whatever its body.
+      name: "a challenge marked only by cf-mitigated",
+      status: 403,
+      headers: {
+        "content-type": "application/json",
+        "cf-mitigated": "challenge",
+      },
+      body: '{"error":"challenge"}',
+    },
+    {
+      name: "a 401 sign-in page",
+      status: 401,
+      headers: { "content-type": "text/html" },
+      body: "<html><body>Please sign in</body></html>",
+    },
+    {
+      // Its words read as an auth failure: the page still wins.
+      name: "a 400 page that mentions an API key",
+      status: 400,
+      headers: { "content-type": "application/xhtml+xml" },
+      body: "<html><body><p>invalid API key</p></body></html>",
+    },
+  ];
+  for (const page of webPages) {
+    scenario(`forwards ${page.name} from an unknown host`, async (cx) => {
+      const upstream = await cx.upstream();
+      upstream.respond(page);
+      await cx.seed();
+      const gw = await cx.startGateway();
+
+      const res = await throughProxy(gw.origin, {
+        url: upstream.url("/item/view"),
+        token: cx.ids.sessionToken,
+      });
+
+      expect(res.status).toBe(page.status);
+      expect(res.body).toBe(page.body);
+      expect(res.header("content-type")).toBe(page.headers["content-type"]);
+      expect(res.header("cf-mitigated")).toBe(page.headers["cf-mitigated"]);
+      expect(res.header("x-should-retry")).toBeUndefined();
+    });
+  }
+
+  scenario("keeps guidance for a known app's challenge page", async (cx) => {
+    // The vault has nothing, and the host is an app OneCLI knows: adding
+    // its key is the fix, so the nudge stays even on a web page.
+    await cx.seed();
+    const proxy = await startForwardProxy({ respond: () => challengePage });
+    try {
+      const gw = await cx.startGateway({
+        env: {
+          HTTP_PROXY: proxy.url,
+          HTTPS_PROXY: proxy.url,
+          NO_PROXY: "127.0.0.1",
+        },
+      });
+      const res = await throughProxy(gw.origin, {
+        url: "http://api.resend.com/emails",
+        token: cx.ids.sessionToken,
+        timeoutMs: 30_000,
+      });
+
+      expect(proxy.requests()).toHaveLength(1);
+      expect(res.status).toBe(403);
+      expect(res.json()).toMatchObject({ error: "no_service" });
+      expect(res.header("x-should-retry")).toBe("false");
+    } finally {
+      await proxy.close();
+    }
   });
 });

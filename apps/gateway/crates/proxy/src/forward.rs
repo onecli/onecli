@@ -276,6 +276,69 @@ fn upstream_offers_anonymous_token_challenge(headers: &hyper::HeaderMap) -> bool
         .any(value_has_bearer_url_realm)
 }
 
+/// True when an upstream refusal is a web page for a person to read, not an
+/// API's answer about a missing key: a Cloudflare challenge (`cf-mitigated:
+/// challenge`, which Cloudflare sets on every challenge page whatever was
+/// requested), or an HTML document (a bot wall, a sign-in page). No key in
+/// the vault gets an agent past either, so the `no_service` nudge would send
+/// a person to add one for nothing. An answer in JSON or plain text fails
+/// this and keeps the nudge.
+fn upstream_answered_a_web_page(headers: &hyper::HeaderMap) -> bool {
+    let challenged = headers
+        .get_all("cf-mitigated")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.trim().eq_ignore_ascii_case("challenge"));
+    // The media type alone: `text/html; charset=utf-8` is HTML, and
+    // `text/html-sandboxed` is not.
+    let html = headers
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|ct| ct.split(';').next())
+        .map(str::trim)
+        .is_some_and(|media_type| {
+            media_type.eq_ignore_ascii_case("text/html")
+                || media_type.eq_ignore_ascii_case("application/xhtml+xml")
+        });
+    challenged || html
+}
+
+/// Why an uncredentialed refusal from a host no app is known for reaches the
+/// client as the upstream sent it, instead of the `no_service` nudge. Read by
+/// the 401/403 path and the auth-shaped 400 path alike, so the two keep the
+/// same answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeptAnswer {
+    /// A registry / OAuth2 token challenge the client completes itself
+    /// ([`upstream_offers_anonymous_token_challenge`]).
+    TokenChallenge,
+    /// A page for a person, which no key gets past
+    /// ([`upstream_answered_a_web_page`]).
+    WebPage,
+}
+
+impl KeptAnswer {
+    /// The reason the refusal's `headers` give, or `None` when the nudge is
+    /// the right answer.
+    fn of(headers: &hyper::HeaderMap) -> Option<Self> {
+        if upstream_offers_anonymous_token_challenge(headers) {
+            Some(Self::TokenChallenge)
+        } else if upstream_answered_a_web_page(headers) {
+            Some(Self::WebPage)
+        } else {
+            None
+        }
+    }
+
+    /// The `reason` of the log line that records the pass-through.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::TokenChallenge => "registry/token-exchange challenge",
+            Self::WebPage => "web page",
+        }
+    }
+}
+
 /// Returns true if the request declares a `Content-Length` no larger than `max`.
 /// Absent or oversized `Content-Length` ⇒ false, so the request is left to
 /// forward normally rather than buffered for a default-interception check.
@@ -1607,17 +1670,13 @@ async fn forward_request_metered(
         && !is_real_oauth_exchange
         && (status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN || wrong_host_404)
     {
-        // A Bearer challenge with a URL realm is a container registry /
-        // OAuth2 token exchange the client resolves ITSELF (the anonymous
-        // Docker Registry v2 token dance). Hijacking it with the
-        // no_service nudge strips the `WWW-Authenticate` challenge
-        // and breaks every `podman pull` / `docker run` of a public image from
-        // inside a sandbox, so on an unknown host the real 401 is forwarded
-        // instead. (Basic, label-realm Bearer, and header-less 401s do not
-        // match: they keep the nudge, which is correct for them.)
-        let nudge_unknown_host = !upstream_offers_anonymous_token_challenge(&resp_headers);
+        // On an unknown host, a refusal the client must act on itself (a
+        // registry token challenge: the nudge would strip it and break every
+        // `podman pull` of a public image) or a web page no key gets past
+        // reaches the client as sent. See `KeptAnswer`.
+        let kept = KeptAnswer::of(&resp_headers);
         if let Some((error, resp)) =
-            auth_failure_guidance(status, host, &path, rules, proxy_ctx, nudge_unknown_host)
+            auth_failure_guidance(status, host, &path, rules, proxy_ctx, kept.is_none())
         {
             info!(method = %method, url = %url, status = %status.as_u16(), error, "uncredentialed auth failure answered with guidance");
             return guidance(error, resp);
@@ -1626,7 +1685,8 @@ async fn forward_request_metered(
             method = %method,
             url = %url,
             status = %status.as_u16(),
-            "forwarding registry/token-exchange auth challenge (no nudge)"
+            reason = kept.map_or("", KeptAnswer::as_str),
+            "forwarding an unknown host's own auth answer (no nudge)"
         );
     }
 
@@ -1649,16 +1709,25 @@ async fn forward_request_metered(
         let check_slice = &head.bytes[..head.bytes.len().min(AUTH_CHECK_BODY_LIMIT)];
 
         if body_indicates_auth_error(check_slice) {
+            let kept = KeptAnswer::of(&resp_headers);
             if let Some((error, resp)) =
-                auth_failure_guidance(status, host, &path, rules, proxy_ctx, true)
+                auth_failure_guidance(status, host, &path, rules, proxy_ctx, kept.is_none())
             {
                 info!(method = %method, url = %url, status = 400, error, "auth-related 400 answered with guidance");
                 return guidance(error, resp);
             }
+            info!(
+                method = %method,
+                url = %url,
+                status = 400,
+                reason = kept.map_or("", KeptAnswer::as_str),
+                "forwarding an unknown host's own auth answer (no nudge)"
+            );
         }
 
-        // Not auth-related: the 400 goes on as any answer does, the head
-        // read here and then the rest, as a stream.
+        // Not auth-related, or an unknown host's own answer: the 400 goes on
+        // as any answer does, the head read here and then the rest, as a
+        // stream.
         super::body::with_head(head.bytes, stream)
     } else {
         upstream_stream
@@ -2026,9 +2095,10 @@ pub(crate) fn mismatch_for_timed_out_lookup(
 
 /// The guidance that replaces an uncredentialed upstream auth failure, most
 /// specific first, as (stable error code, response). `None` only for an
-/// unknown host when `nudge_unknown_host` is off (the upstream's own
-/// challenge must reach the client). Shared by the 401/403 path and the
-/// auth-shaped 400 path, so the two can never answer differently.
+/// unknown host when `nudge_unknown_host` is off (the upstream's own answer
+/// must reach the client, see [`KeptAnswer`]). Shared by the
+/// 401/403 path and the auth-shaped 400 path, so the two can never answer
+/// differently.
 fn auth_failure_guidance(
     status: StatusCode,
     host: &str,
@@ -2107,7 +2177,7 @@ fn auth_failure_guidance(
     }
 
     // 5. Nothing in the vault serves it. A host no app is known for keeps
-    //    the upstream's own challenge unless the caller asks for the nudge.
+    //    the upstream's own answer unless the caller asks for the nudge.
     let known = apps::guidance_provider_for(hostname, path).is_some()
         || apps::provider_for_host(hostname).is_some();
     (known || nudge_unknown_host).then(|| {
@@ -2660,6 +2730,82 @@ pub(crate) mod tests {
             .unwrap(),
         );
         assert!(upstream_offers_anonymous_token_challenge(&h));
+    }
+
+    fn response_headers(pairs: &[(&'static str, &'static str)]) -> hyper::HeaderMap {
+        let mut h = hyper::HeaderMap::new();
+        for (name, value) in pairs {
+            h.append(*name, hyper::header::HeaderValue::from_static(value));
+        }
+        h
+    }
+
+    /// A page for a person to read: a Cloudflare challenge on any content
+    /// type, or an HTML document whatever its parameters or casing.
+    #[test]
+    fn web_page_true_for_challenges_and_html() {
+        let pages = [
+            vec![("content-type", "text/html; charset=UTF-8")],
+            vec![("content-type", "TEXT/HTML")],
+            vec![("content-type", " text/html ;charset=utf-8")],
+            vec![("content-type", "application/xhtml+xml")],
+            vec![
+                ("content-type", "application/json"),
+                ("cf-mitigated", "challenge"),
+            ],
+            vec![("cf-mitigated", "Challenge")],
+        ];
+        for page in pages {
+            assert!(
+                upstream_answered_a_web_page(&response_headers(&page)),
+                "expected a web page for: {page:?}"
+            );
+        }
+    }
+
+    /// An API's answer keeps the nudge: JSON, plain text, no content type,
+    /// a media type that only starts like HTML, or a `cf-mitigated` with
+    /// another value.
+    #[test]
+    fn web_page_false_for_api_answers() {
+        let answers = [
+            vec![],
+            vec![("content-type", "application/json; charset=utf-8")],
+            vec![("content-type", "application/problem+json")],
+            vec![("content-type", "text/plain")],
+            vec![("content-type", "text/html-sandboxed")],
+            vec![
+                ("content-type", "application/json"),
+                ("cf-mitigated", "none"),
+            ],
+            vec![("cf-ray", "8f2b3c4d5e6f7a1b-SJC"), ("server", "cloudflare")],
+        ];
+        for answer in answers {
+            assert!(
+                !upstream_answered_a_web_page(&response_headers(&answer)),
+                "expected an API answer for: {answer:?}"
+            );
+        }
+    }
+
+    /// The reason names the token challenge first (it is what the client
+    /// acts on), then a web page, and is `None` when the nudge is right.
+    #[test]
+    fn kept_answer_names_the_reason() {
+        let mut challenge = www_auth(r#"Bearer realm="https://auth.docker.io/token""#);
+        challenge.append(
+            hyper::header::CONTENT_TYPE,
+            hyper::header::HeaderValue::from_static("text/html"),
+        );
+        assert_eq!(KeptAnswer::of(&challenge), Some(KeptAnswer::TokenChallenge));
+        assert_eq!(
+            KeptAnswer::of(&response_headers(&[("cf-mitigated", "challenge")])),
+            Some(KeptAnswer::WebPage)
+        );
+        assert_eq!(
+            KeptAnswer::of(&response_headers(&[("content-type", "application/json")])),
+            None
+        );
     }
 
     #[test]
