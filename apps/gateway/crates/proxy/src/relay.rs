@@ -131,6 +131,9 @@ where
             Err(_elapsed) => continue,
         };
         writer.write_all(&buf[..n]).await?;
+        // A TLS writer holds bytes it was given until flushed; without this the
+        // tail of a message waits for the peer's next write.
+        writer.flush().await?;
         moved.fetch_add(n as u64, Ordering::Relaxed);
         activity.touch();
     }
@@ -188,6 +191,32 @@ mod tests {
         result.expect("relay ends cleanly");
         assert_eq!(meter.to_server(), 12);
         assert_eq!(meter.to_client(), 21);
+    }
+
+    /// A TLS stream (the usual upstream) keeps what it was given until it is
+    /// flushed, so a message that does not fill its buffer must still arrive
+    /// without the peer sending anything more.
+    #[tokio::test]
+    async fn flushes_each_write_through_a_buffering_peer() {
+        let (mut client_near, mut client_far, server_near, mut server_far) = pipes();
+        let mut server_near = tokio::io::BufStream::new(server_near);
+        let meter = Meter::default();
+
+        let relayed = async { relay(&mut client_near, &mut server_near, IDLE, &meter).await };
+        let traffic = async {
+            client_far.write_all(b"ping").await.unwrap();
+            let mut buf = [0u8; 4];
+            tokio::time::timeout(Duration::from_secs(1), server_far.read_exact(&mut buf))
+                .await
+                .expect("the write is flushed, not held in the peer's buffer")
+                .unwrap();
+            assert_eq!(&buf, b"ping");
+
+            client_far.shutdown().await.unwrap();
+            server_far.shutdown().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(relayed, traffic);
+        result.expect("relay ends cleanly");
     }
 
     /// EOF on one side is passed to the other as a half-close, and the
