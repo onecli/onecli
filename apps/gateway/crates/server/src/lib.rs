@@ -1429,9 +1429,9 @@ async fn handle_connect(
             host = %host,
             "CONNECT rejected: no session token"
         );
-        proxy::throttle::THROTTLE.refused(
+        proxy::throttle::THROTTLE.missing_proxy_token(
             peer_addr.ip(),
-            proxy::throttle::Refusal::Missing,
+            req.headers(),
             std::time::Instant::now(),
         );
         return Ok(proxy::response::proxy_auth_required());
@@ -1686,9 +1686,9 @@ async fn handle_http_proxy(
             host = %authority,
             "HTTP proxy rejected: no session token"
         );
-        proxy::throttle::THROTTLE.refused(
+        proxy::throttle::THROTTLE.missing_proxy_token(
             peer_addr.ip(),
-            proxy::throttle::Refusal::Missing,
+            req.headers(),
             std::time::Instant::now(),
         );
         return Ok(proxy::response::proxy_auth_required());
