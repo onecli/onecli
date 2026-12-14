@@ -15,7 +15,8 @@
 //!
 //! A build that serves many organizations pins the dashboard origin alone, as
 //! the API does. Both halves run `trusted-origins-vectors.json`, so the two
-//! rules cannot drift apart.
+//! rules cannot drift apart. Every configured origin is matched in the
+//! spelling a browser sends (`browser_origin`), as the API's are.
 
 use std::sync::OnceLock;
 
@@ -71,7 +72,7 @@ pub struct BrowserOrigins {
 /// valid header value and never a wildcard.
 #[must_use]
 pub(crate) fn browser_origins(settings: &OriginSettings, pinned: bool) -> BrowserOrigins {
-    let app = crate::resolve_dashboard_url(settings).url;
+    let app = browser_origin(&crate::resolve_dashboard_url(settings).url);
     let mut origins = vec![app.clone()];
     let mut ignored = Vec::new();
     if !pinned {
@@ -79,13 +80,13 @@ pub(crate) fn browser_origins(settings: &OriginSettings, pinned: bool) -> Browse
         let extras = settings.trusted_origins.as_deref().unwrap_or_default();
         for entry in extras.split(',').map(str::trim).filter(|e| !e.is_empty()) {
             match normalize_origin(entry) {
-                Some(origin) => origins.push(origin),
+                Some(origin) => origins.push(browser_origin(&origin)),
                 None => ignored.push(entry.to_string()),
             }
         }
         // Only a configured API origin on another host joins: a derived one
         // shares the dashboard's host.
-        if let Some(api) = configured_api_origin(settings) {
+        if let Some(api) = configured_api_origin(settings).map(|api| browser_origin(&api)) {
             if origin_host(&api) != origin_host(&app) {
                 let twin = loopback_twin(&api);
                 origins.push(api);
@@ -150,6 +151,23 @@ pub(crate) fn normalize_origin(raw: &str) -> Option<String> {
         .into_iter()
         .find(|s| scheme.eq_ignore_ascii_case(s))?;
     is_plain_host(host).then(|| format!("{scheme}://{host}"))
+}
+
+/// A configured origin spelled the way a browser sends `Origin`: lowercase
+/// host, no default port, a compressed IP literal. The set is matched
+/// exactly, so `HTTPS://OneCLI.Acme.example:443` would otherwise never match
+/// its own dashboard. The API's `browserOrigin`, by the same URL standard
+/// (the `url` crate here, `new URL` there). Only a value [`normalize_origin`]
+/// accepts is respelled; anything else, or a value the standard refuses (a
+/// port past 65535, a name ending in a number), stays as written, so no
+/// origin that was not configured joins the set.
+fn browser_origin(origin: &str) -> String {
+    normalize_origin(origin)
+        .and_then(|normalized| url::Url::parse(&normalized).ok())
+        .map_or_else(
+            || origin.to_string(),
+            |url| url.origin().ascii_serialization(),
+        )
 }
 
 /// The API's `HOST_PATTERN`: a name of `[A-Za-z0-9._~-]` or a bracketed IPv6
@@ -336,6 +354,19 @@ mod tests {
         assert_eq!(pinned.allowed, vec!["http://localhost:10254".to_string()]);
     }
 
+    /// The API pins `browserAppOrigin()`: the same spelling.
+    #[test]
+    fn a_pinned_dashboard_is_answered_as_a_browser_spells_it() {
+        let pinned = browser_origins(
+            &OriginSettings {
+                external_url: Some("HTTPS://App.Acme.example:443/".into()),
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(pinned.allowed, vec!["https://app.acme.example".to_string()]);
+    }
+
     #[test]
     fn entries_that_are_not_origins_are_reported_and_never_answered() {
         let answer = browser_origins(
@@ -421,6 +452,54 @@ mod tests {
             ("", None),
         ] {
             assert_eq!(normalize_origin(raw).as_deref(), want, "{raw:?}");
+        }
+    }
+
+    /// The URL standard's answers, the ones the API's `new URL(..).origin`
+    /// and a browser's `Origin` give for the same values.
+    #[test]
+    fn browser_origin_spells_an_origin_as_a_browser_sends_it() {
+        for (raw, want) in [
+            (
+                "HTTPS://OneCLI.Acme.example:443/",
+                "https://onecli.acme.example",
+            ),
+            ("http://Extra.Acme.example:80", "http://extra.acme.example"),
+            (
+                "https://onecli.acme.example:80",
+                "https://onecli.acme.example:80",
+            ),
+            ("http://LOCALHOST:10254", "http://localhost:10254"),
+            ("http://[0:0:0:0:0:0:0:1]:10254", "http://[::1]:10254"),
+            (
+                "http://[::FFFF:127.0.0.1]:10254",
+                "http://[::ffff:7f00:1]:10254",
+            ),
+            ("http://127.1:10254", "http://127.0.0.1:10254"),
+            ("http://0x7f.1:10254", "http://127.0.0.1:10254"),
+            (
+                "https://xn--nxasmq6b.example",
+                "https://xn--nxasmq6b.example",
+            ),
+            (
+                "http://onecli.acme.example:0",
+                "http://onecli.acme.example:0",
+            ),
+            // Refused by the standard: kept as written.
+            ("http://foo.123", "http://foo.123"),
+            (
+                "http://onecli.acme.example:99999",
+                "http://onecli.acme.example:99999",
+            ),
+            // Not an origin: kept as written, never the opaque `null`.
+            (
+                "https://onecli.acme.example/app",
+                "https://onecli.acme.example/app",
+            ),
+            ("data:text/html,hi", "data:text/html,hi"),
+            ("*", "*"),
+        ] {
+            assert_eq!(browser_origin(raw), want, "{raw:?}");
         }
     }
 }

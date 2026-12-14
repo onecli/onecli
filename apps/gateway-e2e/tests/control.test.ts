@@ -14,6 +14,15 @@ const authed = (apiKey: string): RequestInit => ({
   },
 });
 
+/** The `Access-Control-Allow-Origin` a browser's preflight from `origin` gets. */
+const preflightAllows = async (gatewayOrigin: string, origin: string) =>
+  (
+    await fetch(`${gatewayOrigin}/v1/approvals/pending`, {
+      method: "OPTIONS",
+      headers: { origin, "access-control-request-method": "GET" },
+    })
+  ).headers.get("access-control-allow-origin");
+
 describe("cache invalidation", () => {
   scenario("busts the connect cache so a new secret lands", async (cx) => {
     const upstream = await cx.upstream();
@@ -198,26 +207,47 @@ describe("control-plane routes", () => {
       const gw = await cx.startGateway({
         env: { ONECLI_TRUSTED_ORIGINS: extra },
       });
-      const preflight = (origin: string) =>
-        fetch(`${gw.origin}/v1/approvals/pending`, {
-          method: "OPTIONS",
-          headers: { origin, "access-control-request-method": "GET" },
-        });
 
-      expect(
-        (await preflight(extra)).headers.get("access-control-allow-origin"),
-      ).toBe(extra);
+      expect(await preflightAllows(gw.origin, extra)).toBe(extra);
       // The dashboard keeps working beside the extra.
-      expect(
-        (await preflight("http://localhost:10254")).headers.get(
-          "access-control-allow-origin",
-        ),
-      ).toBe("http://localhost:10254");
+      expect(await preflightAllows(gw.origin, "http://localhost:10254")).toBe(
+        "http://localhost:10254",
+      );
       // One extra opens nothing else.
       expect(
-        (await preflight("https://evil.example")).headers.get(
-          "access-control-allow-origin",
-        ),
+        await preflightAllows(gw.origin, "https://evil.example"),
+      ).toBeNull();
+    },
+  );
+
+  /**
+   * A browser sends its Origin with a lowercase host, no default port and a
+   * compressed IPv6 literal, whatever the operator typed (onecli/onecli#560).
+   * The gateway answers that spelling, as the API does.
+   */
+  scenario(
+    "answers configured origins in the spelling a browser sends",
+    async (cx) => {
+      await cx.seed({ withApiKey: true });
+      const gw = await cx.startGateway({
+        env: {
+          ONECLI_EXTERNAL_URL: "HTTP://LOCALHOST:10254/",
+          ONECLI_TRUSTED_ORIGINS:
+            "HTTP://OneCLI.LAN:80,http://[0:0:0:0:0:0:0:1]:10254",
+        },
+        unsetEnv: ["APP_URL"],
+      });
+
+      for (const origin of [
+        "http://localhost:10254",
+        "http://127.0.0.1:10254",
+        "http://onecli.lan",
+        "http://[::1]:10254",
+      ]) {
+        expect(await preflightAllows(gw.origin, origin), origin).toBe(origin);
+      }
+      expect(
+        await preflightAllows(gw.origin, "http://onecli.lan:8080"),
       ).toBeNull();
     },
   );

@@ -111,6 +111,9 @@ tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+# The URL standard's origin serialization (context::origins), the one browsers
+# and the API's `new URL` follow. Already in the tree through reqwest.
+url = "2.5"
 uuid = { version = "1", features = ["v4"] }
 webpki-roots = "0.26"
 # Wipes a decrypted value's buffer on drop (crates/secret). Already in the
