@@ -7,6 +7,7 @@
  * to avoid re-initializing the WASM core on every request.
  */
 import { createClient, type Client } from "@1password/sdk";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import {
   Agent,
@@ -55,55 +56,62 @@ const errCause = (err: unknown): string | undefined => {
 // than the one decoding them and fail with "request library compatibility issue:
 // error sending request". We pin every SDK call onto one self-consistent undici
 // (its fetch + Request/Response/Headers + a dedicated Agent passed per request,
-// so the global dispatcher is never touched), restoring the originals after.
+// so the global dispatcher is never touched).
 // See https://github.com/1Password/onepassword-sdk-js/issues/134.
+//
+// The SDK reads those four names off the global object, so they have to be
+// global. They must not be global *for everyone*, though: undici's Request
+// does not accept Node's built-in Request, so any other request the process
+// handles while an SDK call is in flight would break. Instead the globals are
+// replaced once by wrappers that pick undici's version only inside the async
+// context of an SDK call, and the built-in version everywhere else.
 const sdkAgent = new Agent();
-const pinnedFetch = ((
+const inSdkCall = new AsyncLocalStorage<true>();
+
+const pinnedFetch = (
   input: Parameters<typeof undiciFetch>[0],
   init?: Parameters<typeof undiciFetch>[1],
 ) =>
   undiciFetch(input, {
     ...init,
     dispatcher: sdkAgent,
-  })) as unknown as typeof globalThis.fetch;
-
-let pinDepth = 0;
-let savedHttp: Pick<
-  typeof globalThis,
-  "fetch" | "Request" | "Response" | "Headers"
-> | null = null;
+  });
 
 /**
- * Run an SDK operation with a self-consistent undici pinned to the global HTTP
- * primitives. Reference-counted so concurrent calls share one swap window and
- * the originals are restored exactly once.
+ * Replace a global property with an AsyncLocalStorage-scoped accessor that
+ * returns `pinned` inside an SDK call and `native` everywhere else.
  */
-const withPinnedUndici = async <T>(fn: () => Promise<T>): Promise<T> => {
-  if (pinDepth === 0) {
-    savedHttp = {
-      fetch: globalThis.fetch,
-      Request: globalThis.Request,
-      Response: globalThis.Response,
-      Headers: globalThis.Headers,
-    };
-    globalThis.fetch = pinnedFetch;
-    globalThis.Request = undiciRequest as unknown as typeof globalThis.Request;
-    globalThis.Response =
-      undiciResponse as unknown as typeof globalThis.Response;
-    globalThis.Headers = undiciHeaders as unknown as typeof globalThis.Headers;
-  }
-  pinDepth++;
-  try {
-    return await fn();
-  } finally {
-    if (--pinDepth === 0 && savedHttp) {
-      globalThis.fetch = savedHttp.fetch;
-      globalThis.Request = savedHttp.Request;
-      globalThis.Response = savedHttp.Response;
-      globalThis.Headers = savedHttp.Headers;
-      savedHttp = null;
-    }
-  }
+const installScopedGlobal = <K extends keyof typeof globalThis>(
+  key: K,
+  pinned: unknown,
+): void => {
+  let native: unknown = globalThis[key];
+  const desc = Object.getOwnPropertyDescriptor(globalThis, key);
+  Object.defineProperty(globalThis, key, {
+    configurable: true,
+    enumerable: desc?.enumerable ?? false,
+    get: () => (inSdkCall.getStore() ? pinned : native),
+    set: (value: unknown) => {
+      native = value;
+    },
+  });
+};
+
+let globalsInstalled = false;
+
+const ensureScopedGlobals = (): void => {
+  if (globalsInstalled) return;
+  globalsInstalled = true;
+  installScopedGlobal("fetch", pinnedFetch);
+  installScopedGlobal("Request", undiciRequest);
+  installScopedGlobal("Response", undiciResponse);
+  installScopedGlobal("Headers", undiciHeaders);
+};
+
+/** Run an SDK operation with the self-consistent undici pinned for it alone. */
+const withPinnedUndici = <T>(fn: () => Promise<T>): Promise<T> => {
+  ensureScopedGlobals();
+  return inSdkCall.run(true, fn);
 };
 
 const getClient = async (token: string): Promise<Client> => {
