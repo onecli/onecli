@@ -68,44 +68,33 @@ const errCause = (err: unknown): string | undefined => {
 const sdkAgent = new Agent();
 const inSdkCall = new AsyncLocalStorage<true>();
 
-const pinnedFetch = ((
+const pinnedFetch = (
   input: Parameters<typeof undiciFetch>[0],
   init?: Parameters<typeof undiciFetch>[1],
 ) =>
   undiciFetch(input, {
     ...init,
     dispatcher: sdkAgent,
-  })) as unknown as typeof globalThis.fetch;
-
-type Ctor = new (...args: never[]) => object;
-
-/** `native` outside an SDK call, `pinned` inside one (for `new`, statics, `prototype`, `instanceof`). */
-const scoped = <T extends Ctor>(native: T, pinned: T): T => {
-  // Use a plain function target (writable `prototype`) so returning `pinned.prototype`
-  // inside an SDK call does not violate ECMAScript's non-writable Proxy invariant.
-  const target = function () {} as unknown as T;
-  const active = (): T => (inSdkCall.getStore() ? pinned : native);
-  const proxy: T = new Proxy(target, {
-    construct: (_target, args, newTarget) => {
-      const ctor = active();
-      return Reflect.construct(
-        ctor,
-        args,
-        newTarget === proxy ? ctor : newTarget,
-      );
-    },
-    get: (_target, prop) => {
-      if (prop === Symbol.hasInstance) {
-        return (value: unknown) =>
-          value instanceof native || value instanceof pinned;
-      }
-      const ctor = active();
-      const value = Reflect.get(ctor, prop, ctor);
-      return typeof value === "function" ? value.bind(ctor) : value;
-    },
-    getPrototypeOf: () => Object.getPrototypeOf(active()),
   });
-  return proxy;
+
+/**
+ * Replace a global property with an AsyncLocalStorage-scoped accessor that
+ * returns `pinned` inside an SDK call and `native` everywhere else.
+ */
+const installScopedGlobal = <K extends keyof typeof globalThis>(
+  key: K,
+  pinned: unknown,
+): void => {
+  let native: unknown = globalThis[key];
+  const desc = Object.getOwnPropertyDescriptor(globalThis, key);
+  Object.defineProperty(globalThis, key, {
+    configurable: true,
+    enumerable: desc?.enumerable ?? false,
+    get: () => (inSdkCall.getStore() ? pinned : native),
+    set: (value: unknown) => {
+      native = value;
+    },
+  });
 };
 
 let globalsInstalled = false;
@@ -113,23 +102,10 @@ let globalsInstalled = false;
 const ensureScopedGlobals = (): void => {
   if (globalsInstalled) return;
   globalsInstalled = true;
-  const nativeFetch = globalThis.fetch;
-  globalThis.fetch = ((...args: Parameters<typeof globalThis.fetch>) =>
-    (inSdkCall.getStore() ? pinnedFetch : nativeFetch)(
-      ...args,
-    )) as typeof globalThis.fetch;
-  globalThis.Request = scoped(
-    globalThis.Request,
-    undiciRequest as unknown as typeof globalThis.Request,
-  );
-  globalThis.Response = scoped(
-    globalThis.Response,
-    undiciResponse as unknown as typeof globalThis.Response,
-  );
-  globalThis.Headers = scoped(
-    globalThis.Headers,
-    undiciHeaders as unknown as typeof globalThis.Headers,
-  );
+  installScopedGlobal("fetch", pinnedFetch);
+  installScopedGlobal("Request", undiciRequest);
+  installScopedGlobal("Response", undiciResponse);
+  installScopedGlobal("Headers", undiciHeaders);
 };
 
 /** Run an SDK operation with the self-consistent undici pinned for it alone. */
