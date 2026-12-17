@@ -417,7 +417,9 @@ pub async fn collect_batch(
 /// their last events *while* they finish, and those are exactly the ones worth
 /// saving — including the responses shutdown itself generates.
 pub async fn shutdown(deadline: std::time::Duration) {
-    let _ = flush_down_tx().send(true);
+    // `send_replace`, not `send`: between batches no receiver exists, and
+    // `send` would drop the flag the next `collect_batch` reads.
+    flush_down_tx().send_replace(true);
 
     let handle = FLUSH_TASK.lock().expect("telemetry flush task").take();
     let Some(mut handle) = handle else {

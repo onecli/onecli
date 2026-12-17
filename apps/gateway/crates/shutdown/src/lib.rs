@@ -97,7 +97,10 @@ pub fn install() {
             _ = int.recv() => "SIGINT",
         };
         info!(signal = name, "shutdown started");
-        let _ = signal_tx().send(true);
+        // `send_replace`, not `send`: `send` keeps nothing when no receiver
+        // exists yet, and during startup none does until the accept loop
+        // subscribes. Stored, the flag is what that loop sees on its first poll.
+        signal_tx().send_replace(true);
 
         tokio::select! {
             _ = term.recv() => {},
