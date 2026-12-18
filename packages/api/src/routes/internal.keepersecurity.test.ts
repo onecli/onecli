@@ -215,14 +215,21 @@ describe("POST /keepersecurity/resolve", () => {
     expect(res.status).toBe(400);
   });
 
-  it("does not leak the config in an error body", async () => {
-    keepersecurity.resolveSecret.mockRejectedValue(
-      new ServiceError("BAD_REQUEST", "bad"),
-    );
+  it.each([
+    ["a classified failure", new ServiceError("BAD_REQUEST", "bad")],
+    ["an unexpected failure", new Error("unexpected")],
+  ])("does not leak the config in the body of %s", async (_name, failure) => {
+    keepersecurity.resolveSecret.mockRejectedValue(failure);
     const res = await post("resolve", {
       config: "SECRET-CONFIG-BLOB",
       keepersecurity_ref: REF,
     });
+    // The config really reached the failing call.
+    expect(keepersecurity.resolveSecret).toHaveBeenCalledWith(
+      "SECRET-CONFIG-BLOB",
+      REF,
+    );
+    expect(res.ok).toBe(false);
     expect(await res.text()).not.toContain("SECRET-CONFIG-BLOB");
   });
 });

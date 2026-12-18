@@ -44,14 +44,13 @@ impl std::fmt::Display for KeeperSecurityError {
 }
 
 /// What a successful connectivity check learned about the application's
-/// access. Every field defaults, so an API server that predates them (and
-/// answers `{ "valid": true }`) reads as "no limits known".
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+/// access. The internal API always sends the record count; an expiry and
+/// warnings only when Keeper set them.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeeperSecurityHealth {
-    /// Distinct records shared with the application; `None` when unknown.
-    #[serde(default)]
-    pub record_count: Option<u64>,
+    /// Distinct records shared with the application.
+    pub record_count: u64,
     /// When the application's access expires (ISO 8601), if Keeper set a limit.
     #[serde(default)]
     pub expires_on: Option<String>,
@@ -70,7 +69,8 @@ const INTERNAL_API_URL_DEFAULT: &str = "http://localhost:10256";
 ///
 /// Deliberately **not** `APP_URL`. That is the *public* URL users browse to —
 /// a different concept, and since it can now name a real external host, using
-/// it here would send in-container vault calls out over the internet.
+/// it here would send in-container vault calls out over the internet. Split out
+/// so the tests can pass the value in.
 fn resolve_internal_api_url(explicit: Option<&str>) -> String {
     explicit
         .map(str::trim)
@@ -96,9 +96,23 @@ fn http() -> &'static reqwest::Client {
     CLIENT.get_or_init(reqwest::Client::new)
 }
 
-#[derive(Deserialize)]
-struct ResolveResponse {
-    value: String,
+/// POST `body` to `/v1/internal/<provider>/<op>`, authenticated as the gateway.
+async fn internal_post(
+    provider: &str,
+    op: &str,
+    body: &serde_json::Value,
+    timeout: Duration,
+) -> Result<reqwest::Response, reqwest::Error> {
+    http()
+        .post(format!(
+            "{}/v1/internal/{provider}/{op}",
+            internal_api_url()
+        ))
+        .header("X-Gateway-Secret", internal_secret())
+        .timeout(timeout)
+        .json(body)
+        .send()
+        .await
 }
 
 /// The Node API formats errors as `{ "error": { "message": ..., "type": ... } }`.
@@ -110,6 +124,24 @@ struct ErrorBody {
 #[derive(Deserialize)]
 struct ErrorDetail {
     message: Option<String>,
+}
+
+/// A failed response's status and the API's message, or, when it sent none,
+/// `internal <label> API returned <status>`.
+async fn internal_failure(resp: reqwest::Response, label: &str) -> (u16, String) {
+    let status = resp.status();
+    let msg = match resp.json::<ErrorBody>().await {
+        Ok(ErrorBody {
+            error: Some(ErrorDetail { message: Some(m) }),
+        }) => m,
+        _ => format!("internal {label} API returned {status}"),
+    };
+    (status.as_u16(), msg)
+}
+
+#[derive(Deserialize)]
+struct ResolveResponse {
+    value: String,
 }
 
 /// Bind a single-use one-time token to a reusable KSM config. The token is
@@ -230,15 +262,7 @@ async fn send_with_timeout(
     body: &serde_json::Value,
     timeout: Duration,
 ) -> Result<reqwest::Response, KeeperSecurityError> {
-    http()
-        .post(format!(
-            "{}/v1/internal/keepersecurity/{op}",
-            internal_api_url()
-        ))
-        .header("X-Gateway-Secret", internal_secret())
-        .timeout(timeout)
-        .json(body)
-        .send()
+    internal_post("keepersecurity", op, body, timeout)
         .await
         .map_err(|e| {
             KeeperSecurityError::Transient(format!("internal keepersecurity API unreachable: {e}"))
@@ -246,14 +270,8 @@ async fn send_with_timeout(
 }
 
 async fn classify(resp: reqwest::Response) -> KeeperSecurityError {
-    let status = resp.status();
-    let msg = match resp.json::<ErrorBody>().await {
-        Ok(ErrorBody {
-            error: Some(ErrorDetail { message: Some(m) }),
-        }) => m,
-        _ => format!("internal keepersecurity API returned {status}"),
-    };
-    classify_status(status.as_u16(), msg)
+    let (status, msg) = internal_failure(resp, "keepersecurity").await;
+    classify_status(status, msg)
 }
 
 /// Map the internal API's status to an error kind. Only 403 means Keeper
@@ -315,19 +333,21 @@ mod tests {
         assert_eq!(
             health,
             KeeperSecurityHealth {
-                record_count: Some(3),
+                record_count: 3,
                 expires_on: Some("2026-12-01T00:00:00.000Z".into()),
                 warnings: vec!["w".into()],
             }
         );
     }
 
-    // An API server from before these fields answers `{ "valid": true }`.
+    // The count is what tells "connected" from "connected, can read nothing":
+    // a response without it is not a health report.
     #[test]
-    fn health_tolerates_an_older_api_server() {
-        let health: KeeperSecurityHealth =
-            serde_json::from_value(serde_json::json!({ "valid": true })).unwrap();
-        assert_eq!(health, KeeperSecurityHealth::default());
+    fn health_requires_the_record_count() {
+        assert!(serde_json::from_value::<KeeperSecurityHealth>(
+            serde_json::json!({ "valid": true })
+        )
+        .is_err());
     }
 
     #[test]

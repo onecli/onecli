@@ -11,6 +11,7 @@
 //! disconnect or re-pair made through any gateway instance takes effect
 //! everywhere on the next request.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -137,6 +138,9 @@ struct KeeperSecuritySession {
     /// reached it. Set by any call (status, resolve, picker), cleared by the
     /// next one Keeper accepts.
     access_denied: Mutex<bool>,
+    /// Counts the denials recorded, so a call that started before one can tell
+    /// its result is stale. Only changed while `access_denied` is locked.
+    denial_epoch: AtomicU64,
     /// What the last successful connectivity check reported (records shared,
     /// access expiry, warnings).
     health: Mutex<Option<KeeperSecurityHealth>>,
@@ -165,6 +169,7 @@ impl KeeperSecuritySession {
             error_until: Mutex::new(None),
             last_ok: Mutex::new(None),
             access_denied: Mutex::new(false),
+            denial_epoch: AtomicU64::new(0),
             health: Mutex::new(None),
             resolve_error: Mutex::new(None),
         }
@@ -179,6 +184,12 @@ impl KeeperSecuritySession {
             .is_some_and(|t| Instant::now() < t)
     }
 
+    /// Drop cached references past their TTL, so an active session does not
+    /// keep values for references nothing asks for any more.
+    fn drop_expired(&self, now: Instant) {
+        self.ref_cache.retain(|_, c| c.expires_at > now);
+    }
+
     fn is_access_denied(&self) -> bool {
         *self.access_denied.lock().expect("session lock poisoned")
     }
@@ -187,12 +198,37 @@ impl KeeperSecuritySession {
     /// does not hammer Keeper with calls it will refuse, and stop serving
     /// values resolved before the revocation (and a stale "connected").
     fn mark_access_denied(&self, msg: &str) {
-        *self.access_denied.lock().expect("session lock poisoned") = true;
+        {
+            let mut denied = self.access_denied.lock().expect("session lock poisoned");
+            *denied = true;
+            self.denial_epoch.fetch_add(1, Ordering::SeqCst);
+        }
         *self.last_error.lock().expect("session lock poisoned") = Some(msg.to_string());
         *self.error_until.lock().expect("session lock poisoned") =
             Some(Instant::now() + ERROR_COOLDOWN);
         *self.last_ok.lock().expect("session lock poisoned") = None;
         self.ref_cache.clear();
+    }
+
+    /// Keep a value resolved by a call that began at `started_epoch`, unless a
+    /// denial was recorded since: Keeper may have refused the application
+    /// while that call was in flight, so its result must neither clear the
+    /// denial nor be cached. Ordered against `mark_access_denied` by the lock.
+    fn record_resolved(&self, started_epoch: u64, reference: &str, value: &str) -> bool {
+        let mut denied = self.access_denied.lock().expect("session lock poisoned");
+        if self.denial_epoch.load(Ordering::SeqCst) != started_epoch {
+            return false;
+        }
+        *denied = false;
+        *self.last_error.lock().expect("session lock poisoned") = None;
+        self.ref_cache.insert(
+            reference.to_string(),
+            CachedRef {
+                value: Some(value.to_string()),
+                expires_at: Instant::now() + RESOLVE_CACHE_TTL,
+            },
+        );
+        true
     }
 
     fn mark_reachable(&self) {
@@ -224,12 +260,8 @@ impl KeeperSecuritySession {
     /// either way, so every failed connectivity check reads
     /// `connection_failed`, with the detail in `last_error`.
     fn status_data(&self, connected: bool) -> serde_json::Value {
-        let health = self
-            .health
-            .lock()
-            .expect("session lock poisoned")
-            .clone()
-            .unwrap_or_default();
+        // None until a connectivity check has succeeded: nothing is known yet.
+        let health = self.health.lock().expect("session lock poisoned").clone();
         let last_error = self
             .last_error
             .lock()
@@ -237,7 +269,7 @@ impl KeeperSecuritySession {
             .clone();
         let reason = if self.is_access_denied() || (!connected && last_error.is_some()) {
             Some(REASON_CONNECTION_FAILED)
-        } else if connected && health.record_count == Some(0) {
+        } else if connected && health.as_ref().is_some_and(|h| h.record_count == 0) {
             Some("no_records")
         } else {
             None
@@ -245,9 +277,9 @@ impl KeeperSecuritySession {
         serde_json::json!({
             "last_error": last_error,
             "reason": reason,
-            "record_count": health.record_count,
-            "expires_on": health.expires_on,
-            "warnings": health.warnings,
+            "record_count": health.as_ref().map(|h| h.record_count),
+            "expires_on": health.as_ref().and_then(|h| h.expires_on.clone()),
+            "warnings": health.map(|h| h.warnings).unwrap_or_default(),
             "resolve_error": *self.resolve_error.lock().expect("session lock poisoned"),
         })
     }
@@ -269,8 +301,12 @@ impl KeeperSecuritySourceProvider {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(EVICTION_INTERVAL).await;
+                let now = Instant::now();
                 let mut to_evict = Vec::new();
                 for entry in sessions_clone.iter() {
+                    // A reference no longer asked for (deleted or changed) is
+                    // never looked up again; drop its value once it expires.
+                    entry.value().drop_expired(now);
                     let last = *entry
                         .value()
                         .last_used
@@ -423,11 +459,16 @@ impl KeeperSecuritySourceProvider {
             ));
         }
 
+        let started_epoch = session.denial_epoch.load(Ordering::SeqCst);
         match keepersecurity_api::resolve(session.decrypted_config.expose(), keepersecurity_ref)
             .await
         {
             Ok(value) if !value.is_empty() => {
-                session.mark_reachable();
+                if !session.record_resolved(started_epoch, keepersecurity_ref, &value) {
+                    return Err(ExternalSourceError::Forbidden(
+                        "keepersecurity refused the Secrets Manager application".into(),
+                    ));
+                }
                 {
                     let mut failed = session.resolve_error.lock().expect("session lock poisoned");
                     if failed
@@ -437,13 +478,6 @@ impl KeeperSecuritySourceProvider {
                         *failed = None;
                     }
                 }
-                session.ref_cache.insert(
-                    keepersecurity_ref.to_string(),
-                    CachedRef {
-                        value: Some(value.clone()),
-                        expires_at: Instant::now() + RESOLVE_CACHE_TTL,
-                    },
-                );
                 Ok(value)
             }
             Ok(_) => {
@@ -525,7 +559,7 @@ impl ExternalSourceProvider for KeeperSecuritySourceProvider {
         // works with: a one-time token is single-use, so it is bound to a
         // config (JSON) first and then discarded; a pasted config is decoded
         // in the format the user chose. Either way it is validated with Keeper
-        // before it is persisted.
+        // before it is persisted (binding validates as part of the bind).
         let ksm_config: String = match parse_pair_input(params)? {
             PairInput::Config(cfg, format) => {
                 keepersecurity_api::validate_pasted(cfg, format.as_str())
@@ -536,9 +570,9 @@ impl ExternalSourceProvider for KeeperSecuritySourceProvider {
                 let bound = keepersecurity_api::bind(token)
                     .await
                     .map_err(|e| anyhow!("one-time token binding failed: {e}"))?;
-                keepersecurity_api::validate(&bound)
-                    .await
-                    .map_err(|e| anyhow!("config validation failed: {e}"))?;
+                // Binding already reads Keeper with the new config, so it is
+                // validated; a second call could only fail the pairing after
+                // the single-use token has been consumed.
                 bound
             }
         };
@@ -838,8 +872,9 @@ mod tests {
 
     fn healthy(records: u64) -> KeeperSecurityHealth {
         KeeperSecurityHealth {
-            record_count: Some(records),
-            ..Default::default()
+            record_count: records,
+            expires_on: None,
+            warnings: Vec::new(),
         }
     }
 
@@ -863,10 +898,12 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_record_count_is_not_no_records() {
+    fn no_check_yet_is_not_no_records() {
         let s = session();
-        *s.health.lock().unwrap() = Some(KeeperSecurityHealth::default());
-        assert_eq!(s.status_data(true)["reason"], serde_json::Value::Null);
+        assert!(s.health.lock().unwrap().is_none());
+        let data = s.status_data(true);
+        assert_eq!(data["reason"], serde_json::Value::Null);
+        assert_eq!(data["record_count"], serde_json::Value::Null);
     }
 
     #[test]
@@ -913,6 +950,51 @@ mod tests {
         assert!(s.in_error_cooldown());
         assert!(!s.is_access_denied());
         assert_eq!(s.status_data(false)["last_error"], "bad config");
+    }
+
+    // A resolve that began before Keeper refused the application must not
+    // undo the refusal or put its value back in the cache.
+    #[test]
+    fn a_resolve_started_before_a_denial_is_discarded() {
+        let s = session();
+        let started = s.denial_epoch.load(Ordering::SeqCst);
+        s.mark_access_denied("denied");
+        assert!(!s.record_resolved(started, "keeper://U/field/f", "v"));
+        assert!(s.is_access_denied());
+        assert!(s.ref_cache.is_empty());
+    }
+
+    #[test]
+    fn a_resolve_after_the_denial_clears_it() {
+        let s = session();
+        s.mark_access_denied("denied");
+        let started = s.denial_epoch.load(Ordering::SeqCst);
+        assert!(s.record_resolved(started, "keeper://U/field/f", "v"));
+        assert!(!s.is_access_denied());
+        assert!(s.ref_cache.contains_key("keeper://U/field/f"));
+    }
+
+    #[test]
+    fn expired_references_are_swept_and_live_ones_kept() {
+        let s = session();
+        let now = Instant::now();
+        s.ref_cache.insert(
+            "old".into(),
+            CachedRef {
+                value: Some("v".into()),
+                expires_at: now - Duration::from_secs(1),
+            },
+        );
+        s.ref_cache.insert(
+            "live".into(),
+            CachedRef {
+                value: Some("v".into()),
+                expires_at: now + Duration::from_secs(60),
+            },
+        );
+        s.drop_expired(now);
+        assert!(!s.ref_cache.contains_key("old"));
+        assert!(s.ref_cache.contains_key("live"));
     }
 
     #[test]

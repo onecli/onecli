@@ -184,9 +184,11 @@ describe("the panel, closed and opening", () => {
   it("shows skeleton rows, then every password manager, for this vault", async () => {
     api.list.mockResolvedValue(page([]));
     show();
-    expect(
-      screen.getByRole("status", { name: "Loading external sources" }),
-    ).toBeInTheDocument();
+    const loading = screen.getByRole("status", {
+      name: "Loading external sources",
+    });
+    // As many skeleton rows as the loaded list has rows, so nothing moves.
+    expect(loading.children).toHaveLength(3);
     const panel = within(await screen.findByRole("dialog"));
     expect(
       panel.getByRole("heading", { name: "External sources" }),

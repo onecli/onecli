@@ -120,6 +120,29 @@ export const STANDING_WORDS: Record<
   paired: "Paired",
 };
 
+/**
+ * The gateway's extra detail on a connected source, as sentences: a source
+ * that shares nothing, and the last reference an agent could not read.
+ */
+export const statusNotes = (
+  provider: SourceProvider,
+  status: SourceStatus | undefined,
+): string[] => {
+  if (!status) return [];
+  const notes: string[] = [];
+  if (status.reachable && status.reason === "no_records") {
+    notes.push(
+      `${SOURCE_NAMES[provider]} shares no records with OneCLI. Share the records your keys point at with its Secrets Manager application.`,
+    );
+  }
+  if (status.resolveError) {
+    notes.push(
+      `Could not read ${status.resolveError.ref}: ${status.resolveError.message}`,
+    );
+  }
+  return notes;
+};
+
 /** "Connected 4 Nov 2026", or "Not connected". */
 export const statusLine = (createdAt: string | null): string => {
   if (createdAt === null) return "Not connected";

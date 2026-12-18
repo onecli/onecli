@@ -16,6 +16,7 @@ import {
   sourceUse,
   standingOf,
   statusLine,
+  statusNotes,
 } from "./source-words";
 
 export interface SourceRowProps {
@@ -40,6 +41,7 @@ export const SourceRow = ({ vault, provider, source }: SourceRowProps) => {
   const name = SOURCE_NAMES[provider];
   const standing = standingOf(paired, status.data);
   const unchecked = paired && status.isError;
+  const notes = paired ? statusNotes(provider, status.data) : [];
 
   return (
     <li className="flex flex-col gap-3 px-4 py-3">
@@ -55,6 +57,14 @@ export const SourceRow = ({ vault, provider, source }: SourceRowProps) => {
               {sourceUse(source.sessionsCanList)}
             </span>
           ) : null}
+          {notes.map((note) => (
+            <span
+              key={note}
+              className="block text-xs break-words text-amber-700 dark:text-amber-300"
+            >
+              {note}
+            </span>
+          ))}
         </span>
         {standing === "not_connected" ? (
           connecting ? null : (

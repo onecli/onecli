@@ -38,6 +38,10 @@ export type PairInput =
 export const KEEPER_METHODS = ["one_time_token", "base64", "json"] as const;
 export type KeeperMethod = (typeof KEEPER_METHODS)[number];
 
+/** Whether `value` is one of the Keeper connection methods. */
+export const isKeeperMethod = (value: string): value is KeeperMethod =>
+  KEEPER_METHODS.some((m) => m === value);
+
 /** Why a call to the gateway failed, as the screens word it. */
 export type SourceFailure =
   | "rejected"
@@ -63,12 +67,29 @@ export interface SourceStatus {
   paired: boolean;
   /** The gateway reached the password manager with it. */
   reachable: boolean;
+  /**
+   * What the gateway reports beyond reachable, when it says: `no_records`
+   * (reached, but nothing is shared with it), and the last reference an
+   * agent request could not read. Never a value.
+   */
+  reason?: string;
+  resolveError?: { ref: string; message: string };
 }
 
 const statusSchema = z.object({
   connected: z.boolean().optional(),
   status_data: z
-    .object({ last_error: z.string().nullable().optional() })
+    .object({
+      last_error: z.string().nullable().optional(),
+      // Extra detail: a shape this build does not know is dropped, not a
+      // failed status.
+      reason: z.string().nullable().optional().catch(undefined),
+      resolve_error: z
+        .object({ ref: z.string(), message: z.string() })
+        .nullable()
+        .optional()
+        .catch(undefined),
+    })
     .nullable()
     .optional(),
 });
@@ -149,6 +170,8 @@ export const status = async (
   return {
     paired: connected || data !== null,
     reachable: connected && !data?.last_error,
+    ...(data?.reason ? { reason: data.reason } : {}),
+    ...(data?.resolve_error ? { resolveError: data.resolve_error } : {}),
   };
 };
 

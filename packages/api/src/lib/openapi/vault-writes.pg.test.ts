@@ -804,6 +804,7 @@ describe.skipIf(!PROOF_URL)(
           {
             valueSource: "onepassword",
             opRef: "op://vault/item/field",
+            keepersecurityRef: null,
             hostPattern: "api.example.com",
             pathPattern: null,
             injectionConfig: { headerName: "x-key", valueFormat: "{value}" },

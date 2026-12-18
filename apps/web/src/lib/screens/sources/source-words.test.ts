@@ -15,6 +15,7 @@ import {
   sourceUse,
   standingOf,
   statusLine,
+  statusNotes,
   unpairProblem,
 } from "./source-words";
 
@@ -260,5 +261,29 @@ describe("the disconnect dialog's words", () => {
     expect(disconnectEffect("Engineering", undefined)).toBe(
       "Agent sessions on Engineering stop getting credentials from it on their next request.",
     );
+  });
+});
+
+describe("statusNotes", () => {
+  const ok = { paired: true, reachable: true };
+
+  it("says nothing without detail, or before the gateway answers", () => {
+    expect(statusNotes("keepersecurity", ok)).toEqual([]);
+    expect(statusNotes("keepersecurity", undefined)).toEqual([]);
+  });
+
+  it("says a connected source shares no records", () => {
+    expect(
+      statusNotes("keepersecurity", { ...ok, reason: "no_records" })[0],
+    ).toContain("shares no records");
+  });
+
+  it("names the reference an agent could not read, and why", () => {
+    const [note] = statusNotes("keepersecurity", {
+      ...ok,
+      resolveError: { ref: "keeper://U/field/f", message: "no such field" },
+    });
+    expect(note).toContain("keeper://U/field/f");
+    expect(note).toContain("no such field");
   });
 });

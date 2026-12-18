@@ -15,6 +15,7 @@ import { SecretInput } from "@/components/secret-input";
 import { usePairSource } from "@/hooks/use-sources";
 import {
   KEEPER_METHODS,
+  isKeeperMethod,
   type KeeperMethod,
   type PairInput,
   type SourceProvider,
@@ -102,7 +103,9 @@ export const ConnectSourceForm = ({
           <Select
             value={method}
             onValueChange={(next) => {
-              setMethod(next as KeeperMethod);
+              // Only the methods listed below can be picked; anything else is ignored.
+              if (!isKeeperMethod(next)) return;
+              setMethod(next);
               // A token is not a config: what was typed for one is dropped.
               setTyped("");
               pair.reset();

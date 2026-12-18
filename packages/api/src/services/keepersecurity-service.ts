@@ -1,5 +1,5 @@
 /**
- * Keeper Secrets Manager (KSM) SDK service — the only place that talks to Keeper.
+ * Keeper Secrets Manager (KSM) SDK service: the only place that talks to Keeper.
  *
  * A stateless `config + keeper:// ref → value` function, plus the picker's
  * record/field listing. The caller sends the (decrypted) KSM config with each
@@ -37,12 +37,16 @@ interface KeeperFailure {
  * Keeper application access",...}`. Pull out the code and the readable
  * message; anything else (network errors, SDK errors) passes through as is.
  */
+/** A JSON object (not an array or null), its values unchecked. */
+const isObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
 export const keeperFailure = (err: unknown): KeeperFailure => {
   const raw = errMessage(err);
   try {
     const body: unknown = JSON.parse(raw);
-    if (typeof body === "object" && body !== null && !Array.isArray(body)) {
-      const b = body as Record<string, unknown>;
+    if (isObject(body)) {
+      const b = body;
       const str = (v: unknown) =>
         typeof v === "string" && v.trim() ? v : undefined;
       const code = str(b.result_code) ?? str(b.error);
@@ -63,11 +67,42 @@ export const keeperFailure = (err: unknown): KeeperFailure => {
 export const accessDeniedMessage = (keeperMessage: string): string =>
   `Keeper refused OneCLI's Secrets Manager application: ${keeperMessage}`;
 
+/** Node network error codes: Keeper could not be reached or dropped us. */
+const NETWORK_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "ETIMEDOUT",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EPIPE",
+]);
+
+/**
+ * Keeper could not be reached or failed on its side (a timeout, a dropped
+ * connection, a 5xx), as opposed to Keeper answering that the request is
+ * wrong. The SDK reports an unrecognized HTTP failure as
+ * `unknown ksm error, code <status>`.
+ */
+const isOutage = (err: unknown, message: string): boolean => {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (typeof code === "string" && NETWORK_CODES.has(code)) return true;
+  return (
+    /timed out after \d+\s*ms|socket hang up|fetch failed|ksm error, code 5\d\d/i.test(
+      message,
+    ) ||
+    /\b(ECONNRESET|ETIMEDOUT|ENOTFOUND|ECONNREFUSED|EAI_AGAIN)\b/.test(message)
+  );
+};
+
 /**
  * Turn a Keeper SDK failure into a ServiceError. `access_denied` is FORBIDDEN
  * (the whole connection is unusable until something changes in Keeper or it
- * is re-paired); anything else is BAD_REQUEST, prefixed with what was being
- * attempted.
+ * is re-paired); an outage (network or server failure) is UNAVAILABLE, so the
+ * gateway retries after a cooldown instead of caching a bad reference;
+ * anything else is BAD_REQUEST, prefixed with what was being attempted.
  */
 const keeperError = (
   prefix: string,
@@ -81,9 +116,13 @@ const keeperError = (
     { ...logFields, code: failure.code, err: failure.message },
     `keepersecurity call failed: ${prefix}`,
   );
-  return failure.code === "access_denied"
-    ? new ServiceError("FORBIDDEN", accessDeniedMessage(failure.message))
-    : new ServiceError("BAD_REQUEST", `${prefix}: ${failure.message}`);
+  if (failure.code === "access_denied") {
+    return new ServiceError("FORBIDDEN", accessDeniedMessage(failure.message));
+  }
+  return new ServiceError(
+    isOutage(err, failure.message) ? "UNAVAILABLE" : "BAD_REQUEST",
+    `${prefix}: ${failure.message}`,
+  );
 };
 
 /**
@@ -144,10 +183,8 @@ const parseConfigObject = (
   } catch {
     throw badConfig(notJson);
   }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw badConfig("expected a JSON object");
-  }
-  return parsed as Record<string, unknown>;
+  if (!isObject(parsed)) throw badConfig("expected a JSON object");
+  return parsed;
 };
 
 /**
@@ -325,6 +362,9 @@ const humanize = (type: string): string =>
 
 const asString = (v: unknown): string => (typeof v === "string" ? v : "");
 
+/** A record field as the SDK hands it over: any object; its parts are read as unknown. */
+const isRawField = (v: unknown): v is RawField => isObject(v);
+
 /**
  * The parameter that addresses `field` unambiguously within `list`.
  *
@@ -367,7 +407,8 @@ export const listRecordFields = (
 
   for (const [selector, raw] of sections) {
     if (!Array.isArray(raw)) continue;
-    const list = raw as RawField[];
+    // A malformed entry (not an object) is skipped, not read.
+    const list = raw.filter(isRawField);
     for (const field of list) {
       const type = asString(field.type);
       if (UNPICKABLE_FIELD_TYPES.has(type)) continue;
@@ -433,7 +474,8 @@ export const listRecords = async (
           { err: errMessage(err) },
           "keepersecurity folder listing failed; showing records without folders",
         );
-        return [] as KeeperFolder[];
+        const none: KeeperFolder[] = [];
+        return none;
       }),
     ]);
     const byUid = new Map(folders.map((f) => [f.folderUid, f]));
@@ -458,7 +500,7 @@ export const listRecords = async (
   }
 };
 
-/** List one record's referenceable fields — labels and refs, never values. */
+/** List one record's referenceable fields: labels and refs, never values. */
 export const getRecordFields = async (
   config: string,
   recordUid: string,

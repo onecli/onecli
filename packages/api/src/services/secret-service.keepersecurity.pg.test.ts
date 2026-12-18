@@ -8,6 +8,7 @@ import {
   vi,
 } from "vitest";
 import { proofDatabaseUrl } from "../testing/pg-proof";
+import type { CreateSecretInput } from "../validations/secret";
 import { CAN_SEAL } from "../testing/crypto-stand-in";
 
 // Pinned onprem: createSecret's auto-attach runs the self-host grant path (see
@@ -24,7 +25,7 @@ vi.hoisted(() => {
  *    and the crypto provider is never asked to encrypt;
  *  - switching a secret between sources clears the other source's column, so a
  *    row never carries two competing sources;
- *  - Keeper is workspace-scoped only (an org secret has no single connection);
+ *  - Keeper is vault-scoped only (an org secret has no single connection);
  *  - a Keeper secret cannot be created or switched to without a reference;
  *  - another workspace's secret is unreachable from this one.
  *
@@ -53,16 +54,19 @@ const reset = async () => {
   });
 };
 
-const keepersecuritySecret = (extra: Record<string, unknown> = {}) =>
-  secrets.createSecret({ workspaceId: WORKSPACE }, {
-    name: "Keeper token",
-    type: "generic",
-    valueSource: "keepersecurity",
-    keepersecurityRef: REF,
-    hostPattern: "api.example.com",
-    injectionConfig: INJECT,
-    ...extra,
-  } as never);
+const keepersecuritySecret = (extra: Partial<CreateSecretInput> = {}) =>
+  secrets.createSecret(
+    { workspaceId: WORKSPACE },
+    {
+      name: "Keeper token",
+      type: "generic",
+      valueSource: "keepersecurity",
+      keepersecurityRef: REF,
+      hostPattern: "api.example.com",
+      injectionConfig: INJECT,
+      ...extra,
+    },
+  );
 
 const row = (id: string) => db.secret.findUniqueOrThrow({ where: { id } });
 
@@ -170,17 +174,22 @@ describe.skipIf(!PROOF_URL)(
 
       it("refuses an organisation-scoped Keeper secret (no single connection to resolve through)", async () => {
         await expect(
-          secrets.createSecret({ organizationId: ORG }, {
-            name: "org keepersecurity",
-            type: "generic",
-            valueSource: "keepersecurity",
-            keepersecurityRef: REF,
-            hostPattern: "api.example.com",
-            injectionConfig: INJECT,
-          } as never),
+          secrets.createSecret(
+            { organizationId: ORG },
+            {
+              name: "org keepersecurity",
+              type: "generic",
+              valueSource: "keepersecurity",
+              keepersecurityRef: REF,
+              hostPattern: "api.example.com",
+              injectionConfig: INJECT,
+            },
+          ),
         ).rejects.toMatchObject({
           code: "BAD_REQUEST",
-          message: expect.stringContaining("workspace-scoped"),
+          message: expect.stringContaining(
+            "only available for secrets in a vault",
+          ),
         });
         expect(await db.secret.count({ where: { organizationId: ORG } })).toBe(
           0,
@@ -195,13 +204,16 @@ describe.skipIf(!PROOF_URL)(
       });
 
       it("control: an inline secret still encrypts its value and stores no reference", async () => {
-        const created = await secrets.createSecret({ workspaceId: WORKSPACE }, {
-          name: "inline",
-          type: "generic",
-          value: "plain-value",
-          hostPattern: "api.example.com",
-          injectionConfig: INJECT,
-        } as never);
+        const created = await secrets.createSecret(
+          { workspaceId: WORKSPACE },
+          {
+            name: "inline",
+            type: "generic",
+            value: "plain-value",
+            hostPattern: "api.example.com",
+            injectionConfig: INJECT,
+          },
+        );
         const stored = await row(created.id);
         expect(stored.valueSource).toBe("inline");
         expect(stored.encryptedValue).toBe("enc:plain-value");
@@ -213,12 +225,12 @@ describe.skipIf(!PROOF_URL)(
     describe("list", () => {
       it("returns the reference, never a value", async () => {
         await keepersecuritySecret();
-        const [item] = await secrets.listSecrets({ workspaceId: WORKSPACE });
-        expect(item).toMatchObject({
+        const [listed] = await secrets.listSecrets({ workspaceId: WORKSPACE });
+        expect(listed).toMatchObject({
           valueSource: "keepersecurity",
           keepersecurityRef: REF,
         });
-        expect(JSON.stringify(item)).not.toContain('encryptedValue":"');
+        expect(JSON.stringify(listed)).not.toContain('encryptedValue":"');
       });
     });
 
@@ -255,7 +267,7 @@ describe.skipIf(!PROOF_URL)(
           keepersecurityRef:
             "keeper://qnXEdBFVi2Gm1UFehAsjew/custom_field/API Key",
           keepersecurityDisplay: next,
-        } as never);
+        });
         expect((await row(created.id)).metadata).toEqual({
           keepersecurityDisplay: next,
         });
@@ -268,24 +280,27 @@ describe.skipIf(!PROOF_URL)(
         await secrets.updateSecret({ workspaceId: WORKSPACE }, created.id, {
           valueSource: "keepersecurity",
           keepersecurityRef: "keeper://AAAAAAAAAAAAAAAAAAAAAA/field/login",
-        } as never);
+        });
         expect((await row(created.id)).metadata).toBeNull();
       });
     });
 
     describe("update: switching sources", () => {
       it("inline → Keeper clears the stored value", async () => {
-        const inline = await secrets.createSecret({ workspaceId: WORKSPACE }, {
-          name: "was inline",
-          type: "generic",
-          value: "old-plain",
-          hostPattern: "api.example.com",
-          injectionConfig: INJECT,
-        } as never);
+        const inline = await secrets.createSecret(
+          { workspaceId: WORKSPACE },
+          {
+            name: "was inline",
+            type: "generic",
+            value: "old-plain",
+            hostPattern: "api.example.com",
+            injectionConfig: INJECT,
+          },
+        );
         await secrets.updateSecret({ workspaceId: WORKSPACE }, inline.id, {
           valueSource: "keepersecurity",
           keepersecurityRef: REF,
-        } as never);
+        });
         const stored = await row(inline.id);
         expect(stored).toMatchObject({
           valueSource: "keepersecurity",
@@ -300,7 +315,7 @@ describe.skipIf(!PROOF_URL)(
         await secrets.updateSecret({ workspaceId: WORKSPACE }, created.id, {
           valueSource: "inline",
           value: "now-plain",
-        } as never);
+        });
         const stored = await row(created.id);
         expect(stored).toMatchObject({
           valueSource: "inline",
@@ -310,18 +325,21 @@ describe.skipIf(!PROOF_URL)(
       });
 
       it("1Password → Keeper clears the 1Password reference", async () => {
-        const op = await secrets.createSecret({ workspaceId: WORKSPACE }, {
-          name: "was 1password",
-          type: "generic",
-          valueSource: "onepassword",
-          opRef: "op://vault/item/field",
-          hostPattern: "api.example.com",
-          injectionConfig: INJECT,
-        } as never);
+        const op = await secrets.createSecret(
+          { workspaceId: WORKSPACE },
+          {
+            name: "was 1password",
+            type: "generic",
+            valueSource: "onepassword",
+            opRef: "op://vault/item/field",
+            hostPattern: "api.example.com",
+            injectionConfig: INJECT,
+          },
+        );
         await secrets.updateSecret({ workspaceId: WORKSPACE }, op.id, {
           valueSource: "keepersecurity",
           keepersecurityRef: REF,
-        } as never);
+        });
         expect(await row(op.id)).toMatchObject({
           valueSource: "keepersecurity",
           keepersecurityRef: REF,
@@ -334,7 +352,7 @@ describe.skipIf(!PROOF_URL)(
         await secrets.updateSecret({ workspaceId: WORKSPACE }, created.id, {
           valueSource: "onepassword",
           opRef: "op://vault/item/field",
-        } as never);
+        });
         expect(await row(created.id)).toMatchObject({
           valueSource: "onepassword",
           opRef: "op://vault/item/field",
@@ -347,22 +365,25 @@ describe.skipIf(!PROOF_URL)(
         await secrets.updateSecret({ workspaceId: WORKSPACE }, created.id, {
           valueSource: "keepersecurity",
           keepersecurityRef: REF2,
-        } as never);
+        });
         expect((await row(created.id)).keepersecurityRef).toBe(REF2);
       });
 
       it("refuses to switch to Keeper without a reference, leaving the row untouched", async () => {
-        const inline = await secrets.createSecret({ workspaceId: WORKSPACE }, {
-          name: "stay inline",
-          type: "generic",
-          value: "keep-me",
-          hostPattern: "api.example.com",
-          injectionConfig: INJECT,
-        } as never);
+        const inline = await secrets.createSecret(
+          { workspaceId: WORKSPACE },
+          {
+            name: "stay inline",
+            type: "generic",
+            value: "keep-me",
+            hostPattern: "api.example.com",
+            injectionConfig: INJECT,
+          },
+        );
         await expect(
           secrets.updateSecret({ workspaceId: WORKSPACE }, inline.id, {
             valueSource: "keepersecurity",
-          } as never),
+          }),
         ).rejects.toMatchObject({
           code: "BAD_REQUEST",
           message: expect.stringContaining("keepersecurity reference"),
@@ -375,21 +396,26 @@ describe.skipIf(!PROOF_URL)(
       });
 
       it("refuses to switch an organisation secret to Keeper", async () => {
-        const orgSecret = await secrets.createSecret({ organizationId: ORG }, {
-          name: "org inline",
-          type: "generic",
-          value: "org-value",
-          hostPattern: "api.example.com",
-          injectionConfig: INJECT,
-        } as never);
+        const orgSecret = await secrets.createSecret(
+          { organizationId: ORG },
+          {
+            name: "org inline",
+            type: "generic",
+            value: "org-value",
+            hostPattern: "api.example.com",
+            injectionConfig: INJECT,
+          },
+        );
         await expect(
           secrets.updateSecret({ organizationId: ORG }, orgSecret.id, {
             valueSource: "keepersecurity",
             keepersecurityRef: REF,
-          } as never),
+          }),
         ).rejects.toMatchObject({
           code: "BAD_REQUEST",
-          message: expect.stringContaining("workspace-scoped"),
+          message: expect.stringContaining(
+            "only available for secrets in a vault",
+          ),
         });
         await db.secret.deleteMany({ where: { organizationId: ORG } });
       });
@@ -402,7 +428,7 @@ describe.skipIf(!PROOF_URL)(
           secrets.updateSecret({ workspaceId: OTHER_WORKSPACE }, created.id, {
             valueSource: "keepersecurity",
             keepersecurityRef: REF2,
-          } as never),
+          }),
         ).rejects.toMatchObject({ code: "NOT_FOUND" });
         expect((await row(created.id)).keepersecurityRef).toBe(REF);
       });

@@ -11,6 +11,14 @@ const sdk = vi.hoisted(() => ({
 
 vi.mock("@keeper-security/secrets-manager-core", () => sdk);
 
+const log = vi.hoisted(() => ({
+  warn: vi.fn(),
+  info: vi.fn(),
+  error: vi.fn(),
+  debug: vi.fn(),
+}));
+vi.mock("../lib/logger", () => ({ logger: { ...log, child: () => log } }));
+
 import {
   accessDeniedMessage,
   bindOneTimeToken,
@@ -183,10 +191,24 @@ describe("resolveSecret", () => {
     );
   });
 
-  it("never puts the resolved value in an error", async () => {
-    sdk.getNotationResults.mockRejectedValue(new Error("boom"));
+  it.each([
+    [
+      "a timeout",
+      new Error("Request to https://keepersecurity.com timed out after 7000ms"),
+    ],
+    [
+      "a dropped connection",
+      Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }),
+    ],
+    [
+      "an unresolved host",
+      Object.assign(new Error("getaddrinfo"), { code: "ENOTFOUND" }),
+    ],
+    ["a server error", new Error("unknown ksm error, code 503")],
+  ])("maps %s to UNAVAILABLE, not a bad reference", async (_name, failure) => {
+    sdk.getNotationResults.mockRejectedValue(failure);
     const err = await rejection(resolveSecret(CONFIG_JSON, REF));
-    expect(err.message).not.toContain("hunter2");
+    expect(err.code).toBe("UNAVAILABLE");
   });
 });
 
@@ -355,7 +377,7 @@ const record = (fields: Field[], custom: Field[] = []) => ({
 /**
  * Resolve a ref against a record the way the SDK's `getNotationResults` does,
  * but offline: parse with the SDK's REAL parser (so escaping is checked against
- * Keeper's own rules), then apply its matching rule — a field matches when the
+ * Keeper's own rules), then apply its matching rule: a field matches when the
  * parameter equals its type OR its label, and more than one match is an error.
  */
 const resolveOffline = async (
@@ -390,6 +412,18 @@ describe("escapeNotation", () => {
 });
 
 describe("listRecordFields", () => {
+  it("skips entries that are not fields, instead of reading them", () => {
+    const rec = {
+      recordUid: UID,
+      data: {
+        fields: [null, "login", 7, ["x"], { type: "password", value: ["v"] }],
+      },
+    };
+    expect(listRecordFields(rec).map((f) => f.ref)).toEqual([
+      `keeper://${UID}/field/password`,
+    ]);
+  });
+
   it("addresses standard fields by type and custom fields by label", async () => {
     const rec = record(
       [
@@ -507,7 +541,7 @@ describe("listRecordFields", () => {
 
   it("still counts an empty field when checking a selector is unique", () => {
     // Keeper's notation would match both `text` fields, so neither can be
-    // addressed by type — even though only one of them is shown.
+    // addressed by type, even though only one of them is shown.
     const rec = record(
       [],
       [
@@ -549,7 +583,7 @@ describe("listRecords", () => {
       data: { title: "Stripe", type: "login" },
     },
     { recordUid: "a", data: { title: "Anthropic", type: "general" } },
-    // Shared twice (directly and through a folder) — must appear once.
+    // Shared twice (directly and through a folder): must appear once.
     { recordUid: "a", folderUid: "sf", data: { title: "Anthropic" } },
   ];
 
@@ -682,5 +716,55 @@ describe("SDK call limits", () => {
     const err = await rejection(bindOneTimeToken("US:abc"));
     expect(err.code).toBe("RATE_LIMITED");
     expect(err.message).not.toMatch(/already used/);
+  });
+});
+
+// The config's keys and a one-time token are credentials. Each is planted in
+// what a failing call is given; neither the error a caller sees nor anything
+// logged may carry it. Keeper's own error text is passed on as written: it is
+// Keeper's answer, never a credential this process holds.
+describe("credentials stay out of errors and logs", () => {
+  const PLANTED = {
+    hostname: "keepersecurity.com",
+    clientId: "PLANTED-CLIENT-ID",
+    privateKey: "PLANTED-PRIVATE-KEY",
+    appKey: "PLANTED-APP-KEY",
+    serverPublicKeyId: "10",
+  };
+  const PLANTED_JSON = JSON.stringify(PLANTED);
+  const TOKEN = "US:PLANTED-ONE-TIME-TOKEN";
+  const SECRETS = [...Object.values(PLANTED).slice(1, 4), TOKEN];
+
+  const expectClean = (err: ServiceError) => {
+    const seen = JSON.stringify([
+      err.message,
+      log.warn.mock.calls,
+      log.error.mock.calls,
+    ]);
+    for (const planted of SECRETS) expect(seen).not.toContain(planted);
+  };
+
+  beforeEach(() => {
+    sdk.getNotationResults.mockRejectedValue(new Error("Keeper said no"));
+    sdk.getSecrets.mockRejectedValue(new Error("Keeper said no"));
+    sdk.getFolders.mockRejectedValue(new Error("Keeper said no"));
+    sdk.inMemoryStorage.mockReturnValue({});
+    sdk.initializeStorage.mockResolvedValue(undefined);
+  });
+
+  it.each([
+    ["resolving a reference", () => resolveSecret(PLANTED_JSON, REF)],
+    ["validating a config", () => validateConfig(PLANTED_JSON)],
+    ["listing records", () => listRecords(PLANTED_JSON)],
+    [
+      "reading a record's fields",
+      () => getRecordFields(PLANTED_JSON, "uid123"),
+    ],
+    ["binding a one-time token", () => bindOneTimeToken(TOKEN)],
+  ])("when %s fails", async (_name, call) => {
+    const err = await rejection(call());
+    // The failure was logged, so the log boundary was really exercised.
+    expect(log.warn).toHaveBeenCalled();
+    expectClean(err);
   });
 });

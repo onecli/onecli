@@ -147,7 +147,8 @@ const buildOnePasswordMetadata = (
     : Prisma.JsonNull;
 };
 
-// Keeper has no display labels; LLM keys resolved from Keeper are API-key mode.
+// Keeper's metadata: its display labels, when given, and API-key mode for an
+// LLM key, as with 1Password.
 const buildKeeperSecurityMetadata = (
   type: string,
   display: CreateSecretInput["keepersecurityDisplay"],
@@ -653,7 +654,7 @@ export const updateSecret = async (
     );
     data.opRef = null;
     data.keepersecurityRef = null;
-    // A new value: the item was rotated now.
+    // A new value: the service was rotated now.
     data.rotatedAt = new Date();
     newValue = { plaintext: value };
 
