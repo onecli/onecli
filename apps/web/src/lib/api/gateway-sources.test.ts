@@ -86,6 +86,41 @@ describe("status", () => {
     expect(await status("vault-1", "bitwarden")).toEqual({ paired, reachable });
   });
 
+  it("carries Keeper's safe detail: no shared records, a reference it could not read", async () => {
+    gatewayFetch.mockResolvedValue(
+      json({
+        connected: true,
+        status_data: {
+          last_error: null,
+          reason: "no_records",
+          resolve_error: {
+            ref: "keeper://U/field/f",
+            message: "no such field",
+          },
+        },
+      }),
+    );
+    expect(await status("vault-1", "keepersecurity")).toEqual({
+      paired: true,
+      reachable: true,
+      reason: "no_records",
+      resolveError: { ref: "keeper://U/field/f", message: "no such field" },
+    });
+  });
+
+  it("drops detail of a shape it does not know, keeping the status", async () => {
+    gatewayFetch.mockResolvedValue(
+      json({
+        connected: true,
+        status_data: { reason: 7, resolve_error: "x" },
+      }),
+    );
+    expect(await status("vault-1", "keepersecurity")).toEqual({
+      paired: true,
+      reachable: true,
+    });
+  });
+
   it("returns nothing of the gateway's own words", async () => {
     gatewayFetch.mockResolvedValue(
       json({

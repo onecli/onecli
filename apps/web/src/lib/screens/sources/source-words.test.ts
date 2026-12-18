@@ -15,6 +15,7 @@ import {
   sourceUse,
   standingOf,
   statusLine,
+  statusNotes,
   unpairProblem,
 } from "./source-words";
 
@@ -30,13 +31,14 @@ const KINDS: SourceFailure[] = [
 const PLANTED = "ops_planted-service-account-token-0123456789";
 
 describe("the names and fields", () => {
-  it("names both password managers, each with an icon of the dashboard's own", () => {
+  it("names every password manager, each with an icon of the dashboard's own", () => {
     expect(SOURCE_NAMES).toEqual({
       bitwarden: "Bitwarden",
       onepassword: "1Password",
+      keepersecurity: "Keeper Security",
     });
     for (const provider of SOURCE_PROVIDERS) {
-      expect(SOURCE_ICONS[provider]).toMatch(/^\/icons\/[a-z]+\.svg$/);
+      expect(SOURCE_ICONS[provider]).toMatch(/^\/icons\/[a-z-]+\.(svg|png)$/);
       expect(SOURCE_FIELDS[provider].guide).toMatch(/^https:\/\//);
     }
   });
@@ -158,13 +160,43 @@ describe("pairProblem", () => {
       "failed",
       "Could not connect Bitwarden. Nothing changed. Try again.",
     ],
+    [
+      "keepersecurity",
+      "rejected",
+      "Keeper Security did not accept this token or configuration. Check it and try again.",
+    ],
+    [
+      "keepersecurity",
+      "malformed",
+      "Enter the one-time access token or configuration.",
+    ],
+    [
+      "keepersecurity",
+      "not_yours",
+      "You cannot change this vault's external sources.",
+    ],
+    [
+      "keepersecurity",
+      "no_answer",
+      "Keeper Security did not answer. Try again in a moment.",
+    ],
+    [
+      "keepersecurity",
+      "unreachable",
+      "Could not reach the gateway. Nothing changed. Try again.",
+    ],
+    [
+      "keepersecurity",
+      "failed",
+      "Could not connect Keeper Security. Nothing changed. Try again.",
+    ],
   ] as const;
 
   it.each(SAYS)("%s, %s", (provider, kind, says) => {
     expect(pairProblem(provider, new GatewaySourceError(kind))).toBe(says);
   });
 
-  it("the table above holds every kind for both password managers", () => {
+  it("the table above holds every kind for every password manager", () => {
     const pinned = SAYS.map(([provider, kind]) => `${provider} ${kind}`);
     const every = SOURCE_PROVIDERS.flatMap((provider) =>
       KINDS.map((kind) => `${provider} ${kind}`),
@@ -229,5 +261,29 @@ describe("the disconnect dialog's words", () => {
     expect(disconnectEffect("Engineering", undefined)).toBe(
       "Agent sessions on Engineering stop getting credentials from it on their next request.",
     );
+  });
+});
+
+describe("statusNotes", () => {
+  const ok = { paired: true, reachable: true };
+
+  it("says nothing without detail, or before the gateway answers", () => {
+    expect(statusNotes("keepersecurity", ok)).toEqual([]);
+    expect(statusNotes("keepersecurity", undefined)).toEqual([]);
+  });
+
+  it("says a connected source shares no records", () => {
+    expect(
+      statusNotes("keepersecurity", { ...ok, reason: "no_records" })[0],
+    ).toContain("shares no records");
+  });
+
+  it("names the reference an agent could not read, and why", () => {
+    const [note] = statusNotes("keepersecurity", {
+      ...ok,
+      resolveError: { ref: "keeper://U/field/f", message: "no such field" },
+    });
+    expect(note).toContain("keeper://U/field/f");
+    expect(note).toContain("no such field");
   });
 });

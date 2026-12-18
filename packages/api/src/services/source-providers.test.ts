@@ -35,13 +35,15 @@ describe("the source providers table", () => {
   it("names every provider the gateway pairs, and no other", () => {
     const names = gatewayProviders();
     // The read itself found them: an empty list would pass any table.
-    expect(names).toEqual(["bitwarden", "onepassword"]);
+    expect(names).toEqual(["bitwarden", "keepersecurity", "onepassword"]);
     expect(Object.keys(SOURCE_PROVIDERS).sort()).toEqual(names);
   });
 
-  it("a session can list Bitwarden, and not 1Password", () => {
+  it("a session can list Bitwarden, and not 1Password or Keeper", () => {
     expect(sessionsCanListSource("bitwarden")).toBe(true);
     expect(sessionsCanListSource("onepassword")).toBe(false);
+    expect(sessionsCanListSource("keepersecurity")).toBe(false);
+    expect(sourceProviderName("keepersecurity")).toBe("Keeper Security");
   });
 
   it("a provider the table does not know cannot be listed, and keeps its stored name", () => {

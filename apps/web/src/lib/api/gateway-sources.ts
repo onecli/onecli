@@ -17,13 +17,30 @@ import { getGatewayFetchOptions } from "@/lib/gateway-auth";
  * to one of a few kinds and the sentence is dropped.
  */
 
-export const SOURCE_PROVIDERS = ["bitwarden", "onepassword"] as const;
+export const SOURCE_PROVIDERS = [
+  "bitwarden",
+  "onepassword",
+  "keepersecurity",
+] as const;
 export type SourceProvider = (typeof SOURCE_PROVIDERS)[number];
 
 /** What is typed to pair each password manager. */
 export type PairInput =
   | { provider: "bitwarden"; pairingCode: string }
-  | { provider: "onepassword"; token: string };
+  | { provider: "onepassword"; token: string }
+  | { provider: "keepersecurity"; method: KeeperMethod; value: string };
+
+/**
+ * How a Keeper Secrets Manager application is connected, as Keeper names
+ * them: its one-time access token, or its config as base64 or as JSON.
+ * The person picks one, so the value is never guessed at.
+ */
+export const KEEPER_METHODS = ["one_time_token", "base64", "json"] as const;
+export type KeeperMethod = (typeof KEEPER_METHODS)[number];
+
+/** Whether `value` is one of the Keeper connection methods. */
+export const isKeeperMethod = (value: string): value is KeeperMethod =>
+  KEEPER_METHODS.some((m) => m === value);
 
 /** Why a call to the gateway failed, as the screens word it. */
 export type SourceFailure =
@@ -50,12 +67,29 @@ export interface SourceStatus {
   paired: boolean;
   /** The gateway reached the password manager with it. */
   reachable: boolean;
+  /**
+   * What the gateway reports beyond reachable, when it says: `no_records`
+   * (reached, but nothing is shared with it), and the last reference an
+   * agent request could not read. Never a value.
+   */
+  reason?: string;
+  resolveError?: { ref: string; message: string };
 }
 
 const statusSchema = z.object({
   connected: z.boolean().optional(),
   status_data: z
-    .object({ last_error: z.string().nullable().optional() })
+    .object({
+      last_error: z.string().nullable().optional(),
+      // Extra detail: a shape this build does not know is dropped, not a
+      // failed status.
+      reason: z.string().nullable().optional().catch(undefined),
+      resolve_error: z
+        .object({ ref: z.string(), message: z.string() })
+        .nullable()
+        .optional()
+        .catch(undefined),
+    })
     .nullable()
     .optional(),
 });
@@ -71,6 +105,8 @@ const pathOf = (provider: SourceProvider, leaf: "status" | "pair"): string =>
  */
 const KNOWN_REFUSALS: readonly (readonly [string, SourceFailure])[] = [
   ["token validation failed", "rejected"],
+  ["one-time token binding failed", "rejected"],
+  ["config validation failed", "rejected"],
   ["PSK pairing failed", "rejected"],
   ["failed to connect remote client", "no_answer"],
   ["missing ", "malformed"],
@@ -134,6 +170,8 @@ export const status = async (
   return {
     paired: connected || data !== null,
     reachable: connected && !data?.last_error,
+    ...(data?.reason ? { reason: data.reason } : {}),
+    ...(data?.resolve_error ? { resolveError: data.resolve_error } : {}),
   };
 };
 
@@ -151,7 +189,27 @@ export const pairingCodeParts = (
   return { psk, fingerprint };
 };
 
+/**
+ * The gateway's fields for a Keeper pairing, by the method picked. Only
+ * an empty value is refused here: whether the token or config is valid is
+ * for the gateway and the Keeper SDK to say.
+ */
+export const keeperPairFields = (
+  method: KeeperMethod,
+  typed: string,
+): Record<string, string> | null => {
+  const value = typed.trim();
+  if (!value) return null;
+  return method === "one_time_token"
+    ? { one_time_token: value }
+    : { ksm_config: value, ksm_config_format: method };
+};
+
 const pairBody = (input: PairInput): string | null => {
+  if (input.provider === "keepersecurity") {
+    const fields = keeperPairFields(input.method, input.value);
+    return fields ? JSON.stringify(fields) : null;
+  }
   if (input.provider === "onepassword") {
     const token = input.token.trim();
     return token ? JSON.stringify({ service_account_token: token }) : null;

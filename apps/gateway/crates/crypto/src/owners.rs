@@ -63,6 +63,10 @@ pub const fn external_source_field(column: &'static str) -> Cell {
 pub const EXTERNAL_SOURCE_ONEPASSWORD_TOKEN: Cell =
     external_source_field("connectionData.encrypted_service_account_token");
 
+/// The Keeper Secrets Manager client config (`{"encrypted_ksm_config": ...}`).
+pub const EXTERNAL_SOURCE_KEEPERSECURITY_CONFIG: Cell =
+    external_source_field("connectionData.encrypted_ksm_config");
+
 /// The Bitwarden pairing data (`{"encrypted": ...}`).
 pub const EXTERNAL_SOURCE_BITWARDEN_PAIRING: Cell =
     external_source_field("connectionData.encrypted");
@@ -101,6 +105,11 @@ mod tests {
                 "connectionData.encrypted_service_account_token",
             ),
             (
+                EXTERNAL_SOURCE_KEEPERSECURITY_CONFIG,
+                "vault_connections",
+                "connectionData.encrypted_ksm_config",
+            ),
+            (
                 EXTERNAL_SOURCE_BITWARDEN_PAIRING,
                 "vault_connections",
                 "connectionData.encrypted",
@@ -119,6 +128,7 @@ mod tests {
             APP_CONNECTION_CREDENTIALS,
             APP_CONFIG_CREDENTIALS,
             EXTERNAL_SOURCE_ONEPASSWORD_TOKEN,
+            EXTERNAL_SOURCE_KEEPERSECURITY_CONFIG,
             EXTERNAL_SOURCE_BITWARDEN_PAIRING,
             GATEWAY_CACHE,
         ] {

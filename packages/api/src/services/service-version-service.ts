@@ -26,6 +26,7 @@ export const VERSIONS_KEPT = 10;
 export interface VersionConfig {
   valueSource: string;
   opRef: string | null;
+  keepersecurityRef: string | null;
   hostPattern: string;
   pathPattern: string | null;
   injectionConfig: Prisma.JsonValue | null;
@@ -51,6 +52,8 @@ const configOf = (value: Prisma.JsonValue): VersionConfig => {
   return {
     valueSource: text(o.valueSource) ?? "inline",
     opRef: text(o.opRef),
+    // A version written before Keeper existed has none.
+    keepersecurityRef: text(o.keepersecurityRef),
     hostPattern: text(o.hostPattern) ?? "",
     pathPattern: text(o.pathPattern),
     injectionConfig: o.injectionConfig ?? null,
@@ -62,12 +65,14 @@ const configOf = (value: Prisma.JsonValue): VersionConfig => {
 export const versionConfigOf = (row: {
   valueSource?: string | null;
   opRef?: string | null;
+  keepersecurityRef?: string | null;
   hostPattern: string;
   pathPattern?: string | null;
   injectionConfig?: unknown;
 }): VersionConfig => ({
   valueSource: row.valueSource ?? "inline",
   opRef: row.opRef ?? null,
+  keepersecurityRef: row.keepersecurityRef ?? null,
   hostPattern: row.hostPattern,
   pathPattern: row.pathPattern ?? null,
   injectionConfig: jsonOrNull(row.injectionConfig),
@@ -85,6 +90,7 @@ const jsonOrNull = (v: unknown): Prisma.JsonValue | null => {
 const toJson = (config: VersionConfig): Prisma.InputJsonObject => ({
   valueSource: config.valueSource,
   opRef: config.opRef,
+  keepersecurityRef: config.keepersecurityRef,
   hostPattern: config.hostPattern,
   pathPattern: config.pathPattern,
   injectionConfig: config.injectionConfig ?? null,
@@ -276,6 +282,7 @@ export const restoreVersionInTx = async (
     data: {
       valueSource: config.valueSource,
       opRef: config.opRef,
+      keepersecurityRef: config.keepersecurityRef,
       encryptedValue:
         plaintext === null
           ? null

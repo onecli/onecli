@@ -58,8 +58,10 @@ export const SourcesSheet = ({
               aria-label="Loading external sources"
               className="flex flex-col gap-3"
             >
-              <Skeleton className="h-14 w-full" />
-              <Skeleton className="h-14 w-full" />
+              {/* One per row the loaded list shows, so nothing moves. */}
+              {SOURCE_PROVIDERS.map((provider) => (
+                <Skeleton key={provider} className="h-14 w-full" />
+              ))}
             </div>
           ) : sources.isError ? (
             isNotYours(sources.error) ? (

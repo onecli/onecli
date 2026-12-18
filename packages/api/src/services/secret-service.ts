@@ -103,6 +103,7 @@ const assertPathValueSafe = (
   if (
     isPathInjection(config) &&
     valueSource !== "onepassword" &&
+    valueSource !== "keepersecurity" &&
     value &&
     !isPathSafeValue(value.trim())
   ) {
@@ -141,6 +142,21 @@ const buildOnePasswordMetadata = (
   // LLM keys resolved from 1Password are always API-key mode (no value to inspect, no OAuth).
   if (type === "anthropic" || type === "openai") meta.authMode = "api-key";
   if (opDisplay) meta.opDisplay = opDisplay;
+  return Object.keys(meta).length > 0
+    ? (meta as Prisma.InputJsonValue)
+    : Prisma.JsonNull;
+};
+
+// Keeper's metadata: its display labels, when given, and API-key mode for an
+// LLM key, as with 1Password.
+const buildKeeperSecurityMetadata = (
+  type: string,
+  display: CreateSecretInput["keepersecurityDisplay"],
+): Prisma.InputJsonValue | typeof Prisma.JsonNull => {
+  const meta: Record<string, unknown> = {};
+  // LLM keys resolved from Keeper are always API-key mode, as with 1Password.
+  if (type === "anthropic" || type === "openai") meta.authMode = "api-key";
+  if (display) meta.keepersecurityDisplay = display;
   return Object.keys(meta).length > 0
     ? (meta as Prisma.InputJsonValue)
     : Prisma.JsonNull;
@@ -188,6 +204,7 @@ export const listSecrets = async (scope: TenantScope) => {
       type: true,
       valueSource: true,
       opRef: true,
+      keepersecurityRef: true,
       hostPattern: true,
       pathPattern: true,
       injectionConfig: true,
@@ -404,6 +421,41 @@ export const buildSecretCreate = async (
     };
   }
 
+  // ── Value resolved from Keeper Secrets Manager at request time ──
+  if (valueSource === "keepersecurity") {
+    if (!scope.workspaceId) {
+      throw new ServiceError(
+        "BAD_REQUEST",
+        "Keeper Security is only available for secrets in a vault",
+      );
+    }
+    if (!input.keepersecurityRef) {
+      throw new ServiceError("BAD_REQUEST", "Enter a keepersecurity reference");
+    }
+    if (input.type === "anthropic") hostPattern = "api.anthropic.com";
+    if (input.type === "openai") hostPattern = "api.openai.com";
+
+    return {
+      data: {
+        name,
+        type: input.type,
+        valueSource: "keepersecurity",
+        encryptedValue: null,
+        keepersecurityRef: input.keepersecurityRef,
+        hostPattern,
+        pathPattern,
+        injectionConfig,
+        metadata: buildKeeperSecurityMetadata(
+          input.type,
+          input.keepersecurityDisplay,
+        ),
+        ...scopeCreate(scope),
+      },
+      preview: null,
+      plaintext: null,
+    };
+  }
+
   // ── Inline value (encrypted at rest) ──
   let value = (input.value ?? "").trim();
   if (!value) throw new ServiceError("BAD_REQUEST", "Secret value is required");
@@ -444,6 +496,7 @@ const createdSecretSelect = {
   type: true,
   valueSource: true,
   opRef: true,
+  keepersecurityRef: true,
   hostPattern: true,
   pathPattern: true,
   createdAt: true,
@@ -496,11 +549,14 @@ export const deleteSecret = async (scope: TenantScope, secretId: string) => {
 };
 
 /**
- * Whether an update sets a new value (an inline value, or a 1Password
- * reference): a rotation, audited as `rotate`, which moves `rotated_at`.
+ * Whether an update sets a new value (an inline value, or a 1Password or
+ * Keeper Security reference): a rotation, audited as `rotate`, which moves
+ * `rotated_at`.
  */
 export const isRotation = (input: UpdateSecretInput): boolean =>
-  input.valueSource === "onepassword" || input.value !== undefined;
+  input.valueSource === "onepassword" ||
+  input.valueSource === "keepersecurity" ||
+  input.value !== undefined;
 
 export const updateSecret = async (
   scope: TenantScope,
@@ -553,11 +609,33 @@ export const updateSecret = async (
     data.valueSource = "onepassword";
     data.encryptedValue = null;
     data.opRef = input.opRef;
+    data.keepersecurityRef = null;
     data.rotatedAt = new Date();
     newValue = { plaintext: null };
     if (secret.type === "anthropic") data.hostPattern = "api.anthropic.com";
     if (secret.type === "openai") data.hostPattern = "api.openai.com";
     data.metadata = buildOnePasswordMetadata(secret.type, input.opDisplay);
+  } else if (input.valueSource === "keepersecurity") {
+    if (!scope.workspaceId) {
+      throw new ServiceError(
+        "BAD_REQUEST",
+        "Keeper Security is only available for secrets in a vault",
+      );
+    }
+    if (!input.keepersecurityRef)
+      throw new ServiceError("BAD_REQUEST", "Enter a keepersecurity reference");
+    data.valueSource = "keepersecurity";
+    data.encryptedValue = null;
+    data.keepersecurityRef = input.keepersecurityRef;
+    data.opRef = null;
+    data.rotatedAt = new Date();
+    newValue = { plaintext: null };
+    if (secret.type === "anthropic") data.hostPattern = "api.anthropic.com";
+    if (secret.type === "openai") data.hostPattern = "api.openai.com";
+    data.metadata = buildKeeperSecurityMetadata(
+      secret.type,
+      input.keepersecurityDisplay,
+    );
   } else if (input.value !== undefined) {
     let value = input.value.trim();
     if (!value)
@@ -575,6 +653,7 @@ export const updateSecret = async (
       await scopedOwner("secret", secret, secret.id),
     );
     data.opRef = null;
+    data.keepersecurityRef = null;
     // A new value: the service was rotated now.
     data.rotatedAt = new Date();
     newValue = { plaintext: value };
@@ -636,6 +715,7 @@ export const updateSecret = async (
       select: {
         valueSource: true,
         opRef: true,
+        keepersecurityRef: true,
         hostPattern: true,
         pathPattern: true,
         injectionConfig: true,
