@@ -746,4 +746,25 @@ mod tests {
         let ids = [ServiceRef::secret(r#"a"b\c"#), ServiceRef::secret("d,e")];
         assert_eq!(pg_text_array(&ids), r#"{"a\"b\\c","d,e"}"#);
     }
+
+    /// `shutdown` runs between batches, when no `collect_batch` holds a
+    /// receiver. The next batch must still see the flag and end at once, not
+    /// sleep out a full flush interval. Fails if `shutdown` uses `send`.
+    ///
+    /// The only test that touches the process-wide flag: nothing else here
+    /// calls `collect_batch`, so raising it for good leaks into no other test.
+    #[tokio::test]
+    async fn a_shutdown_between_batches_ends_the_next_batch_at_once() {
+        shutdown(std::time::Duration::from_millis(10)).await;
+
+        let (_tx, mut rx) = mpsc::channel::<RequestEvent>(1);
+        let mut buffer = Vec::new();
+        let more = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            collect_batch(&mut rx, &mut buffer),
+        )
+        .await
+        .expect("collect_batch must see the flag that shutdown raised");
+        assert!(!more);
+    }
 }

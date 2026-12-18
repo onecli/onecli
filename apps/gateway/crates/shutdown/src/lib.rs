@@ -60,6 +60,16 @@ fn signal_tx() -> &'static watch::Sender<bool> {
     SIGNAL.get_or_init(|| watch::channel(false).0)
 }
 
+/// Raise the shutdown flag on `tx`.
+///
+/// `send_replace`, not `send`: `send` keeps nothing when no receiver exists
+/// yet, and during startup none does until the accept loop subscribes. Stored,
+/// the flag is what that loop sees on its first poll. Takes the sender so a
+/// test can drive it on a channel of its own.
+fn raise(tx: &watch::Sender<bool>) {
+    tx.send_replace(true);
+}
+
 /// Install the signal handlers. Call once, early in `main`.
 ///
 /// A second signal exits immediately: an operator who sends SIGTERM twice is
@@ -97,10 +107,7 @@ pub fn install() {
             _ = int.recv() => "SIGINT",
         };
         info!(signal = name, "shutdown started");
-        // `send_replace`, not `send`: `send` keeps nothing when no receiver
-        // exists yet, and during startup none does until the accept loop
-        // subscribes. Stored, the flag is what that loop sees on its first poll.
-        signal_tx().send_replace(true);
+        raise(signal_tx());
 
         tokio::select! {
             _ = term.recv() => {},
@@ -307,6 +314,18 @@ mod tests {
     #[tokio::test]
     async fn drain_is_a_no_op_when_shutdown_was_never_installed() {
         assert!(drain_pair(None, Duration::from_secs(5)).await);
+    }
+
+    /// A signal that lands during startup, before the accept loop subscribes,
+    /// must still reach that loop. Fails if `raise` uses `send`.
+    #[tokio::test]
+    async fn a_signal_raised_before_anyone_subscribes_is_kept() {
+        let (tx, rx) = watch::channel(false);
+        drop(rx);
+
+        raise(&tx);
+
+        assert!(fired(&mut Signal(tx.subscribe())).await);
     }
 
     /// The reason `Signal::wait` uses `wait_for` rather than `changed()`.
