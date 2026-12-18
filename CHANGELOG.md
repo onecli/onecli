@@ -1,5 +1,34 @@
 # Changelog
 
+## [3.4.0](https://github.com/onecli/onecli/compare/v3.3.1...v3.4.0) (2026-12-13)
+
+
+### Features
+
+* drop the recent sign-in check, refuse BETTER_AUTH_SECRETS, upgrade old databases through 3.1.0 ([#685](https://github.com/onecli/onecli/issues/685)) ([2fc68d4](https://github.com/onecli/onecli/commit/2fc68d4e251a4d42d79e22a8d56b872755edfa58))
+
+
+### Bug Fixes
+
+* refresh GitHub user tokens that expire ([#683](https://github.com/onecli/onecli/issues/683)) ([08fbf4f](https://github.com/onecli/onecli/commit/08fbf4fb8982903ad84603f0b65b079762ac3923))
+* scope gateway cors to the dashboard origin ([#473](https://github.com/onecli/onecli/issues/473)) ([5b82afe](https://github.com/onecli/onecli/commit/5b82afe4e4d5331b291cecbd68b8846a50a669f5))
+* sign in with AUTH_SECRET alone, and upgrade 1.x databases from before the migration history ([#688](https://github.com/onecli/onecli/issues/688)) ([cec026e](https://github.com/onecli/onecli/commit/cec026ec9070a935eb6eb25fd79659b765003e51))
+* upgrade better-auth to 1.7.30, clearing its four advisories ([#681](https://github.com/onecli/onecli/issues/681)) ([f430bd5](https://github.com/onecli/onecli/commit/f430bd509601d822978d4dc92c6d9f9db0c5a136))
+
+## [3.3.1](https://github.com/onecli/onecli/compare/v3.3.0...v3.3.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* revoke unclaimed sign-ins, scope machine cursors, finish the devices rollout, update dependencies ([#678](https://github.com/onecli/onecli/issues/678)) ([7ee0b0e](https://github.com/onecli/onecli/commit/7ee0b0e5807a082b086e87d3bfae7030376817a8))
+
+## [3.3.0](https://github.com/onecli/onecli/compare/v3.2.0...v3.3.0) (2026-12-11)
+
+
+### Features
+
+* devices and machines, the vault Access page, and access requests removed ([#675](https://github.com/onecli/onecli/issues/675)) ([9aabc7b](https://github.com/onecli/onecli/commit/9aabc7b2b59f63bfbca536ae47e952fd7c19deca))
+
 ## [3.2.0](https://github.com/onecli/onecli/compare/v3.1.0...v3.2.0) (2026-12-10)
 
 

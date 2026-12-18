@@ -16,7 +16,7 @@ import { useRevokeApiKey } from "@/hooks/use-keys";
 import type { Key } from "@/lib/api/v2-keys";
 import { CheckboxRow } from "@/lib/components/checkbox-row";
 import { RequestIdLine } from "@/lib/components/request-id-line";
-import { revokeAuthKeysLine } from "@/lib/screens/identities/identity-words";
+import { revokeAuthKeysLine } from "@/lib/screens/machines/machine-words";
 import { revokeKeyProblem } from "./key-words";
 
 export interface RevokeKeyDialogProps {
@@ -30,7 +30,7 @@ export interface RevokeKeyDialogProps {
 
 /**
  * "Revoke key?", from a row of the keys table. Nothing is sent before the
- * person confirms here. A key that made auth keys for identities offers to
+ * person confirms here. A key that made auth keys for machines offers to
  * revoke them with it, ticked: a person who turns a key off because it
  * leaked wants what it made turned off too.
  */

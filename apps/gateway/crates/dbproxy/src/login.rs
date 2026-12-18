@@ -82,18 +82,18 @@ impl fmt::Display for LoginError {
                 "This agent session has ended or run out. OneCLI closed the connection. \
                  Do not retry with this token: ask your person to start a new session.",
             ),
-            Self::Stopped(connect::Stopped::Paused) => f.write_str(proxy::session_paused_text!(
-                "OneCLI closed the connection."
-            )),
+            Self::Stopped(connect::Stopped::Paused) => {
+                f.write_str(proxy::session_paused_text!("OneCLI closed the connection."))
+            }
             Self::NotInSession { service_id } => write!(
                 f,
                 "this agent session does not include a database service with id \"{service_id}\"; \
-                 ask your person to add it to the session (`onecli request <service id>`), then use its id as the user name",
+                 a person can add it on the session's page, then use its id as the user name",
             ),
             Self::BadTarget(error) => error.fmt(f),
-            Self::Unavailable => {
-                f.write_str("the OneCLI gateway could not check this login right now; retry shortly")
-            }
+            Self::Unavailable => f.write_str(
+                "the OneCLI gateway could not check this login right now; retry shortly",
+            ),
         }
     }
 }
@@ -256,7 +256,7 @@ mod tests {
         }
         .to_string();
         assert!(not_in_session.contains("\"c1\""));
-        assert!(not_in_session.contains("onecli request"));
+        assert!(not_in_session.contains("a person can add it on the session's page"));
         assert!(LoginError::InvalidToken(STOPPED)
             .to_string()
             .contains("token"));

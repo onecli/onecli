@@ -174,7 +174,7 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
         let resolved = context::resolved_dashboard();
         match resolved.source {
             DashboardUrlSource::Fallback => warn!(
-                fallback = context::DASHBOARD_URL_FALLBACK,
+                fallback = resolved.url.as_str(),
                 "ONECLI_EXTERNAL_URL is not set: links in agent-facing \
                  responses will point at the fallback and will not open for \
                  anyone reaching OneCLI on a different address. Set \
@@ -182,12 +182,13 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
                  the URL users browse to."
             ),
             DashboardUrlSource::Canonical => {
-                if let Some(alias) = resolved.alias_conflict.as_deref() {
+                if let Some(conflict) = resolved.alias_conflict.as_ref() {
                     warn!(
                         canonical = resolved.url.as_str(),
-                        alias,
-                        "ONECLI_EXTERNAL_URL and APP_URL disagree; \
-                         ONECLI_EXTERNAL_URL wins. Remove the APP_URL line \
+                        alias = conflict.value.as_str(),
+                        alias_var = conflict.var,
+                        "ONECLI_EXTERNAL_URL and its alias disagree; \
+                         ONECLI_EXTERNAL_URL wins. Remove the alias line \
                          unless the difference is intentional."
                     );
                 }
@@ -199,6 +200,19 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
     // The build's session and role checks, and its request-path hooks.
     hooks.install_auth();
     hooks.install_request_hooks();
+
+    // The browser origins the gateway's own routes answer CORS for, read once
+    // here so the log shows the set actually in use.
+    {
+        let origins = context::origins::resolved();
+        info!(origins = ?origins.allowed, "browser origins answered on the gateway's own routes");
+        for entry in &origins.ignored {
+            warn!(
+                entry = entry.as_str(),
+                "ONECLI_TRUSTED_ORIGINS entry is not a valid scheme://host[:port] origin; ignoring it"
+            );
+        }
+    }
 
     let ca = CertificateAuthority::load_or_generate(&data_dir).await?;
     info!("CA certificate loaded");

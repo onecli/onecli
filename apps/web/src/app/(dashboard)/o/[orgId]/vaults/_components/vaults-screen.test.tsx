@@ -26,7 +26,10 @@ const api = vi.hoisted(() => ({
   create: vi.fn<(name: string, key: string) => Promise<Vault>>(),
   rename: vi.fn<(id: string, name: string) => Promise<Vault>>(),
   remove: vi.fn<(id: string) => Promise<void>>(),
+  setLogo: vi.fn<(id: string, file: File) => Promise<{ logoUrl: string }>>(),
 }));
+// A picked image is "loaded" at once: jsdom loads no picture.
+vi.mock("@/lib/preload-image", () => ({ preloadImage: async () => {} }));
 vi.mock("@/lib/api/v2-vaults", () => ({ ...api, VAULTS_PAGE_SIZE: 50 }));
 
 const { VaultsScreen } = await import("./vaults-screen");
@@ -113,11 +116,11 @@ describe("the vaults screen: reading", () => {
     expect(screen.queryByText("Loading vaults")).toBeNull();
     expect(
       screen.getAllByRole("columnheader").map((th) => th.textContent),
-    ).toEqual(["Vault", "Services", "Live sessions", "Created", "Actions"]);
+    ).toEqual(["Vault", "Services", "Active sessions", "Created", "Actions"]);
     const cells = within(screen.getAllByRole("row")[2] as HTMLElement)
       .getAllByRole("cell")
       .map((td) => td.textContent);
-    expect(cells.slice(0, 3)).toEqual(["V2Vault 2", "3", "2"]);
+    expect(cells.slice(0, 3)).toEqual(["VVault 2", "3", "2"]);
     expect(api.list).toHaveBeenCalledWith({ q: "", cursor: null }, undefined);
     // One page of vaults: nothing to page through.
     expect(screen.queryByRole("navigation")).toBeNull();
@@ -155,9 +158,9 @@ describe("the vaults screen: reading", () => {
     const firstCell = (row: HTMLElement) =>
       within(row).getAllByRole("cell")[0]?.textContent;
     expect(rows.map(firstCell)).toEqual([
-      "EnEngineeringengineering",
-      "En engineering engineering-2",
-      "StStaging",
+      "EEngineeringengineering",
+      "E engineering engineering-2",
+      "SStaging",
     ]);
     // The link's name stays the vault's name alone.
     expect(screen.getByRole("link", { name: "Engineering" })).toHaveAttribute(
@@ -179,11 +182,11 @@ describe("the vaults screen: reading", () => {
     }
   });
 
-  it("draws every vault's tile the same way: its initials on teal, with no badge", async () => {
+  it("draws every vault's tile the same way: its letter on the vault's saved colour, with no badge", async () => {
     api.list.mockResolvedValue(
       page([
-        vault(1, { name: "Engineering" }),
-        vault(2, { name: "Dana's vault" }),
+        vault(1, { name: "Engineering", color: "plum" }),
+        vault(2, { name: "Dana's vault", color: "clay" }),
       ]),
     );
     show();
@@ -191,9 +194,10 @@ describe("the vaults screen: reading", () => {
       (await screen.findByRole("link", { name }))
         .closest("li")
         ?.querySelector('[aria-hidden="true"]');
-    expect(await tile("Engineering")).toHaveClass("bg-vault");
-    expect(await tile("Engineering")).toHaveTextContent("En");
-    expect(await tile("Dana's vault")).toHaveClass("bg-vault");
+    // The colour the API answers, whatever the name. No badge.
+    expect(await tile("Engineering")).toHaveAttribute("data-color", "plum");
+    expect(await tile("Engineering")).toHaveTextContent("E");
+    expect(await tile("Dana's vault")).toHaveAttribute("data-color", "clay");
   });
 
   it("draws a vault's image in its tile, in the grid and the list, and its initials while it loads", async () => {
@@ -210,7 +214,7 @@ describe("the vaults screen: reading", () => {
       ).closest("li, tr");
       expect(
         holder?.querySelector('span[aria-hidden="true"]'),
-      ).toHaveTextContent("En");
+      ).toHaveTextContent("E");
       unmount();
     }
     // Loaded, the image takes the tile's place.
@@ -556,19 +560,99 @@ describe("the vaults screen: New vault", () => {
     show();
     await screen.findByRole("link", { name: "Vault 1" });
     await userEvent.click(screen.getByRole("button", { name: "New vault" }));
-    return within(await screen.findByRole("dialog", { name: "New vault" }));
+    const dialog = within(
+      await screen.findByRole("dialog", { name: "New vault" }),
+    );
+    // The dialog starts with a suggested name (its own case below). The
+    // cases here start from an empty field.
+    await userEvent.clear(dialog.getByRole("textbox", { name: "Name" }));
+    return dialog;
   };
+
+  it("starts with Engineering as the name, selected, and makes that vault as it is", async () => {
+    api.list.mockResolvedValue(page([vault(1)]));
+    show();
+    await screen.findByRole("link", { name: "Vault 1" });
+    await userEvent.click(screen.getByRole("button", { name: "New vault" }));
+    const dialog = within(
+      await screen.findByRole("dialog", { name: "New vault" }),
+    );
+    const field = dialog.getByRole<HTMLInputElement>("textbox", {
+      name: "Name",
+    });
+    expect(field).toHaveValue("Engineering");
+    // Selected whole: typing replaces it.
+    expect(field.selectionStart).toBe(0);
+    expect(field.selectionEnd).toBe("Engineering".length);
+    expect(dialog.getByTestId("vault-tile")).toHaveTextContent("E");
+    const submit = dialog.getByRole("button", { name: "Create vault" });
+    expect(submit).toBeEnabled();
+    await userEvent.click(submit);
+    await waitFor(() => expect(api.create).toHaveBeenCalledTimes(1));
+    expect(api.create.mock.calls[0]?.[0]).toBe("Engineering");
+  });
+
+  it("starts with the first free name when Engineering is taken", async () => {
+    api.list.mockResolvedValue(
+      page([
+        vault(1, { name: "Engineering" }),
+        vault(2, { name: "engineering 2" }),
+      ]),
+    );
+    show();
+    await userEvent.click(
+      await screen.findByRole("button", { name: "New vault" }),
+    );
+    const dialog = within(
+      await screen.findByRole("dialog", { name: "New vault" }),
+    );
+    const field = dialog.getByRole<HTMLInputElement>("textbox", {
+      name: "Name",
+    });
+    await waitFor(() => expect(field).toHaveValue("Engineering 3"));
+    expect(field.selectionStart).toBe(0);
+    expect(field.selectionEnd).toBe("Engineering 3".length);
+    expect(dialog.queryByRole("button", { name: /^Use / })).toBeNull();
+  });
+
+  it("offers the next free name under a taken one, and still lets it be sent", async () => {
+    api.list.mockResolvedValue(page([vault(1, { name: "Production" })]));
+    show();
+    await userEvent.click(
+      await screen.findByRole("button", { name: "New vault" }),
+    );
+    const dialog = within(
+      await screen.findByRole("dialog", { name: "New vault" }),
+    );
+    const field = dialog.getByRole("textbox", { name: "Name" });
+    await userEvent.clear(field);
+    await userEvent.type(field, "production");
+    expect(field).toHaveAccessibleDescription(
+      /There is already a vault named Production\./,
+    );
+    // Advice, not a refusal: the field is not marked wrong.
+    expect(field).not.toHaveAttribute("aria-invalid");
+    expect(dialog.getByRole("button", { name: "Create vault" })).toBeEnabled();
+
+    await userEvent.click(
+      dialog.getByRole("button", { name: "Use production 2" }),
+    );
+    expect(field).toHaveValue("production 2");
+    expect(field).toHaveFocus();
+    expect(dialog.queryByText(/There is already a vault/)).toBeNull();
+  });
 
   it("draws the vault's tile beside the name, following what is typed", async () => {
     const dialog = await openNew();
     const tile = dialog.getByTestId("vault-tile");
     expect(tile).toHaveAttribute("aria-hidden", "true");
-    expect(tile).toHaveTextContent("+");
+    // No name: no letter to draw.
+    expect(tile).toHaveTextContent("?");
     await userEvent.type(
       dialog.getByRole("textbox", { name: "Name" }),
       "model keys",
     );
-    expect(tile).toHaveTextContent("Mk");
+    expect(tile).toHaveTextContent("M");
   });
 
   it("stops a name the API would refuse, in the field, without a call", async () => {
@@ -578,9 +662,9 @@ describe("the vaults screen: New vault", () => {
     expect(submit).toBeDisabled();
     const field = dialog.getByRole("textbox", { name: "Name" });
     expect(field).toHaveFocus();
-    expect(field).toHaveAccessibleDescription(
-      "2 to 50 characters, with at least one letter or number.",
-    );
+    // The rule is said only when a name breaks it, not under the field.
+    expect(field).not.toHaveAccessibleDescription();
+    expect(dialog.queryByText(/2 to 50 characters/)).toBeNull();
 
     await userEvent.type(field, "a");
     await userEvent.click(submit);
@@ -618,8 +702,114 @@ describe("the vaults screen: New vault", () => {
     expect(api.create.mock.calls[0]?.[1]).toMatch(/^[\x21-\x7e]{8,255}$/);
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(toast.success).toHaveBeenCalledWith("Vault created");
-    // The list is read again: the sidebar and the table share it.
-    await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+    // The list is read again: the sidebar and the table share it. (Once
+    // more before that, when the dialog opened, for the tile's colour.)
+    await waitFor(() => expect(api.list).toHaveBeenCalledTimes(3));
+  });
+
+  it("draws the tile in the colour the vault will get: the one the vaults there use least", async () => {
+    api.list.mockResolvedValue(
+      page([vault(1, { color: "navy" }), vault(2, { color: "steel" })]),
+    );
+    show();
+    await userEvent.click(
+      await screen.findByRole("button", { name: "New vault" }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() =>
+      expect(within(dialog).getByTestId("vault-tile")).toHaveAttribute(
+        "data-color",
+        "plum",
+      ),
+    );
+  });
+
+  describe("with an image", () => {
+    // jsdom gives a picked file no address to draw it from.
+    Object.assign(URL, {
+      createObjectURL: () => "blob:picked",
+      revokeObjectURL: () => {},
+    });
+    const png = () => new File(["png"], "logo.png", { type: "image/png" });
+    const pickImage = async (dialog: ReturnType<typeof within>, file: File) => {
+      const button = dialog.getByRole("button", { name: /vault image/ });
+      const input = button.previousElementSibling as HTMLInputElement;
+      await userEvent.upload(input, file);
+    };
+
+    it("the tile is a button that picks the vault's image, and draws the one picked", async () => {
+      const dialog = await openNew();
+      expect(
+        dialog.getByRole("button", { name: "Add vault image" }),
+      ).toContainElement(dialog.getByTestId("vault-tile"));
+      await pickImage(dialog, png());
+      expect(
+        dialog.getByRole("button", { name: "Change vault image" }),
+      ).toBeInTheDocument();
+      // Nothing is sent until the vault is made.
+      expect(api.setLogo).not.toHaveBeenCalled();
+    });
+
+    it("makes the vault, then gives it the picked image", async () => {
+      api.create.mockResolvedValue(vault(9, { name: "Staging" }));
+      api.setLogo.mockResolvedValue({ logoUrl: "/v2/vault-logos/k1" });
+      const dialog = await openNew();
+      const file = png();
+      await pickImage(dialog, file);
+      await userEvent.type(
+        dialog.getByRole("textbox", { name: "Name" }),
+        "Staging{Enter}",
+      );
+      await waitFor(() =>
+        expect(nav.router.push.mock.calls).toEqual([["/o/o1/v/v9"]]),
+      );
+      expect(api.setLogo.mock.calls).toEqual([["v9", file]]);
+      expect(toast.success).toHaveBeenCalledWith("Vault created");
+      expect(toast.error).not.toHaveBeenCalled();
+    });
+
+    it("an image the API refuses still leaves the vault made, and says so", async () => {
+      api.create.mockResolvedValue(vault(9, { name: "Staging" }));
+      api.setLogo.mockRejectedValue(refusal(500));
+      const dialog = await openNew();
+      await pickImage(dialog, png());
+      await userEvent.type(
+        dialog.getByRole("textbox", { name: "Name" }),
+        "Staging{Enter}",
+      );
+      await waitFor(() =>
+        expect(nav.router.push.mock.calls).toEqual([["/o/o1/v/v9"]]),
+      );
+      expect(toast.error).toHaveBeenCalledWith(
+        "The vault was created, but its image was not saved. Add it from the vault's page.",
+      );
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    it("a file that is not a picture is refused before anything is sent", async () => {
+      const dialog = await openNew();
+      const button = dialog.getByRole("button", { name: "Add vault image" });
+      const input = button.previousElementSibling as HTMLInputElement;
+      vi.mocked(toast.error).mockClear();
+      await userEvent.upload(
+        input,
+        new File(["x"], "notes.txt", { type: "text/plain" }),
+        { applyAccept: false },
+      );
+      expect(toast.error).toHaveBeenCalledTimes(1);
+      expect(
+        dialog.getByRole("button", { name: "Add vault image" }),
+      ).toBeInTheDocument();
+    });
+
+    it("the tile, with the plus on its corner, opens the picker", async () => {
+      const dialog = await openNew();
+      const tile = dialog.getByRole("button", { name: "Add vault image" });
+      const input = tile.previousElementSibling as HTMLInputElement;
+      const opened = vi.spyOn(input, "click");
+      await userEvent.click(tile);
+      expect(opened).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("shows a failure in the dialog, and a retry of the same name repeats its key", async () => {
@@ -675,7 +865,7 @@ describe("the vaults screen: New vault", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
-  it("starts empty again after Cancel", async () => {
+  it("starts from the suggested name again after Cancel", async () => {
     const dialog = await openNew();
     await userEvent.type(dialog.getByRole("textbox", { name: "Name" }), "a");
     await userEvent.click(dialog.getByRole("button", { name: "Create vault" }));
@@ -683,7 +873,9 @@ describe("the vaults screen: New vault", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await userEvent.click(screen.getByRole("button", { name: "New vault" }));
     const again = within(await screen.findByRole("dialog"));
-    expect(again.getByRole("textbox", { name: "Name" })).toHaveValue("");
+    expect(again.getByRole("textbox", { name: "Name" })).toHaveValue(
+      "Engineering",
+    );
     expect(again.queryByRole("alert")).toBeNull();
   });
 });
@@ -918,12 +1110,12 @@ describe("the vaults screen: grid and list", () => {
       // Control: no table in the grid.
       expect(screen.queryByRole("table")).toBeNull();
       const card = link.closest("li") as HTMLElement;
-      expect(within(card).getByText("En")).toHaveAttribute(
+      expect(within(card).getByText("E")).toHaveAttribute(
         "aria-hidden",
         "true",
       );
       expect(
-        within(card).getByText("5 services · 2 sessions"),
+        within(card).getByText("5 services · 2 active sessions"),
       ).toBeInTheDocument();
       expect(within(card).getByText("Used 2 minutes ago")).toHaveAttribute(
         "datetime",
@@ -939,7 +1131,7 @@ describe("the vaults screen: grid and list", () => {
         .getByRole("link", { name: "Solo" })
         .closest("li") as HTMLElement;
       expect(
-        within(solo).getByText("1 service · 1 session"),
+        within(solo).getByText("1 service · 1 active session"),
       ).toBeInTheDocument();
       expect(within(solo).getByText("Not used yet")).toBeInTheDocument();
     } finally {

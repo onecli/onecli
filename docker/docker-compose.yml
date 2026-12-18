@@ -253,6 +253,12 @@ services:
       # mirrors the resolver: ONECLI_EXTERNAL_URL, then the APP_URL alias.
       ONECLI_EXTERNAL_URL: ${ONECLI_EXTERNAL_URL:-}
       APP_URL: ${APP_URL:-}
+      # The same browser-origin inputs as the api: the gateway answers CORS
+      # on its own routes for exactly the origins the api trusts (the
+      # dashboard, a split-host API_URL, ONECLI_TRUSTED_ORIGINS).
+      API_URL: ${API_URL:-}
+      ONECLI_TRUSTED_ORIGINS: ${ONECLI_TRUSTED_ORIGINS:-}
+      ONECLI_APP_PORT: ${ONECLI_APP_PORT:-10254}
       # Where the gateway reaches the api service (internal vault calls — never
       # the public API_URL, which can name a real external host).
       INTERNAL_API_URL: http://api:10256

@@ -1,14 +1,13 @@
 "use client";
 
 import { ChevronsUpDown } from "lucide-react";
-import { Avatar, AvatarFallback } from "@onecli/ui/components/avatar";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuTrigger,
 } from "@onecli/ui/components/dropdown-menu";
 import { BrandWordmark } from "@/lib/components/brand-wordmark";
-import { getInitials } from "@/lib/user-display";
+import { PersonInitials } from "@/lib/components/person-initials";
 import { useAuth } from "@/providers/auth-provider";
 import { AccountMenuItems } from "./account-menu-items";
 import { useOwnName } from "@/lib/account/use-own-name";
@@ -38,11 +37,7 @@ export default function CreateOrgLayout({
               type="button"
               className="hover:bg-accent data-[state=open]:bg-accent focus-visible:ring-ring/50 flex min-w-0 items-center gap-2 rounded-md px-2 py-1.5 transition-colors outline-none focus-visible:ring-[3px]"
             >
-              <Avatar aria-hidden="true" className="size-8 rounded-full">
-                <AvatarFallback className="bg-primary text-primary-foreground rounded-full text-xs font-medium">
-                  {getInitials(ownName, email)}
-                </AvatarFallback>
-              </Avatar>
+              <PersonInitials name={ownName} email={email} />
               <span className="hidden min-w-0 text-left text-sm leading-tight sm:grid">
                 <span className="truncate font-medium">{name}</span>
                 {email ? (

@@ -13,6 +13,7 @@ import { QueryProvider } from "@/providers/query-provider";
 import { ThemeProvider } from "@/providers/theme-provider";
 import { Toaster } from "@onecli/ui/components/sonner";
 import { NavigationProgress } from "@/lib/navigation-progress/navigation-progress";
+import { ScrollbarGutterWidth } from "./_components/scrollbar-gutter-width";
 import { ThemeColorSync } from "./_components/theme-color-sync";
 
 // Inter, as on onecli.sh, for the whole interface.
@@ -107,6 +108,7 @@ export default async function RootLayout({
               nonce={nonce}
             >
               <ThemeColorSync />
+              <ScrollbarGutterWidth />
               {/* Reads the URL: its own boundary, so it never holds the
                   page back. */}
               <Suspense fallback={null}>

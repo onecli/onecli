@@ -330,12 +330,7 @@ describe.skipIf(!PROOF_URL)(
         ["acme/web"],
       );
 
-      await conns.deleteConnection(
-        { workspaceId: WS_A },
-        original.id,
-        undefined,
-        { count: 0 },
-      );
+      await conns.deleteConnection({ workspaceId: WS_A }, original.id);
 
       // A vault connection is deleted softly: gone from every read, kept
       // for a restore.
@@ -365,9 +360,7 @@ describe.skipIf(!PROOF_URL)(
         "111",
         "acme",
       );
-      await conns.deleteConnection({ workspaceId: WS_B }, inB.id, undefined, {
-        count: 0,
-      });
+      await conns.deleteConnection({ workspaceId: WS_B }, inB.id);
       expect(await db.appConnection.count({ where: { id: original.id } })).toBe(
         1,
       );
@@ -376,12 +369,7 @@ describe.skipIf(!PROOF_URL)(
     it("deleting the org-level connection removes only it", async () => {
       const atOrg = await seedOriginal({ organizationId: ORG }, "222", "corp");
       const inA = await seedOriginal({ workspaceId: WS_A }, "111", "acme");
-      await conns.deleteConnection(
-        { organizationId: ORG },
-        atOrg.id,
-        undefined,
-        { count: 0 },
-      );
+      await conns.deleteConnection({ organizationId: ORG }, atOrg.id);
       expect(await db.appConnection.count({ where: { id: atOrg.id } })).toBe(0);
       expect(await db.appConnection.count({ where: { id: inA.id } })).toBe(1);
     });

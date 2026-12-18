@@ -351,23 +351,6 @@ pub fn multiple_services<S>(
     ))
 }
 
-/// The command that asks the session's person for `wanted`: a service id, an
-/// app id or a host. Each is safe on a command line as it is (ids and app
-/// ids are `[A-Za-z0-9_-]`, a host is a DNS name), and anything else is
-/// quoted for a POSIX shell.
-pub(crate) fn request_command(wanted: &str) -> String {
-    let plain = !wanted.is_empty()
-        && !wanted.starts_with('-')
-        && wanted
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'));
-    if plain {
-        format!("onecli request {wanted}")
-    } else {
-        format!("onecli request -- '{}'", wanted.replace('\'', "'\\''"))
-    }
-}
-
 /// The body of `no_service`: the vault has nothing for this host. For a
 /// known app the link opens its connect flow (`connect_url`). For any other
 /// host it opens the new key form with the host filled in (`secret_url`).
@@ -375,17 +358,14 @@ fn no_service_json(hostname: &str, path: &str, vault_id: Option<&str>) -> serde_
     match apps::guidance_provider_for(hostname, path) {
         Some((provider, display_name)) => {
             let connect_url = vault_link(dashboard_url(), vault_id, &format!("?add={provider}"));
-            let request_command = request_command(provider);
             serde_json::json!({
                 "error": ERROR_NO_SERVICE,
                 "message": format!(
                     "{display_name} is not in this agent session's vault. \
-                     Run `{request_command}` to ask your person for it: it prints a link for them and waits for the answer. \
-                     They can also add it here: {connect_url}"
+                     A person can add it here: {connect_url}"
                 ),
                 "provider": provider,
                 "hostname": hostname,
-                "request_command": request_command,
                 "connect_url": connect_url,
             })
         }
@@ -395,17 +375,14 @@ fn no_service_json(hostname: &str, path: &str, vault_id: Option<&str>) -> serde_
                 vault_id,
                 &format!("?add={}", query_value(hostname)),
             );
-            let request_command = request_command(hostname);
             serde_json::json!({
                 "error": ERROR_NO_SERVICE,
                 "message": format!(
                     "Nothing in this agent session's vault serves {hostname}. \
-                     Run `{request_command}` to ask your person for it: it prints a link for them and waits for the answer. \
-                     They can also add a key for it here: {secret_url}"
+                     A person can add a key for it here: {secret_url}"
                 ),
                 "hostname": hostname,
                 "path": path,
-                "request_command": request_command,
                 "secret_url": secret_url,
             })
         }
@@ -455,7 +432,7 @@ fn session_url(session_id: Option<&str>, vault_id: Option<&str>) -> String {
 
 /// `not_in_session`: the vault has a service for this host and the session
 /// does not include it. Names the service by id (never by label) and the
-/// command that asks for it. `provider` is the service's app, absent for a
+/// session's page, where a person adds it. `provider` is the service's app, absent for a
 /// key.
 pub fn not_in_session<S>(
     status: StatusCode,
@@ -469,15 +446,13 @@ pub fn not_in_session<S>(
     decided(Decision::NoCredential, {
         let (provider, app_name) = service_app(provider, hostname, path);
         let manage_url = session_url(session_id, vault_id);
-        let request_command = request_command(service_id);
         with_no_retry(json_error(
             status,
             serde_json::json!({
                 "error": ERROR_NOT_IN_SESSION,
                 "message": format!(
                     "{}, but this agent session does not include it. \
-                     Run `{request_command}` to ask your person for it: it prints a link for them and waits for the answer. \
-                     They can also add it on the session's page: {manage_url}",
+                     A person can add it on the session's page: {manage_url}",
                     match app_name {
                         Some(app) => format!("The vault has {app} connected"),
                         None => format!("The vault has a service for {hostname}"),
@@ -485,7 +460,6 @@ pub fn not_in_session<S>(
                 ),
                 "provider": provider,
                 "service_id": service_id,
-                "request_command": request_command,
                 "manage_url": manage_url,
             }),
         ))
@@ -1458,10 +1432,10 @@ mod tests {
         assert_eq!(resp.headers().get("x-should-retry").unwrap(), "false");
     }
 
-    /// A known app: the command asks for the app by its id, and the link
-    /// opens that app's connect flow in the vault.
+    /// A known app: the answer names the app, and the link opens that app's
+    /// connect flow in the vault.
     #[tokio::test]
-    async fn no_service_for_a_known_app_names_the_app_the_command_and_the_link() {
+    async fn no_service_for_a_known_app_names_the_app_and_the_link() {
         let resp: Response<TestBody> = no_service(
             StatusCode::UNAUTHORIZED,
             "api.resend.com",
@@ -1472,21 +1446,25 @@ mod tests {
         assert_eq!(json["error"], "no_service");
         assert_eq!(json["provider"], "resend");
         assert_eq!(json["hostname"], "api.resend.com");
-        assert_eq!(json["request_command"], "onecli request resend");
         assert_eq!(
             json["connect_url"],
             format!("{}/v/v1?add=resend", dashboard_url())
         );
         assert!(json.get("secret_url").is_none());
         let message = json["message"].as_str().unwrap();
-        assert!(message.contains("`onecli request resend`"), "{message}");
-        assert!(message.contains("/v/v1?add=resend"), "{message}");
+        assert_eq!(
+            message,
+            format!(
+                "Resend is not in this agent session's vault. A person can add it here: {}/v/v1?add=resend",
+                dashboard_url()
+            )
+        );
     }
 
-    /// Any other host: the command asks by host, and the link opens the new
+    /// Any other host: the answer names the host, and the link opens the new
     /// key form with the host filled in. The request's path is kept.
     #[tokio::test]
-    async fn no_service_for_an_unknown_host_names_the_host_the_command_and_the_link() {
+    async fn no_service_for_an_unknown_host_names_the_host_and_the_link() {
         let resp: Response<TestBody> = no_service(
             StatusCode::FORBIDDEN,
             "api.internal.example",
@@ -1499,8 +1477,11 @@ mod tests {
         assert_eq!(json["hostname"], "api.internal.example");
         assert_eq!(json["path"], "/v2/things");
         assert_eq!(
-            json["request_command"],
-            "onecli request api.internal.example"
+            json["message"],
+            format!(
+                "Nothing in this agent session's vault serves api.internal.example. A person can add a key for it here: {}/v/v1?add=api.internal.example",
+                dashboard_url()
+            )
         );
         assert_eq!(
             json["secret_url"],
@@ -1537,29 +1518,11 @@ mod tests {
         assert_eq!(axum_json, body_json(forward).await);
     }
 
-    /// A command line is built only from what is safe on one. Anything else
-    /// (which no id, app id or host is) is quoted whole, after `--`.
-    #[test]
-    fn request_command_never_leaves_a_word_unquoted() {
-        assert_eq!(request_command("sec_9f2c"), "onecli request sec_9f2c");
-        assert_eq!(
-            request_command("api.example.com:8443"),
-            "onecli request api.example.com:8443"
-        );
-        assert_eq!(
-            request_command("a b; rm -rf ~"),
-            "onecli request -- 'a b; rm -rf ~'"
-        );
-        assert_eq!(request_command("it's"), r"onecli request -- 'it'\''s'");
-        assert_eq!(request_command("--help"), "onecli request -- '--help'");
-        assert_eq!(request_command("$(id)"), "onecli request -- '$(id)'");
-    }
-
-    /// `not_in_session` names the service by id, the command that asks for
-    /// it, and the session's page. An app's service names its app. A key
+    /// `not_in_session` names the service by id and the session's page,
+    /// where a person adds it. An app's service names its app. A key
     /// names the app of the host, or the host.
     #[tokio::test]
-    async fn not_in_session_names_the_service_the_command_and_the_sessions_page() {
+    async fn not_in_session_names_the_service_and_the_sessions_page() {
         let app: Response<TestBody> = not_in_session(
             StatusCode::UNAUTHORIZED,
             "conn_1",
@@ -1575,17 +1538,18 @@ mod tests {
         assert_eq!(json["error"], "not_in_session");
         assert_eq!(json["provider"], "resend");
         assert_eq!(json["service_id"], "conn_1");
-        assert_eq!(json["request_command"], "onecli request conn_1");
         assert_eq!(
             json["manage_url"],
             format!("{}/v/v1?session=ses-1", dashboard_url())
         );
         let message = json["message"].as_str().unwrap();
-        assert!(
-            message.starts_with("The vault has Resend connected, but"),
-            "{message}"
+        assert_eq!(
+            message,
+            format!(
+                "The vault has Resend connected, but this agent session does not include it. A person can add it on the session's page: {}/v/v1?session=ses-1",
+                dashboard_url()
+            )
         );
-        assert!(message.contains("`onecli request conn_1`"), "{message}");
 
         let key: Response<TestBody> = not_in_session(
             StatusCode::FORBIDDEN,
@@ -1610,8 +1574,8 @@ mod tests {
     }
 
     /// The two answers for a withheld service name it and link its own
-    /// page: never the command that asks for it (the session lists it) and
-    /// never the link that adds it (the vault has it).
+    /// page: never the link that adds it (the session lists it and the vault
+    /// has it).
     #[tokio::test]
     async fn a_withheld_service_is_named_with_its_own_page_and_no_command() {
         use crate::connect::Withholding;
@@ -1665,12 +1629,11 @@ mod tests {
         assert_eq!(json["error"], "permission_never");
         assert_eq!(json["provider"], "api.internal.example");
         assert_eq!(json["service_id"], "sec_1");
-        assert!(json.get("request_command").is_none());
         assert!(json.get("connect_url").is_none());
     }
 
     /// The unreadable key's own page, where its value is entered again:
-    /// never the command that asks for a service the session already has.
+    /// never the link that adds a service the session already has.
     #[tokio::test]
     async fn credential_unavailable_says_enter_it_again_and_links_the_service() {
         let resp: Response<TestBody> = credential_unavailable(
@@ -1688,7 +1651,6 @@ mod tests {
             json["manage_url"],
             format!("{}/v/v1?service=sec%201", dashboard_url())
         );
-        assert!(json.get("request_command").is_none());
         let message = json["message"].as_str().unwrap();
         assert!(message.contains("enter the key again"), "{message}");
     }

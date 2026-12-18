@@ -31,10 +31,10 @@ describe("vaultLinkReturn", () => {
     ["session=ag-1", "?session=ag-1"],
     ["service=sv-1", "?service=sv-1"],
     ["reconnect=sv-1", "?reconnect=sv-1"],
-    ["request=rq-1", "?request=rq-1"],
     ["", ""],
     // An unknown query is dropped: the link is the vault's alone.
     ["code=secret", ""],
+    ["request=rq-1", ""],
     ["add=//evil.example", ""],
   ])("%s is parked as %s", (query, kept) => {
     const back = vaultLinkReturn("/v/v1", q(query));

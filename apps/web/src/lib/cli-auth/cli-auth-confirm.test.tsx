@@ -1,29 +1,25 @@
 // @vitest-environment jsdom
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const me = vi.hoisted(() => ({
   data: undefined as { user: { email: string } } | undefined,
 }));
 vi.mock("@/hooks/use-me", () => ({ useMe: () => me }));
-const options = vi.hoisted(() => ({ isError: false, useOnly: false }));
-const auth = vi.hoisted(() => ({
-  signOut: vi.fn(async () => {}),
-  signInWithPassword: undefined as (() => Promise<void>) | undefined,
+const options = vi.hoisted(() => ({
+  isError: false,
+  useOnly: false,
+  deviceName: null as string | null,
 }));
-vi.mock("@/providers/auth-provider", () => ({ useAuth: () => auth }));
-// What the server said to "Confirm connection", and to a typed password.
-const refusal = vi.hoisted(() => ({
-  confirm: null as Error | null,
-  identity: null as Error | null,
-}));
+// What the server said to "Sign in this device".
+const refusal = vi.hoisted(() => ({ confirm: null as Error | null }));
 // The approval went through, and the first-run vault the server named for
 // a brand-new account (none for everyone else).
 const approved = vi.hoisted(() => ({
   done: false,
   firstRunVaultId: null as string | null,
 }));
-/** What "Confirm connection" sends, and the callbacks it passes. */
+/** What "Sign in this device" sends, and the callbacks it passes. */
 interface ConfirmVars {
   code: string;
   organizationId: string;
@@ -39,10 +35,6 @@ const mutate = vi.hoisted(() =>
 );
 const nav = vi.hoisted(() => ({ replace: vi.fn() }));
 vi.mock("next/navigation", () => ({ useRouter: () => nav }));
-vi.mock("./api", () => {
-  class ReauthenticationRequiredError extends Error {}
-  return { ReauthenticationRequiredError };
-});
 vi.mock("./hooks", () => ({
   useCliConnectOptions: () => ({
     data: options.isError
@@ -50,6 +42,7 @@ vi.mock("./hooks", () => ({
       : {
           organizations: [{ id: "o1", name: "Acme" }],
           useOnly: options.useOnly,
+          deviceName: options.deviceName,
         },
     isPending: false,
     isError: options.isError,
@@ -66,39 +59,17 @@ vi.mock("./hooks", () => ({
     isPending: false,
     error: refusal.confirm,
   }),
-  useConfirmIdentity: () => ({
-    mutate: (_input: unknown, on: { onError?: (error: Error) => void }) => {
-      if (refusal.identity) on.onError?.(refusal.identity);
-    },
-    isPending: false,
-    isError: refusal.identity !== null,
-    error: refusal.identity,
-  }),
 }));
 
 const { CliAuthConfirm } = await import("./cli-auth-confirm");
-const { ReauthenticationRequiredError } = await import("./api");
-const { V2ApiError } = await import("@/lib/api/v2-client");
 const CODE = "4ab3b525909d0f626d0ddc0c8d254c41";
-
-/** The `/v2/session/confirmation` refusal, as the `/v2` client throws it. */
-const confirmRefused = (issue: string) =>
-  new V2ApiError({
-    status: 403,
-    code: "forbidden",
-    message: "Refused.",
-    details: [{ field: "", issue, message: "Refused." }],
-    requestId: null,
-  });
 
 beforeEach(() => {
   me.data = { user: { email: "dana@acme.test" } };
   options.isError = false;
   options.useOnly = false;
-  auth.signOut.mockClear();
-  auth.signInWithPassword = undefined;
+  options.deviceName = null;
   refusal.confirm = null;
-  refusal.identity = null;
   approved.done = false;
   approved.firstRunVaultId = null;
   mutate.mockReset();
@@ -123,24 +94,36 @@ describe("the terminal approval page", () => {
     // Only the short part: the whole code is the secret half of the link.
     expect(document.body.textContent).not.toContain(CODE);
     expect(
-      screen.getByRole("button", { name: "Confirm connection" }),
+      screen.getByRole("button", { name: "Sign in this device" }),
     ).toBeEnabled();
     expect(
       screen.getByText(
-        "This makes a key for your terminal and signs this computer in as an identity. The key acts as you, in the vaults you can use. You can revoke both in Settings.",
+        "This device acts as you, in the vaults you can use, and starts agent sessions. Its key lasts 90 days. You can sign it out on your Account page.",
       ),
     ).toBeVisible();
   });
 
-  it("says only an identity is made, before the person confirms, when the terminal asked", () => {
+  it("says the device only starts sessions, before the person confirms, when the terminal asked", () => {
     options.useOnly = true;
     render(<CliAuthConfirm code={CODE} />);
     expect(
       screen.getByText(
-        "This signs this computer in as an identity. It can start agent sessions on the vaults you can use, and nothing else. You can remove it in Settings.",
+        "This device will only start agent sessions, on the vaults you can use. You can sign it out on your Account page.",
       ),
     ).toBeVisible();
     expect(screen.queryByText(/acts as you/)).toBeNull();
+  });
+
+  // The terminal's own label: plain text, and only when it sent one.
+  it("names the terminal by what it calls itself", () => {
+    options.deviceName = "<b>ada-mbp</b>";
+    const { unmount } = render(<CliAuthConfirm code={CODE} />);
+    expect(screen.getByText("Terminal")).toBeVisible();
+    expect(screen.getByText("<b>ada-mbp</b>")).toBeVisible();
+    unmount();
+    options.deviceName = null;
+    render(<CliAuthConfirm code={CODE} />);
+    expect(screen.queryByText("Terminal")).toBeNull();
   });
 
   it("still lets the person approve when their email cannot be read", () => {
@@ -151,7 +134,7 @@ describe("the terminal approval page", () => {
       screen.getByText("Check that this code matches the one in your terminal"),
     ).toBeVisible();
     expect(
-      screen.getByRole("button", { name: "Confirm connection" }),
+      screen.getByRole("button", { name: "Sign in this device" }),
     ).toBeEnabled();
   });
 
@@ -176,7 +159,7 @@ describe("the terminal approval page", () => {
         on?.onSuccess?.({ firstRunVaultId }, vars),
       );
       fireEvent.click(
-        screen.getByRole("button", { name: "Confirm connection" }),
+        screen.getByRole("button", { name: "Sign in this device" }),
       );
     };
 
@@ -203,13 +186,13 @@ describe("the terminal approval page", () => {
       approved.firstRunVaultId = "v1";
       render(<CliAuthConfirm code={CODE} />);
       expect(
-        screen.getByRole("heading", { name: "You're connected" }),
+        screen.getByRole("heading", { name: "Device signed in" }),
       ).toBeVisible();
       expect(screen.getByText("Taking you to the next step…")).toBeVisible();
       // It shows at once: a fade-in would flash a blank page first.
       expect(
         screen
-          .getByRole("heading", { name: "You're connected" })
+          .getByRole("heading", { name: "Device signed in" })
           .closest(".animate-in"),
       ).toBeNull();
       // Nothing to click: the page moves on by itself.
@@ -228,107 +211,17 @@ describe("the terminal approval page", () => {
     });
   });
 
-  describe("when the server wants a sign-in from the last 10 minutes", () => {
-    beforeEach(() => {
-      refusal.confirm = new ReauthenticationRequiredError("Confirm it's you");
-    });
-
-    it("gives a person with no password one button and no password box", () => {
-      render(<CliAuthConfirm code={CODE} />);
-      expect(document.querySelector('input[type="password"]')).toBeNull();
-      expect(
-        screen.getByRole("button", { name: "Sign in again to confirm" }),
-      ).toBeEnabled();
-      // The refusal is the next step here, not an error to read.
-      expect(screen.queryByText("Confirm it's you")).toBeNull();
-    });
-
-    it("parks this same link, then signs out so the next sign-in is new", async () => {
-      auth.signOut.mockImplementation(async () => {
-        // Parked before the sign-out leaves the page.
-        expect(localStorage.getItem("postAuthCallbackUrl")).toBe(
-          `/auth/cli?code=${CODE}`,
-        );
-      });
-      render(<CliAuthConfirm code={CODE} />);
-      fireEvent.click(
-        screen.getByRole("button", { name: "Sign in again to confirm" }),
-      );
-      await waitFor(() => expect(auth.signOut).toHaveBeenCalledTimes(1));
-      expect(localStorage.getItem("postAuthCallbackUrl")).toBe(
-        `/auth/cli?code=${CODE}`,
-      );
-      // Busy until the sign-out navigates away: no second click.
-      expect(
-        screen.getByRole("button", { name: /Signing out/ }),
-      ).toBeDisabled();
-    });
-
-    it("says so and lets the person retry when the sign-out fails", async () => {
-      auth.signOut.mockRejectedValueOnce(new Error("offline"));
-      render(<CliAuthConfirm code={CODE} />);
-      fireEvent.click(
-        screen.getByRole("button", { name: "Sign in again to confirm" }),
-      );
-      expect(await screen.findByRole("alert")).toHaveTextContent(
-        "Could not sign you out. Try again.",
-      );
-      expect(
-        screen.getByRole("button", { name: "Sign in again to confirm" }),
-      ).toBeEnabled();
-    });
-
-    it("keeps the password box where the sign-in has passwords", () => {
-      auth.signInWithPassword = async () => {};
-      render(<CliAuthConfirm code={CODE} />);
-      expect(screen.getByLabelText("Confirm it's you")).toHaveAttribute(
-        "type",
-        "password",
-      );
-      expect(
-        screen.queryByRole("button", { name: "Sign in again to confirm" }),
-      ).toBeNull();
-    });
-
-    it("moves to the button when this person turns out to have no password", () => {
-      auth.signInWithPassword = async () => {};
-      refusal.identity = confirmRefused("reauthentication_required");
-      render(<CliAuthConfirm code={CODE} />);
-      fireEvent.change(screen.getByLabelText("Confirm it's you"), {
-        target: { value: "hunter2" },
-      });
-      fireEvent.click(
-        screen.getByRole("button", { name: "Confirm and connect" }),
-      );
-      expect(document.querySelector('input[type="password"]')).toBeNull();
-      expect(
-        screen.getByRole("button", { name: "Sign in again to confirm" }),
-      ).toBeEnabled();
-    });
-
-    it("keeps the box and says so when the password is wrong", () => {
-      auth.signInWithPassword = async () => {};
-      refusal.identity = confirmRefused("wrong_password");
-      render(<CliAuthConfirm code={CODE} />);
-      expect(screen.getByRole("alert")).toHaveTextContent(
-        "That password is not right.",
-      );
-      expect(screen.getByLabelText("Confirm it's you")).toHaveAttribute(
-        "type",
-        "password",
-      );
-    });
-
-    it("lets a person who knows they have no password skip the box", () => {
-      auth.signInWithPassword = async () => {};
-      render(<CliAuthConfirm code={CODE} />);
-      fireEvent.click(
-        screen.getByRole("button", { name: "Sign in again instead" }),
-      );
-      expect(document.querySelector('input[type="password"]')).toBeNull();
-      expect(
-        screen.getByRole("button", { name: "Sign in again to confirm" }),
-      ).toBeEnabled();
-    });
+  // A signed-in person is never sent to sign in again or asked for their
+  // password: whatever the server refuses is said, and the button stays.
+  it("says a refusal in the server's words and keeps the button, with no sign-in step", () => {
+    refusal.confirm = new Error("This code has expired.");
+    render(<CliAuthConfirm code={CODE} />);
+    expect(screen.getByText("This code has expired.")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Sign in this device" }),
+    ).toBeEnabled();
+    expect(document.querySelector('input[type="password"]')).toBeNull();
+    expect(screen.queryByRole("button", { name: /sign in again/i })).toBeNull();
+    expect(screen.queryByText(/confirm it's you/i)).toBeNull();
   });
 });

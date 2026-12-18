@@ -52,7 +52,10 @@ aws-credential-types = "1"
 # check which of them the gateway serves (ca::public). Same crate and
 # backend rustls already builds on.
 aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
-aws-sdk-sts = "1"
+# Without the `rustls` default feature, which builds the SDK's legacy
+# hyper 0.14 client and its old h2 and rustls copies. Requests already go
+# through the default hyper 1 client.
+aws-sdk-sts = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sigv4 = "1"
 axum = "0.8"
 base64 = "0.22"
@@ -108,6 +111,9 @@ tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+# The URL standard's origin serialization (context::origins), the one browsers
+# and the API's `new URL` follow. Already in the tree through reqwest.
+url = "2.5"
 uuid = { version = "1", features = ["v4"] }
 webpki-roots = "0.26"
 # Wipes a decrypted value's buffer on drop (crates/secret). Already in the

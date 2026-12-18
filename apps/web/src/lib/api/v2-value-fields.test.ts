@@ -1,7 +1,6 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import { accessRequestSchema } from "@onecli/api/lib/openapi/access-requests";
 import { activitySchema } from "@onecli/api/lib/openapi/activity";
 import { sessionRequestSchema } from "@onecli/api/lib/openapi/agent-session-requests";
 import {
@@ -15,12 +14,12 @@ import {
   approvalSchema,
 } from "@onecli/api/lib/openapi/approvals";
 import { appSchema } from "@onecli/api/lib/openapi/apps";
-import { countsSchema } from "@onecli/api/lib/openapi/counts";
 import {
   authKeySchema,
   createdAuthKeySchema,
-  identitySchema,
-} from "@onecli/api/lib/openapi/identities";
+  machineSchema,
+} from "@onecli/api/lib/openapi/machines";
+import { deviceSchema } from "@onecli/api/lib/openapi/devices";
 import { createdKeySchema, keySchema } from "@onecli/api/lib/openapi/keys";
 import { meSchema } from "@onecli/api/lib/openapi/me";
 import { createdOrgSchema, orgSchema } from "@onecli/api/lib/openapi/org";
@@ -56,7 +55,6 @@ const VALUE_NAMED = /value|token|secret|password|credential/i;
 
 /** Each answer under the name the clients import it by. */
 const READ: Record<string, z.ZodType> = {
-  accessRequestSchema,
   activitySchema,
   agentSessionSchema,
   agentSessionSummarySchema,
@@ -65,8 +63,8 @@ const READ: Record<string, z.ZodType> = {
   approvalSchema,
   appSchema,
   authKeySchema,
-  countsSchema,
-  identitySchema,
+  deviceSchema,
+  machineSchema,
   keySchema,
   orgAppSchema,
   orgAppSummarySchema,
@@ -99,8 +97,8 @@ const SHOWN_ONCE: Record<string, { schema: z.ZodType; fields: string[] }> = {
   // is in the dialog's own state and gone on Done. `key` is not a word the
   // pattern can hold (a `keyName` is no secret), so it is named here.
   createdKeySchema: { schema: createdKeySchema, fields: ["key"] },
-  // The last step of New identity and of New auth key
-  // (`screens/identities/created-auth-key.tsx`): the auth key is in its
+  // The last step of New machine and of New auth key
+  // (`screens/machines/created-auth-key.tsx`): the auth key is in its
   // dialog's own state and gone on Done.
   createdAuthKeySchema: { schema: createdAuthKeySchema, fields: ["key"] },
 };

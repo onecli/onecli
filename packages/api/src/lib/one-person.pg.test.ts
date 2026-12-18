@@ -18,6 +18,13 @@ vi.mock("./build-features", () => ({
 import { randomUUID } from "node:crypto";
 import { db, type Prisma } from "@onecli/db";
 import { hashPassword } from "better-auth/crypto";
+import {
+  SESSION_COOKIE,
+  authBrowser,
+  cookieJar,
+  redirectError,
+  stubGoogle,
+} from "../testing/google-sign-in";
 import { proofDatabaseUrl } from "../testing/pg-proof.js";
 import { withoutLegacyLocalRow } from "../testing/scoped-prisma";
 import { createOnpremAuth } from "./better-auth";
@@ -67,7 +74,12 @@ const scoped = (client: typeof db): typeof db => {
 };
 
 const auth = () =>
-  createOnpremAuth({ secret: SECRET, baseURL: BASE_URL, prisma: scoped(db) });
+  createOnpremAuth({
+    secret: SECRET,
+    baseURL: BASE_URL,
+    prisma: scoped(db),
+    google: { clientId: "proof-client", clientSecret: "proof-secret" },
+  });
 
 const signUp = (who: string) =>
   auth().api.signUpEmail({
@@ -110,6 +122,7 @@ const purge = async () => {
 describe.skipIf(!PROOF_URL)("one person on a build with no team", () => {
   afterEach(async () => {
     team.on = false;
+    vi.unstubAllGlobals();
     await purge();
   });
   afterAll(purge);
@@ -147,5 +160,55 @@ describe.skipIf(!PROOF_URL)("one person on a build with no team", () => {
     team.on = true;
     expect((await signUp("owner")).status).toBe(200);
     expect((await signUp("teammate")).status).toBe(200);
+  });
+
+  describe("through Google", () => {
+    // The hook's refusal is thrown inside the library's callback, which turns
+    // it into a redirect to the login page, never into a JSON answer. The
+    // login page reads the token from `?error=` and shows the sentence.
+    const googleSub = (who: string) => `google-${who}-${TAG}`;
+    const throughGoogle = async (who: string) => {
+      stubGoogle({ sub: googleSub(who), email: email(who) });
+      const jar = cookieJar();
+      const done = await authBrowser(auth, BASE_URL).throughGoogle(
+        jar,
+        "/sign-in/social",
+      );
+      return { done, signedIn: jar.has(SESSION_COOKIE) };
+    };
+
+    it("refuses a second person, back on the login page with the token", async () => {
+      expect((await signUp("owner")).status).toBe(200);
+
+      const { done, signedIn } = await throughGoogle("google-second");
+      expect(done.status).toBe(302);
+      expect(new URL(done.headers.get("location") ?? "").pathname).toBe(
+        "/auth/login",
+      );
+      expect(redirectError(done)).toBe(SIGNUP_ONE_PERSON);
+      expect(signedIn).toBe(false);
+      // Nothing was written for the refused person: no user, no link.
+      expect(
+        await db.user.findUnique({ where: { email: email("google-second") } }),
+      ).toBeNull();
+      expect(
+        await db.account.count({
+          where: {
+            providerId: "google",
+            accountId: googleSub("google-second"),
+          },
+        }),
+      ).toBe(0);
+    });
+
+    it("control: takes the same person on a build with a team", async () => {
+      expect((await signUp("owner")).status).toBe(200);
+      team.on = true;
+
+      const { done, signedIn } = await throughGoogle("google-second");
+      expect(done.status).toBe(302);
+      expect(redirectError(done)).toBeNull();
+      expect(signedIn).toBe(true);
+    });
   });
 });

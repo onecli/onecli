@@ -66,6 +66,7 @@ export type ScreenPage =
   | ""
   | "vaults"
   | "usage"
+  | "usage/activity"
   | "settings"
   | "settings/general"
   | "settings/api-keys"
@@ -145,7 +146,7 @@ export const VAULT_PAGES = [
   "",
   "sessions",
   "services",
-  "identities",
+  "access",
   "activity",
 ] as const;
 export type VaultPage = (typeof VAULT_PAGES)[number];
@@ -154,7 +155,7 @@ const SCREENS_VAULT_PAGE_RE = /^\/o\/[^/]+\/v\/[^/]+(?:\/([^/]+))?/;
 
 /**
  * The vault page a screen's URL is on or under (a service is under
- * Services, a session under Agent sessions, an identity under Identities),
+ * Services, a session under Agent sessions, a machine under Access),
  * or null off a vault.
  */
 export const screensVaultPage = (pathname: string): VaultPage | null => {
@@ -168,6 +169,7 @@ export const screensVaultPage = (pathname: string): VaultPage | null => {
  *  is left out when empty. */
 interface ListPlaceQuery {
   status?: string | null;
+  kind?: string | null;
   cursor?: string | null;
   q?: string;
 }
@@ -175,10 +177,11 @@ interface ListPlaceQuery {
 /** `base` with the list's place as its query. */
 const withListPlace = (
   base: string,
-  { status, cursor, q }: ListPlaceQuery,
+  { status, kind, cursor, q }: ListPlaceQuery,
 ): string => {
   const query = new URLSearchParams();
   if (status) query.set("status", status);
+  if (kind) query.set("kind", kind);
   if (cursor) query.set("cursor", cursor);
   if (q) query.set("q", q);
   const qs = query.toString();
@@ -188,7 +191,8 @@ const withListPlace = (
 /**
  * `/o/<orgId>/v/<vaultId>` and the pages under it, with the place in a
  * page's list: `?status=` for the half of a list that has two (the agent
- * sessions that are over), `?cursor=` for a later page (the API's
+ * sessions that are over), `?kind=` for one kind of a list that has
+ * several (a vault's services), `?cursor=` for a later page (the API's
  * `nextCursor`), `?q=` for its search.
  */
 export const vaultPath = (
@@ -208,24 +212,53 @@ export const servicePath = (
   serviceId: string,
 ): string => `${vaultPath(orgId, vaultId, "services")}/${seg(serviceId)}`;
 
-/** `/o/<orgId>/v/<vaultId>/sessions/<sessionId>`: one agent session of a
- *  vault. */
+/** `?open=` on a list that opens an agent session in its panel over it. */
+export const SESSION_PANEL_PARAM = "open";
+
+/**
+ * `/o/<orgId>/v/<vaultId>/sessions?open=<sessionId>`: one agent session, in
+ * its panel over its vault's list. A session has no page of its own: its
+ * old address (`/sessions/<sessionId>`) forwards here.
+ */
 export const sessionPath = (
   orgId: string,
   vaultId: string,
   sessionId: string,
-): string => `${vaultPath(orgId, vaultId, "sessions")}/${seg(sessionId)}`;
+): string => {
+  const query = new URLSearchParams({ [SESSION_PANEL_PARAM]: sessionId });
+  return `${vaultPath(orgId, vaultId, "sessions")}?${query.toString()}`;
+};
 
-/** `/o/<orgId>/v/<vaultId>/identities/<identityId>`: one identity of a
- *  vault, with the place of its agent sessions list. */
-export const identityPath = (
+/** `/o/<orgId>/usage/activity`: Usage's Activity tab, the request log
+ *  over every vault the person can use. */
+export const usageActivityPath = (orgId: string): string =>
+  screenPath(orgId, "usage/activity");
+
+/** The tabs of a vault's Access page (`?tab=`). `users` is the default. */
+export const ACCESS_TABS = ["users", "machines", "groups"] as const;
+export type AccessTab = (typeof ACCESS_TABS)[number];
+
+/** `/o/<orgId>/v/<vaultId>/access`, on one of its tabs. The default tab is
+ *  left out of the query. */
+export const accessPath = (
   orgId: string,
   vaultId: string,
-  identityId: string,
+  tab: AccessTab = "users",
+): string => {
+  const base = vaultPath(orgId, vaultId, "access");
+  return tab === "users" ? base : `${base}?tab=${tab}`;
+};
+
+/** `/o/<orgId>/v/<vaultId>/access/machines/<machineId>`: one machine
+ *  identity of a vault, with the place of its agent sessions list. */
+export const machinePath = (
+  orgId: string,
+  vaultId: string,
+  machineId: string,
   place: ListPlaceQuery = {},
 ): string =>
   withListPlace(
-    `${vaultPath(orgId, vaultId, "identities")}/${seg(identityId)}`,
+    `${vaultPath(orgId, vaultId, "access")}/machines/${seg(machineId)}`,
     place,
   );
 

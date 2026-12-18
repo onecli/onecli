@@ -16,7 +16,7 @@
 
 ### <img alt="" src="assets/icons/logo.svg" width="24" height="29" align="absmiddle"> OneCLI
 
-**OneCLI is an open-source vault for the keys your AI agents use.**
+**[OneCLI](https://onecli.sh) is an open-source vault for the keys your AI agents use.**
 
 Put your API keys, LLM keys and connected apps in a vault as services, then start an agent session for the ones an agent needs. The agent keeps calling GitHub, Stripe or OpenAI exactly as it does today, and the OneCLI gateway attaches the right key on the way out. The agent never gets the key itself, so there's nothing for it to print, log or leak.
 
@@ -181,9 +181,6 @@ onecli check POST https://api.github.com/repos/acme/app/issues
 
 # Run one command through the gateway
 onecli exec -- gh issue create --title "Flaky test"
-
-# Missing a service? Ask your person for it
-onecli request stripe
 ```
 
 `onecli exec` works on an agent that's already running. To make it permanent, `onecli attach` writes the OneCLI skill and proxy settings into the agent's own config, and they apply from its next start.

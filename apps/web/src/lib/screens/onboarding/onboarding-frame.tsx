@@ -15,8 +15,6 @@ export interface OnboardingFrameProps {
   brand?: "card" | "bar";
   /** Drawn above the title, in place of the mark, for a result. */
   icon?: ReactNode;
-  /** The right end of the top bar, for a way out such as "Skip for now". */
-  barAction?: ReactNode;
   /** A wider card, for the step that shows a prompt to copy. */
   wide?: boolean;
 }
@@ -36,7 +34,6 @@ export const OnboardingFrame = ({
   children,
   brand = "card",
   icon,
-  barAction,
   wide = false,
 }: OnboardingFrameProps) => (
   <main
@@ -45,9 +42,8 @@ export const OnboardingFrame = ({
   >
     <OnboardingBackdrop />
 
-    <div className="relative z-10 flex h-[76px] flex-none items-center justify-between px-7">
+    <div className="relative z-10 flex h-[76px] flex-none items-center px-7">
       {brand === "bar" ? <BrandWordmark width={104} preload /> : <span />}
-      {barAction ?? <span />}
     </div>
 
     <div className="relative z-10 grid flex-1 place-items-center px-5 pt-2 pb-[76px]">

@@ -354,6 +354,24 @@ static GOOGLE_REFRESH: RefreshConfig = RefreshConfig {
     stale_token_error_codes: &[],
 };
 
+/// Refresh config for GitHub user tokens that expire after eight hours: a
+/// GitHub App's by default, an OAuth App's when it opts in. Each refresh
+/// rotates the refresh token. A token that does not expire is stored without
+/// `expires_at`, so it is never refreshed.
+static GITHUB_REFRESH: RefreshConfig = RefreshConfig {
+    endpoint: TokenEndpoint::Fixed {
+        url: "https://github.com/login/oauth/access_token",
+        alternates: &[],
+    },
+    requested_lifetimes: None,
+    client_id_env: "GITHUB_CLIENT_ID",
+    client_secret_env: "GITHUB_CLIENT_SECRET",
+    body_format: TokenBodyFormat::Json,
+    client_auth: ClientCredentialMethod::Body,
+    max_lifetime_secs: None,
+    stale_token_error_codes: &[],
+};
+
 /// Refresh config for Supabase Management API OAuth (uses Basic auth).
 static SUPABASE_REFRESH: RefreshConfig = RefreshConfig {
     endpoint: TokenEndpoint::Fixed {
@@ -847,7 +865,7 @@ static APP_PROVIDERS: &[AppProvider] = &[
                 credential_host_field: None,
             },
         ],
-        refresh: None,
+        refresh: Some(&GITHUB_REFRESH),
         metadata_headers: &[],
         credential_headers: &[],
         credential_params: &[],
@@ -3504,6 +3522,7 @@ fn token_endpoint_error(
 ///   expired. Except Google's clock-skew refusal ("…in a reasonable
 ///   timeframe. Check your 'iat' and 'exp' values"): the gateway's clock, not
 ///   the key, is wrong.
+/// - `bad_refresh_token`: GitHub's `invalid_grant`, sent with HTTP 200.
 /// - `invalid_client`, `deleted_client`, `disabled_client`, or a 401 whose
 ///   error is no RFC 6749 code at all (a bare 401, or Navan's
 ///   `{"error":"Unauthorized"}`): the client failed to authenticate. Dead
@@ -3523,6 +3542,7 @@ fn token_refusal_is_permanent(
     let own_client = client == TokenClient::Connection;
     match error {
         Some("invalid_grant") => !description.contains("reasonable timeframe"),
+        Some("bad_refresh_token") => true,
         Some("invalid_client" | "deleted_client" | "disabled_client") => own_client,
         Some(code) if RFC6749_TOKEN_ERRORS.contains(&code) => false,
         _ => own_client && status == reqwest::StatusCode::UNAUTHORIZED,
@@ -3600,6 +3620,8 @@ pub async fn refresh_access_token(
     let mut req = client
         .build()?
         .post(token_url)
+        // RFC 6749 answers in JSON anyway. GitHub answers in a form unless asked.
+        .header("accept", "application/json")
         .timeout(REFRESH_REQUEST_TIMEOUT);
 
     if matches!(config.client_auth, ClientCredentialMethod::BasicAuth) {
@@ -4301,6 +4323,109 @@ mod tests {
                 value: "Bearer ghp_test123".to_string().into(),
             }
         );
+    }
+
+    #[test]
+    fn github_oauth_refresh_uses_github_token_endpoint_and_json_client_auth() {
+        let config = refresh_config("github").expect("github should have refresh config");
+        assert_eq!(
+            config
+                .endpoint_for_connection(&serde_json::json!({}))
+                .as_deref(),
+            Some("https://github.com/login/oauth/access_token")
+        );
+        assert!(matches!(config.body_format, TokenBodyFormat::Json));
+        assert!(matches!(config.client_auth, ClientCredentialMethod::Body));
+        assert_eq!(config.client_id_env, "GITHUB_CLIENT_ID");
+        assert_eq!(config.client_secret_env, "GITHUB_CLIENT_SECRET");
+    }
+
+    /// A refresh against GitHub's token endpoint as it answers (probed live):
+    /// in JSON only when the request accepts it, a form otherwise, and with
+    /// HTTP 200 even for a refusal.
+    async fn local_github_refresh(
+        json: &'static str,
+    ) -> (
+        anyhow::Result<(String, i64, Option<String>)>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let (url, seen) = stub_endpoint_answering(move |head| {
+            let accepts_json = head.lines().any(|line| {
+                let line = line.to_ascii_lowercase();
+                line.starts_with("accept:") && line.contains("application/json")
+            });
+            if accepts_json {
+                (200, "application/json", json)
+            } else {
+                (
+                    200,
+                    "application/x-www-form-urlencoded",
+                    "access_token=ghu_new&token_type=bearer",
+                )
+            }
+        })
+        .await;
+        let config = RefreshConfig {
+            endpoint: TokenEndpoint::Fixed {
+                url: Box::leak(url.into_boxed_str()),
+                alternates: &[],
+            },
+            ..GITHUB_REFRESH
+        };
+        (
+            refresh_access_token(
+                &config,
+                "ghr_old",
+                Some("client"),
+                Some("secret"),
+                &serde_json::json!({}),
+            )
+            .await,
+            seen,
+        )
+    }
+
+    /// The refresh asks for JSON (GitHub's form answer would not parse) and
+    /// returns the new token, its eight hours and the rotated refresh token.
+    #[tokio::test]
+    async fn github_refresh_asks_for_json_and_returns_the_rotated_pair() {
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let (result, seen) = local_github_refresh(
+            r#"{"access_token":"ghu_new","expires_in":28800,"refresh_token":"ghr_new","refresh_token_expires_in":15897600,"token_type":"bearer","scope":""}"#,
+        )
+        .await;
+        let (access, expires, rotated) = result.expect("refreshed");
+        assert_eq!(access, "ghu_new");
+        assert!((before + 28_800..=before + 28_805).contains(&expires));
+        assert_eq!(rotated.as_deref(), Some("ghr_new"));
+        let sent: serde_json::Value =
+            serde_json::from_str(&seen.lock().expect("lock")[0]).expect("json body");
+        assert_eq!(
+            sent,
+            serde_json::json!({"client_id":"client", "client_secret":"secret", "grant_type":"refresh_token", "refresh_token":"ghr_old"})
+        );
+    }
+
+    /// GitHub's refusals, as it sends them: a dead refresh token (revoked or
+    /// expired) needs a reconnect, a wrong client secret is the admin's to fix.
+    #[tokio::test]
+    async fn a_github_refresh_refusal_needs_a_reconnect_only_for_a_dead_refresh_token() {
+        for (body, revoked) in [
+            (
+                r#"{"error":"bad_refresh_token","error_description":"The refresh token passed is incorrect or expired.","error_uri":"https://docs.github.com/apps/managing-oauth-apps/troubleshooting-oauth-app-access-token-request-errors/#bad-verification-code"}"#,
+                true,
+            ),
+            (
+                r#"{"error":"incorrect_client_credentials","error_description":"The client_id and/or client_secret passed are incorrect.","error_uri":"https://docs.github.com/apps/managing-oauth-apps/troubleshooting-oauth-app-access-token-request-errors/#incorrect-client-credentials"}"#,
+                false,
+            ),
+        ] {
+            let error = local_github_refresh(body).await.0.expect_err(body);
+            assert_eq!(is_revoked(&error), revoked, "{body}");
+        }
     }
 
     #[test]
@@ -8075,6 +8200,14 @@ Some("https://test.salesforce.com/services/oauth2/token")
         status: u16,
         body: &'static str,
     ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        stub_endpoint_answering(move |_| (status, "application/json", body)).await
+    }
+
+    /// [`stub_endpoint`], answering each request by its head (the request
+    /// line and headers) with a status, a content type and a body.
+    async fn stub_endpoint_answering(
+        answer: impl Fn(&str) -> (u16, &'static str, &'static str) + Send + 'static,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -8086,6 +8219,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
             while let Ok((mut socket, _)) = listener.accept().await {
                 let mut request = Vec::new();
                 let mut buf = [0u8; 4096];
+                let mut request_head = String::new();
                 // One small request per connection: headers, then a body of
                 // `content-length` bytes.
                 loop {
@@ -8106,12 +8240,14 @@ Some("https://test.salesforce.com/services/oauth2/token")
                             .unwrap_or(0);
                         if rest.len() >= length {
                             record.lock().expect("lock").push(rest.to_string());
+                            request_head = head.to_string();
                             break;
                         }
                     }
                 }
+                let (status, content_type, body) = answer(&request_head);
                 let response = format!(
-                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = socket.write_all(response.as_bytes()).await;

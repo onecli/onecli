@@ -4,3 +4,19 @@
  * so `@theme`, `@utility` and hand-written `.animate-*` classes here can
  * never back a Tailwind variant like `motion-safe:animate-foo` — register
  * animation tokens in packages/ui/src/styles/globals.css instead. */
+
+/* The page keeps the scrollbar's room at all times (`scrollbar-gutter-stable`
+   on <html>), so nothing moves between a page that scrolls and one that does
+   not. A menu, a select or a dialog locks the page's scroll. Kept then too,
+   the room would leave an overlay (`fixed inset-0`) short of the screen's
+   edge, its strip undimmed. So while the page is locked the room is given
+   back, and the body holds the page still with a margin of exactly that
+   width (`--scrollbar-gutter-width`, measured by `ScrollbarGutterWidth`).
+   The lock's own margin is not used: it measures the scrollbar, which a
+   page that does not scroll has none of, though its room is kept. */
+html.scrollbar-gutter-stable:has(> body[data-scroll-locked]) {
+  scrollbar-gutter: auto;
+}
+html.scrollbar-gutter-stable > body[data-scroll-locked] {
+  margin-right: var(--scrollbar-gutter-width, 0px) !important;
+}

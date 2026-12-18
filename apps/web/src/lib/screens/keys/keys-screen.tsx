@@ -8,36 +8,18 @@ import { useApiKeys } from "@/hooks/use-keys";
 import type { Key } from "@/lib/api/v2-keys";
 import { requestIdOf } from "@/lib/screens/refusals";
 import { ScreenError } from "@/lib/screens/screen-error";
-import { takeKeyDraft } from "./key-draft";
 import { KeysEmpty } from "./keys-empty";
 import { KeysTable } from "./keys-table";
 import { NewKeyDialog } from "./new-key-dialog";
-import type { NewKeyDraft } from "./new-key-form";
-import { OwnComputers } from "./own-computers";
 import { RevokeKeyDialog } from "./revoke-key-dialog";
-
-export interface KeysScreenProps {
-  orgId: string;
-  /** True when this sign-in has a password the server can check. */
-  canCheckPassword: boolean;
-  /** Signs the person out, so they can sign in again. */
-  onSignInAgain: () => void;
-}
 
 /**
  * The person's own API keys in one organization: the list, "New key" and
- * "Revoke", then their computers. A draft kept over a sign-in opens "New
- * key" again with its values in place.
+ * "Revoke".
  */
-export const KeysScreen = ({
-  orgId,
-  canCheckPassword,
-  onSignInAgain,
-}: KeysScreenProps) => {
+export const KeysScreen = () => {
   const keys = useApiKeys();
-  // Read once, as the screen mounts: reading removes it from the tab.
-  const [parked] = useState<NewKeyDraft | null>(() => takeKeyDraft(orgId));
-  const [newOpen, setNewOpen] = useState(parked !== null);
+  const [newOpen, setNewOpen] = useState(false);
   const [revoking, setRevoking] = useState<Key | null>(null);
   const [revokeOpen, setRevokeOpen] = useState(false);
   // The rows are judged against the time the screen was opened.
@@ -121,16 +103,7 @@ export const KeysScreen = ({
         </>
       )}
 
-      <OwnComputers />
-
-      <NewKeyDialog
-        orgId={orgId}
-        open={newOpen}
-        onOpenChange={setNewOpen}
-        initialDraft={parked ?? undefined}
-        canCheckPassword={canCheckPassword}
-        onSignInAgain={onSignInAgain}
-      />
+      <NewKeyDialog open={newOpen} onOpenChange={setNewOpen} />
       <RevokeKeyDialog
         apiKey={revoking}
         open={revokeOpen}

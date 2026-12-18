@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Hono } from "hono";
-import { getIp } from "better-auth/api";
+import { getIP } from "better-auth/api";
 import {
   CALLER_ADDRESS_HEADERS,
   PEER_ADDRESS_HEADER,
@@ -30,7 +30,7 @@ const request = (headers: Record<string, string> = {}) =>
 const countedAs = (
   peer: string | undefined,
   headers: Record<string, string> = {},
-) => getIp(withPeerAddress(request(headers), peer), auth.options);
+) => getIP(withPeerAddress(request(headers), peer), auth.options);
 
 describe("each caller is counted by its own address", () => {
   it("reads the caller's address from a forwarded-for header, then from ours", () => {
@@ -48,8 +48,8 @@ describe("each caller is counted by its own address", () => {
   it("control: without the request step, direct callers have no address of their own", () => {
     // In production this is the one shared bucket. Under test better-auth
     // answers 127.0.0.1 for every caller instead: the same collapse.
-    expect(getIp(request(), auth.options)).toBe(getIp(request(), auth.options));
-    expect(getIp(request(), auth.options)).not.toBe("198.51.100.7");
+    expect(getIP(request(), auth.options)).toBe(getIP(request(), auth.options));
+    expect(getIP(request(), auth.options)).not.toBe("198.51.100.7");
   });
 
   it("ignores a peer address the client sent itself", () => {
@@ -63,7 +63,7 @@ describe("each caller is counted by its own address", () => {
 
   it("control: keeping the client's copy lets it choose its address", () => {
     const forged = request({ [PEER_ADDRESS_HEADER]: "203.0.113.99" });
-    expect(getIp(forged, auth.options)).toBe("203.0.113.99");
+    expect(getIP(forged, auth.options)).toBe("203.0.113.99");
   });
 
   it("still counts a proxied caller by the proxy's single forwarded-for address", () => {
@@ -89,7 +89,7 @@ describe("each caller is counted by its own address", () => {
       request({ "x-forwarded-for": "198.51.100.20" }),
       "10.0.0.2",
     );
-    expect(getIp(both, flipped)).toBe("10.0.0.2");
+    expect(getIP(both, flipped)).toBe("10.0.0.2");
   });
 
   it("falls back to the connection when the forwarded-for header is not one address", () => {

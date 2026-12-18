@@ -142,7 +142,6 @@ const SEEDED = () => ({
   "vault picker": k().vaults.picker(""),
   me: queryKeys.me(),
   "sessions list": k().agentSessions.list("v1", "live", "", null),
-  "requests waiting": k().accessRequests.waiting("v1"),
 });
 
 afterEach(() => {
@@ -161,7 +160,7 @@ describe("the service reads", () => {
     expect(result.current.isPending).toBe(true);
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(result.current.data?.nextCursor).toBe("c2");
-    expect(api.list).toHaveBeenCalledWith("v1", null);
+    expect(api.list).toHaveBeenCalledWith("v1", null, null);
     expect(
       client.getQueryData([...queryKeys.v2.services.list("v1"), null]),
     ).toEqual({ data: [SERVICE], nextCursor: "c2" });
@@ -309,7 +308,6 @@ describe("the service writes", () => {
     expect(stale).toEqual([
       "permissions svc1",
       "permissions svc9",
-      "requests waiting",
       "service svc1",
       "service svc9",
       "services list v1",
@@ -331,7 +329,6 @@ describe("the service writes", () => {
       result.current.mutateAsync("svc1"),
     );
     expect(stale).toEqual([
-      "requests waiting",
       "services list v1",
       "services list v2",
       "sessions list",

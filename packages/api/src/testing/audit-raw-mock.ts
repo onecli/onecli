@@ -6,7 +6,9 @@
  * mapped back to the old `{ data }` shape, so their assertions stay as they
  * are (a row with no metadata reads `null`). It imports nothing, so a
  * hoisted `vi.mock` factory may use it. The mock always "owns" the ids (it answers 1 row); the real check is
- * proven on PostgreSQL (`audit-ownership.pg.test.ts`).
+ * proven on PostgreSQL (`audit-ownership.pg.test.ts`). So is the
+ * organization a vault-only row stores: the mock maps the values as bound,
+ * and such a row reads with no `organizationId` here.
  */
 export const auditRawAsCreate =
   (create: (args: { data: Record<string, unknown> }) => unknown) =>
@@ -15,7 +17,8 @@ export const auditRawAsCreate =
     const [
       ,
       workspaceId,
-      organizationId,
+      organizationId, // the vault again, in the COALESCE that fills the organization
+      ,
       userId,
       userEmail,
       action,

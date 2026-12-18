@@ -8,14 +8,7 @@ import {
 import { toast } from "sonner";
 import { useQueryKeys } from "@/hooks/use-query-keys";
 import { firstPage } from "@/lib/api/pagination";
-import {
-  confirm,
-  create,
-  list,
-  revoke,
-  type Key,
-  type NewKey,
-} from "@/lib/api/v2-keys";
+import { create, list, revoke, type Key, type NewKey } from "@/lib/api/v2-keys";
 import { isNotFound, retryUnlessRefused } from "@/lib/screens/refusals";
 
 /**
@@ -78,7 +71,7 @@ export interface RevokeApiKeyInput {
  * key from its next call on. The gateway is not told: it never reads these
  * keys, so it holds nothing of them to drop. Agent sessions name the
  * person's live keys (`startedBy.yourKey`), so they are marked stale too, and asked
- * again where they show next. So are the identities: the auth keys this
+ * again where they show next. So are the machines: the auth keys this
  * key made may have gone with it. A 404 means the key was revoked elsewhere
  * since it was read: the same answers are stale, so they are asked again
  * too.
@@ -92,7 +85,7 @@ export const useRevokeApiKey = () => {
         queryKey: queryKeys.v2.apiKeys.root(),
       }),
       queryClient.invalidateQueries({
-        queryKey: queryKeys.v2.identities.root(),
+        queryKey: queryKeys.v2.machines.root(),
       }),
       queryClient.invalidateQueries({
         queryKey: queryKeys.v2.agentSessions.root(),
@@ -111,13 +104,3 @@ export const useRevokeApiKey = () => {
     },
   });
 };
-
-/**
- * "Confirm it's you" (`POST /v2/session/confirmation`). The password is
- * sent once and kept nowhere: the mutation's variables are dropped with it.
- */
-export const useConfirmItsYou = () =>
-  useMutation({
-    mutationFn: (password: string) => confirm(password),
-    gcTime: 0,
-  });

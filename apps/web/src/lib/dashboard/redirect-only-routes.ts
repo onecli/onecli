@@ -17,6 +17,12 @@
 export const REDIRECT_ONLY_ROUTES = [
   // Settings is its first tab, General.
   "/o/*/settings",
+  // Activity is Usage's second tab: a vault's old Activity address opens
+  // it, kept to that vault.
+  "/o/*/v/*/activity",
+  // A session opens in a panel over its vault's list: its old address
+  // opens that, with the request a link named.
+  "/o/*/v/*/sessions/*",
   // The account's audit log is gone: an old link opens the account.
   "/account/audit-logs",
 ] as const;

@@ -10,7 +10,7 @@ import {
   writeSystemAuditRows,
 } from "./audit-service";
 import { ServiceError } from "./errors";
-import { removeComputersInTx } from "./identity-service";
+import { removeDevicesInTx } from "./identity-service";
 
 /**
  * What a person's departure from an organization takes away, on every build.
@@ -26,52 +26,49 @@ import { removeComputersInTx } from "./identity-service";
  * Its one read, `departingSoleVaults`, picks the vaults that go with the
  * leaver: the same rows, read to find what only they could reach.
  *
- * Their computers go too (`removeDepartingComputersInTx`). A suspended
- * member keeps theirs, as they keep their keys: every call asks for the
- * person's standing, so a suspension stops both until it is lifted.
+ * Their devices go too (`removeDepartingDevicesInTx`). A suspended member
+ * keeps theirs, as they keep their keys: every call asks for the person's
+ * standing, so a suspension stops both until it is lifted.
  */
 
-/** The service the rows of a leaver's computers name as their writer. */
+/** The service the rows of a leaver's devices name as their writer. */
 const DEPARTURE_SYSTEM_ACTOR = "departure";
 
 /**
- * Removes the computers a person holds in the organization they are
- * leaving: they were removed from it, they left it, or their account is
- * deleted (which leaves each organization this way). Each computer's auth
- * keys are revoked and the agent sessions it started end, in this
- * transaction, with one audit row a computer, all written in one
- * statement: system rows, since the departure removed them and nobody
- * chose to. Ids and names only.
+ * Removes the devices a person holds in the organization they are leaving:
+ * they were removed from it, they left it, or their account is deleted
+ * (which leaves each organization this way). Each device's key is revoked
+ * and the agent sessions it started end, in this transaction, with one
+ * audit row a device, all written in one statement: system rows, since the
+ * departure removed them and nobody chose to. Ids and names only.
  *
- * This is the clean-up, never the fence: a computer's key is refused on
+ * This is the clean-up, never the fence: a device's key is refused on
  * every call once its person has no standing, whether or not this ran.
  *
- * True when a computer was removed, for the caller to tell the gateway
- * after its commit. A computer has no vault, so its organization is
- * flushed.
+ * True when a device was removed, for the caller to tell the gateway after
+ * its commit. A device has no vault, so its organization is flushed.
  */
-export const removeDepartingComputersInTx = async (
+export const removeDepartingDevicesInTx = async (
   tx: Prisma.TransactionClient,
   leaver: { organizationId: string; userId: string },
   now: Date,
 ): Promise<boolean> => {
   const reason = "member_removed";
-  const { deleted } = await removeComputersInTx(tx, leaver, now);
+  const { deleted } = await removeDevicesInTx(tx, leaver, now);
   const written = await writeSystemAuditRows(
     tx,
     {
       organizationId: leaver.organizationId,
       action: AUDIT_ACTIONS.DELETE,
-      resource: AUDIT_RESOURCES.IDENTITY,
+      resource: AUDIT_RESOURCES.DEVICE,
       status: AUDIT_STATUS.SUCCESS,
       source: AUDIT_SOURCE.API,
     },
-    deleted.map((computer) => ({
+    deleted.map((device) => ({
       workspaceId: null,
       metadata: {
-        identityId: computer.id,
-        name: computer.name,
-        kind: "computer",
+        deviceId: device.id,
+        name: device.name,
         userId: leaver.userId,
         by: "system",
         reason,
@@ -79,7 +76,7 @@ export const removeDepartingComputersInTx = async (
     })),
     DEPARTURE_SYSTEM_ACTOR,
   );
-  // Fail closed: no computer is removed without its row.
+  // Fail closed: no device is removed without its row.
   if (written !== deleted.length) {
     throw new ServiceError("FORBIDDEN", "Not allowed.");
   }

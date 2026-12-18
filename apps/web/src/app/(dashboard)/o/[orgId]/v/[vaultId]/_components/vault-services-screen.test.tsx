@@ -223,11 +223,11 @@ describe("a vault: reading", () => {
     expect(
       await screen.findByRole("link", { name: "Stripe test key" }),
     ).toHaveAttribute("href", "/o/o1/v/v1/services/svc1");
-    expect(servicesApi.list).toHaveBeenCalledWith("v1", null);
+    expect(servicesApi.list).toHaveBeenCalledWith("v1", null, null);
     // Three columns: no "Last used" in the list.
     expect(
       screen.getAllByRole("columnheader").map((h) => h.textContent),
-    ).toEqual(["Service", "App", "Permissions"]);
+    ).toEqual(["Service", "Works on", "Permissions"]);
 
     const key = rowFor("Stripe test key");
     expect(key.getByText("API key")).toBeInTheDocument();
@@ -691,7 +691,7 @@ describe("a vault: pages of services", () => {
     expect(
       await screen.findByRole("link", { name: "Service 51" }),
     ).toBeInTheDocument();
-    expect(servicesApi.list).toHaveBeenLastCalledWith("v1", "c2");
+    expect(servicesApi.list).toHaveBeenLastCalledWith("v1", "c2", null);
     expect(screen.getByText("Showing 51 to 52")).toBeInTheDocument();
 
     const back = within(
@@ -704,12 +704,135 @@ describe("a vault: pages of services", () => {
     ).toBeInTheDocument();
   });
 
+  describe("the kind tabs", () => {
+    const tabs = () =>
+      within(screen.getByRole("navigation", { name: "Kinds of service" }));
+
+    it("All, Apps, API keys and LLM keys, each its own address, All open", async () => {
+      vaultsApi.get.mockResolvedValue(VAULT);
+      servicesApi.list.mockResolvedValue(page([service(1)]));
+      show();
+      await screen.findByRole("link", { name: "Service 1" });
+      expect(
+        tabs()
+          .getAllByRole("link")
+          .map((link) => [link.textContent, link.getAttribute("href")]),
+      ).toEqual([
+        ["All", "/o/o1/v/v1/services"],
+        ["Apps", "/o/o1/v/v1/services?kind=app"],
+        ["API keys", "/o/o1/v/v1/services?kind=api_key"],
+        ["LLM keys", "/o/o1/v/v1/services?kind=llm_key"],
+      ]);
+      expect(tabs().getByRole("link", { name: "All" })).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
+    });
+
+    it("a tab reads its kind alone, and its pages keep the kind", async () => {
+      vaultsApi.get.mockResolvedValue(VAULT);
+      servicesApi.list.mockResolvedValue(page([service(1)], "c2"));
+      show("?kind=api_key");
+      await screen.findByRole("link", { name: "Service 1" });
+      expect(servicesApi.list).toHaveBeenCalledWith("v1", null, "api_key");
+      expect(tabs().getByRole("link", { name: "API keys" })).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
+      expect(
+        within(
+          screen.getByRole("navigation", { name: "Pages of services" }),
+        ).getByRole("link", { name: "Go to next page" }),
+      ).toHaveAttribute("href", "/o/o1/v/v1/services?kind=api_key&cursor=c2");
+    });
+
+    it("a tab with nothing of its kind says so, and the tabs stay", async () => {
+      vaultsApi.get.mockResolvedValue(VAULT);
+      servicesApi.list.mockResolvedValue(page([]));
+      show("?kind=llm_key");
+      expect(
+        await screen.findByText("No LLM keys in this vault"),
+      ).toBeInTheDocument();
+      expect(tabs().getAllByRole("link")).toHaveLength(4);
+    });
+
+    it.each([
+      ["app", "Connect an app", "Connected app"],
+      ["api_key", "Add an API key", "API key"],
+      ["llm_key", "Add an LLM key", "LLM key"],
+    ])(
+      "an empty ?kind=%s offers %s, which opens Add service on that kind",
+      async (kind, action, dialogTab) => {
+        vaultsApi.get.mockResolvedValue(VAULT);
+        servicesApi.list.mockResolvedValue(page([]));
+        appsApi.list.mockResolvedValue({ data: [], nextCursor: null });
+        show(`?kind=${kind}`);
+        await userEvent.click(
+          await screen.findByRole("button", { name: action }),
+        );
+        const dialog = within(await screen.findByRole("dialog"));
+        expect(dialog.getByRole("tab", { name: dialogTab })).toHaveAttribute(
+          "aria-selected",
+          "true",
+        );
+      },
+    );
+
+    it.each([
+      ["", "Works on"],
+      ["?kind=app", "Works on"],
+      ["?kind=api_key", "Host"],
+      ["?kind=llm_key", "Works on"],
+    ])("on %s the second column says %s", async (query, column) => {
+      vaultsApi.get.mockResolvedValue(VAULT);
+      servicesApi.list.mockResolvedValue(page([service(1)]));
+      show(query);
+      await screen.findByRole("link", { name: "Service 1" });
+      expect(
+        screen.getAllByRole("columnheader").map((h) => h.textContent),
+      ).toEqual(["Service", column, "Permissions"]);
+    });
+
+    it("a tab moves the address in place, and the rows of another kind never read as an empty tab", async () => {
+      vaultsApi.get.mockResolvedValue(VAULT);
+      servicesApi.list.mockResolvedValue(page([service(1)]));
+      show();
+      await screen.findByRole("link", { name: "Service 1" });
+      let answer: (value: V2Page<Service>) => void = () => {};
+      servicesApi.list.mockReturnValue(
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+      );
+      await userEvent.click(tabs().getByRole("link", { name: "LLM keys" }));
+      // No server render: the tab is open at once, and still loading.
+      expect(nav.router.push).not.toHaveBeenCalled();
+      expect(nav.shallow.push).toHaveBeenCalledWith(
+        "/o/o1/v/v1/services?kind=llm_key",
+      );
+      expect(await screen.findByText("Loading services")).toBeInTheDocument();
+      expect(screen.queryByText("No LLM keys in this vault")).toBeNull();
+      answer(page([]));
+      expect(
+        await screen.findByText("No LLM keys in this vault"),
+      ).toBeInTheDocument();
+    });
+
+    it("a kind the tabs do not name reads every kind", async () => {
+      vaultsApi.get.mockResolvedValue(VAULT);
+      servicesApi.list.mockResolvedValue(page([service(1)]));
+      show("?kind=oauth");
+      await screen.findByRole("link", { name: "Service 1" });
+      expect(servicesApi.list).toHaveBeenCalledWith("v1", null, null);
+    });
+  });
+
   it("a later page opened from a link offers the first page, and no row numbers", async () => {
     vaultsApi.get.mockResolvedValue(VAULT);
     servicesApi.list.mockResolvedValue(page([service(51)]));
     show("?cursor=c2");
     await screen.findByRole("link", { name: "Service 51" });
-    expect(servicesApi.list).toHaveBeenCalledWith("v1", "c2");
+    expect(servicesApi.list).toHaveBeenCalledWith("v1", "c2", null);
     expect(
       screen.getByText("Showing a later page of services"),
     ).toBeInTheDocument();
@@ -1033,6 +1156,22 @@ describe("a vault's services: a link that asks to add", () => {
       "aria-selected",
       "true",
     );
+  });
+
+  // Get started's link: Add service opens empty, and the mark leaves the
+  // address, so a reload does not open it again.
+  it("?new=1 opens Add service with nothing picked, and takes the mark off the address", async () => {
+    vaultsApi.get.mockResolvedValue(VAULT);
+    servicesApi.list.mockResolvedValue(page([]));
+    appsApi.list.mockResolvedValue({ data: [LINEAR], nextCursor: null });
+    show("?new=1&kind=app");
+    const dialog = within(
+      await screen.findByRole("dialog", { name: "Add to a vault" }),
+    );
+    expect(
+      await dialog.findByRole("button", { name: "Linear", pressed: false }),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(nav.state.search).toBe("?kind=app"));
   });
 });
 

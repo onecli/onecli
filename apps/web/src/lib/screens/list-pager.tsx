@@ -12,6 +12,7 @@ import {
   PaginationNext,
   PaginationPrevious,
 } from "@onecli/ui/components/pagination";
+import { plainClick } from "@/lib/plain-click";
 import { pushUrl } from "@/lib/shallow-url";
 
 export interface ListPagerProps {
@@ -57,15 +58,6 @@ const OffStep = ({ dir }: { dir: "previous" | "next" }) => (
     {dir === "next" ? <ChevronRight aria-hidden="true" /> : null}
   </button>
 );
-
-/** A plain left click. Anything else (a new tab, a new window) is the
- *  browser's to handle. */
-const plainClick = (event: React.MouseEvent): boolean =>
-  event.button === 0 &&
-  !event.metaKey &&
-  !event.ctrlKey &&
-  !event.shiftKey &&
-  !event.altKey;
 
 /** The sticky top bar's height, and a little air under it. */
 const TOP_CLEARANCE = 64;

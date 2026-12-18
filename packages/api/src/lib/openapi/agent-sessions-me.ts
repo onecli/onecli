@@ -95,7 +95,7 @@ export const listAgentSessionServicesRoute = v2Route({
   auth: "agentSession",
   summary: "List what you can use, as an agent session",
   description:
-    "The services the calling session was given, newest first, with what each allows. A service of the vault that the session was not given is not listed: ask for it with POST /v2/access-requests. A paired password manager the session was given is not a service and is not listed here. Never a value, and nothing derived from one.",
+    "The services the calling session was given, newest first, with what each allows. A service of the vault that the session was not given is not listed: only a person can add it to the session. A paired password manager the session was given is not a service and is not listed here. Never a value, and nothing derived from one.",
   request: { query: pageQuerySchema },
   responses: {
     200: {
@@ -156,7 +156,7 @@ export const agentSessionCheckSchema = z
     }),
     code: z.string().nullable().openapi({
       description:
-        "The error code the call itself would be answered with, when there is one. Three come with no_service, and service names the one they are about. not_in_session: the vault has the service and this session was not given it. Ask for it with POST /v2/access-requests. permission_not_set: this session has the service, but what agents may do with it is not set on the vault. permission_never: this session has the service, and the vault is set to never give it to agents. For those two there is nothing to ask for: only a person can change the permission, and then the same call works. A blocked call may carry a usage limit's code. null: none.",
+        "The error code the call itself would be answered with, when there is one. Three come with no_service, and service names the one they are about. not_in_session: the vault has the service and this session was not given it. Only a person can add it to the session, and then the same call works. permission_not_set: this session has the service, but what agents may do with it is not set on the vault. permission_never: this session has the service, and the vault is set to never give it to agents. For those two, only a person can change the permission, and then the same call works. A blocked call may carry a usage limit's code. null: none.",
     }),
   })
   .openapi("AgentSessionCheck");

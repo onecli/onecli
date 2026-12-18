@@ -2,52 +2,49 @@ import { apiModule } from "./api.js";
 import type { Cx } from "./scenario.js";
 
 /**
- * Identities, as the API makes them.
+ * Machine identities and devices, as the API makes them.
  *
- * A vault's identity, its auth key, a pause and a delete are written by the
- * API's own services (`createIdentityInTx`, `createAuthKeyInTx`,
- * `changeIdentityInTx`, `deleteIdentityInTx`) inside a transaction of the
- * scenario's own database, so the rows the gateway reads are the rows the
- * product writes.
- *
- * One row is written by hand: a person's computer. Only the browser
- * approval of `onecli login` makes one, and this suite does not sign in.
+ * Every row is written by the API's own services, inside a transaction of
+ * the scenario's own database, so the rows the gateway reads are the rows
+ * the product writes: a machine, its auth key, a pause and a delete
+ * (`createMachineInTx`, `createAuthKeyInTx`, `changeMachineInTx`,
+ * `deleteMachineInTx`), and a person's device with its device key
+ * (`signInDeviceInTx`, what the browser approval of `onecli login` runs).
  *
  * Nothing here tells the gateway. The API does that after its write, and a
  * scenario decides for itself whether the gateway is told.
  */
 
-/** Who an identity belongs to: a vault, or a person (their computer). */
-export type IdentityOwner =
-  | { readonly vault: string }
-  | { readonly person: string };
-
-/** The API's identity and auth key services, on the scenario's database. */
+/** The API's machine, auth key and device services, on the scenario's
+ * database. */
 const services = (cx: Cx) =>
   apiModule(cx, async () => ({
-    identities: await import("@onecli/api/services/identity-service"),
+    machines: await import("@onecli/api/services/identity-service"),
     authKeys: await import("@onecli/api/services/auth-key-service"),
+    devices: await import("@onecli/api/services/device-service"),
   }));
 
-/** An identity of the scenario's organization, on and not deleted. Returns
- * its id. */
-export const addIdentity = async (
+/** A key an identity starts sessions with: a machine's auth key, or a
+ * device key. */
+export interface MadeKey {
+  readonly id: string;
+  /** The whole key (`oc_auth_` or `oc_device_`). Stored hashed, never as
+   * it is. */
+  readonly token: string;
+}
+
+/** A machine identity of the scenario's vault (or of `vault`), on and not
+ * deleted. Returns its id. */
+export const addMachine = async (
   cx: Cx,
-  owner: IdentityOwner,
   name: string,
+  vault: string = cx.ids.vault,
 ): Promise<string> => {
-  if ("person" in owner) {
-    const made = await cx.db.prisma.identity.create({
-      data: { organizationId: cx.ids.org, userId: owner.person, name },
-      select: { id: true },
-    });
-    return made.id;
-  }
-  const { identities } = await services(cx);
+  const { machines } = await services(cx);
   const made = await cx.db.prisma.$transaction((tx) =>
-    identities.createIdentityInTx(tx, {
+    machines.createMachineInTx(tx, {
       organizationId: cx.ids.org,
-      vaultId: owner.vault,
+      vaultId: vault,
       name,
       description: null,
       createdByUserId: cx.ids.starter,
@@ -57,22 +54,16 @@ export const addIdentity = async (
   return made.id;
 };
 
-export interface MadeAuthKey {
-  readonly id: string;
-  /** The whole `oc_auth_` key. Stored hashed, never as it is. */
-  readonly token: string;
-}
-
-/** A live auth key of `identityId`, good for a day. */
+/** A live auth key of the machine `machineId`, good for a day. */
 export const addAuthKey = async (
   cx: Cx,
-  identityId: string,
-): Promise<MadeAuthKey> => {
+  machineId: string,
+): Promise<MadeKey> => {
   const { authKeys } = await services(cx);
   const made = await cx.db.prisma.$transaction((tx) =>
     authKeys.createAuthKeyInTx(tx, {
-      identity: { id: identityId, organizationId: cx.ids.org },
-      name: `${identityId}-key`,
+      machine: { id: machineId, organizationId: cx.ids.org },
+      name: `${machineId}-key`,
       expiresAt: new Date(Date.now() + 86_400_000),
       createdByUserId: cx.ids.starter,
       createdByKeyId: null,
@@ -81,34 +72,62 @@ export const addAuthKey = async (
   return { id: made.key.id, token: made.token };
 };
 
-/** Pause an identity, or turn it on again. */
-export const setIdentityPaused = async (
+/** Pause a machine, or turn it on again. */
+export const setMachinePaused = async (
   cx: Cx,
-  identityId: string,
+  machineId: string,
   paused: boolean,
 ): Promise<void> => {
-  const { identities } = await services(cx);
+  const { machines } = await services(cx);
   await cx.db.prisma.$transaction((tx) =>
-    identities.changeIdentityInTx(
+    machines.changeMachineInTx(
       tx,
-      { id: identityId, organizationId: cx.ids.org },
+      { id: machineId, organizationId: cx.ids.org },
       { paused },
       new Date(),
     ),
   );
 };
 
-/** Delete an identity: its auth keys are revoked and its sessions ended. */
-export const deleteIdentity = async (
+/** Delete a machine: its auth keys are revoked and its sessions ended. */
+export const deleteMachine = async (
   cx: Cx,
-  identityId: string,
+  machineId: string,
 ): Promise<void> => {
-  const { identities } = await services(cx);
+  const { machines } = await services(cx);
   await cx.db.prisma.$transaction((tx) =>
-    identities.deleteIdentityInTx(
+    machines.deleteMachineInTx(
       tx,
-      { id: identityId, organizationId: cx.ids.org },
+      { id: machineId, organizationId: cx.ids.org },
       new Date(),
     ),
   );
+};
+
+/** A device of `person` in the scenario's organization, signed in as
+ * `onecli login` signs one in, with its device key. */
+export const signInDevice = async (
+  cx: Cx,
+  person: string,
+  name: string,
+): Promise<{ id: string; key: MadeKey }> => {
+  const { devices } = await services(cx);
+  const made = await cx.db.prisma.$transaction((tx) =>
+    devices.signInDeviceInTx(
+      tx,
+      {
+        organizationId: cx.ids.org,
+        userId: person,
+        deviceId: null,
+        deviceName: name,
+        agentKind: null,
+        useOnly: false,
+      },
+      new Date(),
+    ),
+  );
+  return {
+    id: made.device.id,
+    key: { id: made.key.id, token: made.token },
+  };
 };

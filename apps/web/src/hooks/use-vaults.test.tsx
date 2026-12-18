@@ -41,8 +41,8 @@ const setup = () => {
   return { client, wrapper };
 };
 
-/** The bell's two reads: what sessions asked for, and what waits on a person. */
-const bell = () => [k.accessRequests.waiting(null), k.approvals.list(null)];
+/** The bell's read: what waits on a person. */
+const bell = () => [k.approvals.list(null)];
 const lists = () => [k.vaults.root(), k.agentSessions.root()];
 
 const invalidated = (client: QueryClient, key: readonly unknown[]) =>
@@ -56,7 +56,7 @@ afterEach(() => {
 });
 
 describe("deleting a vault", () => {
-  it("marks the vaults, the sessions and the bell's two reads stale", async () => {
+  it("marks the vaults, the sessions and the bell's read stale", async () => {
     api.remove.mockResolvedValue(undefined);
     const { client, wrapper } = setup();
     for (const key of [...lists(), ...bell()]) client.setQueryData(key, []);

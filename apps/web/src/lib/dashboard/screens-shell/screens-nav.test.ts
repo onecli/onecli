@@ -7,7 +7,7 @@ import {
 } from "./screens-nav";
 
 describe("screensNavRows", () => {
-  it("lists the open vault's Overview, Agent sessions, Services, Identities and Activity, in order", () => {
+  it("lists the open vault's Overview, Agent sessions, Services and Access, in order: Activity is Usage's", () => {
     expect(
       screensNavRows("o1", "v1").map(({ id, title, href }) => [
         id,
@@ -18,14 +18,12 @@ describe("screensNavRows", () => {
       ["overview", "Overview", "/o/o1/v/v1"],
       ["sessions", "Agent sessions", "/o/o1/v/v1/sessions"],
       ["services", "Services", "/o/o1/v/v1/services"],
-      ["identities", "Identities", "/o/o1/v/v1/identities"],
-      ["activity", "Activity", "/o/o1/v/v1/activity"],
+      ["access", "Access", "/o/o1/v/v1/access"],
     ]);
   });
 
   it("leads to the organization's home, which forwards to a vault, when none is known", () => {
     expect(screensNavRows("o1", null).map((row) => row.href)).toEqual([
-      "/o/o1",
       "/o/o1",
       "/o/o1",
       "/o/o1",
@@ -68,10 +66,10 @@ describe("activeScreensNavId", () => {
     ["/o/o1/v/v1/services/svc1", "services"],
     ["/o/o1/v/v1/sessions", "sessions"],
     ["/o/o1/v/v1/sessions/a1", "sessions"],
-    ["/o/o1/v/v1/identities", "identities"],
-    ["/o/o1/v/v1/identities/idn1", "identities"],
-    ["/o/o1/v/v1/activity", "activity"],
+    ["/o/o1/v/v1/access", "access"],
+    ["/o/o1/v/v1/access/machines/mch1", "access"],
     ["/o/o1/usage", "usage"],
+    ["/o/o1/usage/activity", "usage"],
   ])("%s is under %s", (pathname, id) => {
     expect(activeScreensNavId(pathname)).toBe(id);
   });

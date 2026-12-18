@@ -32,6 +32,9 @@ vi.mock("@/lib/account/_components/delete-account-card", () => ({
     <p>delete card {email}</p>
   ),
 }));
+vi.mock("@/lib/account/devices/devices-card", () => ({
+  DevicesCard: () => <p>devices card</p>,
+}));
 
 const org = (id: string, role: Me["organizations"][number]["role"]) => ({
   id,
@@ -86,7 +89,7 @@ describe("the account page", () => {
   it("groups the cards under titled sections, danger zone last, from /v2/me", () => {
     withMe([org("o1", "member")], false);
     render(<AccountProfilePage />);
-    expect(sections()).toEqual(["You", "Sign-in", "Danger zone"]);
+    expect(sections()).toEqual(["You", "Sign-in", "Devices", "Danger zone"]);
     expect(screen.getByText("password card false")).toBeTruthy();
     expect(screen.getByText("delete card s@x")).toBeTruthy();
   });
@@ -94,7 +97,7 @@ describe("the account page", () => {
   it("with no organization, shows the same cards: no audit log here", () => {
     withMe([]);
     render(<AccountProfilePage />);
-    expect(sections()).toEqual(["You", "Sign-in", "Danger zone"]);
+    expect(sections()).toEqual(["You", "Sign-in", "Devices", "Danger zone"]);
   });
 
   it("a failed read shows the error with a retry, not empty cards", () => {

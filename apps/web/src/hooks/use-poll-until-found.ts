@@ -5,10 +5,6 @@ import { retryUnlessRefused } from "@/lib/screens/refusals";
 
 /** How often a first-run check asks whether its thing is there yet. */
 export const ARRIVAL_POLL_MS = 2_000;
-/** When a page left alone stops asking. */
-export const ARRIVAL_GIVE_UP_MS = 10 * 60 * 1_000;
-/** How many of a list's newest pages a first-run check reads each time. */
-export const ARRIVAL_SCAN_PAGES = 4;
 
 /**
  * A first-run check that waits for something to exist: `find` runs every

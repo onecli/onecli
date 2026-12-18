@@ -1,9 +1,11 @@
 "use client";
 
+import { useState } from "react";
 import Link from "next/link";
 import { Badge } from "@onecli/ui/components/badge";
 import { cn } from "@onecli/ui/lib/utils";
 import type { Named } from "@/lib/api/v2-usage";
+import { InPlaceLink } from "@/lib/components/in-place-link";
 import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
 import { shortId } from "@/lib/screens/activity/activity-words";
 
@@ -23,6 +25,9 @@ export interface CountRow {
   label: string;
   count: number;
   href?: string;
+  /** `href` is this page with something over it (a session's panel): a
+   *  click opens it in place, and the page stays where it is scrolled to. */
+  inPlace?: boolean;
   tone?: CountTone;
   /** Drawn quieter: what the row names is gone (a removed agent). */
   quiet?: boolean;
@@ -37,6 +42,11 @@ export interface CountListProps {
   total?: number;
   /** Keep the rows in the given order instead of largest first. */
   ordered?: boolean;
+  /** Show this many rows at first, with a button for the rest. Left out:
+   *  every row. */
+  limit?: number;
+  /** For the card itself: its place in a column (`flex-1` to fill it). */
+  className?: string;
 }
 
 /** A name for an id from the first page of names, or its short form. */
@@ -54,11 +64,21 @@ export const CountList = ({
   empty,
   total,
   ordered = false,
+  limit,
+  className,
 }: CountListProps) => {
+  const [all, setAll] = useState(false);
   const top = Math.max(1, ...rows.map(({ count }) => count));
   const sorted = ordered ? rows : [...rows].sort((a, b) => b.count - a.count);
+  const cut = limit !== undefined && sorted.length > limit;
+  const shown = cut && !all ? sorted.slice(0, limit) : sorted;
   return (
-    <section className="bg-card flex flex-col gap-4 rounded-lg border p-4">
+    <section
+      className={cn(
+        "bg-card flex flex-col gap-4 rounded-lg border p-4",
+        className,
+      )}
+    >
       <div className="flex items-center justify-between gap-3">
         <h2 className="text-sm font-medium">{title}</h2>
         {total !== undefined && (
@@ -74,52 +94,65 @@ export const CountList = ({
         <p className="text-muted-foreground text-sm">{empty}</p>
       ) : (
         <ul className="flex flex-col gap-3">
-          {sorted.map(
-            ({ key, label, count, href, tone = "primary", quiet }) => (
-              // A name gets the same room on a phone: "Removed agent
-              // 4f7c2a9e…" keeps the start of its id, and the bars still
-              // line up.
-              <li
-                key={key}
-                className="grid grid-cols-[minmax(0,10rem)_1fr_auto] items-center gap-3 text-sm sm:grid-cols-[minmax(0,10rem)_1fr_3.5rem]"
-              >
-                {href ? (
-                  <Link
-                    href={href}
-                    className={cn(
-                      TEXT_LINK_CLASS,
-                      "min-w-0 truncate",
-                      quiet && "text-muted-foreground",
-                    )}
-                    title={label}
-                  >
-                    {label}
-                  </Link>
-                ) : (
-                  <span
-                    className={cn(
-                      "min-w-0 truncate",
-                      quiet && "text-muted-foreground",
-                    )}
-                    title={label}
-                  >
-                    {label}
+          {shown.map(
+            ({ key, label, count, href, inPlace, tone = "primary", quiet }) => {
+              const RowLink = inPlace ? InPlaceLink : Link;
+              return (
+                // A name gets the same room on a phone: "Removed agent
+                // 4f7c2a9e…" keeps the start of its id, and the bars still
+                // line up.
+                <li
+                  key={key}
+                  className="grid grid-cols-[minmax(0,10rem)_1fr_auto] items-center gap-3 text-sm sm:grid-cols-[minmax(0,10rem)_1fr_3.5rem]"
+                >
+                  {href ? (
+                    <RowLink
+                      href={href}
+                      className={cn(
+                        TEXT_LINK_CLASS,
+                        "min-w-0 truncate",
+                        quiet && "text-muted-foreground",
+                      )}
+                      title={label}
+                    >
+                      {label}
+                    </RowLink>
+                  ) : (
+                    <span
+                      className={cn(
+                        "min-w-0 truncate",
+                        quiet && "text-muted-foreground",
+                      )}
+                      title={label}
+                    >
+                      {label}
+                    </span>
+                  )}
+                  <div className="bg-muted h-1 rounded-none" aria-hidden="true">
+                    <div
+                      className={cn("h-full rounded-none", TONE[tone])}
+                      style={{ width: `${(count / top) * 100}%` }}
+                    />
+                  </div>
+                  <span className="text-right font-medium tabular-nums">
+                    {count.toLocaleString()}
                   </span>
-                )}
-                <div className="bg-muted h-1 rounded-none" aria-hidden="true">
-                  <div
-                    className={cn("h-full rounded-none", TONE[tone])}
-                    style={{ width: `${(count / top) * 100}%` }}
-                  />
-                </div>
-                <span className="text-right font-medium tabular-nums">
-                  {count.toLocaleString()}
-                </span>
-              </li>
-            ),
+                </li>
+              );
+            },
           )}
         </ul>
       )}
+      {cut ? (
+        <button
+          type="button"
+          aria-expanded={all}
+          onClick={() => setAll((now) => !now)}
+          className="text-brand-ink focus-visible:ring-ring self-start text-sm font-medium outline-none hover:underline focus-visible:ring-2"
+        >
+          {all ? "Show fewer" : `Show all ${sorted.length.toLocaleString()}`}
+        </button>
+      ) : null}
     </section>
   );
 };

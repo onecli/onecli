@@ -58,9 +58,16 @@
   --brand-foreground: #ffffff;
   --brand-wash: #e2f4e7;
   --brand-ink: #0b5530;
-  /* A vault's tile: teal, apart from the brand green */
-  --vault: #1f6f66;
-  --vault-foreground: #ffffff;
+  /* A vault's default tile takes one of these six, its letter in white.
+     No green: green is the profile picture's and the "allowed" result's.
+     White passes 4.5 to 1 on every value, and every value stands 3 to 1
+     off the card. */
+  --vault-navy: #23406b;
+  --vault-steel: #3b6d8a;
+  --vault-plum: #7a4f85;
+  --vault-wine: #6e3345;
+  --vault-clay: #8f4e36;
+  --vault-ink: #3f4556;
   /* People on a vault card: muted tones in the brand's family */
   --member-1: #2f7a57;
   --member-2: #3b6d8a;
@@ -137,9 +144,13 @@
   --brand-foreground: #ffffff;
   --brand-wash: #16301f;
   --brand-ink: #56d18d;
-  /* lifted so it still reads as teal on the dark card; white stays 4.5:1 */
-  --vault: #237b71;
-  --vault-foreground: #ffffff;
+  /* Lifted to stand 3 to 1 off the dark card, white still 4.5 to 1 */
+  --vault-navy: #436eb0;
+  --vault-steel: #3c7393;
+  --vault-plum: #8e5a9c;
+  --vault-wine: #ae4e6a;
+  --vault-clay: #a4593e;
+  --vault-ink: #656d86;
   --member-1: #2f7a57;
   --member-2: #3b6d8a;
   --member-3: #62764a;
@@ -204,8 +215,6 @@
   --color-brand-foreground: var(--brand-foreground);
   --color-brand-wash: var(--brand-wash);
   --color-brand-ink: var(--brand-ink);
-  --color-vault: var(--vault);
-  --color-vault-foreground: var(--vault-foreground);
   --color-member-1: var(--member-1);
   --color-member-2: var(--member-2);
   --color-member-3: var(--member-3);

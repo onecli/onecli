@@ -16,6 +16,8 @@ import { CheckboxRow } from "@/lib/components/checkbox-row";
 import { NameField } from "@/lib/components/name-field";
 import { RequestIdLine } from "@/lib/components/request-id-line";
 import {
+  DEFAULT_KEY_EXPIRY,
+  DEFAULT_KEY_PERMISSIONS,
   KEY_EXPIRY_OPTIONS,
   KEY_NAME_MAX,
   KEY_PERMISSION_WORDS,
@@ -31,6 +33,13 @@ export interface NewKeyDraft {
   expiry: KeyExpiryChoice;
 }
 
+/** What "New API key" opens with. */
+export const EMPTY_KEY_DRAFT: NewKeyDraft = {
+  name: "",
+  permissions: DEFAULT_KEY_PERMISSIONS,
+  expiry: DEFAULT_KEY_EXPIRY,
+};
+
 export interface NewKeyFormProps {
   draft: NewKeyDraft;
   onChange: (draft: NewKeyDraft) => void;
@@ -43,7 +52,7 @@ export interface NewKeyFormProps {
 
 /**
  * The fields of "New API key". The values live with the dialog, not here,
- * so they are still there after "Confirm it's you".
+ * so they are still there after a refused "Create key".
  */
 export const NewKeyForm = ({
   draft,

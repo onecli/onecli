@@ -81,7 +81,6 @@ const SEEDED = () => ({
   "vaults list": k().vaults.list("", null),
   "vault v1": k().vaults.detail("v1"),
   "sessions list": k().agentSessions.list("v1", "live", "", null),
-  "requests waiting": k().accessRequests.waiting("v1"),
 });
 
 const PLANTED = "sk_test_planted_0123456789";

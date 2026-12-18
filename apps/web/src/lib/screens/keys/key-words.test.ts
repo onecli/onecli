@@ -1,19 +1,18 @@
 import { describe, expect, it } from "vitest";
 import { createdKeySchema, keySchema } from "@onecli/api/lib/openapi/keys";
 import { V2ApiError } from "@/lib/api/v2-client";
+import { dateLabel } from "@/lib/screens/dates";
 import {
   DEFAULT_KEY_EXPIRY,
   DEFAULT_KEY_PERMISSIONS,
   KEY_EXPIRY_OPTIONS,
   KEY_PERMISSION_WORDS,
-  confirmProblem,
   createKeyProblem,
   dayOrWords,
   expiresInDays,
   isExpired,
   isKeyExpiryChoice,
   madeByWords,
-  needsConfirmation,
   revokeKeyProblem,
 } from "./key-words";
 
@@ -31,7 +30,6 @@ describe("what the keys screen may read", () => {
   // screen draws every field of `Key`, so a new one would be drawn too.
   it("a listed key has exactly these fields, none of them a key's text", () => {
     expect(Object.keys(keySchema.shape).sort()).toEqual([
-      "agentKind",
       "authKeyCount",
       "createdAt",
       "createdVia",
@@ -113,20 +111,18 @@ describe("a key's row", () => {
   it("shows words where there is no day", () => {
     expect(dayOrWords(null, "Never")).toBe("Never");
     expect(dayOrWords("not a date", "No expiry")).toBe("No expiry");
-    // The day as this machine writes it: the format is the browser's own.
+    // The day as the design writes it, day first, as on every other page.
     expect(dayOrWords("2026-11-01T10:00:00.000Z", "Never")).toBe(
-      new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(
-        new Date("2026-11-01T10:00:00.000Z"),
-      ),
+      dateLabel("2026-11-01T10:00:00.000Z"),
+    );
+    expect(dayOrWords("2026-11-01T10:00:00.000Z", "Never")).toMatch(
+      /^1 \S+ 2026$/,
     );
   });
 
   it("says how a key was made only when the person did not make it here", () => {
     expect(madeByWords({ createdVia: "dashboard" })).toBeNull();
     expect(madeByWords({ createdVia: "api" })).toBeNull();
-    expect(madeByWords({ createdVia: "cli_login" })).toBe(
-      "Made by onecli login",
-    );
     expect(madeByWords({ createdVia: "migrated" })).toBe(
       "Made before keys had names",
     );
@@ -134,20 +130,6 @@ describe("a key's row", () => {
 });
 
 describe("a refused create", () => {
-  it("is a next step only for a 403 that asks to confirm", () => {
-    expect(needsConfirmation(refusal(403, "reauthentication_required"))).toBe(
-      true,
-    );
-    expect(needsConfirmation(refusal(403, "session_required"))).toBe(false);
-    expect(needsConfirmation(refusal(403))).toBe(false);
-    expect(needsConfirmation(refusal(401, "reauthentication_required"))).toBe(
-      false,
-    );
-    expect(needsConfirmation(new Error("reauthentication_required"))).toBe(
-      false,
-    );
-  });
-
   it("puts a taken name and a bad name under the Name field", () => {
     expect(createKeyProblem(refusal(409))).toEqual({
       message: "You already have a key with this name.",
@@ -196,32 +178,5 @@ describe("a refused revoke", () => {
       aboutName: false,
       requestId: "req-7",
     });
-  });
-});
-
-describe("a refused confirmation", () => {
-  it("lets the person try another password", () => {
-    expect(confirmProblem(refusal(403, "wrong_password"))).toEqual({
-      kind: "retry",
-      message: "That password is not right.",
-    });
-  });
-
-  it("asks for a wait after too many tries", () => {
-    expect(confirmProblem(refusal(429))).toEqual({
-      kind: "retry",
-      message: "Too many wrong passwords. Wait a few minutes, then try again.",
-    });
-  });
-
-  it("knows a sign-in with no password to check", () => {
-    expect(confirmProblem(refusal(403, "reauthentication_required"))).toEqual({
-      kind: "sign-in-again",
-    });
-  });
-
-  it("is a plain retry for anything else", () => {
-    expect(confirmProblem(refusal(500))).toMatchObject({ kind: "retry" });
-    expect(confirmProblem(new TypeError("x"))).toMatchObject({ kind: "retry" });
   });
 });

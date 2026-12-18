@@ -136,9 +136,29 @@ const rememberVault = (
 ) =>
   queryClient.setQueryData<Vault>(queryKeys.v2.vaults.detail(vault.id), vault);
 
+/** Said when a new vault was made but its picked image was not saved. */
+const NEW_VAULT_IMAGE_NOT_SAVED =
+  "The vault was created, but its image was not saved. Add it from the vault's page.";
+
+/**
+ * Makes a vault, then gives it the image picked for it, if any. The vault
+ * is made either way: an image the API refuses is said in a toast, and
+ * the vault opens with its initials.
+ */
 export const useCreateVault = () =>
-  useVaultWrite<{ name: string; idempotencyKey: string }, Vault>(
-    ({ name, idempotencyKey }) => create(name, idempotencyKey),
+  useVaultWrite<{ name: string; idempotencyKey: string; image?: File }, Vault>(
+    async ({ name, idempotencyKey, image }) => {
+      const vault = await create(name, idempotencyKey);
+      if (!image) return vault;
+      try {
+        const { logoUrl } = await setLogo(vault.id, image);
+        await preloadImage(logoUrl);
+        return { ...vault, logoUrl };
+      } catch {
+        toast.error(NEW_VAULT_IMAGE_NOT_SAVED);
+        return vault;
+      }
+    },
     "Vault created",
     rememberVault,
   );
@@ -161,10 +181,7 @@ export const useDeleteVault = () => {
     "Vault deleted",
     (id, queryClient, queryKeys) => {
       if (organizationId) forgetStored(lastVaultKey(organizationId), id);
-      // What waited on the vault is gone with it: the bell's two reads.
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.v2.accessRequests.root(),
-      });
+      // What waited on the vault is gone with it: the bell's reads.
       void queryClient.invalidateQueries({
         queryKey: queryKeys.v2.approvals.root(),
       });

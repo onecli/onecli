@@ -10,8 +10,11 @@ import {
   resolveOriginsFromEnv,
 } from "@onecli/api/lib/public-origins";
 import { startIdempotencyCleanup } from "@onecli/api/lib/openapi/idempotency";
+import { buildCapability } from "@onecli/api/lib/build-capabilities";
+import { assertOneSessionSecret } from "@onecli/api/lib/session-secret";
 import { startSessionRequestCleanup } from "@onecli/api/services/agent-session-request-service";
 import { startAgentSessionRetention } from "@onecli/api/services/agent-session-retention-service";
+import { startCliSignInCleanup } from "@onecli/api/services/cli-auth-service";
 import { startServiceRetention } from "@onecli/api/services/service-retention-service";
 import { apiHooks, startJobs } from "@private/server";
 import { createServerApp } from "./app";
@@ -31,6 +34,12 @@ export const serveApiServer = (): void => {
   warnIfInternalSecretTooShort(logger);
 
   const app = createServerApp();
+  // The self-hosted sign-in signs sessions with one secret (BETTER_AUTH_SECRET,
+  // or AUTH_SECRET), the value the gateway checks them with. A
+  // BETTER_AUTH_SECRETS list would make the library sign with another key:
+  // refuse it now, by name, before the first sign-in fails. After
+  // createServerApp, which installs the build's answers.
+  if (buildCapability("localSignIn")) assertOneSessionSecret();
   const port = Number(process.env.PORT || 10256);
 
   // The one boot-time report of every address this deployment advertises,
@@ -59,8 +68,11 @@ export const serveApiServer = (): void => {
   // Hourly: delete agent session requests whose 15 minutes are over.
   startSessionRequestCleanup();
   // Daily: delete agent sessions that ended or ran out more than 30 days
-  // ago, and close access requests nobody answered in their 24 hours.
+  // ago.
   startAgentSessionRetention();
+  // Every 10 minutes: revoke the device key of a confirmed `onecli login`
+  // nobody picked up, and delete sign-ins whose code ended an hour ago.
+  startCliSignInCleanup();
 
   // Must exceed a fronting load balancer's idle timeout (commonly 60–65s) or it
   // reuses connections Node has already closed → sporadic 502s.

@@ -17,7 +17,7 @@ import {
 } from "./auth/api-key";
 import type { AuthKeyTriesBlocked } from "./auth/api-key";
 import { clientAddress } from "../lib/client-address";
-import { AUTH_KEY_TRIES_MESSAGE } from "../services/auth-key-check";
+import { authKeyRefusalMessage } from "../services/auth-key-check";
 import type { Context } from "hono";
 import { parseCredential } from "../lib/credentials";
 import { authenticateAgentSession } from "../services/agent-session-auth";
@@ -114,13 +114,19 @@ const FORBIDDEN_IDENTITY = {
 } as const;
 
 /**
- * An auth key from an address that failed too often: 429, with the seconds
- * to wait. The key was not looked up, so a good key waits too.
+ * An auth key from an address that failed too often, or has too many tries
+ * in flight: 429, with the seconds to wait and words that say which. The
+ * key was not looked up, so a good key waits too.
  */
 const tooManyAuthKeyTries = (c: Context, blocked: AuthKeyTriesBlocked) => {
   c.header("Retry-After", String(blocked.authKeyRetryAfterSeconds));
   return c.json(
-    { error: { message: AUTH_KEY_TRIES_MESSAGE, type: "rate_limit_error" } },
+    {
+      error: {
+        message: authKeyRefusalMessage(blocked.why),
+        type: "rate_limit_error",
+      },
+    },
     429,
   );
 };
@@ -176,8 +182,11 @@ export const auth = (options?: AuthOptions) => {
     }
 
     // API key (workspace or org)
-    const apiKeyAuth = await authenticateApiKey(request, requireWorkspace, () =>
-      clientAddress(c),
+    const apiKeyAuth = await authenticateApiKey(
+      request,
+      requireWorkspace,
+      () => clientAddress(c),
+      c.get("checkedIdentityKey"),
     );
     if (isAuthKeyTriesBlocked(apiKeyAuth)) {
       return tooManyAuthKeyTries(c, apiKeyAuth);

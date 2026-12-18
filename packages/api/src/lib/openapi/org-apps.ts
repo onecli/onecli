@@ -1,4 +1,3 @@
-import { noRequestsClosedYet } from "../../services/access-request-expiry";
 import { z } from "@hono/zod-openapi";
 import type { OpenAPIHono } from "@hono/zod-openapi";
 import type { ApiEnv } from "../../types";
@@ -369,7 +368,6 @@ export const registerOrgAppRoutes = (app: OpenAPIHono<ApiEnv>) => {
     if (unknown.length > 0) {
       throw new ServiceError("UNPROCESSABLE", "This app has no such field.");
     }
-    const closed = noRequestsClosedYet();
     await withAudit(
       () =>
         upsertAppConfig(
@@ -377,7 +375,6 @@ export const registerOrgAppRoutes = (app: OpenAPIHono<ApiEnv>) => {
           provider,
           body.fields,
           fields,
-          closed,
         ),
       (saved) => ({
         organizationId: auth.organizationId,
@@ -392,7 +389,6 @@ export const registerOrgAppRoutes = (app: OpenAPIHono<ApiEnv>) => {
           scope: "organization",
           appConfigId: saved.id,
           fields: Object.keys(body.fields).sort(),
-          closedRequests: closed.count,
         },
       }),
     );
@@ -404,14 +400,8 @@ export const registerOrgAppRoutes = (app: OpenAPIHono<ApiEnv>) => {
     const { provider } = c.req.valid("param");
     // No check that the app still takes settings: what was saved can
     // always be removed. Nothing saved is the service's own not found.
-    const closed = noRequestsClosedYet();
     await withAudit(
-      () =>
-        deleteAppConfig(
-          { organizationId: auth.organizationId },
-          provider,
-          closed,
-        ),
+      () => deleteAppConfig({ organizationId: auth.organizationId }, provider),
       () => ({
         organizationId: auth.organizationId,
         userId: auth.userId,
@@ -422,7 +412,6 @@ export const registerOrgAppRoutes = (app: OpenAPIHono<ApiEnv>) => {
         metadata: {
           provider,
           scope: "organization",
-          closedRequests: closed.count,
         },
       }),
     );

@@ -136,7 +136,7 @@ describe("a vault Overview's requests chart", () => {
       within(legend).getByRole("link", { name: /Blocked/ }),
     ).toHaveAttribute(
       "href",
-      "/o/o1/v/v1/activity?result=blocked&time=range&from=2026-11-14T00%3A00%3A00.000Z&to=2026-11-27T23%3A59%3A59.999Z",
+      "/o/o1/usage/activity?vault=v1&result=blocked&time=range&from=2026-11-14T00%3A00%3A00.000Z&to=2026-11-27T23%3A59%3A59.999Z",
     );
   });
 
@@ -183,7 +183,7 @@ describe("a vault Overview's requests chart", () => {
       within(days).getByRole("link", { name: "26 Nov, 622 requests" }),
     ).toHaveAttribute(
       "href",
-      "/o/o1/v/v1/activity?time=range&from=2026-11-26T00%3A00%3A00.000Z&to=2026-11-26T23%3A59%3A59.999Z",
+      "/o/o1/usage/activity?vault=v1&time=range&from=2026-11-26T00%3A00%3A00.000Z&to=2026-11-26T23%3A59%3A59.999Z",
     );
   });
 

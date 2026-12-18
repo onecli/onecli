@@ -250,6 +250,83 @@ describe.skipIf(!PROOF_URL)(
       );
     });
 
+    it("the services list takes a kind, and a page of one kind never continues another's", async () => {
+      const LLM = `${SECRET}-llm`;
+      const SECOND = `${SECRET}-two`;
+      await db.secret.createMany({
+        data: [
+          {
+            id: LLM,
+            workspaceId: VAULT,
+            name: "model key",
+            type: "anthropic",
+            encryptedValue: PLANTED,
+            hostPattern: "api.anthropic.com",
+          },
+          {
+            id: SECOND,
+            workspaceId: VAULT,
+            name: "second key",
+            type: "generic",
+            encryptedValue: PLANTED,
+            hostPattern: "api.example.org",
+          },
+        ],
+      });
+      try {
+        const ids = async (query: string) => {
+          const res = await get(`/vaults/${VAULT}/services${query}`);
+          expect({ query, status: res.status }).toEqual({ query, status: 200 });
+          const body = (await res.json()) as {
+            data: { id: string; kind: string }[];
+            nextCursor: string | null;
+          };
+          return body;
+        };
+        expect((await ids("")).data.map((s) => s.id).sort()).toEqual(
+          [SECRET, CONN, LLM, SECOND].sort(),
+        );
+        expect((await ids("?kind=app")).data.map((s) => s.id)).toEqual([CONN]);
+        expect((await ids("?kind=llm_key")).data.map((s) => s.id)).toEqual([
+          LLM,
+        ]);
+        const keys = await ids("?kind=api_key");
+        expect(keys.data.map((s) => s.id).sort()).toEqual(
+          [SECRET, SECOND].sort(),
+        );
+        expect(keys.data.every((s) => s.kind === "api_key")).toBe(true);
+
+        // Paged inside a kind: the second page is the kind's own.
+        const first = await ids("?kind=api_key&limit=1");
+        expect(first.data).toHaveLength(1);
+        expect(first.nextCursor).not.toBeNull();
+        const cursor = encodeURIComponent(first.nextCursor ?? "");
+        const second = await ids(`?kind=api_key&limit=1&cursor=${cursor}`);
+        expect([first.data[0]?.id, second.data[0]?.id].sort()).toEqual(
+          [SECRET, SECOND].sort(),
+        );
+        expect(second.nextCursor).toBeNull();
+        // The same cursor under another kind, or none, is refused.
+        for (const query of [
+          `?kind=llm_key&cursor=${cursor}`,
+          `?cursor=${cursor}`,
+        ]) {
+          const res = await get(`/vaults/${VAULT}/services${query}`);
+          expect({ query, status: res.status }).toEqual({ query, status: 400 });
+        }
+        // An unknown kind, and a kind of the deleted list, are refused.
+        for (const [query, status] of [
+          ["?kind=oauth", 422],
+          ["?kind=app&deleted=true", 400],
+        ] as const) {
+          const res = await get(`/vaults/${VAULT}/services${query}`);
+          expect({ query, status: res.status }).toEqual({ query, status });
+        }
+      } finally {
+        await db.secret.deleteMany({ where: { id: { in: [LLM, SECOND] } } });
+      }
+    });
+
     it("another organization's ids answer 404 on every route", async () => {
       for (const path of paths) {
         const res = await get(path, OTHER, OTHER_ORG);
@@ -340,11 +417,13 @@ describe.skipIf(!PROOF_URL)(
         .parse((await (await get("/agent-sessions")).json()).data);
       expect(page.every((a) => a.vault.id === a.vaultId)).toBe(true);
       expect(Object.fromEntries(page.map((a) => [a.id, a.vault]))).toEqual({
-        [SESSION]: { id: VAULT, name: VAULT, logoUrl: null },
+        // Rows written with no colour answer the first of the six.
+        [SESSION]: { id: VAULT, name: VAULT, logoUrl: null, color: "navy" },
         [SLUG_SESSION]: {
           id: SLUG_VAULT,
           name: "by-its-slug",
           logoUrl: null,
+          color: "navy",
         },
       });
 
@@ -356,6 +435,7 @@ describe.skipIf(!PROOF_URL)(
         id: SLUG_VAULT,
         name: "by-its-slug",
         logoUrl: null,
+        color: "navy",
       });
 
       // The other organization sees its own session only, on its own vault.

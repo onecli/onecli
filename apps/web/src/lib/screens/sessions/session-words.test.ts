@@ -3,18 +3,18 @@ import type { AgentSessionStartedBy } from "@/lib/api/v2-agent-sessions";
 import {
   agoOf,
   endsLabel,
+  inListOrder,
   isNotOver,
   starterNote,
   lastUsed,
-  lastUsedFact,
   serviceCountLabel,
   sessionEndedAt,
   sessionKind,
   sessionLine,
   startedByLabel,
-  starterIdentityId,
+  starterLabel,
+  starterMachineId,
   pausedSentence,
-  stateSentence,
   whereItRuns,
 } from "./session-words";
 
@@ -69,18 +69,6 @@ describe("who started a session", () => {
     expect(startedByLabel(by({ via: "request" }))).toBe(
       "Ada Lovelace approved its request",
     );
-  });
-
-  it("says onecli for the person's own login key", () => {
-    expect(
-      startedByLabel(
-        by({
-          via: "key",
-          keyName: "onecli login",
-          yourKey: { id: "k1", login: true, agentKind: null, live: true },
-        }),
-      ),
-    ).toBe("Ada Lovelace, signed in with onecli");
   });
 
   it("says a removed account when the person is gone", () => {
@@ -143,10 +131,6 @@ describe("when a session was used and when it ends", () => {
     expect(endsLabel(paused, NOW)).toBe("in 5 hours");
     expect(endsLabel({ ...paused, expiresAt: null }, NOW)).toBe("Until ended");
     expect(sessionEndedAt(paused)).toBeNull();
-    expect(stateSentence(paused)).toMatch(/^Ends /);
-    expect(stateSentence({ ...paused, expiresAt: null })).toBe(
-      "It has no end date.",
-    );
   });
 
   it("says why a session is paused, with the starter's name or without", () => {
@@ -165,43 +149,19 @@ describe("when a session was used and when it ends", () => {
       expiresAt: "2026-12-10T09:12:00.000Z",
     } as const;
     expect(sessionEndedAt(ended)).toBe("2026-12-03T09:12:00.000Z");
-    expect(endsLabel(ended, NOW)).toMatch(/3.*2026|2026.*3/);
+    expect(endsLabel(ended, NOW)).toMatch(/^Ended .*3.*2026|^Ended .*2026.*3/);
     const expired = {
       status: "expired",
       endedAt: null,
       expiresAt: "2026-12-05T09:12:00.000Z",
     } as const;
     expect(sessionEndedAt(expired)).toBe("2026-12-05T09:12:00.000Z");
+    expect(endsLabel(expired, NOW)).toMatch(
+      /^Expired .*5.*2026|^Expired .*2026.*5/,
+    );
     expect(
       sessionEndedAt({ status: "live", endedAt: null, expiresAt: null }),
     ).toBeNull();
-  });
-
-  it("says a session's state in one sentence", () => {
-    expect(
-      stateSentence({ status: "live", expiresAt: null, endedAt: null }),
-    ).toBe("Live until someone ends it.");
-    expect(
-      stateSentence({
-        status: "live",
-        expiresAt: "2026-12-14T12:00:00.000Z",
-        endedAt: null,
-      }),
-    ).toMatch(/^Live\. Ends .*2026.*\.$/);
-    expect(
-      stateSentence({
-        status: "expired",
-        expiresAt: "2026-12-05T09:12:00.000Z",
-        endedAt: null,
-      }),
-    ).toMatch(/^Expired .*2026.*\.$/);
-    expect(
-      stateSentence({
-        status: "ended",
-        expiresAt: null,
-        endedAt: "2026-12-03T09:12:00.000Z",
-      }),
-    ).toMatch(/^Ended .*2026.*\.$/);
   });
 
   it("counts services in the singular and the plural", () => {
@@ -216,7 +176,6 @@ describe("what ending a session does not stop: the key that started it", () => {
     "Whoever holds that key can start another session. To stop that, revoke the key.";
   const yours = (live: boolean) => ({
     id: "k1",
-    login: false,
     agentKind: null,
     live,
   });
@@ -263,13 +222,33 @@ describe("what ending a session does not stop: the key that started it", () => {
   });
 });
 
+describe("inListOrder", () => {
+  it("puts sessions that are not over first, newest first in each half", () => {
+    // As the API answers: newest first.
+    const rows = [
+      { id: "a", status: "ended", kind: "claude" },
+      { id: "b", status: "live", kind: null },
+      { id: "c", status: "live", kind: "cursor" },
+      { id: "d", status: "paused", kind: "claude" },
+      { id: "e", status: "expired", kind: null },
+    ] as const;
+    expect(inListOrder(rows).map((row) => row.id)).toEqual([
+      "b",
+      "c",
+      "d",
+      "a",
+      "e",
+    ]);
+  });
+});
+
 describe("a session an identity started", () => {
   const identity = (
     over: Partial<NonNullable<AgentSessionStartedBy["identity"]>> = {},
   ) => ({
     id: "idn1",
     name: "ci-runner",
-    kind: "vault" as const,
+    kind: "machine" as const,
     paused: false,
     deleted: false,
     ...over,
@@ -278,85 +257,87 @@ describe("a session an identity started", () => {
     over: Partial<NonNullable<AgentSessionStartedBy["identity"]>> = {},
     person: string | null = null,
   ) => by({ via: "identity", person, identity: identity(over) });
-  const computer = { kind: "computer" as const, name: "ada-mbp" };
+  const device = { kind: "device" as const, name: "ada-mbp" };
 
-  it("names a vault's identity by its name alone", () => {
+  it("names a vault's machine by its name alone", () => {
     expect(startedByLabel(byIdentity())).toBe("ci-runner");
   });
 
-  it("names a computer with its person", () => {
-    expect(startedByLabel(byIdentity(computer, "Ada Lovelace"))).toBe(
-      "ada-mbp (Ada Lovelace)",
+  it("names a device with its person", () => {
+    expect(startedByLabel(byIdentity(device, "Ada Lovelace"))).toBe(
+      "ada-mbp, Ada Lovelace's device",
     );
-    // The person's account is gone: the computer's name alone.
-    expect(startedByLabel(byIdentity(computer))).toBe("ada-mbp");
+    // The person's account is gone: the device's name alone.
+    expect(startedByLabel(byIdentity(device))).toBe("ada-mbp");
   });
 
-  it("keeps the name of a deleted identity, and says it is deleted", () => {
+  it("keeps the name of a deleted machine, and says it is deleted", () => {
     expect(startedByLabel(byIdentity({ deleted: true }))).toBe(
       "ci-runner, deleted",
     );
   });
 
-  it("says an identity when the answer names none", () => {
+  it("says a machine or device when the answer names none", () => {
     expect(startedByLabel(by({ via: "identity", person: null }))).toBe(
-      "An identity",
+      "A machine or device",
     );
   });
 
-  it("links only to a vault's identity that is still there", () => {
-    expect(starterIdentityId(byIdentity())).toBe("idn1");
-    expect(starterIdentityId(byIdentity({ deleted: true }))).toBeNull();
-    expect(starterIdentityId(byIdentity(computer, "Ada Lovelace"))).toBeNull();
-    expect(starterIdentityId(by({ via: "key" }))).toBeNull();
+  it("names the starter as the Started by fact does: the identity, else the person alone", () => {
+    expect(starterLabel(byIdentity())).toBe("ci-runner");
+    expect(starterLabel(byIdentity({ deleted: true }))).toBe(
+      "ci-runner, deleted",
+    );
+    expect(starterLabel(byIdentity(device, "Ada Lovelace"))).toBe(
+      "ada-mbp, Ada Lovelace's device",
+    );
+    expect(starterLabel(by({}))).toBe("Ada Lovelace");
+    expect(starterLabel(by({ via: "key", keyName: "ci-deploy" }))).toBe(
+      "Ada Lovelace",
+    );
+    expect(starterLabel(by({ via: "request", person: null }))).toBe(
+      "A removed account",
+    );
   });
 
-  it("says a paused session waits on its identity, when that is why", () => {
+  it("links only to a vault's machine that is still there", () => {
+    expect(starterMachineId(byIdentity())).toBe("idn1");
+    expect(starterMachineId(byIdentity({ deleted: true }))).toBeNull();
+    expect(starterMachineId(byIdentity(device, "Ada Lovelace"))).toBeNull();
+    expect(starterMachineId(by({ via: "key" }))).toBeNull();
+  });
+
+  it("says a paused session waits on its machine, when that is why", () => {
     expect(pausedSentence(byIdentity({ paused: true }))).toBe(
       "Paused: ci-runner is paused. It works again when it is turned on.",
     );
-    expect(pausedSentence(byIdentity({ ...computer, paused: true }))).toBe(
+    expect(pausedSentence(byIdentity({ ...device, paused: true }))).toBe(
       "Paused: ada-mbp is paused. It works again when it is turned on.",
     );
   });
 
-  it("says a paused session waits on the computer's person, when the computer is on", () => {
-    expect(pausedSentence(byIdentity(computer, "Ada Lovelace"))).toBe(
+  it("says a paused session waits on the device's person, when the device is on", () => {
+    expect(pausedSentence(byIdentity(device, "Ada Lovelace"))).toBe(
       "Paused: Ada Lovelace can no longer use this vault. It works again when they can.",
     );
-    expect(pausedSentence(byIdentity(computer))).toBe(
+    expect(pausedSentence(byIdentity(device))).toBe(
       "Paused: the person of ada-mbp can no longer use this vault. It works again when they can.",
     );
   });
 
-  it("says ending does not stop an identity that can start another", () => {
+  it("says ending does not stop a machine or device that can start another", () => {
     expect(starterNote(byIdentity())).toBe(
-      "It was started by ci-runner, which can start another. To stop that, pause the identity.",
+      "It was started by ci-runner, which can start another. To stop that, pause the machine.",
     );
-    expect(starterNote(byIdentity(computer, "Ada Lovelace"))).toBe(
-      "It was started by ada-mbp, which can start another. To stop that, pause the computer.",
+    expect(starterNote(byIdentity(device, "Ada Lovelace"))).toBe(
+      "It was started by ada-mbp, which can start another. To stop that, sign the device out.",
     );
   });
 
-  it("says nothing of an identity that is gone, or paused", () => {
+  it("says nothing of a machine that is gone, or paused", () => {
     expect(starterNote(byIdentity({ deleted: true }))).toBeNull();
     // Paused: it starts nothing, and there is nothing left to pause.
     expect(starterNote(byIdentity({ paused: true }))).toBeNull();
     expect(starterNote(by({ via: "identity" }))).toBeNull();
-  });
-});
-
-describe("the header's last fact", () => {
-  it("leaves out a fact with nothing to say", () => {
-    expect(lastUsedFact({ status: "ended", lastUsedAt: null })).toBe("");
-    expect(lastUsedFact({ status: "live", lastUsedAt: null })).toBe(
-      "Never used",
-    );
-    expect(
-      lastUsedFact(
-        { status: "live", lastUsedAt: "2026-12-07T11:00:00.000Z" },
-        NOW,
-      ),
-    ).toBe("Last used 1 hour ago");
   });
 });

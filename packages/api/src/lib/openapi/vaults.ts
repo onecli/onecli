@@ -1,4 +1,5 @@
 import { z } from "@hono/zod-openapi";
+import { VAULT_COLORS } from "../vault-colors";
 import type { OpenAPIHono } from "@hono/zod-openapi";
 import type { ApiEnv } from "../../types";
 import {
@@ -51,6 +52,11 @@ export const vaultSchema = z
       description:
         "The URL of the vault's image, drawn in place of its lock or initials. It needs no credential, and changes on every upload. null: it has none.",
     }),
+    color: z.enum(VAULT_COLORS).openapi({
+      description:
+        "The colour of the vault's default tile, drawn with its first letter when it has no image. Picked when the vault is made: the one this organization's vaults use least. It does not change when the vault is renamed.",
+      example: "navy",
+    }),
     sessionCount: z.number().int().openapi({
       description:
         "The vault's agent sessions that are not over (live or paused).",
@@ -84,6 +90,7 @@ const toWire = (
   name: vault.name,
   slug: vault.slug,
   logoUrl: vault.logoUrl,
+  color: vault.color,
   sessionCount: vault.sessionCount,
   serviceCount: vault.serviceCount,
   lastUsedAt: vault.lastUsedAt?.toISOString() ?? null,
@@ -126,7 +133,7 @@ export const listVaultsRoute = v2Route({
   authOptions: VAULT_AUTH,
   summary: "List vaults",
   description:
-    "The vaults you can use in this organization, oldest first. Vaults you cannot use are left out. `q` narrows the list to names that contain it. For an identity: the vaults it reaches (a vault's identity: its one vault. a computer: its person's vaults), with no people: members is empty and memberCount is 0.",
+    "The vaults you can use in this organization, oldest first. Vaults you cannot use are left out. `q` narrows the list to names that contain it. For an identity: the vaults it reaches (a machine: its one vault. a device: its person's vaults), with no people: members is empty and memberCount is 0.",
   request: { query: vaultQuerySchema },
   responses: {
     200: {

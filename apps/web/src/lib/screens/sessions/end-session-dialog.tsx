@@ -73,7 +73,7 @@ export const EndSessionDialog = ({
           <AlertDialogDescription>
             Its token stops working at once, and the agent&rsquo;s requests are
             refused. The session stays listed as ended for 30 days. An ended
-            session cannot be made live again.
+            session cannot be made active again.
           </AlertDialogDescription>
         </AlertDialogHeader>
         {note ? (

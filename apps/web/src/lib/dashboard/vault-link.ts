@@ -35,8 +35,7 @@ export type VaultLinkAsk =
   | { kind: "add_host"; host: string }
   | { kind: "session"; id: string }
   | { kind: "service"; id: string }
-  | { kind: "reconnect"; id: string }
-  | { kind: "request"; id: string };
+  | { kind: "reconnect"; id: string };
 
 const idOf = (value: string | null): string | null =>
   value !== null && ID_RE.test(value) ? value : null;
@@ -62,7 +61,7 @@ export const readVaultLink = (
     if (HOST_RE.test(add)) return { kind: "add_host", host: add };
     return { kind: "overview" };
   }
-  for (const kind of ["session", "service", "reconnect", "request"] as const) {
+  for (const kind of ["session", "service", "reconnect"] as const) {
     const value = params.get(kind);
     if (value === null) continue;
     const id = idOf(value);
@@ -117,14 +116,6 @@ export interface VaultLinkReads {
   session: (sessionId: string, orgId: string) => Promise<OwnedAnswer | null>;
   /** `GET /v2/services/{id}` in one organization. */
   service: (serviceId: string, orgId: string) => Promise<OwnedAnswer | null>;
-  /** The session a request of the vault belongs to: an access request
-   *  (`GET /v2/access-requests/{id}`), else a held call waiting there
-   *  (`GET /v2/approvals?vault=`). Null: the vault has no such request. */
-  requestSession: (
-    requestId: string,
-    vaultId: string,
-    orgId: string,
-  ) => Promise<string | null>;
 }
 
 export type VaultLinkTarget =
@@ -222,16 +213,6 @@ export const resolveVaultLink = async (
           service
             ? withQuery(servicePath(orgId, vaultId, service.id), {
                 reconnect: "1",
-              })
-            : overview,
-        );
-      }
-      case "request": {
-        const sessionId = await reads.requestSession(ask.id, vaultId, orgId);
-        return go(
-          sessionId
-            ? withQuery(sessionPath(orgId, vaultId, sessionId), {
-                request: ask.id,
               })
             : overview,
         );

@@ -17,7 +17,7 @@ const by = (
   identity: identity && {
     id: "idn/1",
     name: "ci-runner",
-    kind: "vault",
+    kind: "machine",
     paused: false,
     deleted: false,
     ...identity,
@@ -29,18 +29,18 @@ const show = (startedBy: AgentSessionStartedBy) =>
   render(<StartedBy orgId="o1" vaultId="v1" startedBy={startedBy} />);
 
 describe("who started a session, as drawn", () => {
-  it("links a vault's identity to its page, on the session's vault", () => {
+  it("links a vault's machine to its page, on the session's vault", () => {
     show(by({}));
     expect(screen.getByRole("link", { name: "ci-runner" })).toHaveAttribute(
       "href",
-      "/o/o1/v/v1/identities/idn%2F1",
+      "/o/o1/v/v1/access/machines/idn%2F1",
     );
   });
 
-  // A computer has no page, and a deleted identity has none any more.
+  // A device has no page, and a deleted machine has none any more.
   it.each([
-    ["a computer", by({ kind: "computer", name: "ada-mbp" }), "ada-mbp"],
-    ["a deleted identity", by({ deleted: true }), "ci-runner, deleted"],
+    ["a device", by({ kind: "device", name: "ada-mbp" }), "ada-mbp"],
+    ["a deleted machine", by({ deleted: true }), "ci-runner, deleted"],
     [
       "a person",
       by(null, { via: "dashboard", person: "Ada Lovelace" }),

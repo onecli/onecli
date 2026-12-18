@@ -2,7 +2,6 @@
 
 import { usePathname, useSearchParams } from "next/navigation";
 import { PageHeader } from "@dashboard/page-header";
-import { Skeleton } from "@onecli/ui/components/skeleton";
 import {
   Select,
   SelectContent,
@@ -19,25 +18,29 @@ import { ALL, withPicked } from "@/lib/screens/activity/activity-filters";
 import { logHref } from "@/lib/screens/activity/log-href";
 import { requestIdOf } from "@/lib/screens/refusals";
 import { ScreenError } from "@/lib/screens/screen-error";
+import { SessionPanel } from "@/lib/screens/sessions/session-panel";
+import { useSessionPanel } from "@/lib/screens/sessions/session-panel-place";
+import { UsageNav } from "@/lib/screens/usage/usage-nav";
 import { pushUrl } from "@/lib/shallow-url";
 import { UsageBody } from "./usage-body";
+import { UsageBodySkeleton } from "./usage-body-skeleton";
+import { USAGE_DAYS } from "./usage-days";
 
 export interface UsageScreenProps {
   orgId: string;
 }
 
-/** The span Usage counts over. */
-export const USAGE_DAYS = 30;
-
 /**
  * Usage: the requests agent sessions made over the last 30 days. Filters Vault and
  * Agent session (in the URL), tiles, a chart a day, and the counts by vault,
- * session and result. Counts only. `extra` is typed and not drawn: it is empty in
- * both editions for now.
+ * session and result. A session opens in its panel over the page. Counts
+ * only. `extra` is typed and not drawn: it is empty in both editions for
+ * now.
  */
 export const UsageScreen = ({ orgId }: UsageScreenProps) => {
   const pathname = usePathname();
   const params = useSearchParams();
+  const panel = useSessionPanel();
   const vault = params.get("vault") || null;
   const session = params.get("session") || null;
 
@@ -64,6 +67,7 @@ export const UsageScreen = ({ orgId }: UsageScreenProps) => {
   return (
     <div className="flex flex-col gap-6">
       <PageHeader title="Usage" />
+      <UsageNav orgId={orgId} current="summary" filters={params} />
       <div className="-mt-2 flex">
         <div
           className="flex flex-wrap items-center gap-2"
@@ -109,17 +113,8 @@ export const UsageScreen = ({ orgId }: UsageScreenProps) => {
           retrying={usage.isFetching}
         />
       ) : usage.data === undefined ? (
-        <div className="flex flex-col gap-4" aria-busy="true">
-          <div className="grid gap-3 sm:grid-cols-3 sm:gap-4">
-            <Skeleton className="h-[86px] w-full" />
-            <Skeleton className="h-[86px] w-full" />
-            <Skeleton className="h-[86px] w-full" />
-          </div>
-          <Skeleton className="h-72 w-full" />
-          <div className="grid gap-4 lg:grid-cols-2">
-            <Skeleton className="h-40 w-full" />
-            <Skeleton className="h-40 w-full" />
-          </div>
+        <div aria-busy="true">
+          <UsageBodySkeleton />
           <span className="sr-only">Loading usage</span>
         </div>
       ) : (
@@ -129,8 +124,10 @@ export const UsageScreen = ({ orgId }: UsageScreenProps) => {
           scope={{ vault, session }}
           stale={usage.isPlaceholderData}
           vaults={vaults.data}
+          sessionHref={panel.hrefOf}
         />
       )}
+      <SessionPanel orgId={orgId} />
     </div>
   );
 };

@@ -89,19 +89,6 @@ describe("the onboarding frame", () => {
     expect(column(true)).not.toContain("max-w-[432px]");
   });
 
-  it("puts the way out at the right end of the bar", () => {
-    const { container } = render(
-      <OnboardingFrame
-        title="t"
-        barAction={<button type="button">Skip</button>}
-      >
-        <p>body</p>
-      </OnboardingFrame>,
-    );
-    const bar = container.querySelector("main > div.h-\\[76px\\]");
-    expect(bar?.lastElementChild?.textContent).toBe("Skip");
-  });
-
   it("hides its backdrop from assistive tech and from clicks", () => {
     const { container } = render(
       <OnboardingFrame title="t">

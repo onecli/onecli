@@ -54,6 +54,7 @@ export type SessionEndReason =
   | "member_removed"
   | "account_deleted"
   | "identity_deleted"
+  | "device_signed_out"
   | "auth_key_revoked";
 
 interface EndedSession {
@@ -264,7 +265,7 @@ const tallyOf = (ended: readonly EndedSession[]): EndedSessions => ({
 
 /**
  * Ends every session these identities of one organization started: they
- * were deleted, or their person left. A pause never comes here: a paused
+ * were deleted, a device was signed out, or their person left. A pause never comes here: a paused
  * identity's sessions wait and work again.
  */
 export const endSessionsOfIdentitiesInTx = async (
@@ -272,7 +273,10 @@ export const endSessionsOfIdentitiesInTx = async (
   organizationId: string,
   identityIds: readonly string[],
   now: Date,
-  reason: Extract<SessionEndReason, "identity_deleted" | "member_removed">,
+  reason: Extract<
+    SessionEndReason,
+    "identity_deleted" | "member_removed" | "device_signed_out"
+  >,
 ): Promise<EndedSessions> =>
   tallyOf(
     identityIds.length === 0

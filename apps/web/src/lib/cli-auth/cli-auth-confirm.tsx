@@ -6,9 +6,6 @@ import { useRouter } from "next/navigation";
 import { Check } from "lucide-react";
 import { Button } from "@onecli/ui/components/button";
 import { cn } from "@onecli/ui/lib/utils";
-import { ConfirmIdentityForm } from "./confirm-identity-form";
-import { SignInAgain } from "./sign-in-again";
-import { ReauthenticationRequiredError } from "./api";
 import {
   Select,
   SelectContent,
@@ -18,7 +15,6 @@ import {
 } from "@onecli/ui/components/select";
 import { BrandLogo } from "@/lib/components/brand-logo";
 import { useMe } from "@/hooks/use-me";
-import { useAuth } from "@/providers/auth-provider";
 import { parkReturn } from "@/lib/auth/post-auth-return";
 import { onboardingPath, orgHomePath } from "@/lib/navigation";
 import { useCliConnectOptions, useConfirmCliSession } from "./hooks";
@@ -32,15 +28,10 @@ interface CliAuthConfirmProps {
 
 export const CliAuthConfirm = ({ code }: CliAuthConfirmProps) => {
   const { data, isPending, isError } = useCliConnectOptions(code);
-  // Who the key is made for. A failed read only hides the line.
+  // Who the device signs in as. A failed read only hides the line.
   const email = useMe().data?.user.email ?? null;
   const confirm = useConfirmCliSession();
   const [selectedOrgId, setSelectedOrgId] = useState<string | null>(null);
-  // Only a sign-in with a password here can type it again. Any other
-  // (the hosted sign-in) confirms by signing in again.
-  const canCheckPassword = useAuth().signInWithPassword !== undefined;
-  // The server could check a password, and this person has none.
-  const [noPassword, setNoPassword] = useState(false);
   const router = useRouter();
 
   if (!code) {
@@ -70,7 +61,7 @@ export const CliAuthConfirm = ({ code }: CliAuthConfirmProps) => {
           </div>
           <div>
             <h1 className="text-3xl font-semibold tracking-tight">
-              You&apos;re connected
+              Device signed in
             </h1>
             <p className="text-muted-foreground mt-2">
               {movingOn
@@ -134,9 +125,6 @@ export const CliAuthConfirm = ({ code }: CliAuthConfirmProps) => {
 
   const activeOrgId =
     orgs.find((o) => o.id === selectedOrgId)?.id ?? firstOrg.id;
-  const needsIdentity = confirm.error instanceof ReauthenticationRequiredError;
-  // The server decides when a sign-in is too old: its refusal is the cue.
-  const signInAgain = noPassword || (needsIdentity && !canCheckPassword);
   const submit = () =>
     confirm.mutate(
       { code, organizationId: activeOrgId },
@@ -157,15 +145,17 @@ export const CliAuthConfirm = ({ code }: CliAuthConfirmProps) => {
         `${code.slice(0, 4)}-${code.slice(4, SHORT_CODE_LENGTH)}`
       : null;
 
+  const deviceName = data?.deviceName ?? null;
+
   return (
     <Layout>
       <h1 className="mb-8 text-center text-4xl font-semibold tracking-tight">
-        Connect your terminal
+        Sign in this device
       </h1>
 
       <div className="animate-in fade-in slide-in-from-bottom-2 w-full max-w-sm rounded-2xl border border-border/50 bg-card p-8 duration-500">
         <div className="space-y-5">
-          {email || shortCode ? (
+          {email || deviceName || shortCode ? (
             <dl className="divide-y rounded-lg border text-sm">
               {email ? (
                 <div className="flex flex-col gap-0.5 px-3 py-2">
@@ -174,6 +164,14 @@ export const CliAuthConfirm = ({ code }: CliAuthConfirmProps) => {
                   </dt>
                   <dd className="font-medium break-words" translate="no">
                     {email}
+                  </dd>
+                </div>
+              ) : null}
+              {deviceName ? (
+                <div className="flex flex-col gap-0.5 px-3 py-2">
+                  <dt className="text-muted-foreground text-xs">Terminal</dt>
+                  <dd className="font-medium break-words" translate="no">
+                    {deviceName}
                   </dd>
                 </div>
               ) : null}
@@ -221,43 +219,31 @@ export const CliAuthConfirm = ({ code }: CliAuthConfirmProps) => {
             </Field>
           )}
 
-          {signInAgain ? (
-            <SignInAgain code={code} />
-          ) : needsIdentity ? (
-            <ConfirmIdentityForm
-              organizationId={activeOrgId}
-              onConfirmed={submit}
-              onNoPassword={() => setNoPassword(true)}
-            />
-          ) : (
-            <>
-              {confirm.isError && (
-                <p className="text-destructive text-sm">
-                  {confirm.error instanceof Error
-                    ? confirm.error.message
-                    : "Something went wrong. Please try again."}
-                </p>
-              )}
-
-              <Button
-                variant="brand"
-                size="lg"
-                className="w-full text-base"
-                loading={confirm.isPending}
-                disabled={confirm.isPending}
-                onClick={submit}
-              >
-                {confirm.isPending ? "Connecting…" : "Confirm connection"}
-              </Button>
-            </>
+          {confirm.isError && (
+            <p className="text-destructive text-sm">
+              {confirm.error instanceof Error
+                ? confirm.error.message
+                : "Something went wrong. Please try again."}
+            </p>
           )}
+
+          <Button
+            variant="brand"
+            size="lg"
+            className="w-full text-base"
+            loading={confirm.isPending}
+            disabled={confirm.isPending}
+            onClick={submit}
+          >
+            {confirm.isPending ? "Signing in…" : "Sign in this device"}
+          </Button>
         </div>
       </div>
 
       <p className="text-muted-foreground mt-6 max-w-xs text-center text-xs">
         {data?.useOnly
-          ? "This signs this computer in as an identity. It can start agent sessions on the vaults you can use, and nothing else. You can remove it in Settings."
-          : "This makes a key for your terminal and signs this computer in as an identity. The key acts as you, in the vaults you can use. You can revoke both in Settings."}
+          ? "This device will only start agent sessions, on the vaults you can use. You can sign it out on your Account page."
+          : "This device acts as you, in the vaults you can use, and starts agent sessions. Its key lasts 90 days. You can sign it out on your Account page."}
       </p>
     </Layout>
   );

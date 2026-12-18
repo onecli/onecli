@@ -72,9 +72,9 @@ export interface StarterIdentity {
 
 /**
  * How an identity reaches a vault: not at all (paused, deleted, a row that
- * does not hold together, or a vault's identity asked about another
- * vault), by itself (a vault's identity, on its own vault), or through its
- * person (a computer reaches what its person can use). Read by the one
+ * does not hold together, or a machine identity asked about another
+ * vault), by itself (a machine identity, on its own vault), or through its
+ * person (a device reaches what its person can use). Read by the one
  * check below and by the page's form of it, so the two cannot disagree.
  */
 const identityReach = (
@@ -86,7 +86,7 @@ const identityReach = (
   }
   const owner = identityOwnerOf(identity);
   if (!owner) return { by: "none" };
-  if (owner.kind === "computer") return { by: "person", userId: owner.userId };
+  if (owner.kind === "device") return { by: "person", userId: owner.userId };
   return owner.vaultId === vaultId ? { by: "itself" } : { by: "none" };
 };
 
@@ -102,9 +102,9 @@ const starterIdentitySelect = {
  * Whether what started a session can use its vault now. The ONE place that
  * decides reach:
  * - a person: the access check says they can use the vault.
- * - a vault's identity: it is in this organization, it belongs to this
+ * - a machine identity: it is in this organization, it belongs to this
  *   vault, and it is neither paused nor deleted.
- * - a computer: the same, and its person can use the vault.
+ * - a device: the same, and its person can use the vault.
  * Nobody to answer for it (the account is gone) is no.
  */
 export const starterMayUseVault = async (
@@ -248,8 +248,8 @@ export const startingIdentitiesOf = async <T extends { id: string }>(
  * list. One read for the vaults' access records, one for the identities
  * that started any of them, then two for each distinct person (their
  * standing, and which of the page's vaults they can use, by the access
- * check's own list rule), a few people at a time. A computer counts as
- * its person. So the cost follows the people on the page, not its rows.
+ * check's own list rule), a few people at a time. A device counts as its
+ * person. So the cost follows the people on the page, not its rows.
  *
  * A caller that has already read the identities that started these rows,
  * inside `organizationId`, passes them as `identitiesRead`, and they are not
@@ -275,10 +275,10 @@ export const agentSessionsNotWorking = async (
       db.identity.findMany({ where, select: starterIdentitySelect }),
     ));
   // The sessions whose answer is a person's: started by that person, or by
-  // their computer. `startedByUserId` here is the person asked about.
+  // their device. `startedByUserId` here is the person asked about.
   const open: { id: string; vaultId: string; startedByUserId: string }[] = [];
-  // Started by a vault's identity that reaches the vault by itself: only
-  // the vault's access record is left to ask.
+  // Started by a machine, which reaches its vault by itself: only the
+  // vault's access record is left to ask.
   const byItself: { id: string; vaultId: string }[] = [];
   const considered = new Set(notOver.map((row) => row.id));
   for (const row of rows) {

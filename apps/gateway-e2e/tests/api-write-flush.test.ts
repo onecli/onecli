@@ -7,7 +7,7 @@ import {
   recordFetch,
   startApiApp,
 } from "../src/api.js";
-import { addAuthKey, addIdentity } from "../src/identity.js";
+import { addAuthKey, signInDevice } from "../src/identity.js";
 import { callOnTunnel, openTunnel } from "../src/mitm.js";
 import { stringFields, throughProxy } from "../src/proxy.js";
 import { scenario, type Cx } from "../src/scenario.js";
@@ -29,11 +29,14 @@ import { startSession } from "../src/session.js";
  *   without it;
  * - a service's permission changed (`PUT /v2/services/{id}/permissions`),
  *   allow to never and back: the next call follows it each time;
- * - an identity paused and turned on again (`PATCH /v2/identities/{id}`),
- *   a vault's identity and a person's computer: the next call of a session
- *   it started, on a connection opened before the pause, is told paused,
- *   and the same token works again when it is turned on. A new connection
- *   would prove nothing here: it asks the database every time.
+ * - a machine paused and turned on again (`PATCH /v2/machines/{id}`): the
+ *   next call of a session it started, on a connection opened before the
+ *   pause, is told paused, and the same token works again when it is
+ *   turned on. A new connection would prove nothing here: it asks the
+ *   database every time;
+ * - a person's device signed out (`DELETE /v2/me/devices/{id}`): the next
+ *   call of a session it started, on a connection opened before, is told
+ *   the session is over.
  *
  * Not here: a person taken off a vault or out of the organization. Those
  * routes are the private API's, which this suite does not mount. What the
@@ -111,23 +114,22 @@ const PAUSED = {
 };
 
 /**
- * An identity paused and turned on again through the API's route, seen by a
+ * A machine paused and turned on again through the API's route, seen by a
  * session it started. The pause is asked of a connection that was open
  * before it, which is answered from the gateway's copy: only the API's
- * flush makes that answer "paused". `scope` is what the flush must name:
- * the identity's vault, or the whole organization for a computer.
+ * flush makes that answer "paused". A machine reaches one vault, and only
+ * that one is flushed.
  */
 const pausedAndTurnedOn = async (
   cx: Cx,
-  identity: string,
+  machine: string,
   { call, outgoing, gw }: Awaited<ReturnType<typeof world>>,
-  scope: Record<string, unknown>,
 ) => {
   const upstream = await cx.upstreamTls();
   upstream.respond({ status: 200, body: "{}" });
-  const authKey = await addAuthKey(cx, identity);
-  const session = await startSession(cx, "by-identity", {
-    startedBy: { identity, authKey: authKey.id },
+  const authKey = await addAuthKey(cx, machine);
+  const session = await startSession(cx, "by-machine", {
+    startedBy: { identity: machine, authKey: authKey.id },
     lists: [{ secret: `${cx.ids.vault}-sec-0` }],
   });
   const open = openTunnel(gw, session.token);
@@ -135,15 +137,17 @@ const pausedAndTurnedOn = async (
   const persons = openTunnel(gw, cx.ids.sessionToken);
   const patch = async (paused: boolean) => {
     const sent = outgoing.length;
-    const res = await call("PATCH", `/v2/identities/${identity}`, { paused });
+    const res = await call("PATCH", `/v2/machines/${machine}`, { paused });
     expect(res.status, await res.clone().text()).toBe(200);
     // The API told the gateway, by its door and by nothing else, and named
-    // the scope this identity reaches.
+    // the vault this machine reaches.
     const told = outgoing.slice(sent);
     expect(told.length, String(paused)).toBeGreaterThan(0);
     for (const flush of told) {
       expect(new URL(flush.url).pathname).toBe("/internal/cache/invalidate");
-      expect(JSON.parse(flush.body), String(paused)).toEqual(scope);
+      expect(JSON.parse(flush.body), String(paused)).toEqual({
+        workspaceIds: [cx.ids.vault],
+      });
     }
   };
   try {
@@ -219,41 +223,69 @@ describe("a write through the API reaches the gateway with no flush by hand", ()
   );
 
   scenario(
-    "a vault's identity paused and turned on again: a connection its session already had open is told at once",
+    "a machine paused and turned on again: a connection its session already had open is told at once",
     async (cx) => {
       const made = await world(cx);
-      // The identity through the API's own route, by the signed-in person.
+      // The machine through the API's own route, by the signed-in person.
       const res = await made.call(
         "POST",
-        `/v2/vaults/${cx.ids.vault}/identities`,
+        `/v2/vaults/${cx.ids.vault}/machines`,
         { name: "ci-runner" },
       );
       expect(res.status, await res.clone().text()).toBe(201);
-      const identity = stringFields(await res.json()).id;
-      if (identity === undefined) throw new Error("the answer has no id");
-      // A vault's identity reaches one vault, and only that one is flushed.
-      await pausedAndTurnedOn(cx, identity, made, {
-        workspaceIds: [cx.ids.vault],
-      });
+      const machine = stringFields(await res.json()).id;
+      if (machine === undefined) throw new Error("the answer has no id");
+      await pausedAndTurnedOn(cx, machine, made);
     },
   );
 
   scenario(
-    "a person's computer paused and turned on again: every vault of the organization is flushed, and an open connection is told at once",
+    "a person's device signed out: the organization is flushed, and a connection its session already had open is told the session is over",
     async (cx) => {
-      const made = await world(cx);
-      // By hand: only the browser approval of a sign-in makes a computer.
-      // It is the signed-in person's own, so they may pause it.
-      const computer = await addIdentity(
-        cx,
-        { person: cx.ids.user },
-        "dana-mbp",
-      );
-      // A computer has no vault of its own: the flush names the
-      // organization, and the gateway flushes each of its vaults.
-      await pausedAndTurnedOn(cx, computer, made, {
-        organizationId: cx.ids.org,
+      const { call, outgoing, gw } = await world(cx);
+      const upstream = await cx.upstreamTls();
+      upstream.respond({ status: 200, body: "{}" });
+      // The signed-in person's own device, so they may sign it out.
+      const device = await signInDevice(cx, cx.ids.user, "dana-mbp");
+      const session = await startSession(cx, "by-device", {
+        startedBy: { identity: device.id, authKey: device.key.id },
+        lists: [{ secret: `${cx.ids.vault}-sec-0` }],
       });
+      const open = openTunnel(gw, session.token);
+      const persons = openTunnel(gw, cx.ids.sessionToken);
+      try {
+        expect((await callOnTunnel(open, upstream.authority)).status).toBe(200);
+
+        const sent = outgoing.length;
+        const res = await call("DELETE", `/v2/me/devices/${device.id}`);
+        expect(res.status, await res.clone().text()).toBe(204);
+        // A device has no vault of its own: the flush names the
+        // organization, and the gateway flushes each of its vaults.
+        const told = outgoing.slice(sent);
+        expect(told.length).toBeGreaterThan(0);
+        for (const flush of told) {
+          expect(new URL(flush.url).pathname).toBe(
+            "/internal/cache/invalidate",
+          );
+          expect(JSON.parse(flush.body)).toEqual({
+            organizationId: cx.ids.org,
+          });
+        }
+
+        // Over, not paused: signing a device out ends its sessions.
+        const after = await callOnTunnel(open, upstream.authority);
+        expect(after.status).toBe(401);
+        expect(JSON.parse(after.body)).toMatchObject({
+          error: "session_over",
+        });
+        // The person's session on the same vault works throughout.
+        expect((await callOnTunnel(persons, upstream.authority)).status).toBe(
+          200,
+        );
+        expect(upstream.requests()).toHaveLength(2);
+      } finally {
+        await Promise.all([open.close(), persons.close()]);
+      }
     },
   );
 });

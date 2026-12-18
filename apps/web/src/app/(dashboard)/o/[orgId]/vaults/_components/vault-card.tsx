@@ -38,7 +38,12 @@ export const VaultCard = ({
   const intent = useVaultIntent();
   return (
     <li className="bg-card focus-within:ring-ring hover:border-border-strong relative flex flex-col rounded-lg border p-4 transition-colors focus-within:ring-2">
-      <VaultTile name={vault.name} logoUrl={vault.logoUrl} size="lg" />
+      <VaultTile
+        name={vault.name}
+        logoUrl={vault.logoUrl}
+        color={vault.color}
+        size="lg"
+      />
       <div className="mt-4 min-w-0">
         <h2 className="truncate text-base font-semibold" title={vault.name}>
           <Link

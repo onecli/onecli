@@ -22,6 +22,8 @@ import {
 export const ALL = "all";
 
 export interface ActivityFiltersValue {
+  /** The Vault filter's pick. Only where the log is over every vault. */
+  vault?: string | null;
   session: string | null;
   result: ActivityResult | null;
   time: TimeSpan;
@@ -30,6 +32,9 @@ export interface ActivityFiltersValue {
 export interface ActivityFiltersProps {
   value: ActivityFiltersValue;
   onChange: (next: Partial<ActivityFiltersValue>) => void;
+  /** The vaults, for the Vault filter. Left out or null: no such filter
+   *  (a log that is one vault's). */
+  vaults?: Named[] | null;
   /** The first sessions, for the Session filter. Null hides it (a session page). */
   sessions: Named[] | null;
   /** How the Time filter names a range of days from a link: "26 Nov". */
@@ -49,6 +54,7 @@ export const withPicked = (list: Named[], picked: string | null): Named[] =>
 export const ActivityFilters = ({
   value,
   onChange,
+  vaults = null,
   sessions,
   rangeLabel = TIME_SPANS.range.label,
 }: ActivityFiltersProps) => (
@@ -57,6 +63,26 @@ export const ActivityFilters = ({
     role="group"
     aria-label="Filters"
   >
+    {vaults ? (
+      <Select
+        value={value.vault ?? ALL}
+        onValueChange={(next) =>
+          onChange({ vault: next === ALL ? null : next })
+        }
+      >
+        <SelectTrigger className="w-40" aria-label="Vault">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value={ALL}>All vaults</SelectItem>
+          {withPicked(vaults, value.vault ?? null).map(({ id, name }) => (
+            <SelectItem key={id} value={id}>
+              {name}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    ) : null}
     {sessions ? (
       <Select
         value={value.session ?? ALL}

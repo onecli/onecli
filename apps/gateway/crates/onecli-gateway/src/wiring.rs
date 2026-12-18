@@ -70,6 +70,7 @@ pub struct Hooks {
     startup_check: Option<StartupCheck>,
     analytics: Option<telemetry::Analytics>,
     default_workspace_fallback: Option<bool>,
+    pinned_dashboard_origin: bool,
     keeps_model_calls: bool,
     build_label: Option<&'static str>,
 }
@@ -285,9 +286,31 @@ impl Hooks {
         self.default_workspace_fallback.unwrap_or(true)
     }
 
-    /// Install the session and role checks. Called once by `run`.
+    /// Answer browser CORS for the dashboard origin alone, as the API does
+    /// on a build that serves many organizations. Without it the gateway
+    /// answers every origin the API trusts: the dashboard, its loopback
+    /// twin, `ONECLI_TRUSTED_ORIGINS` and a split-host API
+    /// (`context::origins`).
+    #[must_use]
+    pub fn with_pinned_dashboard_origin(mut self, pinned: bool) -> Self {
+        self.pinned_dashboard_origin = pinned;
+        self
+    }
+
+    /// The answer `run` installs (see [`Self::with_pinned_dashboard_origin`]).
+    /// Unset, it is `false`: the public build is a self-host. The shared
+    /// code's own default when nothing is installed is the pin, which fails
+    /// closed if `run` is ever bypassed.
+    #[must_use]
+    pub fn pins_dashboard_origin(&self) -> bool {
+        self.pinned_dashboard_origin
+    }
+
+    /// Install the session and role checks, and which browser origins the
+    /// gateway's own routes answer. Called once by `run`.
     pub(crate) fn install_auth(&mut self) {
         context::auth::install_default_workspace_fallback(self.default_workspace_fallback());
+        context::origins::install_pinned_dashboard_origin(self.pins_dashboard_origin());
         if let Some(check) = self.session_check.take() {
             context::auth::install_session_validator(check);
         }
@@ -693,6 +716,14 @@ mod tests {
         assert!(Hooks::default()
             .with_default_workspace_fallback(true)
             .default_workspace_fallback());
+    }
+
+    #[test]
+    fn the_dashboard_origin_pin_is_a_build_choice() {
+        assert!(!Hooks::default().pins_dashboard_origin());
+        assert!(Hooks::default()
+            .with_pinned_dashboard_origin(true)
+            .pins_dashboard_origin());
     }
 
     #[test]

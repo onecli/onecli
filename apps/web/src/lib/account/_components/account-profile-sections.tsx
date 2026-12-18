@@ -3,6 +3,8 @@
 import { Skeleton } from "@onecli/ui/components/skeleton";
 import { ProfileForm } from "@/app/(dashboard)/account/preferences/_components/profile-form";
 import { useMe } from "@/hooks/use-me";
+import { DevicesCard } from "@/lib/account/devices/devices-card";
+import { DEVICES_LINE } from "@/lib/account/devices/device-words";
 import { ScreenError } from "@/lib/screens/screen-error";
 import { ChangePasswordCard } from "./change-password-card";
 import { DeleteAccountCard } from "./delete-account-card";
@@ -14,8 +16,8 @@ export interface AccountProfileSectionsProps {
 }
 
 /**
- * The account's cards, from `GET /v2/me`: your name, how you sign in, and
- * the danger zone.
+ * The account's cards, from `GET /v2/me`: your name, how you sign in, your
+ * devices, and the danger zone.
  */
 export const AccountProfileSections = ({
   showsPassword,
@@ -51,6 +53,9 @@ export const AccountProfileSections = ({
           )}
         </ProfileSection>
       )}
+      <ProfileSection title="Devices" line={DEVICES_LINE}>
+        <DevicesCard />
+      </ProfileSection>
       <ProfileSection title="Danger zone" line="This cannot be undone.">
         {user ? (
           <DeleteAccountCard email={user.email} />

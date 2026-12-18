@@ -3,7 +3,8 @@ import { createV2Router, registerSecuritySchemes, v2Route } from "./route";
 import { mountBuildRoutes } from "./build-routes";
 import type { BuildV2Routes } from "./build-routes";
 import { registerKeyRoutes } from "./keys";
-import { registerIdentityRoutes } from "./identities";
+import { registerMachineRoutes } from "./machines";
+import { registerDeviceRoutes } from "./devices";
 import { registerMeRoutes } from "./me";
 import { registerVaultRoutes } from "./vaults";
 import { registerServiceRoutes } from "./services";
@@ -22,7 +23,6 @@ import { registerOrgLogoRoutes } from "./org-logo";
 import { registerVaultLogoRoutes } from "./vault-logo";
 import { registerAgentSessionRoutes } from "./agent-sessions";
 import { registerAgentSessionSelfRoutes } from "./agent-sessions-me";
-import { registerAccessRequestRoutes } from "./access-requests";
 import { registerAgentSessionRequestRoutes } from "./agent-session-requests";
 
 export const healthBodySchema = z
@@ -64,15 +64,15 @@ export const createV2App = (options?: V2AppOptions) => {
   const app = createV2Router();
   registerSecuritySchemes(app);
   registerKeyRoutes(app);
-  registerIdentityRoutes(app);
+  registerMachineRoutes(app);
   registerMeRoutes(app);
+  registerDeviceRoutes(app);
   registerVaultRoutes(app);
   registerServiceRoutes(app);
   // Before the session routes: `/agent-sessions/me` must never read as
   // `/agent-sessions/{id}`.
   registerAgentSessionSelfRoutes(app);
   registerAgentSessionRoutes(app);
-  registerAccessRequestRoutes(app);
   registerAgentSessionRequestRoutes(app);
   registerAppRoutes(app);
   registerActivityRoutes(app);

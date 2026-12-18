@@ -79,7 +79,11 @@ export const AddServiceChoices = ({
   const startHost = start && "host" in start ? start.host : null;
   const startApp = start && "app" in start ? start.app : null;
   const [kind, setKind] = useState<Kind>(
-    startHost ? "api_key" : start && "llm" in start ? "llm_key" : "app",
+    startHost || (start && "kind" in start && start.kind === "api_key")
+      ? "api_key"
+      : start && "llm" in start
+        ? "llm_key"
+        : "app",
   );
   /** The tile the person has pressed; Connect takes it to its sign-in. */
   const [pressed, setPressed] = useState<App | null>(null);
@@ -105,9 +109,9 @@ export const AddServiceChoices = ({
       <SlidingTabsList
         aria-label="What to add"
         active={kind}
-        // Three tabs across the whole width, each as wide as the others;
-        // the marker runs under the one that is open.
-        className="w-full gap-0 [&_[data-slot=tabs-trigger]]:h-11 [&_[data-slot=tabs-trigger]]:flex-1 [&_[data-slot=tabs-trigger]]:justify-center [&_[data-slot=tabs-trigger]]:text-sm"
+        // Three tabs, each as wide as the others; the marker runs under
+        // the one that is open.
+        className="gap-0 [&_[data-slot=tabs-trigger]]:h-11 [&_[data-slot=tabs-trigger]]:flex-1 [&_[data-slot=tabs-trigger]]:justify-center [&_[data-slot=tabs-trigger]]:text-sm"
       >
         {KINDS.map(({ value, label, icon: Icon }) => (
           <TabsTrigger

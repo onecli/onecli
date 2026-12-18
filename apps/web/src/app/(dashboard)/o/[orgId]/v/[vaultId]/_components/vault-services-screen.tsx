@@ -1,6 +1,8 @@
 "use client";
 
+import { useSearchParams } from "next/navigation";
 import { VaultGate } from "./vault-gate";
+import { serviceKindFrom } from "./service-kind-words";
 import { VaultServicesSkeleton } from "./vault-services-skeleton";
 import { VaultServicesBody } from "./vault-services-body";
 
@@ -19,8 +21,14 @@ export interface VaultServicesScreenProps {
 export const VaultServicesScreen = ({
   orgId,
   vaultId,
-}: VaultServicesScreenProps) => (
-  <VaultGate vaultId={vaultId} skeleton={<VaultServicesSkeleton />}>
-    {(vault) => <VaultServicesBody orgId={orgId} vault={vault} />}
-  </VaultGate>
-);
+}: VaultServicesScreenProps) => {
+  const kind = serviceKindFrom(useSearchParams().get("kind"));
+  return (
+    <VaultGate
+      vaultId={vaultId}
+      skeleton={<VaultServicesSkeleton kind={kind} />}
+    >
+      {(vault) => <VaultServicesBody orgId={orgId} vault={vault} />}
+    </VaultGate>
+  );
+};

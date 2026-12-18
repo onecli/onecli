@@ -9,6 +9,7 @@ import {
   AUDIT_SOURCE,
   AUDIT_STATUS,
   recordAuditEvent,
+  viaKeyOf,
   type AuditAction,
 } from "../services/audit-service";
 
@@ -157,7 +158,7 @@ export const failureAudit: MiddlewareHandler<ApiEnv> = async (c, next) => {
       method: c.req.method,
       route,
       params: pathParams(route, c.req.path),
-      ...(caller.keyId ? { viaKeyId: caller.keyId } : {}),
+      ...(caller.keyId || caller.device ? viaKeyOf(caller) : {}),
     },
   });
 };

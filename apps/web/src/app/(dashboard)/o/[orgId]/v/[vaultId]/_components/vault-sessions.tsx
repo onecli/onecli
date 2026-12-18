@@ -5,10 +5,13 @@ import { useSearchParams } from "next/navigation";
 import { Plus } from "lucide-react";
 import { Button } from "@onecli/ui/components/button";
 import { PageHeader } from "@dashboard/page-header";
+import { useOpenFromLink } from "@/hooks/use-open-from-link";
 import type { Vault } from "@/lib/api/v2-vaults";
 import { vaultPath } from "@/lib/navigation";
 import { NewSessionDialog } from "@/lib/screens/sessions/new-session-dialog";
 import { SessionList } from "@/lib/screens/sessions/session-list";
+import { SessionPanel } from "@/lib/screens/sessions/session-panel";
+import { useSessionPanel } from "@/lib/screens/sessions/session-panel-place";
 import { sessionPlaceFrom } from "@/lib/screens/sessions/session-words";
 
 export const VaultSessions = ({
@@ -19,10 +22,15 @@ export const VaultSessions = ({
   vault: Vault;
 }) => {
   const params = useSearchParams();
+  // A session opens in its panel over the list: the tab, the search and
+  // the page stay.
+  const panel = useSessionPanel();
   // One dialog for the page, whichever button opened it: the toolbar's
   // button goes when the list turns out empty, and the empty block's goes
   // when a session starts. The dialog must outlive both.
   const [open, setOpen] = useState(false);
+  // Get started's link opens it too (`?new=1`).
+  useOpenFromLink(() => setOpen(true));
   // The button on the page now. The list draws it again when its rows
   // change (a session has just started), so the one that opened the
   // dialog may be gone when it closes: the keyboard goes to this one.
@@ -49,14 +57,16 @@ export const VaultSessions = ({
         place={sessionPlaceFrom(params)}
         hrefOf={(place) =>
           vaultPath(orgId, vault.id, "sessions", {
-            status: place.state === "ended" ? "ended" : null,
+            status: place.state === "live" ? "live" : null,
             q: place.q,
             cursor: place.cursor,
           })
         }
         start={newSession()}
         toolbarEnd={newSession()}
+        panelHref={(session) => panel.hrefOf(session.id)}
       />
+      <SessionPanel orgId={orgId} vaultId={vault.id} />
       <NewSessionDialog
         orgId={orgId}
         vault={{ id: vault.id, name: vault.name }}

@@ -1,4 +1,5 @@
 import type { NewSessionStarter } from "@onecli/api/services/agent-session-service";
+import { nextVaultColor } from "@onecli/api/lib/vault-colors";
 import type { PrismaClient } from "@prisma/client";
 
 import { apiModule } from "./api.js";
@@ -233,20 +234,21 @@ export interface StartedSession {
  * scenario's vault, started by the scenario's starter, listing nothing,
  * with no end. Another starter must be added first: a person
  * (`addPerson`), with the role the scene is about, or an identity and its
- * auth key (`addIdentity`, `addAuthKey`).
+ * key (`addMachine` and `addAuthKey`, or `signInDevice`).
  */
 export const startSession = async (
   cx: Cx,
   tag: string,
   options: Partial<Pick<SessionSpec, "vault" | "expiresAt" | "lists">> & {
     /** Another person than the scenario's starter, made by `addPerson`,
-     * or an identity with the auth key it starts the session with. */
+     * or an identity with the key it starts the session with: a
+     * machine's auth key, or a device key. */
     startedBy?: string | { identity: string; authKey: string };
   } = {},
 ): Promise<StartedSession> => {
   const vault = options.vault ?? cx.ids.vault;
   const startedBy = options.startedBy ?? cx.ids.starter;
-  // An identity's session names no person: the gateway reads a computer's
+  // An identity's session names no person: the gateway reads a device's
   // person from the identity.
   const starter: NewSessionStarter =
     typeof startedBy === "string"
@@ -335,19 +337,25 @@ export const sessionOnNewVault = async (
 };
 
 /**
- * A vault with its access profile and the link to it, as the API makes
- * every vault. A session resolves only on a vault that has one.
+ * A vault with its access profile and the link to it, and its tile's
+ * colour picked as the API picks it, as the API makes every vault. A
+ * session resolves only on a vault that has a profile.
  */
 export const seedVault = async (
   prisma: PrismaClient,
   organizationId: string,
   made: { vault: string; profile: string },
 ): Promise<void> => {
+  const used = await prisma.workspace.findMany({
+    where: { organizationId },
+    select: { color: true },
+  });
   await prisma.workspace.create({
     data: {
       id: made.vault,
       name: made.vault,
       organizationId,
+      color: nextVaultColor(used.map((row) => row.color)),
       accessProfile: {
         create: {
           organization: { connect: { id: organizationId } },

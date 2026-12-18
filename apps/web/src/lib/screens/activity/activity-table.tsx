@@ -1,7 +1,6 @@
 "use client";
 
 import { useRef, useState } from "react";
-import Link from "next/link";
 import {
   Table,
   TableBody,
@@ -9,16 +8,16 @@ import {
   TableRow,
 } from "@onecli/ui/components/table";
 import { appById, useApps } from "@/hooks/use-apps";
+import type { Named } from "@/lib/api/v2-usage";
 import type { ActivityRow } from "@/lib/api/v2-activity";
-import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
-import { sessionPath } from "@/lib/navigation";
 import { ActivityDetailDialog } from "./activity-detail-dialog";
+import { ActivitySessionLink } from "./activity-session-link";
 import { ActivityTableHeader } from "./activity-table-header";
 import { ActivityTableSkeleton } from "./activity-table-skeleton";
 import {
-  sessionWords,
   bareHost,
   providerWords,
+  RESULT_WORDS,
   requestWords,
   steppedIn,
 } from "./activity-words";
@@ -36,6 +35,20 @@ export interface ActivityTableProps {
   stale?: boolean;
   /** False on an agent's own tab, where every row is that agent's. */
   showSession?: boolean;
+  /** A narrow place: no Provider and no Latency column. */
+  compact?: boolean;
+  /** Given where the rows are of several vaults: each row names its own,
+   *  under its session. */
+  vaults?: Named[];
+  /** True where the log is over every vault (Usage's Activity), even
+   *  when its Vault filter keeps it to one: a request's details name its
+   *  vault. */
+  showVault?: boolean;
+  /** Given where the page opens a session's panel over itself: a
+   *  session's name moves the address in place, to this. */
+  sessionHref?: (sessionId: string) => string;
+  /** How many rows the loading picture draws: as many as the page lists. */
+  loadingRows?: number;
 }
 
 /** The button in each row that opens its details. */
@@ -62,6 +75,11 @@ export const ActivityTable = ({
   rows,
   stale = false,
   showSession = true,
+  compact = false,
+  vaults,
+  showVault = false,
+  sessionHref,
+  loadingRows,
 }: ActivityTableProps) => {
   const apps = useApps();
   // The request whose details are shown. It stays when they close, so the
@@ -87,7 +105,11 @@ export const ActivityTable = ({
   if (rows === undefined)
     return (
       <div aria-busy="true">
-        <ActivityTableSkeleton showSession={showSession} />
+        <ActivityTableSkeleton
+          showSession={showSession}
+          compact={compact}
+          rows={loadingRows}
+        />
         <span className="sr-only">Loading requests</span>
       </div>
     );
@@ -98,7 +120,7 @@ export const ActivityTable = ({
       aria-busy={stale}
     >
       <Table>
-        <ActivityTableHeader showSession={showSession} />
+        <ActivityTableHeader showSession={showSession} compact={compact} />
         <TableBody>
           {rows.map((row) => {
             const host = bareHost(row.host);
@@ -119,22 +141,17 @@ export const ActivityTable = ({
                 </TableCell>
                 {showSession ? (
                   <TableCell className="max-w-36 truncate text-sm">
-                    {row.sessionName === null ? (
-                      <span
-                        className="text-muted-foreground font-mono text-xs"
-                        title={sessionWords(row)}
-                      >
-                        {sessionWords(row)}
+                    <ActivitySessionLink
+                      orgId={orgId}
+                      row={row}
+                      sessionHref={sessionHref}
+                    />
+                    {vaults ? (
+                      <span className="text-muted-foreground block truncate text-xs">
+                        {vaults.find(({ id }) => id === row.vaultId)?.name ??
+                          ""}
                       </span>
-                    ) : (
-                      <Link
-                        href={sessionPath(orgId, row.vaultId, row.sessionId)}
-                        className={TEXT_LINK_CLASS}
-                        title={row.sessionName}
-                      >
-                        {row.sessionName}
-                      </Link>
-                    )}
+                    ) : null}
                   </TableCell>
                 ) : null}
                 <TableCell>
@@ -165,27 +182,37 @@ export const ActivityTable = ({
                     </span>
                   </button>
                 </TableCell>
-                <TableCell className="max-w-40">
-                  <ProviderName
-                    provider={providerWords(
-                      row,
-                      appById(apps.data, row.provider),
-                    )}
-                  />
+                {compact ? null : (
+                  <TableCell className="max-w-40">
+                    <ProviderName
+                      provider={providerWords(
+                        row,
+                        appById(apps.data, row.provider),
+                      )}
+                    />
+                  </TableCell>
+                )}
+                <TableCell>
+                  <StatusCode status={row.status} />
                 </TableCell>
                 <TableCell className="whitespace-nowrap">
-                  <span className="flex items-center gap-1.5">
-                    <StatusCode status={row.status} />
-                    {steppedIn(row.result) ? (
-                      <OutcomeBadge result={row.result} />
-                    ) : null}
-                  </span>
+                  {steppedIn(row.result) ? (
+                    <OutcomeBadge result={row.result} />
+                  ) : row.result === "allowed" ? (
+                    // Let through: said quietly, so the column never reads
+                    // as empty and the gateway's own steps stand out.
+                    <span className="text-muted-foreground text-sm">
+                      {RESULT_WORDS.allowed}
+                    </span>
+                  ) : null}
                 </TableCell>
-                <TableCell className="text-right">
-                  <span className="text-muted-foreground font-mono text-xs tabular-nums">
-                    {row.latencyMs}ms
-                  </span>
-                </TableCell>
+                {compact ? null : (
+                  <TableCell className="text-right">
+                    <span className="text-muted-foreground font-mono text-xs tabular-nums">
+                      {row.latencyMs}ms
+                    </span>
+                  </TableCell>
+                )}
               </TableRow>
             );
           })}
@@ -199,7 +226,9 @@ export const ActivityTable = ({
           setDetails((shown) => (shown ? { ...shown, open } : null))
         }
         onCloseAutoFocus={returnFocus}
+        showVault={showVault}
         showSession={showSession}
+        sessionHref={sessionHref}
       />
     </div>
   );

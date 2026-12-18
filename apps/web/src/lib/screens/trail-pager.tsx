@@ -11,7 +11,7 @@ import {
 } from "./page-trail";
 
 export interface TrailPagerProps {
-  /** What the list holds, for the labels: "identities". */
+  /** What the list holds, for the labels: "machines". */
   noun: string;
   /** Names the list: another list (another vault) starts at its first
    *  page again. */

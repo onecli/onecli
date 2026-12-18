@@ -1,4 +1,3 @@
-import { noRequestsClosedYet } from "../services/access-request-expiry";
 import { Hono, type Context } from "hono";
 import { setCookie, getCookie, deleteCookie } from "hono/cookie";
 import { z } from "zod";
@@ -1099,7 +1098,6 @@ export const appRoutes = () => {
     }
 
     const workspaceId = requireWorkspaceId(auth);
-    const closed = noRequestsClosedYet();
     await withAudit(
       () =>
         upsertAppConfig(
@@ -1107,7 +1105,6 @@ export const appRoutes = () => {
           provider,
           values,
           appDef.configurable!.fields,
-          closed,
         ),
       () => ({
         workspaceId,
@@ -1116,7 +1113,7 @@ export const appRoutes = () => {
         action: AUDIT_ACTIONS.UPDATE,
         resource: AUDIT_RESOURCES.APP_CONFIG,
         source: AUDIT_SOURCE.API,
-        metadata: { provider, closedRequests: closed.count },
+        metadata: { provider },
       }),
     );
 
@@ -1128,9 +1125,8 @@ export const appRoutes = () => {
     const auth = c.get("auth");
     const provider = c.req.param("provider")!;
     const workspaceId = requireWorkspaceId(auth);
-    const closed = noRequestsClosedYet();
     await withAudit(
-      () => deleteAppConfig({ workspaceId }, provider, closed),
+      () => deleteAppConfig({ workspaceId }, provider),
       () => ({
         workspaceId,
         userId: auth.userId,
@@ -1138,7 +1134,7 @@ export const appRoutes = () => {
         action: AUDIT_ACTIONS.DELETE,
         resource: AUDIT_RESOURCES.APP_CONFIG,
         source: AUDIT_SOURCE.API,
-        metadata: { provider, closedRequests: closed.count },
+        metadata: { provider },
       }),
     );
     return c.body(null, 204);
@@ -1157,15 +1153,9 @@ export const appRoutes = () => {
       );
     }
     const workspaceId = requireWorkspaceId(auth);
-    const closed = noRequestsClosedYet();
     await withAudit(
       () =>
-        toggleAppConfigEnabled(
-          { workspaceId },
-          provider,
-          parsed.data.enabled,
-          closed,
-        ),
+        toggleAppConfigEnabled({ workspaceId }, provider, parsed.data.enabled),
       () => ({
         workspaceId,
         userId: auth.userId,
@@ -1176,7 +1166,6 @@ export const appRoutes = () => {
         metadata: {
           provider,
           enabled: parsed.data.enabled,
-          closedRequests: closed.count,
         },
       }),
     );

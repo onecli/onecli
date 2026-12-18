@@ -86,6 +86,21 @@ curl -fsSL https://onecli.sh/install | sh
 git pull && pnpm install && pnpm run setup --upgrade
 ```
 
+### From a release before 3.2
+
+OneCLI 3.2 needs every vault moved to the 3.0 model, and its database
+upgrade refuses one that was not, changing nothing. The one-liner checks
+first. When the database is from 1.x, 2.x, or a 3.0 or 3.1 install whose
+vault move never ran, it runs OneCLI 3.1.0 and its vault move, then goes on
+to the version you asked for. When the move refuses an organization, it
+prints why and stops with the database at 3.1.0, which still runs
+(`ONECLI_VERSION=3.1.0`). The same run gives the gateway its certificate
+files, which the pre-2.0 image wrote as another user.
+
+The checkout's `pnpm run setup --upgrade` does not take this step yet. Run
+such an install at 3.1.0 first, then the move, from `docker/`:
+`docker compose exec api node apps/api-server/dist/vault-move.mjs --apply`.
+
 ### The database password
 
 The bundled PostgreSQL is reachable only on the compose network: no host
@@ -289,14 +304,14 @@ shapes a URL.
 
 ### Scenarios
 
-| Scenario                                              | What to set                                                                                                                                |
-| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| Laptop / trying it out                                | Nothing                                                                                                                                    |
-| Isolated VM reached via a tunnel (`ssh -L`, SSM, IAP) | Nothing — localhost is the correct advertised address; forward ports 10254, 10255 and 10256                                                |
-| Permanent machine on a LAN                            | `ONECLI_EXTERNAL_URL=http://192.168.1.20:10254` and `ONECLI_BIND_HOST=0.0.0.0` (or run the wizard, which asks both questions)              |
-| Public domain behind a TLS proxy                      | `ONECLI_EXTERNAL_URL=https://onecli.example.com` — bind stays local, the proxy connects from the same host                                 |
-| Split hosts (app + api domains)                       | `ONECLI_EXTERNAL_URL=https://app.example.com` plus the `API_URL=https://api.example.com` override                                          |
-| Reachable at two addresses (IP + DNS name)            | Add the second one to `ONECLI_TRUSTED_ORIGINS` (comma-separated) — it is what lets a browser on that address both sign in and call the API |
+| Scenario                                              | What to set                                                                                                                                           |
+| ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Laptop / trying it out                                | Nothing                                                                                                                                               |
+| Isolated VM reached via a tunnel (`ssh -L`, SSM, IAP) | Nothing — localhost is the correct advertised address; forward ports 10254, 10255 and 10256                                                           |
+| Permanent machine on a LAN                            | `ONECLI_EXTERNAL_URL=http://192.168.1.20:10254` and `ONECLI_BIND_HOST=0.0.0.0` (or run the wizard, which asks both questions)                         |
+| Public domain behind a TLS proxy                      | `ONECLI_EXTERNAL_URL=https://onecli.example.com` — bind stays local, the proxy connects from the same host                                            |
+| Split hosts (app + api domains)                       | `ONECLI_EXTERNAL_URL=https://app.example.com` plus the `API_URL=https://api.example.com` override                                                     |
+| Reachable at two addresses (IP + DNS name)            | Add the second one to `ONECLI_TRUSTED_ORIGINS` (comma-separated) — it is what lets a browser on that address sign in and call the API and the gateway |
 
 Legacy names keep working forever: `APP_URL` is a read-alias of the canonical
 URL (it never derives the api/gateway origins — set those explicitly with

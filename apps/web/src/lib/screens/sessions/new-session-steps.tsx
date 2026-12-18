@@ -200,7 +200,7 @@ export const NewSessionSteps = ({
         <DialogHeader>
           <DialogTitle>Copy the token now</DialogTitle>
           <DialogDescription>
-            The session is live. This is the only time its token is shown.
+            The session is active. This is the only time its token is shown.
           </DialogDescription>
         </DialogHeader>
         <StartedSession token={token} onDone={onDone} />

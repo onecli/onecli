@@ -4,7 +4,8 @@ import {
   isOnboardingPath,
   onboardingPath,
   isScreensPath,
-  identityPath,
+  accessPath,
+  machinePath,
   servicePath,
   sessionPath,
   ORG_PATH_RE,
@@ -180,14 +181,18 @@ describe("the screens' paths", () => {
     expect(vaultPath("o1", "v1")).toBe("/o/o1/v/v1");
     expect(vaultPath("o1", "v1", "services")).toBe("/o/o1/v/v1/services");
     expect(vaultPath("o1", "v1", "sessions")).toBe("/o/o1/v/v1/sessions");
-    expect(vaultPath("o1", "v1", "identities")).toBe("/o/o1/v/v1/identities");
+    expect(vaultPath("o1", "v1", "access")).toBe("/o/o1/v/v1/access");
+    expect(accessPath("o1", "v1")).toBe("/o/o1/v/v1/access");
+    expect(accessPath("o1", "v1", "machines")).toBe(
+      "/o/o1/v/v1/access?tab=machines",
+    );
     expect(vaultPath("o1", "v1", "activity")).toBe("/o/o1/v/v1/activity");
     expect(servicePath("o1", "v1", "svc-1")).toBe("/o/o1/v/v1/services/svc-1");
     expect(sessionPath("o1", "v1", "sess-1")).toBe(
-      "/o/o1/v/v1/sessions/sess-1",
+      "/o/o1/v/v1/sessions?open=sess-1",
     );
-    expect(identityPath("o1", "v1", "idn-1")).toBe(
-      "/o/o1/v/v1/identities/idn-1",
+    expect(machinePath("o1", "v1", "mch-1")).toBe(
+      "/o/o1/v/v1/access/machines/mch-1",
     );
     expect(shortVaultPath("v1")).toBe("/v/v1");
   });
@@ -199,10 +204,10 @@ describe("the screens' paths", () => {
       "/o/o1/v/v1/services/..%2F..%2Fauth%2Flogin",
     );
     expect(sessionPath("o1", "v/1", "a/b")).toBe(
-      "/o/o1/v/v%2F1/sessions/a%2Fb",
+      "/o/o1/v/v%2F1/sessions?open=a%2Fb",
     );
-    expect(identityPath("o1", "v/1", "a/b")).toBe(
-      "/o/o1/v/v%2F1/identities/a%2Fb",
+    expect(machinePath("o1", "v/1", "a/b")).toBe(
+      "/o/o1/v/v%2F1/access/machines/a%2Fb",
     );
     expect(shortVaultPath("../auth/login")).toBe("/v/..%2Fauth%2Flogin");
   });
@@ -288,7 +293,7 @@ describe("the screens' paths", () => {
     expect(screensVaultPage("/o/o1/v/v1/services")).toBe("services");
     expect(screensVaultPage("/o/o1/v/v1/services/svc-1")).toBe("services");
     expect(screensVaultPage("/o/o1/v/v1/sessions/sess-1")).toBe("sessions");
-    expect(screensVaultPage("/o/o1/v/v1/identities/idn-1")).toBe("identities");
+    expect(screensVaultPage("/o/o1/v/v1/access/machines/mch-1")).toBe("access");
     expect(screensVaultPage("/o/o1/v/v1/activity")).toBe("activity");
     expect(screensVaultPage("/o/o1/vaults")).toBeNull();
     expect(screensVaultPage("/o/o1/usage")).toBeNull();

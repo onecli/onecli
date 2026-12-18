@@ -5,14 +5,14 @@ import { endSessionsOfAuthKeyInTx } from "./agent-session-end";
 import type { EndedSessions } from "./agent-session-end";
 import { isNameTaken } from "../lib/key-rules";
 import { ServiceError, nameTakenError } from "./errors";
-import type { IdentityPrincipal } from "./identity-auth";
 import type { PageSlice } from "./vault-service";
 
 /**
- * An identity's auth keys (`oc_auth_...`): made, listed and revoked. Every
- * query names the organization and the identity in its own `where`. The
- * caller has already checked the person may read or change the identity
- * (`identity-service.ts`): nothing here decides who may.
+ * A machine identity's auth keys (`oc_auth_...`): made, listed and revoked.
+ * Every query names the organization and the machine in its own `where`.
+ * The caller has already checked the person may read or change the machine
+ * (`identity-service.ts`): nothing here decides who may. A device's key
+ * shares the table and is made and revoked by `device-service.ts` only.
  *
  * The token is in the answer of the create only: the row holds its hash.
  * A key always ends. Its end, and its revoke, never end or shorten an
@@ -22,13 +22,16 @@ import type { PageSlice } from "./vault-service";
 /** An auth key's name: 1 to this many characters. */
 export const MAX_AUTH_KEY_NAME_LENGTH = 64;
 
-/** An identity, as the auth key writes name it. */
-export interface IdentityRef {
+/** A machine, as the auth key reads and writes name it. */
+export interface MachineRef {
   id: string;
   organizationId: string;
 }
 
-/** An auth key that still checks out at `now`: not revoked, not run out. */
+/**
+ * A key of either family that still checks out at `now`: not revoked, not
+ * run out.
+ */
 export const liveAuthKeyWhere = (now: Date) =>
   ({
     revokedAt: null,
@@ -49,13 +52,13 @@ export type AuthKeyView = Prisma.IdentityAuthKeyGetPayload<{
 }>;
 
 const AUTH_KEY_NAME_TAKEN =
-  "This identity already has an auth key with this name.";
+  "This machine identity already has an auth key with this name.";
 
 const authKeyNotFound = () =>
   new ServiceError("NOT_FOUND", "Auth key not found.");
 
 export interface CreateAuthKeyInput {
-  identity: IdentityRef;
+  machine: MachineRef;
   name: string;
   /** An auth key always ends. */
   expiresAt: Date;
@@ -66,22 +69,22 @@ export interface CreateAuthKeyInput {
 }
 
 /**
- * Makes an auth key for a live identity and returns it with its token. The
- * identity's row is held until the transaction ends, so it cannot be
- * deleted under the key being made. `NOT_FOUND` when the identity is
- * deleted or is not in this organization. A live key of the same name on
- * the identity is a 409.
+ * Makes an auth key for a live machine and returns it with its token. The
+ * machine's row is held until the transaction ends, so it cannot be
+ * deleted under the key being made. `NOT_FOUND` when the machine is
+ * deleted, is a device, or is not in this organization. A live key of the
+ * same name on the machine is a 409.
  */
 export const createAuthKeyInTx = async (
   tx: Prisma.TransactionClient,
   input: CreateAuthKeyInput,
 ): Promise<{ key: AuthKeyView; token: string }> => {
-  const { id: identityId, organizationId } = input.identity;
+  const { id: identityId, organizationId } = input.machine;
   const held = await tx.$queryRaw<
     { id: string }[]
-  >`SELECT id FROM identities WHERE id = ${identityId} AND organization_id = ${organizationId} AND deleted_at IS NULL FOR SHARE`;
+  >`SELECT id FROM identities WHERE id = ${identityId} AND organization_id = ${organizationId} AND vault_id IS NOT NULL AND deleted_at IS NULL FOR SHARE`;
   if (held.length === 0) {
-    throw new ServiceError("NOT_FOUND", "Identity not found.");
+    throw new ServiceError("NOT_FOUND", "Machine identity not found.");
   }
   const made = makeCredential("authKey");
   try {
@@ -106,11 +109,11 @@ export const createAuthKeyInTx = async (
 };
 
 /**
- * An identity's auth keys, newest first: the live ones and the ones that
+ * A machine's auth keys, newest first: the live ones and the ones that
  * ran out, never a revoked one.
  */
 export const listAuthKeys = async (
-  identity: IdentityRef,
+  machine: MachineRef,
   page: PageSlice<Prisma.IdentityAuthKeyWhereInput>,
 ): Promise<AuthKeyView[]> =>
   db.identityAuthKey.findMany({
@@ -118,8 +121,8 @@ export const listAuthKeys = async (
       AND: [
         page.where,
         {
-          identityId: identity.id,
-          organizationId: identity.organizationId,
+          identityId: machine.id,
+          organizationId: machine.organizationId,
           revokedAt: null,
         },
       ],
@@ -133,14 +136,14 @@ export const listAuthKeys = async (
 type RevokedAuthKey = AuthKeyView & EndedSessions;
 
 /**
- * Revokes one auth key of an identity. `NOT_FOUND` when it is not this
- * identity's or was revoked already. The sessions it started keep running,
+ * Revokes one auth key of a machine. `NOT_FOUND` when it is not this
+ * machine's or was revoked already. The sessions it started keep running,
  * unless `endSessions` is set: then they end in this transaction, each
  * with its own audit row.
  */
 export const revokeAuthKeyInTx = async (
   tx: Prisma.TransactionClient,
-  identity: IdentityRef,
+  machine: MachineRef,
   keyId: string,
   options: { endSessions: boolean },
   now: Date,
@@ -148,8 +151,8 @@ export const revokeAuthKeyInTx = async (
   const [key] = await tx.identityAuthKey.updateManyAndReturn({
     where: {
       id: keyId,
-      identityId: identity.id,
-      organizationId: identity.organizationId,
+      identityId: machine.id,
+      organizationId: machine.organizationId,
       revokedAt: null,
     },
     data: { revokedAt: now },
@@ -161,8 +164,8 @@ export const revokeAuthKeyInTx = async (
         tx,
         {
           id: key.id,
-          identityId: identity.id,
-          organizationId: identity.organizationId,
+          identityId: machine.id,
+          organizationId: machine.organizationId,
         },
         now,
       )
@@ -171,8 +174,9 @@ export const revokeAuthKeyInTx = async (
 };
 
 /**
- * Revokes every auth key of these identities of one organization that is
- * not revoked. No session ends here. Answers how many were revoked.
+ * Revokes every key of these identities of one organization that is not
+ * revoked, of either family. No session ends here. Answers how many were
+ * revoked.
  */
 export const revokeAuthKeysOfIdentitiesInTx = async (
   tx: Prisma.TransactionClient,
@@ -232,7 +236,7 @@ const liveAuthKeyCountsByKey = async (
       organizationId,
       createdByKeyId: { in: [...keyIds] },
       ...liveAuthKeyWhere(now),
-      identity: { organizationId, deletedAt: null },
+      identity: { organizationId, deletedAt: null, vaultId: { not: null } },
     },
     _count: { _all: true },
   });
@@ -271,31 +275,3 @@ export const withAuthKeyCount = async <K extends { id: string }>(
     (await liveAuthKeyCountsByKey(organizationId, [key.id], now)).get(key.id) ??
     0,
 });
-
-/**
- * The calling auth key revokes itself: only one that `onecli login` made,
- * which is a computer's. `CONFLICT` for a vault's identity's key, which
- * may be in use somewhere else. Its sessions keep running.
- */
-export const revokeOwnAuthKeyInTx = async (
-  tx: Prisma.TransactionClient,
-  principal: Pick<
-    IdentityPrincipal,
-    "kind" | "identityId" | "authKeyId" | "organizationId"
-  >,
-  now: Date,
-): Promise<RevokedAuthKey> => {
-  if (principal.kind !== "computer") {
-    throw new ServiceError(
-      "CONFLICT",
-      "This auth key was not made by onecli login.",
-    );
-  }
-  return revokeAuthKeyInTx(
-    tx,
-    { id: principal.identityId, organizationId: principal.organizationId },
-    principal.authKeyId,
-    { endSessions: false },
-    now,
-  );
-};

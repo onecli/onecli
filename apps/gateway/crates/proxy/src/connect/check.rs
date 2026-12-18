@@ -468,10 +468,7 @@ async fn check_with(
             if let Some(service) = unlisted {
                 return Ok(CheckAnswer {
                     decision: CheckDecision::NoService,
-                    reason: format!(
-                        "The vault has a service for this host, but this agent session does not include it. Run `{}` to ask for it. The request would be sent with no credential.",
-                        crate::response::request_command(&service.id)
-                    ),
+                    reason: "The vault has a service for this host, but this agent session does not include it. A person can add it on the session's page. The request would be sent with no credential.".to_string(),
                     service: Some(service),
                     rule,
                     code: Some(crate::response::ERROR_NOT_IN_SESSION.to_string()),
@@ -1303,7 +1300,8 @@ mod tests {
         assert!(
             answer
                 .reason
-                .contains(&format!("onecli request {unlisted}")),
+                .contains("A person can add it on the session's page")
+                && !answer.reason.contains("onecli"),
             "{}",
             answer.reason
         );

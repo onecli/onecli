@@ -1,4 +1,3 @@
-import { noRequestsClosedYet } from "../services/access-request-expiry";
 import { Hono, type Context } from "hono";
 import { db } from "@onecli/db";
 import type { ApiEnv } from "../types";
@@ -61,9 +60,8 @@ export const disconnectOwnedConnection = async (
   const scope = isOrg
     ? { organizationId: auth.organizationId }
     : { workspaceId: requireWorkspaceId(auth) };
-  const closed = noRequestsClosedYet();
   await withAudit(
-    () => deleteConnection(scope, connectionId, undefined, closed),
+    () => deleteConnection(scope, connectionId),
     () => ({
       ...(isOrg
         ? { organizationId: auth.organizationId }
@@ -77,9 +75,8 @@ export const disconnectOwnedConnection = async (
         ? {
             connectionId,
             scope: "organization",
-            closedRequests: closed.count,
           }
-        : { connectionId, closedRequests: closed.count },
+        : { connectionId },
     }),
   );
 

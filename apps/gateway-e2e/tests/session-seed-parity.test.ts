@@ -1,5 +1,7 @@
 import { describe, expect } from "vitest";
 
+import { nextVaultColor } from "@onecli/api/lib/vault-colors";
+
 import { useApiServices } from "../src/api.js";
 import { scenario, type Cx } from "../src/scenario.js";
 import { startSession } from "../src/session.js";
@@ -16,7 +18,9 @@ import { startSession } from "../src/session.js";
  *
  * Left out, each for a reason: the ids, names and the session's token
  * (each writer makes its own), and the times. The session's list is not
- * here: the suite writes it through the API's own service.
+ * here: the suite writes it through the API's own service. A vault's
+ * colour is held apart: both writers pick it from the organization's
+ * vaults made before, so the second vault never shares the first's.
  *
  * No gateway runs here: this is about rows.
  */
@@ -36,10 +40,12 @@ const vaultShape = async (cx: Cx, vaultId: string) => {
   });
   const link = vault.accessProfile;
   return {
+    color: vault.color,
     vault: without(vault, [
       "id",
       "name",
       "slug",
+      "color",
       "createdAt",
       "updatedAt",
       "accessProfile",
@@ -67,9 +73,16 @@ describe("the suite's session and vault rows are the API's", () => {
     );
 
     const api = await vaultShape(cx, made.id);
+    const seeded = await vaultShape(cx, cx.ids.vault);
     // The control: the API's vault has its profile.
     expect(api.link).not.toBeNull();
-    expect(await vaultShape(cx, cx.ids.vault)).toEqual(api);
+    expect({ vault: seeded.vault, link: seeded.link }).toEqual({
+      vault: api.vault,
+      link: api.link,
+    });
+    // The seeded vault is the organization's first, the API's its second.
+    expect(seeded.color).toBe(nextVaultColor([]));
+    expect(api.color).toBe(nextVaultColor([seeded.color]));
   });
 
   scenario("an agent session", async (cx) => {

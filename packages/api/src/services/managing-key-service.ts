@@ -16,7 +16,7 @@ import { ServiceError } from "./errors";
 import { roleOf } from "../providers/access-check";
 import { visibleWorkspacesWhere } from "./authorization-service";
 
-export type KeyCreatedVia = "dashboard" | "api" | "cli_login" | "migrated";
+export type KeyCreatedVia = "dashboard" | "api" | "migrated";
 
 /** How the row of an old plain key, kept hashed, is marked. */
 export const MOVED_KEY_CREATED_VIA = "migrated" satisfies KeyCreatedVia;
@@ -27,7 +27,6 @@ export const managingKeySelect = {
   name: true,
   permissions: true,
   createdVia: true,
-  agentKind: true,
   createdAt: true,
   expiresAt: true,
   lastUsedAt: true,
@@ -72,8 +71,6 @@ export interface CreateManagingKeyInput {
   /** null: no expiry. */
   expiresAt: Date | null;
   createdVia: KeyCreatedVia;
-  /** For a `cli_login` key: which agent signed in. Unset: unknown. */
-  agentKind?: string | null;
 }
 
 /**
@@ -99,7 +96,6 @@ export const createManagingKey = async (
         name: input.name,
         permissions: [...new Set(input.permissions)],
         createdVia: input.createdVia,
-        agentKind: input.agentKind ?? null,
         expiresAt: input.expiresAt,
       },
       select: managingKeySelect,
@@ -166,9 +162,6 @@ export type RevokedManagingKey = ManagingKeyView & {
 
 /**
  * Turns one of the caller's keys off for good. 404 when it is not theirs.
- * The credentials its person's own computer holds through it stop with it
- * (they are refused from then on anyway), so the computer's name is free
- * at once for the key that replaces it.
  *
  * `revokeAuthKeys`: the auth keys this key made are revoked in the same
  * transaction. Their sessions keep running, as after any auth key's revoke.
@@ -199,28 +192,6 @@ export const revokeManagingKey = async (
     endedSessionCount,
     revokedAuthKeyCount,
   };
-};
-
-/**
- * Turns off the key a call is made with, when `onecli login` made it: the
- * terminal it was handed to ends it when a new sign-in replaces it, so one
- * computer holds one login key. `CONFLICT` for any other key, which may be
- * in use somewhere else: those are revoked in Settings or by id.
- */
-export const revokeOwnLoginKey = async (
-  organizationId: string,
-  userId: string,
-  keyId: string,
-  client: Prisma.TransactionClient = db,
-): Promise<RevokedManagingKey> => {
-  const key = await getManagingKey(organizationId, userId, keyId, client);
-  if (key.createdVia !== ("cli_login" satisfies KeyCreatedVia)) {
-    throw new ServiceError(
-      "CONFLICT",
-      "Only a key made by onecli login can revoke itself. Revoke this one in Settings > API keys.",
-    );
-  }
-  return revokeManagingKey(organizationId, userId, keyId, client);
 };
 
 /** A key that checked out: who it acts for and what it may do. */

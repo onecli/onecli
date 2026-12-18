@@ -353,8 +353,18 @@ impl GatewayServer {
 
         // CORS configuration for browser → gateway requests.
         // credentials: true requires explicit headers/methods (not wildcard *).
+        // The allowed origins are the ones the API trusts, never the request's
+        // own: with credentials on, an echoed origin lets any page that rides
+        // the session cookie read these routes (`context::origins`). Any other
+        // origin gets no `Access-Control-Allow-Origin` header; the request
+        // itself is still served, so a caller that is not a browser (the CLI,
+        // the SDKs) is unaffected.
+        let allowed_origins = context::origins::resolved()
+            .allowed
+            .iter()
+            .filter_map(|origin| hyper::header::HeaderValue::from_str(origin).ok());
         let cors_layer = CorsLayer::new()
-            .allow_origin(tower_http::cors::AllowOrigin::mirror_request())
+            .allow_origin(tower_http::cors::AllowOrigin::list(allowed_origins))
             .allow_headers([
                 hyper::header::CONTENT_TYPE,
                 hyper::header::AUTHORIZATION,
@@ -2498,6 +2508,7 @@ mod tests {
             "tkn_older",
             "oc_key_x_y",
             "oc_auth_x_y",
+            "oc_device_x_y",
             "oc_x",
             "junk",
         ] {

@@ -1,17 +1,10 @@
 "use client";
 
 import { useQuery } from "@tanstack/react-query";
-import { TEST_KEY_HOST } from "@onecli/api/lib/test-key";
 import { useQueryKeys } from "@/hooks/use-query-keys";
 import { keepPreviousWithin } from "@/lib/api/keep-previous";
 import type { QueryKeys } from "@/lib/api/keys";
-import { findInPages } from "@/lib/api/pagination";
-import {
-  list,
-  type ActivityFilters,
-  type ActivityRow,
-} from "@/lib/api/v2-activity";
-import { ARRIVAL_SCAN_PAGES, usePollUntilFound } from "./use-poll-until-found";
+import { list, type ActivityFilters } from "@/lib/api/v2-activity";
 import {
   sessionNames,
   summary,
@@ -83,28 +76,6 @@ export const useActivity = (
   });
 };
 
-/**
- * A call the test key answered. The gateway logs a host with its port
- * (`httpbin.org:443`), so the port is dropped before the names are compared.
- */
-const isFirstTestCall = (row: ActivityRow): boolean =>
-  row.host.replace(/:\d+$/, "") === TEST_KEY_HOST && row.status === 200;
-
-/** First-run check: a call the Test key answered, including before a reload. */
-export const useFirstTestCall = (vaultId: string, enabled: boolean) => {
-  const queryKeys = useQueryKeys();
-  return usePollUntilFound(
-    queryKeys.v2.activity.firstTestCall(vaultId),
-    () =>
-      findInPages(
-        (cursor) => list({ vault: vaultId }, cursor),
-        isFirstTestCall,
-        ARRIVAL_SCAN_PAGES,
-      ),
-    enabled,
-  );
-};
-
 /** The request counts (`GET /v2/usage`) over 4, 14 or 30 days. */
 export const useUsage = (days: UsageDays, filters: UsageFilters = {}) => {
   const queryKeys = useQueryKeys();
@@ -119,13 +90,14 @@ export const useUsage = (days: UsageDays, filters: UsageFilters = {}) => {
 };
 
 /** The first vaults' names, for the filters and the By vault labels. */
-export const useVaultNames = () => {
+export const useVaultNames = (enabled = true) => {
   const queryKeys = useQueryKeys();
   return useQuery({
     queryKey: queryKeys.v2.usage.vaultNames(),
     queryFn: vaultNames,
     staleTime: ACTIVITY_STALE_MS,
     retry: retryUnlessRefused,
+    enabled,
   });
 };
 

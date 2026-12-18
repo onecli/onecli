@@ -383,6 +383,7 @@ mod tests {
         assert_eq!(Refusal::of_token("not-a-onecli-token"), Refusal::WrongKind);
         assert_eq!(Refusal::of_token("oc_key_x_y"), Refusal::WrongKind);
         assert_eq!(Refusal::of_token("oc_auth_x_y"), Refusal::WrongKind);
+        assert_eq!(Refusal::of_token("oc_device_x_y"), Refusal::WrongKind);
         assert_eq!(Refusal::of_token("junk"), Refusal::WrongKind);
     }
 }

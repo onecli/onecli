@@ -16,9 +16,10 @@ import {
 import { OrgNavRows } from "@private/org-nav";
 import { BrandMark } from "@/lib/components/brand-mark";
 import { BrandWordmark } from "@/lib/components/brand-wordmark";
-import { orgHomePath, vaultPath } from "@/lib/navigation";
+import { orgHomePath, screensOrgId, vaultPath } from "@/lib/navigation";
 import { ScreensAccountMenu } from "./screens-account-menu";
 import { ScreensHelpLinks } from "./screens-help-links";
+import { ScreensGetStarted } from "./screens-get-started";
 import { activeScreensNavId, screensNavRows, usageNavRow } from "./screens-nav";
 import { ScreensNavLink } from "./screens-nav-link";
 import { useOpenVaultId } from "./use-open-vault";
@@ -28,7 +29,8 @@ export interface ScreensSidebarProps {
 }
 
 /**
- * The sidebar: the logo, one menu, Docs, and the account at the bottom.
+ * The sidebar: the logo, one menu, Get started while the open vault needs
+ * it, Docs, and the account at the bottom.
  * The menu's first five rows are the open vault's pages (the vault is
  * picked in the top bar). Under them, the organization's: Usage in every
  * build, then the rows the build adds (`@private/org-nav`). It folds to
@@ -39,8 +41,12 @@ export interface ScreensSidebarProps {
  * and footer are keyed by the organization.
  */
 export const ScreensSidebar = ({ orgId }: ScreensSidebarProps) => {
-  const active = activeScreensNavId(usePathname());
+  const pathname = usePathname();
+  const active = activeScreensNavId(pathname);
   const vaultId = useOpenVaultId(orgId);
+  // Get started reads the organization's vault: only on its own pages,
+  // where every call names it (`/account` names none).
+  const onOrg = screensOrgId(pathname) === orgId;
   const { setOpenMobile } = useSidebar();
   const usage = usageNavRow(orgId);
   return (
@@ -63,6 +69,9 @@ export const ScreensSidebar = ({ orgId }: ScreensSidebarProps) => {
       </SidebarHeader>
       <SidebarContent key={`content:${orgId}`}>
         <SidebarGroup>
+          <SidebarGroupLabel className="text-muted-foreground">
+            Vault
+          </SidebarGroupLabel>
           <SidebarGroupContent>
             <nav aria-label="Vault">
               <SidebarMenu>
@@ -92,6 +101,9 @@ export const ScreensSidebar = ({ orgId }: ScreensSidebarProps) => {
         </SidebarGroup>
       </SidebarContent>
       <SidebarFooter key={`footer:${orgId}`} className="gap-3 pb-6">
+        {onOrg && vaultId !== null ? (
+          <ScreensGetStarted key={vaultId} orgId={orgId} vaultId={vaultId} />
+        ) : null}
         <ScreensHelpLinks />
         <ScreensAccountMenu orgId={orgId} />
       </SidebarFooter>

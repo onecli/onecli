@@ -61,18 +61,6 @@ const makeApp = (): Hono<ApiEnv> => {
   add("/plain");
   add("/admin-only", "admin");
   add("/owner-only", "owner");
-  // A route an agent session or a person may call: a person on it (no
-  // session token sent) takes the `user` path, with the same default minimum.
-  v2.openapi(
-    v2Route({
-      method: "get",
-      path: "/session-or-person",
-      auth: "agentSessionOrUser",
-      authOptions: AUTH,
-      responses: ok,
-    }),
-    (c) => c.json({ role: c.get("auth").role ?? null }, 200),
-  );
   return v2;
 };
 
@@ -126,23 +114,11 @@ describe("v2Route role", () => {
     // The default minimum is what makes this refuse: a `user` route with no
     // `role` still asks the access check.
     initAccessCheck(fixedAccessCheck(null));
-    for (const path of [
-      "/plain",
-      "/admin-only",
-      "/owner-only",
-      "/session-or-person",
-    ]) {
+    for (const path of ["/plain", "/admin-only", "/owner-only"]) {
       const res = await app.request(path);
       expect(res.status).toBe(403);
       expect(await codeOf(res)).toBe("forbidden");
     }
-  });
-
-  it("a person on a route a session may also call is asked for the default minimum", async () => {
-    initAccessCheck(fixedAccessCheck("member"));
-    const res = await app.request("/session-or-person");
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ role: "member" });
   });
 
   it("asks for the organization of the caller's own credential", async () => {
@@ -177,10 +153,8 @@ describe("v2Route role", () => {
     expect(() => v2Route({ ...base, auth: "none", role: "admin" })).toThrow(
       /role needs auth "user"/,
     );
-    for (const auth of ["agentSession", "agentSessionOrUser"] as const) {
-      expect(() => v2Route({ ...base, auth, role: "admin" })).toThrow(
-        /role needs auth "user"/,
-      );
-    }
+    expect(() =>
+      v2Route({ ...base, auth: "agentSession", role: "admin" }),
+    ).toThrow(/role needs auth "user"/);
   });
 });

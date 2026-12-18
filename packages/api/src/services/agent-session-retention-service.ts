@@ -11,20 +11,18 @@ import {
 } from "./audit-service";
 
 /**
- * The daily clean-up of agent sessions and their access requests.
+ * The daily clean-up of agent sessions.
  *
  * - An agent session that ended or ran out more than SESSION_RETENTION_DAYS ago is
- *   deleted. What hangs on it goes with it: its access rows and its access
- *   requests cascade, and a demo sandbox that named it is set to null. Its
- *   request log and credit rows stay: they hold the session's id without a
- *   foreign key, as records.
+ *   deleted. What hangs on it goes with it: its access rows cascade, and a
+ *   demo sandbox that named it is set to null. Its request log and credit
+ *   rows stay: they hold the session's id without a foreign key, as
+ *   records.
  * - A session that is not over and has no starter (the account that
  *   started it is gone) is ended, with an audit row. Every path that
  *   deletes a person ends their sessions itself. This is for a row some
  *   other path left: its token works for nobody, it can never come back,
  *   and it would hold a place in the vault's limit until it ran out.
- * - An access request nobody answered before its `expiresAt` (24 hours after
- *   it was made) is closed: `pending` becomes `expired`.
  *
  * Every write is a batch of at most BATCH rows, chosen by id and written
  * with the rule in the `WHERE` again, so two runs at once (two api-server
@@ -45,8 +43,6 @@ export interface AgentSessionRetentionRun {
   endedDeleted: number;
   /** Sessions deleted because they ran out before the line. */
   expiredDeleted: number;
-  /** Access requests closed because nobody answered in time. */
-  requestsClosed: number;
   /** Sessions ended because the account that started them is gone. */
   starterlessEnded: number;
 }
@@ -179,44 +175,17 @@ export const deleteOldAgentSessions = async (
   return { endedDeleted, expiredDeleted };
 };
 
-/** Closes every pending access request whose time to answer is over. */
-export const closeUnansweredAccessRequests = async (
-  now: Date = new Date(),
-  batch: number = BATCH,
-): Promise<number> => {
-  const unanswered = { status: "pending", expiresAt: { lte: now } };
-  let closed = 0;
-  for (;;) {
-    const page = await db.accessRequest.findMany({
-      where: unanswered,
-      select: { id: true },
-      take: batch,
-    });
-    if (page.length === 0) return closed;
-    const { count } = await db.accessRequest.updateMany({
-      where: { id: { in: page.map((row) => row.id) }, ...unanswered },
-      data: { status: "expired" },
-    });
-    closed += count;
-    if (page.length < batch) return closed;
-  }
-};
-
-/**
- * One run of the daily clean-up. Requests are closed first: a request on a
- * session about to be deleted goes with the session either way.
- */
+/** One run of the daily clean-up. */
 export const runAgentSessionRetention = async (
   now: Date = new Date(),
   batch: number = BATCH,
 ): Promise<AgentSessionRetentionRun> => {
-  const requestsClosed = await closeUnansweredAccessRequests(now, batch);
   const { endedDeleted, expiredDeleted } = await deleteOldAgentSessions(
     now,
     batch,
   );
   const starterlessEnded = await endStarterlessSessions(now, batch);
-  return { endedDeleted, expiredDeleted, requestsClosed, starterlessEnded };
+  return { endedDeleted, expiredDeleted, starterlessEnded };
 };
 
 /**
@@ -232,12 +201,11 @@ export const startAgentSessionRetention = (): (() => void) => {
         if (
           counts.endedDeleted > 0 ||
           counts.expiredDeleted > 0 ||
-          counts.requestsClosed > 0 ||
           counts.starterlessEnded > 0
         )
           logger.info(
             counts,
-            "retention: old agent sessions deleted, unanswered access requests closed, sessions with no starter ended",
+            "retention: old agent sessions deleted, sessions with no starter ended",
           );
       })
       .catch((err: unknown) =>

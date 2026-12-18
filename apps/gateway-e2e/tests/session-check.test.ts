@@ -208,7 +208,10 @@ describe("the gateway's check for the api", () => {
         code: "not_in_session",
         service: { id: secretId, kind: "secret" },
       });
-      expect(answer["reason"]).toContain(`onecli request ${secretId}`);
+      expect(answer["reason"]).toContain(
+        "A person can add it on the session's page",
+      );
+      expect(answer["reason"]).not.toContain("onecli");
       expect(JSON.stringify(answer)).not.toContain(VALUE);
       expect(upstream.requests()).toHaveLength(0);
 

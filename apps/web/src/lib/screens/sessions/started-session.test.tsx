@@ -169,10 +169,10 @@ describe("the token screen of a new agent session", () => {
     );
   });
 
-  it("says a person's own computer needs no token", () => {
+  it("says a person's own device needs no token", () => {
     show();
     expect(
-      screen.getByText(/On your own computer you need no token/),
+      screen.getByText(/On your own device you need no token/),
     ).toHaveTextContent("onecli run -- claude");
   });
 

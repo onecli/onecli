@@ -8,6 +8,7 @@
 pub mod auth;
 pub mod credentials;
 pub mod hooks;
+pub mod origins;
 pub mod refresh_gate;
 
 use std::pin::Pin;
@@ -149,10 +150,10 @@ pub type ForwardResponseBody = Either<Full<Bytes>, StreamBody<BodyStream>>;
 
 // ── Dashboard URL resolution ────────────────────────────────────────────
 
-/// Where dashboard links point when nothing configures a public URL. Right
-/// for a loopback install, wrong for anyone reaching OneCLI on another
-/// address — which is why `main` warns at startup rather than letting it
-/// pass silently.
+/// Where dashboard links point when nothing configures a public URL and
+/// `ONECLI_APP_PORT` keeps its default. Right for a loopback install, wrong
+/// for anyone reaching OneCLI on another address — which is why `main` warns
+/// at startup rather than letting it pass silently.
 pub const DASHBOARD_URL_FALLBACK: &str = "http://localhost:10254";
 
 /// The configured public URL, or `None` when there isn't one.
@@ -172,28 +173,51 @@ fn normalize_app_url(raw: Option<&str>) -> Option<String> {
 pub enum DashboardUrlSource {
     /// `ONECLI_EXTERNAL_URL`, the canonical var.
     Canonical,
-    /// The legacy `APP_URL` alias (kept working, forever).
+    /// The legacy `APP_URL` alias, or `NEXT_PUBLIC_APP_URL` (kept working,
+    /// forever).
     Alias,
-    /// Nothing configured: [`DASHBOARD_URL_FALLBACK`].
+    /// Nothing configured: `http://localhost` on `ONECLI_APP_PORT`
+    /// ([`DASHBOARD_URL_FALLBACK`] on the default port).
     Fallback,
 }
 
 pub struct ResolvedDashboardUrl {
     pub url: String,
     pub source: DashboardUrlSource,
-    /// The losing `APP_URL` value when it disagreed with the canonical var.
-    pub alias_conflict: Option<String>,
+    /// The alias, when one disagreed with the canonical var and lost.
+    pub alias_conflict: Option<AliasConflict>,
 }
 
-/// The pure mirror of the Node resolver's chain head:
-/// `ONECLI_EXTERNAL_URL ?? APP_URL ?? fallback`. The bind address never
-/// makes a URL.
+/// An alias that names another URL than `ONECLI_EXTERNAL_URL`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AliasConflict {
+    /// `APP_URL` or `NEXT_PUBLIC_APP_URL`.
+    pub var: &'static str,
+    pub value: String,
+}
+
+/// The pure mirror of the Node resolver's dashboard origin:
+/// `ONECLI_EXTERNAL_URL ?? APP_URL ?? NEXT_PUBLIC_APP_URL ??
+/// http://localhost:<ONECLI_APP_PORT>`, the canonical var with its scheme
+/// lowercased as the API spells it. The bind address never makes a URL.
 /// Env-free so it is table-testable ([`dashboard_url`] caches in a `OnceLock`
 /// and cannot be re-evaluated under a different environment).
-fn resolve_dashboard_url(external: Option<&str>, app_url: Option<&str>) -> ResolvedDashboardUrl {
-    let alias = normalize_app_url(app_url);
-    if let Some(url) = normalize_app_url(external) {
-        let alias_conflict = alias.filter(|a| *a != url);
+fn resolve_dashboard_url(settings: &origins::OriginSettings) -> ResolvedDashboardUrl {
+    let (alias_var, alias) = match normalize_app_url(settings.app_url.as_deref()) {
+        Some(alias) => ("APP_URL", Some(alias)),
+        None => (
+            "NEXT_PUBLIC_APP_URL",
+            normalize_app_url(settings.next_public_app_url.as_deref()),
+        ),
+    };
+    if let Some(raw) = normalize_app_url(settings.external_url.as_deref()) {
+        let url = origins::normalize_origin(&raw).unwrap_or(raw);
+        let alias_conflict = alias
+            .filter(|a| origins::normalize_origin(a).as_deref().unwrap_or(a) != url)
+            .map(|value| AliasConflict {
+                var: alias_var,
+                value,
+            });
         return ResolvedDashboardUrl {
             url,
             source: DashboardUrlSource::Canonical,
@@ -208,7 +232,10 @@ fn resolve_dashboard_url(external: Option<&str>, app_url: Option<&str>) -> Resol
         };
     }
     ResolvedDashboardUrl {
-        url: DASHBOARD_URL_FALLBACK.to_string(),
+        url: format!(
+            "http://localhost:{}",
+            origins::app_port(settings.app_port.as_deref())
+        ),
         source: DashboardUrlSource::Fallback,
         alias_conflict: None,
     }
@@ -218,12 +245,7 @@ fn resolve_dashboard_url(external: Option<&str>, app_url: Option<&str>) -> Resol
 /// env change is invisible by contract.
 pub fn resolved_dashboard() -> &'static ResolvedDashboardUrl {
     static RESOLVED: std::sync::OnceLock<ResolvedDashboardUrl> = std::sync::OnceLock::new();
-    RESOLVED.get_or_init(|| {
-        resolve_dashboard_url(
-            std::env::var("ONECLI_EXTERNAL_URL").ok().as_deref(),
-            std::env::var("APP_URL").ok().as_deref(),
-        )
-    })
+    RESOLVED.get_or_init(|| resolve_dashboard_url(&origins::OriginSettings::from_env()))
 }
 
 /// The OneCLI dashboard base URL. Cached after first call.
@@ -341,41 +363,100 @@ mod tests {
         );
     }
 
+    fn settings(external: Option<&str>, app_url: Option<&str>) -> origins::OriginSettings {
+        origins::OriginSettings {
+            external_url: external.map(String::from),
+            app_url: app_url.map(String::from),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn resolve_dashboard_url_keeps_the_alias_working() {
-        let r = resolve_dashboard_url(None, Some("http://172.17.0.1:10254"));
+        let r = resolve_dashboard_url(&settings(None, Some("http://172.17.0.1:10254")));
         assert_eq!(r.url, "http://172.17.0.1:10254");
         assert_eq!(r.source, DashboardUrlSource::Alias);
     }
 
     #[test]
+    fn resolve_dashboard_url_reads_the_second_alias_as_the_api_does() {
+        let r = resolve_dashboard_url(&origins::OriginSettings {
+            next_public_app_url: Some("http://192.0.2.10:10254/".into()),
+            ..Default::default()
+        });
+        assert_eq!(r.url, "http://192.0.2.10:10254");
+        assert_eq!(r.source, DashboardUrlSource::Alias);
+    }
+
+    #[test]
     fn resolve_dashboard_url_prefers_the_canonical_var() {
-        let r = resolve_dashboard_url(
+        let r = resolve_dashboard_url(&settings(
             Some("http://canonical.example:10254"),
             Some("http://alias.example:10254"),
-        );
+        ));
         assert_eq!(r.url, "http://canonical.example:10254");
         assert_eq!(r.source, DashboardUrlSource::Canonical);
         assert_eq!(
-            r.alias_conflict.as_deref(),
-            Some("http://alias.example:10254")
+            r.alias_conflict,
+            Some(AliasConflict {
+                var: "APP_URL",
+                value: "http://alias.example:10254".into()
+            })
         );
+        // The warning names the alias that was read.
+        let r = resolve_dashboard_url(&origins::OriginSettings {
+            external_url: Some("http://canonical.example:10254".into()),
+            next_public_app_url: Some("http://alias.example:10254".into()),
+            ..Default::default()
+        });
+        assert_eq!(r.alias_conflict.map(|c| c.var), Some("NEXT_PUBLIC_APP_URL"));
     }
 
     #[test]
     fn resolve_dashboard_url_reports_no_conflict_when_alias_agrees() {
-        let r = resolve_dashboard_url(
+        let r = resolve_dashboard_url(&settings(
             Some("http://same.example:10254"),
-            Some("http://same.example:10254/"),
-        );
+            Some("HTTP://same.example:10254/"),
+        ));
         assert_eq!(r.source, DashboardUrlSource::Canonical);
         assert_eq!(r.alias_conflict, None);
     }
 
+    /// The API lowercases the canonical URL's scheme, and a browser sends
+    /// it lowercased: the gateway spells the dashboard origin the same way.
+    #[test]
+    fn resolve_dashboard_url_lowercases_the_canonical_scheme() {
+        let r = resolve_dashboard_url(&settings(Some("HTTPS://onecli.example.com/"), None));
+        assert_eq!(r.url, "https://onecli.example.com");
+    }
+
     #[test]
     fn resolve_dashboard_url_treats_blank_heads_as_unset() {
-        let r = resolve_dashboard_url(Some("  "), Some(""));
+        let r = resolve_dashboard_url(&settings(Some("  "), Some("")));
         assert_eq!(r.url, DASHBOARD_URL_FALLBACK);
         assert_eq!(r.source, DashboardUrlSource::Fallback);
+    }
+
+    #[test]
+    fn resolve_dashboard_url_falls_back_to_the_configured_app_port() {
+        assert_eq!(
+            format!("http://localhost:{}", origins::DEFAULT_APP_PORT),
+            DASHBOARD_URL_FALLBACK
+        );
+        for (port, url) in [
+            ("8080", "http://localhost:8080"),
+            (" 8080 ", "http://localhost:8080"),
+            // Not a port: the default, as the API's `portOrDefault` answers.
+            ("0", DASHBOARD_URL_FALLBACK),
+            ("70000", DASHBOARD_URL_FALLBACK),
+            ("80a", DASHBOARD_URL_FALLBACK),
+            ("", DASHBOARD_URL_FALLBACK),
+        ] {
+            let r = resolve_dashboard_url(&origins::OriginSettings {
+                app_port: Some(port.into()),
+                ..Default::default()
+            });
+            assert_eq!(r.url, url, "ONECLI_APP_PORT={port:?}");
+        }
     }
 }

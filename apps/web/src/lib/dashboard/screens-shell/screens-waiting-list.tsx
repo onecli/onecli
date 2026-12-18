@@ -1,17 +1,11 @@
 "use client";
 
+import { activityHref } from "@/lib/screens/activity/log-href";
 import Link from "next/link";
 import { Skeleton } from "@onecli/ui/components/skeleton";
-import {
-  BELL_ACCESS_REFETCH_MS,
-  useAnswerAccessRequest,
-  useWaitingAccessRequests,
-} from "@/hooks/use-access-requests";
 import { useDecideV2Approval, useV2Approvals } from "@/hooks/use-v2-approvals";
-import { vaultPath } from "@/lib/navigation";
 import { useOpenVaultId } from "./use-open-vault";
 import { ScreensWaitingApproval } from "./screens-waiting-approval";
-import { ScreensWaitingRequest } from "./screens-waiting-request";
 import { waitingLabel } from "./screens-waiting-words";
 
 export interface ScreensWaitingListProps {
@@ -21,24 +15,14 @@ export interface ScreensWaitingListProps {
 /** What the bell opens: the waiting requests, or a line saying none do. */
 export const ScreensWaitingList = ({ orgId }: ScreensWaitingListProps) => {
   const held = useV2Approvals(null);
-  const asked = useWaitingAccessRequests(null, {
-    every: BELL_ACCESS_REFETCH_MS,
-  });
   const vaultId = useOpenVaultId(orgId);
   const decide = useDecideV2Approval();
-  const answer = useAnswerAccessRequest();
   const rows = held.data?.data ?? [];
-  const requests = asked.data?.data ?? [];
-  const waiting = {
-    isPending: held.isPending || asked.isPending,
-    isError: held.isError || asked.isError,
-  };
-  const total = rows.length + requests.length;
-  // Neither read is all there is: the held calls say a cut with
-  // `truncated` (their answer has no cursor), the access requests with a
-  // next page. When either has more, the title says so.
-  const more =
-    held.data?.truncated === true || (asked.data?.nextCursor ?? null) !== null;
+  const waiting = { isPending: held.isPending, isError: held.isError };
+  const total = rows.length;
+  // The held calls say a cut with `truncated` (their answer has no
+  // cursor). When there are more, the title says so.
+  const more = held.data?.truncated === true;
   return (
     <div className="flex flex-col">
       <div className="flex items-center justify-between border-b px-4 py-3">
@@ -47,14 +31,13 @@ export const ScreensWaitingList = ({ orgId }: ScreensWaitingListProps) => {
             ? "Requests waiting on you"
             : waitingLabel(total, more)}
         </h2>
-        {vaultId !== null ? (
-          <Link
-            href={vaultPath(orgId, vaultId, "activity")}
-            className="text-brand-ink text-xs font-medium hover:underline"
-          >
-            All activity
-          </Link>
-        ) : null}
+        {/* The open vault's requests, or every vault's before one is known. */}
+        <Link
+          href={activityHref(orgId, { vault: vaultId })}
+          className="text-brand-ink text-xs font-medium hover:underline"
+        >
+          All activity
+        </Link>
       </div>
       {waiting.isError ? (
         <p className="text-destructive px-4 py-6 text-center text-sm">
@@ -89,14 +72,6 @@ export const ScreensWaitingList = ({ orgId }: ScreensWaitingListProps) => {
         </p>
       ) : (
         <ul className="divide-border-soft max-h-96 divide-y overflow-y-auto">
-          {requests.map((request) => (
-            <ScreensWaitingRequest
-              key={request.id}
-              orgId={orgId}
-              request={request}
-              answer={answer}
-            />
-          ))}
           {rows.map((approval) => (
             <ScreensWaitingApproval
               key={approval.id}

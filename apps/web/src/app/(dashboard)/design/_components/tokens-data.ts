@@ -88,12 +88,12 @@ export const COLOR_GROUPS: { title: string; tokens: ColorToken[] }[] = [
       { name: "brand", light: "#0b5530", dark: "#15803d", use: "= primary" },
       { name: "brand-ink", light: "#0b5530", dark: "#56d18d", use: "links" },
       { name: "brand-wash", light: "#e2f4e7", dark: "#16301f", use: "tint" },
-      {
-        name: "vault",
-        light: "#1f6f66",
-        dark: "#237b71",
-        use: "vault tile",
-      },
+      { name: "vault-navy", light: "#23406b", dark: "#436eb0", use: "tile" },
+      { name: "vault-steel", light: "#3b6d8a", dark: "#3c7393", use: "tile" },
+      { name: "vault-plum", light: "#7a4f85", dark: "#8e5a9c", use: "tile" },
+      { name: "vault-wine", light: "#6e3345", dark: "#ae4e6a", use: "tile" },
+      { name: "vault-clay", light: "#8f4e36", dark: "#a4593e", use: "tile" },
+      { name: "vault-ink", light: "#3f4556", dark: "#656d86", use: "tile" },
     ],
   },
   {

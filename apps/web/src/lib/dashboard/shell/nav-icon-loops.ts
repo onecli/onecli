@@ -1,5 +1,4 @@
 import {
-  Activity,
   BookOpen,
   Bot,
   ChartColumn,
@@ -103,35 +102,6 @@ const contacts = (() => {
           { at: at(16), translate: [0, -1.4], ease: EASE.inOut },
           { at: at(28), translate: [0, 0] },
           { at: 1, translate: [0, 0] },
-        ],
-      },
-    ],
-  } satisfies IconLoop;
-})();
-
-/**
- * Activity: a monitor's sweep. The trace wipes away from the left at an
- * even pace (an ease-in would race through the tall spike and read as a
- * snap), then redraws from the left after a beat. Lucide draws the line
- * from the right, so the wipe moves the dash's far end and the redraw its
- * start; the last stub fades rather than popping its round cap.
- */
-const activity = (() => {
-  const { duration, at } = timeline(42);
-  return {
-    duration,
-    tracks: [
-      {
-        part: 0,
-        frames: [
-          { at: 0, draw: [0, 1], opacity: 1 },
-          { at: at(2), draw: [0, 1], opacity: 1, ease: EASE.inOut },
-          { at: at(13), draw: [0, 0.06], opacity: 1, ease: "linear" },
-          { at: at(15), draw: [0, 0], opacity: 0 },
-          { at: at(15), draw: [1, 1], opacity: 0, ease: EASE.out },
-          { at: at(17), draw: [0.94, 1], opacity: 1, ease: EASE.out },
-          { at: at(37), draw: [0, 1], opacity: 1 },
-          { at: 1, draw: [0, 1], opacity: 1 },
         ],
       },
     ],
@@ -390,7 +360,7 @@ const keys = (() => {
   } satisfies IconLoop;
 })();
 
-/** Identities: the card is cleared and filled in again. The photo pops
+/** Access: the card is cleared and filled in again. The photo pops
  *  back first, its shoulders drawn under it, then the two lines are written
  *  from the left, one after the other. */
 const identities = (() => {
@@ -437,7 +407,6 @@ const identities = (() => {
  */
 const LOOPS: ReadonlyMap<LucideIcon, IconLoop> = new Map<LucideIcon, IconLoop>([
   [Users, contacts],
-  [Activity, activity],
   [CreditCard, card],
   [LayoutGrid, overview],
   [Bot, sessions],

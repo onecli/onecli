@@ -9,53 +9,30 @@ import {
   DialogTitle,
 } from "@onecli/ui/components/dialog";
 import { useCreateApiKey } from "@/hooks/use-keys";
-import { ConfirmItsYou } from "./confirm-its-you";
 import { CreatedKey } from "./created-key";
-import { EMPTY_KEY_DRAFT, parkKeyDraft } from "./key-draft";
-import {
-  createKeyProblem,
-  expiresInDays,
-  needsConfirmation,
-} from "./key-words";
-import { NewKeyForm, type NewKeyDraft } from "./new-key-form";
+import { createKeyProblem, expiresInDays } from "./key-words";
+import { EMPTY_KEY_DRAFT, NewKeyForm, type NewKeyDraft } from "./new-key-form";
 
 export interface NewKeyDialogProps {
-  orgId: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  /** What the fields start with: a draft kept over a sign-in, or nothing. */
-  initialDraft?: NewKeyDraft;
-  /** True when this sign-in has a password the server can check. */
-  canCheckPassword: boolean;
-  /** Signs the person out, so they can sign in again. */
-  onSignInAgain: () => void;
 }
 
 /**
- * "New API key": the fields, then "Confirm it's you" when the server asks
- * for it, then the key, once.
+ * "New API key": the fields, then the key, once.
  *
  * The key lives in this component's state and nowhere else. It is not in
  * the query cache (the mutation hands it over and returns the row without
  * it), not in the URL and not in storage, and it is dropped when the
  * dialog closes.
  */
-export const NewKeyDialog = ({
-  orgId,
-  open,
-  onOpenChange,
-  initialDraft = EMPTY_KEY_DRAFT,
-  canCheckPassword,
-  onSignInAgain,
-}: NewKeyDialogProps) => {
+export const NewKeyDialog = ({ open, onOpenChange }: NewKeyDialogProps) => {
   const createKey = useCreateApiKey();
-  const [draft, setDraft] = useState<NewKeyDraft>(initialDraft);
+  const [draft, setDraft] = useState<NewKeyDraft>(EMPTY_KEY_DRAFT);
   const [token, setToken] = useState<string | null>(null);
-  const [confirming, setConfirming] = useState(false);
 
   const forget = () => {
     setToken(null);
-    setConfirming(false);
     setDraft(EMPTY_KEY_DRAFT);
     createKey.reset();
   };
@@ -77,23 +54,12 @@ export const NewKeyDialog = ({
         },
         reveal: setToken,
       })
-      .then(() => {
-        setConfirming(false);
-        createKey.reset();
-      })
-      .catch((error: unknown) => {
-        // The one refusal that is a next step. Any other is drawn from
-        // `createKey.error` by the form.
-        if (needsConfirmation(error)) {
-          setConfirming(true);
-          createKey.reset();
-        } else {
-          setConfirming(false);
-        }
-      });
+      .then(() => createKey.reset())
+      // A refusal is drawn from `createKey.error` by the form.
+      .catch(() => undefined);
   };
 
-  const step = token !== null ? "created" : confirming ? "confirm" : "form";
+  const created = token !== null;
 
   return (
     <Dialog open={open} onOpenChange={close}>
@@ -101,38 +67,21 @@ export const NewKeyDialog = ({
         className="sm:max-w-md"
         // A click beside the dialog must not throw the key away.
         onInteractOutside={(event) => {
-          if (step === "created") event.preventDefault();
+          if (created) event.preventDefault();
         }}
       >
         <DialogHeader>
           <DialogTitle>
-            {step === "created"
-              ? "Copy your key now"
-              : step === "confirm"
-                ? "Confirm it's you"
-                : "New API key"}
+            {created ? "Copy your key now" : "New API key"}
           </DialogTitle>
           <DialogDescription>
-            {step === "created"
+            {created
               ? "This is the only time the key is shown."
-              : step === "confirm"
-                ? "A key acts as you, so OneCLI checks it is still you before it makes one."
-                : "A key lets your own code or scripts call the OneCLI API."}
+              : "A key lets your own code or scripts call the OneCLI API."}
           </DialogDescription>
         </DialogHeader>
-        {step === "created" && token !== null ? (
+        {created ? (
           <CreatedKey token={token} onDone={() => close(false)} />
-        ) : step === "confirm" ? (
-          <ConfirmItsYou
-            canCheckPassword={canCheckPassword}
-            busy={createKey.isPending}
-            onConfirmed={submit}
-            onBack={() => setConfirming(false)}
-            onSignInAgain={() => {
-              parkKeyDraft(orgId, draft);
-              onSignInAgain();
-            }}
-          />
         ) : (
           <NewKeyForm
             draft={draft}

@@ -96,6 +96,7 @@ export const ScreensVaultSwitcher = ({ orgId }: ScreensVaultSwitcherProps) => {
               <VaultTile
                 name={current.data.name}
                 logoUrl={current.data.logoUrl}
+                color={current.data.color}
                 size="sm"
               />
             ) : null}
@@ -141,6 +142,7 @@ export const ScreensVaultSwitcher = ({ orgId }: ScreensVaultSwitcherProps) => {
                       <VaultTile
                         name={vault.name}
                         logoUrl={vault.logoUrl}
+                        color={vault.color}
                         size="sm"
                       />
                       <span className="min-w-0 flex-1 truncate">

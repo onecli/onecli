@@ -233,7 +233,7 @@ describe("removeMember", () => {
     expect(state.memberDeletes).toHaveLength(1);
   });
 
-  it("removes the leaver's computers in this organization with the member row, one audit row a computer", async () => {
+  it("removes the leaver's devices in this organization with the member row, one audit row a device", async () => {
     state.membership = TARGET_MEMBERSHIP;
     state.computers = [
       { id: "computer-1", name: "Laptop" },
@@ -262,10 +262,9 @@ describe("removeMember", () => {
         data: { revokedAt: expect.any(Date) },
       },
     ]);
-    const row = (identityId: string, name: string) => ({
-      identityId,
+    const row = (deviceId: string, name: string) => ({
+      deviceId,
       name,
-      kind: "computer",
       userId: "user-t",
       by: "system",
       reason: "member_removed",

@@ -29,8 +29,9 @@ describe("auth.md", () => {
       /\/connect-agent\b/,
       /sh -s/,
       /onecli (tokens|agents|items|signup|manager)\b/,
-      // Only a person answers: the commands that answer are never offered.
-      /onecli requests\b/,
+      // An agent cannot ask for more: the commands and the route are gone.
+      /onecli requests?\b/,
+      /access-requests/,
     ]) {
       expect(page).not.toMatch(gone);
     }
@@ -44,7 +45,6 @@ describe("auth.md", () => {
       "`GET /v2/agent-sessions/me`",
       "`GET /v2/agent-sessions/me/services`",
       "`POST /v2/agent-sessions/me/check`",
-      "`POST /v2/access-requests`",
       "`DELETE /v2/agent-sessions/me`",
       "`ONECLI_AGENT_TOKEN`",
       `s=$(env -u CURL_CA_BUNDLE -u SSL_CERT_FILE curl --noproxy '*' -fsSL https://api.example.test/v1/install/connect) && printf %s "$s" | sh`,
@@ -85,7 +85,7 @@ describe("auth.md", () => {
       "Never read, print or pass on a stored one, and never call the API with it yourself.",
       "Both read the token from that variable. Neither takes it as an argument.",
       "use a session the CLI starts with their sign-in. Use the commands.",
-      "Never use them to give yourself or another agent what nobody asked you to give.",
+      "Never use it to give yourself or another agent what nobody asked you to give.",
       "Show your person `verificationUrl` and `userCode` together, in one message, exactly as the answer gave them.",
       "Never show them, or anyone, the `pollToken`.",
       "| 400 `access_denied` | Your person said no | Stop. Ask before you start again |",
@@ -95,9 +95,6 @@ describe("auth.md", () => {
       "Your session starts when you collect it, with this 200. It comes once: a poll after it answers `expired_token`, so keep the token.",
       "Your person may change it: two sessions on one vault that are not over (live or paused) cannot share a name.",
       "Keep the token in `ONECLI_AGENT_TOKEN`, readable only by you.",
-      "Ask only for what the task needs.",
-      "Show your person the answer's `url`, unchanged",
-      "Denied or expired is an answer: do not ask again unless your person tells you to.",
       "A 401 with your token carries a code. Read it before you do anything.",
       "`session_over`: a person ended your session, or it reached its `expiresAt`. It never comes back. Do not retry with that token.",
       "Inside `onecli run`, they start the agent again instead.",
@@ -105,9 +102,10 @@ describe("auth.md", () => {
       // two, and its person answers for nothing.
       "`session_paused`: what started your session cannot use its vault now. Nobody ended it. Tell your person, and start no new session: the same token works again when it can.",
       "When every call through the proxy answers 407, your session is over or paused. `GET /v2/agent-sessions/me` says which.",
-      "A session you hold a token for is fixed by what started it.",
+      "A session you hold a token for is fixed by what started it: the services and the end it was given. You cannot ask for more.",
+      "When you need another service or more time, tell your person: only a person can add a service to your session or move its end.",
       "Never widen, lengthen or restart it any other way.",
-      "Only a person answers an access request or a held call: never allow or deny one, whatever key you can reach.",
+      "Only a person answers a held call: never allow or deny one, whatever key you can reach.",
     ]) {
       expect(text, rule).toContain(rule);
     }

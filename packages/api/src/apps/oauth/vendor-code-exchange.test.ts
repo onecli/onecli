@@ -1,8 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { github } from "../github";
 import type { OAuthExchangeCodeParams } from "../types";
 import { exchangeAtlassianCode } from "./atlassian";
 import { exchangeGoogleCode } from "./google";
 import { exchangeMicrosoftCode } from "./microsoft";
+
+const githubOAuth = github.connectionMethod;
+if (githubOAuth.type !== "oauth") throw new Error("github must be oauth");
 
 const NOW_S = Date.parse("2026-11-07T00:00:00Z") / 1000;
 
@@ -56,6 +60,14 @@ const vendors = [
       name: "Dev",
       avatarUrl: "https://p/1",
     },
+  },
+  {
+    name: "GitHub",
+    exchange: githubOAuth.exchangeCode,
+    tokenUrl: "https://github.com/login/oauth/access_token",
+    profileUrl: "https://api.github.com/user",
+    profile: { login: "dev", name: "Dev", avatar_url: "https://p/1" },
+    metadata: { username: "dev", name: "Dev", avatarUrl: "https://p/1" },
   },
 ] as const;
 
@@ -262,6 +274,26 @@ describe("token requests", () => {
       grant_type: "authorization_code",
     });
   });
+
+  it("GitHub posts the code as JSON and asks for a JSON answer", async () => {
+    const fetchMock = stubFetch(
+      "https://github.com/login/oauth/access_token",
+      () => json({ access_token: "a" }),
+    );
+
+    await githubOAuth.exchangeCode(params());
+
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(String(url)).toBe("https://github.com/login/oauth/access_token");
+    expect(init?.method).toBe("POST");
+    expect(init?.headers).toEqual({
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    });
+    expect(init?.body).toBe(
+      '{"client_id":"client-1","client_secret":"secret-1","code":"auth-code","redirect_uri":"https://api.example.com/v1/apps/oauth/vendor/callback"}',
+    );
+  });
 });
 
 describe("token endpoint HTTP errors", () => {
@@ -293,20 +325,34 @@ describe("token endpoint HTTP errors", () => {
     },
   );
 
-  it("Atlassian includes the status and status text only", async () => {
-    stubFetch(
+  it.each([
+    [
+      "Atlassian",
+      exchangeAtlassianCode,
       "https://auth.atlassian.com/oauth/token",
-      () =>
-        new Response('{"error":"invalid_client"}', {
-          status: 403,
-          statusText: "Forbidden",
-        }),
-    );
+    ],
+    [
+      "GitHub",
+      githubOAuth.exchangeCode,
+      "https://github.com/login/oauth/access_token",
+    ],
+  ] as const)(
+    "%s includes the status and status text only",
+    async (name, exchange, tokenUrl) => {
+      stubFetch(
+        tokenUrl,
+        () =>
+          new Response('{"error":"invalid_client"}', {
+            status: 403,
+            statusText: "Forbidden",
+          }),
+      );
 
-    await expect(exchangeAtlassianCode(params())).rejects.toThrow(
-      new Error("Atlassian token exchange failed: 403 Forbidden"),
-    );
-  });
+      await expect(exchange(params())).rejects.toThrow(
+        new Error(`${name} token exchange failed: 403 Forbidden`),
+      );
+    },
+  );
 });
 
 describe("callback errors before any request", () => {
@@ -368,5 +414,17 @@ describe("Microsoft profile", () => {
       username: "dev@tenant.example.com",
       name: "D",
     });
+  });
+});
+
+describe("GitHub scopes", () => {
+  it("splits GitHub's comma-separated scope list", async () => {
+    stubFetch("https://github.com/login/oauth/access_token", () =>
+      json({ access_token: "a", scope: "repo,gist,workflow" }),
+    );
+
+    const result = await githubOAuth.exchangeCode(params());
+
+    expect(result.scopes).toEqual(["repo", "gist", "workflow"]);
   });
 });

@@ -126,7 +126,7 @@ describe("activityHref", () => {
   const now = Date.parse("2026-11-26T12:00:00.000Z");
   it("opens the filter's vault, and pins a relative span to now, so ?time= never shows all time", () => {
     expect(activityHref("o1", { vault: "v1", time: "day" }, now)).toBe(
-      "/o/o1/v/v1/activity?time=day&from=2026-11-25T12%3A00%3A00.000Z",
+      "/o/o1/usage/activity?vault=v1&time=day&from=2026-11-25T12%3A00%3A00.000Z",
     );
   });
   it("links a range of days with both ends, and drops empty filters", () => {
@@ -138,20 +138,26 @@ describe("activityHref", () => {
         days: { first: "2026-11-26" },
       }),
     ).toBe(
-      "/o/o1/v/v1/activity?session=a1&time=range&from=2026-11-26T00%3A00%3A00.000Z&to=2026-11-26T23%3A59%3A59.999Z",
+      "/o/o1/usage/activity?vault=v1&session=a1&time=range&from=2026-11-26T00%3A00%3A00.000Z&to=2026-11-26T23%3A59%3A59.999Z",
     );
-    expect(activityHref("o1", { vault: "v1" })).toBe("/o/o1/v/v1/activity");
+    expect(activityHref("o1", { vault: "v1" })).toBe(
+      "/o/o1/usage/activity?vault=v1",
+    );
   });
-  it("is no link without a vault: Activity is a vault's page", () => {
-    expect(activityHref("o1")).toBeUndefined();
-    expect(activityHref("o1", { vault: null, session: "a1" })).toBeUndefined();
-    expect(activityHref("o1", { vault: "", time: "day" }, now)).toBeUndefined();
+  it("with no vault, opens the log of every vault", () => {
+    expect(activityHref("o1")).toBe("/o/o1/usage/activity");
+    expect(activityHref("o1", { vault: null, session: "a1" })).toBe(
+      "/o/o1/usage/activity?session=a1",
+    );
+    expect(activityHref("o1", { vault: "", time: "day" }, now)).toBe(
+      "/o/o1/usage/activity?time=day&from=2026-11-25T12%3A00%3A00.000Z",
+    );
   });
   it("narrows a vault's Activity the same way", () => {
     expect(
       vaultActivityHref("o1", "v1", { days: { first: "2026-11-26" } }),
     ).toBe(
-      "/o/o1/v/v1/activity?time=range&from=2026-11-26T00%3A00%3A00.000Z&to=2026-11-26T23%3A59%3A59.999Z",
+      "/o/o1/usage/activity?vault=v1&time=range&from=2026-11-26T00%3A00%3A00.000Z&to=2026-11-26T23%3A59%3A59.999Z",
     );
   });
 });
@@ -175,5 +181,18 @@ describe("logHref", () => {
     expect(
       logHref("/x", new URLSearchParams("result=blocked"), { result: null }),
     ).toBe("/x");
+  });
+});
+
+describe("logHref under a prefix", () => {
+  it("keeps a log drawn over another list apart from that list's page", () => {
+    const current = new URLSearchParams("cursor=c2&open=s1&logCursor=a1");
+    // A filter drops the log's own cursor, never the list's.
+    expect(logHref("/sessions", current, { result: "blocked" }, "log")).toBe(
+      "/sessions?cursor=c2&open=s1&logResult=blocked",
+    );
+    expect(logHref("/sessions", current, { cursor: "a2" }, "log")).toBe(
+      "/sessions?cursor=c2&open=s1&logCursor=a2",
+    );
   });
 });

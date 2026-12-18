@@ -68,6 +68,7 @@ const SCREEN_PAGES = [
   "",
   "vaults",
   "usage",
+  "usage/activity",
   "settings",
   "settings/general",
   "settings/api-keys",

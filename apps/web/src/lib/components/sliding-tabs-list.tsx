@@ -4,6 +4,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { TabsList } from "@onecli/ui/components/tabs";
 import { cn } from "@onecli/ui/lib/utils";
+import { InPlaceLink } from "@/lib/components/in-place-link";
+import {
+  SLIDING_BAR_CLASS,
+  SLIDING_ITEM_CLASS,
+  SLIDING_ROW_CLASS,
+} from "./sliding-bar-classes";
 
 interface Marker {
   left: number;
@@ -53,12 +59,6 @@ const SlidingMarker = ({ marker }: { marker: Marker | null }) => (
   />
 );
 
-/** The row's own look: a hairline under it, the items spaced along it. */
-const SLIDING_BAR_CLASS = "relative max-w-full overflow-x-auto";
-const SLIDING_ROW_CLASS = "flex justify-start gap-4 border-b";
-const SLIDING_ITEM_CLASS =
-  "text-muted-foreground hover:text-foreground focus-visible:ring-ring inline-flex items-center gap-1.5 px-1 pb-2.5 text-sm font-medium whitespace-nowrap transition-colors outline-none focus-visible:ring-2";
-
 export interface SlidingNavLink {
   key: string;
   href: string;
@@ -73,30 +73,37 @@ export interface SlidingNavProps {
   links: readonly SlidingNavLink[];
   /** The link of the page on screen, or null when none is. */
   current: string | null;
+  /** The links are states of the page on screen (a list's tabs, kept in
+   *  `?status=` or `?kind=`): a click moves the address in place, with no
+   *  server render to wait for. Left out: each is its own page. */
+  inPlace?: boolean;
   className?: string;
 }
 
 /**
  * The same underlined bar for pages that are each their own address
- * (Settings, Dashboard | Activity): links, not tabs, so there is no tab
+ * (Settings, Usage's Summary | Activity): links, not tabs, so there is no tab
  * panel to point at and the open one is `aria-current="page"`. Next's
- * links prefetch, so a pick shows at once.
+ * links prefetch, so a pick shows at once. With `inPlace`, the same bar
+ * for one page's tabs whose place is in its address.
  */
 export const SlidingNav = ({
   label,
   links,
   current,
+  inPlace = false,
   className,
 }: SlidingNavProps) => {
   const { barRef, marker } = useSlidingMarker(
     current ?? "",
     '[aria-current="page"]',
   );
+  const Item = inPlace ? InPlaceLink : Link;
   return (
     <div ref={barRef} className={cn(SLIDING_BAR_CLASS, className)}>
       <nav aria-label={label} className={SLIDING_ROW_CLASS}>
         {links.map((link) => (
-          <Link
+          <Item
             key={link.key}
             href={link.href}
             aria-current={link.key === current ? "page" : undefined}
@@ -107,7 +114,7 @@ export const SlidingNav = ({
           >
             {link.label}
             {link.trailing}
-          </Link>
+          </Item>
         ))}
       </nav>
       <SlidingMarker marker={marker} />
@@ -123,7 +130,8 @@ export type SlidingTabsListProps = React.ComponentProps<typeof TabsList> & {
 /**
  * An underlined Radix tab list whose green marker slides from the open tab
  * to the next: one marker for the row instead of a marker a tab. Radix's
- * list underneath keeps the roles and the keyboard.
+ * list underneath keeps the roles and the keyboard. Its hairline runs the
+ * width of its box, as `SlidingNav`'s does, not only under the tabs.
  */
 export const SlidingTabsList = ({
   active,
@@ -138,7 +146,9 @@ export const SlidingTabsList = ({
         variant="line"
         className={cn(
           // Each tab's own marker stays off: the one below is the marker.
-          "justify-start gap-4 rounded-none border-b p-0 [&_[data-slot=tabs-trigger]]:flex-none [&_[data-slot=tabs-trigger]]:rounded-none [&_[data-slot=tabs-trigger]]:px-1 [&_[data-slot=tabs-trigger]]:pb-2.5 [&_[data-slot=tabs-trigger]]:after:hidden [&_[data-slot=tabs-trigger]]:focus-visible:ring-inset [&_[data-slot=tabs-trigger]]:focus-visible:text-foreground",
+          // Each tab is the box of a `SlidingNav` link (no top padding, no
+          // border), so every bar, and `SlidingBarSkeleton`, is one height.
+          "w-full justify-start gap-4 rounded-none border-b p-0 [&_[data-slot=tabs-trigger]]:flex-none [&_[data-slot=tabs-trigger]]:rounded-none [&_[data-slot=tabs-trigger]]:border-0 [&_[data-slot=tabs-trigger]]:px-1 [&_[data-slot=tabs-trigger]]:pt-0 [&_[data-slot=tabs-trigger]]:pb-2.5 [&_[data-slot=tabs-trigger]]:after:hidden [&_[data-slot=tabs-trigger]]:focus-visible:ring-inset [&_[data-slot=tabs-trigger]]:focus-visible:text-foreground",
           className,
         )}
         {...props}

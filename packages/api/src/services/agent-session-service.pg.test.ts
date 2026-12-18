@@ -438,7 +438,7 @@ describe.skipIf(!PROOF_URL)("agent sessions (real PostgreSQL)", () => {
       expect(session.startedBy).toMatchObject({
         via: "key",
         keyName: "short",
-        yourKey: { id: keyId, login: false, live: true },
+        yourKey: { id: keyId, live: true },
       });
       const never = await start(caller, { end: { never: true }, name: "n" });
       expect(never.session.expiresAt).toEqual(keyEnd);
@@ -962,9 +962,7 @@ describe.skipIf(!PROOF_URL)("agent sessions (real PostgreSQL)", () => {
 
     it("a key moved to another vault leaves the old vault's sessions for good", async () => {
       const { session } = await start(person(), { services: [KEY_A, APP_A] });
-      await services.moveService(person(), KEY_A, VAULT_2, undefined, {
-        count: 0,
-      });
+      await services.moveService(person(), KEY_A, VAULT_2, undefined);
       const after = await sessions.getAgentSession(person(), session.id, NOW);
       expect(after.services.map((s) => s.id)).toEqual([APP_A]);
       expect(
@@ -1494,41 +1492,6 @@ describe.skipIf(!PROOF_URL)("agent sessions (real PostgreSQL)", () => {
       asks.manyVaults = 0;
       expect(await names(KEY_A)).toEqual(["own-a"]);
       expect(asks).toEqual({ oneVault: 0, manyVaults: 1 });
-    });
-  });
-
-  describe("held for another service's transaction", () => {
-    it("moves the end forward, capped at 90 days and at the starting key's end", async () => {
-      const { session } = await start(person(), { end: { in: 3600 } });
-      const extend = (id: string, organizationId: string, seconds: number) =>
-        db.$transaction(async (tx) => {
-          const held = await sessions.holdLiveSessionInTx(
-            tx,
-            { id, organizationId },
-            NOW,
-          );
-          return sessions.extendAgentSessionInTx(tx, held, seconds, NOW);
-        });
-      expect(await extend(session.id, ORG, 600)).toEqual(
-        new Date(NOW.getTime() + HOUR + 600_000),
-      );
-      expect(await extend(session.id, ORG, 400 * 24 * 3600)).toEqual(
-        new Date(NOW.getTime() + sessions.MAX_SESSION_MS),
-      );
-      const keyEnd = new Date(NOW.getTime() + 2 * HOUR);
-      const keyId = await makeKey("bounded", ["manage"], keyEnd);
-      const byKey = await start(withKey(keyId, ["manage"]), { name: "by-key" });
-      expect(await extend(byKey.session.id, ORG, 24 * 3600)).toEqual(keyEnd);
-      // The session's own organization is part of the hold.
-      expect(await codeOf(extend(session.id, OTHER_ORG, 600))).toBe(
-        "NOT_FOUND",
-      );
-      const never = await start(person(), { name: "n", end: { never: true } });
-      expect(await codeOf(extend(never.session.id, ORG, 600))).toBe(
-        "UNPROCESSABLE",
-      );
-      await sessions.endAgentSession(person(), session.id, NOW);
-      expect(await codeOf(extend(session.id, ORG, 600))).toBe("CONFLICT");
     });
   });
 

@@ -1,12 +1,10 @@
-import type { AccessRequest } from "@/lib/api/v2-access-requests";
 import type {
   AgentSession,
   AgentSessionSummary,
 } from "@/lib/api/v2-agent-sessions";
 
 /**
- * Test data only: one live agent session and one waiting access request,
- * as the API answers them. A test names only what it is about.
+ * Test data only: one live agent session, as the API answers it. A test names only what it is about.
  */
 export const aSessionSummary = (
   over: Partial<AgentSessionSummary> = {},
@@ -14,7 +12,7 @@ export const aSessionSummary = (
   id: "s1",
   name: "qa-7f3a",
   vaultId: "v1",
-  vault: { id: "v1", name: "Engineering", logoUrl: null },
+  vault: { id: "v1", name: "Engineering", logoUrl: null, color: "navy" },
   kind: null,
   provider: null,
   runtime: null,
@@ -46,25 +44,5 @@ export const aSession = (over: Partial<AgentSession> = {}): AgentSession => ({
     },
     { id: "svc2", kind: "app", name: "GitHub", app: "github", shared: false },
   ],
-  ...over,
-});
-
-export const anAccessRequest = (
-  over: Partial<AccessRequest> = {},
-): AccessRequest => ({
-  id: "r1",
-  vaultId: "v1",
-  sessionId: "s1",
-  sessionName: "qa-7f3a",
-  kind: "service",
-  service: { id: "svc2", name: "GitHub", kind: "app", app: "github" },
-  wanted: "github",
-  moreSeconds: null,
-  reason: "To open the pull request.",
-  status: "pending",
-  url: "https://app.onecli.sh/v/v1?request=r1",
-  createdAt: "2026-11-01T10:00:00.000Z",
-  expiresAt: "2026-11-01T11:00:00.000Z",
-  decidedAt: null,
   ...over,
 });

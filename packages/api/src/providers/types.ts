@@ -49,6 +49,12 @@ export interface AuthContext {
   /** The managing key's id, when the caller used one. Safe to log. */
   keyId?: string;
   /**
+   * The device the caller used, when a device key acted as its person:
+   * the device's identity id and its key's id. Safe to log. A session such
+   * a call starts is the device's.
+   */
+  device?: { identityId: string; keyId: string };
+  /**
    * What the key may do, when the caller used a key. Unset for a signed-in
    * session, which may do everything its person can.
    */
@@ -122,22 +128,49 @@ export type SessionThrottle = import("hono").MiddlewareHandler;
 export type AgentSessionRequestThrottle = import("hono").MiddlewareHandler;
 
 /**
- * Edition limit on failed auth key tries (`oc_auth_`), per client address.
- * Only failures count, so many good calls from one address (a build farm
- * behind one NAT) are never slowed, and no identity is ever locked: a
- * stranger sending bad keys for it stops nobody but their own address.
+ * Edition limit on failed tries of an identity's key (`oc_auth_` or
+ * `oc_device_`), per client address.
+ * Only failures stay counted: a good key's try is held only while its
+ * lookup runs. Every try in flight counts against the limit too, so more
+ * than the limit's tries at once from one address (a build farm behind one
+ * NAT starting together) are refused, good keys included, with
+ * `Retry-After: 1`. No identity is ever locked: a stranger sending bad keys
+ * for it stops nobody but their own address.
  * The hosted build injects the Redis counter. With no hook there is none.
  */
 export interface AuthKeyFailureLimit {
   /**
-   * How many seconds this address must wait (the `Retry-After`) because it
-   * failed too often lately, or `null` when it may try. Asked before the
-   * lookup.
+   * Takes a try for this address before its key is looked up, in one step,
+   * so tries sent at the same instant cannot all pass a count read before
+   * any of them added to it. Refused when the address failed as often as
+   * the limit (wait for the rest of the window), or when its failures and
+   * the tries it has in flight reach the limit (wait a second).
    */
-  blockedFor: (address: string) => Promise<number | null>;
-  /** One more failed try from this address. */
-  failed: (address: string) => Promise<void>;
+  reserve: (address: string) => Promise<AuthKeyTryReservation>;
 }
+
+/** Why a try of an identity's key was refused before its lookup. */
+export type AuthKeyRefusal = "failures" | "busy";
+
+/** The answer of {@link AuthKeyFailureLimit.reserve}. */
+export type AuthKeyTryReservation =
+  | {
+      is: "refused";
+      retryAfterSeconds: number;
+      /**
+       * `failures`: the address failed as often as the limit. `busy`: only
+       * its tries in flight are in the way, so a good key waits a second.
+       */
+      why: AuthKeyRefusal;
+    }
+  | {
+      is: "reserved";
+      /**
+       * Ends the try: `failed` counts it as a failure, anything else
+       * (a good key, or a lookup that threw) gives it back.
+       */
+      settle: (outcome: { failed: boolean }) => Promise<void>;
+    };
 
 export interface OAuthOrgHandlers {
   tryHandleOrgAuthorize: (

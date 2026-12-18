@@ -69,7 +69,7 @@ export const VaultsTable = ({
             <TableHead>Vault</TableHead>
             <TableHead className="w-24">Services</TableHead>
             <TableHead className="hidden w-28 sm:table-cell">
-              Live sessions
+              Active sessions
             </TableHead>
             <TableHead className="hidden w-40 md:table-cell">Created</TableHead>
             <TableHead className="w-12">
@@ -114,6 +114,7 @@ export const VaultsTable = ({
                         <VaultTile
                           name={vault.name}
                           logoUrl={vault.logoUrl}
+                          color={vault.color}
                           size="row"
                           className="hidden sm:flex"
                         />

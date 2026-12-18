@@ -16,8 +16,13 @@
  */
 
 /** A new history entry: Back returns to the state before (a tab, a page
- *  of a list, a filter). */
+ *  of a list, a filter). A move to the address already shown adds none: a
+ *  tab reports its change on the press and again on the focus that
+ *  follows, and one click must be one step back. */
 export const pushUrl = (href: string): void => {
+  if (new URL(href, window.location.href).href === window.location.href) {
+    return;
+  }
   window.history.pushState(null, "", href);
 };
 

@@ -80,11 +80,12 @@ export const sessionLine = (
   return where ? `Runs on ${where}` : "";
 };
 
-/** "Live", "Paused", "Expired", "Ended". */
+/** "Active", "Paused", "Expired", "Ended": a live session reads "Active",
+ *  as the list's "Active sessions" tab names it. */
 export const SESSION_STATUS_WORDS: Record<
   AgentSessionSummary["status"],
   string
-> = { live: "Live", paused: "Paused", expired: "Expired", ended: "Ended" };
+> = { live: "Active", paused: "Paused", expired: "Expired", ended: "Ended" };
 
 /**
  * A session that is not over: live, or paused. A paused one's token does
@@ -96,9 +97,21 @@ export const isNotOver = (
 ): boolean => session.status === "live" || session.status === "paused";
 
 /**
+ * A page of sessions in the order the list shows them: the ones that are
+ * not over first, and inside each half the order the API gave, newest
+ * first. Each page is ordered by itself: the API pages by newest first.
+ */
+export const inListOrder = <T extends Pick<AgentSessionSummary, "status">>(
+  sessions: readonly T[],
+): T[] => [
+  ...sessions.filter((session) => isNotOver(session)),
+  ...sessions.filter((session) => !isNotOver(session)),
+];
+
+/**
  * Why a paused session does not work, and when it will. What started it
- * cannot use its vault now: its identity is paused, or the person (the
- * computer's, or the one who started it) can no longer use the vault.
+ * cannot use its vault now: its machine is paused, or the person (the
+ * device's, or the one who started it) can no longer use the vault.
  * Without a name when that account is gone.
  */
 export const pausedSentence = (startedBy: AgentSessionStartedBy): string => {
@@ -113,11 +126,11 @@ export const pausedSentence = (startedBy: AgentSessionStartedBy): string => {
 
 /**
  * Who started a session and how: "Ada Lovelace, in the dashboard", "Ada
- * Lovelace, with the key ci-deploy", "Ada Lovelace, signed in with onecli",
- * "Ada Lovelace approved its request". A person whose account is gone has
- * no name: the session works no more, and the words say so. An identity is
- * its name ("ci-runner"), a computer with its person ("ada-mbp (Ada
- * Lovelace)"), and either keeps its name once deleted.
+ * Lovelace, with the key ci-deploy", "Ada Lovelace approved its request".
+ * A person whose account is gone has no name: the session works no more,
+ * and the words say so. A machine is its name ("ci-runner"), a device its
+ * name with its person ("ada-mbp, Ada Lovelace's device"), and either
+ * keeps its name once deleted.
  */
 export const startedByLabel = (startedBy: AgentSessionStartedBy): string => {
   const { person } = startedBy;
@@ -127,11 +140,9 @@ export const startedByLabel = (startedBy: AgentSessionStartedBy): string => {
         ? `${person}, in the dashboard`
         : "A removed account, in the dashboard";
     case "key": {
-      const how = startedBy.yourKey?.login
-        ? "signed in with onecli"
-        : startedBy.keyName
-          ? `with the key ${startedBy.keyName}`
-          : "with an API key";
+      const how = startedBy.keyName
+        ? `with the key ${startedBy.keyName}`
+        : "with an API key";
       return `${person ?? "A removed account"}, ${how}`;
     }
     case "request":
@@ -140,24 +151,35 @@ export const startedByLabel = (startedBy: AgentSessionStartedBy): string => {
         : "A removed account approved its request";
     case "identity": {
       const { identity } = startedBy;
-      if (!identity) return "An identity";
+      if (!identity) return "A machine or device";
       const whose =
-        identity.kind === "computer" && person ? ` (${person})` : "";
+        identity.kind === "device" && person ? `, ${person}'s device` : "";
       return `${identity.name}${whose}${identity.deleted ? ", deleted" : ""}`;
     }
   }
 };
 
 /**
- * The identity whose page the starter's name opens: a vault's identity
- * that is still there. A computer has no page of its own, and a deleted
- * identity has none any more.
+ * Who started a session, as its Started by fact names them: the machine or
+ * device (as `startedByLabel` says it), else the person, else "A removed
+ * account" once theirs is gone. How a person started it (the dashboard,
+ * a key, a request) is left out.
  */
-export const starterIdentityId = (
+export const starterLabel = (startedBy: AgentSessionStartedBy): string =>
+  startedBy.identity
+    ? startedByLabel(startedBy)
+    : (startedBy.person ?? "A removed account");
+
+/**
+ * The machine whose page the starter's name opens: a vault's machine that
+ * is still there. A device has no page of its own, and a deleted machine
+ * has none any more.
+ */
+export const starterMachineId = (
   startedBy: AgentSessionStartedBy,
 ): string | null => {
   const { identity } = startedBy;
-  return identity && identity.kind === "vault" && !identity.deleted
+  return identity && identity.kind === "machine" && !identity.deleted
     ? identity.id
     : null;
 };
@@ -165,10 +187,16 @@ export const starterIdentityId = (
 /** An ISO time as a day ("3 Nov 2026"), or "" for one that cannot be read. */
 export const dayOf = (iso: string): string => dateLabel(iso);
 
+/** An ISO time's time of day ("14:05"), or "" for one that cannot be read. */
+export const timeOf = (iso: string): string => {
+  const at = Date.parse(iso);
+  return Number.isNaN(at) ? "" : TIME.format(at);
+};
+
 /** An ISO time as a day and a time ("3 Nov 2026, 14:05"), for a title or a fact. */
 export const momentOf = (iso: string): string => {
-  const at = Date.parse(iso);
-  return Number.isNaN(at) ? "" : `${dateLabel(iso)}, ${TIME.format(at)}`;
+  const time = timeOf(iso);
+  return time ? `${dateLabel(iso)}, ${time}` : "";
 };
 
 /**
@@ -211,9 +239,10 @@ const aheadOf = (iso: string, now: number): string => {
 type SessionEnd = Pick<AgentSessionSummary, "status" | "expiresAt" | "endedAt">;
 
 /**
- * The Ends column. A live session: when it stops by itself ("in 5 hours",
- * "14 Dec 2026"), or "Until ended" when it has no end. One that is over:
- * the day it stopped.
+ * The Expires column. A live session: when it stops by itself ("in 5
+ * hours", "14 Dec 2026"), or "Until ended" when it has no end. One that
+ * is over: how and on which day it stopped ("Ended 3 Dec 2026"), so the day
+ * does not read as an end still ahead.
  */
 export const endsLabel = (
   session: SessionEnd,
@@ -222,7 +251,7 @@ export const endsLabel = (
   if (isNotOver(session))
     return session.expiresAt ? aheadOf(session.expiresAt, now) : "Until ended";
   const at = sessionEndedAt(session);
-  return at ? dayOf(at) : "";
+  return at ? `${SESSION_STATUS_WORDS[session.status]} ${dayOf(at)}` : "";
 };
 
 /** When a session that is over stopped: the day it was ended, else the
@@ -230,48 +259,16 @@ export const endsLabel = (
 export const sessionEndedAt = (session: SessionEnd): string | null =>
   isNotOver(session) ? null : (session.endedAt ?? session.expiresAt);
 
-/**
- * One sentence for a session's state, for its own page: "Live. Ends 14 Dec
- * 2026, 14:05.", "Live until someone ends it.", "Ended 3 Dec 2026, 09:12.",
- * "Expired 3 Dec 2026, 09:12." A paused one says only its end here: why it
- * is paused is `pausedSentence`.
- */
-export const stateSentence = (session: SessionEnd): string => {
-  if (session.status === "live")
-    return session.expiresAt
-      ? `Live. Ends ${momentOf(session.expiresAt)}.`
-      : "Live until someone ends it.";
-  if (session.status === "paused")
-    return session.expiresAt
-      ? `Ends ${momentOf(session.expiresAt)}.`
-      : "It has no end date.";
-  const at = sessionEndedAt(session);
-  const word = SESSION_STATUS_WORDS[session.status];
-  return at ? `${word} ${momentOf(at)}.` : `${word}.`;
-};
-
 /** "1 service", "6 services": how many services and sources a session
  *  may use. */
 export const serviceCountLabel = (count: number): string =>
   `${count.toLocaleString()} ${count === 1 ? "service" : "services"}`;
 
-/** The header's last fact: when the session was last used, "Never used"
- *  for one that is not over, and "" for one that ended unused. */
-export const lastUsedFact = (
-  session: Pick<AgentSessionSummary, "lastUsedAt" | "status">,
-  now?: number,
-): string =>
-  session.lastUsedAt
-    ? `Last used ${lastUsed(session, now)}`
-    : isNotOver(session)
-      ? "Never used"
-      : "";
-
 /**
  * What ending does not stop: whoever holds what started the session can
- * start another with it, a key or an identity. Null for a session a person
- * started by hand, for a starter that no longer works, and for an identity
- * that is paused: it starts nothing until it is turned on.
+ * start another with it, a key, a machine or a device. Null for a session
+ * a person started by hand, for a starter that no longer works, and for a
+ * machine that is paused: it starts nothing until it is turned on.
  */
 export const starterNote = (
   startedBy: AgentSessionSummary["startedBy"],
@@ -279,8 +276,9 @@ export const starterNote = (
   if (startedBy.via === "identity") {
     const { identity } = startedBy;
     if (!identity || identity.deleted || identity.paused) return null;
-    const what = identity.kind === "computer" ? "computer" : "identity";
-    return `It was started by ${identity.name}, which can start another. To stop that, pause the ${what}.`;
+    return identity.kind === "device"
+      ? `It was started by ${identity.name}, which can start another. To stop that, sign the device out.`
+      : `It was started by ${identity.name}, which can start another. To stop that, pause the machine.`;
   }
   if (startedBy.via !== "key") return null;
   if (startedBy.yourKey && !startedBy.yourKey.live) return null;
@@ -297,9 +295,24 @@ export const starterNote = (
 export const sessionSearchFrom = (raw: string | null): string =>
   (raw ?? "").trim().slice(0, SESSION_SEARCH_MAX);
 
-/** `?status=` as the list reads it: anything but "ended" is live. */
-export const sessionStateFrom = (raw: string | null): SessionListState =>
-  raw === "ended" ? "ended" : "live";
+/** The list's two tabs: every session, or only the ones not over. */
+export const SESSION_LIST_TABS = ["all", "live"] as const;
+export type SessionListTab = (typeof SESSION_LIST_TABS)[number];
+
+/** Each tab's words, on its bar and on the page's loading bar. */
+export const SESSION_LIST_TAB_WORDS: Record<SessionListTab, string> = {
+  all: "All sessions",
+  live: "Active sessions",
+};
+
+/** `?status=` as the list reads it: anything but "live" is every session. */
+export const sessionStateFrom = (raw: string | null): SessionListTab =>
+  raw === "live" ? "live" : "all";
+
+/** What the API is asked for a tab: live alone, or both (no status). */
+export const sessionStatusOf = (
+  tab: SessionListTab,
+): SessionListState | null => (tab === "live" ? "live" : null);
 
 /** Where a sessions list stands, read from its page's address: `?status=`,
  *  `?q=` and `?cursor=`. */

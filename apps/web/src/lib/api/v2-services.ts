@@ -68,14 +68,18 @@ export const SERVICES_PAGE_SIZE = 50;
 
 const serviceUrl = (id: string) => `/services/${encodeURIComponent(id)}`;
 
-/** One page of a vault's services, newest first. */
+/** One page of a vault's services, newest first. `kind`: that kind alone.
+ *  `limit`: the page size, for a read that needs only the first rows. */
 export const list = (
   vaultId: string,
   cursor: string | null = null,
+  kind: Service["kind"] | null = null,
+  limit: number = SERVICES_PAGE_SIZE,
 ): Promise<V2Page<Service>> =>
   v2Page<Service>(`/vaults/${encodeURIComponent(vaultId)}/services`, {
     cursor: cursor || undefined,
-    limit: String(SERVICES_PAGE_SIZE),
+    kind: kind ?? undefined,
+    limit: String(limit),
   });
 
 export const get = (id: string): Promise<ServiceDetails> =>

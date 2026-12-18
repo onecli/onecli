@@ -1,7 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import { proofDatabaseUrl } from "../../testing/pg-proof.js";
-import type { SessionFreshness } from "../../providers/session-freshness.js";
 import { errorBodySchema } from "./errors.js";
 
 /** What the auth middleware answers today for an org the caller is not in. */
@@ -39,14 +38,6 @@ const ORGS = [ORG_A, ORG_A2, ORG_B, SUSPENDED_ORG];
 const USERS = [USER_A, USER_B];
 const SESSION_A = "Bearer session-of-a";
 const SESSION_B = "Bearer session-of-b";
-
-// The sign-in was confirmed a second before the call: requireRecentSignIn
-// reads its clock before it awaits this, so a time taken at call time could
-// land a millisecond in its future and read as a clock problem.
-const freshness: SessionFreshness = {
-  lastConfirmedAt: async () => new Date(Date.now() - 1_000),
-  confirm: async () => "unsupported",
-};
 
 interface MeBody {
   user: Record<string, unknown>;
@@ -91,7 +82,6 @@ describe.skipIf(!PROOF_URL)("GET /v2/me (real PostgreSQL)", () => {
         },
       },
       {
-        sessionFreshness: freshness,
         hooks: {
           accessCheck: {
             roleOf: async (userId, organizationId) =>

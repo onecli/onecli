@@ -25,9 +25,9 @@ import { buildFeaturesOn } from "./build-features";
  *
  * It reaches the browser two different ways and only one of them is JSON: a
  * refused social sign-up is turned into a redirect whose `?error=` value is
- * the message with spaces replaced by underscores (`callback.mjs`). A token
- * survives that transformation unchanged, so both surfaces can map the same
- * string to the same copy.
+ * the thrown error's `code` (`callback.mjs`). Before 1.7 it was the message
+ * with spaces replaced by underscores. The code and the message are both
+ * this token, so both surfaces map the same string to the same copy.
  */
 export const SIGNUP_BLOCKED_BY_UPGRADE = "SIGNUP_BLOCKED_BY_UPGRADE";
 

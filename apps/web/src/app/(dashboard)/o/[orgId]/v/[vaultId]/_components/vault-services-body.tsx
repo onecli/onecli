@@ -5,6 +5,7 @@ import { useSearchParams } from "next/navigation";
 import { Plus } from "lucide-react";
 import { PageHeader } from "@dashboard/page-header";
 import { Button } from "@onecli/ui/components/button";
+import { useOpenFromLink } from "@/hooks/use-open-from-link";
 import { useOrgApps } from "@/hooks/use-org-apps";
 import type { Vault } from "@/lib/api/v2-vaults";
 import { GitHubOrgAccessDialog } from "@/lib/screens/services/github-org-access-dialog";
@@ -16,6 +17,7 @@ import { SourcesSheet } from "@/lib/screens/sources/sources-sheet";
 import { VaultRowMenu } from "@/lib/screens/vaults/vault-row-menu";
 import { VaultSharedServices } from "@private/vault-shared-services";
 import { DeletedServicesDialog } from "./deleted-services-dialog";
+import { serviceKindFrom } from "./service-kind-words";
 import { VaultServices } from "./vault-services";
 
 /** What `?add=` asks Add service to open on, read as the short link is. */
@@ -48,7 +50,8 @@ export const VaultServicesBody = ({
 }) => {
   const params = useSearchParams();
   const cursor = params.get("cursor") || null;
-  const { id: vaultId, name, logoUrl } = vault;
+  const kind = serviceKindFrom(params.get("kind"));
+  const { id: vaultId, name, logoUrl, color } = vault;
 
   // The link's ask is for the opening it caused. The next Add service
   // starts empty.
@@ -64,10 +67,18 @@ export const VaultServicesBody = ({
   // The dialogs open from a button. When they close, the keyboard goes
   // back to it.
   const opener = useRef<HTMLElement | null>(null);
-  const addService = (from: HTMLElement) => {
+  const addService = (from: HTMLElement, at: AddServiceStart | null = null) => {
     opener.current = from;
+    setStart(at);
     setAddOpen(true);
   };
+  // Get started's link opens Add service too (`?new=1`), empty. No button
+  // opened it, so the keyboard goes where the dialog leaves it.
+  useOpenFromLink(() => {
+    opener.current = null;
+    setStart(null);
+    setAddOpen(true);
+  });
   const returnFocus = (event: Event) => {
     if (!opener.current?.isConnected) return;
     event.preventDefault();
@@ -106,12 +117,13 @@ export const VaultServicesBody = ({
         vaultId={vaultId}
         vaultName={name}
         cursor={cursor}
+        kind={kind}
         onAddService={addService}
       />
       <VaultSharedServices vault={{ id: vaultId, name }} />
 
       <AddServiceDialog
-        vault={{ id: vaultId, name, logoUrl }}
+        vault={{ id: vaultId, name, logoUrl, color }}
         open={addOpen}
         onOpenChange={(next) => {
           setAddOpen(next);

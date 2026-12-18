@@ -28,9 +28,9 @@ const PROMPT_SHAPE = buildConnectPrompt(
  *  when the prompt fills in, on a phone as on the Overview's narrow card.
  *  The box is `bg-muted`, the colour a skeleton draws in by default, so
  *  the words take the next shade up. */
-export const ConnectStepSkeleton = ({ label }: { label?: string } = {}) => (
+export const ConnectStepSkeleton = () => (
   <div aria-hidden="true">
-    <PromptBox label={label} action={<Skeleton className="h-7 w-[72px]" />}>
+    <PromptBox action={<Skeleton className="h-7 w-[72px]" />}>
       <div className={cn(PROMPT_LINES, "select-none")} translate="no">
         <Skeleton className="bg-muted-strong inline box-decoration-clone text-transparent">
           {PROMPT_SHAPE}

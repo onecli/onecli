@@ -62,6 +62,7 @@ vi.mock("@private/vault-share", () => ({
       Share {vaultName} ({vaultId})
     </button>
   ),
+  VaultShareSkeleton: () => null,
 }));
 // The services an admin shared with the vault: their own test file covers
 // the section. Here, only where it sits and which vault it is told.
@@ -88,14 +89,6 @@ vi.mock("@/lib/screens/activity/waiting-box", () => ({
     <p>waiting box of {vault}</p>
   ),
 }));
-// Access requests have their own tests: here, only which vault's.
-vi.mock("@/lib/screens/sessions/waiting-access-requests", () => ({
-  WaitingAccessRequests: ({ vault }: { vault: { id: string } }) => (
-    <p>access requests of {vault.id}</p>
-  ),
-}));
-const accessApi = vi.hoisted(() => ({ list: vi.fn() }));
-vi.mock("@/lib/api/v2-access-requests", () => accessApi);
 // The dialog has its own tests: here, only which vault it starts on.
 vi.mock("@/lib/screens/sessions/new-session-dialog", () => ({
   NewSessionDialog: ({
@@ -163,7 +156,6 @@ const usage = (today: number) => ({
 beforeEach(() => {
   usageApi.summary.mockResolvedValue(usage(0));
   approvalsApi.list.mockResolvedValue({ data: [] });
-  accessApi.list.mockResolvedValue({ data: [], nextCursor: null });
   activityApi.list.mockResolvedValue({ data: [], nextCursor: null });
 });
 
@@ -198,13 +190,13 @@ describe("a vault's Overview: reading", () => {
     expect(screen.queryByRole("tab")).toBeNull();
     expect(
       screen.getByRole("button", { name: /change vault image$/i }),
-    ).toHaveTextContent("En");
+    ).toHaveTextContent("E");
     expect(
       screen.getByRole("button", { name: "Share Engineering (v1)" }),
     ).toBeInTheDocument();
   });
 
-  it("sums the vault up in four numbers", async () => {
+  it("sums the vault up in three numbers, with what waits answered under them", async () => {
     vaultsApi.get.mockResolvedValue({
       ...VAULT,
       serviceCount: 1455,
@@ -214,32 +206,20 @@ describe("a vault's Overview: reading", () => {
     approvalsApi.list.mockResolvedValue({
       data: [{ id: "ap1" }, { id: "ap2" }],
     });
-    accessApi.list.mockResolvedValue({
-      data: [{ id: "r1" }],
-      nextCursor: null,
-    });
     show();
     await waitFor(() =>
       expect(numbers()).toEqual({
         Services: "1,455",
-        "Live sessions": "2",
+        "Active sessions": "2",
         "Requests today (UTC)": "31",
-        // Two held calls and one access request.
-        "Waiting on you": "3",
       }),
     );
     // Today's count, of this vault alone, read over the chart's 14 days so
     // the number and the chart share one answer.
     expect(usageApi.summary).toHaveBeenCalledWith(14, { vault: "v1" });
-    expect(approvalsApi.list).toHaveBeenCalledWith("v1");
-    // Only what nobody answered yet: with no status the API lists the
-    // answered ones too.
-    expect(accessApi.list).toHaveBeenCalledWith({
-      vaultId: "v1",
-      status: "pending",
-    });
-    // What waits is answered here too, with Allow and Deny.
-    expect(screen.getByText("access requests of v1")).toBeInTheDocument();
+    // No number counts what waits: it is listed here, with Approve and
+    // Deny, and the bell counts it.
+    expect(screen.queryByText("Waiting on you")).toBeNull();
     expect(screen.getByText("waiting box of v1")).toBeInTheDocument();
     // The vault's last 14 days of requests, after what waits.
     const chart = screen.getByText("requests chart of v1");
@@ -249,22 +229,6 @@ describe("a vault's Overview: reading", () => {
     ).toBeTruthy();
   });
 
-  // The two reads are first pages. A count of a page is not the count.
-  it("says a plus after Waiting on you when the API has more than the page", async () => {
-    vaultsApi.get.mockResolvedValue(VAULT);
-    usageApi.summary.mockResolvedValue(usage(0));
-    approvalsApi.list.mockResolvedValue({
-      data: [{ id: "ap1" }],
-      nextCursor: null,
-    });
-    accessApi.list.mockResolvedValue({
-      data: [{ id: "r1" }, { id: "r2" }],
-      nextCursor: "c2",
-    });
-    show();
-    await waitFor(() => expect(numbers()["Waiting on you"]).toBe("3+"));
-  });
-
   it("a number that cannot load says so, and the others still show", async () => {
     vaultsApi.get.mockResolvedValue(VAULT);
     usageApi.summary.mockRejectedValue(refusal(503));
@@ -272,9 +236,8 @@ describe("a vault's Overview: reading", () => {
     await waitFor(() =>
       expect(numbers()).toEqual({
         Services: "3",
-        "Live sessions": "2",
+        "Active sessions": "2",
         "Requests today (UTC)": "?",
-        "Waiting on you": "0",
       }),
     );
     expect(screen.getByText("Could not load")).toBeInTheDocument();
@@ -285,7 +248,7 @@ describe("a vault's Overview: reading", () => {
     const { client } = show();
     const card = within(
       await screen.findByRole("region", {
-        name: "No agent session is live on this vault",
+        name: "No agent session is active on this vault",
       }),
     );
     // On the person's own computer no token is needed.
@@ -302,7 +265,7 @@ describe("a vault's Overview: reading", () => {
     await waitFor(() =>
       expect(
         screen.queryByRole("region", {
-          name: "No agent session is live on this vault",
+          name: "No agent session is active on this vault",
         }),
       ).toBeNull(),
     );
@@ -317,7 +280,7 @@ describe("a vault's Overview: reading", () => {
     await screen.findByRole("heading", { level: 1, name: "Engineering" });
     expect(
       screen.queryByRole("region", {
-        name: "No agent session is live on this vault",
+        name: "No agent session is active on this vault",
       }),
     ).toBeNull();
   });
@@ -366,7 +329,7 @@ describe("a vault's Overview: reading", () => {
     expect(activityApi.list).toHaveBeenCalledWith({ vault: "v1" }, null);
     expect(screen.getByRole("link", { name: "All activity" })).toHaveAttribute(
       "href",
-      "/o/o1/v/v1/activity",
+      "/o/o1/usage/activity?vault=v1",
     );
   });
 
@@ -551,7 +514,7 @@ describe("a vault: its image", () => {
     show();
     const button = await tileButton();
     // The vault's initials until it has an image.
-    expect(button).toHaveTextContent("En");
+    expect(button).toHaveTextContent("E");
     expect(fileInput()).toHaveAttribute(
       "accept",
       "image/png,image/jpeg,image/webp,image/gif",
@@ -642,9 +605,9 @@ describe("a vault: its image", () => {
     expect(vaultsApi.removeLogo).toHaveBeenCalledWith("v1");
     // Back to the initials at once.
     await waitFor(async () => expect(await tileImage()).toBeNull());
-    expect(await tileButton()).toHaveTextContent("En");
+    expect(await tileButton()).toHaveTextContent("E");
     // Named by the initials it shows, then what it does.
-    expect(await tileButton()).toHaveAccessibleName("En, change vault image");
+    expect(await tileButton()).toHaveAccessibleName("E, change vault image");
     expect(toast.success).toHaveBeenCalledWith("Image removed");
   });
 
