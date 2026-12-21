@@ -1,5 +1,5 @@
 import { readVaultLink, vaultLinkQuery } from "@/lib/dashboard/vault-link";
-import { shortVaultPath } from "@/lib/navigation";
+import { CLAIM_PATH, shortVaultPath } from "@/lib/navigation";
 
 /**
  * A return parked before sign-in (`postAuthCallbackUrl`): the page that sent
@@ -15,7 +15,20 @@ import { shortVaultPath } from "@/lib/navigation";
  */
 export const POST_AUTH_RETURN_KEY = "postAuthCallbackUrl";
 
-const RETURN_PAGES = ["/start-session"] as const;
+/**
+ * The claim page is parked as its bare path and nothing else: the token of
+ * the agent's link is a fragment, which is never parked here. The page
+ * keeps it itself (`lib/signup-claim/claim-link.ts`).
+ */
+const RETURN_PAGES = [CLAIM_PATH] as const;
+
+/**
+ * The page that answers one agent session's held calls
+ * (`/approve/<vaultId>/<sessionId>`): two ids of ours and
+ * nothing else. The ids are not secrets, and the page asks the API about
+ * them before it shows anything.
+ */
+const APPROVE_RETURN = /^\/approve\/[A-Za-z0-9_-]{1,64}\/[A-Za-z0-9_-]{1,64}$/;
 
 /**
  * Park the current page to come back to after sign-in: its path, or a
@@ -37,6 +50,7 @@ export const parkReturn = (
 /** True for exactly one of the pages a sign-in may return to. */
 export const isReturnPage = (value: string): boolean =>
   RETURN_PAGES.some((page) => page === value) ||
+  APPROVE_RETURN.test(value) ||
   isVaultLinkReturn(value) ||
   CLI_AUTH_RETURN.test(value);
 
@@ -69,18 +83,28 @@ export const cliAuthReturn = (
  *  (an older vault's is a UUID). */
 const VAULT_LINK_PATH = /^\/v\/([a-z0-9-]{1,64})\/?$/;
 
+/** A vault's connect page (`/o/<org>/v/<vault>/connect`), what the short
+ *  link opens once the vault is found. An organization id is the same
+ *  shape as a vault's. */
+const VAULT_CONNECT_PATH =
+  /^\/o\/[a-z0-9-]{1,64}\/v\/([a-z0-9-]{1,64})\/connect\/?$/;
+
 /**
  * The return to park for a vault's short link (`/v/<vault>?add=<app>` and
  * the like: what the gateway hands an agent), or null for any other page.
  * It keeps its query: without it what the agent asked for is lost. Rebuilt
  * from what the link reads as (an app, a host or an id, never a code or a
- * token), so nothing else in the address survives.
+ * token), so nothing else in the address survives. A vault's connect page
+ * parks as its short link too: the short link finds the vault again for
+ * whoever signs in.
  */
 export const vaultLinkReturn = (
   pathname: string,
   params: Pick<URLSearchParams, "get">,
 ): string | null => {
-  const vault = pathname.match(VAULT_LINK_PATH)?.[1];
+  const vault =
+    pathname.match(VAULT_LINK_PATH)?.[1] ??
+    pathname.match(VAULT_CONNECT_PATH)?.[1];
   if (!vault) return null;
   const query = vaultLinkQuery(readVaultLink(params));
   return query ? `${shortVaultPath(vault)}?${query}` : shortVaultPath(vault);

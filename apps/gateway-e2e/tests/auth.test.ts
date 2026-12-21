@@ -19,6 +19,10 @@ describe("proxy authentication", () => {
       expect(res.status).toBe(407);
       expect(res.header("proxy-authenticate")).toContain("Basic");
       expect(res.header("x-onecli-decision")).toBe("unauthenticated");
+      // An agent that sent no working token learns where to go next.
+      expect(res.json()).toMatchObject({ error: "unauthenticated" });
+      expect(res.body).toContain("onecli status");
+      expect(res.body).toContain("https://onecli.sh/docs/for-agents.md");
       // Rejection must happen before egress, not after.
       expect(upstream.requests()).toHaveLength(0);
     },
@@ -81,8 +85,8 @@ describe("proxy authentication", () => {
       await cx.seed();
       const gw = await cx.startGateway();
 
-      // The session itself still gets through. Asked
-      // first: the 20 refusals below block this address (the throttle).
+      // The session itself still gets through. Asked first: the guesses
+      // below count toward the throttle (no token at all never does).
       const tokened = await connectThroughProxy(gw.origin, upstream.authority, {
         token: cx.ids.sessionToken,
       });
@@ -104,8 +108,7 @@ describe("proxy authentication", () => {
         basic("x:NULL"),
         basic("x:undefined"),
         // The session's own id is not a token. (Its token's id alone is
-        // refused in token-families.test.ts: one more refusal here would
-        // be the twenty-first, which the throttle answers.)
+        // refused in token-families.test.ts.)
         basic(`x:${cx.ids.session}`),
       ];
       for (const proxyAuthorization of [...empty, ...guesses]) {

@@ -10,13 +10,17 @@ export interface ServicesTableHeadProps {
   column: string;
 }
 
-/** The services table's header row: the same for its rows and its stand-in. */
+/** The services table's header row: the same for its rows and its
+ *  stand-in. The last column is every row's menu. */
 export const ServicesTableHead = ({ column }: ServicesTableHeadProps) => (
   <TableHeader>
     <TableRow>
       <TableHead className="w-[46%]">Service</TableHead>
       <TableHead className="hidden md:table-cell">{column}</TableHead>
       <TableHead className="w-32 text-right sm:w-36">Permissions</TableHead>
+      <TableHead className="w-12">
+        <span className="sr-only">Actions</span>
+      </TableHead>
     </TableRow>
   </TableHeader>
 );

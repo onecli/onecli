@@ -21,7 +21,14 @@
 Put your API keys, LLM keys and connected apps in a vault as services, then start an agent session for the ones an agent needs. The agent keeps calling GitHub, Stripe or OpenAI exactly as it does today, and the OneCLI gateway attaches the right key on the way out. The agent never gets the key itself, so there's nothing for it to print, log or leak.
 
 > [!NOTE]
-> **Are you an agent?** Run `onecli status` to check whether you have an agent session. If you don't, run `onecli connect` and show your person the link and code it prints. They pick the services and approve, and your session starts.
+> **Are you an agent?** Run `onecli status` first (on a self-hosted OneCLI, set `ONECLI_API_HOST` to its API address before any command). If you have no session yet, whose computer you run on decides:
+>
+> - **Your own computer:** `onecli signup --computer agent --services <apps>`
+> - **Your person's computer, with them there:** `onecli login`, then show them the link it prints
+> - **Your person's computer, with them away:** `onecli signup --computer person --services <apps>`
+> - **A token you were given:** `onecli connect --token -`, with the token on standard input
+>
+> `signup` prints a `message_for_person`. Send it to your person as it is. The full steps are at [onecli.sh/docs/for-agents.md](https://onecli.sh/docs/for-agents.md), and calling APIs at [onecli.sh/skill.md](https://onecli.sh/skill.md).
 
 <p align="center">
   <a href="#the-problem">The problem</a> ·
@@ -103,7 +110,7 @@ An agent session is a token for the services you pick from one vault, with an en
 
 - **On your own computer:** `onecli run --vault Engineering -- claude` starts a session with your sign-in and ends it when the command exits. The agent never holds the token.
 - **For a server, a sandbox or CI:** click **New agent session** on the vault's **Agent sessions** page, or run `onecli sessions create`. The token is shown once. Pass it to the place the agent runs.
-- **When the agent has nothing yet:** it runs `onecli connect` and shows you a link and a code. You pick the vault and the services, and approve.
+- **When the agent has nothing yet:** it signs itself up with `onecli signup` and sends you a link and a code. You sign in, check the code, and claim it into the vault you pick.
 
 Every session shows up on the vault's **Agent sessions** page with who started it, its services and its end date. You can add or remove services, move the end date, or end it whenever you like.
 
@@ -125,7 +132,7 @@ It keeps making API calls the way it always did. The gateway checks that the ses
 - **Sandboxes:** E2B, Daytona, boat, Modal and Vercel Sandbox. An agent in Docker, on a Linux server, in a CI job or on a Mac can use an agent session too. On Windows, use WSL.
 - **Connected apps:** GitHub, GitLab, Gmail, Google Drive, Google Calendar, Linear, Notion, Jira, Salesforce, HubSpot, Sentry, Datadog and more, about 75 apps in all. Most of them sign in with OAuth, so there's no key to copy. On a self-hosted install, those need your own OAuth app first, which you add in Settings.
 - **API keys and LLM keys:** Stripe, OpenAI, Anthropic, and anything else that takes a key. Postgres too.
-- **Password managers:** a vault can also fetch keys on demand from [Bitwarden or 1Password](docs/vault-integration.md), so they're never stored in OneCLI.
+- **Secret managers:** a vault can also fetch keys on demand from [Bitwarden or 1Password](docs/vault-integration.md), so they're never stored in OneCLI.
 
 <br>
 

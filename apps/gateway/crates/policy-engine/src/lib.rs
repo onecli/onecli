@@ -24,6 +24,7 @@ mod enforce;
 mod evaluate;
 mod graphql;
 mod inject_select;
+mod lfs;
 mod loaders;
 mod secret_reads;
 
@@ -46,4 +47,5 @@ pub use enforce::{
     evaluate, load_connect_v2, needs_body_buffer, preview, would_allow, PreviewDecision,
 };
 pub use inject_select::derive_inject_selection;
+pub use lfs::{classify_lfs_batch_body, LfsOpKind};
 pub use secret_reads::secret_read;

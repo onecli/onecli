@@ -5,7 +5,10 @@ import {
   fromOf,
   providerWords,
   rangeLabel,
+  repeatedNames,
   requestWords,
+  outcomeVariant,
+  outcomeWords,
   resultWords,
   shortId,
   statusTone,
@@ -69,6 +72,42 @@ describe("activity words", () => {
     expect(resultWords(null)).toBe("Not recorded");
   });
 
+  it("says how a held request ended, and that it asked while that is not known", () => {
+    const held = (approval: "approved" | "denied" | "expired" | null) =>
+      outcomeWords({ result: "approval", approval });
+    expect(held("approved")).toBe("Approved");
+    expect(held("denied")).toBe("Denied");
+    expect(held("expired")).toBe("Ran out");
+    expect(held(null)).toBe("Asked for approval");
+  });
+
+  it("words every other result as before, whatever the row says of an approval", () => {
+    for (const approval of ["approved", "denied", "expired", null] as const) {
+      expect(outcomeWords({ result: "allowed", approval })).toBe("Allowed");
+      expect(outcomeWords({ result: "blocked", approval })).toBe("Blocked");
+      expect(outcomeWords({ result: "rate_limited", approval })).toBe(
+        "Rate limited",
+      );
+      expect(outcomeWords({ result: null, approval })).toBe("Not recorded");
+    }
+  });
+
+  it("colours a held request by how it ended: approved as allowed, denied as blocked, the rest as asked", () => {
+    const held = (approval: "approved" | "denied" | "expired" | null) =>
+      outcomeVariant({ result: "approval", approval });
+    expect(held("approved")).toBe("allow");
+    expect(held("denied")).toBe("never");
+    expect(held("expired")).toBe("ask");
+    expect(held(null)).toBe("ask");
+  });
+
+  it("colours every other result as before, whatever the row says of an approval", () => {
+    for (const approval of ["approved", "denied", "expired", null] as const) {
+      expect(outcomeVariant({ result: "blocked", approval })).toBe("never");
+      expect(outcomeVariant({ result: "rate_limited", approval })).toBe("ask");
+    }
+  });
+
   it("says the gateway stepped in only when it blocked, held or rate limited", () => {
     expect(steppedIn("blocked")).toBe(true);
     expect(steppedIn("approval")).toBe(true);
@@ -90,6 +129,15 @@ describe("activity words", () => {
     expect(sessionWords({ sessionName: null, sessionId: "abcdefghijk" })).toBe(
       "Removed session abcdefgh…",
     );
+  });
+
+  it("finds the names that repeat, matched as they are shown", () => {
+    expect([
+      ...repeatedNames(["claude · laptop", "docs", "claude · laptop", "Docs"]),
+    ]).toEqual(["claude · laptop"]);
+    // A name three sessions share is one repeated name.
+    expect([...repeatedNames(["a", "a", "a"])]).toEqual(["a"]);
+    expect(repeatedNames([]).size).toBe(0);
   });
 
   it("reads the time span, and an unknown one is any time", () => {

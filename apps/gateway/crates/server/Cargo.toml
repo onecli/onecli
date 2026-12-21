@@ -41,5 +41,5 @@ base64 = { workspace = true }
 # The proxy crate's Postgres fixtures and cache seed, for the door tests.
 proxy = { path = "../proxy", features = ["test-support"] }
 # For a pool that never connects: `ExternalSourceService::new` takes one,
-# and the test of who may ask a password manager builds the service.
+# and the test of who may ask a secret manager builds the service.
 sqlx = { workspace = true }

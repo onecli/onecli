@@ -1,6 +1,5 @@
 "use client";
 
-import Link from "next/link";
 import { Skeleton } from "@onecli/ui/components/skeleton";
 import {
   Table,
@@ -10,10 +9,9 @@ import {
   TableHeader,
   TableRow,
 } from "@onecli/ui/components/table";
-import { cn } from "@onecli/ui/lib/utils";
 import { useVaultIntent } from "@/hooks/use-vault-intent";
 import type { Vault } from "@/lib/api/v2-vaults";
-import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
+import { RowName } from "@/lib/components/row-name";
 import { vaultPath } from "@/lib/navigation";
 import { VaultRowMenu } from "@/lib/screens/vaults/vault-row-menu";
 import { VaultTile } from "@/lib/screens/vaults/vault-tile";
@@ -108,35 +106,28 @@ export const VaultsTable = ({
                 const second = vaultSecondLine(vault, shared);
                 return (
                   <TableRow key={vault.id}>
-                    <TableCell className="max-w-0 whitespace-normal">
-                      <div className="flex min-w-0 items-center gap-3">
-                        {/* Gives way on a phone, as an agent's tile. */}
-                        <VaultTile
-                          name={vault.name}
-                          logoUrl={vault.logoUrl}
-                          color={vault.color}
-                          size="row"
-                          className="hidden sm:flex"
-                        />
-                        <div className="min-w-0">
-                          <Link
-                            href={vaultPath(orgId, vault.id)}
-                            className={cn(
-                              TEXT_LINK_CLASS,
-                              "block truncate text-sm font-medium",
-                            )}
-                            title={vault.name}
-                            {...intent(vault.id)}
-                          >
-                            {vault.name}
-                          </Link>
-                          {second !== null ? (
-                            <span className="text-muted-foreground block truncate font-mono text-xs">
-                              {second}
-                            </span>
-                          ) : null}
-                        </div>
-                      </div>
+                    <TableCell className="max-w-0">
+                      <RowName
+                        name={vault.name}
+                        href={vaultPath(orgId, vault.id)}
+                        linkProps={intent(vault.id)}
+                        tile={
+                          // Gives way on a phone, as an agent's tile.
+                          <VaultTile
+                            name={vault.name}
+                            logoUrl={vault.logoUrl}
+                            color={vault.color}
+                            size="row"
+                            className="hidden sm:flex"
+                          />
+                        }
+                      >
+                        {second !== null ? (
+                          <span className="text-muted-foreground truncate font-mono text-xs">
+                            {second}
+                          </span>
+                        ) : null}
+                      </RowName>
                     </TableCell>
                     <TableCell className="tabular-nums">
                       {vault.serviceCount}

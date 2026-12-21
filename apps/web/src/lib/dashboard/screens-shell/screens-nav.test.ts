@@ -7,7 +7,7 @@ import {
 } from "./screens-nav";
 
 describe("screensNavRows", () => {
-  it("lists the open vault's Overview, Agent sessions, Services and Access, in order: Activity is Usage's", () => {
+  it("lists the open vault's Overview, Agent sessions, Services, Secret managers and Access, in order: Activity is Usage's", () => {
     expect(
       screensNavRows("o1", "v1").map(({ id, title, href }) => [
         id,
@@ -18,12 +18,14 @@ describe("screensNavRows", () => {
       ["overview", "Overview", "/o/o1/v/v1"],
       ["sessions", "Agent sessions", "/o/o1/v/v1/sessions"],
       ["services", "Services", "/o/o1/v/v1/services"],
+      ["secret-managers", "Secret managers", "/o/o1/v/v1/secret-managers"],
       ["access", "Access", "/o/o1/v/v1/access"],
     ]);
   });
 
   it("leads to the organization's home, which forwards to a vault, when none is known", () => {
     expect(screensNavRows("o1", null).map((row) => row.href)).toEqual([
+      "/o/o1",
       "/o/o1",
       "/o/o1",
       "/o/o1",

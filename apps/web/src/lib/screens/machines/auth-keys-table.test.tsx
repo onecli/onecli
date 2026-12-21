@@ -52,3 +52,42 @@ describe("a machine's auth keys table while its first page loads", () => {
     },
   );
 });
+
+describe("a machine's auth keys table, by each key's end", () => {
+  it("says a key with no end stops when unused, and dates one that has an end", () => {
+    table(
+      [
+        anAuthKey({ id: "ak1", name: "No end", expiresAt: null }),
+        anAuthKey({
+          id: "ak2",
+          name: "Old key",
+          expiresAt: "2099-01-01T00:00:00.000Z",
+        }),
+      ],
+      false,
+    );
+    const [, noEnd, withEnd] = screen.getAllByRole("row");
+    expect(screen.getByRole("columnheader", { name: "Ends" })).toBeVisible();
+    expect(noEnd).toHaveTextContent("After 90 days unused");
+    expect(withEnd).not.toHaveTextContent("unused");
+    expect(withEnd).toHaveTextContent("2099");
+  });
+
+  it("marks a key with no end that went unused too long as expired", () => {
+    table(
+      [
+        anAuthKey({
+          id: "ak1",
+          name: "Idle key",
+          expiresAt: null,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          lastUsedAt: "2026-08-01T00:00:00.000Z",
+        }),
+      ],
+      false,
+    );
+    const [, idle] = screen.getAllByRole("row");
+    expect(idle).toHaveTextContent("Expired");
+    expect(idle).not.toHaveTextContent("After 90 days unused");
+  });
+});

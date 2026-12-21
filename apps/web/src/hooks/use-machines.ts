@@ -9,11 +9,12 @@ import {
 } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { useQueryKeys } from "@/hooks/use-query-keys";
+import { newIdempotencyKey } from "@/lib/api/idempotency-key";
 import { keepPreviousWithin } from "@/lib/api/keep-previous";
 import type { QueryKeys } from "@/lib/api/keys";
 import { firstPage } from "@/lib/api/pagination";
 import { rowFromCachedLists } from "@/lib/api/row-from-cached-lists";
-import type { V2Page } from "@/lib/api/v2-client";
+import { V2ApiError, type V2Page } from "@/lib/api/v2-client";
 import {
   change,
   create,
@@ -36,7 +37,11 @@ import { retryUnlessRefused } from "@/lib/screens/refusals";
  * first. The last page of the same vault stays on screen, marked stale,
  * while the next loads.
  */
-export const useVaultMachines = (vaultId: string, cursor: string | null) => {
+export const useVaultMachines = (
+  vaultId: string,
+  cursor: string | null,
+  { enabled = true }: { enabled?: boolean } = {},
+) => {
   const queryKeys = useQueryKeys();
   return useQuery<V2Page<Machine>>({
     queryKey: queryKeys.v2.machines.list(vaultId, cursor),
@@ -46,6 +51,7 @@ export const useVaultMachines = (vaultId: string, cursor: string | null) => {
       queryKeys.v2.machines.vaultLists(vaultId),
     ),
     retry: retryUnlessRefused,
+    enabled,
   });
 };
 
@@ -145,6 +151,53 @@ export const useCreateMachine = () => {
   return useMutation<Machine, Error, CreateMachineInput>({
     mutationFn: ({ vaultId, machine, idempotencyKey }) =>
       create(vaultId, machine, idempotencyKey),
+    onSuccess: () => {
+      void afterMachineWrite(queryClient, queryKeys);
+    },
+  });
+};
+
+/** The vault's machine with exactly this name, read page by page, or
+ *  null. Names are unique in a vault. */
+const findMachineNamed = async (
+  vaultId: string,
+  name: string,
+): Promise<Machine | null> => {
+  let cursor: string | null = null;
+  do {
+    const page: V2Page<Machine> = await listOfVault(vaultId, cursor);
+    const found = page.data.find((machine) => machine.name === name);
+    if (found) return found;
+    cursor = page.nextCursor;
+  } while (cursor !== null);
+  return null;
+};
+
+export interface NamedMachineInput {
+  vaultId: string;
+  name: string;
+}
+
+/**
+ * The vault's machine with this name, made when there is none
+ * (`POST /v2/vaults/{id}/machines`, with no auth key yet). A 409 says the
+ * name is taken: an earlier try, or a teammate, made it, so it is read
+ * and used. Its refusals show where it was asked.
+ */
+export const useNamedMachine = () => {
+  const queryKeys = useQueryKeys();
+  const queryClient = useQueryClient();
+  return useMutation<Machine, Error, NamedMachineInput>({
+    mutationFn: async ({ vaultId, name }) => {
+      try {
+        return await create(vaultId, { name }, newIdempotencyKey());
+      } catch (error) {
+        const taken = error instanceof V2ApiError && error.status === 409;
+        const found = taken ? await findMachineNamed(vaultId, name) : null;
+        if (found) return found;
+        throw error;
+      }
+    },
     onSuccess: () => {
       void afterMachineWrite(queryClient, queryKeys);
     },

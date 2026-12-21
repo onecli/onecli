@@ -8,19 +8,12 @@ import { Label } from "@onecli/ui/components/label";
 import { NameField } from "@/lib/components/name-field";
 import { RequestIdLine } from "@/lib/components/request-id-line";
 import type { KeyProblem } from "@/lib/screens/keys/key-words";
-import { AuthKeyExpiryField } from "./auth-key-expiry-field";
-import {
-  MACHINE_DESCRIPTION_MAX,
-  MACHINE_NAME_MAX,
-  type AuthKeyExpiryChoice,
-} from "./machine-words";
+import { MACHINE_DESCRIPTION_MAX, MACHINE_NAME_MAX } from "./machine-words";
 
-/** What the person has typed and picked in "New machine". */
+/** What the person has typed in "New machine". */
 export interface NewMachineDraft {
   name: string;
   description: string;
-  /** When the first auth key ends. */
-  expiry: AuthKeyExpiryChoice;
 }
 
 export interface NewMachineFormProps {
@@ -80,12 +73,6 @@ export const NewMachineForm = ({
           autoComplete="off"
         />
       </div>
-
-      <AuthKeyExpiryField
-        label="Its first auth key expires"
-        value={draft.expiry}
-        onChange={(expiry) => onChange({ ...draft, expiry })}
-      />
 
       {formProblem ? (
         <p role="alert" className="text-destructive text-sm">

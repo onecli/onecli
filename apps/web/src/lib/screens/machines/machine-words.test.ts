@@ -1,13 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { V2ApiError } from "@/lib/api/v2-client";
 import {
-  AUTH_KEY_EXPIRY_OPTIONS,
-  DEFAULT_AUTH_KEY_EXPIRY,
   UNUSED_AFTER_DAYS,
   activeSessionCountLabel,
   authKeyCountLabel,
   authKeyLines,
+  authKeyStopped,
   changeMachineProblem,
+  connectedByLabel,
+  connectorLabel,
   createAuthKeyProblem,
   createMachineProblem,
   deleteMachineProblem,
@@ -15,9 +16,7 @@ import {
   machineDescriptionProblem,
   machineNameProblem,
   machineSessionsWords,
-  isAuthKeyExpiryChoice,
   isUnused,
-  madeByLabel,
   pauseSentence,
   revokeAuthKeyProblem,
 } from "./machine-words";
@@ -34,22 +33,6 @@ const refusal = (status: number) =>
 const DAY_MS = 24 * 60 * 60 * 1000;
 const NOW = Date.parse("2026-06-01T12:00:00.000Z");
 const daysAgo = (days: number) => new Date(NOW - days * DAY_MS).toISOString();
-
-describe("the choices of an auth key's end", () => {
-  it("offers 30 days, 90 days and one year, and never no expiry", () => {
-    expect(AUTH_KEY_EXPIRY_OPTIONS.map((o) => o.label)).toEqual([
-      "30 days",
-      "90 days",
-      "One year",
-    ]);
-    expect(isAuthKeyExpiryChoice("none")).toBe(false);
-    expect(isAuthKeyExpiryChoice("365")).toBe(true);
-  });
-
-  it("starts on 90 days", () => {
-    expect(DEFAULT_AUTH_KEY_EXPIRY).toBe("90");
-  });
-});
 
 describe("isUnused", () => {
   it("is not unused the day before the limit, and is on the day", () => {
@@ -79,6 +62,28 @@ describe("isUnused", () => {
 
   it("does not call out a machine whose date cannot be read", () => {
     expect(isUnused({ createdAt: "not a date", lastUsedAt: null }, NOW)).toBe(
+      false,
+    );
+  });
+});
+
+describe("authKeyStopped", () => {
+  const made = daysAgo(400);
+
+  it("stops a key with no end once it went unused too long, as the API does", () => {
+    const unused = (days: number) => ({
+      expiresAt: null,
+      createdAt: made,
+      lastUsedAt: daysAgo(days),
+    });
+    expect(authKeyStopped(unused(UNUSED_AFTER_DAYS - 1), NOW)).toBe(false);
+    expect(authKeyStopped(unused(UNUSED_AFTER_DAYS), NOW)).toBe(true);
+  });
+
+  it("stops a key with an end at its end, however recently it was used", () => {
+    const used = { createdAt: made, lastUsedAt: daysAgo(0) };
+    expect(authKeyStopped({ ...used, expiresAt: daysAgo(1) }, NOW)).toBe(true);
+    expect(authKeyStopped({ ...used, expiresAt: daysAgo(-1) }, NOW)).toBe(
       false,
     );
   });
@@ -164,16 +169,26 @@ describe("a machine's own words", () => {
     );
   });
 
-  it("says who made it, and with which key when one did", () => {
-    expect(
-      madeByLabel({ createdBy: { person: "Dana Levi", keyName: null } }),
-    ).toBe("Dana Levi");
-    expect(
-      madeByLabel({ createdBy: { person: "Dana Levi", keyName: "ci-deploy" } }),
-    ).toBe("Dana Levi, with the key ci-deploy");
-    expect(madeByLabel({ createdBy: { person: null, keyName: null } })).toBe(
-      "A removed account",
+  it("says who connected it, with which key, and that they left", () => {
+    const by = (person: string | null, keyName: string | null, left = false) =>
+      connectedByLabel({ createdBy: { person, keyName, left } });
+    expect(by("Dana Levi", null)).toBe("Connected by Dana Levi");
+    expect(by("Dana Levi", null, true)).toBe("Connected by Dana Levi (left)");
+    expect(by("Dana Levi", "ci-deploy")).toBe(
+      "Connected by Dana Levi, with the key ci-deploy",
     );
+    expect(by(null, null, true)).toBe("Connected by a removed account");
+    // Under a "Connected by" heading, the name alone.
+    expect(
+      connectorLabel({
+        createdBy: { person: "Dana Levi", keyName: null, left: true },
+      }),
+    ).toBe("Dana Levi (left)");
+    expect(
+      connectorLabel({
+        createdBy: { person: null, keyName: null, left: true },
+      }),
+    ).toBe("A removed account");
   });
 
   it("says what a pause stops, with the sessions only when there are some", () => {

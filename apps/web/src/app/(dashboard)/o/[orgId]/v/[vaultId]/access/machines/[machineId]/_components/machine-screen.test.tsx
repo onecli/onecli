@@ -174,7 +174,7 @@ describe("a machine's page", () => {
     ).toBeVisible();
     expect(screen.getByText("On")).toBeVisible();
     expect(screen.getByText("Runs the nightly build")).toBeVisible();
-    expect(screen.getByText(/Made by Dana Levi on/)).toBeVisible();
+    expect(screen.getByText(/Connected by Dana Levi on/)).toBeVisible();
     expect(screen.getByRole("link", { name: "Access" })).toHaveAttribute(
       "href",
       "/o/o1/v/v1/access?tab=machines",
@@ -711,6 +711,9 @@ describe("a machine's page: its auth keys", () => {
       dialog.getByRole("textbox", { name: "Name" }),
       "GitHub Actions",
     );
+    // No end to pick: the key stops by itself when unused.
+    expect(dialog.queryByRole("combobox")).toBeNull();
+    expect(dialog.getByText("Stops after 90 days unused.")).toBeVisible();
     await userEvent.click(
       dialog.getByRole("button", { name: "Create auth key" }),
     );
@@ -718,7 +721,7 @@ describe("a machine's page: its auth keys", () => {
       await dialog.findByRole("textbox", { name: "The auth key" }),
     ).toHaveValue(PLANTED);
     expect(api.createAuthKey.mock.calls).toEqual([
-      ["mch1", { name: "GitHub Actions", expiresInDays: 90 }],
+      ["mch1", { name: "GitHub Actions" }],
     ]);
     // The first key was not touched.
     expect(api.revokeAuthKey).not.toHaveBeenCalled();

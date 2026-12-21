@@ -108,29 +108,12 @@ describe("control-plane routes", () => {
     expect(await res.text()).toBe(cx.ids.user);
   });
 
-  scenario("answers an unknown vault provider consistently", async (cx) => {
-    await cx.seed({ withApiKey: true });
-    const gw = await cx.startGateway();
-
-    const res = await fetch(`${gw.origin}/v1/vault/not-a-provider/pair`, {
-      ...authed(cx.ids.apiKey),
-      // Provider-specific params. The body must parse before the handler runs,
-      // or the rejection under test is never reached.
-      body: "{}",
-    });
-
-    expect(res.status).toBe(400);
-    expect(await res.json()).toMatchObject({
-      error: "unknown vault provider: not-a-provider",
-    });
-  });
-
   scenario("allows the dashboard's preflight headers", async (cx) => {
     await cx.seed({ withApiKey: true });
     const gw = await cx.startGateway();
 
     const origin = "http://127.0.0.1:10254";
-    const res = await fetch(`${gw.origin}/v1/vault/bitwarden/status`, {
+    const res = await fetch(`${gw.origin}/v1/cache/invalidate`, {
       method: "OPTIONS",
       headers: {
         origin,
@@ -141,7 +124,7 @@ describe("control-plane routes", () => {
 
     expect(res.headers.get("access-control-allow-origin")).toBe(origin);
     expect(res.headers.get("access-control-allow-credentials")).toBe("true");
-    // `x-workspace-id` is how the dashboard scopes a vault call to the active
+    // `x-workspace-id` is how the dashboard scopes a call to the active
     // workspace. Dropping it from the allow-list breaks that dialog in the
     // browser only — no server-side test would notice.
     expect(res.headers.get("access-control-allow-headers")).toContain(

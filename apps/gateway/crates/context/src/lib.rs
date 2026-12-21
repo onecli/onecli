@@ -22,7 +22,6 @@ use approval::ApprovalStore;
 use ca::CertificateAuthority;
 use cache::CacheStore;
 use crypto::CryptoService;
-use external_source::onepassword::OnePasswordSourceProvider;
 
 pub use refresh_gate::RefreshGate;
 
@@ -37,6 +36,10 @@ pub struct ProxyContext {
     /// The proxy credential this session authenticated with. Always present:
     /// both proxy handlers refuse untokened requests before building a context.
     pub session_token: String,
+    /// When the session's organization ends unless a person claims it, in
+    /// milliseconds since the epoch (`db::SessionRow::unclaimed_until_ms`).
+    /// `None` for every organization a person has.
+    pub unclaimed_until_ms: Option<i64>,
 }
 
 /// Never prints the token, so a context one `?` away from a log line keeps
@@ -49,6 +52,7 @@ impl std::fmt::Debug for ProxyContext {
             .field("session_id", &self.session_id)
             .field("session_name", &self.session_name)
             .field("session_token", &"<redacted>")
+            .field("unclaimed_until_ms", &self.unclaimed_until_ms)
             .finish()
     }
 }
@@ -75,8 +79,6 @@ pub struct GatewayState {
     pub ws_connector_no_verify: TlsConnector,
     pub policy_engine: Arc<PolicyEngine>,
     pub cache: Arc<dyn CacheStore>,
-    /// Provider-agnostic vault service for credential fetching.
-    pub external_source_service: Arc<external_source::ExternalSourceService>,
     /// Manual approval store for held requests.
     pub approval_store: Arc<dyn ApprovalStore>,
     /// Tells every gateway process that a workspace's cache was flushed
@@ -89,10 +91,9 @@ pub struct GatewayState {
 pub struct PolicyEngine {
     pub pool: sqlx::PgPool,
     pub crypto: Arc<CryptoService>,
-    /// Resolves `op://` references for secrets with `value_source = "onepassword"`.
-    /// The same `Arc` is also registered as an `ExternalSourceService` provider (where it
-    /// acts only as a connection holder — it never races on hostname).
-    pub onepassword: Arc<OnePasswordSourceProvider>,
+    /// The vaults' sources: reads the value of a secret whose
+    /// `value_source` is a provider, and serves the internal source routes.
+    pub sources: Arc<external_source::ExternalSourceService>,
     /// Serializes OAuth refreshes of one connection across every instance
     /// sharing the database, on its own small pool (see [`RefreshGate`]).
     pub refresh_gate: Arc<RefreshGate>,
@@ -287,15 +288,30 @@ impl PolicyEngine {
     #[doc(hidden)]
     pub fn test_with_pool(pool: sqlx::PgPool, lock_wait: std::time::Duration) -> Self {
         use crypto::CryptoService;
+        use external_source::bitwarden::{BitwardenConfig, BitwardenSourceProvider};
         use external_source::onepassword::OnePasswordSourceProvider;
+        use external_source::ExternalSourceService;
 
         let crypto = Arc::new(
             CryptoService::from_base64_key("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
                 .expect("test key"),
         );
-        let onepassword = Arc::new(OnePasswordSourceProvider::new(
+        let sources = Arc::new(ExternalSourceService::new(
+            vec![
+                Arc::new(OnePasswordSourceProvider::new(
+                    pool.clone(),
+                    Arc::clone(&crypto),
+                )),
+                Arc::new(BitwardenSourceProvider::new(
+                    // Never dialed by a test that does not pair.
+                    BitwardenConfig {
+                        proxy_url: "ws://127.0.0.1:9".into(),
+                    },
+                    pool.clone(),
+                    Arc::clone(&crypto),
+                )),
+            ],
             pool.clone(),
-            Arc::clone(&crypto),
         ));
         let refresh_pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(4)
@@ -303,7 +319,7 @@ impl PolicyEngine {
         PolicyEngine {
             pool,
             crypto,
-            onepassword,
+            sources,
             refresh_gate: Arc::new(RefreshGate::with_pool(refresh_pool, lock_wait)),
             // No pepper: a test that checks hashed credentials sets its own.
             credentials: Arc::new(credentials::CredentialHasher::disabled()),
@@ -323,6 +339,7 @@ mod tests {
             session_id: Some("s1".into()),
             session_name: None,
             session_token: "oc_agent_aaaaaaaaaaaa_the-secret-part".into(),
+            unclaimed_until_ms: None,
         };
         let shown = format!("{ctx:?}");
         assert!(!shown.contains("the-secret-part"), "{shown}");

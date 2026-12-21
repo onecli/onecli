@@ -23,11 +23,14 @@ pub mod connect;
 pub mod egress;
 pub mod finalizers;
 pub mod forward;
+pub mod git_answer;
+pub mod git_ops;
 pub mod github_org_access;
 #[cfg(test)]
 mod guidance_connections_pg_test;
 pub mod hints;
 pub mod hooks;
+pub mod links;
 mod log_redact;
 pub mod method_override;
 pub mod mitm;
@@ -47,12 +50,16 @@ mod session_pg_test;
 mod session_stream;
 #[cfg(test)]
 mod shared_github_source_pg_test;
+mod source_refresh;
+#[cfg(test)]
+mod source_value_pg_test;
 pub mod stale_token;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod throttle;
 pub mod transforms;
 pub mod tunnel;
+pub mod unclaimed;
 #[cfg(test)]
 mod vault_borrow_pg_test;
 #[cfg(test)]

@@ -30,7 +30,7 @@ const LEVELS = [
   {
     value: "never",
     Icon: Ban,
-    on: "aria-checked:bg-muted aria-checked:text-foreground",
+    on: "aria-checked:bg-destructive-wash aria-checked:text-destructive-foreground",
   },
 ] as const satisfies readonly {
   value: PermissionLevel;
@@ -57,7 +57,7 @@ export interface LevelControlProps {
 /**
  * Always allow, Needs approval or Never, for one tool or one service: three
  * ghost icon buttons with no box around them, the chosen one on a tint
- * (green for allow, blue for ask, neutral for never). Each value has an
+ * (green for allow, blue for ask, red for never). Each value has an
  * icon and a name, so colour is never the only sign.
  */
 export const LevelControl = ({

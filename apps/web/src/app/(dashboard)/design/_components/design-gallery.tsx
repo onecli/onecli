@@ -5,7 +5,6 @@ import { ChartBlock } from "./chart-block";
 import { FeedbackBlock } from "./feedback-block";
 import { GalleryThemeSwitch } from "./gallery-theme-switch";
 import { InputBlock } from "./input-block";
-import { MoveBlock } from "./move-block";
 import { NavigationBlock } from "./navigation-block";
 import { PermissionBlock } from "./permission-block";
 import { SidebarBlock } from "./sidebar-block";
@@ -23,7 +22,6 @@ export const GALLERY_SECTIONS = [
   { id: "input", name: "Input" },
   { id: "badge", name: "Badge" },
   { id: "what-agents-may-do", name: "What agents may do" },
-  { id: "move-dialog", name: "Move dialog" },
   { id: "alert-empty-and-skeleton", name: "Alert, Empty and Skeleton" },
   {
     id: "breadcrumb-pagination-and-kbd",
@@ -75,7 +73,6 @@ export const DesignGallery = () => (
       <InputBlock />
       <BadgeBlock />
       <PermissionBlock />
-      <MoveBlock />
       <FeedbackBlock />
       <NavigationBlock />
       <ChartBlock />

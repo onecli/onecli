@@ -17,6 +17,8 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@onecli/ui/components/popover";
+import { Skeleton } from "@onecli/ui/components/skeleton";
+import { cn } from "@onecli/ui/lib/utils";
 import { useMe } from "@/hooks/use-me";
 import { useVault, useVaultPicker } from "@/hooks/use-vaults";
 import {
@@ -62,6 +64,15 @@ export const ScreensVaultSwitcher = ({ orgId }: ScreensVaultSwitcherProps) => {
   const vaults = useVaultPicker(q.trim(), { enabled: mine && open });
 
   if (!mine) return null;
+  // The open vault before its first read: its place, not "Choose a vault".
+  if (openId !== null && current.isPending) {
+    return (
+      <div aria-busy="true">
+        <span className="sr-only">Loading the open vault</span>
+        <Skeleton className="h-7 w-15 sm:w-28" />
+      </div>
+    );
+  }
 
   const go = (href: string) => {
     setOpen(false);
@@ -90,7 +101,9 @@ export const ScreensVaultSwitcher = ({ orgId }: ScreensVaultSwitcherProps) => {
             // A combobox takes no name from its content: named by what it
             // shows, then what it opens.
             aria-label={`${name ?? "Choose a vault"}, switch vault`}
-            className="max-w-[min(16rem,40vw)] min-w-0 shrink gap-2 px-2"
+            // As wide as its name up to 16rem, and the first thing in the
+            // bar to give way.
+            className="touch-reach max-w-64 min-w-0 shrink gap-2 px-2"
           >
             {current.data ? (
               <VaultTile
@@ -100,9 +113,17 @@ export const ScreensVaultSwitcher = ({ orgId }: ScreensVaultSwitcherProps) => {
                 size="sm"
               />
             ) : null}
-            {/* A long name is cut on a narrow screen: its title holds
-                the rest. */}
-            <span className="min-w-0 truncate" title={name ?? undefined}>
+            {/* On a phone an open vault's tile stands for its name, which
+                stays in the button's name. "Choose a vault" has no tile,
+                so it stays. Elsewhere a long name is cut on a narrow
+                screen, and its title holds the rest. */}
+            <span
+              className={cn(
+                "min-w-0 truncate",
+                current.data && "max-sm:sr-only",
+              )}
+              title={name ?? undefined}
+            >
               {name ?? "Choose a vault"}
             </span>
             <ChevronsUpDown

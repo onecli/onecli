@@ -33,7 +33,7 @@ export const ScreensApprovalsBell = () => {
         <Button
           variant="ghost"
           size="icon-sm"
-          className="relative"
+          className="touch-reach relative"
           aria-label={waitingLabel(count)}
           title={waitingLabel(count)}
         >

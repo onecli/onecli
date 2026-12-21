@@ -11,13 +11,13 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@onecli/ui/components/empty";
-import { useVaultSessions } from "@/hooks/use-agent-sessions";
 import { useDebouncedSearch } from "@/hooks/use-debounced-search";
 import {
   SESSIONS_PAGE_SIZE,
   type AgentSessionSummary,
 } from "@/lib/api/v2-agent-sessions";
 import { SlidingNav } from "@/lib/components/sliding-tabs-list";
+import { TabsActionRow } from "@/lib/components/tabs-action";
 import { sessionPath } from "@/lib/navigation";
 import { DeadPage } from "@/lib/screens/dead-page";
 import { isDeadCursor, requestIdOf } from "@/lib/screens/refusals";
@@ -26,27 +26,18 @@ import { TrailPager } from "@/lib/screens/trail-pager";
 import { replaceUrl } from "@/lib/shallow-url";
 import { EndSessionDialog } from "./end-session-dialog";
 import { ChangeSessionEndDialog } from "./change-session-end-dialog";
+import { RenameSessionDialog } from "./rename-session-dialog";
 import { SessionsSearch } from "./sessions-search";
 import { SessionsTable } from "./sessions-table";
-import { StartAgainDialog } from "./start-again-dialog";
 import {
   SESSION_LIST_TABS,
   SESSION_LIST_TAB_WORDS,
   inListOrder,
   sessionSearchFrom,
-  sessionStatusOf,
+  type SessionListPlace,
   type SessionListTab,
 } from "./session-words";
-
-/** Where a vault's list of sessions is: its tab, its search, its page. */
-export interface SessionListPlace {
-  /** `?status=`: every session (the default), or `live` for the active. */
-  state: SessionListTab;
-  /** `?q=`: the search, or "" for none. */
-  q: string;
-  /** `?cursor=`: the page of the list, or null for the first. */
-  cursor: string | null;
-}
+import { useSessionListPage } from "./use-session-list-page";
 
 export interface SessionListProps {
   orgId: string;
@@ -62,7 +53,7 @@ export interface SessionListProps {
   start?: React.ReactNode;
   /** What the list says of itself. Unset: a vault's words. */
   words?: SessionListWords;
-  /** Drawn at the end of the toolbar: the page's New agent session. */
+  /** Drawn at the end of the tabs' line: the page's New agent session. */
   toolbarEnd?: React.ReactNode;
   /** This page with a session's panel over it: a row opens its session
    *  there, in place. Left out: a session's name opens it over its vault's
@@ -93,7 +84,7 @@ const VAULT_WORDS: SessionListWords = {
 };
 
 type Acting = {
-  what: "end" | "changeEnd" | "again";
+  what: "rename" | "end" | "changeEnd";
   session: AgentSessionSummary;
 } | null;
 
@@ -102,9 +93,6 @@ type Acting = {
  * first, under two tabs: All sessions and Active sessions (the ones not
  * over), with search and pages. Its place is in the URL, so a reload and a
  * shared link show the same rows. Only one page is ever asked for.
- *
- * An identity's list has no Start again: the new session would be the
- * person's own and never show here.
  */
 export const SessionList = ({
   orgId,
@@ -128,13 +116,7 @@ export const SessionList = ({
 
   const listKey = `${vaultId}\n${identityId ?? ""}\n${state}\n${q}`;
 
-  const sessions = useVaultSessions(
-    vaultId,
-    sessionStatusOf(state),
-    q,
-    cursor,
-    identityId ?? null,
-  );
+  const sessions = useSessionListPage(vaultId, place, identityId ?? null);
   const page = sessions.data?.data;
   // The last tab's rows stay while this one loads, unless it had none: an
   // empty list is this tab's word only once this tab answers.
@@ -221,12 +203,11 @@ export const SessionList = ({
             ((session) => sessionPath(orgId, session.vaultId, session.id))
           }
           inPlace={panelHref !== undefined}
-          state={state}
           sessions={rows}
           stale={sessions.isPlaceholderData}
+          onRename={act("rename")}
           onChangeEnd={act("changeEnd")}
           onEnd={act("end")}
-          onStartAgain={identityId === undefined ? act("again") : undefined}
         />
         {rows ? (
           <TrailPager
@@ -246,34 +227,48 @@ export const SessionList = ({
 
   return (
     <div className="flex flex-col gap-4">
-      {/* Links, not tabs: each is its own address, and Back returns to the
-          other. A tab opens at its first page, in place. */}
-      <SlidingNav
-        label="Which sessions"
-        className="w-full"
-        current={state}
-        inPlace
-        links={SESSION_LIST_TABS.map((tab) => ({
-          key: tab,
-          label: SESSION_LIST_TAB_WORDS[tab],
-          // The search as typed: one still waiting to be asked for goes
-          // along, and is not lost.
-          href: hrefOf({
-            state: tab,
-            q: sessionSearchFrom(typed),
-            cursor: null,
-          }),
-        }))}
+      {/* One line: the tabs, the search past a separator, and the page's
+          button at its end. A list with no session at all has the tabs
+          alone: there is nothing to search. */}
+      <TabsActionRow
+        tabs={
+          // Links, not tabs: each is its own address, and Back returns to
+          // the other. A tab opens at its first page, in place.
+          <SlidingNav
+            label="Which sessions"
+            className="w-full"
+            current={state}
+            inPlace
+            links={SESSION_LIST_TABS.map((tab) => ({
+              key: tab,
+              label: SESSION_LIST_TAB_WORDS[tab],
+              // The search as typed: one still waiting to be asked for
+              // goes along, and is not lost.
+              href: hrefOf({
+                state: tab,
+                q: sessionSearchFrom(typed),
+                cursor: null,
+              }),
+            }))}
+          />
+        }
+        beside={
+          none ? undefined : (
+            <div ref={searchBox} className="w-full sm:w-72">
+              <SessionsSearch value={typed} onChange={search} />
+            </div>
+          )
+        }
+        action={none ? undefined : toolbarEnd}
+      >
+        {body}
+      </TabsActionRow>
+      <RenameSessionDialog
+        session={acting?.what === "rename" ? acting.session : null}
+        open={openFor("rename")}
+        onOpenChange={setOpen}
+        onCloseAutoFocus={returnFocus}
       />
-      {none ? null : (
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div ref={searchBox} className="sm:flex-1">
-            <SessionsSearch value={typed} onChange={search} />
-          </div>
-          {toolbarEnd}
-        </div>
-      )}
-      {body}
       <EndSessionDialog
         session={acting?.what === "end" ? acting.session : null}
         open={openFor("end")}
@@ -286,15 +281,6 @@ export const SessionList = ({
         onOpenChange={setOpen}
         onCloseAutoFocus={returnFocus}
       />
-      {acting?.what === "again" ? (
-        <StartAgainDialog
-          orgId={orgId}
-          session={acting.session}
-          open={open}
-          onOpenChange={setOpen}
-          onCloseAutoFocus={returnFocus}
-        />
-      ) : null}
     </div>
   );
 };

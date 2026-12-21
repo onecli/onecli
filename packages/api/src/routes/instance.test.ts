@@ -97,7 +97,11 @@ describe("GET /v1/instance (deployment posture)", () => {
       await capabilitiesWith(() =>
         caps.installBuildCapabilities(testCapabilities(false)),
       ),
-    ).toEqual({ paidPlans: false, roleChecks: false, passwordSignIn: true });
+    ).toEqual({
+      paidPlans: false,
+      roleChecks: false,
+      passwordSignIn: true,
+    });
   });
 
   it("the hosted answers: plans, role screens, no password sign-in", async () => {
@@ -105,7 +109,11 @@ describe("GET /v1/instance (deployment posture)", () => {
       await capabilitiesWith(() =>
         caps.installBuildCapabilities(testCapabilities(true)),
       ),
-    ).toEqual({ paidPlans: true, roleChecks: true, passwordSignIn: false });
+    ).toEqual({
+      paidPlans: true,
+      roleChecks: true,
+      passwordSignIn: false,
+    });
   });
 
   it("private code loaded but not installed takes the public answers", async () => {

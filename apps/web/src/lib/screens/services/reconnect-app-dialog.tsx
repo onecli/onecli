@@ -62,8 +62,13 @@ export const ReconnectAppDialog = ({
     given,
     onConnected: () => {
       toast.success(`${appName} reconnected`);
+      // The service, and the vault's list: a row reconnected from the list
+      // drops its "Sign in again" as the panel does.
       void queryClient.invalidateQueries({
         queryKey: queryKeys.v2.services.detail(service.id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.v2.services.lists(),
       });
       onClose();
       return null;

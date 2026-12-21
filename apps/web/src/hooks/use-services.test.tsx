@@ -25,7 +25,10 @@ vi.mock("sonner", () => ({
 
 const api = vi.hoisted(() => ({
   list: vi.fn<
-    (vaultId: string, cursor?: string | null) => Promise<V2Page<Service>>
+    (
+      vaultId: string,
+      options?: { cursor?: string | null; kind?: string },
+    ) => Promise<V2Page<Service>>
   >(),
   get: vi.fn<(id: string) => Promise<Service>>(),
   permissions: vi.fn<(id: string) => Promise<ServicePermissions>>(),
@@ -33,13 +36,13 @@ const api = vi.hoisted(() => ({
     vi.fn<
       (id: string, write: PermissionsWrite) => Promise<ServicePermissions>
     >(),
-  move: vi.fn<(id: string, vaultId: string) => Promise<Service>>(),
   remove: vi.fn<(id: string) => Promise<void>>(),
   create:
     vi.fn<
       (vaultId: string, key: NewKey, idempotencyKey: string) => Promise<Service>
     >(),
   setPlainHttp: vi.fn<(id: string, allow: boolean) => Promise<Service>>(),
+  setEnabled: vi.fn<(id: string, enabled: boolean) => Promise<Service>>(),
   replaceValue:
     vi.fn<(id: string, value: string, version: number) => Promise<Service>>(),
 }));
@@ -50,10 +53,11 @@ const {
   useDeleteService,
   useService,
   useServicePermissions,
-  useMoveService,
   useReplaceServiceValue,
   useSaveServicePermissions,
   useSetServicePlainHttp,
+  useTurnOnService,
+  useEveryVaultApp,
   useVaultServices,
 } = await import("./use-services");
 const { V2ApiError } = await import("@/lib/api/v2-client");
@@ -62,6 +66,7 @@ const { toast } = await import("sonner");
 const SERVICE: Service = {
   id: "svc1",
   vaultId: "v1",
+  source: null,
   kind: "api_key",
   name: "Stripe test key",
   app: null,
@@ -160,7 +165,7 @@ describe("the service reads", () => {
     expect(result.current.isPending).toBe(true);
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(result.current.data?.nextCursor).toBe("c2");
-    expect(api.list).toHaveBeenCalledWith("v1", null, null);
+    expect(api.list).toHaveBeenCalledWith("v1", { cursor: null });
     expect(
       client.getQueryData([...queryKeys.v2.services.list("v1"), null]),
     ).toEqual({ data: [SERVICE], nextCursor: "c2" });
@@ -238,6 +243,29 @@ describe("the service reads", () => {
     await waitFor(() => expect(result.current.isError).toBe(true));
     expect(api.get).toHaveBeenCalledTimes(2);
   });
+
+  // An agent's connect link reads it: an app it misses would be connected
+  // a second time.
+  it("every app of a vault: page after page, to the last", async () => {
+    const app = (id: string): Service => ({ ...SERVICE, id, kind: "app" });
+    api.list
+      .mockResolvedValueOnce({ data: [app("a1")], nextCursor: "c2" })
+      .mockResolvedValueOnce({ data: [app("a2")], nextCursor: "c3" })
+      .mockResolvedValueOnce({ data: [app("a3")], nextCursor: null });
+    const { client, wrapper } = setup();
+    const { result } = renderHook(() => useEveryVaultApp("v1"), { wrapper });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(result.current.data?.map((s) => s.id)).toEqual(["a1", "a2", "a3"]);
+    expect(api.list.mock.calls).toEqual([
+      ["v1", { cursor: null, kind: "app" }],
+      ["v1", { cursor: "c2", kind: "app" }],
+      ["v1", { cursor: "c3", kind: "app" }],
+    ]);
+    // Under the vault's list, so every service write asks for it again.
+    expect(
+      client.getQueryData(queryKeys.v2.services.everyApp("v1")),
+    ).toHaveLength(3);
+  });
 });
 
 describe("the service writes", () => {
@@ -295,30 +323,6 @@ describe("the service writes", () => {
     await waitFor(() => expect(writes()).not.toContain(PLANTED));
     expect(client.getMutationCache().getAll()).toHaveLength(0);
     expect(queries()).not.toContain(PLANTED);
-  });
-
-  it("a move asks again for every service list, service, permission, vault and session read, and nothing else", async () => {
-    const moved = { ...SERVICE, vaultId: "v2" };
-    api.move.mockResolvedValue(moved);
-    const { client, wrapper } = setup();
-    const { result } = renderHook(() => useMoveService(), { wrapper });
-    const stale = await staleAfter(client, SEEDED(), () =>
-      result.current.mutateAsync({ id: "svc1", vaultId: "v2" }),
-    );
-    expect(stale).toEqual([
-      "permissions svc1",
-      "permissions svc9",
-      "service svc1",
-      "service svc9",
-      "services list v1",
-      "services list v2",
-      "sessions list",
-      "vault picker",
-      "vault v1",
-      "vaults list",
-    ]);
-    expect(api.move).toHaveBeenCalledWith("svc1", "v2");
-    expect(toast.success).toHaveBeenCalledWith("Service moved");
   });
 
   it("a delete asks again for the lists, the vaults and the session reads, never for a service", async () => {
@@ -381,7 +385,7 @@ describe("the service writes", () => {
       });
       await value.result.current.mutateAsync({
         id: "svc1",
-        value: PLANTED,
+        value: { value: PLANTED },
         version: 0,
       });
     });
@@ -397,22 +401,42 @@ describe("the service writes", () => {
     });
   });
 
+  // The connect link's "Turn on" button: the service comes back for agent
+  // sessions, and the link's reads ask again, so it ends on "connected".
+  it("turning a service on stores the API's answer and asks again for the service reads only", async () => {
+    api.setEnabled.mockResolvedValue({ ...SERVICE, enabled: true });
+    const { client, wrapper } = setup();
+    const turnOn = renderHook(() => useTurnOnService(), { wrapper });
+    const stale = await staleAfter(
+      client,
+      { ...SEEDED(), "every app v1": k().services.everyApp("v1") },
+      () => turnOn.result.current.mutateAsync({ id: "svc1" }),
+    );
+    expect(api.setEnabled).toHaveBeenCalledWith("svc1", true);
+    expect(stale).toEqual([
+      "every app v1",
+      "service svc1",
+      "service svc9",
+      "services list v1",
+      "services list v2",
+    ]);
+    expect(client.getQueryData(queryKeys.v2.services.detail("svc1"))).toEqual({
+      ...SERVICE,
+      enabled: true,
+    });
+  });
+
   // The refusal is shown where the write was made. A toast would say it
   // twice, and in the API's words.
   it("a refused write changes no cache and toasts nothing", async () => {
-    api.move.mockRejectedValue(refusal(409));
     api.remove.mockRejectedValue(refusal(403));
     api.putPermissions.mockRejectedValue(refusal(422));
     api.create.mockRejectedValue(refusal(409));
     const { client, wrapper } = setup();
-    const move = renderHook(() => useMoveService(), { wrapper });
     const del = renderHook(() => useDeleteService(), { wrapper });
     const save = renderHook(() => useSaveServicePermissions(), { wrapper });
     const add = renderHook(() => useCreateService(), { wrapper });
     const stale = await staleAfter(client, SEEDED(), async () => {
-      await move.result.current
-        .mutateAsync({ id: "svc1", vaultId: "v2" })
-        .catch(() => undefined);
       await del.result.current.mutateAsync("svc1").catch(() => undefined);
       await save.result.current
         .mutateAsync({ id: "svc1", write: { service: "ask", tools: [] } })

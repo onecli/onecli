@@ -31,7 +31,7 @@ import type { Cx } from "./scenario.js";
 /** The gateway env that checks `oc_` tokens with the suite's pepper. */
 export const PEPPER = { CREDENTIAL_PEPPER_SECRET: E2E_PEPPER };
 
-/** What a session may list: a secret, a connected app, a password manager. */
+/** What a session may list: a secret, a connected app, a secret manager. */
 export type Listed =
   | { readonly secret: string }
   | { readonly connection: string }

@@ -18,7 +18,7 @@ import { initOAuthOrg, setDefaultOAuthOrg } from "./providers/oauth-org";
 import { setDefaultReachableApps } from "./providers/reachable-apps";
 import { setDefaultSessionEnforcer } from "./providers/session-enforcer";
 import { setDefaultSessionThrottle } from "./providers/session-throttle";
-import { setDefaultAgentSessionRequestThrottle } from "./providers/agent-session-request-throttle";
+import { setDefaultSignupThrottle } from "./providers/signup-throttle";
 import { setDefaultAuthKeyFailureLimit } from "./providers/auth-key-failure-limit";
 import {
   initOrgAppConfig,
@@ -230,10 +230,7 @@ export const ensureEditionDefaults = (hooks: ApiHooks = {}): void => {
     installIfGiven(hooks.appFilter, setDefaultReachableApps);
     installIfGiven(hooks.sessionCheck, setDefaultSessionEnforcer);
     installIfGiven(hooks.sessionThrottle, setDefaultSessionThrottle);
-    installIfGiven(
-      hooks.agentSessionRequestThrottle,
-      setDefaultAgentSessionRequestThrottle,
-    );
+    installIfGiven(hooks.signupThrottle, setDefaultSignupThrottle);
     installIfGiven(hooks.authKeyFailureLimit, setDefaultAuthKeyFailureLimit);
     installIfGiven(hooks.accessCheck, setDefaultAccessCheck);
     installIfGiven(hooks.connectionHooks, setDefaultConnectionHooks);

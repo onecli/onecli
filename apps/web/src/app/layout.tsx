@@ -48,10 +48,13 @@ const browserOriginScript = () =>
     ? `window.__GATEWAY_API_URL__=location.origin+"/gw";window.__API_URL__=location.origin`
     : `window.__GATEWAY_API_URL__=${JSON.stringify(gatewayHttpOrigin())};window.__API_URL__=${JSON.stringify(apiOrigin())}`;
 
+// No viewport-fit cover: the page stays inside the screen's safe area,
+// so a phone turned sideways never puts its notch over the sidebar's toggle
+// or a page's edge. Cover would need `env(safe-area-inset-*)` padding on
+// every edge, and nothing here draws to the screen's edge on purpose.
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
-  viewportFit: "cover",
 };
 
 export const metadata: Metadata = {

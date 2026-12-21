@@ -23,7 +23,7 @@ import { registerOrgLogoRoutes } from "./org-logo";
 import { registerVaultLogoRoutes } from "./vault-logo";
 import { registerAgentSessionRoutes } from "./agent-sessions";
 import { registerAgentSessionSelfRoutes } from "./agent-sessions-me";
-import { registerAgentSessionRequestRoutes } from "./agent-session-requests";
+import { registerSignupRoutes } from "./signups";
 
 export const healthBodySchema = z
   .object({
@@ -73,7 +73,7 @@ export const createV2App = (options?: V2AppOptions) => {
   // `/agent-sessions/{id}`.
   registerAgentSessionSelfRoutes(app);
   registerAgentSessionRoutes(app);
-  registerAgentSessionRequestRoutes(app);
+  registerSignupRoutes(app);
   registerAppRoutes(app);
   registerActivityRoutes(app);
   registerUsageRoutes(app);

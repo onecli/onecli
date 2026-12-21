@@ -86,6 +86,7 @@ async fn released(
         session_id: Some(session.to_string()),
         session_name: None,
         session_token: String::new(),
+        unclaimed_until_ms: None,
     };
     let carried = [key.to_string()];
     let held = HeldRequest {

@@ -41,6 +41,17 @@ export interface AppTool {
    * never smuggle a mutation). Tools without this field are unaffected.
    */
   graphqlOps?: "query" | "mutation";
+  /**
+   * Git LFS batch discrimination, for the git tools. A Git LFS batch request
+   * (`POST …/info/lfs/objects/batch`) downloads or uploads, and only its body
+   * says which. When set, the tool matches an LFS batch request only if the
+   * body classifies to this kind, with the FAIL-CLOSED law shared by both
+   * ports (TS `classifyLfsBatchBody` / Rust `lfs.rs`): anything that is not
+   * provably a download is an upload. So the clone tool (`download`) never
+   * covers an upload, and the push tool (`upload`) covers every doubtful
+   * batch. On the tool's other paths the field does nothing.
+   */
+  lfsOps?: "download" | "upload";
 }
 
 export interface AppToolGroup {

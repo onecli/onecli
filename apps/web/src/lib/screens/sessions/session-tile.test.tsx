@@ -42,7 +42,7 @@ const machineImageOf = (id: string) =>
 describe("a session's picture", () => {
   it("is its machine's image, when a machine started it", () => {
     const picture = pictureOf(byMachine(), "Started by: ci-runner");
-    expect(picture).toHaveAttribute("title", "Started by: ci-runner");
+    expect(picture).not.toHaveAttribute("title");
     expect(picture.querySelector("svg")?.innerHTML).toBe(
       machineImageOf("mch1"),
     );
