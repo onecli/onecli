@@ -84,6 +84,36 @@ describe("/v2 approvals client", () => {
     expect(call(1).headers.has("X-Organization-Id")).toBe(false);
   });
 
+  // The approve page: its address names no organization, so it names the
+  // vault's in the call.
+  it("names the organization it is given, in the same calls", async () => {
+    apiFetch.mockImplementation(async () =>
+      json({ data: [], truncated: false }),
+    );
+    await list("v1", "o2");
+    await decide({ id: "ap1", vaultId: "v1" }, "deny", "o2");
+    expect(call(0).path).toBe("/v2/approvals?vault=v1");
+    expect(call(0).method).toBe("GET");
+    expect(call(0).headers.get("X-Organization-Id")).toBe("o2");
+    expect(call(1).path).toBe("/v2/approvals/ap1");
+    expect(call(1).method).toBe("PATCH");
+    expect(call(1).body).toEqual({ decision: "deny", vault: "v1" });
+    expect(call(1).headers.get("X-Organization-Id")).toBe("o2");
+    inSpec(0);
+    inSpec(1);
+  });
+
+  it.each(["", "  "])(
+    "never sends an empty organization (%j): nothing is asked or answered",
+    (org) => {
+      expect(() => list("v1", org)).toThrow();
+      expect(() =>
+        decide({ id: "ap1", vaultId: "v1" }, "approve", org),
+      ).toThrow();
+      expect(apiFetch).not.toHaveBeenCalled();
+    },
+  );
+
   it("keeps a crafted id as one part of the path", async () => {
     apiFetch.mockResolvedValue(json({ id: "x", decision: "deny" }));
     await decide({ id: "../x?y#z", vaultId: "v1" }, "deny");

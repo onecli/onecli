@@ -62,28 +62,13 @@ pub fn is_websocket_upgrade(req: &Request<Incoming>) -> bool {
     has_upgrade && has_connection
 }
 
+/// A header the upgrade passes on: its handshake headers, and what an HTTP
+/// request passes on (`forward.rs`). One rule for both lanes, so a header
+/// the gateway keeps to itself (its own routing and AWS headers among them)
+/// is stripped from both.
 fn is_websocket_forwarded_header(name: &HeaderName) -> bool {
-    let s = name.as_str();
-    if s == "host" || s == "content-length" || s == crate::connect::SERVICE_ID_HEADER {
-        return false;
-    }
-    // The agent's batch-grouping headers never leave the gateway.
-    if approval::BATCH_HEADERS.contains(&s) {
-        return false;
-    }
-    if WEBSOCKET_HANDSHAKE_HEADERS.contains(&s) {
-        return true;
-    }
-    const NON_WS_HOP_BY_HOP: &[&str] = &[
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "proxy-connection",
-        "te",
-        "trailers",
-        "transfer-encoding",
-    ];
-    !NON_WS_HOP_BY_HOP.contains(&s)
+    WEBSOCKET_HANDSHAKE_HEADERS.contains(&name.as_str())
+        || crate::forward::is_forwarded_request_header(name)
 }
 
 // 8/7: this leg needs the same request context `forward_request` does, plus the
@@ -251,6 +236,23 @@ pub async fn handle_websocket(
     let mut upstream_path = path.clone();
     let (injection_count, service_refs) =
         inject::apply_injections_tracked(&mut headers, &mut upstream_path, &injection_rules);
+
+    // A stored AWS credential travels as the gateway's own headers, its secret
+    // key included, until the HTTP lane signs the request with it. Nothing
+    // signs an upgrade, so one that would carry it is refused before anything
+    // is dialed: sent, the headers would hand the upstream the credential.
+    if crate::forward::holds_internal_aws_header(&headers) {
+        warn!(host = %policy_host, path = %log_path, "WebSocket upgrade would carry an AWS credential, and handshakes are never signed: refused");
+        return Ok(response::websocket_signing_unsupported(policy_host));
+    }
+
+    // An unclaimed account's upgrade is judged as its requests are (the HTTP
+    // path does the same in forward.rs), before anything is dialed.
+    if let Some(resp) =
+        super::unclaimed::refuse(proxy_ctx, policy_host, "GET", &path, injection_count, cache).await
+    {
+        return Ok(resp);
+    }
 
     let hostname = common::util::strip_port(host);
     let port = host
@@ -754,8 +756,9 @@ mod tests {
     }
 
     use crate::forward::tests::{
-        assert_names_the_bound_host, closed_port, get_in_memory, host_mismatch_rules,
-        permissive_rules, upstream_closing_in_the_handshake, within_the_limit,
+        assert_names_the_bound_host, aws_credential_rules, closed_port, get_in_memory,
+        host_mismatch_rules, permissive_rules, upstream_closing_in_the_handshake, within_the_limit,
+        Answer, AWS_CANARY,
     };
 
     /// This lane's own dial reports the peer cutting the TLS handshake in a
@@ -808,6 +811,7 @@ mod tests {
                     session_id: Some("session_1".into()),
                     session_name: None,
                     session_token: "test-token".to_string(),
+                    unclaimed_until_ms: None,
                 });
                 // Never reached: the lookup is refused before any handshake.
                 let connector = TlsConnector::from(std::sync::Arc::new(
@@ -883,9 +887,24 @@ mod tests {
     /// resolver is asked.
     #[tokio::test(start_paused = true)]
     async fn a_lookup_timeout_on_a_mismatched_host_names_the_bound_host() {
-        ca::install_crypto_provider();
         let host = crate::egress::NEVER_ANSWERS;
         let path = "/services/data/v60.0/sobjects/Opportunity";
+
+        let asked = tokio::time::Instant::now();
+        let answer = within_the_limit(upgrade_in_memory(host, host_mismatch_rules, path)).await;
+
+        assert_eq!(asked.elapsed(), crate::egress::LOOKUP_TIMEOUT);
+        assert_names_the_bound_host(&answer, host, path);
+    }
+
+    /// One upgrade for `path` through the real `handle_websocket`, addressed
+    /// to `host` with `rules`, over an in-memory pipe.
+    async fn upgrade_in_memory(
+        host: &'static str,
+        rules: fn() -> ResolvedRules,
+        path: &str,
+    ) -> Answer {
+        ca::install_crypto_provider();
         let (client_io, gateway_io) = tokio::io::duplex(64 * 1024);
         tokio::spawn(async move {
             let service = hyper::service::service_fn(move |req: Request<Incoming>| async move {
@@ -897,8 +916,10 @@ mod tests {
                     session_id: Some("session_1".into()),
                     session_name: None,
                     session_token: "test-token".to_string(),
+                    unclaimed_until_ms: None,
                 });
-                // Never reached: the lookup is refused before any handshake.
+                // Never reached: each test's upgrade is answered before any
+                // handshake.
                 let connector = TlsConnector::from(std::sync::Arc::new(
                     rustls::ClientConfig::builder()
                         .with_root_certificates(rustls::RootCertStore::empty())
@@ -908,7 +929,7 @@ mod tests {
                     req,
                     host,
                     host,
-                    &host_mismatch_rules(),
+                    &rules(),
                     &cache,
                     &engine,
                     &proxy_ctx,
@@ -920,12 +941,42 @@ mod tests {
                 .serve_connection(TokioIo::new(gateway_io), service)
                 .await;
         });
+        get_in_memory(client_io, host, path).await
+    }
 
-        let asked = tokio::time::Instant::now();
-        let answer = within_the_limit(get_in_memory(client_io, host, path)).await;
+    /// An upgrade that would carry a stored AWS credential, a key or a role,
+    /// is refused before anything is dialed: nothing signs a handshake, and
+    /// sent as it is it would hand the upstream the gateway's own AWS
+    /// headers, secret key included.
+    ///
+    /// To a host whose lookup never answers, with the clock paused: a dial
+    /// would wait the lookup's limit out, so an answer that took no time came
+    /// before any dial.
+    #[tokio::test(start_paused = true)]
+    async fn an_upgrade_that_would_carry_an_aws_credential_is_refused_before_any_dial() {
+        let host = crate::egress::NEVER_ANSWERS;
+        let cases: [fn() -> ResolvedRules; 2] = [
+            || aws_credential_rules("aws", None),
+            || aws_credential_rules("aws-role", None),
+        ];
+        for rules in cases {
+            let asked = tokio::time::Instant::now();
+            let (status, headers, body) = upgrade_in_memory(host, rules, "/socket?token=abc").await;
 
-        assert_eq!(asked.elapsed(), crate::egress::LOOKUP_TIMEOUT);
-        assert_names_the_bound_host(&answer, host, path);
+            assert_eq!(asked.elapsed(), std::time::Duration::ZERO, "dialed first");
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(headers[response::DECISION_HEADER], "blocked");
+            assert_eq!(headers["x-should-retry"], "false");
+            assert_eq!(body["error"], response::ERROR_WEBSOCKET_SIGNING_UNSUPPORTED);
+            assert_eq!(body["host"], host);
+            let rendered = body.to_string();
+            for leak in [AWS_CANARY, "/socket", "token", "abc"] {
+                assert!(
+                    !rendered.contains(leak),
+                    "the body names the host only, found {leak:?}: {rendered}",
+                );
+            }
+        }
     }
 
     #[test]
@@ -959,6 +1010,21 @@ mod tests {
                 !is_websocket_forwarded_header(&HeaderName::from_static(name)),
                 "{name} must never reach the upstream API"
             );
+        }
+    }
+
+    /// Every header an AWS signer reads is one the agent cannot send on this
+    /// lane either, as on the HTTP lane.
+    #[test]
+    fn the_internal_aws_headers_are_stripped() {
+        for provider in ["aws", "aws-role"] {
+            for header in apps::credential_headers(provider) {
+                assert!(
+                    !is_websocket_forwarded_header(&HeaderName::from_static(header.header_name)),
+                    "{} must never reach the upstream",
+                    header.header_name
+                );
+            }
         }
     }
 

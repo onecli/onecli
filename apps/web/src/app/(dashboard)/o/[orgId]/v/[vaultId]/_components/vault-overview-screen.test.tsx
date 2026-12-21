@@ -5,6 +5,11 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ActivityRow } from "@/lib/api/v2-activity";
 import type { Vault } from "@/lib/api/v2-vaults";
+import {
+  VAULT_HEADER_ACTIONS_CLASS,
+  VAULT_HEADER_CLASS,
+  VAULT_HEADER_TITLE_CLASS,
+} from "./vault-header-classes";
 
 // The address the screen reads and moves. The router (a real navigation)
 // and the shallow pair (a move in place) are apart: see the stand-in.
@@ -44,7 +49,6 @@ const usageApi = vi.hoisted(() => ({ summary: vi.fn() }));
 vi.mock("@/lib/api/v2-usage", () => ({
   summary: usageApi.summary,
   vaultNames: vi.fn(async () => []),
-  sessionNames: vi.fn(async () => []),
 }));
 
 const approvalsApi = vi.hoisted(() => ({ list: vi.fn(), decide: vi.fn() }));
@@ -90,7 +94,7 @@ vi.mock("@/lib/screens/activity/waiting-box", () => ({
   ),
 }));
 // The dialog has its own tests: here, only which vault it starts on.
-vi.mock("@/lib/screens/sessions/new-session-dialog", () => ({
+vi.mock("@/lib/screens/sessions/new-session", () => ({
   NewSessionDialog: ({
     open,
     vault,
@@ -104,6 +108,7 @@ const { VaultOverviewScreen } = await import("./vault-overview-screen");
 const { V2ApiError } = await import("@/lib/api/v2-client");
 const { toast } = await import("sonner");
 const { aVault } = await import("@/lib/screens/vaults/vault-fixtures");
+const { QUERY_STALE_MS } = await import("@/providers/query-provider");
 
 const VAULT: Vault = aVault({
   sessionCount: 2,
@@ -122,7 +127,14 @@ const refusal = (status: number) =>
 const show = (search = "") => {
   nav.start(search);
   const client = new QueryClient({
-    defaultOptions: { queries: { retry: false, retryDelay: 0 } },
+    defaultOptions: {
+      queries: {
+        retry: false,
+        retryDelay: 0,
+        // As the app's client: a page under its screen reads fresh.
+        staleTime: QUERY_STALE_MS,
+      },
+    },
   });
   const view = render(
     <QueryClientProvider client={client}>
@@ -194,6 +206,32 @@ describe("a vault's Overview: reading", () => {
     expect(
       screen.getByRole("button", { name: "Share Engineering (v1)" }),
     ).toBeInTheDocument();
+  });
+
+  it("gives the name its own line on a phone, as its skeleton does, with the controls under it", async () => {
+    vaultsApi.get.mockResolvedValue(VAULT);
+    const { container } = show();
+    // The skeleton's header, then the page's: the same three boxes.
+    const boxes = () => {
+      const header = container.querySelector(".max-sm\\:flex-wrap");
+      return [
+        header?.className,
+        header?.children[0]?.className,
+        header?.children[1]?.className,
+      ];
+    };
+    const skeleton = boxes();
+    await screen.findByRole("heading", { level: 1, name: "Engineering" });
+    expect(boxes()).toEqual(skeleton);
+    expect(boxes()).toEqual([
+      VAULT_HEADER_CLASS,
+      VAULT_HEADER_TITLE_CLASS,
+      VAULT_HEADER_ACTIONS_CLASS,
+    ]);
+    // The name's line is the whole width on a phone, and the controls
+    // keep to the end of theirs.
+    expect(VAULT_HEADER_TITLE_CLASS).toContain("max-sm:basis-full");
+    expect(VAULT_HEADER_ACTIONS_CLASS).toContain("max-sm:ml-auto");
   });
 
   it("sums the vault up in three numbers, with what waits answered under them", async () => {
@@ -300,6 +338,7 @@ describe("a vault's Overview: reading", () => {
       status: 200,
       latencyMs: 41,
       result: "allowed",
+      approval: null,
       serviceIds: ["svc1"],
       services: [{ id: "svc1", name: "GitHub" }],
     });
@@ -355,7 +394,9 @@ describe("a vault's Overview: reading", () => {
       await screen.findByRole("heading", { name: "Not found" }),
     ).toBeInTheDocument();
     expect(screen.queryByText(/req-7/)).toBeNull();
-    expect(activityApi.list).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole("region", { name: "Newest activity" }),
+    ).toBeNull();
   });
 });
 
@@ -623,5 +664,39 @@ describe("a vault: its image", () => {
       await screen.findByRole("menuitem", { name: "Change image" }),
     ).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Remove image" })).toBeNull();
+  });
+});
+
+describe("a vault's Overview: first reads", () => {
+  it("asks for its requests and newest activity beside the vault, once, before the vault answers", async () => {
+    let answer: (vault: Vault) => void = () => {};
+    vaultsApi.get.mockReturnValue(
+      new Promise<Vault>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    show();
+    await waitFor(() => expect(usageApi.summary).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(activityApi.list).toHaveBeenCalledTimes(1));
+    answer(VAULT);
+    await screen.findByRole("heading", { level: 1, name: "Engineering" });
+    expect(usageApi.summary).toHaveBeenCalledTimes(1);
+    expect(activityApi.list).toHaveBeenCalledTimes(1);
+  });
+
+  it("is still Not found for a refused vault, and tries its early read once", async () => {
+    vaultsApi.get.mockRejectedValue(refusal(404));
+    usageApi.summary.mockRejectedValue(refusal(404));
+    activityApi.list.mockRejectedValue(refusal(404));
+    show();
+    expect(
+      await screen.findByRole("heading", { name: "Not found" }),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(usageApi.summary).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(activityApi.list).toHaveBeenCalledTimes(1));
+    // A refusal is not asked again.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(usageApi.summary).toHaveBeenCalledTimes(1);
+    expect(activityApi.list).toHaveBeenCalledTimes(1);
   });
 });

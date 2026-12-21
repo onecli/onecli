@@ -6,12 +6,13 @@ import { Pause, Play, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@onecli/ui/components/badge";
 import { Button } from "@onecli/ui/components/button";
-import { useVaultSessions } from "@/hooks/use-agent-sessions";
 import {
   useAuthKeys,
   useChangeMachine,
   useMachine,
 } from "@/hooks/use-machines";
+import { ExactTimeTip } from "@/lib/components/exact-time-tip";
+import { giveFocusBack } from "@/lib/focus-back";
 import { accessPath } from "@/lib/navigation";
 import { DeleteMachineDialog } from "@/lib/screens/machines/delete-machine-dialog";
 import { MachineTile } from "@/lib/screens/machines/machine-tile";
@@ -19,8 +20,8 @@ import {
   PAUSED_NOTE,
   UNUSED_AFTER_DAYS,
   changeMachineProblem,
+  connectedByLabel,
   isUnused,
-  madeByLabel,
 } from "@/lib/screens/machines/machine-words";
 import { PauseMachineDialog } from "@/lib/screens/machines/pause-machine-dialog";
 import { isNotYours, requestIdOf } from "@/lib/screens/refusals";
@@ -30,10 +31,9 @@ import { ScreenTrail } from "@/lib/screens/screen-trail";
 import {
   dayOf,
   lastUsed,
-  momentOf,
   sessionPlaceFrom,
-  sessionStatusOf,
 } from "@/lib/screens/sessions/session-words";
+import { useSessionListPage } from "@/lib/screens/sessions/use-session-list-page";
 import { MachineAuthKeys } from "./machine-auth-keys";
 import { MachineScreenSkeleton } from "./machine-screen-skeleton";
 import { MachineSessions } from "./machine-sessions";
@@ -68,13 +68,7 @@ export const MachineScreen = ({
   // handed to the sessions section.
   const place = sessionPlaceFrom(useSearchParams());
   useAuthKeys(machineId);
-  useVaultSessions(
-    vaultId,
-    sessionStatusOf(place.state),
-    place.q,
-    place.cursor,
-    machineId,
-  );
+  useSessionListPage(vaultId, place, machineId);
   const turnOn = useChangeMachine();
   // The facts are judged against the time the page was opened.
   const [now] = useState(() => Date.now());
@@ -91,11 +85,7 @@ export const MachineScreen = ({
     };
   // Focus goes back to the button that opened the dialog, while it is
   // there: a pause replaces Pause with Turn on.
-  const focusBack = (event: Event) => {
-    if (!opener.current?.isConnected) return;
-    event.preventDefault();
-    opener.current.focus();
-  };
+  const focusBack = (event: Event) => giveFocusBack(event, opener.current);
   const closeOn = (what: NonNullable<typeof acting>) => (open: boolean) => {
     if (!open && acting === what) setActing(null);
   };
@@ -153,19 +143,16 @@ export const MachineScreen = ({
             {it.paused ? <p className="text-sm">{PAUSED_NOTE}</p> : null}
             <p className="text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
               <span className="break-words">
-                Made by {madeByLabel(it)} on{" "}
+                {connectedByLabel(it)} on{" "}
                 <time dateTime={it.createdAt}>{dayOf(it.createdAt)}</time>
               </span>
               <span className="break-words">
                 {it.lastUsedAt ? (
                   <>
                     Last used{" "}
-                    <time
-                      dateTime={it.lastUsedAt}
-                      title={momentOf(it.lastUsedAt)}
-                    >
+                    <ExactTimeTip iso={it.lastUsedAt}>
                       {lastUsed(it, now)}
-                    </time>
+                    </ExactTimeTip>
                   </>
                 ) : (
                   lastUsed(it, now)

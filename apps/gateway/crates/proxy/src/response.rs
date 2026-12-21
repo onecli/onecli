@@ -1,26 +1,10 @@
 //! Pre-built gateway responses for common error conditions.
 
+use approval::hold::Rejection;
 use http_body_util::{Either, Full};
 use hyper::body::Bytes;
 use hyper::header::HeaderValue;
 use hyper::{Response, StatusCode};
-use percent_encoding::{utf8_percent_encode, AsciiSet, PercentEncode, NON_ALPHANUMERIC};
-
-/// Everything but the unreserved characters of a URL (letters, digits,
-/// `-`, `.`, `_`, `~`) is encoded. An id or a host name then reads in a
-/// link as it is written: these links are printed for a person.
-const QUERY_VALUE: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'_')
-    .remove(b'~');
-
-/// `value` as the value of a query parameter in a link the gateway builds.
-fn query_value(value: &str) -> PercentEncode<'_> {
-    utf8_percent_encode(value, QUERY_VALUE)
-}
-
-use approval::hold::Rejection;
 
 /// The header on every answer the gateway makes itself, naming why it
 /// answered instead of the upstream. A forwarded answer carries none.
@@ -41,6 +25,9 @@ pub enum Decision {
     NoCredential,
     /// The destination is not one the gateway sends to.
     DestinationRefused,
+    /// The account waits for a person to claim it, and the call carries no
+    /// credential of its own.
+    ClaimRequired,
 }
 
 impl Decision {
@@ -52,6 +39,7 @@ impl Decision {
             Self::NeedsApproval => "needs_approval",
             Self::NoCredential => "no_credential",
             Self::DestinationRefused => "destination_refused",
+            Self::ClaimRequired => "claim_required",
         }
     }
 }
@@ -219,6 +207,9 @@ pub(crate) mod test_support {
 pub const ERROR_NO_SERVICE: &str = "no_service";
 /// The vault has a service for this host and the session does not include it.
 pub const ERROR_NOT_IN_SESSION: &str = "not_in_session";
+/// The service a request names is not one of the session's services for
+/// its host.
+pub const ERROR_SERVICE_NOT_FOUND: &str = "service_not_found";
 /// A host-bound connection exists, but the request went to another host.
 /// The session lists a service for this host and the vault has set no
 /// permission for it.
@@ -231,11 +222,24 @@ pub const ERROR_SERVICE_HOST_MISMATCH: &str = "service_host_mismatch";
 /// produced, so nothing was injected.
 pub const ERROR_CREDENTIAL_UNAVAILABLE: &str = "credential_unavailable";
 /// The connection's provider refused its stored credential for good: only
-/// the user reconnecting the account fixes it.
+/// the user reconnecting the account fixes it. Also the answer to a git
+/// request whose custom key the server rejected: only replacing the key
+/// fixes it.
 pub const ERROR_SERVICE_NEEDS_RECONNECT: &str = "service_needs_reconnect";
 /// A plain `http://` request would have carried a credential that was not
 /// allowed over clear text, so it was refused before anything was dialed.
 pub const ERROR_CLEARTEXT_REFUSED: &str = "cleartext_refused";
+/// A WebSocket upgrade would have carried a stored AWS credential. AWS takes
+/// one only as a request signature, which the gateway makes for ordinary
+/// HTTP requests alone, never for a WebSocket handshake, so the upgrade was
+/// refused before anything was dialed.
+pub const ERROR_WEBSOCKET_SIGNING_UNSUPPORTED: &str = "websocket_signing_unsupported";
+/// The session's account waits for a person to claim it, and the request
+/// would have carried no credential of the session's, so it was not sent.
+pub const ERROR_CLAIM_REQUIRED: &str = "claim_required";
+/// The session's account waits for a person to claim it, and it has sent
+/// all the calls it may in this hour.
+pub const ERROR_UNCLAIMED_RATE_LIMITED: &str = "unclaimed_rate_limited";
 
 /// The name lookup for the destination did not answer in time, so the request
 /// was refused before anything was sent. Clients match on it to tell a slow
@@ -245,9 +249,7 @@ pub const ERROR_DESTINATION_LOOKUP_TIMEOUT: &str = "destination_lookup_timeout";
 // The dashboard-URL resolution lives in `crate::context` (shared with `main`'s
 // startup warnings and the hooks' agent-facing responses); re-exported so existing
 // paths hold.
-pub use context::{
-    dashboard_url, resolved_dashboard, vault_link, DashboardUrlSource, DASHBOARD_URL_FALLBACK,
-};
+pub use context::{dashboard_url, resolved_dashboard, DashboardUrlSource, DASHBOARD_URL_FALLBACK};
 
 /// Build a JSON response with the given status code and body.
 /// Used directly for gateway-authored success responses (token-endpoint and
@@ -262,10 +264,18 @@ pub fn json<S>(status: StatusCode, body: serde_json::Value) -> Response<ForwardB
     response
 }
 
+/// Marks an error the gateway wrote itself, never the upstream's, so it can
+/// be put in words a client that reads no JSON shows (`crate::git_answer`).
+/// Kept on the response, never sent.
+#[derive(Debug, Clone, Copy)]
+pub struct GatewayAnswer;
+
 /// Build a JSON error response with the given status code and body.
 /// Used by `forward_request` (MITM and HTTP proxy forwarding path).
 pub fn json_error<S>(status: StatusCode, body: serde_json::Value) -> Response<ForwardBody<S>> {
-    json(status, body)
+    let mut response = json(status, body);
+    response.extensions_mut().insert(GatewayAnswer);
+    response
 }
 
 /// Build a JSON error response with `axum::body::Body`.
@@ -277,6 +287,7 @@ fn json_error_axum(status: StatusCode, body: serde_json::Value) -> Response<axum
     response
         .headers_mut()
         .insert("content-type", HeaderValue::from_static("application/json"));
+    response.extensions_mut().insert(GatewayAnswer);
     response
 }
 
@@ -351,41 +362,32 @@ pub fn multiple_services<S>(
     ))
 }
 
-/// The body of `no_service`: the vault has nothing for this host. For a
-/// known app the link opens its connect flow (`connect_url`). For any other
-/// host it opens the new key form with the host filled in (`secret_url`).
+/// The body of `no_service`: the vault has nothing for this host. `url`
+/// opens the known app's connect flow, or for any other host the new key
+/// form with the host filled in ([`crate::links::add`]).
 fn no_service_json(hostname: &str, path: &str, vault_id: Option<&str>) -> serde_json::Value {
+    let url = crate::links::add(hostname, path, vault_id);
     match apps::guidance_provider_for(hostname, path) {
-        Some((provider, display_name)) => {
-            let connect_url = vault_link(dashboard_url(), vault_id, &format!("?add={provider}"));
-            serde_json::json!({
-                "error": ERROR_NO_SERVICE,
-                "message": format!(
-                    "{display_name} is not in this agent session's vault. \
-                     A person can add it here: {connect_url}"
-                ),
-                "provider": provider,
-                "hostname": hostname,
-                "connect_url": connect_url,
-            })
-        }
-        None => {
-            let secret_url = vault_link(
-                dashboard_url(),
-                vault_id,
-                &format!("?add={}", query_value(hostname)),
-            );
-            serde_json::json!({
-                "error": ERROR_NO_SERVICE,
-                "message": format!(
-                    "Nothing in this agent session's vault serves {hostname}. \
-                     A person can add a key for it here: {secret_url}"
-                ),
-                "hostname": hostname,
-                "path": path,
-                "secret_url": secret_url,
-            })
-        }
+        Some((provider, display_name)) => serde_json::json!({
+            "error": ERROR_NO_SERVICE,
+            "message": format!(
+                "{display_name} is not in this agent session's vault. \
+                 A person can add it here: {url}"
+            ),
+            "provider": provider,
+            "hostname": hostname,
+            "url": url,
+        }),
+        None => serde_json::json!({
+            "error": ERROR_NO_SERVICE,
+            "message": format!(
+                "Nothing in this agent session's vault serves {hostname}. \
+                 A person can add a key for it here: {url}"
+            ),
+            "hostname": hostname,
+            "path": path,
+            "url": url,
+        }),
     }
 }
 
@@ -421,15 +423,6 @@ pub fn no_service_axum(
     })
 }
 
-/// The session's page in the dashboard, where a person adds a service to
-/// it, or the vault when no session is known.
-fn session_url(session_id: Option<&str>, vault_id: Option<&str>) -> String {
-    let query = session_id
-        .map(|id| format!("?session={}", query_value(id)))
-        .unwrap_or_default();
-    vault_link(dashboard_url(), vault_id, &query)
-}
-
 /// `not_in_session`: the vault has a service for this host and the session
 /// does not include it. Names the service by id (never by label) and the
 /// session's page, where a person adds it. `provider` is the service's app, absent for a
@@ -445,14 +438,14 @@ pub fn not_in_session<S>(
 ) -> Response<ForwardBody<S>> {
     decided(Decision::NoCredential, {
         let (provider, app_name) = service_app(provider, hostname, path);
-        let manage_url = session_url(session_id, vault_id);
+        let url = crate::links::session(session_id, vault_id);
         with_no_retry(json_error(
             status,
             serde_json::json!({
                 "error": ERROR_NOT_IN_SESSION,
                 "message": format!(
                     "{}, but this agent session does not include it. \
-                     A person can add it on the session's page: {manage_url}",
+                     A person can add it on the session's page: {url}",
                     match app_name {
                         Some(app) => format!("The vault has {app} connected"),
                         None => format!("The vault has a service for {hostname}"),
@@ -460,7 +453,7 @@ pub fn not_in_session<S>(
                 ),
                 "provider": provider,
                 "service_id": service_id,
-                "manage_url": manage_url,
+                "url": url,
             }),
         ))
     })
@@ -476,22 +469,10 @@ fn service_app<'a>(
     hostname: &'a str,
     path: &str,
 ) -> (&'a str, Option<&'a str>) {
-    match provider {
-        Some(p) => (p, Some(apps::display_name_for_provider(p).unwrap_or(p))),
-        None => match apps::guidance_provider_for(hostname, path) {
-            Some((id, name)) => (id, Some(name)),
-            None => (hostname, None),
-        },
+    match crate::links::app_for(provider, hostname, path) {
+        Some((id, name)) => (id, Some(name)),
+        None => (hostname, None),
     }
-}
-
-/// The page of one service of a vault in the dashboard.
-fn service_url(service_id: &str, vault_id: Option<&str>) -> String {
-    vault_link(
-        dashboard_url(),
-        vault_id,
-        &format!("?service={}", query_value(service_id)),
-    )
 }
 
 /// The code of the answer for a service whose credential the vault's
@@ -523,7 +504,7 @@ pub fn withheld<S>(
 ) -> Response<ForwardBody<S>> {
     decided(Decision::NoCredential, {
         let (provider, app_name) = service_app(provider, hostname, path);
-        let manage_url = service_url(service_id, vault_id);
+        let url = crate::links::service(service_id, vault_id);
         let display_name = match app_name {
             Some(app) => app.to_string(),
             None => format!("A service for {hostname}"),
@@ -531,11 +512,11 @@ pub fn withheld<S>(
         let message = match why {
             crate::connect::Withholding::NotSet => format!(
                 "{display_name} is in this agent session, but what agents may do with it is not set. \
-                 Ask your person to set it: {manage_url}"
+                 Ask your person to set it: {url}"
             ),
             crate::connect::Withholding::Never => format!(
                 "{display_name} is in this agent session, but this vault is set to never give it to agents, \
-                 so the call went out without it. Only your person can change that: {manage_url}"
+                 so the call went out without it. Only your person can change that: {url}"
             ),
         };
         with_no_retry(json_error(
@@ -545,9 +526,94 @@ pub fn withheld<S>(
                 "message": message,
                 "provider": provider,
                 "service_id": service_id,
-                "manage_url": manage_url,
+                "url": url,
             }),
         ))
+    })
+}
+
+/// The day an unclaimed account ends, as an answer says it: `22 Dec`, in
+/// UTC. `None` for a moment no calendar holds.
+fn ends_on(unclaimed_until_ms: i64) -> Option<String> {
+    let day =
+        time::OffsetDateTime::from_unix_timestamp(unclaimed_until_ms.div_euclid(1000)).ok()?;
+    let month = day.month().to_string();
+    Some(format!("{} {}", day.day(), &month[..3]))
+}
+
+/// How an answer about a host no service is named for calls it, as (the
+/// `provider` field, the name in the sentence): the app that owns the host,
+/// else the host for both.
+fn host_app<'a>(hostname: &'a str, path: &str) -> (&'a str, &'a str) {
+    apps::guidance_provider_for(hostname, path).unwrap_or((hostname, hostname))
+}
+
+/// The words of `claim_required` for the app or host `name`. They point at
+/// `onecli status` for the claim link, which is never in an answer.
+fn claim_required_words(name: &str, unclaimed_until_ms: i64) -> String {
+    let ends = ends_on(unclaimed_until_ms)
+        .map(|day| format!(" It ends on {day}."))
+        .unwrap_or_default();
+    format!(
+        "{name} is not connected yet: this OneCLI account waits for your person to claim it.{ends} \
+         Run `onecli status` for the link."
+    )
+}
+
+/// The words of `claim_required` for a request, for a check: it says what
+/// the real request would be told.
+#[must_use]
+pub fn claim_required_message(hostname: &str, path: &str, unclaimed_until_ms: i64) -> String {
+    claim_required_words(host_app(hostname, path).1, unclaimed_until_ms)
+}
+
+/// 403 `claim_required`: the session's account waits for a person to claim
+/// it, and the request would have carried no credential of the session's.
+/// Nothing was sent. Shaped as `permission_not_set` is, without the service
+/// and its link: there is no service, and no person to open a link.
+pub fn claim_required<S>(
+    hostname: &str,
+    path: &str,
+    unclaimed_until_ms: i64,
+) -> Response<ForwardBody<S>> {
+    decided(Decision::ClaimRequired, {
+        let (provider, name) = host_app(hostname, path);
+        with_no_retry(json_error(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": ERROR_CLAIM_REQUIRED,
+                "message": claim_required_words(name, unclaimed_until_ms),
+                "provider": provider,
+            }),
+        ))
+    })
+}
+
+/// 429 `unclaimed_rate_limited`: the session's account waits for a person to
+/// claim it, and it has sent all the calls it may in this hour. Nothing was
+/// sent.
+pub fn unclaimed_rate_limited<S>(
+    hostname: &str,
+    path: &str,
+    limit: u64,
+    retry_after_secs: u64,
+) -> Response<ForwardBody<S>> {
+    decided(Decision::Throttled, {
+        let mut resp = json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            serde_json::json!({
+                "error": ERROR_UNCLAIMED_RATE_LIMITED,
+                "message": format!(
+                    "This OneCLI account waits for your person to claim it, and until then it sends {limit} calls an hour. \
+                     Wait, then try again. Run `onecli status` for the link."
+                ),
+                "provider": host_app(hostname, path).0,
+            }),
+        );
+        if let Ok(val) = HeaderValue::try_from(retry_after_secs.to_string()) {
+            resp.headers_mut().insert("retry-after", val);
+        }
+        resp
     })
 }
 
@@ -567,15 +633,15 @@ pub fn credential_unavailable<S>(
     decided(Decision::NoCredential, {
         let (provider, display_name) =
             apps::guidance_provider_for(hostname, path).unwrap_or((hostname, hostname));
-        let manage_url = service_url(service_id, vault_id);
+        let url = crate::links::service(service_id, vault_id);
         with_no_retry(json_error(
             status,
             serde_json::json!({
                 "error": ERROR_CREDENTIAL_UNAVAILABLE,
-                "message": format!("This agent session has a {display_name} key in OneCLI, but its stored value could not be read, so the request was sent without it. Ask your person to enter the key again: {manage_url}"),
+                "message": format!("This agent session has a {display_name} key in OneCLI, but its stored value could not be read, so the request was sent without it. Ask your person to enter the key again: {url}"),
                 "provider": provider,
                 "service_id": service_id,
-                "manage_url": manage_url,
+                "url": url,
             }),
         ))
     })
@@ -588,7 +654,7 @@ fn service_not_found_json(
     services: &[crate::connect::ServiceChoice],
 ) -> serde_json::Value {
     serde_json::json!({
-        "error": "service_not_found",
+        "error": ERROR_SERVICE_NOT_FOUND,
         "message": format!("Service '{service_id}' is not in this agent session, or has been removed. Choose from the services listed."),
         "services": services,
         "header": crate::connect::SERVICE_ID_HEADER,
@@ -729,7 +795,7 @@ pub fn service_host_mismatch_axum(
 /// by the MITM and plain-HTTP wrappers below so the two cannot drift.
 ///
 /// 401: the stored authorization is no longer valid, which is what an agent's
-/// HTTP client expects. `connect_url` reopens the dashboard's reconnect flow
+/// HTTP client expects. `url` reopens the dashboard's reconnect flow
 /// for exactly this account (`reconnect=<id>`), so the user re-authorizes it in
 /// place and the account keeps its agents and rules.
 fn service_needs_reconnect_json(
@@ -740,11 +806,7 @@ fn service_needs_reconnect_json(
         .display_name
         .unwrap_or(connection.provider.as_str());
     // The id is a stored value, so it is encoded.
-    let connect_url = vault_link(
-        dashboard_url(),
-        workspace_id,
-        &format!("?reconnect={}", query_value(&connection.id)),
-    );
+    let url = crate::links::reconnect(&connection.id, workspace_id);
     let account = connection
         .label
         .as_deref()
@@ -755,11 +817,11 @@ fn service_needs_reconnect_json(
         "message": format!(
             "The {display} service{account} has expired and must be reconnected: \
              {display} rejected its saved login, so OneCLI did not send this request. \
-             Ask your person to open this URL to reconnect it, then retry: {connect_url}"
+             Ask your person to open this URL to reconnect it, then retry: {url}"
         ),
         "provider": connection.provider,
         "service_id": connection.id,
-        "connect_url": connect_url,
+        "url": url,
     })
 }
 
@@ -774,6 +836,51 @@ pub fn service_needs_reconnect<S>(
             service_needs_reconnect_json(connection, workspace_id),
         ))
     })
+}
+
+/// 401 for a git request whose custom key the server rejected, answered
+/// with [`ERROR_SERVICE_NEEDS_RECONNECT`]: only a person entering a new
+/// key fixes it. It goes only to git, which shows its words and link
+/// (`git_answer`). A vault's key links its page, as
+/// [`credential_unavailable`] does: a key has no sign-in to reconnect. A key
+/// the organization shares is replaced in the organization's shared
+/// services, which a vault link does not open, so its answer says where in
+/// words.
+pub fn key_needs_replacing<S>(
+    key: &inject::secret_choice::SecretRef,
+    vault_id: Option<&str>,
+) -> Response<ForwardBody<S>> {
+    let label = inject::secret_choice::display_label(&key.name);
+    let said = format!(
+        "The custom key \"{label}\" needs a new value: the server rejected it, so \
+         this request did nothing."
+    );
+    let body = if key.scope == "organization" {
+        serde_json::json!({
+            "error": ERROR_SERVICE_NEEDS_RECONNECT,
+            "message": format!(
+                "{said} Your organization shares it: ask your person to replace it \
+                 in the organization's shared services, then retry."
+            ),
+            "provider": crate::connect::CUSTOM_PROVIDER,
+            "service_id": key.id,
+        })
+    } else {
+        let url = crate::links::service(&key.id, vault_id);
+        serde_json::json!({
+            "error": ERROR_SERVICE_NEEDS_RECONNECT,
+            "message": format!(
+                "{said} Ask your person to enter a new one here, then retry: {url}"
+            ),
+            "provider": crate::connect::CUSTOM_PROVIDER,
+            "service_id": key.id,
+            "url": url,
+        })
+    };
+    decided(
+        Decision::NoCredential,
+        with_no_retry(json_error(StatusCode::UNAUTHORIZED, body)),
+    )
 }
 
 /// The `https://` form of a refused plain request: scheme, host, port and
@@ -831,21 +938,6 @@ pub fn service_needs_reconnect_axum(
     })
 }
 
-/// The dashboard link for a GitHub organization's access steps: the GitHub
-/// app page, naming the organization (`org_access=<org>`) so the account card
-/// can highlight it and the chat can render its own card.
-fn github_org_access_url(org: &str, workspace_id: Option<&str>) -> String {
-    vault_link(
-        dashboard_url(),
-        workspace_id,
-        &format!(
-            "?add={}&org_access={}",
-            crate::github_org_access::GITHUB_OAUTH_PROVIDER,
-            query_value(org)
-        ),
-    )
-}
-
 /// 403: a GitHub organization refused the connection's token (not approved,
 /// or not authorized for its SSO). Replaces GitHub's own body, whose SSO link
 /// changes on every call and reads as "retry with this link". Non-retryable:
@@ -854,18 +946,37 @@ pub fn github_org_access_required<S>(
     refusal: &crate::github_org_access::OrgRefusal,
     workspace_id: Option<&str>,
 ) -> Response<ForwardBody<S>> {
-    let connect_url = github_org_access_url(&refusal.org, workspace_id);
+    let url = crate::links::github_org_access(&refusal.org, workspace_id);
     with_no_retry(json_error(
         StatusCode::FORBIDDEN,
         serde_json::json!({
             "error": crate::github_org_access::ERROR_CODE,
-            "message": crate::github_org_access::message(refusal, &connect_url),
+            "message": crate::github_org_access::message(refusal, &url),
             "provider": crate::github_org_access::GITHUB_OAUTH_PROVIDER,
             "org": refusal.org,
             "reason": refusal.reason.as_str(),
-            "connect_url": connect_url,
+            "url": url,
         }),
     ))
+}
+
+/// 403: a WebSocket upgrade to `host` would have carried a stored AWS
+/// credential ([`ERROR_WEBSOCKET_SIGNING_UNSUPPORTED`]). Names the host only:
+/// an upgrade's path and query can hold a token. Not retryable as is.
+pub fn websocket_signing_unsupported<S>(host: &str) -> Response<ForwardBody<S>> {
+    decided(
+        Decision::Blocked,
+        with_no_retry(json_error(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": ERROR_WEBSOCKET_SIGNING_UNSUPPORTED,
+                "message": format!(
+                    "OneCLI does not sign WebSocket handshakes with AWS credentials, so it did not open this WebSocket to {host}: it would have carried your session's AWS credential. Use the service's HTTP API instead, where OneCLI signs each request."
+                ),
+                "host": host,
+            }),
+        )),
+    )
 }
 
 /// 502 Bad Gateway — rule resolution failed mid-session.
@@ -1225,7 +1336,7 @@ pub fn blocked_by_policy<S>(
         // A block comes from the vault's permissions or from an organization
         // guardrail (which a vault's people cannot change at all), so the
         // link informs rather than promising an edit.
-        let access_url = session_url(session_id, workspace_id);
+        let url = crate::links::policy(session_id, workspace_id);
         with_no_retry(json_error(
             StatusCode::FORBIDDEN,
             serde_json::json!({
@@ -1238,7 +1349,7 @@ pub fn blocked_by_policy<S>(
                 "rule_name": rule_name,
                 "method": method,
                 "path": path,
-                "dashboard_url": access_url,
+                "url": url,
             }),
         ))
     })
@@ -1253,7 +1364,7 @@ pub fn blocked_by_default_policy<S>(
     workspace_id: Option<&str>,
 ) -> Response<ForwardBody<S>> {
     decided(Decision::Blocked, {
-        let access_url = session_url(session_id, workspace_id);
+        let url = crate::links::policy(session_id, workspace_id);
         let (hostname, _) = crate::egress::split_authority(host, 0);
         with_no_retry(json_error(
             StatusCode::FORBIDDEN,
@@ -1267,7 +1378,7 @@ pub fn blocked_by_default_policy<S>(
                 "method": method,
                 "host": hostname,
                 "path": path,
-                "dashboard_url": access_url,
+                "url": url,
             }),
         ))
     })
@@ -1408,7 +1519,7 @@ mod tests {
         assert_eq!(json["error"], "service_needs_reconnect");
         assert_eq!(json["provider"], "google-calendar");
         assert_eq!(json["service_id"], "conn 1");
-        let url = json["connect_url"].as_str().expect("url");
+        let url = json["url"].as_str().expect("url");
         // The vault's short link. The id is encoded so it cannot inject
         // params.
         assert!(url.ends_with("/v/ws-1?reconnect=conn%201"), "{url}");
@@ -1418,6 +1529,43 @@ mod tests {
             "{message}"
         );
         assert!(message.contains(url), "the message carries the link");
+    }
+
+    /// A custom key the server rejected (a git request's): the key is to be
+    /// replaced, on its page for a vault's key, in words for a shared one.
+    #[tokio::test]
+    async fn key_needs_replacing_says_where_the_key_is_replaced() {
+        let key = |scope: &str| inject::secret_choice::SecretRef {
+            id: "sec 1".to_string(),
+            name: "ci\u{1b} key".to_string(),
+            scope: scope.to_string(),
+        };
+        let resp: Response<TestBody> = key_needs_replacing(&key("workspace"), Some("ws-1"));
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(resp.headers()["x-should-retry"], "false");
+        let json = test_support::body_json(resp).await;
+        assert_eq!(json["error"], "service_needs_reconnect");
+        assert_eq!(json["provider"], "custom");
+        assert_eq!(json["service_id"], "sec 1");
+        let url = json["url"].as_str().expect("url");
+        assert!(url.ends_with("/v/ws-1?service=sec%201"), "{url}");
+        let message = json["message"].as_str().expect("message");
+        assert!(
+            message
+                .starts_with("The custom key \"ci key\" needs a new value: the server rejected it"),
+            "{message}"
+        );
+        assert!(message.ends_with(url), "{message}");
+
+        let shared: Response<TestBody> = key_needs_replacing(&key("organization"), Some("ws-1"));
+        let shared = test_support::body_json(shared).await;
+        assert!(shared.get("url").is_none(), "{shared}");
+        let message = shared["message"].as_str().expect("message");
+        assert!(
+            message.contains("in the organization's shared services"),
+            "{message}"
+        );
+        assert!(!message.contains("http"), "{message}");
     }
 
     #[test]
@@ -1446,11 +1594,7 @@ mod tests {
         assert_eq!(json["error"], "no_service");
         assert_eq!(json["provider"], "resend");
         assert_eq!(json["hostname"], "api.resend.com");
-        assert_eq!(
-            json["connect_url"],
-            format!("{}/v/v1?add=resend", dashboard_url())
-        );
-        assert!(json.get("secret_url").is_none());
+        assert_eq!(json["url"], format!("{}/v/v1?add=resend", dashboard_url()));
         let message = json["message"].as_str().unwrap();
         assert_eq!(
             message,
@@ -1484,10 +1628,9 @@ mod tests {
             )
         );
         assert_eq!(
-            json["secret_url"],
+            json["url"],
             format!("{}/v/v1?add=api.internal.example", dashboard_url())
         );
-        assert!(json.get("connect_url").is_none());
         assert!(json.get("provider").is_none());
     }
 
@@ -1496,7 +1639,7 @@ mod tests {
     async fn no_service_without_a_vault_links_the_dashboard() {
         let resp: Response<TestBody> =
             no_service(StatusCode::UNAUTHORIZED, "api.resend.com", "/", None);
-        assert_eq!(body_json(resp).await["connect_url"], dashboard_url());
+        assert_eq!(body_json(resp).await["url"], dashboard_url());
     }
 
     /// The axum form (the address form's 403) carries the same body.
@@ -1539,7 +1682,7 @@ mod tests {
         assert_eq!(json["provider"], "resend");
         assert_eq!(json["service_id"], "conn_1");
         assert_eq!(
-            json["manage_url"],
+            json["url"],
             format!("{}/v/v1?session=ses-1", dashboard_url())
         );
         let message = json["message"].as_str().unwrap();
@@ -1570,7 +1713,79 @@ mod tests {
             "{message}"
         );
         assert_eq!(json["service_id"], "sec_1");
-        assert_eq!(json["manage_url"], format!("{}/v/v1", dashboard_url()));
+        assert_eq!(json["url"], format!("{}/v/v1", dashboard_url()));
+    }
+
+    /// `claim_required` names the app that owns the host, else the host,
+    /// and the day the account ends. It carries no link and no service.
+    #[tokio::test]
+    async fn claim_required_names_the_app_or_the_host_and_the_day_the_account_ends() {
+        // 22 Dec 2026, 10:00 UTC.
+        let until_ms = 1_797_933_600_000;
+        for (hostname, provider, name) in [
+            ("api.github.com", "github", "GitHub"),
+            (
+                "api.internal.example",
+                "api.internal.example",
+                "api.internal.example",
+            ),
+        ] {
+            let resp: Response<TestBody> = claim_required(hostname, "/user", until_ms);
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            assert_eq!(resp.headers()[DECISION_HEADER], "claim_required");
+            assert_eq!(resp.headers()["x-should-retry"], "false");
+            assert_eq!(resp.headers()["content-type"], "application/json");
+            let message = format!(
+                "{name} is not connected yet: this OneCLI account waits for your person to claim it. \
+                 It ends on 22 Dec. Run `onecli status` for the link."
+            );
+            assert_eq!(
+                claim_required_message(hostname, "/user", until_ms),
+                message,
+                "a check says the same words"
+            );
+            assert_eq!(
+                body_json(resp).await,
+                serde_json::json!({
+                    "error": "claim_required",
+                    "message": message,
+                    "provider": provider,
+                })
+            );
+        }
+    }
+
+    /// The day is the UTC one, with no leading zero, and a moment no
+    /// calendar holds leaves the sentence out and the rest whole.
+    #[test]
+    fn the_day_an_unclaimed_account_ends_is_read_in_utc() {
+        // The last millisecond of 31 Dec 2026, then 3 May 2027 at midnight.
+        assert_eq!(ends_on(1_798_761_599_999).as_deref(), Some("31 Dec"));
+        assert_eq!(ends_on(1_809_302_400_000).as_deref(), Some("3 May"));
+        assert_eq!(ends_on(i64::MAX), None);
+        assert_eq!(
+            claim_required_message("example.com", "/", i64::MAX),
+            "example.com is not connected yet: this OneCLI account waits for your person to claim it. \
+             Run `onecli status` for the link."
+        );
+    }
+
+    /// Past the hourly cap: 429 with when to try again, in the same shape.
+    #[tokio::test]
+    async fn unclaimed_rate_limited_says_the_cap_and_when_to_retry() {
+        let resp: Response<TestBody> = unclaimed_rate_limited("httpbin.org", "/get", 120, 42);
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(resp.headers()[DECISION_HEADER], "throttled");
+        assert_eq!(resp.headers()["retry-after"], "42");
+        assert_eq!(
+            body_json(resp).await,
+            serde_json::json!({
+                "error": "unclaimed_rate_limited",
+                "message": "This OneCLI account waits for your person to claim it, and until then it sends 120 calls an hour. \
+                            Wait, then try again. Run `onecli status` for the link.",
+                "provider": "httpbin.org",
+            })
+        );
     }
 
     /// The two answers for a withheld service name it and link its own
@@ -1610,7 +1825,7 @@ mod tests {
                     "message": message,
                     "provider": "resend",
                     "service_id": "conn 1",
-                    "manage_url": page,
+                    "url": page,
                 })
             );
         }
@@ -1629,7 +1844,10 @@ mod tests {
         assert_eq!(json["error"], "permission_never");
         assert_eq!(json["provider"], "api.internal.example");
         assert_eq!(json["service_id"], "sec_1");
-        assert!(json.get("connect_url").is_none());
+        assert_eq!(
+            json["url"],
+            format!("{}/v/v1?service=sec_1", dashboard_url())
+        );
     }
 
     /// The unreadable key's own page, where its value is entered again:
@@ -1648,7 +1866,7 @@ mod tests {
         assert_eq!(json["error"], "credential_unavailable");
         assert_eq!(json["service_id"], "sec 1");
         assert_eq!(
-            json["manage_url"],
+            json["url"],
             format!("{}/v/v1?service=sec%201", dashboard_url())
         );
         let message = json["message"].as_str().unwrap();
@@ -1850,7 +2068,7 @@ mod tests {
         let rule: Response<TestBody> =
             blocked_by_policy("POST", "/send", "Block sending", Some("ses-1"), Some("ws1"));
         assert_eq!(
-            body_json(rule).await["dashboard_url"],
+            body_json(rule).await["url"],
             format!("{base}/v/ws1?session=ses-1")
         );
         let deny: Response<TestBody> = blocked_by_default_policy(
@@ -1861,15 +2079,12 @@ mod tests {
             Some("ws1"),
         );
         assert_eq!(
-            body_json(deny).await["dashboard_url"],
+            body_json(deny).await["url"],
             format!("{base}/v/ws1?session=ses-1")
         );
         let unknown: Response<TestBody> =
             blocked_by_policy("POST", "/send", "Block sending", None, Some("ws1"));
-        assert_eq!(
-            body_json(unknown).await["dashboard_url"],
-            format!("{base}/v/ws1")
-        );
+        assert_eq!(body_json(unknown).await["url"], format!("{base}/v/ws1"));
     }
 
     #[tokio::test]

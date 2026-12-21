@@ -17,7 +17,6 @@ import {
 } from "../../services/agent-session-service";
 import { IDENTITY_KINDS } from "../../services/identity-service";
 import type {
-  AgentSessionSummaryView,
   AgentSessionView,
   SessionEnd,
 } from "../../services/agent-session-service";
@@ -167,29 +166,31 @@ export const sessionStartedBySchema = z
   })
   .openapi("AgentSessionStartedBy");
 
-/** One thing a session may use: a service of its vault, or a source. */
+/** One thing a session may use: a service of its vault. */
 export const sessionServiceSchema = z
   .object({
     id: z.string(),
-    kind: z.enum(["app", "api_key", "llm_key", "source"]).openapi({
-      description:
-        "app, api_key and llm_key: a service of the vault. source: a paired password manager.",
+    kind: z.enum(["app", "api_key", "llm_key"]).openapi({
+      description: "app, api_key and llm_key: a service of the vault.",
     }),
     name: z.string(),
     app: z.string().nullable().openapi({
       description:
-        "The app or LLM provider, for example github or anthropic. For a source: its provider. null for a plain API key.",
+        "The app or LLM provider, for example github or anthropic. null for a plain API key.",
     }),
     shared: z.boolean().openapi({
       description:
-        "true: a service of the organization that is shared with this vault. It is not the vault's own, so it is not in GET /v2/vaults/{id}/services and has no page under the vault. false: the vault's own service, or a source.",
+        "true: a service of the organization that is shared with this vault. It is not the vault's own, so it is not in GET /v2/vaults/{id}/services and has no page under the vault. false: the vault's own service.",
     }),
   })
   .openapi("AgentSessionService");
 
 const summaryShape = {
   id: z.string(),
-  name: z.string(),
+  name: z.string().openapi({
+    description:
+      "A label for a person to read. Another session may have the same name: a session is found by its id.",
+  }),
   vaultId: z.string(),
   vault: z
     .object({
@@ -229,8 +230,16 @@ const summaryShape = {
       'live: its token works. paused: it is not over, but its token does not work now, because what started it cannot use this vault now: the person can no longer use it, or the identity is paused (startedBy.identity.paused). It works again by itself when that changes, and until then it can still be renamed, changed and ended. In words for a person: "Paused: <name> can no longer use this vault. It works again when they can." expired: its end date has passed. ended: someone ended it, its key was revoked, or its identity was deleted. An expired or ended session stays listed for 30 days.',
   }),
   startedBy: sessionStartedBySchema,
+  services: z.array(sessionServiceSchema).openapi({
+    description: "What the session may use, by name. Never a value.",
+  }),
   serviceCount: z.number().int().openapi({
-    description: "How many services and sources the session may use.",
+    description:
+      "How many services the session may use: the length of services.",
+  }),
+  requestCount: z.number().int().openapi({
+    description:
+      "How many requests the session has sent through the gateway since it started, whatever was decided: allowed, blocked, held for approval or rate limited.",
   }),
   createdAt: z.string().openapi({ description: "ISO 8601." }),
   expiresAt: z.string().nullable().openapi({
@@ -246,18 +255,13 @@ const summaryShape = {
   }),
 };
 
-/** A session as the list shows it: how many services, not which. */
+/** A session as the list shows it: the same as one read of it. */
 export const agentSessionSummarySchema = z
   .object(summaryShape)
   .openapi("AgentSessionSummary");
 
 export const agentSessionSchema = z
-  .object({
-    ...summaryShape,
-    services: z.array(sessionServiceSchema).openapi({
-      description: "What the session may use, by name. Never a value.",
-    }),
-  })
+  .object(summaryShape)
   .openapi("AgentSession");
 
 // Its own object, not an extension by reference: the OpenAPI file then
@@ -284,15 +288,16 @@ export const sessionServicesShape = {
     .union([z.literal("all"), z.array(resourceId("A service's id.")).max(500)])
     .openapi({
       description:
-        'The services the session may use: their ids, or "all" for every service the vault has now, its own and the ones shared with it. "all" never takes a source, and a service added to the vault later is not in the session. An id that is not a live service of the vault: 404, and nothing is started.',
+        'The services the session may use: their ids, or "all" for every service the vault has now, its own and the ones shared with it. A service added to the vault later is not in the session. An id that is not a live service of the vault: 404, and nothing is started.',
     }),
   sourceIds: z.array(resourceId("A source's id.")).max(50).optional().openapi({
+    deprecated: true,
     description:
-      "The vault's paired password managers the session may read from, by id (GET /v2/vaults/{id}/sources). Unset: none.",
+      "Deprecated: secret managers are no longer added to sessions. Point a key at an item instead. Unset or an empty list only: any id answers 422 with details[0].issue source_not_listable.",
   }),
   name: sessionNameSchema.optional().openapi({
     description:
-      "1 to 64 characters. Unset: the server names it from its kind or runtime and 4 hex characters.",
+      "1 to 64 characters. Another session may have the same name. Unset: the server names it from its kind or runtime and 4 hex characters.",
   }),
   expiresIn: z
     .number()
@@ -382,7 +387,8 @@ export const startAgentSessionBodySchema = z
 export const changeAgentSessionBodySchema = z
   .object({
     name: sessionNameSchema.optional().openapi({
-      description: "The new name. 1 to 64 characters.",
+      description:
+        "The new name. 1 to 64 characters. Another session may have the same name.",
     }),
     expiresIn: sessionServicesShape.expiresIn,
     expiresAt: sessionServicesShape.expiresAt,
@@ -417,7 +423,7 @@ export const agentSessionQuerySchema = pageQuerySchema.extend({
       "live: only sessions that are not over, live or paused. ended: only sessions that are over, ended or expired. Unset: both.",
   }),
   service: resourceId(
-    "Only the sessions that were given this service or this source. Works together with vault, status and q. An id that names nothing you can see: an empty list.",
+    "Only the sessions that were given this service. Works together with vault, status and q. An id that names nothing you can see: an empty list.",
   ).optional(),
   identity: resourceId(
     "Only the sessions this identity started. One you cannot reach: 404.",
@@ -439,7 +445,7 @@ const serviceParams = z.object({
     .max(64)
     .openapi({
       param: { name: "serviceId", in: "path" },
-      description: "The id of a service of the session's vault, or a source.",
+      description: "The id of a service of the session's vault.",
     }),
 });
 
@@ -495,16 +501,16 @@ export const startAgentSessionRoute = v2Route({
       content: { "application/json": { schema: startedAgentSessionSchema } },
     },
     404: errorJson(
-      "No such vault in this organization, no vault of that name among the ones you can use, or a service or source that is not in it.",
+      "No such vault in this organization, no vault of that name among the ones you can use, or a service that is not in it.",
     ),
     403: errorJson(
       "You cannot use this vault (one of your organization, named by id), the key may not start a session, or the plan's limit of agent sessions that are not over (live or paused) is reached.",
     ),
     422: errorJson(
-      "Not valid, or details[0].issue is source_not_listable: a source you gave is one an agent session cannot list (sessionsCanList false on the vault's sources).",
+      "Not valid, or details[0].issue is source_not_listable: sourceIds is not empty (deprecated, secret managers are no longer added to sessions).",
     ),
     409: errorJson(
-      "details[0].issue says why: name_taken (a session on the vault that is not over, live or paused, has this name: field name), ambiguous (vaultName names more than one vault: field vaultName) or no_access_record (the vault cannot take sessions: field vaultId). An ended session's name is free at once.",
+      "details[0].issue says why: ambiguous (vaultName names more than one vault: field vaultName) or no_access_record (the vault cannot take sessions: field vaultId).",
     ),
     503: NO_PEPPER,
   },
@@ -548,9 +554,7 @@ export const changeAgentSessionRoute = v2Route({
       content: { "application/json": { schema: agentSessionSchema } },
     },
     404: NOT_FOUND,
-    409: errorJson(
-      "The session is over (ended or expired), or details[0].issue is name_taken: another session on the vault that is not over (live or paused) has the new name (field name).",
-    ),
+    409: errorJson("The session is over (ended or expired)."),
   },
 });
 
@@ -576,15 +580,12 @@ export const addAgentSessionServiceRoute = v2Route({
   authOptions: SESSION_AUTH,
   summary: "Add a service to an agent session",
   description:
-    "Lets a session that is not over (live or paused) use one more service of its vault, or one of the vault's sources. Adding one it already has changes nothing.",
+    "Lets a session that is not over (live or paused) use one more service of its vault. Adding one it already has changes nothing.",
   request: { params: serviceParams },
   responses: {
     204: { description: "The session may use it." },
     404: errorJson(
-      "No such session on a vault you can use, or no such service or source in its vault.",
-    ),
-    422: errorJson(
-      "details[0].issue is source_not_listable: the id is a source an agent session cannot list (sessionsCanList false on the vault's sources).",
+      "No such session on a vault you can use, or no such service in its vault (a secret manager's id too: they are no longer added to sessions).",
     ),
     409: NOT_LIVE,
   },
@@ -618,10 +619,13 @@ export const endOf = (body: {
   return undefined;
 };
 
-const iso = (at: Date | null): string | null => at?.toISOString() ?? null;
+/** A time on the wire: ISO 8601, or null. */
+export const iso = (at: Date | null): string | null =>
+  at?.toISOString() ?? null;
 
-/** A session as the list shows it. Never its services by name. */
-const toSummary = (session: AgentSessionSummaryView) => ({
+/** A session as a list and one read show it. Built field by field: never
+ *  a token. */
+export const toAgentSessionWire = (session: AgentSessionView) => ({
   id: session.id,
   name: session.name,
   vaultId: session.vaultId,
@@ -631,17 +635,13 @@ const toSummary = (session: AgentSessionSummaryView) => ({
   runtime: session.runtime,
   status: session.status,
   startedBy: session.startedBy,
+  services: session.services,
   serviceCount: session.serviceCount,
+  requestCount: session.requestCount,
   createdAt: session.createdAt.toISOString(),
   expiresAt: iso(session.expiresAt),
   endedAt: iso(session.endedAt),
   lastUsedAt: iso(session.lastUsedAt),
-});
-
-/** A session as one read shows it. Built field by field: never a token. */
-export const toAgentSessionWire = (session: AgentSessionView) => ({
-  ...toSummary(session),
-  services: session.services,
 });
 
 /** Mounts `/agent-sessions` on the `/v2` app. */
@@ -673,7 +673,7 @@ export const registerAgentSessionRoutes = (app: OpenAPIHono<ApiEnv>) => {
     );
     const page = toPage(rows, query, scope);
     return c.json(
-      { data: page.data.map(toSummary), nextCursor: page.nextCursor },
+      { data: page.data.map(toAgentSessionWire), nextCursor: page.nextCursor },
       200,
     );
   });

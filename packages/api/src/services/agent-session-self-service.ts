@@ -165,7 +165,7 @@ const toOwnService = (
  * What the session may use, newest first, `take` at most: the services it
  * was given that its vault still has, its own and the ones shared with it.
  * A service of the vault that the session was not given is not listed. A
- * paired password manager is not a service and is never listed here.
+ * paired secret manager is not a service and is never listed here.
  *
  * Read by the ids the session was given, under the vault list's own fence
  * and in its order, so the cost follows what the session has and not what
@@ -181,7 +181,6 @@ export const listAgentSessionServices = async (
       sessionId,
       organizationId,
       session: { vaultId, organizationId },
-      externalSourceId: null,
     },
     select: { secretId: true, appConnectionId: true },
   });

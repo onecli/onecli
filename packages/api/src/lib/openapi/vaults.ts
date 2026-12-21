@@ -3,6 +3,7 @@ import { VAULT_COLORS } from "../vault-colors";
 import type { OpenAPIHono } from "@hono/zod-openapi";
 import type { ApiEnv } from "../../types";
 import {
+  assertVaultAccess,
   createVault,
   deleteVault,
   getVault,
@@ -13,10 +14,15 @@ import { isCallingIdentity } from "../../services/vault-service";
 import type { VaultReader, VaultView } from "../../services/vault-service";
 import { manageableVaults } from "../../services/workspace-management-guard";
 import {
+  clearRequestedServicesInTx,
+  requestedServicesOf,
+} from "../../services/agent-signup-service";
+import {
   AUDIT_ACTIONS,
   AUDIT_RESOURCES,
   AUDIT_SOURCE,
   withAudit,
+  withAuditTx,
 } from "../../services/audit-service";
 import { pageArgs, pageQuerySchema, pageSchema, toPage } from "./cursor";
 import { errorJson, idParams } from "./errors";
@@ -79,6 +85,9 @@ export const vaultSchema = z
       description:
         "Whether you may rename, delete and share this vault. false: you can use it and its services, and a person who manages it makes the changes.",
     }),
+    createdByYou: z.boolean().openapi({
+      description: "Whether you made this vault. false for an identity.",
+    }),
   })
   .openapi("Vault");
 
@@ -98,6 +107,7 @@ const toWire = (
   members: vault.members,
   memberCount: vault.memberCount,
   canManage: managed.has(vault.id),
+  createdByYou: vault.createdByYou,
 });
 
 /**
@@ -246,6 +256,67 @@ export const deleteVaultRoute = v2Route({
   },
 });
 
+export const vaultRequestedServicesSchema = z
+  .object({
+    services: z
+      .array(
+        z.object({
+          name: z.string().openapi({
+            description: "The app id of the catalogue, or the host.",
+          }),
+          kind: z.enum(["app", "host"]).openapi({
+            description:
+              "app: an app of the catalogue. host: a bare host, to be shown as that host.",
+          }),
+          requestedAt: z.string().openapi({
+            description: "ISO 8601. When the agent's sign-up was claimed.",
+          }),
+        }),
+      )
+      .openapi({
+        description:
+          "Newest first, each name once, at most 100. What the vault has by now is left out.",
+      }),
+  })
+  .openapi("VaultRequestedServices");
+
+export const getVaultRequestedServicesRoute = v2Route({
+  method: "get",
+  path: "/vaults/{id}/requested-services",
+  auth: "user",
+  authOptions: VAULT_AUTH,
+  summary: "Read what agents asked for on a vault",
+  description:
+    "The services agents asked for when their sign-up was claimed into this vault in the last 30 days, and that the vault does not have yet. A name only: an app of the catalogue, or a host. Nothing is connected by asking.",
+  request: { params: idParams("The vault's id.") },
+  responses: {
+    200: {
+      description: "What was asked for and is not there yet.",
+      content: {
+        "application/json": { schema: vaultRequestedServicesSchema },
+      },
+    },
+    403: errorJson("You cannot use this vault."),
+    404: errorJson("No such vault in this organization."),
+  },
+});
+
+export const clearVaultRequestedServicesRoute = v2Route({
+  method: "delete",
+  path: "/vaults/{id}/requested-services",
+  auth: "user",
+  authOptions: VAULT_AUTH,
+  summary: "Clear what agents asked for on a vault",
+  description:
+    "Empties the vault's list of asked services. Nothing else changes: no service, no agent session, no device.",
+  request: { params: idParams("The vault's id.") },
+  responses: {
+    204: { description: "Cleared." },
+    403: errorJson("You cannot use this vault."),
+    404: errorJson("No such vault in this organization."),
+  },
+});
+
 export const registerVaultRoutes = (app: OpenAPIHono<ApiEnv>) => {
   app.openapi(createVaultRoute, async (c) => {
     const auth = c.get("auth");
@@ -337,5 +408,54 @@ export const registerVaultRoutes = (app: OpenAPIHono<ApiEnv>) => {
     const caller = callerOf(c);
     const vault = await getVault(caller, id);
     return c.json(toWire(vault, await managedAmong(caller, [vault])), 200);
+  });
+
+  app.openapi(getVaultRequestedServicesRoute, async (c) => {
+    const auth = c.get("auth");
+    const { id } = c.req.valid("param");
+    await assertVaultAccess(auth, id);
+    const services = await requestedServicesOf({
+      organizationId: auth.organizationId,
+      id,
+    });
+    return c.json(
+      {
+        services: services.map(({ name, kind, requestedAt }) => ({
+          name,
+          kind,
+          requestedAt: requestedAt.toISOString(),
+        })),
+      },
+      200,
+    );
+  });
+
+  app.openapi(clearVaultRequestedServicesRoute, async (c) => {
+    const auth = c.get("auth");
+    const { id } = c.req.valid("param");
+    await assertVaultAccess(auth, id);
+    await withAuditTx(
+      (tx) =>
+        clearRequestedServicesInTx(
+          tx,
+          { organizationId: auth.organizationId, id },
+          new Date(),
+        ),
+      // Nothing was listed: nothing changed, and nothing is recorded.
+      (cleared) =>
+        cleared === 0
+          ? null
+          : {
+              organizationId: auth.organizationId,
+              workspaceId: id,
+              userId: auth.userId,
+              userEmail: auth.userEmail,
+              action: AUDIT_ACTIONS.UPDATE,
+              resource: AUDIT_RESOURCES.SIGNUP,
+              source: AUDIT_SOURCE.API,
+              metadata: { vaultId: id, requestedServicesCleared: cleared },
+            },
+    );
+    return c.body(null, 204);
   });
 };

@@ -281,7 +281,7 @@ describe.skipIf(!PROOF_URL)("devices (real PostgreSQL)", () => {
         revokedAt: null,
       });
       const days =
-        ((keys[0]?.expiresAt.getTime() ?? 0) -
+        ((keys[0]?.expiresAt?.getTime() ?? 0) -
           (keys[0]?.createdAt.getTime() ?? 0)) /
         DAY_MS;
       expect(days).toBeCloseTo(90, 3);

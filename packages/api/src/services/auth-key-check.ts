@@ -2,6 +2,8 @@ import { parseCredential } from "../lib/credentials";
 import { getAuthKeyFailureLimit } from "../providers/auth-key-failure-limit";
 import { identityKeyStanding } from "./identity-auth";
 import type { IdentityKeyStanding } from "./identity-auth";
+import { signupKeyStanding } from "./signup-key";
+import type { SignupKeyStanding } from "./signup-key";
 import type { AuthKeyRefusal } from "../providers/types";
 
 /**
@@ -47,19 +49,20 @@ export const isIdentityKeyToken = (token: string): boolean => {
   return kind === "authKey" || kind === "device";
 };
 
+/** A refusal before the lookup: the address failed too often. */
+type Blocked = Extract<IdentityKeyCheck, { is: "blocked" }>;
+
 /**
- * Checks a bearer as an identity's key for a caller at `address`, which is
- * read only when the build counts failed tries. `null`: not an identity's
- * key, or one that does not check out.
+ * Runs `look` as one try of an identity's key for a caller at `address`,
+ * which is read only when the build counts failed tries. A `null` from
+ * `look` is a failed try.
  */
-export const checkIdentityKey = async (
-  token: string,
+const triedFrom = async <T>(
   address: () => string,
-  now: Date = new Date(),
-): Promise<IdentityKeyCheck | null> => {
-  if (!isIdentityKeyToken(token)) return null;
+  look: () => Promise<T | null>,
+): Promise<T | Blocked | null> => {
   const limit = getAuthKeyFailureLimit();
-  if (!limit) return identityKeyStanding(token, now);
+  if (!limit) return look();
   const tried = await limit.reserve(address());
   if (tried.is === "refused") {
     return {
@@ -68,14 +71,43 @@ export const checkIdentityKey = async (
       why: tried.why,
     };
   }
-  let standing: IdentityKeyStanding | null;
+  let found: T | null;
   try {
-    standing = await identityKeyStanding(token, now);
+    found = await look();
   } catch (err) {
     // Not a failed try: the lookup itself broke.
     await tried.settle({ failed: false });
     throw err;
   }
-  await tried.settle({ failed: standing === null });
-  return standing;
+  await tried.settle({ failed: found === null });
+  return found;
 };
+
+/**
+ * Checks a bearer as an identity's key for a caller at `address`. `null`:
+ * not an identity's key, or one that does not check out.
+ */
+export const checkIdentityKey = async (
+  token: string,
+  address: () => string,
+  now: Date = new Date(),
+): Promise<IdentityKeyCheck | null> =>
+  isIdentityKeyToken(token)
+    ? triedFrom(address, () => identityKeyStanding(token, now))
+    : null;
+
+/** A sign-up's own key, checked (`signup-key.ts`), or refused before. */
+export type SignupKeyCheck = SignupKeyStanding | Blocked;
+
+/**
+ * Checks a bearer as a sign-up's own key, through the same count of failed
+ * tries as every identity's key: a try fails only when the key is neither.
+ */
+export const checkSignupKey = async (
+  token: string,
+  address: () => string,
+  now: Date = new Date(),
+): Promise<SignupKeyCheck | null> =>
+  isIdentityKeyToken(token)
+    ? triedFrom(address, () => signupKeyStanding(token, now))
+    : null;

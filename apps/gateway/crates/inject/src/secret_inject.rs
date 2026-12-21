@@ -7,6 +7,7 @@
 
 use tracing::{debug, warn};
 
+use crate::llm_choice::LlmKey;
 use crate::Injection;
 use anyhow::{Context, Result};
 use common::util;
@@ -33,13 +34,29 @@ pub fn build_injections(
     metadata: Option<&serde_json::Value>,
 ) -> Vec<Injection> {
     match secret_type {
+        // Whatever header the agent authenticates with (`x-api-key`, a
+        // bearer, or none on the address form), the credential goes on in
+        // its own shape and the other header comes off, so the vault's key is
+        // the only credential upstream reads. An agent cannot know which kind
+        // of key the vault holds.
         "anthropic" => {
             let is_oauth = decrypted_value.starts_with("sk-ant-oat");
             if is_oauth {
-                vec![Injection::ReplaceHeader {
-                    name: "authorization".to_string(),
-                    value: format!("Bearer {decrypted_value}").into(),
-                }]
+                // Anthropic reads an OAuth token only beside its beta flag. A
+                // client in OAuth mode lists it itself, any other does not.
+                vec![
+                    Injection::SetHeader {
+                        name: "authorization".to_string(),
+                        value: format!("Bearer {decrypted_value}").into(),
+                    },
+                    Injection::RemoveHeader {
+                        name: "x-api-key".to_string(),
+                    },
+                    Injection::AddHeaderItem {
+                        name: "anthropic-beta".to_string(),
+                        item: "oauth-2025-04-20".to_string(),
+                    },
+                ]
             } else {
                 vec![
                     Injection::SetHeader {
@@ -260,83 +277,68 @@ pub fn secret_injects_on_host(
         .any(|p| common::util::host_matches(hostname, p))
 }
 
-/// Whether a secret `type` is one of the LLM provider types whose credential
-/// shape the gateway knows (`build_injections` derives the headers from the
-/// type alone). The one list every "is this an LLM key" check reads, so the
-/// per-provider collapse below and any other caller agree on which types count.
+/// The LLM provider types whose credential shape the gateway knows
+/// (`build_injections` derives the headers from the type alone), with the
+/// name an agent choosing among keys is shown. The one list every "is this
+/// an LLM key" check reads, so the per-provider default below and any other
+/// caller agree on which types count.
+const LLM_PROVIDERS: [(&str, &str); 2] = [("anthropic", "Anthropic"), ("openai", "OpenAI")];
+
+/// Whether a secret `type` is one of the LLM provider types ([`LLM_PROVIDERS`]).
 #[must_use]
 pub fn is_llm_provider_type(secret_type: &str) -> bool {
-    matches!(secret_type, "anthropic" | "openai")
+    llm_provider_display_name(secret_type).is_some()
 }
 
-/// The secrets that may actually be INJECTED: at most one per LLM provider
-/// type, preferring a workspace-scoped credential over an organization-scoped
-/// one. Non-LLM secrets pass through untouched.
-///
-/// Two credentials of the same provider reach one session whenever the org and
-/// the workspace each hold one: `connect::resolve_secret_injections` fetches
-/// both pools and concatenates them, org first. The intended contract is that
-/// the workspace one wins, and while both credentials write the same header
-/// it holds incidentally: the workspace rule runs later and overwrites.
-///
-/// Anthropic breaks that assumption. An API key emits `SetHeader(x-api-key)`
-/// plus `RemoveHeader(authorization)`; an OAuth token emits
-/// `ReplaceHeader(authorization)`, which only fires when the header is
-/// already present. With an org API key and a workspace OAuth token, the org
-/// rule runs first, sets `x-api-key` and removes `authorization`, and the
-/// workspace rule then finds nothing to replace: the ORG credential goes
-/// upstream under a workspace agent's request. Selecting one credential up
-/// front makes the precedence real for every provider instead of
-/// special-casing header shapes.
-///
-/// Within one scope, two secrets of the same LLM type resolve to the lower
-/// `id`. The pool queries have no `ORDER BY`, so keeping "the first in pool
-/// order" left the choice to Postgres row order, and a caller set up for one
-/// key's auth mode could meet the other's rule. An Anthropic API-key request
-/// then met an OAuth rule that had no `authorization` header to replace, and
-/// went upstream with no credential at all. The tie is broken on the id, so
-/// the choice is the same every time.
-///
-/// The chosen credential is the only one for its provider: if its value
-/// cannot be resolved, nothing is injected for that provider. The
-/// lower-precedence one is deliberately not a fallback, since that would be
-/// the same cross-scope substitution this prevents.
-///
-/// Several generic secrets on one host are a legitimate configuration
-/// (different headers, different params) and are never collapsed.
+/// The display name of an LLM provider type, `None` for any other type.
 #[must_use]
-pub fn one_credential_per_llm_provider(secrets: &[db::SecretRow]) -> Vec<&db::SecretRow> {
-    let mut kept: Vec<&db::SecretRow> = Vec::with_capacity(secrets.len());
-    for secret in secrets {
-        if !is_llm_provider_type(&secret.type_) {
-            kept.push(secret);
-            continue;
-        }
-        match kept.iter().position(|k| k.type_ == secret.type_) {
-            None => kept.push(secret),
-            Some(index) => {
-                // `llm_rank` is total, so the pick never depends on which pool
-                // was concatenated first or on row order. `scope` is compared
-                // as a string to match how the rest of the gateway reads the
-                // column (`assemble.rs`, `enforce.rs`).
-                let replaces_incumbent = llm_rank(secret) < llm_rank(kept[index]);
-                if replaces_incumbent {
-                    kept[index] = secret;
-                }
-                debug!(
-                    secret_type = %secret.type_,
-                    chosen_scope = %kept[index].scope,
-                    "several credentials of one LLM provider reachable for this host; injecting one"
-                );
-            }
-        }
-    }
-    kept
+pub fn llm_provider_display_name(secret_type: &str) -> Option<&'static str> {
+    LLM_PROVIDERS
+        .iter()
+        .find(|(provider, _)| *provider == secret_type)
+        .map(|(_, name)| *name)
 }
 
-/// Precedence key for two credentials of one LLM provider: workspace before
-/// organization, then the lower id, the same order as the API's
-/// `SCOPE_PRECEDENCE`. Lower sorts first and wins.
+/// The LLM key `secret` is among `secrets`, the session's secrets for one
+/// host, or `None` for a secret that is not an LLM key.
+///
+/// Every LLM key of the session is built into a rule, and one per provider
+/// is its default: the key that goes on a request naming no key of that
+/// provider ([`crate::llm_choice`]). The others go on only when a request
+/// names them. Several custom secrets on one host are a legitimate setup
+/// (different headers, different params) and are never LLM keys.
+///
+/// The default is the workspace's key before the organization's, then the
+/// lower `id`, the same order as the API's `SCOPE_PRECEDENCE`. Two keys of
+/// one provider reach a session whenever the organization and the
+/// workspace each hold one, or the workspace holds several: the pools are
+/// fetched with no `ORDER BY` and concatenated, so the default is decided
+/// on the rows themselves and is the same every time, whatever their order.
+///
+/// A default whose value cannot be read is not replaced by another key:
+/// nothing goes on for that provider unless a request names a key, so an
+/// organization key is never substituted for the workspace's own.
+#[must_use]
+pub fn llm_key(secret: &db::SecretRow, secrets: &[db::SecretRow]) -> Option<LlmKey> {
+    if !is_llm_provider_type(&secret.type_) {
+        return None;
+    }
+    let outranked = secrets
+        .iter()
+        .any(|other| other.type_ == secret.type_ && llm_rank(other) < llm_rank(secret));
+    Some(LlmKey {
+        id: secret.id.clone(),
+        name: secret.name.clone(),
+        provider: secret.type_.clone(),
+        default: !outranked,
+        unavailable: false,
+    })
+}
+
+/// Precedence key for two keys of one LLM provider: workspace before
+/// organization, then the lower id. Lower sorts first and wins. `scope` is
+/// compared as a string to match how the rest of the gateway reads the
+/// column (`assemble.rs`, `enforce.rs`).
 fn llm_rank(secret: &db::SecretRow) -> (bool, &str) {
     (secret.scope == "organization", secret.id.as_str())
 }
@@ -550,7 +552,7 @@ mod tests {
         assert_eq!(OPENAI_TOKEN_URL, "https://auth.openai.com/oauth/token");
     }
 
-    // ── one_credential_per_llm_provider ────────────────────────────────
+    // ── llm_key ─────────────────────────────────────────────────────────
 
     fn secret_row(id: &str, type_: &str, scope: &str) -> db::SecretRow {
         db::SecretRow {
@@ -560,7 +562,7 @@ mod tests {
             type_: type_.to_string(),
             value_source: "inline".to_string(),
             encrypted_value: Some("enc".to_string()),
-            op_ref: None,
+            source_ref: None,
             host_pattern: "api.anthropic.com".to_string(),
             path_pattern: None,
             injection_config: None,
@@ -569,44 +571,51 @@ mod tests {
         }
     }
 
-    // The regression guard for a production bug: an org API key and a workspace
-    // OAuth token both reached one session. The org rule ran first, set
-    // `x-api-key` and removed `authorization`, and the workspace OAuth rule
-    // (a ReplaceHeader) then had nothing to replace, so the ORG credential went
-    // upstream and "workspace wins" silently became "org wins".
+    /// The ids of the LLM keys that go on a request naming none.
+    fn defaults(secrets: &[db::SecretRow]) -> Vec<&str> {
+        secrets
+            .iter()
+            .filter(|s| llm_key(s, secrets).is_some_and(|key| key.default))
+            .map(|s| s.id.as_str())
+            .collect()
+    }
+
+    // The regression guard for a production bug: an org API key and a
+    // workspace OAuth token both reached one session, and the ORG key went
+    // upstream. One default per provider, the workspace's.
     #[test]
-    fn two_anthropic_credentials_collapse_to_the_workspace_one() {
+    fn the_workspace_key_is_the_default_over_the_organizations() {
         let secrets = vec![
             secret_row("org-key", "anthropic", "organization"),
             secret_row("ws-key", "anthropic", "workspace"),
         ];
-        let kept = one_credential_per_llm_provider(&secrets);
+        assert_eq!(defaults(&secrets), ["ws-key"]);
 
+        let org = llm_key(&secrets[0], &secrets).expect("an LLM key");
         assert_eq!(
-            kept.len(),
-            1,
-            "one credential per provider reaches the wire"
+            org,
+            LlmKey {
+                id: "org-key".to_string(),
+                name: "org-key".to_string(),
+                provider: "anthropic".to_string(),
+                default: false,
+                unavailable: false,
+            }
         );
-        assert_eq!(kept[0].id, "ws-key", "workspace beats organization");
     }
 
-    // Order must not decide the winner: the pools are concatenated org-first
-    // today, but the precedence is a property of the scopes, not of the
-    // concatenation, so the same inputs resolve the same way either way round.
+    // Order must not decide the default: the pools are concatenated org-first
+    // today, but the precedence is a property of the rows.
     #[test]
-    fn workspace_wins_regardless_of_pool_order() {
+    fn the_default_does_not_depend_on_pool_order() {
         let secrets = vec![
             secret_row("ws-key", "anthropic", "workspace"),
             secret_row("org-key", "anthropic", "organization"),
         ];
-        let kept = one_credential_per_llm_provider(&secrets);
-
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].id, "ws-key");
+        assert_eq!(defaults(&secrets), ["ws-key"]);
     }
 
-    // Two Anthropic keys in ONE workspace: the lower id wins whatever the pool
-    // order (see `one_credential_per_llm_provider` for why the tie matters).
+    // Two Anthropic keys in ONE workspace: the lower id, whatever the order.
     #[test]
     fn same_scope_tie_resolves_to_the_lower_id_in_any_order() {
         for secrets in [
@@ -619,9 +628,7 @@ mod tests {
                 secret_row("b-oauth", "anthropic", "workspace"),
             ],
         ] {
-            let kept = one_credential_per_llm_provider(&secrets);
-            assert_eq!(kept.len(), 1);
-            assert_eq!(kept[0].id, "a-api-key");
+            assert_eq!(defaults(&secrets), ["a-api-key"]);
         }
     }
 
@@ -633,36 +640,28 @@ mod tests {
             secret_row("z-ws", "anthropic", "workspace"),
             secret_row("a-org", "anthropic", "organization"),
         ];
-        let kept = one_credential_per_llm_provider(&secrets);
-        assert_eq!(kept[0].id, "z-ws");
+        assert_eq!(defaults(&secrets), ["z-ws"]);
     }
 
     #[test]
-    fn each_llm_provider_keeps_its_own_credential() {
+    fn each_llm_provider_has_its_own_default() {
         let secrets = vec![
             secret_row("anthropic-ws", "anthropic", "workspace"),
             secret_row("openai-ws", "openai", "workspace"),
+            secret_row("openai-ws-2", "openai", "workspace"),
         ];
-        let kept = one_credential_per_llm_provider(&secrets);
-
-        assert_eq!(
-            kept.len(),
-            2,
-            "collapsing is per provider, not across providers"
-        );
+        assert_eq!(defaults(&secrets), ["anthropic-ws", "openai-ws"]);
     }
 
     // Several generic secrets on one host are a legitimate setup (different
-    // headers, different params), so the collapse must not touch them.
+    // headers, different params): none of them is an LLM key.
     #[test]
-    fn generic_secrets_are_never_collapsed() {
+    fn a_custom_secret_is_no_llm_key() {
         let secrets = vec![
             secret_row("generic-1", "generic", "workspace"),
             secret_row("generic-2", "generic", "organization"),
         ];
-        let kept = one_credential_per_llm_provider(&secrets);
-
-        assert_eq!(kept.len(), 2);
+        assert!(secrets.iter().all(|s| llm_key(s, &secrets).is_none()));
     }
 
     // ── build_injections: anthropic ────────────────────────────────────
@@ -689,14 +688,79 @@ mod tests {
     #[test]
     fn build_injections_anthropic_oauth() {
         let injections = build_injections("anthropic", "sk-ant-oat-test-token", None, None);
-        assert_eq!(injections.len(), 1);
         assert_eq!(
-            injections[0],
-            Injection::ReplaceHeader {
-                name: "authorization".to_string(),
-                value: "Bearer sk-ant-oat-test-token".to_string().into(),
-            }
+            injections,
+            vec![
+                Injection::SetHeader {
+                    name: "authorization".to_string(),
+                    value: "Bearer sk-ant-oat-test-token".to_string().into(),
+                },
+                Injection::RemoveHeader {
+                    name: "x-api-key".to_string(),
+                },
+                Injection::AddHeaderItem {
+                    name: "anthropic-beta".to_string(),
+                    item: "oauth-2025-04-20".to_string(),
+                },
+            ]
         );
+    }
+
+    /// What reaches Anthropic for each way an agent authenticates: the
+    /// vault's key in its own header, the agent's other header gone, and
+    /// an OAuth token's beta flag after the agent's own betas.
+    #[test]
+    fn an_anthropic_key_goes_on_whatever_header_the_agent_sent() {
+        use hyper::header::HeaderValue;
+
+        let agent_requests: [&[(&str, &str)]; 4] = [
+            &[("x-api-key", "placeholder")],
+            &[("authorization", "Bearer placeholder")],
+            &[
+                ("x-api-key", "placeholder"),
+                ("authorization", "Bearer placeholder"),
+            ],
+            &[],
+        ];
+        for sent in agent_requests {
+            let request = || {
+                let mut headers = hyper::HeaderMap::new();
+                for (name, value) in sent {
+                    headers.insert(*name, HeaderValue::from_static(value));
+                }
+                headers.insert("anthropic-beta", HeaderValue::from_static("foo,bar"));
+                headers
+            };
+            let apply = |value: &str| {
+                let mut headers = request();
+                let rule = crate::InjectionRule {
+                    path_pattern: "*".to_string(),
+                    injections: build_injections("anthropic", value, None, None),
+                    secret: None,
+                    llm: None,
+                    service: None,
+                    allow_plain_http: false,
+                };
+                crate::apply_injections(&mut headers, &mut "/v1/messages".to_string(), &[rule]);
+                headers
+            };
+
+            let oauth = apply("sk-ant-oat01-token");
+            assert_eq!(
+                oauth["authorization"], "Bearer sk-ant-oat01-token",
+                "{sent:?}"
+            );
+            assert!(oauth.get("x-api-key").is_none(), "{sent:?}");
+            assert_eq!(
+                oauth["anthropic-beta"], "foo,bar,oauth-2025-04-20",
+                "{sent:?}"
+            );
+
+            let api_key = apply("sk-ant-api03-key");
+            assert_eq!(api_key["x-api-key"], "sk-ant-api03-key", "{sent:?}");
+            assert!(api_key.get("authorization").is_none(), "{sent:?}");
+            assert_eq!(api_key["anthropic-beta"], "foo,bar", "{sent:?}");
+        }
     }
 
     // ── build_injections: openai ───────────────────────────────────────

@@ -59,7 +59,7 @@ const serviceOf = (row: GatewayPendingApproval): string | null =>
  * Every read is fenced by the organization and the vault. The cost follows
  * the people who started the sessions, not the held calls: one read for
  * the sessions, then the batch check. Of a session's services only the
- * rows the held calls name are read, and its sources.
+ * rows the held calls name are read.
  */
 export const heldCallStandings = async (
   scope: { organizationId: string; vaultId: string },
@@ -96,13 +96,11 @@ export const heldCallStandings = async (
                       OR: [
                         { secretId: { in: serviceIds } },
                         { appConnectionId: { in: serviceIds } },
-                        { externalSourceId: { not: null } },
                       ],
                     },
               select: {
                 secretId: true,
                 appConnectionId: true,
-                externalSourceId: true,
               },
             },
           },
@@ -135,15 +133,11 @@ export const heldCallStandings = async (
       continue;
     }
     const serviceId = serviceOf(row);
-    // A service drawn from a source the session has is not a row of its
-    // own, so only a session with no source can be said to lack one.
     const removed =
       serviceId !== null &&
       !session.access.some(
         (access) =>
-          access.secretId === serviceId ||
-          access.appConnectionId === serviceId ||
-          access.externalSourceId !== null,
+          access.secretId === serviceId || access.appConnectionId === serviceId,
       );
     standings.set(row.id, removed ? "service_removed" : "stands");
   }

@@ -18,6 +18,7 @@ import {
   vi,
 } from "vitest";
 import type { ActivityFilters, ActivityRow } from "@/lib/api/v2-activity";
+import type { AgentSession } from "@/lib/api/v2-agent-sessions";
 import type { App } from "@/lib/api/v2-apps";
 import type { V2Page } from "@/lib/api/v2-client";
 import type { Named } from "@/lib/api/v2-usage";
@@ -74,10 +75,18 @@ vi.mock("@/lib/api/v2-services", async (original) => ({
 
 const usageApi = vi.hoisted(() => ({
   vaultNames: vi.fn<() => Promise<Named[]>>(),
-  sessionNames: vi.fn<() => Promise<Named[]>>(),
   summary: vi.fn(),
 }));
 vi.mock("@/lib/api/v2-usage", () => usageApi);
+
+// The session a link names, read by its id for its name.
+const sessionsApi = vi.hoisted(() => ({
+  get: vi.fn<(id: string) => Promise<AgentSession>>(),
+}));
+vi.mock("@/lib/api/v2-agent-sessions", async (original) => ({
+  ...(await original<typeof import("@/lib/api/v2-agent-sessions")>()),
+  get: sessionsApi.get,
+}));
 
 const appsApi = vi.hoisted(() => ({
   list: vi.fn<() => Promise<V2Page<App>>>(),
@@ -100,6 +109,7 @@ const GITHUB: App = {
 };
 
 const { ActivityLog } = await import("./activity-log");
+const { aSession } = await import("@/lib/screens/sessions/session-fixtures");
 const { V2ApiError } = await import("@/lib/api/v2-client");
 
 const row = (n: number, over: Partial<ActivityRow> = {}): ActivityRow => ({
@@ -115,6 +125,7 @@ const row = (n: number, over: Partial<ActivityRow> = {}): ActivityRow => ({
   status: 200,
   latencyMs: 41,
   result: "allowed",
+  approval: null,
   serviceIds: ["svc1"],
   services: [{ id: "svc1", name: "GitHub" }],
   ...over,
@@ -155,7 +166,7 @@ beforeAll(() => {
 
 beforeEach(() => {
   usageApi.vaultNames.mockResolvedValue([{ id: "v1", name: "Engineering" }]);
-  usageApi.sessionNames.mockResolvedValue([{ id: "a1", name: "Prod bot" }]);
+  sessionsApi.get.mockResolvedValue(aSession({ id: "a1", name: "Prod bot" }));
   appsApi.list.mockResolvedValue({ data: [GITHUB], nextCursor: null });
 });
 
@@ -164,18 +175,138 @@ afterEach(() => {
   nav.reset();
 });
 
-describe("the Session filter's choices", () => {
-  it("are the vault's own sessions on a vault's page", async () => {
+describe("the log's search", () => {
+  it("asks for what was typed once typing rests, and keeps it in the URL", async () => {
     activityApi.list.mockResolvedValue(page([row(1)]));
     show();
     await screen.findByRole("table");
-    await waitFor(() => expect(usageApi.sessionNames).toHaveBeenCalled());
-    expect(usageApi.sessionNames.mock.calls).toEqual([["v1"]]);
+    await userEvent.type(
+      screen.getByRole("searchbox", { name: "Search requests" }),
+      "github",
+      { delay: null },
+    );
+    await waitFor(() =>
+      expect(nav.shallow.replace).toHaveBeenLastCalledWith(
+        expect.stringContaining("q=github"),
+      ),
+    );
+    // One move for the rested text, not one a letter.
+    expect(nav.shallow.replace).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads the search from the URL, and sends it with the other filters", async () => {
+    activityApi.list.mockResolvedValue(page([row(1)]));
+    show("?q=repos&result=blocked");
+    await screen.findByRole("table");
+    expect(screen.getByRole("searchbox")).toHaveValue("repos");
+    expect(activityApi.list.mock.calls[0]?.[0]).toMatchObject({
+      q: "repos",
+      result: "blocked",
+    });
+  });
+
+  it("says so when the search finds nothing", async () => {
+    activityApi.list.mockResolvedValue(page([]));
+    show("?q=nothing");
+    expect(
+      await screen.findByText("No request matches this search."),
+    ).toBeVisible();
+  });
+
+  // A session is found by typing its name: no list to pick one from.
+  it("takes the room up to the filters, on one line with a session's mark", async () => {
+    activityApi.list.mockResolvedValue(page([row(1)]));
+    show();
+    await screen.findByRole("table");
+    // From a tablet up its box has no width of its own: it grows from the
+    // width a list's search has, so no gap is left before the filters.
+    const box = screen
+      .getByRole("searchbox", { name: "Search requests" })
+      .closest('[data-slot="input-group"]')?.parentElement;
+    expect(box).toHaveClass("sm:grow", "sm:basis-72");
+    expect(box).not.toHaveClass("sm:w-72");
+    // The line it shares with a session's mark does not wrap there: the
+    // search gives way to the mark, and the filters stay on the line.
+    expect(box?.parentElement).toHaveClass("sm:flex-nowrap");
+  });
+
+  it("has no list of sessions to pick from, and reads no session", async () => {
+    activityApi.list.mockResolvedValue(page([row(1)]));
+    show();
+    await screen.findByRole("table");
+    expect(
+      screen.queryByRole("combobox", { name: "Agent session" }),
+    ).toBeNull();
+    expect(sessionsApi.get).not.toHaveBeenCalled();
+  });
+});
+
+describe("a log a link narrowed to one session", () => {
+  it("names the session beside the search, and a press shows every session's", async () => {
+    activityApi.list.mockResolvedValue(page([row(1)]));
+    show("?session=a1");
+    await screen.findByRole("table");
+    expect(activityApi.list.mock.calls[0]?.[0]).toMatchObject({
+      session: "a1",
+    });
+    const mark = await screen.findByRole("button", {
+      name: "Showing one session's requests: Prod bot. Show every session's",
+    });
+    // The session is read by its id for its name.
+    expect(sessionsApi.get.mock.calls).toEqual([["a1"]]);
+    await userEvent.click(mark);
+    const moved = nav.shallow.push.mock.calls.at(-1)?.[0] ?? "";
+    expect(moved).not.toContain("session=");
+  });
+
+  it("names a session of any age, even with no request to show", async () => {
+    // An old session: past any first page of names, and nothing in range.
+    activityApi.list.mockResolvedValue(page([]));
+    sessionsApi.get.mockResolvedValue(
+      aSession({ id: "a1", name: "Nightly import" }),
+    );
+    show("?session=a1");
+    expect(
+      await screen.findByRole("button", {
+        name: "Showing one session's requests: Nightly import. Show every session's",
+      }),
+    ).toHaveTextContent("Nightly import");
+  });
+
+  it("holds the name's room while it is read, with no word that changes", async () => {
+    activityApi.list.mockResolvedValue(page([]));
+    sessionsApi.get.mockReturnValue(new Promise(() => {}));
+    show("?session=a1");
+    const mark = await screen.findByRole("button", {
+      name: /^Showing one session's requests/,
+    });
+    expect(mark).not.toHaveTextContent("One session");
+    expect(mark.querySelector('[data-slot="skeleton"]')).not.toBeNull();
+  });
+
+  it("a session that is gone keeps the name its requests carry, or says One session", async () => {
+    sessionsApi.get.mockRejectedValue(refusal(404));
+    activityApi.list.mockResolvedValue(page([row(1)]));
+    const { unmount } = show("?session=a1");
+    expect(
+      await screen.findByRole("button", {
+        name: "Showing one session's requests: Prod bot. Show every session's",
+      }),
+    ).toBeInTheDocument();
+    unmount();
+
+    activityApi.list.mockResolvedValue(page([]));
+    show("?session=a1");
+    expect(
+      await screen.findByRole("button", {
+        name: "Showing one session's requests: One session. Show every session's",
+      }),
+    ).toHaveTextContent("One session");
   });
 });
 
 describe("the request log", () => {
-  it("shows Time, Session, Method, Endpoint, Provider, Status, Result and Latency, with names and links", async () => {
+  it("shows Time, Session, Method, Endpoint with its provider's mark, Status, Result and Latency, with names and links", async () => {
     activityApi.list.mockResolvedValue(
       page([
         row(1),
@@ -214,7 +345,6 @@ describe("the request log", () => {
       "Session",
       "Method",
       "Endpoint",
-      "Provider",
       "Status",
       "Result",
       "Latency",
@@ -239,13 +369,16 @@ describe("the request log", () => {
     );
     expect(request).toHaveTextContent("api.github.com");
     expect(within(request).getByText("/repos/1")).toHaveClass("font-mono");
-    // Provider: the app of the catalogue by name, once loaded.
+    // The provider's mark is named for a screen reader: the app of the
+    // catalogue, once loaded.
     await waitFor(() =>
       expect(within(table).getAllByText("GitHub").length).toBeGreaterThan(0),
     );
     // An LLM provider by its name; a provider nobody names, by its host.
     expect(within(table).getByText("Anthropic")).toBeVisible();
-    expect(within(table).getAllByText("internal.example.com")).toHaveLength(2);
+    expect(
+      within(table).getAllByText("internal.example.com").length,
+    ).toBeGreaterThan(0);
     // Status numbers, coloured by class: 2xx quiet, 4xx plain, 5xx red.
     expect(within(table).getAllByText("200")[0]).toHaveClass(
       "text-muted-foreground",
@@ -275,6 +408,30 @@ describe("the request log", () => {
     expect(within(table).queryByText("Not recorded")).toBeNull();
     expect(within(table).queryByText(/x1|x2/)).toBeNull();
     expect(activityApi.list).toHaveBeenCalledWith({ vault: "v1" }, null);
+  });
+
+  it("a held request says how it ended: Approved, Denied or Ran out, and Asked for approval while that is not known", async () => {
+    activityApi.list.mockResolvedValue(
+      page([
+        row(1, { result: "approval", approval: "approved" }),
+        row(2, { result: "approval", approval: "denied", status: 403 }),
+        row(3, { result: "approval", approval: "expired", status: 403 }),
+        row(4, { result: "approval", approval: null }),
+        row(5, { result: "blocked", status: 403 }),
+      ]),
+    );
+    show();
+    const table = await screen.findByRole("table");
+    const badges = [...table.querySelectorAll("tbody [data-slot=badge]")]
+      .map((badge) => [badge.textContent, badge.getAttribute("data-variant")])
+      .filter(([, variant]) => variant !== "outline");
+    expect(badges).toEqual([
+      ["Approved", "allow"],
+      ["Denied", "never"],
+      ["Ran out", "ask"],
+      ["Asked for approval", "ask"],
+      ["Blocked", "never"],
+    ]);
   });
 
   it("never draws a field the row does not name, even if an answer carries one", async () => {
@@ -541,7 +698,7 @@ describe("a request's details", () => {
     expect(fact(dialog, "Status")).toHaveTextContent("200");
     expect(
       await within(dialog).findByRole("link", { name: "GitHub" }),
-    ).toHaveAttribute("href", "/o/o1/v/v1/services/svc1");
+    ).toHaveAttribute("href", "/o/o1/v/v1/services?open=svc1");
     expect(fact(dialog, "Provider")).toHaveTextContent("GitHub");
     expect(
       within(dialog).getByRole("link", { name: "Prod bot" }),
@@ -597,6 +754,51 @@ describe("a request's details", () => {
     await userEvent.click(screen.getByText("77ms"));
     const older = await screen.findByRole("dialog");
     expect(fact(older, "Result")).toHaveTextContent("Not recorded");
+  });
+
+  it("says how a held request ended, in the list's own words and colour", async () => {
+    activityApi.list.mockResolvedValue(
+      page([
+        row(1, {
+          result: "approval",
+          approval: "denied",
+          status: 403,
+          latencyMs: 51,
+        }),
+        row(2, { result: "approval", approval: "approved", latencyMs: 52 }),
+        row(3, {
+          result: "approval",
+          approval: "expired",
+          status: 403,
+          latencyMs: 53,
+        }),
+        row(4, { result: "approval", approval: null, latencyMs: 54 }),
+      ]),
+    );
+    show();
+    const table = await screen.findByRole("table");
+    for (const [latency, words, variant] of [
+      ["51ms", "Denied", "never"],
+      ["52ms", "Approved", "allow"],
+      ["53ms", "Ran out", "ask"],
+      ["54ms", "Asked for approval", "ask"],
+    ] as const) {
+      await userEvent.click(within(table).getByText(latency));
+      const dialog = await screen.findByRole("dialog");
+      const result = fact(dialog, "Result");
+      expect(result).toHaveTextContent(new RegExp(`^${words}$`));
+      expect(within(result).getByText(words)).toHaveAttribute(
+        "data-variant",
+        variant,
+      );
+      // The same words as the row it was opened from.
+      expect(within(table).getByText(words)).toHaveAttribute(
+        "data-variant",
+        variant,
+      );
+      await userEvent.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    }
   });
 
   it("opens from the keyboard on the endpoint, and gives focus back to it on close", async () => {
@@ -668,7 +870,6 @@ describe("a request's details", () => {
       "Session",
       "Method",
       "Endpoint",
-      "Provider",
       "Status",
       "Result",
       "Latency",
@@ -691,7 +892,6 @@ describe("a vault's Activity", () => {
       "Session",
       "Method",
       "Endpoint",
-      "Provider",
       "Status",
       "Result",
       "Latency",
@@ -720,6 +920,105 @@ describe("a vault's Activity", () => {
     show("?vault=v2");
     expect(await screen.findByText("No requests yet")).toBeVisible();
     expect(activityApi.list).toHaveBeenCalledWith({ vault: "v1" }, null);
+  });
+});
+
+describe("a session's own log (a narrow place)", () => {
+  const showNarrow = () => {
+    nav.start("");
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    return render(
+      <QueryClientProvider client={client}>
+        <ActivityLog
+          orgId="o1"
+          vaultId="v1"
+          fixedSession="a1"
+          paramPrefix="log"
+          compact
+        />
+      </QueryClientProvider>,
+    );
+  };
+
+  it("has no Method column: the method stands before the path", async () => {
+    activityApi.list.mockResolvedValue(
+      page([row(1, { method: "DELETE", path: "/repos/1" })]),
+    );
+    showNarrow();
+    const table = await screen.findByRole("table");
+    expect(
+      within(table)
+        .getAllByRole("columnheader")
+        .map((cell) => cell.textContent),
+    ).toEqual(["Time", "Endpoint", "Status", "Result"]);
+    // One cell a column, in the rows too.
+    const [, line] = within(table).getAllByRole("row");
+    expect(within(line!).getAllByRole("cell")).toHaveLength(4);
+    // The method is read with the path, and the request is still named
+    // whole for a screen reader.
+    const details = within(table).getByRole("button", {
+      name: "Details of DELETE api.github.com/repos/1",
+    });
+    expect(details).toHaveTextContent("api.github.comDELETE /repos/1");
+  });
+
+  /** The service's mark in a log: its tile, found by the name a screen
+   *  reader hears. */
+  const markOf = async (table: HTMLElement) => {
+    const name = await within(table).findByText("GitHub", {
+      selector: ".sr-only",
+    });
+    return name.parentElement!;
+  };
+
+  it("draws a smaller service mark than the full log does", async () => {
+    activityApi.list.mockResolvedValue(page([row(1)]));
+    const narrow = showNarrow();
+    const small = await markOf(await screen.findByRole("table"));
+    expect(small).toHaveClass("size-5");
+    expect(small).not.toHaveClass("size-6");
+    await waitFor(() =>
+      expect(small.querySelector("img")).toHaveAttribute("width", "12"),
+    );
+    narrow.unmount();
+
+    // The full log keeps the size it had.
+    show();
+    const usual = await markOf(await screen.findByRole("table"));
+    expect(usual).toHaveClass("size-6");
+    expect(usual).not.toHaveClass("size-5");
+    await waitFor(() =>
+      expect(usual.querySelector("img")).toHaveAttribute("width", "14"),
+    );
+  });
+
+  it("draws those same columns, and a row's own endpoint, while the first page loads", async () => {
+    activityApi.list.mockReturnValue(new Promise(() => {}));
+    showNarrow();
+    expect(await screen.findByText("Loading requests")).toBeInTheDocument();
+    const skeleton = screen.getByRole("table", { hidden: true });
+    const names = within(skeleton).getAllByRole("columnheader", {
+      hidden: true,
+    });
+    expect(names.map((cell) => cell.textContent)).toEqual([
+      "Time",
+      "Endpoint",
+      "Status",
+      "Result",
+    ]);
+    // Result is as wide as the full log's, room for its widest badge: a
+    // page with one lands without moving a column.
+    expect(names[3]).toHaveClass("w-40");
+    const [, line] = within(skeleton).getAllByRole("row", { hidden: true });
+    const cells = within(line!).getAllByRole("cell", { hidden: true });
+    expect(cells).toHaveLength(4);
+    // The narrow row's smaller mark, and its host over the path at their
+    // height (a small line over an xs one), so the rows land in place.
+    const square = cells[1]!.querySelector("[data-slot=skeleton]");
+    expect(square).toHaveClass("size-5");
+    expect(square?.nextElementSibling).toHaveClass("h-9");
   });
 });
 

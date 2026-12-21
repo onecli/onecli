@@ -28,6 +28,8 @@ interface Props {
      * Resolved to the app's own permission names, so only scopes the app
      * requests and describes are ever shown. */
     missing?: string;
+    /** `now`: a link the person opened to connect just this app. */
+    start?: string;
   }>;
 }
 
@@ -49,6 +51,7 @@ export default async function ConnectPage({ params, searchParams }: Props) {
     orgId,
     settingsOrg,
     missing,
+    start,
   } = await searchParams;
 
   const app = getApp(provider);
@@ -132,6 +135,7 @@ export default async function ConnectPage({ params, searchParams }: Props) {
       orgId={orgId}
       settingsOrgId={settingsOrg ?? orgId}
       missingPermissions={missingPermissions}
+      startNow={start === "now"}
     />
   );
 }

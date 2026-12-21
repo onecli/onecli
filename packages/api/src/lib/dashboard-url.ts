@@ -41,3 +41,18 @@ export const addServiceUrl = (
   fallbackOrigin?: string,
 ): string =>
   vaultShortUrl(vaultId, `?add=${encodeURIComponent(app)}`, fallbackOrigin);
+
+/**
+ * The page where a person answers the calls the gateway holds for one
+ * agent session: `/approve/<vaultId>/<sessionId>`. A page of its own, with
+ * no dashboard around it: it shows the request that waits, what it would
+ * do, and Deny and Approve. Both ids are in the path, which is what a
+ * sign-in on the way keeps.
+ *
+ * Always on the dashboard's own address, never the caller's: a link a
+ * person is asked to open takes nothing from a request's headers.
+ */
+export const approvePageUrl = (vaultId: string, sessionId: string): string =>
+  dashboardUrl(
+    `/approve/${encodeURIComponent(vaultId)}/${encodeURIComponent(sessionId)}`,
+  );

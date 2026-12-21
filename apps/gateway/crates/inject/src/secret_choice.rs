@@ -13,8 +13,9 @@
 //! 3. the most specific `path_pattern` wins;
 //! 4. two or more left over is ambiguous.
 //!
-//! Untagged rules (LLM keys, apps, vault) pass through
-//! untouched: only generic secrets are ever candidates.
+//! Untagged rules (LLM keys, apps, vault) pass through untouched: only
+//! generic secrets are ever candidates. LLM keys are chosen among by
+//! [`crate::llm_choice`].
 //!
 //! [`apply_injections`]: crate::apply_injections
 
@@ -53,12 +54,10 @@ fn slots_of(rule: &InjectionRule) -> Vec<Slot> {
     rule.injections
         .iter()
         .filter_map(|inj| match inj {
-            Injection::SetHeader { name, .. } | Injection::ReplaceHeader { name, .. } => {
-                Some(Slot::Header(name.to_ascii_lowercase()))
-            }
+            Injection::SetHeader { name, .. } => Some(Slot::Header(name.to_ascii_lowercase())),
             Injection::SetParam { name, .. } => Some(Slot::Param(name.clone())),
             Injection::SetPath { .. } | Injection::ReplacePathRegex { .. } => Some(Slot::Path),
-            Injection::RemoveHeader { .. } => None,
+            Injection::RemoveHeader { .. } | Injection::AddHeaderItem { .. } => None,
         })
         .collect()
 }
@@ -254,6 +253,7 @@ mod tests {
                 name: format!("name-{id}"),
                 scope: scope.to_string(),
             }),
+            llm: None,
             service: Some(common::service_ref::ServiceRef::secret(id)),
             allow_plain_http: false,
         }
@@ -423,12 +423,13 @@ mod tests {
 
     #[test]
     fn untagged_rules_are_never_candidates() {
-        // LLM keys carry no tag; two of them on one
-        // header are left for their own collapsing logic.
+        // LLM keys carry no custom-secret tag; two of them on one header
+        // are chosen among by `llm_choice`.
         let llm = InjectionRule {
             path_pattern: "*".into(),
             injections: vec![header("x-api-key", "llm")],
             secret: None,
+            llm: None,
             service: None,
             allow_plain_http: false,
         };
@@ -494,6 +495,7 @@ mod tests {
                 value: "Bearer sk-live-do-not-print".into(),
             }],
             secret: None,
+            llm: None,
             service: None,
             allow_plain_http: false,
         };

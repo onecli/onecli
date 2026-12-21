@@ -15,7 +15,7 @@ import type { WorldSpec } from "../src/fixtures.js";
  * through the real binary: the session's call goes out with no credential,
  * fails auth upstream, and the gateway answers `not_in_session` with the
  * service's id, the command that asks for it and the session's page
- * (`manage_url`), instead of telling the agent to connect the app again.
+ * (`url`), instead of telling the agent to connect the app again.
  *
  * Hermetic: the provider hosts are reached through a local forward proxy
  * that plays the provider's 401 (the github-org-access pattern), so no
@@ -95,14 +95,13 @@ describe("a connected app the session does not list", () => {
       expect(body.message).toContain(
         "A person can add it on the session's page",
       );
-      const page = new URL(body.manage_url ?? "");
+      const page = new URL(body.url ?? "");
       expect(`${page.origin}${page.pathname}`).toBe(
         `${GATEWAY_APP_URL}/v/${cx.ids.vault}`,
       );
       expect(Object.fromEntries(page.searchParams.entries())).toEqual({
         session: cx.ids.session,
       });
-      expect(res.json()).not.toHaveProperty("connect_url");
       expect(body.message).toContain(
         "but this agent session does not include it.",
       );
@@ -134,15 +133,14 @@ describe("a connected app the session does not list", () => {
       expect(body.error).toBe("permission_not_set");
       expect(body.provider).toBe("resend");
       expect(body.service_id).toBe(connectionId);
-      const page = new URL(body.manage_url ?? "");
+      const page = new URL(body.url ?? "");
       expect(page.pathname).toBe(`/v/${cx.ids.vault}`);
       expect(Object.fromEntries(page.searchParams.entries())).toEqual({
         service: connectionId,
       });
       // Nothing to add: the vault has it and the session lists it.
-      expect(res.json()).not.toHaveProperty("connect_url");
       expect(body.message).toBe(
-        `Resend is in this agent session, but what agents may do with it is not set. Ask your person to set it: ${body.manage_url ?? ""}`,
+        `Resend is in this agent session, but what agents may do with it is not set. Ask your person to set it: ${body.url ?? ""}`,
       );
       expect(JSON.stringify(body)).not.toContain("resend-0");
     },
@@ -158,9 +156,8 @@ describe("a connected app the session does not list", () => {
       );
 
       expect(body.error).toBe("no_service");
-      expect(res.json()).not.toHaveProperty("manage_url");
       expect(res.json()).not.toHaveProperty("service_id");
-      const link = new URL(body.connect_url ?? "");
+      const link = new URL(body.url ?? "");
       expect(link.pathname).toBe(`/v/${cx.ids.vault}`);
       expect(link.searchParams.get("add")).toBe("resend");
       expect(body.message).toContain("A person can add it here");
@@ -180,7 +177,7 @@ describe("a connected app the session does not list", () => {
 
       expect(body.error).toBe("no_service");
       expect(res.json()).not.toHaveProperty("service_id");
-      const link = new URL(body.connect_url ?? "");
+      const link = new URL(body.url ?? "");
       expect(link.searchParams.get("add")).toBe("gmail");
     },
   );

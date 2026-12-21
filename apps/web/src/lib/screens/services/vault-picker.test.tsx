@@ -113,4 +113,61 @@ describe("the choice of every vault", () => {
     );
     expect(onPick).not.toHaveBeenCalled();
   });
+
+  it("searches on the server, after a rest, with what was typed", async () => {
+    vaultsApi.pick.mockResolvedValue({
+      data: [vault("v2", "Staging")],
+      nextCursor: null,
+    });
+    drawFilter();
+    await userEvent.click(screen.getByRole("combobox", { name: "Vault" }));
+    await screen.findByRole("option", { name: "Staging" });
+    vaultsApi.pick.mockClear();
+    vaultsApi.pick.mockResolvedValue({
+      data: [vault("v9", "Production")],
+      nextCursor: null,
+    });
+    // `delay: null`: the keys go in without yielding to the event loop. The
+    // default yields a task between keys, and on a loaded machine that gap
+    // can outlast the picker's rest, which then searches for "pro". The
+    // rest is still what keeps "p" to "pro" from being sent.
+    await userEvent.type(
+      screen.getByRole("combobox", { name: "Find a vault" }),
+      "prod",
+      { delay: null },
+    );
+    expect(
+      await screen.findByRole("option", { name: "Production" }),
+    ).toBeInTheDocument();
+    // One call for the rested text, not one per letter.
+    expect(vaultsApi.pick.mock.calls.map(([q]) => q)).toEqual(["prod"]);
+    // The browser filters nothing: the API's answer is the list.
+    expect(screen.queryByRole("option", { name: "Staging" })).toBeNull();
+  });
+
+  it("shows a slug under an option only where another option shares its name", async () => {
+    vaultsApi.pick.mockResolvedValue({
+      data: [
+        { ...vault("v8", "Demos"), slug: "demos" },
+        { ...vault("v9", "Demos"), slug: "demos-2" },
+        vault("v2", "Staging"),
+      ],
+      nextCursor: null,
+    });
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <span id="vault-label">Vault</span>
+        <VaultPicker
+          labelledBy="vault-label"
+          value={null}
+          onChange={() => undefined}
+        />
+      </QueryClientProvider>,
+    );
+    await userEvent.click(screen.getByRole("combobox", { name: "Vault" }));
+    await screen.findByRole("option", { name: /Staging/ });
+    expect(
+      screen.getAllByRole("option").map((option) => option.textContent),
+    ).toEqual(["Demosdemos", "Demosdemos-2", "Staging"]);
+  });
 });

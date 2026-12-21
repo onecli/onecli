@@ -9,6 +9,7 @@ import type { Key } from "@/lib/api/v2-keys";
 import { requestIdOf } from "@/lib/screens/refusals";
 import { ScreenError } from "@/lib/screens/screen-error";
 import { KeysEmpty } from "./keys-empty";
+import { KEYS_LINE, NEW_KEY } from "./keys-screen-words";
 import { KeysTable } from "./keys-table";
 import { NewKeyDialog } from "./new-key-dialog";
 import { RevokeKeyDialog } from "./revoke-key-dialog";
@@ -50,12 +51,11 @@ export const KeysScreen = () => {
             onClick={() => setNewOpen(true)}
           >
             <Plus aria-hidden="true" />
-            New key
+            {NEW_KEY}
           </Button>
         }
       >
-        Call the OneCLI API from your own code or scripts. A key acts as you, in
-        the vaults you can use.
+        {KEYS_LINE}
       </SettingsLine>
 
       {failedFirst ? (

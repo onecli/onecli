@@ -9,10 +9,9 @@ import type {
   ConnectionTestScope,
 } from "@/lib/api/connection-test";
 import { ConnectionTestResult } from "@/lib/connections/connection-test-result";
+import { focusOnMount } from "@/lib/focus-on-mount";
 import { CredentialsFlow, type CredentialsFlowProps } from "./credentials-flow";
 import { ConnectLayout } from "./connect-layout";
-
-const focusFeedback = (node: HTMLDivElement | null) => node?.focus();
 
 /** Saving is not verification. Corrections update the same stored record. */
 export const DatabaseCredentialsFlow = (props: CredentialsFlowProps) => {
@@ -81,12 +80,12 @@ export const DatabaseCredentialsFlow = (props: CredentialsFlowProps) => {
             <>
               {props.preContent}
               {checking && (
-                <div tabIndex={-1} ref={focusFeedback}>
+                <div tabIndex={-1} ref={focusOnMount}>
                   <ConnectionTestResult pending error={null} />
                 </div>
               )}
               {checkError && (
-                <div tabIndex={-1} ref={focusFeedback}>
+                <div tabIndex={-1} ref={focusOnMount}>
                   <ConnectionTestResult pending={false} error={checkError} />
                   <p className="mt-1 text-xs text-muted-foreground dark:text-foreground/70">
                     Review the connection details below, then save and retry.
@@ -104,7 +103,7 @@ export const DatabaseCredentialsFlow = (props: CredentialsFlowProps) => {
           appDarkIcon={props.app.darkIcon}
         >
           <div className="space-y-4 py-2">
-            <div tabIndex={-1} ref={focusFeedback}>
+            <div tabIndex={-1} ref={focusOnMount}>
               <ConnectionTestResult
                 pending={false}
                 result={verified}

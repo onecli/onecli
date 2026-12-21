@@ -6,7 +6,8 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Plus } from "lucide-react";
 import { Button } from "@onecli/ui/components/button";
-import { useActivity } from "@/hooks/use-v2-activity";
+import { cn } from "@onecli/ui/lib/utils";
+import { PageAbout } from "@dashboard/page-about";
 import {
   useLiveSessionCount,
   useRequestsToday,
@@ -14,12 +15,13 @@ import {
 } from "@/hooks/use-vault-numbers";
 import type { Vault } from "@/lib/api/v2-vaults";
 import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
+import { giveFocusBack } from "@/lib/focus-back";
 import { vaultsPath } from "@/lib/navigation";
 import { ActivityTable } from "@/lib/screens/activity/activity-table";
 import { WaitingBox } from "@/lib/screens/activity/waiting-box";
 import { requestIdOf } from "@/lib/screens/refusals";
 import { ScreenError } from "@/lib/screens/screen-error";
-import { NewSessionDialog } from "@/lib/screens/sessions/new-session-dialog";
+import { NewSessionDialog } from "@/lib/screens/sessions/new-session";
 import { DeleteVaultDialog } from "@/lib/screens/vaults/delete-vault-dialog";
 import { EditableVaultTile } from "@/lib/screens/vaults/editable-vault-tile";
 import { RenameVaultDialog } from "@/lib/screens/vaults/rename-vault-dialog";
@@ -27,10 +29,16 @@ import { useVaultImage } from "@/lib/screens/vaults/use-vault-image";
 import { VaultRowMenu } from "@/lib/screens/vaults/vault-row-menu";
 import { VaultShare } from "@private/vault-share";
 import { VaultTile } from "@/lib/screens/vaults/vault-tile";
+import { useOverviewNewest } from "./overview-reads";
 import { OVERVIEW_ACTIVITY_ROWS, OVERVIEW_DAYS } from "./overview-requests";
 import { RequestsBox } from "./requests-box";
 import { StartSessionCard } from "./start-session-card";
 import { TotalsStrip } from "./totals-strip";
+import {
+  VAULT_HEADER_ACTIONS_CLASS,
+  VAULT_HEADER_CLASS,
+  VAULT_HEADER_TITLE_CLASS,
+} from "./vault-header-classes";
 import { VaultNumberTile } from "./vault-number-tile";
 import { OVERVIEW_NUMBERS } from "./vault-overview-words";
 
@@ -48,7 +56,7 @@ export const VaultOverview = ({
   const services = useVaultServiceCount(vaultId);
   const sessions = useLiveSessionCount(vaultId);
   const today = useRequestsToday(vaultId, OVERVIEW_DAYS);
-  const newest = useActivity({ vault: vaultId }, null);
+  const newest = useOverviewNewest(vaultId);
 
   // The page owns the dialog: the card that opens it goes the moment the
   // session is active, while the dialog still shows its token.
@@ -58,17 +66,13 @@ export const VaultOverview = ({
   // Rename and Delete open from the menu. When they close, the keyboard
   // goes back to its button.
   const opener = useRef<HTMLElement | null>(null);
-  const returnFocus = (event: Event) => {
-    if (!opener.current?.isConnected) return;
-    event.preventDefault();
-    opener.current.focus();
-  };
+  const returnFocus = (event: Event) => giveFocusBack(event, opener.current);
   const rows = newest.data?.data.slice(0, OVERVIEW_ACTIVITY_ROWS);
 
   return (
     <div className="flex flex-col gap-6">
-      <div className="flex items-start justify-between gap-4">
-        <div className="flex min-w-0 items-center gap-3">
+      <div className={VAULT_HEADER_CLASS}>
+        <div className={VAULT_HEADER_TITLE_CLASS}>
           {vault.canManage ? (
             <EditableVaultTile
               name={name}
@@ -79,11 +83,16 @@ export const VaultOverview = ({
           ) : (
             <VaultTile name={name} logoUrl={logoUrl} color={color} />
           )}
-          <h1 className="min-w-0 text-xl font-semibold tracking-tight break-words">
-            {name}
-          </h1>
+          {/* On the baseline: a long name wraps, and the "?" stays on its
+              first line. */}
+          <div className="flex min-w-0 items-baseline gap-2.5">
+            <h1 className="min-w-0 text-xl font-semibold tracking-tight break-words">
+              {name}
+            </h1>
+            <PageAbout id="vault" opensByItself={false} />
+          </div>
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        <div className={VAULT_HEADER_ACTIONS_CLASS}>
           <VaultRowMenu
             name={name}
             // The menu offers only what the API allows: someone who uses
@@ -139,7 +148,7 @@ export const VaultOverview = ({
             </h2>
             <Link
               href={vaultActivityHref(orgId, vaultId)}
-              className={TEXT_LINK_CLASS}
+              className={cn(TEXT_LINK_CLASS, "touch-reach")}
             >
               All activity
             </Link>
@@ -168,7 +177,7 @@ export const VaultOverview = ({
 
       <NewSessionDialog
         orgId={orgId}
-        vault={{ id: vaultId, name }}
+        vault={vault}
         open={sessionOpen}
         onOpenChange={setSessionOpen}
       />

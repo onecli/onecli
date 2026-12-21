@@ -73,7 +73,7 @@ vi.mock("@/lib/api/v2-agent-sessions", async (original) => ({
   ...(await original<typeof import("@/lib/api/v2-agent-sessions")>()),
   ...sessionsApi,
 }));
-// The vault's paired password managers. None, unless a test pairs one.
+// The vault's paired secret managers. None, unless a test pairs one.
 const sourcesApi = vi.hoisted(() => ({
   list: vi.fn(
     async (): Promise<
@@ -105,6 +105,7 @@ const { V2ApiError } = await import("@/lib/api/v2-client");
 const { aSession, aSessionSummary } =
   await import("@/lib/screens/sessions/session-fixtures");
 const { aVault } = await import("@/lib/screens/vaults/vault-fixtures");
+const { QUERY_STALE_MS } = await import("@/providers/query-provider");
 
 // Built from parts: a scanner reads the shape, not the word "planted".
 const TOKEN = ["oc", "agent", "PLANTED-do-not-keep-0000000000"].join("_");
@@ -134,7 +135,14 @@ const show = (search = "") => {
   nav.start(search);
   const client = new QueryClient({
     // The list tries a server error once more, by its own rule: at once.
-    defaultOptions: { queries: { retry: false, retryDelay: 0 } },
+    defaultOptions: {
+      queries: {
+        retry: false,
+        retryDelay: 0,
+        // As the app's client: a page under its screen reads fresh.
+        staleTime: QUERY_STALE_MS,
+      },
+    },
   });
   const view = render(
     <QueryClientProvider client={client}>
@@ -188,19 +196,22 @@ describe("a vault's Agent sessions", () => {
     expect(screen.queryByRole("combobox", { name: "Vault" })).toBeNull();
   });
 
-  it("is Not found for a vault the API will not answer for, and asks for no session", async () => {
+  it("is Not found for a vault the API will not answer for, and draws none of its sessions", async () => {
     vaultsApi.get.mockRejectedValue(refusal(404, "Vault not found."));
+    sessionsApi.list.mockResolvedValue(
+      page([aSessionSummary({ id: "s1", name: "qa-7f3a" })]),
+    );
     show();
     expect(
       await screen.findByRole("heading", { name: "Not found" }),
     ).toBeInTheDocument();
-    expect(sessionsApi.list).not.toHaveBeenCalled();
+    expect(screen.queryByText("qa-7f3a")).toBeNull();
   });
 
   it("says who started each session and how, its services, and when it ends", async () => {
     sessionsApi.list.mockResolvedValue(
       page([
-        aSessionSummary({ id: "s1", name: "release-bot", serviceCount: 1 }),
+        aSessionSummary({ id: "s1", name: "release-bot" }),
         aSessionSummary({
           id: "s2",
           name: "night-run",
@@ -222,7 +233,14 @@ describe("a vault's Agent sessions", () => {
     // Who started it is on the session itself, not in the list.
     expect(screen.queryByText(/in the dashboard/)).toBeNull();
     expect(within(row).getByText("Active")).toBeInTheDocument();
-    expect(within(row).getByText("1 service")).toBeInTheDocument();
+    // Its services are icons, each named on hover with its provider, and
+    // said in words to a screen reader. The catalogue here is empty, so
+    // the app is named by its kind.
+    expect(
+      within(row).getByText(
+        "2 services: API key: Stripe test key, Connected app: GitHub",
+      ),
+    ).toBeInTheDocument();
     expect(within(row).getByText("Never used")).toBeInTheDocument();
     expect(within(row).getByText("Until ended")).toBeInTheDocument();
     expect(
@@ -230,6 +248,7 @@ describe("a vault's Agent sessions", () => {
     ).toEqual([
       "Session",
       "Services",
+      "Requests",
       "Created",
       "Expires",
       "Last used",
@@ -260,7 +279,7 @@ describe("a vault's Agent sessions", () => {
     );
     if (!row) throw new Error("no row");
     // Anywhere on the row, not only its name.
-    await userEvent.click(within(row).getByText("2 services"));
+    await userEvent.click(within(row).getByText("Active"));
     const panel = await screen.findByRole("dialog", { name: "Agent session" });
     expect(
       within(panel).getByRole("heading", { name: "qa-7f3a" }),
@@ -286,6 +305,59 @@ describe("a vault's Agent sessions", () => {
     expect(screen.getByRole("link", { name: "qa-7f3a" })).toBeInTheDocument();
   });
 
+  it("closed, gives the keyboard back to the session's name that opened it", async () => {
+    sessionsApi.list.mockResolvedValue(
+      page([aSessionSummary({ id: "s1", name: "qa-7f3a" })]),
+    );
+    sessionsApi.get.mockResolvedValue(aSession({ id: "s1", name: "qa-7f3a" }));
+    show();
+    const link = await screen.findByRole("link", { name: "qa-7f3a" });
+    link.focus();
+    await userEvent.keyboard("{Enter}");
+    await screen.findByRole("dialog", { name: "Agent session" });
+    expect(link).not.toHaveFocus();
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Agent session" }),
+      ).toBeNull(),
+    );
+    expect(link).toHaveFocus();
+  });
+
+  it("a click on a row's services opens the panel on its Services tab", async () => {
+    sessionsApi.list.mockResolvedValue(
+      page([aSessionSummary({ id: "s1", name: "qa-7f3a" })]),
+    );
+    sessionsApi.get.mockResolvedValue(aSession({ id: "s1", name: "qa-7f3a" }));
+    show();
+    const row = (await screen.findByRole("link", { name: "qa-7f3a" })).closest(
+      "tr",
+    );
+    if (!row) throw new Error("no row");
+    await userEvent.click(
+      within(row).getByText(/^2 services: .*Stripe test key, .*GitHub$/),
+    );
+    const panel = await screen.findByRole("dialog", { name: "Agent session" });
+    expect(
+      within(panel).getByRole("tab", { name: "Services" }),
+    ).toHaveAttribute("aria-selected", "true");
+    // Closed, the address names no tab: the next panel opens on Activity.
+    await userEvent.click(within(panel).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(nav.state.search).toBe(""));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Agent session" }),
+      ).toBeNull(),
+    );
+    // The same row, anywhere but its services: Activity again.
+    await userEvent.click(within(row).getByText("Active"));
+    const again = await screen.findByRole("dialog", { name: "Agent session" });
+    expect(
+      within(again).getByRole("tab", { name: "Activity" }),
+    ).toHaveAttribute("aria-selected", "true");
+  });
+
   it("a paused session is listed with a Paused badge and its menu", async () => {
     sessionsApi.list.mockResolvedValue(
       page([aSessionSummary({ id: "s1", name: "qa-7f3a", status: "paused" })]),
@@ -300,9 +372,6 @@ describe("a vault's Agent sessions", () => {
     expect(
       within(row).getByRole("button", { name: "More actions for qa-7f3a" }),
     ).toBeInTheDocument();
-    expect(
-      within(row).queryByRole("button", { name: /Start again/ }),
-    ).toBeNull();
   });
 
   const tabLinks = () =>
@@ -356,7 +425,7 @@ describe("a vault's Agent sessions", () => {
     ]);
   });
 
-  it("lists the sessions that are over with why each stopped, and offers Start again", async () => {
+  it("lists the sessions that are over with why each stopped, and nothing that changes them", async () => {
     sessionsApi.list.mockResolvedValue(
       page([
         aSessionSummary({
@@ -384,22 +453,35 @@ describe("a vault's Agent sessions", () => {
     expect((await rowOf("old-run")).queryByText("Expired")).toBeNull();
     expect((await rowOf("timed-out")).getByText("Expired")).toBeInTheDocument();
     expect((await rowOf("timed-out")).queryByText("Ended")).toBeNull();
-    // Under Expires, the day each stopped says how: never a bare day that
-    // reads as an end still ahead.
+    // Under Expires, how long ago each stopped: never a day that reads as
+    // an end still ahead.
+    const stoppedAt = (iso: string) => (_: string, element: Element | null) =>
+      element?.tagName === "TIME" && element.getAttribute("datetime") === iso;
     expect(
-      (await rowOf("old-run")).getByText(/^Ended .*2026$/),
-    ).toHaveAttribute("dateTime", "2026-11-20T10:00:00.000Z");
+      (await rowOf("old-run")).getByText(stoppedAt("2026-11-20T10:00:00.000Z")),
+    ).toHaveTextContent(/ ago$|^last /);
     expect(
-      (await rowOf("timed-out")).getByText(/^Expired .*2026$/),
-    ).toHaveAttribute("dateTime", "2026-11-19T10:00:00.000Z");
+      (await rowOf("timed-out")).getByText(
+        stoppedAt("2026-11-19T10:00:00.000Z"),
+      ),
+    ).toHaveTextContent(/ ago$|^last /);
     expect(screen.getByRole("columnheader", { name: "Expires" })).toBeVisible();
+    // A session that is over has nothing to change or end: its menu has
+    // its log, and the rest switched off.
+    await userEvent.click(
+      screen.getByRole("button", { name: "More actions for old-run" }),
+    );
+    const items = await screen.findAllByRole("menuitem");
+    expect(items.map((item) => item.textContent)).toEqual([
+      "View session logs",
+      "Rename",
+      "Change end",
+      "End session",
+    ]);
+    // Its log is all that is left to do: the rest is switched off.
     expect(
-      screen.getByRole("button", { name: "Start again: old-run" }),
-    ).toBeInTheDocument();
-    // A session that is over has nothing to change or end.
-    expect(
-      screen.queryByRole("button", { name: "More actions for old-run" }),
-    ).toBeNull();
+      items.map((item) => item.getAttribute("aria-disabled") === "true"),
+    ).toEqual([false, true, true, true]);
   });
 
   it("keeps every column in its place from one tab to the other", async () => {
@@ -413,8 +495,7 @@ describe("a vault's Agent sessions", () => {
       view.unmount();
       return classes;
     };
-    // The Active tab has no row that is over, so no Start again: its last
-    // column keeps Start again's room all the same.
+    // The last column is as wide whatever the rows' menus hold.
     expect(await widths("?status=live")).toEqual(await widths(""));
   });
 
@@ -579,9 +660,10 @@ describe("New agent session, opened from the list", () => {
   const openDialog = async () => {
     show();
     await clickNew();
-    const dialog = await screen.findByRole("dialog");
-    await within(dialog).findByRole("checkbox", { name: /Service 1/ });
-    return within(dialog);
+    const dialog = within(await screen.findByRole("dialog"));
+    await userEvent.click(dialog.getByRole("button", { name: /^Manual/ }));
+    await dialog.findByRole("checkbox", { name: /Service 1/ });
+    return dialog;
   };
   const started = (): StartedAgentSession => ({
     ...aSession({ id: "s5", name: "release-bot" }),
@@ -622,9 +704,9 @@ describe("New agent session, opened from the list", () => {
     const dialog = await openDialog();
     await userEvent.click(dialog.getByRole("checkbox", { name: /Service 1/ }));
     await userEvent.click(
-      dialog.getByRole("button", { name: "Start session" }),
+      dialog.getByRole("button", { name: "Create session token" }),
     );
-    await screen.findByRole("heading", { name: "Copy the token now" });
+    await screen.findByRole("heading", { name: "Your session token" });
     await userEvent.click(screen.getByRole("button", { name: "Done" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await waitFor(() =>
@@ -643,9 +725,9 @@ describe("New agent session, opened from the list", () => {
     const dialog = await openDialog();
     await userEvent.click(dialog.getByRole("checkbox", { name: /Service 1/ }));
     await userEvent.click(
-      dialog.getByRole("button", { name: "Start session" }),
+      dialog.getByRole("button", { name: "Create session token" }),
     );
-    await screen.findByRole("heading", { name: "Copy the token now" });
+    await screen.findByRole("heading", { name: "Your session token" });
     await userEvent.click(screen.getByRole("button", { name: "Done" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
@@ -659,14 +741,15 @@ describe("New agent session, opened from the list", () => {
       await screen.findByRole("button", { name: "New agent session" }),
     );
     const dialog = within(await screen.findByRole("dialog"));
+    await userEvent.click(dialog.getByRole("button", { name: /^Manual/ }));
     await userEvent.click(
       await dialog.findByRole("checkbox", { name: /Service 1/ }),
     );
     await userEvent.click(
-      dialog.getByRole("button", { name: "Start session" }),
+      dialog.getByRole("button", { name: "Create session token" }),
     );
     // Shown first: a field that never held it would pass what follows.
-    expect(await screen.findByLabelText("The session's token")).toHaveValue(
+    expect(await screen.findByLabelText("The session token")).toHaveValue(
       TOKEN,
     );
     await userEvent.click(screen.getByRole("button", { name: "Done" }));
@@ -680,5 +763,51 @@ describe("New agent session, opened from the list", () => {
       again.getByRole("heading", { name: "New agent session" }),
     ).toBeInTheDocument();
     expect(document.body.innerHTML).not.toContain(TOKEN);
+  });
+});
+
+describe("a vault's Agent sessions: first reads", () => {
+  it("asks for the list's page beside the vault, once, before the vault answers", async () => {
+    let answer: (vault: Vault) => void = () => {};
+    vaultsApi.get.mockReturnValue(
+      new Promise<Vault>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    show("?q=qa&cursor=c2");
+    await waitFor(() => expect(sessionsApi.list).toHaveBeenCalledTimes(1));
+    answer(ENGINEERING);
+    await screen.findByRole("heading", { level: 1, name: "Agent sessions" });
+    expect(sessionsApi.list).toHaveBeenCalledTimes(1);
+  });
+
+  it("is still Not found for a refused vault, and tries its early read once", async () => {
+    vaultsApi.get.mockRejectedValue(refusal(404));
+    sessionsApi.list.mockRejectedValue(refusal(404));
+    show("?q=qa&cursor=c2");
+    expect(
+      await screen.findByRole("heading", { name: "Not found" }),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(sessionsApi.list).toHaveBeenCalledTimes(1));
+    // A refusal is not asked again.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(sessionsApi.list).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks for the list's page at the address's place", async () => {
+    vaultsApi.get.mockReturnValue(new Promise<Vault>(() => {}));
+    show("?status=live&q=qa&cursor=c2");
+    await waitFor(() =>
+      expect(sessionsApi.list.mock.calls).toEqual([
+        [
+          expect.objectContaining({
+            vaultId: "v1",
+            status: "live",
+            q: "qa",
+            cursor: "c2",
+          }),
+        ],
+      ]),
+    );
   });
 });

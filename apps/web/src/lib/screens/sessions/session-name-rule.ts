@@ -1,4 +1,5 @@
 import { V2ApiError } from "@/lib/api/v2-client";
+import { isNotYours, requestIdOf } from "@/lib/screens/refusals";
 
 /** The API's longest session name. */
 export const SESSION_NAME_MAX = 64;
@@ -25,15 +26,27 @@ export const sessionNameProblem = (
   return null;
 };
 
-/** Under the name field, when a session on the vault that is not over
- *  (live or paused) has the name. */
-export const SESSION_NAME_TAKEN =
-  "An agent session on this vault that is not over already has this name. Use another.";
-
 /**
- * Whether the API refused a name as taken. Read from the refusal's
- * details (`issue: "name_taken"` on `name`), never from its sentence.
+ * Why a rename failed, under the name field: the panel's heading and a
+ * row's Rename say the same. A refusal we can explain is its words alone.
+ * Only a failure we cannot explain carries its request id, to quote when
+ * asking for help. A name is a label, never taken: two sessions may share
+ * one.
  */
-export const isSessionNameTaken = (error: unknown): boolean =>
-  error instanceof V2ApiError &&
-  error.details.some((detail) => detail.issue === "name_taken");
+export const renameProblem = (
+  error: unknown,
+): { message: string; requestId: string | null } => {
+  const known = (message: string) => ({ message, requestId: null });
+  if (isNotYours(error))
+    return known(
+      "This session is no longer here, or you can no longer use its vault.",
+    );
+  if (error instanceof V2ApiError && error.status === 409)
+    return known("This session is over, so its name cannot change.");
+  if (error instanceof V2ApiError && error.status === 422)
+    return known(error.message);
+  return {
+    message: "Could not rename the session. Try again.",
+    requestId: requestIdOf(error),
+  };
+};

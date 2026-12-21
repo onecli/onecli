@@ -9,7 +9,7 @@ import type {
   SessionEnforcer,
   SessionThrottle,
   SessionUser,
-  AgentSessionRequestThrottle,
+  SignupThrottle,
   AuthKeyFailureLimit,
 } from "./providers/types";
 import type { ConnectionHooks } from "./providers/hooks/connection-hooks";
@@ -73,10 +73,10 @@ export interface ApiHooks {
   /** A throttle on `/auth/session`. No hook: no throttle. */
   sessionThrottle?: SessionThrottle;
   /**
-   * A throttle on the `/v2/agent-session-requests` calls that need no sign-in. No
-   * hook: none (the request's own limit per address still counts).
+   * A throttle on the `/v2/signups` calls that need no sign-in. No hook:
+   * none (the sign-up's own limit per address still counts).
    */
-  agentSessionRequestThrottle?: AgentSessionRequestThrottle;
+  signupThrottle?: SignupThrottle;
   /**
    * A limit on failed auth key tries, per address. No hook: none.
    */

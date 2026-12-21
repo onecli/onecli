@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, type RefObject } from "react";
 import type { LucideIcon } from "lucide-react";
+import { prefersReducedMotion } from "@/lib/reduced-motion";
 import { playLoop, type IconLoop } from "./nav-icon-loop";
 import { navIconLoop } from "./nav-icon-loops";
 
@@ -11,10 +12,6 @@ export const HOVER_INTENT_MS = 150;
 
 /** A loop at least this far through may start over on the next hover. */
 export const REPLAY_FROM = 0.9;
-
-const prefersReducedMotion = () =>
-  typeof window.matchMedia === "function" &&
-  window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 /** How far through `loop` its animations are, 0 to 1 (1 once finished). */
 const progressOf = (anims: readonly Animation[], loop: IconLoop) => {

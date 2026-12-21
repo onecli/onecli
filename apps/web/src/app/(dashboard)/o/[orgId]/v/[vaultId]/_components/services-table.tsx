@@ -1,7 +1,7 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
-import { SlidersHorizontal } from "lucide-react";
+import { useMemo } from "react";
+import { Settings2 } from "lucide-react";
 import { Badge } from "@onecli/ui/components/badge";
 import { Button } from "@onecli/ui/components/button";
 import {
@@ -10,29 +10,33 @@ import {
   TableCell,
   TableRow,
 } from "@onecli/ui/components/table";
-import { useApps } from "@/hooks/use-apps";
+import { appById, useApps } from "@/hooks/use-apps";
 import type { Service } from "@/lib/api/v2-services";
-import { servicePath } from "@/lib/navigation";
+import { InPlaceLink } from "@/lib/components/in-place-link";
+import { ServiceActions } from "@/lib/screens/services/service-actions";
 import { ServiceName } from "@/lib/screens/services/service-name";
+import { useServicePanel } from "@/lib/screens/services/service-panel-place";
 import {
+  deleteServiceWarning,
   sortedServices,
   unusedFlag,
 } from "@/lib/screens/services/service-words";
-import { ManagePermissionsSheet } from "@/lib/screens/services/manage-permissions-sheet";
 import { WorksOnChip } from "@/lib/screens/services/works-on-chip";
 import { SERVICES_TABLE_CLASS, ServicesTableHead } from "./services-table-head";
 import { ServicesTableSkeleton } from "./services-table-skeleton";
 
 export interface ServicesTableProps {
-  orgId: string;
   /** The page's rows. `undefined` while the first answer is on its way. */
   services: Service[] | undefined;
   /** The rows are the last answer's, and a new one is loading. */
   stale?: boolean;
   /** The second column's word, as the open tab names it. */
   column?: string;
-  /** The vault's name, for the permissions sheet. Null while not known. */
+  /** The vault's name, for a delete's warning. Null while not known. */
   vaultName?: string | null;
+  /** How many agent sessions are live on the vault, for a delete's
+   *  warning. Null while not known. */
+  sessionCount?: number | null;
   /** The time the unused flag is measured from. Now, unless a test pins it. */
   now?: Date;
 }
@@ -40,33 +44,26 @@ export interface ServicesTableProps {
 /**
  * A vault's services. Its columns are what `GET /v2/vaults/{id}/services`
  * returns, in kind order: apps, then LLM keys, then API keys, each by
- * name. On a narrow screen the hosts give way, and the name and
- * Manage stay. An app's row shows the app's mark and name, read from
- * the catalogue: the service carries only the app's id. The rows wait for
- * its first read, so an app never shows a key before its mark.
+ * name. On a narrow screen the hosts give way, and the name, Manage and
+ * the row's menu stay. The name opens the service's panel over this list
+ * (`ServicePanel`), Manage opens it on Permissions, and the menu is the
+ * service's own, as in that panel (`ServiceActions`). Each of those links
+ * is this page's address with the panel added, so the list under it keeps
+ * its kind and its page. An app's row shows the app's mark and name, read
+ * from the catalogue: the service carries only the app's id. The rows wait
+ * for its first read, so an app never shows a key before its mark.
  */
 export const ServicesTable = ({
-  orgId,
   services,
   stale = false,
   column = "Works on",
   vaultName = null,
+  sessionCount = null,
   now = new Date(),
 }: ServicesTableProps) => {
+  const { hrefOf } = useServicePanel();
   const hasApp = services?.some((service) => service.kind === "app") ?? false;
   const apps = useApps({ enabled: hasApp });
-  const [managed, setManaged] = useState<Service | null>(null);
-  // The Manage button that opened the sheet: the keyboard goes back to it.
-  const opener = useRef<HTMLElement | null>(null);
-  const manage = (service: Service, from: HTMLElement) => {
-    opener.current = from;
-    setManaged(service);
-  };
-  const returnFocus = (event: Event) => {
-    if (!opener.current?.isConnected) return;
-    event.preventDefault();
-    opener.current.focus();
-  };
   const sorted = useMemo(
     () => (services ? sortedServices(services) : undefined),
     [services],
@@ -94,7 +91,8 @@ export const ServicesTable = ({
                 <ServiceName
                   service={service}
                   apps={apps.data}
-                  href={servicePath(orgId, service.vaultId, service.id)}
+                  href={hrefOf(service.id)}
+                  inPlace
                 >
                   {unusedFlag(service, now) ? (
                     <Badge variant="outline">{unusedFlag(service, now)}</Badge>
@@ -106,26 +104,32 @@ export const ServicesTable = ({
               </TableCell>
               <TableCell className="text-right">
                 <Button
+                  asChild
                   variant="ghost"
                   size="sm"
                   className="text-muted-foreground hover:text-foreground"
-                  aria-label={`Manage permissions of ${service.name}`}
-                  onClick={(event) => manage(service, event.currentTarget)}
                 >
-                  <SlidersHorizontal aria-hidden="true" />
-                  Manage
+                  <InPlaceLink
+                    href={hrefOf(service.id, "permissions")}
+                    aria-label={`Manage permissions of ${service.name}`}
+                  >
+                    <Settings2 aria-hidden="true" />
+                    Manage
+                  </InPlaceLink>
                 </Button>
+              </TableCell>
+              <TableCell className="py-1 text-right">
+                <ServiceActions
+                  service={service}
+                  appName={appById(apps.data, service.app)?.name ?? null}
+                  deleteWarning={deleteServiceWarning(vaultName, sessionCount)}
+                  rowHref={hrefOf(service.id)}
+                />
               </TableCell>
             </TableRow>
           ))}
         </TableBody>
       </Table>
-      <ManagePermissionsSheet
-        service={managed}
-        vaultName={vaultName}
-        onClose={() => setManaged(null)}
-        onCloseAutoFocus={returnFocus}
-      />
     </div>
   );
 };

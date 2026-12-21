@@ -107,6 +107,7 @@ impl World {
                 session_id: Some(session.clone()),
                 session_name: None,
                 session_token: token,
+                unclaimed_until_ms: None,
             }),
             policy_host: HOST.to_string(),
             path: PATH.to_string(),

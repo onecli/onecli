@@ -48,6 +48,7 @@ describe("the activity and usage answers have no value-named field", () => {
   it("an activity row has exactly the fields the log draws from", () => {
     expect(Object.keys(activitySchema.shape).sort()).toEqual(
       [
+        "approval",
         "sessionId",
         "sessionName",
         "createdAt",

@@ -2,7 +2,6 @@
 
 import { useMe } from "@/hooks/use-me";
 import { V2ApiError } from "@/lib/api/v2-client";
-import { SectionSkeleton } from "@/lib/dashboard/shell/section-skeleton";
 import { ScreenError } from "@/lib/screens/screen-error";
 import { ScreenNotFound } from "@/lib/screens/screen-not-found";
 
@@ -20,11 +19,16 @@ const isNotYours = (error: unknown): boolean =>
  * `GET /v2/me` decides, never the browser: the API refuses the URL's
  * organization for a stranger, and lists it for a member. This is what a
  * person sees. Every read below is fenced by the API on its own.
+ *
+ * While `/v2/me` is on its way the screen draws already: its own skeleton
+ * shows, and its reads start beside this one instead of after it. Nothing
+ * of the organization shows to a stranger: the API refuses their reads, and
+ * the answer swaps the screen for Not found.
  */
 export const OrgGate = ({ orgId, children }: OrgGateProps) => {
   const me = useMe();
 
-  if (me.isPending) return <SectionSkeleton label="Loading" />;
+  if (me.isPending) return children;
   if (me.isError) {
     if (isNotYours(me.error)) return <ScreenNotFound />;
     return (

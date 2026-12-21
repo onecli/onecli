@@ -1,7 +1,6 @@
 "use client";
 
 import Link from "next/link";
-import { useUsage } from "@/hooks/use-v2-activity";
 import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
 import { screenPath } from "@/lib/navigation";
 import {
@@ -12,6 +11,7 @@ import {
 import { requestIdOf } from "@/lib/screens/refusals";
 import { ScreenError } from "@/lib/screens/screen-error";
 import { OverviewCard } from "./overview-card";
+import { useOverviewUsage } from "./overview-reads";
 import { OVERVIEW_DAYS } from "./overview-requests";
 import { RequestsChartSkeleton } from "./requests-chart-skeleton";
 import { RequestsLegend } from "./requests-legend";
@@ -32,7 +32,7 @@ export interface RequestsBoxProps {
  * its own, so the rest of the Overview never waits on it.
  */
 export const RequestsBox = ({ orgId, vaultId }: RequestsBoxProps) => {
-  const usage = useUsage(OVERVIEW_DAYS, { vault: vaultId });
+  const usage = useOverviewUsage(vaultId);
   const span = usageSpan(usage.data?.byDay ?? []);
   // The chart's Blocked holds rate limited too; the log filters one result
   // at a time, so that total links only when it is all `blocked`.
@@ -47,8 +47,10 @@ export const RequestsBox = ({ orgId, vaultId }: RequestsBoxProps) => {
       aside={
         usage.data && usage.data.total > 0 ? (
           <Link
+            // Usage over what the box counts: this vault, the same days.
             href={logHref(screenPath(orgId, "usage"), new URLSearchParams(), {
               vault: vaultId,
+              days: String(OVERVIEW_DAYS),
             })}
             className={TEXT_LINK_CLASS}
           >

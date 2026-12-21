@@ -81,8 +81,8 @@ describe("proxy authentication", () => {
       await cx.seed();
       const gw = await cx.startGateway();
 
-      // The session itself still gets through. Asked
-      // first: the 20 refusals below block this address (the throttle).
+      // The session itself still gets through. Asked first: the guesses
+      // below count toward the throttle (no token at all never does).
       const tokened = await connectThroughProxy(gw.origin, upstream.authority, {
         token: cx.ids.sessionToken,
       });
@@ -104,8 +104,7 @@ describe("proxy authentication", () => {
         basic("x:NULL"),
         basic("x:undefined"),
         // The session's own id is not a token. (Its token's id alone is
-        // refused in token-families.test.ts: one more refusal here would
-        // be the twenty-first, which the throttle answers.)
+        // refused in token-families.test.ts.)
         basic(`x:${cx.ids.session}`),
       ];
       for (const proxyAuthorization of [...empty, ...guesses]) {

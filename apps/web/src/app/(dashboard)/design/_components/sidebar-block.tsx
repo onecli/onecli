@@ -29,7 +29,7 @@ export const SidebarBlock = () => (
     <StateCell state="row focus">
       <SidebarSample open rowClassName={FORCED_FOCUS} />
     </StateCell>
-    <StateCell state="a service's page: Services is current">
+    <StateCell state="a service's panel: Services is current">
       <SidebarSample open active="Services" />
     </StateCell>
     <StateCell state="an organization page: Usage is current, no vault row lit">

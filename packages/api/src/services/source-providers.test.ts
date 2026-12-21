@@ -1,11 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import {
-  SOURCE_PROVIDERS,
-  sessionsCanListSource,
-  sourceProviderName,
-} from "./source-providers";
+import { SOURCE_PROVIDERS, sourceCapabilities } from "./source-providers";
 
 /**
  * The API has no type for a source's provider: the gateway writes the
@@ -25,7 +21,7 @@ const gatewayProviders = (): string[] =>
     .flatMap((file) =>
       [
         ...readFileSync(`${CRATE}${file}`, "utf8").matchAll(
-          /^const PROVIDER: &str = "([^"]+)";$/gm,
+          /^(?:pub )?const PROVIDER: &str = "([^"]+)";$/gm,
         ),
       ].map((match) => match[1] ?? ""),
     )
@@ -39,16 +35,21 @@ describe("the source providers table", () => {
     expect(Object.keys(SOURCE_PROVIDERS).sort()).toEqual(names);
   });
 
-  it("a session can list Bitwarden, and not 1Password", () => {
-    expect(sessionsCanListSource("bitwarden")).toBe(true);
-    expect(sessionsCanListSource("onepassword")).toBe(false);
+  it("1Password is browsed and Bitwarden is searched", () => {
+    expect(sourceCapabilities("onepassword")).toEqual({
+      browse: true,
+      search: false,
+    });
+    expect(sourceCapabilities("bitwarden")).toEqual({
+      browse: false,
+      search: true,
+    });
   });
 
-  it("a provider the table does not know cannot be listed, and keeps its stored name", () => {
-    expect(sessionsCanListSource("another-manager")).toBe(false);
-    expect(sourceProviderName("another-manager")).toBe("another-manager");
+  it("a provider the table does not know can do nothing", () => {
+    const none = { browse: false, search: false };
+    expect(sourceCapabilities("another-manager")).toEqual(none);
     // A name every object has is not a provider.
-    expect(sessionsCanListSource("toString")).toBe(false);
-    expect(sourceProviderName("onepassword")).toBe("1Password");
+    expect(sourceCapabilities("toString")).toEqual(none);
   });
 });

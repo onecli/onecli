@@ -24,16 +24,6 @@ export const aSessionSummary = (
     yourKey: null,
     identity: null,
   },
-  serviceCount: 2,
-  createdAt: "2026-11-01T10:00:00.000Z",
-  expiresAt: null,
-  endedAt: null,
-  lastUsedAt: null,
-  ...over,
-});
-
-export const aSession = (over: Partial<AgentSession> = {}): AgentSession => ({
-  ...aSessionSummary(),
   services: [
     {
       id: "svc1",
@@ -44,5 +34,16 @@ export const aSession = (over: Partial<AgentSession> = {}): AgentSession => ({
     },
     { id: "svc2", kind: "app", name: "GitHub", app: "github", shared: false },
   ],
+  serviceCount: 2,
+  requestCount: 0,
+  createdAt: "2026-11-01T10:00:00.000Z",
+  expiresAt: null,
+  endedAt: null,
+  lastUsedAt: null,
+  ...over,
+});
+
+export const aSession = (over: Partial<AgentSession> = {}): AgentSession => ({
+  ...aSessionSummary(),
   ...over,
 });
