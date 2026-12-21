@@ -3,6 +3,8 @@ import type { OpenAPIHono } from "@hono/zod-openapi";
 import type { ApiEnv } from "../../types";
 import {
   ACTIVITY_RESULTS,
+  ACTIVITY_SEARCH_MAX,
+  APPROVAL_OUTCOMES,
   listActivity,
 } from "../../services/vault-activity-service";
 import type { ActivityView } from "../../services/vault-activity-service";
@@ -42,6 +44,10 @@ export const activitySchema = z
       description:
         "What the rules did with the request. null: an older row, written before this was kept.",
     }),
+    approval: z.enum(APPROVAL_OUTCOMES).nullable().openapi({
+      description:
+        "How a request held for a person ended: approved (a person approved it: `status` says what came of the request), denied (a person denied it) or expired (nobody answered in time). null: the request was not held, it still waits, or how it ended is not known. Never who answered.",
+    }),
     serviceIds: z.array(z.string()).openapi({
       description: "The services the request used. Ids only.",
     }),
@@ -68,6 +74,10 @@ export const activityQuerySchema = pageQuerySchema.extend({
   }),
   from: instant("ISO 8601. Only requests at or after this."),
   to: instant("ISO 8601. Only requests at or before this."),
+  q: z.string().trim().min(1).max(ACTIVITY_SEARCH_MAX).optional().openapi({
+    description:
+      "Only requests whose host or path holds these words, or whose agent session's name does. Any case, read as text and never as a pattern.",
+  }),
 });
 
 const toWire = (row: ActivityView): z.infer<typeof activitySchema> => ({
@@ -83,6 +93,7 @@ const toWire = (row: ActivityView): z.infer<typeof activitySchema> => ({
   status: row.status,
   latencyMs: row.latencyMs,
   result: row.result,
+  approval: row.approval,
   serviceIds: row.serviceIds,
   services: row.services.map(({ id, name }) => ({ id, name })),
 });
@@ -119,6 +130,7 @@ export const registerActivityRoutes = (app: OpenAPIHono<ApiEnv>) => {
         result: query.result,
         from: query.from,
         to: query.to,
+        q: query.q,
       },
     };
     const rows = await listActivity(
@@ -129,6 +141,7 @@ export const registerActivityRoutes = (app: OpenAPIHono<ApiEnv>) => {
         result: query.result,
         from: query.from ? new Date(query.from) : undefined,
         to: query.to ? new Date(query.to) : undefined,
+        q: query.q,
       },
       pageArgs(query, scope),
     );

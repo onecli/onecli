@@ -26,7 +26,8 @@ import { scenario, type Cx } from "../src/scenario.js";
  *   approval that comes first sends nothing and answers the same.
  * - A request on a connection opened while the session worked is answered
  *   401 `session_paused` and the connection is closed.
- * - A new connection gets the 407 every refused token gets, with no body.
+ * - A new connection gets the 407 every refused token gets, which never
+ *   says paused.
  * - When the person can use the vault again, the same token works.
  *
  * The member row is changed by hand, as the API changes it, and the flush
@@ -167,6 +168,7 @@ describe("a paused session", () => {
           token: cx.ids.sessionToken,
         });
         expect(refused.status).toBe(407);
+        expect(refused.json()).toMatchObject({ error: "unauthenticated" });
         expect(refused.body).not.toContain("session_paused");
         expect(upstream.requests()).toHaveLength(1);
 

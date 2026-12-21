@@ -7,9 +7,11 @@ import {
   TableCell,
   TableRow,
 } from "@onecli/ui/components/table";
+import { cn } from "@onecli/ui/lib/utils";
 import { appById, useApps } from "@/hooks/use-apps";
 import type { Named } from "@/lib/api/v2-usage";
 import type { ActivityRow } from "@/lib/api/v2-activity";
+import { giveFocusBack } from "@/lib/focus-back";
 import { ActivityDetailDialog } from "./activity-detail-dialog";
 import { ActivitySessionLink } from "./activity-session-link";
 import { ActivityTableHeader } from "./activity-table-header";
@@ -21,9 +23,11 @@ import {
   requestWords,
   steppedIn,
 } from "./activity-words";
+import { endpointSizes } from "./endpoint-sizes";
 import { MethodBadge } from "./method-badge";
+import { MethodWord } from "./method-word";
 import { OutcomeBadge } from "./outcome-badge";
-import { ProviderName } from "./provider-name";
+import { ActivityServiceMark } from "./activity-service-mark";
 import { StatusCode } from "./status-code";
 import { TimeCell } from "./time-cell";
 
@@ -35,7 +39,8 @@ export interface ActivityTableProps {
   stale?: boolean;
   /** False on an agent's own tab, where every row is that agent's. */
   showSession?: boolean;
-  /** A narrow place: no Provider and no Latency column. */
+  /** A narrow place: no Method and no Latency column. The method stands
+   *  before the path. */
   compact?: boolean;
   /** Given where the rows are of several vaults: each row names its own,
    *  under its session. */
@@ -64,11 +69,17 @@ const opensDetails = (event: React.MouseEvent): boolean =>
 /**
  * The request log, as the old one read: Time ("2h ago", the exact time on
  * hover), Session, Method (an outlined mono badge), Endpoint (host, then path
- * in mono), Provider (the app's icon and name), Status (the HTTP number,
- * with the outcome when the gateway blocked, held or rate limited the
- * request) and Latency. A row opens its details: the endpoint is the
+ * in mono, after the provider's mark, named on hover), Status (the HTTP
+ * number), Result (a badge where the gateway blocked, held or rate limited
+ * the request, a held one saying how it ended, "Allowed" in quiet words
+ * where it let it through) and
+ * Latency. A row opens its details: the endpoint is the
  * button, for the keyboard, and a click anywhere else on the row does the
  * same. The route answers no header value and no body, and this draws none.
+ *
+ * A narrow log (`compact`, a session's panel) has no Method and no Latency
+ * column: the method stands before the path, in the same mono line, and
+ * the endpoint takes the room.
  */
 export const ActivityTable = ({
   orgId,
@@ -82,6 +93,7 @@ export const ActivityTable = ({
   loadingRows,
 }: ActivityTableProps) => {
   const apps = useApps();
+  const endpoint = endpointSizes(compact);
   // The request whose details are shown. It stays when they close, so the
   // dialog fades out with its content.
   const [details, setDetails] = useState<{
@@ -96,11 +108,7 @@ export const ActivityTable = ({
     opener.current = from;
     setDetails({ row, open: true });
   };
-  const returnFocus = (event: Event) => {
-    if (!opener.current?.isConnected) return;
-    event.preventDefault();
-    opener.current.focus();
-  };
+  const returnFocus = (event: Event) => giveFocusBack(event, opener.current);
 
   if (rows === undefined)
     return (
@@ -154,50 +162,64 @@ export const ActivityTable = ({
                     ) : null}
                   </TableCell>
                 ) : null}
-                <TableCell>
-                  <MethodBadge method={row.method} />
-                </TableCell>
+                {compact ? null : (
+                  <TableCell>
+                    <MethodBadge method={row.method} />
+                  </TableCell>
+                )}
                 {/* No width of its own (the header gives it the slack), so a
                     long host or path is cut short here. */}
                 <TableCell className="max-w-0">
-                  <button
-                    type="button"
-                    aria-haspopup="dialog"
-                    aria-label={`Details of ${row.method} ${host}${row.path || "/"}`}
-                    title={`${requestWords(row)} · ${row.status} · ${row.latencyMs}ms`}
-                    className="focus-visible:ring-ring block w-full min-w-0 cursor-pointer rounded-sm text-left outline-none focus-visible:ring-2"
-                    onClick={(event) => openDetails(row, event.currentTarget)}
+                  <div
+                    className={cn("flex min-w-0 items-center", endpoint.gap)}
                   >
-                    <span
-                      className="block truncate text-base font-medium"
-                      translate="no"
-                    >
-                      {host}
-                    </span>
-                    <span
-                      className="text-muted-foreground block truncate font-mono text-xs"
-                      translate="no"
-                    >
-                      {row.path || "/"}
-                    </span>
-                  </button>
-                </TableCell>
-                {compact ? null : (
-                  <TableCell className="max-w-40">
-                    <ProviderName
+                    {/* The provider is its mark alone, beside the
+                        endpoint, named on hover. */}
+                    <ActivityServiceMark
+                      row={row}
                       provider={providerWords(
                         row,
                         appById(apps.data, row.provider),
                       )}
+                      size={endpoint.mark}
                     />
-                  </TableCell>
-                )}
+                    <button
+                      type="button"
+                      aria-haspopup="dialog"
+                      aria-label={`Details of ${row.method} ${host}${row.path || "/"}`}
+                      title={`${requestWords(row)} · ${row.status} · ${row.latencyMs}ms`}
+                      className="focus-visible:ring-ring block min-w-0 flex-1 cursor-pointer rounded-sm text-left outline-none focus-visible:ring-2"
+                      onClick={(event) => openDetails(row, event.currentTarget)}
+                    >
+                      <span
+                        className={cn(
+                          "block truncate font-medium",
+                          endpoint.host,
+                        )}
+                        translate="no"
+                      >
+                        {host}
+                      </span>
+                      <span
+                        className="text-muted-foreground block truncate font-mono text-xs"
+                        translate="no"
+                      >
+                        {compact ? (
+                          <>
+                            <MethodWord method={row.method} />{" "}
+                          </>
+                        ) : null}
+                        {row.path || "/"}
+                      </span>
+                    </button>
+                  </div>
+                </TableCell>
                 <TableCell>
                   <StatusCode status={row.status} />
                 </TableCell>
                 <TableCell className="whitespace-nowrap">
                   {steppedIn(row.result) ? (
-                    <OutcomeBadge result={row.result} />
+                    <OutcomeBadge result={row.result} approval={row.approval} />
                   ) : row.result === "allowed" ? (
                     // Let through: said quietly, so the column never reads
                     // as empty and the gateway's own steps stand out.

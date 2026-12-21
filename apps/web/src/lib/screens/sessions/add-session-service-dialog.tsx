@@ -13,14 +13,12 @@ import {
 import { useAddSessionServices } from "@/hooks/use-agent-sessions";
 import { useApps } from "@/hooks/use-apps";
 import { useEveryVaultService } from "@/hooks/use-services";
-import { useSources } from "@/hooks/use-sources";
 import type { AgentSession } from "@/lib/api/v2-agent-sessions";
 import { V2ApiError } from "@/lib/api/v2-client";
 import { RequestIdLine } from "@/lib/components/request-id-line";
 import { servicePermissionPath } from "@/lib/navigation";
 import { requestIdOf } from "@/lib/screens/refusals";
 import { SessionServicesField } from "./session-services-field";
-import { listableSources, sourceRefusal } from "./session-source-words";
 import { usePickableServices } from "./use-pickable-services";
 
 export interface AddSessionServiceDialogProps {
@@ -41,8 +39,8 @@ const addProblem = (error: unknown): string => {
 };
 
 /**
- * "Add service" on a session's page: the vault's services, and its paired
- * password managers, that the session does not have yet, with the same
+ * "Add service" on a session's page: the vault's services that the
+ * session does not have yet, with the same
  * rows as a new session's list. Each ticked one is given in its own call,
  * so one refusal names itself and the rest still land.
  */
@@ -55,10 +53,7 @@ export const AddSessionServiceDialog = ({
   const every = useEveryVaultService(session.vaultId, open);
   const apps = useApps({ enabled: open, vaultId: session.vaultId });
   const add = useAddSessionServices();
-  const paired = useSources(session.vaultId, { enabled: open });
   const [selected, setSelected] = useState<ReadonlySet<string>>(NONE);
-  const [selectedSources, setSelectedSources] =
-    useState<ReadonlySet<string>>(NONE);
   const busy = add.isPending;
   const has = new Set(session.services.map((service) => service.id));
   const { services, sharedFailed } = usePickableServices(every.data?.services, {
@@ -66,50 +61,27 @@ export const AddSessionServiceDialog = ({
     enabled: open,
   });
   const rest = services?.filter((service) => !has.has(service.id));
-  // Only what can be added is offered: a password manager a session can
-  // list and does not list yet. One that is used through keys is not a
-  // thing to add to a session.
-  const restSources = listableSources(paired.data ?? []).filter(
-    (source) => !has.has(source.id),
-  );
-  const sourceProblem = add.isError ? sourceRefusal(add.error) : null;
-  // Both lists are read before anything can be ticked.
-  const sourcesRead = paired.data !== undefined || paired.isError;
-  // Only what is still offered is sent: a password manager the list no
-  // longer offers is dropped with its row.
-  const offered = new Set(restSources.map((source) => source.id));
-  const ticked = [
-    ...selected,
-    ...[...selectedSources].filter((id) => offered.has(id)),
-  ];
 
   const close = (next: boolean) => {
     if (!busy) onOpenChange(next);
   };
 
   const submit = () => {
-    if (busy || ticked.length === 0) return;
+    if (busy || selected.size === 0) return;
     add
       .mutateAsync({
         session,
-        // A password manager is given by the same call as a service.
-        serviceIds: ticked,
-        onAdded: (serviceId) => {
-          const without = (before: ReadonlySet<string>) => {
+        serviceIds: [...selected],
+        onAdded: (serviceId) =>
+          setSelected((before) => {
             const next = new Set(before);
             next.delete(serviceId);
             return next;
-          };
-          setSelected(without);
-          setSelectedSources(without);
-        },
+          }),
       })
       .then(() => onOpenChange(false))
-      // Shown in the dialog, which stays open with what is left ticked. A
-      // refused password manager means the list here was stale.
-      .catch((error: unknown) => {
-        if (sourceRefusal(error) !== null) void paired.refetch();
-      });
+      // Shown in the dialog, which stays open with what is left ticked.
+      .catch(() => undefined);
   };
 
   return (
@@ -118,7 +90,6 @@ export const AddSessionServiceDialog = ({
         className="sm:max-w-lg"
         onCloseAutoFocus={() => {
           setSelected(NONE);
-          setSelectedSources(NONE);
           add.reset();
         }}
       >
@@ -136,23 +107,13 @@ export const AddSessionServiceDialog = ({
             submit();
           }}
         >
-          {sourcesRead && rest?.length === 0 && restSources.length === 0 ? (
+          {rest?.length === 0 ? (
             <p className="text-muted-foreground border p-3 text-sm">
               This session already has every service of its vault.
             </p>
           ) : (
             <SessionServicesField
-              services={sourcesRead ? rest : undefined}
-              sources={{
-                paired: restSources,
-                selected: selectedSources,
-                failed: paired.isError,
-                problem: sourceProblem,
-                onChange: (next) => {
-                  setSelectedSources(next);
-                  add.reset();
-                },
-              }}
+              services={rest}
               apps={apps.data}
               selected={selected}
               disabled={busy}
@@ -176,7 +137,7 @@ export const AddSessionServiceDialog = ({
               <RequestIdLine requestId={requestIdOf(every.error)} />
             </p>
           ) : null}
-          {add.isError && sourceProblem === null ? (
+          {add.isError ? (
             <p role="alert" className="text-destructive text-sm">
               {addProblem(add.error)}
               <RequestIdLine requestId={requestIdOf(add.error)} />
@@ -191,7 +152,7 @@ export const AddSessionServiceDialog = ({
             >
               Cancel
             </Button>
-            <Button type="submit" loading={busy} disabled={ticked.length === 0}>
+            <Button type="submit" loading={busy} disabled={selected.size === 0}>
               {busy ? "Adding…" : "Add"}
             </Button>
           </DialogFooter>

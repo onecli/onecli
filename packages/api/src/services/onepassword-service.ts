@@ -6,7 +6,11 @@
  * it never reads our database. SDK clients are cached by a hash of the token
  * to avoid re-initializing the WASM core on every request.
  */
-import { createClient, type Client } from "@1password/sdk";
+import {
+  createClient,
+  RateLimitExceededError,
+  type Client,
+} from "@1password/sdk";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import {
@@ -26,7 +30,8 @@ const INTEGRATION_VERSION = "1.0.0";
 const CLIENT_IDLE_TTL_MS = 30 * 60 * 1000;
 
 interface CachedClient {
-  client: Client;
+  /** Shared by every call that arrives while the client is being made. */
+  client: Promise<Client>;
   lastUsed: number;
 }
 
@@ -37,6 +42,16 @@ const tokenKey = (token: string): string =>
 
 const errMessage = (err: unknown): string =>
   err instanceof Error ? err.message : String(err);
+
+/**
+ * What a failed SDK call answers the gateway: 429 when 1Password is
+ * limiting the rate, so the gateway rests the source instead of reading a
+ * refused token or a missing item; `message` otherwise.
+ */
+const sdkFailure = (err: unknown, message: string): ServiceError =>
+  err instanceof RateLimitExceededError
+    ? new ServiceError("RATE_LIMITED", "1Password is limiting requests.")
+    : new ServiceError("BAD_REQUEST", message);
 
 // Node's fetch (undici) puts the real failure in `err.cause`; the 1Password SDK
 // hides it behind a vague "error sending request", so surface the cause for logs.
@@ -114,7 +129,12 @@ const withPinnedUndici = <T>(fn: () => Promise<T>): Promise<T> => {
   return inSdkCall.run(true, fn);
 };
 
-const getClient = async (token: string): Promise<Client> => {
+/**
+ * The SDK client of `token`, made once however many calls arrive while it
+ * is being made: making one signs in to 1Password, which counts against
+ * the service account's limits. A failed sign-in is not kept.
+ */
+const getClient = (token: string): Promise<Client> => {
   const now = Date.now();
   const key = tokenKey(token);
 
@@ -129,30 +149,32 @@ const getClient = async (token: string): Promise<Client> => {
     return cached.client;
   }
 
-  let client: Client;
-  try {
-    client = await createClient({
+  const entry: CachedClient = {
+    client: createClient({
       auth: token,
       integrationName: INTEGRATION_NAME,
       integrationVersion: INTEGRATION_VERSION,
-    });
-  } catch (err) {
-    logger.warn(
-      { err: errMessage(err), cause: errCause(err) },
-      "1Password createClient failed",
-    );
-    throw new ServiceError(
-      "BAD_REQUEST",
-      `invalid 1Password service account token: ${errMessage(err)}`,
-    );
-  }
-  clients.set(key, { client, lastUsed: now });
-  return client;
+    }).catch((err: unknown) => {
+      if (clients.get(key) === entry) clients.delete(key);
+      logger.warn(
+        { err: errMessage(err), cause: errCause(err) },
+        "1Password createClient failed",
+      );
+      throw sdkFailure(
+        err,
+        `invalid 1Password service account token: ${errMessage(err)}`,
+      );
+    }),
+    lastUsed: now,
+  };
+  clients.set(key, entry);
+  return entry.client;
 };
 
 /**
  * Validate a Service-Account token with a cheap connectivity check (vault list).
- * Used at pair time and for the gateway's `status` check.
+ * Used at pair time and for the gateway's `status` check. A rate limit says
+ * nothing of the token, so its client is kept.
  */
 export const validateToken = async (token: string): Promise<void> =>
   withPinnedUndici(async () => {
@@ -160,13 +182,15 @@ export const validateToken = async (token: string): Promise<void> =>
     try {
       await client.vaults.list();
     } catch (err) {
-      clients.delete(tokenKey(token));
+      if (!(err instanceof RateLimitExceededError)) {
+        clients.delete(tokenKey(token));
+      }
       logger.warn(
         { err: errMessage(err), cause: errCause(err) },
         "1Password token validation failed",
       );
-      throw new ServiceError(
-        "BAD_REQUEST",
+      throw sdkFailure(
+        err,
         `1Password token validation failed: ${errMessage(err)}`,
       );
     }
@@ -175,9 +199,10 @@ export const validateToken = async (token: string): Promise<void> =>
 /**
  * Resolve an `op://vault/item/field` reference to its secret value.
  *
- * Any resolution failure is surfaced as BAD_REQUEST so the gateway treats the
- * mapping as stale and backs off via its negative cache. Transport failures
- * (gateway → Node) are handled gateway-side and drive the longer cooldown.
+ * A failed resolution is BAD_REQUEST, so the gateway treats the mapping as
+ * stale and backs off via its negative cache, and a rate limit is 429, so
+ * it rests the source. Transport failures (gateway → Node) are handled
+ * gateway-side and drive the longer cooldown.
  */
 export const resolveSecret = async (
   token: string,
@@ -192,10 +217,7 @@ export const resolveSecret = async (
         { opRef, err: errMessage(err), cause: errCause(err) },
         "1Password resolve failed",
       );
-      throw new ServiceError(
-        "BAD_REQUEST",
-        `cannot resolve ${opRef}: ${errMessage(err)}`,
-      );
+      throw sdkFailure(err, `cannot resolve ${opRef}: ${errMessage(err)}`);
     }
   });
 
@@ -232,10 +254,7 @@ export const listVaults = async (token: string): Promise<OpVault[]> =>
       const vaults = await client.vaults.list();
       return vaults.map((v) => ({ id: v.id, title: v.title }));
     } catch (err) {
-      throw new ServiceError(
-        "BAD_REQUEST",
-        `cannot list vaults: ${errMessage(err)}`,
-      );
+      throw sdkFailure(err, `cannot list vaults: ${errMessage(err)}`);
     }
   });
 
@@ -258,10 +277,7 @@ export const listItems = async (
         category: String(i.category),
       }));
     } catch (err) {
-      throw new ServiceError(
-        "BAD_REQUEST",
-        `cannot list items: ${errMessage(err)}`,
-      );
+      throw sdkFailure(err, `cannot list items: ${errMessage(err)}`);
     }
   });
 
@@ -288,9 +304,6 @@ export const getItemFields = async (
         sections: item.sections.map((s) => ({ id: s.id, title: s.title })),
       };
     } catch (err) {
-      throw new ServiceError(
-        "BAD_REQUEST",
-        `cannot read item: ${errMessage(err)}`,
-      );
+      throw sdkFailure(err, `cannot read item: ${errMessage(err)}`);
     }
   });

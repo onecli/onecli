@@ -7,6 +7,7 @@ import {
   IdCard,
   KeyRound,
   LayoutGrid,
+  LockKeyhole,
   Users,
   type LucideIcon,
 } from "lucide-react";
@@ -360,6 +361,41 @@ const keys = (() => {
   } satisfies IconLoop;
 })();
 
+/** Secret managers: the lock's shackle lifts open and clicks shut, and
+ *  the keyhole pops as it locks. */
+const lock = (() => {
+  const { duration, at } = timeline(42);
+  // Lucide draws the keyhole, the body, then the shackle.
+  return {
+    duration,
+    tracks: [
+      {
+        part: 2,
+        frames: [
+          { at: 0, translate: [0, 0] },
+          { at: at(3), translate: [0, 0], ease: EASE.out },
+          { at: at(12), translate: [0, -2.5] },
+          { at: at(20), translate: [0, -2.5], ease: EASE.in },
+          { at: at(25), translate: [0, 0] },
+          { at: 1, translate: [0, 0] },
+        ],
+      },
+      {
+        part: 0,
+        origin: [12, 16],
+        frames: [
+          { at: 0, scale: 1 },
+          { at: at(25), scale: 1, ease: EASE.pop },
+          { at: at(30), scale: 1.8, ease: EASE.settle },
+          { at: at(38), scale: 1 },
+          { at: 1, scale: 1 },
+        ],
+      },
+      squash(at, [27, 38], 0.92, [12, 22], 24),
+    ],
+  } satisfies IconLoop;
+})();
+
 /** Access: the card is cleared and filled in again. The photo pops
  *  back first, its shoulders drawn under it, then the two lines are written
  *  from the left, one after the other. */
@@ -414,6 +450,7 @@ const LOOPS: ReadonlyMap<LucideIcon, IconLoop> = new Map<LucideIcon, IconLoop>([
   [BookOpen, docs],
   [CircleHelp, help],
   [KeyRound, keys],
+  [LockKeyhole, lock],
   [IdCard, identities],
 ]);
 

@@ -8,6 +8,8 @@ import { registerDeviceRoutes } from "./devices";
 import { registerMeRoutes } from "./me";
 import { registerVaultRoutes } from "./vaults";
 import { registerServiceRoutes } from "./services";
+import { registerLlmKeyOrderRoutes } from "./llm-key-order";
+import { registerLlmKeyRestRoutes } from "./llm-key-rests";
 import { registerAppRoutes } from "./apps";
 import { registerActivityRoutes } from "./activity";
 import { registerUsageRoutes } from "./usage";
@@ -23,7 +25,7 @@ import { registerOrgLogoRoutes } from "./org-logo";
 import { registerVaultLogoRoutes } from "./vault-logo";
 import { registerAgentSessionRoutes } from "./agent-sessions";
 import { registerAgentSessionSelfRoutes } from "./agent-sessions-me";
-import { registerAgentSessionRequestRoutes } from "./agent-session-requests";
+import { registerSignupRoutes } from "./signups";
 
 export const healthBodySchema = z
   .object({
@@ -69,11 +71,13 @@ export const createV2App = (options?: V2AppOptions) => {
   registerDeviceRoutes(app);
   registerVaultRoutes(app);
   registerServiceRoutes(app);
+  registerLlmKeyOrderRoutes(app);
+  registerLlmKeyRestRoutes(app);
   // Before the session routes: `/agent-sessions/me` must never read as
   // `/agent-sessions/{id}`.
   registerAgentSessionSelfRoutes(app);
   registerAgentSessionRoutes(app);
-  registerAgentSessionRequestRoutes(app);
+  registerSignupRoutes(app);
   registerAppRoutes(app);
   registerActivityRoutes(app);
   registerUsageRoutes(app);

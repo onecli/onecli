@@ -53,9 +53,14 @@ const ownApi = vi.hoisted(() => ({
 }));
 vi.mock("@/lib/api/v2-org-apps", () => ownApi);
 
+// What an agent asked for on the vault: its own test file covers the card.
+// Here the vault has none.
+vi.mock("@/lib/api/v2-requested-services", () => ({
+  list: vi.fn(async () => []),
+}));
+
 vi.mock("@/lib/api/v2-usage", () => ({
   vaultNames: vi.fn(async () => []),
-  sessionNames: vi.fn(async () => []),
 }));
 
 vi.mock("@private/vault-shared-services", () => ({

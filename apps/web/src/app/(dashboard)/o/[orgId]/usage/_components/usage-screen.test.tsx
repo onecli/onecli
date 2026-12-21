@@ -12,6 +12,7 @@ import {
   vi,
 } from "vitest";
 import type { Named, Usage, UsageDays, UsageFilters } from "@/lib/api/v2-usage";
+import { tabsLineOf } from "@/test/tabs-line";
 
 // The address the screen reads and moves. The router (a real navigation)
 // and the shallow pair (a move in place) are apart: see the stand-in.
@@ -32,9 +33,12 @@ vi.mock("@dashboard/page-header", () => ({
 const usageApi = vi.hoisted(() => ({
   summary: vi.fn<(days: UsageDays, f: UsageFilters) => Promise<Usage>>(),
   vaultNames: vi.fn<() => Promise<Named[]>>(),
-  sessionNames: vi.fn<(vault?: string) => Promise<Named[]>>(),
 }));
-vi.mock("@/lib/api/v2-usage", () => usageApi);
+// The reads are stand-ins. The spans the page offers are the client's own.
+vi.mock("@/lib/api/v2-usage", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/api/v2-usage")>()),
+  ...usageApi,
+}));
 
 const { UsageScreen } = await import("./usage-screen");
 const { V2ApiError } = await import("@/lib/api/v2-client");
@@ -111,10 +115,6 @@ beforeAll(() => {
 
 beforeEach(() => {
   usageApi.vaultNames.mockResolvedValue([{ id: "v1", name: "Engineering" }]);
-  usageApi.sessionNames.mockResolvedValue([
-    { id: "s1", name: "Prod bot" },
-    { id: "s2", name: "Docs bot" },
-  ]);
 });
 
 afterEach(() => {
@@ -143,7 +143,7 @@ describe("Usage", () => {
     usageApi.summary.mockResolvedValue(ZERO);
     show();
     expect(await screen.findByText("Allowed · 0 blocked")).toBeVisible();
-    expect(tile("Allowed · 0 blocked")).toBe("–");
+    expect(tile("Allowed · 0 blocked")).toBe("-");
   });
 
   it("asks for 30 days, and shows the tiles, a chart a day and the three lists", async () => {
@@ -214,21 +214,18 @@ describe("Usage", () => {
     );
   });
 
-  it("opens the vault's log over what each count counted: the page's session and days", async () => {
+  it("opens the vault's log over what each count counted: the page's vault and days", async () => {
     usageApi.summary.mockResolvedValue(BUSY);
-    show("?vault=v1&session=s1");
+    show("?vault=v1");
     await screen.findByText("Requests · since 1 Nov");
     expect(
       screen.getByText("Requests · since 1 Nov").closest("a"),
-    ).toHaveAttribute(
-      "href",
-      `/o/o1/usage/activity?vault=v1&session=s1&${SPAN}`,
-    );
+    ).toHaveAttribute("href", `/o/o1/usage/activity?vault=v1&${SPAN}`);
     expect(
       screen.getByText("Allowed · 24 blocked").closest("a"),
     ).toHaveAttribute(
       "href",
-      `/o/o1/usage/activity?vault=v1&session=s1&result=allowed&${SPAN}`,
+      `/o/o1/usage/activity?vault=v1&result=allowed&${SPAN}`,
     );
     expect(
       within(screen.getByRole("list", { name: "Requests by day" })).getByRole(
@@ -237,22 +234,52 @@ describe("Usage", () => {
       ),
     ).toHaveAttribute(
       "href",
-      "/o/o1/usage/activity?vault=v1&session=s1&time=range&from=2026-11-02T00%3A00%3A00.000Z&to=2026-11-02T23%3A59%3A59.999Z",
+      "/o/o1/usage/activity?vault=v1&time=range&from=2026-11-02T00%3A00%3A00.000Z&to=2026-11-02T23%3A59%3A59.999Z",
     );
-    // The By cards: a vault row keeps the page's session (its count is that
-    // session's), a result row opens the page's vault.
+    // The By cards: a vault row opens that vault's log, a result row the
+    // page's vault.
     const href = (name: string) =>
       screen.getByRole("link", { name }).getAttribute("href") ?? "";
-    const query = (name: string) =>
-      new URLSearchParams(href(name).split("?")[1]);
-    expect(href("Engineering")).toMatch(/^\/o\/o1\/usage\/activity\?/);
-    expect(query("Engineering").get("vault")).toBe("v1");
-    expect(query("Engineering").get("session")).toBe("s1");
-    expect(query("Engineering").get("time")).toBe("range");
+    expect(href("Engineering")).toBe(`/o/o1/usage/activity?vault=v1&${SPAN}`);
     // A session opens in its panel here, the page's filters kept.
-    expect(href("Docs bot")).toBe("/o/o1/usage?vault=v1&session=s1&open=s2");
+    expect(href("Docs bot")).toBe("/o/o1/usage?vault=v1&open=s2");
     expect(href("Blocked")).toBe(
-      `/o/o1/usage/activity?vault=v1&session=s1&result=blocked&${SPAN}`,
+      `/o/o1/usage/activity?vault=v1&result=blocked&${SPAN}`,
+    );
+  });
+
+  it("counts the span in ?days=, and its counts open the log over those days", async () => {
+    // The 4 UTC days the API counted for ?days=4.
+    usageApi.summary.mockResolvedValue({
+      ...BUSY,
+      days: 4,
+      byDay: days([4, 4, 4, 4]),
+    });
+    show("?days=4");
+    await screen.findByText("Requests · since 1 Nov");
+    expect(usageApi.summary).toHaveBeenCalledWith(4, {});
+    expect(screen.getByRole("combobox", { name: "Time" })).toHaveTextContent(
+      "Last 4 days",
+    );
+    expect(
+      screen.getByText("Requests · since 1 Nov").closest("a"),
+    ).toHaveAttribute(
+      "href",
+      "/o/o1/usage/activity?time=range&from=2026-11-01T00%3A00%3A00.000Z&to=2026-11-04T23%3A59%3A59.999Z",
+    );
+    // A session's panel opens over the same span.
+    expect(
+      screen.getByRole("link", { name: "Prod bot" }).getAttribute("href"),
+    ).toBe("/o/o1/usage?days=4&open=s1");
+  });
+
+  it("counts 30 days for a ?days= the API does not count", async () => {
+    usageApi.summary.mockResolvedValue(BUSY);
+    show("?days=7");
+    await screen.findByText("Requests · since 1 Nov");
+    expect(usageApi.summary).toHaveBeenCalledWith(30, {});
+    expect(screen.getByRole("combobox", { name: "Time" })).toHaveTextContent(
+      "Last 30 days",
     );
   });
 
@@ -275,9 +302,9 @@ describe("Usage", () => {
     ]);
   });
 
-  it("has Summary | Activity, and the Vault and Agent session filters go along", async () => {
+  it("has Summary | Activity, and the Vault filter goes along", async () => {
     usageApi.summary.mockResolvedValue(BUSY);
-    show("?vault=v1&session=s1&cursor=x");
+    show("?vault=v1&days=14&cursor=x");
     await screen.findByText("Requests · since 1 Nov");
     const pages = within(
       screen.getByRole("navigation", { name: "Usage pages" }),
@@ -286,13 +313,26 @@ describe("Usage", () => {
       "aria-current",
       "page",
     );
-    // The filters both pages have, never the page of a list.
+    // The filter both pages have: never the page of a list, nor this
+    // page's span (the log has a time filter of its own).
     expect(pages.getByRole("link", { name: "Activity" })).toHaveAttribute(
       "href",
-      "/o/o1/usage/activity?vault=v1&session=s1",
+      "/o/o1/usage/activity?vault=v1",
     );
-    // The span is text, not a control.
-    expect(screen.getByText("Last 30 days").tagName).toBe("SPAN");
+    // Vault, then Time: the two the log has, in its order. No filter picks
+    // an agent session: the page lists them, and each opens in its panel.
+    expect(
+      within(screen.getByRole("group", { name: "Filters" }))
+        .getAllByRole("combobox")
+        .map((filter) => filter.getAttribute("aria-label")),
+    ).toEqual(["Vault", "Time"]);
+    // The filters are on the Summary | Activity line, after the two.
+    const nav = screen.getByRole("navigation", { name: "Usage pages" });
+    const filters = screen.getByRole("group", { name: "Filters" });
+    expect(tabsLineOf(nav)).toContainElement(filters);
+    expect(
+      nav.compareDocumentPosition(filters) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
   });
 
   it("has a zero state for the chart and the lists", async () => {
@@ -313,66 +353,67 @@ describe("Usage", () => {
     ).toBeVisible();
   });
 
-  it("reads Vault and Agent session from the URL, and a pick goes to the URL", async () => {
+  it("reads Vault and Time from the URL, and a pick goes to the URL", async () => {
     usageApi.summary.mockResolvedValue(BUSY);
     show("?vault=v1");
     await screen.findByText("Requests · since 1 Nov");
     expect(usageApi.summary).toHaveBeenCalledWith(30, { vault: "v1" });
-    // The session filter lists the picked vault's sessions, not every vault's.
-    await waitFor(() => expect(usageApi.sessionNames).toHaveBeenCalled());
-    expect(usageApi.sessionNames.mock.calls).toEqual([["v1"]]);
-    await userEvent.click(
-      screen.getByRole("combobox", { name: "Agent session" }),
-    );
-    await userEvent.click(
-      await screen.findByRole("option", { name: "Docs bot" }),
-    );
+    // The spans the API counts, shortest first.
+    await userEvent.click(screen.getByRole("combobox", { name: "Time" }));
+    expect(
+      (await screen.findAllByRole("option")).map((o) => o.textContent),
+    ).toEqual(["Last 4 days", "Last 14 days", "Last 30 days"]);
+    await userEvent.click(screen.getByRole("option", { name: "Last 14 days" }));
     // A filter is its own history entry, made in place.
     expect(nav.shallow.push.mock.calls).toEqual([
-      ["/o/o1/usage?vault=v1&session=s2"],
+      ["/o/o1/usage?vault=v1&days=14"],
     ]);
     await waitFor(() =>
-      expect(usageApi.summary).toHaveBeenLastCalledWith(30, {
-        vault: "v1",
-        session: "s2",
-      }),
+      expect(usageApi.summary).toHaveBeenLastCalledWith(14, { vault: "v1" }),
     );
     await userEvent.click(screen.getByRole("combobox", { name: "Vault" }));
     await userEvent.click(
       await screen.findByRole("option", { name: "All vaults" }),
     );
-    expect(nav.shallow.push).toHaveBeenLastCalledWith("/o/o1/usage?session=s2");
+    expect(nav.shallow.push).toHaveBeenLastCalledWith("/o/o1/usage?days=14");
+    await waitFor(() =>
+      expect(usageApi.summary).toHaveBeenLastCalledWith(14, {}),
+    );
+    // The page's own span leaves its address bare.
+    await userEvent.click(screen.getByRole("combobox", { name: "Time" }));
+    await userEvent.click(
+      await screen.findByRole("option", { name: "Last 30 days" }),
+    );
+    expect(nav.shallow.push).toHaveBeenLastCalledWith("/o/o1/usage");
     expect(nav.shallow.replace).not.toHaveBeenCalled();
     // A move in place: a navigation would fetch the page's server render again.
     expect(nav.router.push).not.toHaveBeenCalled();
     expect(nav.router.replace).not.toHaveBeenCalled();
-    // No vault picked: every vault's sessions.
-    await waitFor(() =>
-      expect(usageApi.sessionNames).toHaveBeenLastCalledWith(undefined),
-    );
   });
 
-  it("picking a vault drops a picked session: it may be another vault's", async () => {
+  it("picking a vault keeps the span, in one move", async () => {
     usageApi.summary.mockResolvedValue(BUSY);
     usageApi.vaultNames.mockResolvedValue([
       { id: "v1", name: "Engineering" },
       { id: "v2", name: "Support" },
     ]);
-    show("?vault=v1&session=a2");
+    show("?vault=v1&days=4");
     await screen.findByText("Requests · since 1 Nov");
     await userEvent.click(screen.getByRole("combobox", { name: "Vault" }));
     await userEvent.click(
       await screen.findByRole("option", { name: "Support" }),
     );
-    // One move, so Back returns to the vault and session picked before. A
-    // shallow one: the page is not fetched again.
+    // One move, so Back returns to the vault picked before. A shallow one:
+    // the page is not fetched again.
     expect(nav.shallow.push).toHaveBeenCalledTimes(1);
-    expect(nav.shallow.push).toHaveBeenLastCalledWith("/o/o1/usage?vault=v2");
+    expect(nav.shallow.push).toHaveBeenLastCalledWith(
+      "/o/o1/usage?vault=v2&days=4",
+    );
     expect(nav.shallow.replace).not.toHaveBeenCalled();
     expect(nav.router.push).not.toHaveBeenCalled();
     expect(nav.router.replace).not.toHaveBeenCalled();
     await waitFor(() =>
-      expect(usageApi.summary).toHaveBeenLastCalledWith(30, { vault: "v2" }),
+      expect(usageApi.summary).toHaveBeenLastCalledWith(4, { vault: "v2" }),
     );
   });
 
@@ -418,20 +459,8 @@ describe("Usage", () => {
     ).not.toHaveClass("text-muted-foreground");
   });
 
-  it("shows a session filtered on that is not in the names by its short id", async () => {
-    usageApi.summary.mockResolvedValue(BUSY);
-    show(`?session=${GONE}`);
-    await waitFor(() =>
-      expect(
-        screen.getByRole("combobox", { name: "Agent session" }),
-      ).toHaveTextContent("4f7c2a9e…"),
-    );
-  });
-
-  it("names every session from the counts, before and without the names list", async () => {
-    // The names list holds the first page of agents only, and is still on
-    // its way: the counts name their agents themselves.
-    usageApi.sessionNames.mockReturnValue(new Promise(() => undefined));
+  it("names every session from the counts", async () => {
+    // The counts name their sessions themselves, past any first page.
     usageApi.summary.mockResolvedValue({
       ...BUSY,
       bySession: [{ sessionId: "s250", sessionName: "Session 250", count: 3 }],
@@ -440,6 +469,52 @@ describe("Usage", () => {
     await screen.findByRole("heading", { name: "By agent session" });
     expect(
       listOf("By agent session").getByRole("link", { name: "Session 250" }),
+    ).toBeVisible();
+  });
+
+  it("tells two vaults, or two sessions, of one name apart by the start of their ids", async () => {
+    // Names are labels: two runs of one agent on one machine share one.
+    const first = "3f2a9c1b-7d4e-4a6b-9c8d-1e2f3a4b5c6d";
+    const second = "91c0de44-2b3a-4c5d-8e9f-0a1b2c3d4e5f";
+    usageApi.vaultNames.mockResolvedValue([
+      { id: "v1", name: "Engineering" },
+      { id: "v2", name: "Engineering" },
+      { id: "v3", name: "Support" },
+    ]);
+    usageApi.summary.mockResolvedValue({
+      ...BUSY,
+      byVault: [
+        { vaultId: "v1", count: 60 },
+        { vaultId: "v2", count: 40 },
+        { vaultId: "v3", count: 20 },
+      ],
+      bySession: [
+        { sessionId: first, sessionName: "claude · laptop", count: 70 },
+        { sessionId: second, sessionName: "claude · laptop", count: 20 },
+        { sessionId: "s2", sessionName: "Docs bot", count: 30 },
+      ],
+    });
+    show();
+    await screen.findByRole("heading", { name: "By agent session" });
+    const sessions = listOf("By agent session");
+    expect(
+      sessions.getByRole("link", { name: "claude · laptop 3f2a9c1b…" }),
+    ).toHaveAttribute("title", "claude · laptop");
+    expect(
+      sessions.getByRole("link", { name: "claude · laptop 91c0de44…" }),
+    ).toBeVisible();
+    // A name no other has stays as it is.
+    expect(sessions.getByRole("link", { name: "Docs bot" })).toBeVisible();
+    await waitFor(() =>
+      expect(
+        listOf("By vault").getByRole("link", { name: "Engineering v1" }),
+      ).toBeVisible(),
+    );
+    expect(
+      listOf("By vault").getByRole("link", { name: "Engineering v2" }),
+    ).toBeVisible();
+    expect(
+      listOf("By vault").getByRole("link", { name: "Support" }),
     ).toBeVisible();
   });
 });

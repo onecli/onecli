@@ -2,7 +2,7 @@
 
 import { useRef, useState } from "react";
 import Link from "next/link";
-import { CalendarClock, CircleStop, RotateCcw } from "lucide-react";
+import { CalendarClock, CircleStop } from "lucide-react";
 import { Button } from "@onecli/ui/components/button";
 import {
   Sheet,
@@ -13,12 +13,13 @@ import {
 } from "@onecli/ui/components/sheet";
 import { Tabs, TabsContent, TabsTrigger } from "@onecli/ui/components/tabs";
 import { cn } from "@onecli/ui/lib/utils";
-import { DemoSandboxNote } from "@private/demo-sandbox-note";
 import { useAgentSession } from "@/hooks/use-agent-sessions";
+import { useOpenerFocus } from "@/hooks/use-opener-focus";
 import { useVaultIntent } from "@/hooks/use-vault-intent";
 import type { AgentSession } from "@/lib/api/v2-agent-sessions";
 import { SlidingTabsList } from "@/lib/components/sliding-tabs-list";
 import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
+import { giveFocusBack } from "@/lib/focus-back";
 import { vaultPath } from "@/lib/navigation";
 import { ActivityLog } from "@/lib/screens/activity/activity-log";
 import { isNotYours, requestIdOf } from "@/lib/screens/refusals";
@@ -26,7 +27,6 @@ import { ScreenError } from "@/lib/screens/screen-error";
 import { VaultTile } from "@/lib/screens/vaults/vault-tile";
 import { ChangeSessionEndDialog } from "./change-session-end-dialog";
 import { EndSessionDialog } from "./end-session-dialog";
-import { NewSessionDialog } from "./new-session-dialog";
 import { SessionMoment } from "./session-moment";
 import { SessionNameEditor } from "./session-name-editor";
 import { SESSION_LOG_PREFIX, useSessionPanel } from "./session-panel-place";
@@ -46,7 +46,6 @@ import {
   pausedSentence,
   sessionEndedAt,
   sessionLine,
-  starterLabel,
 } from "./session-words";
 import { StartedBy } from "./started-by";
 
@@ -68,18 +67,12 @@ const factsOf = (
   return [
     [
       "Started by",
-      // The name alone: the identity that started it, a link to its page,
-      // or the person.
-      it.startedBy.identity ? (
-        <StartedBy
-          key="by"
-          orgId={orgId}
-          vaultId={it.vaultId}
-          startedBy={it.startedBy}
-        />
-      ) : (
-        starterLabel(it.startedBy)
-      ),
+      <StartedBy
+        key="by"
+        orgId={orgId}
+        vaultId={it.vaultId}
+        startedBy={it.startedBy}
+      />,
     ],
     ["Created", <SessionMoment key="created" iso={it.createdAt} />],
     isNotOver(it)
@@ -103,17 +96,17 @@ const PanelBody = ({
   orgId,
   vaultId,
   sessionId,
-  onClose,
+  tab,
+  onTab,
 }: SessionPanelProps & {
   sessionId: string;
-  onClose: () => void;
+  /** The open tab, as the address names it. */
+  tab: SessionPanelTab;
+  onTab: (tab: SessionPanelTab) => void;
 }) => {
   const session = useAgentSession(sessionId);
   const vaultIntent = useVaultIntent();
-  const [tab, setTab] = useState<SessionPanelTab>(SESSION_PANEL_TABS[0]);
-  const [acting, setActing] = useState<"changeEnd" | "end" | "again" | null>(
-    null,
-  );
+  const [acting, setActing] = useState<"changeEnd" | "end" | null>(null);
   const opener = useRef<HTMLElement | null>(null);
   const act =
     (what: NonNullable<typeof acting>) =>
@@ -122,12 +115,8 @@ const PanelBody = ({
       setActing(what);
     };
   // Focus goes back to the button that opened the dialog, while it is
-  // there: End replaces the live buttons with Start again.
-  const focusBack = (event: Event) => {
-    if (!opener.current?.isConnected) return;
-    event.preventDefault();
-    opener.current.focus();
-  };
+  // there: End takes the live buttons away.
+  const focusBack = (event: Event) => giveFocusBack(event, opener.current);
   const closeOn = (what: NonNullable<typeof acting>) => (open: boolean) => {
     if (!open && acting === what) setActing(null);
   };
@@ -182,7 +171,6 @@ const PanelBody = ({
   // it has everything but the services by name.
   const loaded = !session.isPlaceholderData;
   const line = sessionLine(it);
-  const vault = { id: it.vaultId, name: it.vault.name };
 
   return (
     <>
@@ -218,38 +206,30 @@ const PanelBody = ({
             {line ? <span className="break-words">{line}</span> : null}
           </SheetDescription>
         ) : null}
-        <div className="flex flex-wrap items-center gap-2">
-          {live ? (
-            <>
-              <Button variant="outline" size="sm" onClick={act("changeEnd")}>
-                <CalendarClock aria-hidden="true" />
-                Change end
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                className="text-destructive-foreground"
-                onClick={act("end")}
-              >
-                <CircleStop aria-hidden="true" />
-                End session
-              </Button>
-            </>
-          ) : (
-            <Button size="sm" disabled={!loaded} onClick={act("again")}>
-              <RotateCcw aria-hidden="true" />
-              Start again
+        {/* A session that is over has nothing left to change. */}
+        {live ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="outline" size="sm" onClick={act("changeEnd")}>
+              <CalendarClock aria-hidden="true" />
+              Change end
             </Button>
-          )}
-        </div>
+            <Button
+              variant="outline"
+              size="sm"
+              className="text-destructive-foreground"
+              onClick={act("end")}
+            >
+              <CircleStop aria-hidden="true" />
+              End session
+            </Button>
+          </div>
+        ) : null}
       </SheetHeader>
 
       <div className="flex flex-col gap-4 p-4">
         {it.status === "paused" ? (
           <p className="text-sm">{pausedSentence(it.startedBy)}</p>
         ) : null}
-        {/* The session is gone with its sandbox: the panel closes. */}
-        <DemoSandboxNote session={it} onEnded={onClose} />
         <dl className="bg-muted/60 [&>div]:border-border grid grid-cols-2 border sm:grid-cols-4 [&>div]:px-4 [&>div]:py-3 sm:[&>div:nth-child(n+2)]:border-l">
           {factsOf(it, orgId).map(([label, value]) => (
             <div key={label} className="min-w-0">
@@ -261,7 +241,7 @@ const PanelBody = ({
         <Tabs
           value={tab}
           onValueChange={(next) =>
-            setTab(SESSION_PANEL_TABS.find((known) => known === next) ?? tab)
+            onTab(SESSION_PANEL_TABS.find((known) => known === next) ?? tab)
           }
           className="gap-4"
         >
@@ -300,18 +280,6 @@ const PanelBody = ({
         onOpenChange={closeOn("end")}
         onCloseAutoFocus={focusBack}
       />
-      {/* Mounted only once the services are read: the fields start from
-          them. */}
-      {!live && loaded ? (
-        <NewSessionDialog
-          orgId={orgId}
-          vault={vault}
-          open={acting === "again"}
-          onOpenChange={closeOn("again")}
-          onCloseAutoFocus={focusBack}
-          repeat={it}
-        />
-      ) : null}
     </>
   );
 };
@@ -319,14 +287,16 @@ const PanelBody = ({
 /**
  * One agent session, in a panel over the page that opened it (its vault's
  * list, or Usage): its name (renamed in place), its state, Change end and
- * End (or Start again once it is over), who started it and when, then
+ * End while it is not over, who started it and when, then
  * two tabs: its activity (with its calls that wait on a person) and the
  * services it may use. The panel's place is the page's address
  * (`?open=`), so Back closes it and a link opens it, and the page under it
- * keeps its tab, search and page.
+ * keeps its tab, search and page. Closed, it gives the keyboard back to
+ * what opened it.
  */
 export const SessionPanel = ({ orgId, vaultId }: SessionPanelProps) => {
-  const { sessionId, close } = useSessionPanel();
+  const { sessionId, tab, showTab, close } = useSessionPanel();
+  const focus = useOpenerFocus();
   // The session stays while the panel slides out.
   const [shown, setShown] = useState(sessionId);
   if (sessionId !== null && sessionId !== shown) setShown(sessionId);
@@ -340,6 +310,7 @@ export const SessionPanel = ({ orgId, vaultId }: SessionPanelProps) => {
       <SheetContent
         aria-describedby={undefined}
         className="w-full gap-0 overflow-y-auto sm:max-w-[672px]"
+        {...focus}
       >
         {shown ? (
           <PanelBody
@@ -347,7 +318,8 @@ export const SessionPanel = ({ orgId, vaultId }: SessionPanelProps) => {
             orgId={orgId}
             vaultId={vaultId}
             sessionId={shown}
-            onClose={close}
+            tab={tab}
+            onTab={showTab}
           />
         ) : null}
       </SheetContent>

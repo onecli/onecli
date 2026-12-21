@@ -1,18 +1,17 @@
 "use client";
 
-import { Skeleton } from "@onecli/ui/components/skeleton";
 import { SettingsLine } from "@/lib/screens/settings/settings-line";
 import { useOrgApps } from "@/hooks/use-org-apps";
 import { isNotYours, requestIdOf } from "@/lib/screens/refusals";
 import { ScreenError } from "@/lib/screens/screen-error";
 import { ScreenNotFound } from "@/lib/screens/screen-not-found";
 import { OrgAppRow } from "./org-app-row";
+import { OrgAppsListSkeleton } from "./org-apps-list-skeleton";
+import { ORG_APPS_LINE } from "./org-app-words";
 
 export interface OrgAppsScreenProps {
   orgId: string;
 }
-
-const SKELETON_ROWS = [0, 1, 2, 3];
 
 /**
  * The apps an organization can bring its own OAuth app for, each saying
@@ -27,10 +26,7 @@ export const OrgAppsScreen = ({ orgId }: OrgAppsScreenProps) => {
 
   return (
     <div className="flex flex-col gap-6">
-      <SettingsLine>
-        When people sign in to an app, OneCLI uses an OAuth app. Use your own
-        for any of these.
-      </SettingsLine>
+      <SettingsLine>{ORG_APPS_LINE}</SettingsLine>
       {apps.isError ? (
         <ScreenError
           title="Could not load the apps"
@@ -39,16 +35,9 @@ export const OrgAppsScreen = ({ orgId }: OrgAppsScreenProps) => {
           retrying={apps.isFetching}
         />
       ) : apps.data === undefined ? (
-        <div
-          className="bg-card divide-y overflow-hidden rounded-lg border"
-          aria-busy="true"
-        >
-          {SKELETON_ROWS.map((row) => (
-            <div key={row} className="px-4 py-3">
-              <Skeleton className="h-8 w-full" />
-            </div>
-          ))}
+        <div aria-busy="true">
           <span className="sr-only">Loading the apps</span>
+          <OrgAppsListSkeleton />
         </div>
       ) : apps.data.length === 0 ? (
         <p className="bg-card text-muted-foreground rounded-lg border px-4 py-6 text-sm">

@@ -8,7 +8,7 @@ import { PageHeader } from "@dashboard/page-header";
 import { useOpenFromLink } from "@/hooks/use-open-from-link";
 import type { Vault } from "@/lib/api/v2-vaults";
 import { vaultPath } from "@/lib/navigation";
-import { NewSessionDialog } from "@/lib/screens/sessions/new-session-dialog";
+import { NewSessionDialog } from "@/lib/screens/sessions/new-session";
 import { SessionList } from "@/lib/screens/sessions/session-list";
 import { SessionPanel } from "@/lib/screens/sessions/session-panel";
 import { useSessionPanel } from "@/lib/screens/sessions/session-panel-place";
@@ -50,7 +50,7 @@ export const VaultSessions = ({
   );
   return (
     <div className="flex flex-col gap-6">
-      <PageHeader title="Agent sessions" />
+      <PageHeader title="Agent sessions" about="sessions" />
       <SessionList
         orgId={orgId}
         vaultId={vault.id}
@@ -69,7 +69,7 @@ export const VaultSessions = ({
       <SessionPanel orgId={orgId} vaultId={vault.id} />
       <NewSessionDialog
         orgId={orgId}
-        vault={{ id: vault.id, name: vault.name }}
+        vault={vault}
         open={open}
         onOpenChange={setOpen}
         onCloseAutoFocus={(event) => {

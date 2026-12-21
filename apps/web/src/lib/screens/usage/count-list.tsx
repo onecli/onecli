@@ -23,6 +23,9 @@ const TONE: Record<CountTone, string> = {
 export interface CountRow {
   key: string;
   label: string;
+  /** Under the label, quieter: what tells two rows of one label apart
+   *  (the start of a session's id). */
+  detail?: string;
   count: number;
   href?: string;
   /** `href` is this page with something over it (a session's panel): a
@@ -95,8 +98,33 @@ export const CountList = ({
       ) : (
         <ul className="flex flex-col gap-3">
           {shown.map(
-            ({ key, label, count, href, inPlace, tone = "primary", quiet }) => {
+            ({
+              key,
+              label,
+              detail,
+              count,
+              href,
+              inPlace,
+              tone = "primary",
+              quiet,
+            }) => {
               const RowLink = inPlace ? InPlaceLink : Link;
+              // A detail is part of the name, on a line of its own: two
+              // rows of one label read apart to a screen reader too.
+              const nameClass = cn(
+                detail ? "flex min-w-0 flex-col" : "min-w-0 truncate",
+                quiet && "text-muted-foreground",
+              );
+              const text = detail ? (
+                <>
+                  <span className="truncate">{label}</span>{" "}
+                  <span className="text-muted-foreground truncate font-mono text-xs">
+                    {detail}
+                  </span>
+                </>
+              ) : (
+                label
+              );
               return (
                 // A name gets the same room on a phone: "Removed agent
                 // 4f7c2a9e…" keeps the start of its id, and the bars still
@@ -108,24 +136,14 @@ export const CountList = ({
                   {href ? (
                     <RowLink
                       href={href}
-                      className={cn(
-                        TEXT_LINK_CLASS,
-                        "min-w-0 truncate",
-                        quiet && "text-muted-foreground",
-                      )}
+                      className={cn(TEXT_LINK_CLASS, nameClass)}
                       title={label}
                     >
-                      {label}
+                      {text}
                     </RowLink>
                   ) : (
-                    <span
-                      className={cn(
-                        "min-w-0 truncate",
-                        quiet && "text-muted-foreground",
-                      )}
-                      title={label}
-                    >
-                      {label}
+                    <span className={nameClass} title={label}>
+                      {text}
                     </span>
                   )}
                   <div className="bg-muted h-1 rounded-none" aria-hidden="true">

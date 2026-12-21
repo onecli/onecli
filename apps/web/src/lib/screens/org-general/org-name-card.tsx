@@ -5,6 +5,7 @@ import { Button } from "@onecli/ui/components/button";
 import { Input } from "@onecli/ui/components/input";
 import { Label } from "@onecli/ui/components/label";
 import { useRenameOrg } from "@/hooks/use-org-general";
+import { ORG_NAME_LINE } from "./org-general-words";
 
 export interface OrgNameCardProps {
   orgId: string;
@@ -49,7 +50,7 @@ export const OrgNameCard = ({ orgId, name, canRename }: OrgNameCardProps) => {
           </h2>
           <p className="text-muted-foreground text-sm">
             {canRename
-              ? "What people see in the organization menu."
+              ? ORG_NAME_LINE
               : "Only the owner can rename the organization."}
           </p>
         </div>

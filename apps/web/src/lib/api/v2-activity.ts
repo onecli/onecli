@@ -23,6 +23,9 @@ export const ACTIVITY_RESULTS = [
 /** The page size the log asks for: the API's own default. */
 export const ACTIVITY_PAGE_SIZE = 50;
 
+/** The longest search the log takes: the API's own cap. */
+export const ACTIVITY_SEARCH_MAX = 100;
+
 export interface ActivityFilters {
   vault?: string | null;
   session?: string | null;
@@ -30,10 +33,12 @@ export interface ActivityFilters {
   /** ISO 8601, with its offset. */
   from?: string | null;
   to?: string | null;
+  /** Words to find in a request's host or path, or in its session's name. */
+  q?: string | null;
 }
 
 export const list = (
-  { vault, session, result, from, to }: ActivityFilters = {},
+  { vault, session, result, from, to, q }: ActivityFilters = {},
   cursor: string | null = null,
 ): Promise<V2Page<ActivityRow>> =>
   v2Page<ActivityRow>("/activity", {
@@ -42,6 +47,7 @@ export const list = (
     result: result || undefined,
     from: from || undefined,
     to: to || undefined,
+    q: q || undefined,
     cursor: cursor || undefined,
     limit: String(ACTIVITY_PAGE_SIZE),
   });

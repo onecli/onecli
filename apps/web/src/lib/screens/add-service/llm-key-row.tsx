@@ -3,11 +3,19 @@
 import { useEffect, useRef, useState } from "react";
 import { Plus } from "lucide-react";
 import { Button } from "@onecli/ui/components/button";
+import { keyValueOf, type KeyValueInput } from "@/lib/api/v2-sources";
+import { KeySourceField } from "@/lib/screens/sources/key-source-field";
+import { useKeySource } from "@/lib/screens/sources/use-key-source";
 import { valueProblem, type AddServiceProblem } from "./add-service-words";
 import { LlmInlineField } from "./llm-inline-field";
 import { LlmRow } from "./llm-row";
 
 export interface LlmKeyRowProps {
+  /** The vault the key goes into, to pick it from a secret manager
+   *  connected to it. Left out: the key can only be pasted. */
+  vaultId?: string;
+  /** The provider's API host, for a picker that finds by website. */
+  host: string;
   /** "Anthropic API key": the row's title and the input's placeholder. */
   label: string;
   /** Where to get one, in a new tab. */
@@ -20,8 +28,8 @@ export interface LlmKeyRowProps {
   problem?: AddServiceProblem | null;
   /** The row was opened or closed. */
   onOpenChange: (open: boolean) => void;
-  /** Called with the pasted key, trimmed and non-empty. */
-  onSubmit: (value: string) => void;
+  /** Called with the pasted key (trimmed, non-empty) or the picked source. */
+  onSubmit: (value: KeyValueInput) => void;
 }
 
 /**
@@ -32,6 +40,8 @@ export interface LlmKeyRowProps {
  * once: there is no name to give, the API names it.
  */
 export const LlmKeyRow = ({
+  vaultId,
+  host,
   label,
   keyUrl,
   pending,
@@ -43,11 +53,12 @@ export const LlmKeyRow = ({
   const [open, setOpen] = useState(false);
   const [value, setValue] = useState("");
   const [tried, setTried] = useState(false);
+  const [source, setSource] = useKeySource(vaultId);
   const addButton = useRef<HTMLButtonElement | null>(null);
   // Set when the line closes, so the keyboard lands on "Add key" again
   // instead of on the page.
   const refocus = useRef(false);
-  const invalid = tried ? valueProblem(value) : null;
+  const invalid = tried && !source ? valueProblem(value) : null;
   const problem: AddServiceProblem | null = invalid
     ? { message: invalid, requestId: null }
     : refused;
@@ -64,14 +75,15 @@ export const LlmKeyRow = ({
     if (!next) {
       refocus.current = true;
       setValue("");
+      setSource(null);
       setTried(false);
     }
   };
 
   const submit = () => {
     setTried(true);
-    if (pending || valueProblem(value) !== null) return;
-    onSubmit(value.trim());
+    if (pending || (!source && valueProblem(value) !== null)) return;
+    onSubmit(keyValueOf(value, source));
   };
 
   if (!open) {
@@ -110,6 +122,18 @@ export const LlmKeyRow = ({
       sending={sending}
       onSubmit={submit}
       onCancel={() => show(false)}
+      ready={source !== null || value.trim() !== ""}
+      wrapField={(field) => (
+        <KeySourceField
+          vaultId={vaultId}
+          host={host}
+          picked={source}
+          onPickedChange={setSource}
+          disabled={pending}
+        >
+          {field}
+        </KeySourceField>
+      )}
       problem={problem?.message ?? null}
       requestId={problem?.requestId}
       hint={

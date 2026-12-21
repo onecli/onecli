@@ -8,7 +8,12 @@ import {
   updateSecret,
   deleteSecret,
 } from "../services/secret-service";
-import { createSecretSchema, updateSecretSchema } from "../validations/secret";
+import {
+  createSecretSchema,
+  fromV1Secret,
+  updateSecretSchema,
+} from "../validations/secret";
+import { assertMaySetSource } from "../services/key-source-service";
 import { getResourceHooks } from "../providers";
 import {
   AUDIT_ACTIONS,
@@ -43,14 +48,21 @@ export const secretRoutes = () => {
       );
     }
 
+    const workspaceId = requireWorkspaceId(auth);
+    const input = fromV1Secret(parsed.data);
+    // A 1Password reference points the key at an item: as on `/v2`, for
+    // who manages the vault, from a 1Password it has connected.
+    if (input.source) {
+      await assertMaySetSource(auth, workspaceId, input.source.provider);
+    }
+
     await getResourceHooks().beforeCreateSecret(auth.organizationId);
 
-    const workspaceId = requireWorkspaceId(auth);
     const secret = await withAudit(
       () =>
         createSecret(
           { workspaceId },
-          parsed.data,
+          input,
           // Recorded on the permission a new LLM key gets when the vault
           // had none (a custom secret starts with no level).
           auth.userId,
@@ -88,9 +100,13 @@ export const secretRoutes = () => {
     }
 
     const workspaceId = requireWorkspaceId(auth);
+    const input = fromV1Secret(parsed.data);
+    if (input.source) {
+      await assertMaySetSource(auth, workspaceId, input.source.provider);
+    }
     await withAudit(
       () =>
-        updateSecret({ workspaceId }, secretId, parsed.data, {
+        updateSecret({ workspaceId }, secretId, input, {
           userId: auth.userId,
         }),
       () => ({
@@ -98,9 +114,7 @@ export const secretRoutes = () => {
         userId: auth.userId,
         userEmail: auth.userEmail,
         // A new value is a rotation.
-        action: isRotation(parsed.data)
-          ? AUDIT_ACTIONS.ROTATE
-          : AUDIT_ACTIONS.UPDATE,
+        action: isRotation(input) ? AUDIT_ACTIONS.ROTATE : AUDIT_ACTIONS.UPDATE,
         resource: AUDIT_RESOURCES.SECRET,
         source: AUDIT_SOURCE.API,
         // Ids only, never the value. The plain-http setting as a bare

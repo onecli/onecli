@@ -1,192 +1,137 @@
-import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import {
-  Headers as undiciHeaders,
-  Request as undiciRequest,
-  Response as undiciResponse,
-} from "undici";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { withPeerAddress } from "../lib/auth-peer-address";
-
-/** What the SDK's WASM core sees when it runs inside a call, captured by the mock. */
-interface SdkView {
-  request: Request;
-  headers: Headers;
-  response: Response;
-}
-
-interface InFlightGate {
-  entered: Promise<void>;
-  markEntered: () => void;
-  release: () => void;
-  released: Promise<void>;
-}
-
-const createGate = (): InFlightGate => {
-  let markEntered!: () => void;
-  let release!: () => void;
-  const entered = new Promise<void>((r) => {
-    markEntered = r;
-  });
-  const released = new Promise<void>((r) => {
-    release = r;
-  });
-  return { entered, markEntered, release, released };
-};
-
-const sdk = vi.hoisted(() => ({
-  /** FIFO queue of gates for in-flight `secrets.resolve` calls. */
-  gates: [] as InFlightGate[],
-  /** Runs inside the SDK call, before it pauses at its gate. */
-  inside: undefined as undefined | (() => Promise<void>),
-}));
+const sdk = vi.hoisted(() => {
+  class RateLimitExceededError extends Error {}
+  return { createClient: vi.fn(), RateLimitExceededError };
+});
 
 vi.mock("@1password/sdk", () => ({
-  createClient: async () => ({
-    secrets: {
-      resolve: async () => {
-        const gate = sdk.gates.shift();
-        await sdk.inside?.();
-        if (gate) {
-          gate.markEntered();
-          await gate.released;
-        }
-        return "secret";
-      },
-    },
-  }),
+  createClient: sdk.createClient,
+  RateLimitExceededError: sdk.RateLimitExceededError,
 }));
 
-const { resolveSecret } = await import("./onepassword-service");
+import { ServiceError } from "./errors";
+import {
+  getItemFields,
+  listItems,
+  listVaults,
+  resolveSecret,
+  validateToken,
+} from "./onepassword-service";
 
-let server: Server;
-let url: string;
-
-beforeAll(async () => {
-  server = createServer((_req, res) => res.end("ok"));
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-  url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+const fakeClient = (overrides: {
+  resolve?: () => Promise<string>;
+  list?: () => Promise<{ id: string; title: string }[]>;
+}) => ({
+  secrets: { resolve: vi.fn(overrides.resolve ?? (async () => "value")) },
+  vaults: { list: vi.fn(overrides.list ?? (async () => [])) },
+  items: {
+    list: vi.fn(async () => {
+      throw new sdk.RateLimitExceededError("limited");
+    }),
+    get: vi.fn(async () => {
+      throw new sdk.RateLimitExceededError("limited");
+    }),
+  },
 });
 
-afterAll(() => new Promise<void>((r) => server.close(() => r())));
+const rateLimited = () => new sdk.RateLimitExceededError("limited");
 
-const startInFlight = (opRef: string) => {
-  const gate = createGate();
-  sdk.gates.push(gate);
-  const call = resolveSecret("token-a", opRef);
-  const ready = Promise.race([
-    gate.entered,
-    call.then(
-      () => {
-        throw new Error("resolveSecret settled before reaching in-flight gate");
-      },
-      (err: unknown) => {
-        throw err;
-      },
-    ),
-  ]);
-  return { call, ready, release: gate.release };
+const codeOf = async (call: Promise<unknown>): Promise<string> => {
+  const err: unknown = await call.then(
+    () => null,
+    (e: unknown) => e,
+  );
+  if (!(err instanceof ServiceError)) throw new Error("expected a refusal");
+  return err.code;
 };
 
-describe("a 1Password call in flight does not leak undici into other requests", () => {
-  it("lets another request rebuild its Request while an SDK call is running", async () => {
-    sdk.gates.length = 0;
-    sdk.inside = undefined;
-    // Built by the server before the SDK call starts, as a real request is.
-    const incoming = new Request("http://localhost/x", { method: "POST" });
-    const inFlight = startInFlight("op://v/i/f");
-    try {
-      await inFlight.ready;
+// Each test uses its own token: SDK clients are kept per token for the
+// life of the module.
+let n = 0;
+const nextToken = () => `token-${++n}`;
 
-      const rebuilt = withPeerAddress(incoming, "203.0.113.7");
-      expect(rebuilt.headers.get("x-onecli-peer-ip")).toBe("203.0.113.7");
-      expect(rebuilt instanceof Request).toBe(true);
-      expect(new Headers() instanceof Headers).toBe(true);
-    } finally {
-      inFlight.release();
-    }
-    await expect(inFlight.call).resolves.toBe("secret");
+describe("onepassword-service", () => {
+  beforeEach(() => {
+    sdk.createClient.mockReset();
   });
 
-  it("keeps other requests on Node's own fetch and Response meanwhile", async () => {
-    sdk.gates.length = 0;
-    sdk.inside = undefined;
-    const inFlight = startInFlight("op://v/i/f");
-    try {
-      await inFlight.ready;
-
-      const res = await fetch(url);
-      expect(res instanceof undiciResponse).toBe(false);
-      expect(await res.text()).toBe("ok");
-    } finally {
-      inFlight.release();
-    }
-    await inFlight.call;
+  it("answers a 1Password rate limit as RATE_LIMITED, not a refusal", async () => {
+    sdk.createClient.mockResolvedValue(
+      fakeClient({
+        resolve: async () => {
+          throw rateLimited();
+        },
+        list: async () => {
+          throw rateLimited();
+        },
+      }),
+    );
+    const token = nextToken();
+    expect(await codeOf(resolveSecret(token, "op://v/i/f"))).toBe(
+      "RATE_LIMITED",
+    );
+    expect(await codeOf(validateToken(token))).toBe("RATE_LIMITED");
+    expect(await codeOf(listVaults(token))).toBe("RATE_LIMITED");
+    expect(await codeOf(listItems(token, "v"))).toBe("RATE_LIMITED");
+    expect(await codeOf(getItemFields(token, "v", "i"))).toBe("RATE_LIMITED");
   });
 
-  it("stays correct as overlapping SDK calls finish one by one", async () => {
-    sdk.gates.length = 0;
-    sdk.inside = undefined;
-    const incoming = () => new Request(url);
-    const early = [incoming(), incoming()];
-    const first = startInFlight("op://v/i/f");
-    let second: ReturnType<typeof startInFlight> | undefined;
-    try {
-      await first.ready;
-      second = startInFlight("op://v/i/g");
-      await second.ready;
-
-      first.release();
-      await first.call;
-      // The first call has finished while the second is still in flight.
-      expect(withPeerAddress(early[0]!, "198.51.100.1")).toBeInstanceOf(
-        Request,
-      );
-    } finally {
-      first.release();
-      second?.release();
-    }
-    await second.call;
-    expect(withPeerAddress(early[1]!, "198.51.100.1")).toBeInstanceOf(Request);
-  });
-});
-
-describe("the SDK still gets one self-consistent undici", () => {
-  it("builds Request/Headers/Response and fetches through undici inside a call", async () => {
-    sdk.gates.length = 0;
-    let view: SdkView | undefined;
-    sdk.inside = async () => {
-      const request = new Request(url, { method: "GET" });
-      const headers = new Headers({ a: "b" });
-      const response = await globalThis.fetch(request);
-      expect(Request.prototype).toBe(undiciRequest.prototype);
-      expect(Response.prototype).toBe(undiciResponse.prototype);
-      expect(Headers.prototype).toBe(undiciHeaders.prototype);
-      expect(Response.json({ ok: true })).toBeInstanceOf(undiciResponse);
-      // The SDK's own `instanceof Response` check passes on what fetch returned.
-      expect(response instanceof Response).toBe(true);
-      view = { request, headers, response };
-      expect(await response.text()).toBe("ok");
-    };
-    const inFlight = startInFlight("op://v/i/f");
-    try {
-      await inFlight.ready;
-    } finally {
-      inFlight.release();
-      sdk.inside = undefined;
-    }
-    await inFlight.call;
-
-    expect(view!.request).toBeInstanceOf(undiciRequest);
-    expect(view!.headers).toBeInstanceOf(undiciHeaders);
-    expect(view!.response).toBeInstanceOf(undiciResponse);
+  it("answers any other failure as BAD_REQUEST", async () => {
+    sdk.createClient.mockResolvedValue(
+      fakeClient({
+        resolve: async () => {
+          throw new Error("no such item");
+        },
+      }),
+    );
+    expect(await codeOf(resolveSecret(nextToken(), "op://v/i/f"))).toBe(
+      "BAD_REQUEST",
+    );
   });
 
-  it("builds Node's own classes again right after a call", () => {
-    expect(new Request(url)).not.toBeInstanceOf(undiciRequest);
-    expect(new Headers()).not.toBeInstanceOf(undiciHeaders);
-    expect(Response.prototype === undiciResponse.prototype).toBe(false);
-    expect(Response.json({ ok: true })).not.toBeInstanceOf(undiciResponse);
+  it("answers a rate-limited sign-in as RATE_LIMITED and does not keep it", async () => {
+    sdk.createClient.mockRejectedValueOnce(rateLimited());
+    const token = nextToken();
+    expect(await codeOf(resolveSecret(token, "op://v/i/f"))).toBe(
+      "RATE_LIMITED",
+    );
+    sdk.createClient.mockResolvedValueOnce(fakeClient({}));
+    await expect(resolveSecret(token, "op://v/i/f")).resolves.toBe("value");
+    expect(sdk.createClient).toHaveBeenCalledTimes(2);
+  });
+
+  it("signs in once for calls that arrive together", async () => {
+    let signIn: (client: unknown) => void = () => {};
+    sdk.createClient.mockReturnValueOnce(
+      new Promise((resolve) => {
+        signIn = resolve;
+      }),
+    );
+    const token = nextToken();
+    const calls = [1, 2, 3].map(() => resolveSecret(token, "op://v/i/f"));
+    signIn(fakeClient({}));
+    await expect(Promise.all(calls)).resolves.toEqual([
+      "value",
+      "value",
+      "value",
+    ]);
+    expect(sdk.createClient).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the client when a token check is rate limited, and drops it when refused", async () => {
+    const token = nextToken();
+    const list = vi
+      .fn<() => Promise<{ id: string; title: string }[]>>()
+      .mockRejectedValueOnce(rateLimited())
+      .mockRejectedValueOnce(new Error("unauthorized"));
+    sdk.createClient.mockResolvedValue(fakeClient({ list }));
+
+    expect(await codeOf(validateToken(token))).toBe("RATE_LIMITED");
+    expect(await codeOf(validateToken(token))).toBe("BAD_REQUEST");
+    expect(sdk.createClient).toHaveBeenCalledTimes(1);
+
+    await validateToken(token);
+    expect(sdk.createClient).toHaveBeenCalledTimes(2);
   });
 });

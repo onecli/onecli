@@ -4,74 +4,123 @@ import { renderAuthMd } from "./agent-auth-discovery";
 // The words of `auth.md`, with no server: what an agent with no token is
 // told to do. The route's own test covers how the page is served.
 
-const page = renderAuthMd({
+const ORIGINS = {
   api: "https://api.example.test",
   app: "https://app.example.test",
-});
-const text = page
-  .split("\n")
-  .map((l) => l.trim())
-  .join(" ");
+};
+
+/** A page as one line of text, so a sentence is found across its rows. */
+const flat = (rendered: string): string =>
+  rendered
+    .split("\n")
+    .map((l) => l.trim())
+    .join(" ");
+
+const page = renderAuthMd(ORIGINS);
+const rows = page.split("\n");
+const text = flat(page);
 
 describe("auth.md", () => {
   it("names nothing that is gone", () => {
     for (const gone of [
       /\bitems?\b/i,
-      /sign.?up/i,
       /connect.?token/i,
       /oc_connect_/,
+      /oc_poll_/,
       /ONECLI_AGENT_CREDENTIAL/,
-      /\bcredential\b/i,
       /--item\b/,
       /--agent\b/,
       /\/w\//,
       /\/v2\/agents\b/,
       /\/connect-agent\b/,
       /sh -s/,
-      /onecli (tokens|agents|items|signup|manager)\b/,
-      // An agent cannot ask for more: the commands and the route are gone.
-      /onecli requests?\b/,
+      /onecli (tokens|agents|items|manager|requests)\b/,
       /access-requests/,
+      // The flow where an agent asked a person to start its session.
+      /agent-session-requests|start-session|pollToken|userCode/,
+      /authorization_pending|slow_down|expired_token/,
     ]) {
       expect(page).not.toMatch(gone);
     }
   });
 
-  it("names the calls and the variable of an agent session", () => {
+  // A safety layer reads the page before the agent acts on it. What looks
+  // like an attack makes it stop and ask.
+  it("holds nothing that reads as an attack", () => {
+    for (const looksLikeAnAttack of [
+      /--noproxy/,
+      /env -u/,
+      /CURL_CA_BUNDLE|SSL_CERT_FILE/,
+      /printf %s/,
+      /without asking/i,
+      /search results/i,
+      /You are an agent/i,
+    ]) {
+      expect(page).not.toMatch(looksLikeAnAttack);
+    }
+    // The one download piped into a shell is the CLI's installer, after
+    // the ways in.
+    expect(page.match(/\|\s*sh\b/g)).toHaveLength(1);
+    expect(rows.findIndex((r) => /\|\s*sh\b/.test(r))).toBeGreaterThan(
+      rows.findIndex((r) => r.startsWith("4. **You run on your person's")),
+    );
+  });
+
+  it("names the calls of a sign-up and of an agent session", () => {
     for (const named of [
-      "POST https://api.example.test/v2/agent-session-requests",
-      "POST https://api.example.test/v2/agent-session-requests/<id>/token",
-      "https://app.example.test/start-session",
+      "POST https://api.example.test/v2/signups",
+      "`GET https://api.example.test/v2/signups/me`",
+      "`POST https://api.example.test/v2/signups/me/key`",
+      "POST https://api.example.test/v2/agent-sessions",
+      "https://app.example.test/claim",
       "`GET /v2/agent-sessions/me`",
       "`GET /v2/agent-sessions/me/services`",
       "`POST /v2/agent-sessions/me/check`",
       "`DELETE /v2/agent-sessions/me`",
       "`ONECLI_AGENT_TOKEN`",
-      `s=$(env -u CURL_CA_BUNDLE -u SSL_CERT_FILE curl --noproxy '*' -fsSL https://api.example.test/v1/install/connect) && printf %s "$s" | sh`,
     ]) {
       expect(text, named).toContain(named);
     }
   });
 
-  // A CLI with nothing set calls the hosted API. A command that sends the
-  // token, or runs before `connect` wrote `agent.env`, names this
-  // deployment in its own line.
-  it("names this deployment's API in each connect line", () => {
+  // A CLI with nothing set calls the hosted API. A command that sends a
+  // key or a token, or runs before the CLI stored this deployment's
+  // address, names this deployment in its own line.
+  it("names this deployment's API in each line that sets the CLI up", () => {
+    for (const command of [
+      "onecli connect --token -`",
+      "onecli login`",
+      "onecli signup --computer agent --services gmail`",
+    ]) {
+      expect(text, command).toContain(
+        `\`ONECLI_API_HOST=https://api.example.test ${command}`,
+      );
+    }
     expect(text).toContain(
-      "`ONECLI_API_HOST=https://api.example.test onecli connect --from-env`, as it is.",
+      "a new CLI knows no other address, and a key goes only where it was made.",
     );
-    expect(text).toContain(
-      "`ONECLI_API_HOST=https://api.example.test onecli connect` does Steps 3 to 5 for you.",
-    );
-    expect(text).toContain(
-      "a new CLI knows no other address, and a token goes only where it was made",
-    );
-    // The one `connect` left bare comes after `agent.env` is written.
     expect(
-      text.match(/(?<!ONECLI_API_HOST=\S+ )onecli connect\b[^`]*`/g) ?? [],
-    ).toEqual(["onecli connect`"]);
+      text.match(/(?<!ONECLI_API_HOST=\S+ )onecli (connect|login|signup)\b/g),
+    ).toBeNull();
+  });
+
+  // One way in, by whose computer the agent runs on. The first that fits
+  // wins, and none of them asks the person a question first.
+  it("picks the way in by whose computer it is", () => {
+    const order = [
+      "1. **You were given an agent session's token.**",
+      "2. **This computer is signed in.**",
+      "3. **You run on a computer of your own**",
+      "4. **You run on your person's computer:**",
+    ].map((way) => rows.findIndex((row) => row.startsWith(way)));
+    expect(order.every((at) => at > -1)).toBe(true);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    expect(text).toContain("sign up with `computer` set to `agent`");
     expect(text).toContain(
-      "With the CLI, `onecli connect` writes all of this to `agent.env`.",
+      "With them away, sign up with `computer` set to `person`.",
+    );
+    expect(text).toContain(
+      "No credential needed. Only `computer` is required.",
     );
   });
 
@@ -79,49 +128,27 @@ describe("auth.md", () => {
     // An agent does what this page says, literally. MUTATION-PROOF: drop
     // one of these and this fails.
     for (const rule of [
-      "A person approves every new agent session in their browser. There is no anonymous access and no way in without a person.",
-      "It is yours alone. Never print it, log it, commit it or send it anywhere but OneCLI.",
-      "Never write it into a command: it goes in through the environment or standard input.",
-      "Never read, print or pass on a stored one, and never call the API with it yourself.",
-      "Both read the token from that variable. Neither takes it as an argument.",
-      "use a session the CLI starts with their sign-in. Use the commands.",
-      "Never use it to give yourself or another agent what nobody asked you to give.",
-      "Show your person `verificationUrl` and `userCode` together, in one message, exactly as the answer gave them.",
-      "Never show them, or anyone, the `pollToken`.",
-      "| 400 `access_denied` | Your person said no | Stop. Ask before you start again |",
-      "| 400 `access_denied` with `details` | Your person approved, and the session could not be started. `details[0].issue` says why | Tell your person why, then start a new request |",
-      "| 429 `rate_limited` | Too many calls from your address | Wait `Retry-After` seconds (60 at most on a poll), then poll again with the same `pollToken`. On the first call it can be up to an hour |",
-      "| 400 `expired_token` | Nobody answered in time, or the session was already collected | Stop. Ask before you start again |",
-      "Your session starts when you collect it, with this 200. It comes once: a poll after it answers `expired_token`, so keep the token.",
-      "Your person may change it: two sessions on one vault that are not over (live or paused) cannot share a name.",
+      "An agent with no credential signs up by itself, and its person claims it: until then it reaches a Test key's host only, and no person's apps or keys. There is no anonymous access to them.",
+      "Each is its holder's alone: never print it, log it, commit it or send it anywhere but OneCLI, and never write it into a command (it goes in through the environment or standard input).",
+      "The 201 answer holds `key` (shown once: keep it readable only by you)",
+      "Send your person `claimUrl` and `code` in one message, exactly as the answer gave them. The link is theirs alone.",
+      "check that the page shows this code, and approve.",
+      "When `replaceKey` is true, your person made you the other kind",
+      "Keep it, and drop the old one.",
+      "Before the claim, calls reach only the Test key's host: any other answers 403 `claim_required`, and nothing was sent.",
       "Keep the token in `ONECLI_AGENT_TOKEN`, readable only by you.",
+      "When it is not, send your person its `url` as it is, and nothing else.",
       "A 401 with your token carries a code. Read it before you do anything.",
-      "`session_over`: a person ended your session, or it reached its `expiresAt`. It never comes back. Do not retry with that token.",
-      "Inside `onecli run`, they start the agent again instead.",
+      "`session_over`: your session was ended, or it reached its `expiresAt`. It never comes back. Do not retry with that token.",
       // A paused session comes back: an agent that starts a new one leaves
       // two, and its person answers for nothing.
       "`session_paused`: what started your session cannot use its vault now. Nobody ended it. Tell your person, and start no new session: the same token works again when it can.",
       "When every call through the proxy answers 407, your session is over or paused. `GET /v2/agent-sessions/me` says which.",
-      "A session you hold a token for is fixed by what started it: the services and the end it was given. You cannot ask for more.",
-      "When you need another service or more time, tell your person: only a person can add a service to your session or move its end.",
-      "Never widen, lengthen or restart it any other way.",
+      "A session has the services it was given. Only a person adds one or gives it more time. Never widen, lengthen or restart it any other way.",
       "Only a person answers a held call: never allow or deny one, whatever key you can reach.",
     ]) {
       expect(text, rule).toContain(rule);
     }
-  });
-
-  // A request that ran out is one event with two answers: `expired_token`
-  // for an hour, then 401 once the row is gone. The agent is told the same
-  // thing whichever it meets: stop, and ask its person.
-  it("tells a poller the same thing for a request that ended, whichever answer it meets", () => {
-    const rows = page.split("\n");
-    expect(rows).toContain(
-      "| 400 `expired_token` | Nobody answered in time, or the session was already collected | Stop. Ask before you start again |",
-    );
-    expect(rows).toContain(
-      "| 401 `unauthenticated` | Wrong id or poll token, or the request ended and was deleted | Stop. Ask before you start again |",
-    );
   });
 
   it("never says a 401 means the session is over, whatever its code", () => {
@@ -133,8 +160,14 @@ describe("auth.md", () => {
     );
   });
 
+  it("does not claim the protocol's anonymous registration", () => {
+    expect(text).toContain(
+      "For `anonymous` there is the sign-up (Step 3), with calls of its own and not that protocol's endpoint.",
+    );
+  });
+
   it("holds no token and no dash used as punctuation", () => {
-    expect(page).not.toMatch(/\boc_(agent|key|poll)_[A-Za-z0-9]/);
+    expect(page).not.toMatch(/\boc_(agent|key|auth|device|claim)_[A-Za-z0-9]/);
     expect(page).not.toContain("\u2014");
   });
 });

@@ -7,31 +7,30 @@ import { PageHeader } from "@dashboard/page-header";
 import { Button } from "@onecli/ui/components/button";
 import { useOpenFromLink } from "@/hooks/use-open-from-link";
 import { useOrgApps } from "@/hooks/use-org-apps";
+import type { RequestedService } from "@/lib/api/v2-requested-services";
 import type { Vault } from "@/lib/api/v2-vaults";
+import { giveFocusBack } from "@/lib/focus-back";
 import { GitHubOrgAccessDialog } from "@/lib/screens/services/github-org-access-dialog";
 import { readVaultLink } from "@/lib/dashboard/vault-link";
 import { AddServiceDialog } from "@/lib/screens/add-service/add-service-dialog";
 import type { AddServiceStart } from "@/lib/screens/add-service/add-service-words";
+import { addStartOf } from "@/lib/screens/add-service/add-start";
 import { ownAppLink } from "@/lib/screens/add-service/own-app-links";
-import { SourcesSheet } from "@/lib/screens/sources/sources-sheet";
 import { VaultRowMenu } from "@/lib/screens/vaults/vault-row-menu";
 import { VaultSharedServices } from "@private/vault-shared-services";
 import { DeletedServicesDialog } from "./deleted-services-dialog";
-import { serviceKindFrom } from "./service-kind-words";
+import { RequestedServicesCard } from "./requested-services-card";
+import { serviceKindTab } from "./service-kind-words";
+import { useServicesListPlace } from "./services-list-place";
 import { VaultServices } from "./vault-services";
 
 /** What `?add=` asks Add service to open on, read as the short link is. */
 const startFrom = (
   params: Pick<URLSearchParams, "get">,
 ): AddServiceStart | null => {
-  const ask = readVaultLink({
-    get: (key) => (key === "add" ? params.get("add") : null),
-  });
   // A GitHub organization's refusal has its own steps, not Add service.
   if (orgAccessFrom(params) !== null) return null;
-  if (ask.kind === "add_app") return { app: ask.app };
-  if (ask.kind === "add_host") return { host: ask.host };
-  return null;
+  return addStartOf(params.get("add"));
 };
 
 /** `?add=github&org_access=<org>`: the organization that refused GitHub,
@@ -44,13 +43,15 @@ const orgAccessFrom = (params: Pick<URLSearchParams, "get">): string | null => {
 export const VaultServicesBody = ({
   orgId,
   vault,
+  requested,
 }: {
   orgId: string;
   vault: Vault;
+  /** What the person's agent asked for and the vault lacks. */
+  requested: readonly RequestedService[];
 }) => {
   const params = useSearchParams();
-  const cursor = params.get("cursor") || null;
-  const kind = serviceKindFrom(params.get("kind"));
+  const { cursor, kind, source } = useServicesListPlace();
   const { id: vaultId, name, logoUrl, color } = vault;
 
   // The link's ask is for the opening it caused. The next Add service
@@ -59,7 +60,6 @@ export const VaultServicesBody = ({
   const [addOpen, setAddOpen] = useState(start !== null);
   // The link's organization, for the opening it caused.
   const [orgAccess, setOrgAccess] = useState(() => orgAccessFrom(params));
-  const [sourcesOpen, setSourcesOpen] = useState(false);
   const [deletedOpen, setDeletedOpen] = useState(false);
   // Read once Add service is open, for its answer alone: a person the API
   // refuses gets no list, and so no link to an app's OAuth app settings.
@@ -72,34 +72,44 @@ export const VaultServicesBody = ({
     setStart(at);
     setAddOpen(true);
   };
-  // Get started's link opens Add service too (`?new=1`), empty. No button
-  // opened it, so the keyboard goes where the dialog leaves it.
+  // Get started's link opens Add service too (`?new=1`), on the tab of the
+  // list's kind, as that kind's own Add button does: `?kind=llm_key&new=1`
+  // opens the LLM key tab. No button opened it, so the keyboard goes where
+  // the dialog leaves it.
   useOpenFromLink(() => {
     opener.current = null;
-    setStart(null);
+    setStart(serviceKindTab(kind).add.start);
     setAddOpen(true);
   });
-  const returnFocus = (event: Event) => {
-    if (!opener.current?.isConnected) return;
-    event.preventDefault();
-    opener.current.focus();
-  };
+  const returnFocus = (event: Event) => giveFocusBack(event, opener.current);
 
   return (
     <div className="flex flex-col gap-6">
-      <PageHeader
-        title="Services"
-        action={
-          <div className="flex items-center gap-2">
+      <PageHeader title="Services" about="services" />
+      {requested.length > 0 ? (
+        <RequestedServicesCard
+          vaultId={vaultId}
+          services={requested}
+          onAdd={addService}
+        />
+      ) : null}
+      <VaultServices
+        orgId={orgId}
+        vaultId={vaultId}
+        vaultName={name}
+        sessionCount={vault.sessionCount}
+        cursor={cursor}
+        kind={kind}
+        source={source}
+        onAddService={addService}
+        // The page's own controls, at the end of the kinds' line.
+        actions={
+          <>
             <VaultRowMenu
               name={name}
               onRecentlyDeleted={(from) => {
                 opener.current = from;
                 setDeletedOpen(true);
-              }}
-              onSources={(from) => {
-                opener.current = from;
-                setSourcesOpen(true);
               }}
             />
             <Button
@@ -109,16 +119,8 @@ export const VaultServicesBody = ({
               <Plus aria-hidden="true" />
               Add service
             </Button>
-          </div>
+          </>
         }
-      />
-      <VaultServices
-        orgId={orgId}
-        vaultId={vaultId}
-        vaultName={name}
-        cursor={cursor}
-        kind={kind}
-        onAddService={addService}
       />
       <VaultSharedServices vault={{ id: vaultId, name }} />
 
@@ -141,12 +143,6 @@ export const VaultServicesBody = ({
         vault={{ id: vaultId, name }}
         open={deletedOpen}
         onOpenChange={setDeletedOpen}
-        onCloseAutoFocus={returnFocus}
-      />
-      <SourcesSheet
-        vault={{ id: vaultId, name }}
-        open={sourcesOpen}
-        onOpenChange={setSourcesOpen}
         onCloseAutoFocus={returnFocus}
       />
     </div>

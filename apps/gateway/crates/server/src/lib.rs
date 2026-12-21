@@ -6,18 +6,18 @@
 //! request flow: accept → authenticate → resolve → MITM (the pipeline itself
 //! lives in `proxy`).
 //!
-//! Axum handles normal HTTP routes (/healthz, the vault and approvals APIs).
+//! Axum handles normal HTTP routes (/healthz, the approvals API, the internal routes).
 //! CONNECT requests are intercepted before reaching the router via a
 //! `tower::service_fn` wrapper, following the official Axum http-proxy
 //! example pattern.
 
 pub mod address_form;
 mod connection_api;
-mod external_source_api;
 pub mod forwarded;
 pub mod hop;
 mod internal;
 pub mod internal_port;
+mod internal_sources;
 mod port_setting;
 pub mod proxy_protocol;
 pub mod tls_ended;
@@ -176,7 +176,6 @@ impl GatewayServer {
         ca: CertificateAuthority,
         port: u16,
         policy_engine: Arc<PolicyEngine>,
-        external_source_service: Arc<external_source::ExternalSourceService>,
         stores: Stores,
         parse_pool: dbproxy::parse_pool::ParsePool,
     ) -> Self {
@@ -211,7 +210,6 @@ impl GatewayServer {
             ws_connector_no_verify: TlsConnector::from(build_ws_tls_config(true)),
             policy_engine,
             cache,
-            external_source_service,
             approval_store,
             flush_signal,
         };
@@ -398,31 +396,6 @@ impl GatewayServer {
                 axum::routing::post(connection_api::test_connection),
             )
             .route(
-                "/v1/vault/{provider}/pair",
-                axum::routing::post(external_source_api::external_source_pair),
-            )
-            .route(
-                "/v1/vault/{provider}/status",
-                axum::routing::get(external_source_api::external_source_status),
-            )
-            .route(
-                "/v1/vault/{provider}/pair",
-                axum::routing::delete(external_source_api::external_source_disconnect),
-            )
-            // 1Password value picker (browse vaults → items → fields)
-            .route(
-                "/v1/vault/onepassword/vaults",
-                axum::routing::get(external_source_api::external_source_op_vaults),
-            )
-            .route(
-                "/v1/vault/onepassword/vaults/{vaultId}/items",
-                axum::routing::get(external_source_api::external_source_op_items),
-            )
-            .route(
-                "/v1/vault/onepassword/items/{vaultId}/{itemId}/fields",
-                axum::routing::get(external_source_api::external_source_op_fields),
-            )
-            .route(
                 "/v1/cache/invalidate",
                 axum::routing::post(invalidate_cache),
             )
@@ -435,31 +408,6 @@ impl GatewayServer {
                 axum::routing::post(submit_approval_decision),
             )
             // /api legacy routes (backwards compatibility)
-            .route(
-                "/api/vault/{provider}/pair",
-                axum::routing::post(external_source_api::external_source_pair),
-            )
-            .route(
-                "/api/vault/{provider}/status",
-                axum::routing::get(external_source_api::external_source_status),
-            )
-            .route(
-                "/api/vault/{provider}/pair",
-                axum::routing::delete(external_source_api::external_source_disconnect),
-            )
-            // 1Password value picker (legacy /api alias)
-            .route(
-                "/api/vault/onepassword/vaults",
-                axum::routing::get(external_source_api::external_source_op_vaults),
-            )
-            .route(
-                "/api/vault/onepassword/vaults/{vaultId}/items",
-                axum::routing::get(external_source_api::external_source_op_items),
-            )
-            .route(
-                "/api/vault/onepassword/items/{vaultId}/{itemId}/fields",
-                axum::routing::get(external_source_api::external_source_op_fields),
-            )
             .route(
                 "/api/cache/invalidate",
                 axum::routing::post(invalidate_cache),
@@ -483,6 +431,15 @@ impl GatewayServer {
                 axum::routing::post(internal::invalidate_cache),
             )
             .route("/internal/check", axum::routing::post(internal::check))
+            .route(
+                "/internal/llm-rests",
+                axum::routing::get(internal::llm_rests),
+            )
+            .route(
+                "/internal/llm-rests/{key_id}",
+                axum::routing::delete(internal::wake_llm_key),
+            )
+            .merge(internal_sources::routes())
             .route(
                 "/internal/approvals/pending",
                 axum::routing::get(internal::pending_approvals),
@@ -687,10 +644,9 @@ pub(crate) async fn flush_scoped_cache(state: &GatewayState, org_id: &str, works
             workspace_id,
         ))
         .await;
-    state
-        .cache
-        .del_by_prefix(&proxy::connect::connect_cache_prefix(org_id, workspace_id))
-        .await;
+    // This version's entries and the ones an older gateway reads during a
+    // rolling deploy.
+    proxy::connect::drop_connect_cache(&*state.cache, org_id, workspace_id).await;
     // The opened rules this process holds for the workspace, then the signal
     // that drops them in every other process. Without a signal (one gateway)
     // the local drop is the whole flush.
@@ -1472,28 +1428,6 @@ async fn handle_connect(
         }
     };
 
-    // Vault fallback (a paired password manager), asked only when the
-    // session lists that source: resolved at CONNECT time and passed to mitm as a frozen
-    // fallback, but only when DB resolution found no injection for this host.
-    // Vault queries are expensive (network calls to Bitwarden), so they're not
-    // repeated per request. Each request still asks the fresh answer whether
-    // the frozen credential may be used (`mitm::SourceRules`). DB secrets (re-resolved per request from cache)
-    // take precedence when available. The open lane never injects, so it
-    // never asks.
-    let mut external_source_injection_rules = None;
-    if lane == inject::ProxyLane::Mitm
-        && resp.injection_rules.is_empty()
-        && resp.app_connections.is_empty()
-    {
-        if let Some(ref vault_id) = resp.workspace_id {
-            external_source_injection_rules =
-                source_rules(&state.external_source_service, vault_id, &resp, &hostname).await;
-            if external_source_injection_rules.is_some() {
-                info!(host = %hostname, workspace_id = %vault_id, "using vault credential");
-            }
-        }
-    }
-
     // On the MITM lane every session is terminated, even one with no
     // injection rules, so the gateway can intercept auth errors (401/403/
     // 400) and provide actionable guidance (no_service,
@@ -1505,6 +1439,7 @@ async fn handle_connect(
         organization_id,
         session_id,
         session_name,
+        unclaimed_until_ms,
         policy_rules_v2,
         reachable_apps,
         ..
@@ -1528,6 +1463,7 @@ async fn handle_connect(
         session_id,
         session_name,
         session_token,
+        unclaimed_until_ms,
     });
 
     // The open lane decides everything before the 200: a refusal has to be
@@ -1602,7 +1538,6 @@ async fn handle_connect(
                                 &ca,
                                 http_client,
                                 ws_connector,
-                                external_source_injection_rules,
                                 proxy_user_pin,
                                 cache,
                                 proxy_ctx,
@@ -1706,46 +1641,32 @@ async fn handle_http_proxy(
 }
 
 /// Which way a request came in: its credential and the refusal it gets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Door {
+#[derive(Debug, Clone, Copy)]
+enum Door<'a> {
     /// `Proxy-Authorization`, refused with a 407.
     Proxy,
     /// The address form's `Authorization: Bearer`, refused with a 401.
-    Address,
+    /// `base` is the start of the address the client called, up to the host
+    /// it names (`https://gateway.example.com/r/`).
+    Address { base: &'a str },
 }
 
-impl Door {
+impl Door<'_> {
     fn unauthenticated(self) -> Response<axum::body::Body> {
         match self {
             Self::Proxy => proxy::response::proxy_auth_required(),
-            Self::Address => proxy::response::bearer_required(),
+            Self::Address { .. } => proxy::response::bearer_required(),
         }
     }
-}
 
-/// The credential a password manager gives for `hostname`, as rules, for a
-/// request that nothing in the vault serves. The one place every way into
-/// the proxy asks a password manager: CONNECT, the plain proxy and the
-/// address form. `None` when none may fill in
-/// (`ConnectResponse::source_may_fill_in`), when the session lists none, or
-/// when none has a login for the host.
-///
-/// The vault is the caller's to give, not read from `answer`: a caller may
-/// have taken the ids out of the answer already (`serve_proxied` does).
-async fn source_rules(
-    service: &external_source::ExternalSourceService,
-    vault_id: &str,
-    answer: &connect::ConnectResponse,
-    hostname: &str,
-) -> Option<proxy::mitm::SourceRules> {
-    if !answer.source_may_fill_in() {
-        return None;
+    /// The start of the URL git used to reach `target` through this door,
+    /// which the pin git is told of is scoped to (`proxy::git_answer`).
+    fn git_remote(self, scheme: &str, target: &common::proxy_target::ProxyTarget) -> String {
+        match self {
+            Self::Proxy => proxy::git_answer::remote_url(scheme, &target.authority()),
+            Self::Address { base } => format!("{base}{}/", target.authority()),
+        }
     }
-    let (provider, credential) = service
-        .request_credential(vault_id, hostname, &answer.sources)
-        .await?;
-    let rules = inject::external_source_credential_to_rules(hostname, &credential);
-    (!rules.is_empty()).then_some(proxy::mitm::SourceRules { provider, rules })
 }
 
 /// A request with its upstream and its session token, served the way
@@ -1753,7 +1674,9 @@ async fn source_rules(
 /// the request log. `target` and `scheme` are the upstream the gateway
 /// dials. `credential`'s username can name a service for the request
 /// (`inject::ProxyCredential::service_id`); the address form has none.
-/// Shared by the HTTP proxy and the address form.
+/// Shared by the HTTP proxy and the address form. git shows only a text
+/// refusal, so the gateway's own answer to a clone, fetch or push is put in
+/// its words (`proxy::git_answer`).
 async fn serve_proxied(
     req: Request<Incoming>,
     target: common::proxy_target::ProxyTarget,
@@ -1761,7 +1684,35 @@ async fn serve_proxied(
     credential: inject::ProxyCredential,
     peer_addr: SocketAddr,
     state: GatewayState,
-    door: Door,
+    door: Door<'_>,
+) -> Result<Response<axum::body::Body>, anyhow::Error> {
+    // Only a git request's answer is put in git's words, so only a git
+    // request keeps its method, path and remote past the request.
+    let git = req.uri().path_and_query().and_then(|path| {
+        common::git::smart_http(req.method().as_str(), path.as_str())?;
+        Some((
+            req.method().clone(),
+            path.to_string(),
+            door.git_remote(scheme, &target),
+        ))
+    });
+    let resp =
+        serve_proxied_request(req, target, scheme, credential, peer_addr, state, door).await?;
+    let Some((method, path, remote)) = git else {
+        return Ok(resp);
+    };
+    Ok(proxy::git_answer::readable_axum(method.as_str(), &path, || remote, resp).await)
+}
+
+/// The body of [`serve_proxied`], before its answer is put in git's words.
+async fn serve_proxied_request(
+    req: Request<Incoming>,
+    target: common::proxy_target::ProxyTarget,
+    scheme: &'static str,
+    credential: inject::ProxyCredential,
+    peer_addr: SocketAddr,
+    state: GatewayState,
+    door: Door<'_>,
 ) -> Result<Response<axum::body::Body>, anyhow::Error> {
     let proxy_user_pin = credential.service_id().map(str::to_owned);
     let session_token = credential.token;
@@ -1769,17 +1720,25 @@ async fn serve_proxied(
     let hostname = target.host;
 
     let connection_id = connect::extract_service_id(req.headers());
+    let pins = connect::ServicePins {
+        header: connection_id.as_deref(),
+        proxy_user: proxy_user_pin.as_deref(),
+    };
     // Owned: `req` is moved into forwarding below, and the transport-failure
     // answer still needs the path and method (and the start, for its row).
     let req_path = req.uri().path_and_query().map(|pq| pq.to_string());
     let req_method = req.method().clone();
     let start = std::time::Instant::now();
 
-    let mut resolved = match connect::resolve(
+    // The key the request names is read, even one the cached answer left
+    // unread because no request had named it (same law as the MITM path).
+    let named: Vec<&str> = pins.named().into_iter().collect();
+    let mut resolved = match connect::resolve_naming(
         &session_token,
         &hostname,
         &state.policy_engine,
         &*state.cache,
+        &named,
     )
     .await
     {
@@ -1811,16 +1770,14 @@ async fn serve_proxied(
         session_id: resolved.session_id.take(),
         session_name: resolved.session_name.take(),
         session_token,
+        unclaimed_until_ms: resolved.unclaimed_until_ms,
     };
 
     // Custom secrets filling the same slot are disambiguated first (same law
     // as the MITM path, `mitm::resolve_rules`).
-    let connection_id = connect::ServicePins {
-        header: connection_id.as_deref(),
-        proxy_user: proxy_user_pin.as_deref(),
-    }
-    .choose(&resolved.injection_rules, &resolved.app_connections)
-    .map(str::to_owned);
+    let connection_id = pins
+        .choose(&resolved.injection_rules, &resolved.app_connections)
+        .map(str::to_owned);
     // A pin that names nothing here is refused before anything is chosen
     // (same law as the MITM path).
     if let Some(connections) = connect::unknown_pin_choices(
@@ -1832,20 +1789,42 @@ async fn serve_proxied(
         let cid = connection_id.as_deref().unwrap_or("");
         return Ok(proxy::response::service_not_found_axum(cid, &connections));
     }
-    let (connection_id, secret_choices) = match connect::select_secret_rules(
+    let rests = match proxy_ctx.organization_id.as_deref() {
+        Some(organization_id) => {
+            proxy::llm_chain::rests(
+                &*state.cache,
+                organization_id,
+                proxy_ctx.session_id.as_deref(),
+                &resolved.injection_rules,
+                std::time::SystemTime::now(),
+            )
+            .await
+        }
+        None => inject::llm_choice::Rests::new(),
+    };
+    let (connection_id, secret_choices, llm_fallbacks) = match connect::select_secret_rules(
         std::mem::take(&mut resolved.injection_rules),
         &resolved.app_connections,
         &hostname,
         req_path.as_deref(),
         connection_id.as_deref(),
+        &rests,
     ) {
         connect::SecretSelection::Rules {
             rules,
             app_pin,
             advertised,
+            unavailable,
+            llm_fallbacks,
         } => {
             resolved.injection_rules = rules;
-            (app_pin, advertised)
+            (resolved.credential_unavailable, resolved.credential_skipped) =
+                connect::unread_for_request(
+                    resolved.credential_unavailable.take(),
+                    resolved.credential_skipped,
+                    unavailable,
+                );
+            (app_pin, advertised, llm_fallbacks)
         }
         connect::SecretSelection::Ambiguous(connections) => {
             return Ok(proxy::response::multiple_services_axum(&connections));
@@ -1975,32 +1954,12 @@ async fn serve_proxied(
         resolved.injection_rules = inject::merge_injection_rules(app_rules, secret_rules);
     }
 
-    // Vault fallback (a paired password manager), asked only when the
-    // session lists that source. Skipped when a connection is awaiting its credential:
-    // it will inject once allowed, and a vault credential adopted here would
-    // land on the same host alongside it. Never for a host the vault holds a
-    // service for that this session may not use.
-    if resolved.injection_rules.is_empty() && pending_injections.is_empty() {
-        // The vault id from `proxy_ctx`: it was taken out of `resolved`.
-        if let Some(ref vault_id) = proxy_ctx.workspace_id {
-            if let Some(kept) = source_rules(
-                &state.external_source_service,
-                vault_id,
-                &resolved,
-                &hostname,
-            )
-            .await
-            {
-                resolved.injection_rules = kept.rules;
-                info!(host = %hostname, workspace_id = %vault_id, "http_proxy: using vault credential");
-            }
-        }
-    }
-
     // The address form sends nothing without a service for the host: the
     // agent named the host itself, so a request the gateway adds nothing
     // to would make it an open relay. Refused before anything is dialed.
-    if door == Door::Address && resolved.injection_rules.is_empty() && pending_injections.is_empty()
+    if matches!(door, Door::Address { .. })
+        && resolved.injection_rules.is_empty()
+        && pending_injections.is_empty()
     {
         let path = req_path.as_deref().unwrap_or("/");
         let log_path = path.split('?').next().unwrap_or(path);
@@ -2013,7 +1972,7 @@ async fn serve_proxied(
     }
 
     // No credential over plain http://. Here, after every source of a
-    // credential (secrets, app connections, pending mints, the vault) and
+    // credential (secrets, app connections, pending mints) and
     // before anything is dialed: a request that would carry one is refused
     // unless each was allowed over clear text. A skipped credential refuses
     // too, so the answer does not flip when its key comes back. A websocket
@@ -2056,7 +2015,9 @@ async fn serve_proxied(
 
     let rules = proxy::mitm::ResolvedRules {
         injection_rules: resolved.injection_rules,
+        llm_fallbacks,
         pending_injections,
+        source_values: resolved.source_values,
         policy_rules_v2: resolved.policy_rules_v2,
         reachable_apps: resolved.reachable_apps,
         not_in_session: resolved.not_in_session,
@@ -2253,7 +2214,7 @@ async fn handle_address_form(
         credential,
         peer_addr,
         state,
-        Door::Address,
+        Door::Address { base: &base },
     )
     .await?;
     address_form::rewrite_response_headers(resp.headers_mut(), &base, &upstream.authority);
@@ -2268,77 +2229,32 @@ pub use common::util::strip_port;
 // ── Tests ───────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod door_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use std::net::TcpListener;
 
-    /// What CONNECT, the plain proxy and the address form each ask before a
-    /// request that no service of the vault serves. The session lists a
-    /// password manager that HAS a login for the host. It fills in only
-    /// when the vault holds nothing for the host that the session may not
-    /// use: a key a person set to never is not replaced by the manager's.
-    #[tokio::test]
-    async fn a_password_manager_with_a_login_does_not_stand_in_for_a_withheld_service() {
-        let manager = crate::door_tests::HasALogin::new();
-        // Nothing is read from the pool here: it never connects.
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
-            .expect("a lazy pool");
-        let service = external_source::ExternalSourceService::new(vec![manager.clone()], pool);
-        let asked = || manager.asked();
-        // No vault id in the answer: the plain proxy and the address form
-        // have taken it out by the time they ask.
-        let listing = || connect::ConnectResponse {
-            sources: vec!["bitwarden".to_string()],
-            ..Default::default()
+    /// The URL git used, which its pin is scoped to: the upstream for the
+    /// proxy, the gateway's own address for the address form.
+    #[test]
+    fn git_remote_is_the_url_git_used_through_each_door() {
+        let target = |authority: &str, port| {
+            common::proxy_target::parse(&authority.parse().unwrap(), port).unwrap()
         };
-
-        // The control: nothing in the vault for the host, so it fills in.
-        let filled = source_rules(&service, "v1", &listing(), "api.example.com")
-            .await
-            .expect("the listed manager fills in");
-        assert_eq!(filled.provider, "bitwarden");
-        assert_eq!(filled.rules.len(), 1);
-        assert_eq!(asked(), 1);
-
-        // A key for the host set to never, one left off the session's
-        // list, one whose value could not be read: no credential, and the
-        // manager is not even asked.
-        let never = connect::ConnectResponse {
-            withheld: vec![connect::Withheld {
-                service_id: "sec-1".to_string(),
-                provider: None,
-                why: connect::Withholding::Never,
-            }],
-            ..listing()
+        assert_eq!(
+            Door::Proxy.git_remote("http", &target("github.com", 80)),
+            "http://github.com/"
+        );
+        assert_eq!(
+            Door::Proxy.git_remote("http", &target("git.local:8080", 80)),
+            "http://git.local:8080/"
+        );
+        let address = Door::Address {
+            base: "https://gateway.example.com/r/",
         };
-        let off_the_list = connect::ConnectResponse {
-            not_in_session: Some(connect::OutOfSession::Secret("sec-1".to_string())),
-            ..listing()
-        };
-        let unreadable = connect::ConnectResponse {
-            credential_unavailable: Some("sec-1".to_string()),
-            ..listing()
-        };
-        for answer in [never, off_the_list, unreadable] {
-            assert!(source_rules(&service, "v1", &answer, "api.example.com")
-                .await
-                .is_none());
-        }
-        assert_eq!(asked(), 1, "a manager that may not fill in is not asked");
-
-        // A session that does not list the manager gets nothing from it.
-        let lists_none = connect::ConnectResponse {
-            sources: vec![],
-            ..listing()
-        };
-        assert!(source_rules(&service, "v1", &lists_none, "api.example.com")
-            .await
-            .is_none());
-        assert_eq!(asked(), 1);
+        assert_eq!(
+            address.git_remote("https", &target("github.com", 443)),
+            "https://gateway.example.com/r/github.com/"
+        );
     }
 
     /// Named for what it actually checks. An earlier version looped over both
@@ -2485,7 +2401,7 @@ mod tests {
         assert!(open.refuse_on_plain(&agent, peer).is_none());
         assert!(Hop::Tls.refuse_on_plain(&agent, peer).is_none());
         // Every other family goes on to the usual check, which refuses
-        // the ones that are not an agent's with today's plain 407.
+        // the ones that are not an agent's with the usual 407.
         for token in [
             "tok_old",
             "tkn_older",

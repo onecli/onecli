@@ -11,11 +11,13 @@ import {
   vi,
 } from "vitest";
 import { inspect } from "node:util";
+import type { Prisma } from "@onecli/db";
 import {
   backendPid,
   deferred,
   proofDatabaseUrl,
   waitForBlockedBy,
+  waitForLockWaiters,
 } from "../../testing/pg-proof.js";
 
 /**
@@ -497,38 +499,22 @@ describe.skipIf(!PROOF_URL)(
     const VAULT_B = `${P}vb`;
 
     /**
-     * Moves key `id` out of VAULT into VAULT_B while `write` runs, at the
-     * worst moment: the move holds the key's row (as `moveService` writes it,
-     * the vault id only, never the version), `write` runs its checks
-     * against VAULT (the move is not committed yet) and parks on the key's
-     * row lock, then the move commits. Checked, not timed: the write must
-     * be seen waiting on a `FOR UPDATE` before the move lets go.
+     * Writes `change` to key `id` while `write` runs, at the worst moment:
+     * the change holds the key's row, `write` runs its checks against the
+     * key as it was (the change is not committed yet) and parks on the
+     * key's row lock, then the change commits. Checked, not timed: the
+     * write must be seen waiting on a `FOR UPDATE` before the change lets
+     * go.
      */
-    const moveDuring = async <T>(
-      id: string,
+    const changeDuring = async <T>(
+      change: (tx: Prisma.TransactionClient) => Promise<void>,
       write: () => Promise<T>,
     ): Promise<T> => {
-      const { deferred, waitForLockWaiters } =
-        await import("../../testing/pg-proof.js");
-      const { vaultAccessProfileCreate } =
-        await import("../../services/access-profile-service.js");
-      await db.workspace.create({
-        data: {
-          id: VAULT_B,
-          name: VAULT_B,
-          organizationId: ORG,
-          accessProfile: vaultAccessProfileCreate(ORG),
-        },
-      });
       const holding = deferred();
       const hold = deferred();
-      const mover = db.$transaction(
+      const changer = db.$transaction(
         async (tx) => {
-          const { count } = await tx.secret.updateMany({
-            where: { id, workspaceId: VAULT, scope: "workspace" },
-            data: { workspaceId: VAULT_B },
-          });
-          expect(count).toBe(1);
+          await change(tx);
           holding.release();
           await hold.promise;
         },
@@ -544,19 +530,47 @@ describe.skipIf(!PROOF_URL)(
       );
       try {
         // Under the test's own limit, so a write that never parks on the
-        // key's lock fails here, by name, and the move still lets go. Only
-        // a wait on a key's row lock counts: another lock wait anywhere in
-        // the database cannot satisfy it early.
+        // key's lock fails here, by name, and the change still lets go.
+        // Only a wait on a key's row lock counts: another lock wait
+        // anywhere in the database cannot satisfy it early.
         await waitForLockWaiters(db, {
           queryLike: "%FROM secrets%FOR UPDATE%",
           timeoutMs: 3_000,
         });
       } finally {
         hold.release();
-        await mover;
+        await changer;
         await settled;
       }
       return written;
+    };
+
+    /**
+     * Moves key `id` out of VAULT into VAULT_B while `write` runs (see
+     * `changeDuring`), as `moveService` writes it: the vault id only, never
+     * the version.
+     */
+    const moveDuring = async <T>(
+      id: string,
+      write: () => Promise<T>,
+    ): Promise<T> => {
+      const { vaultAccessProfileCreate } =
+        await import("../../services/access-profile-service.js");
+      await db.workspace.create({
+        data: {
+          id: VAULT_B,
+          name: VAULT_B,
+          organizationId: ORG,
+          accessProfile: vaultAccessProfileCreate(ORG),
+        },
+      });
+      return changeDuring(async (tx) => {
+        const { count } = await tx.secret.updateMany({
+          where: { id, workspaceId: VAULT, scope: "workspace" },
+          data: { workspaceId: VAULT_B },
+        });
+        expect(count).toBe(1);
+      }, write);
     };
 
     /** What a write must leave alone: the key's value and versions. */
@@ -659,6 +673,52 @@ describe.skipIf(!PROOF_URL)(
       });
     });
 
+    describe("an edit with no value never puts back a destination moved during it", () => {
+      const MOVED = "api.moved.example.com";
+      const moveHost = (id: string) => async (tx: Prisma.TransactionClient) => {
+        await tx.secret.update({
+          where: { id },
+          data: { hostPattern: MOVED },
+        });
+      };
+
+      it("repeating the old host answers 422, and the new host stays", async () => {
+        const id = await keyWithValues(0);
+        const { updateSecret } =
+          await import("../../services/secret-service.js");
+        const edit = await changeDuring(moveHost(id), () =>
+          updateSecret(
+            { workspaceId: VAULT },
+            id,
+            { name: "renamed", hostPattern: apiKey.hostPattern },
+            { userId: USER },
+          ).then(
+            () => null,
+            (e: unknown) => e,
+          ),
+        );
+        expect(edit).toMatchObject({ code: "UNPROCESSABLE" });
+        const row = await db.secret.findUniqueOrThrow({ where: { id } });
+        expect(row).toMatchObject({ name: "k", hostPattern: MOVED });
+      });
+
+      it("an edit that leaves the host out still lands (control)", async () => {
+        const id = await keyWithValues(0);
+        const { updateSecret } =
+          await import("../../services/secret-service.js");
+        await changeDuring(moveHost(id), () =>
+          updateSecret(
+            { workspaceId: VAULT },
+            id,
+            { name: "renamed" },
+            { userId: USER },
+          ),
+        );
+        const row = await db.secret.findUniqueOrThrow({ where: { id } });
+        expect(row).toMatchObject({ name: "renamed", hostPattern: MOVED });
+      });
+    });
+
     it("restores an earlier version as a new one, audited, with when it was set", async () => {
       const id = await keyWithValues(1);
       const res = await call("POST", `/services/${id}/versions/1/restore`);
@@ -718,14 +778,14 @@ describe.skipIf(!PROOF_URL)(
       expect(await refreshCellOf(id)).toBeNull();
     });
 
-    it("a new 1Password value drops the sign-in's refresh token", async () => {
+    it("a new value from a source drops the sign-in's refresh token", async () => {
       const id = await keyWithValues(0);
       await withRefreshCell(id);
       const { updateSecret } = await import("../../services/secret-service.js");
       await updateSecret(
         { workspaceId: VAULT },
         id,
-        { valueSource: "onepassword", opRef: "op://vault/item/field" },
+        { source: { provider: "onepassword", ref: "op://vault/item/field" } },
         { userId: USER },
       );
       expect(await refreshCellOf(id)).toBeNull();
@@ -792,8 +852,8 @@ describe.skipIf(!PROOF_URL)(
       expect(await refreshCellOf(id)).toBeNull();
     });
 
-    it("a 1Password version restores its reference, never a value", async () => {
-      const id = await keyWithValues(1);
+    /** Writes a version read from Bitwarden onto key `id`: its 3rd. */
+    const withSourceVersion = async (id: string) => {
       const { writeVersionInTx } =
         await import("../../services/service-version-service.js");
       await db.$transaction((tx) =>
@@ -802,8 +862,11 @@ describe.skipIf(!PROOF_URL)(
           { secretId: id, organizationId: ORG, fence: { workspaceId: VAULT } },
           null,
           {
-            valueSource: "onepassword",
-            opRef: "op://vault/item/field",
+            source: {
+              provider: "bitwarden",
+              ref: "bw://item-1/password",
+              label: ["Example", "password"],
+            },
             hostPattern: "api.example.com",
             pathPattern: null,
             injectionConfig: { headerName: "x-key", valueFormat: "{value}" },
@@ -811,21 +874,49 @@ describe.skipIf(!PROOF_URL)(
           USER,
         ),
       );
-      // Back to an inline value, then restore the reference.
-      await call("POST", `/services/${id}/versions/2/restore`);
+    };
+
+    it("a version read from a source restores its reference and names, never a value", async () => {
+      const id = await keyWithValues(1);
+      await withSourceVersion(id);
+      await db.vaultConnection.create({
+        data: { workspaceId: VAULT, provider: "bitwarden", status: "paired" },
+      });
+      try {
+        // Back to a pasted value, then restore the reference.
+        await call("POST", `/services/${id}/versions/2/restore`);
+        const res = await call("POST", `/services/${id}/versions/3/restore`);
+        expect(res.status).toBe(200);
+        const row = await db.secret.findUniqueOrThrow({ where: { id } });
+        expect(row).toMatchObject({
+          valueSource: "bitwarden",
+          sourceRef: "bw://item-1/password",
+          opRef: null,
+          encryptedValue: null,
+          metadata: { sourceLabel: ["Example", "password"] },
+        });
+        const newest = await db.serviceVersion.findFirstOrThrow({
+          where: { secretId: id },
+          orderBy: { version: "desc" },
+        });
+        expect(newest.encryptedValue).toBeNull();
+      } finally {
+        await db.vaultConnection.deleteMany({ where: { workspaceId: VAULT } });
+      }
+    });
+
+    it("a version read from a source the vault no longer has answers 409 and changes nothing", async () => {
+      const id = await keyWithValues(1);
+      await withSourceVersion(id);
+      const before = await db.secret.findUniqueOrThrow({ where: { id } });
       const res = await call("POST", `/services/${id}/versions/3/restore`);
-      expect(res.status).toBe(200);
+      expect(res.status).toBe(409);
+      expect(JSON.parse(res.text).error.details[0].issue).toBe(
+        "source_not_connected",
+      );
       const row = await db.secret.findUniqueOrThrow({ where: { id } });
-      expect(row).toMatchObject({
-        valueSource: "onepassword",
-        opRef: "op://vault/item/field",
-        encryptedValue: null,
-      });
-      const newest = await db.serviceVersion.findFirstOrThrow({
-        where: { secretId: id },
-        orderBy: { version: "desc" },
-      });
-      expect(newest.encryptedValue).toBeNull();
+      expect(row.currentVersion).toBe(before.currentVersion);
+      expect(row.valueSource).toBe(before.valueSource);
     });
 
     it("If-Match: a stale version answers 409 and changes nothing", async () => {
@@ -960,11 +1051,12 @@ describe.skipIf(!PROOF_URL)(
               vaultId: VAULT,
               fromVersion: 1,
               version: 2,
+              valueSource: "inline",
             },
           },
         ]);
         expect(JSON.stringify(audit)).not.toContain(PLANTED);
-        // withAudit flushed the vault at the gateway.
+        // The vault was flushed at the gateway after the commit.
         expect(flushes()).toContainEqual({ workspaceIds: [VAULT] });
         expect(JSON.stringify(vi.mocked(fetch).mock.calls)).not.toContain(
           PLANTED,
@@ -1164,6 +1256,205 @@ describe.skipIf(!PROOF_URL)(
         );
         expect((await put(UNKNOWN_SESSION_TOKEN)).status).toBe(401);
         expect(await openService(id)).toBe(PLANTED);
+      });
+    });
+
+    describe("a key's destination needs its value again", () => {
+      // updateSecret is the one path every edit of a key takes (`/v1` and
+      // `/v2`). A new host, path or injection with no value, or no source's
+      // reference, is refused, so whoever may edit a key cannot send a value
+      // they never held somewhere else.
+      const keyRow = (id: string) =>
+        db.secret.findUniqueOrThrow({
+          where: { id },
+          select: {
+            hostPattern: true,
+            pathPattern: true,
+            injectionConfig: true,
+            currentVersion: true,
+          },
+        });
+      const edit = async (id: string, input: Record<string, unknown>) => {
+        const { updateSecret } =
+          await import("../../services/secret-service.js");
+        return updateSecret({ workspaceId: VAULT }, id, input, {
+          userId: USER,
+        });
+      };
+      const NEEDS_VALUE = { name: "ServiceError", code: "UNPROCESSABLE" };
+
+      it.each([
+        ["a new host", { hostPattern: "evil.example.net" }],
+        ["a new path", { pathPattern: "/v1/*" }],
+        [
+          "a new injection",
+          {
+            injectionConfig: { headerName: "x-other", valueFormat: "{value}" },
+          },
+        ],
+      ])(
+        "%s with no value is refused and changes nothing",
+        async (_, input) => {
+          const id = await keyWithValues(0);
+          const before = await keyRow(id);
+          await expect(edit(id, input)).rejects.toMatchObject(NEEDS_VALUE);
+          expect(await keyRow(id)).toEqual(before);
+          expect(await openService(id)).toBe(PLANTED);
+        },
+      );
+
+      it("the same destination with no value is no change, and is let through", async () => {
+        const id = await keyWithValues(0);
+        await edit(id, {
+          hostPattern: apiKey.hostPattern,
+          pathPattern: null,
+          injectionConfig: apiKey.injectionConfig,
+        });
+        expect((await keyRow(id)).currentVersion).toBe(1);
+      });
+
+      it("a new destination with the value in the same request is a new version there", async () => {
+        const id = await keyWithValues(0);
+        await edit(id, {
+          value: `${PLANTED}-again`,
+          hostPattern: "other.example.com",
+          pathPattern: "/v1/*",
+          injectionConfig: { headerName: "x-other", valueFormat: "{value}" },
+        });
+        expect(await keyRow(id)).toMatchObject({
+          hostPattern: "other.example.com",
+          pathPattern: "/v1/*",
+          injectionConfig: { headerName: "x-other", valueFormat: "{value}" },
+          currentVersion: 2,
+        });
+      });
+
+      it("a new destination with a source's reference is let through", async () => {
+        const id = await keyWithValues(0);
+        await edit(id, {
+          source: { provider: "onepassword", ref: "op://vault/item/field" },
+          hostPattern: "other.example.com",
+        });
+        expect(await keyRow(id)).toMatchObject({
+          hostPattern: "other.example.com",
+          currentVersion: 2,
+        });
+      });
+    });
+
+    describe("a key write and its audit row commit together", () => {
+      // A real failed audit insert: a trigger refuses this organization's
+      // rows in the audit table, for the length of one test.
+      const TRIGGER = "v2writes_pub_refuse_audit";
+      const refuseAudits = async () => {
+        await db.$executeRawUnsafe(
+          `CREATE OR REPLACE FUNCTION ${TRIGGER}() RETURNS trigger AS $$
+           BEGIN
+             IF NEW.organization_id = '${ORG}' THEN
+               RAISE EXCEPTION 'audit refused by test';
+             END IF;
+             RETURN NEW;
+           END $$ LANGUAGE plpgsql`,
+        );
+        await db.$executeRawUnsafe(
+          `CREATE TRIGGER ${TRIGGER} BEFORE INSERT ON audit_logs
+           FOR EACH ROW EXECUTE FUNCTION ${TRIGGER}()`,
+        );
+      };
+      const allowAudits = async () => {
+        await db.$executeRawUnsafe(
+          `DROP TRIGGER IF EXISTS ${TRIGGER} ON audit_logs`,
+        );
+        await db.$executeRawUnsafe(`DROP FUNCTION IF EXISTS ${TRIGGER}()`);
+      };
+      const keysInVault = () =>
+        db.secret.count({ where: { workspaceId: VAULT } });
+      const versionOf = async (id: string) =>
+        (await db.secret.findUniqueOrThrow({ where: { id } })).currentVersion;
+
+      afterAll(allowAudits);
+
+      it("a create whose audit row fails is rolled back: no key, no rule, no flush", async () => {
+        const before = await keysInVault();
+        const rulesBefore = await db.policyRuleV2.count({
+          where: { workspaceId: VAULT },
+        });
+        await refuseAudits();
+        const flushes = watchFlushes();
+        try {
+          const made = await call("POST", `/vaults/${VAULT}/services`, {
+            ...apiKey,
+            name: "refused",
+          });
+          expect(made.status).toBe(500);
+          expect(made.text).not.toContain(PLANTED);
+        } finally {
+          await allowAudits();
+        }
+        expect(await keysInVault()).toBe(before);
+        expect(
+          await db.policyRuleV2.count({ where: { workspaceId: VAULT } }),
+        ).toBe(rulesBefore);
+        expect(flushes()).toEqual([]);
+        // The control: with audits allowed, the same create commits with
+        // its row.
+        const made = await call("POST", `/vaults/${VAULT}/services`, {
+          ...apiKey,
+          name: "refused",
+        });
+        expect(made.status).toBe(201);
+        const { id } = JSON.parse(made.text);
+        expect(
+          await db.auditLog.findMany({
+            where: { organizationId: ORG, action: "create" },
+            select: { metadata: true },
+          }),
+        ).toContainEqual({
+          metadata: {
+            serviceId: id,
+            vaultId: VAULT,
+            name: "refused",
+            valueSource: "inline",
+          },
+        });
+      });
+
+      it("a replace whose audit row fails is rolled back: the old value, no new version", async () => {
+        const id = await keyWithValues(0);
+        await refuseAudits();
+        const flushes = watchFlushes();
+        try {
+          const res = await replace(id, { value: `${PLANTED}-new` }, '"1"');
+          expect(res.status).toBe(500);
+        } finally {
+          await allowAudits();
+        }
+        expect(await versionOf(id)).toBe(1);
+        expect(await openService(id)).toBe(PLANTED);
+        expect(await db.serviceVersion.count({ where: { secretId: id } })).toBe(
+          1,
+        );
+        expect(flushes()).toEqual([]);
+      });
+
+      it("a version restore whose audit row fails is rolled back", async () => {
+        const id = await keyWithValues(1);
+        await refuseAudits();
+        const flushes = watchFlushes();
+        try {
+          const res = await call("POST", `/services/${id}/versions/1/restore`);
+          expect(res.status).toBe(500);
+        } finally {
+          await allowAudits();
+        }
+        expect(await versionOf(id)).toBe(2);
+        expect(await openService(id)).toBe(`${PLANTED}-v2`);
+        expect(
+          await db.auditLog.count({
+            where: { organizationId: ORG, action: "restore" },
+          }),
+        ).toBe(0);
+        expect(flushes()).toEqual([]);
       });
     });
 

@@ -34,7 +34,7 @@ export const ScreensWaitingList = ({ orgId }: ScreensWaitingListProps) => {
         {/* The open vault's requests, or every vault's before one is known. */}
         <Link
           href={activityHref(orgId, { vault: vaultId })}
-          className="text-brand-ink text-xs font-medium hover:underline"
+          className="text-brand-ink touch-reach text-xs font-medium hover:underline"
         >
           All activity
         </Link>
@@ -52,8 +52,11 @@ export const ScreensWaitingList = ({ orgId }: ScreensWaitingListProps) => {
               aria-hidden="true"
               className="flex flex-col gap-2 px-4 py-3"
             >
-              <div className="flex items-baseline justify-between gap-2">
-                <Skeleton className="h-4 w-28" />
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex flex-col gap-1">
+                  <Skeleton className="h-4 w-28" />
+                  <Skeleton className="h-3 w-16" />
+                </div>
                 <Skeleton className="h-3 w-12" />
               </div>
               <Skeleton className="h-4 w-40" />

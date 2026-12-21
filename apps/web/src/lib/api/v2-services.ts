@@ -14,6 +14,8 @@ import {
   v2Put,
   type V2Page,
 } from "./v2-client";
+import type { KeyValueInput } from "./v2-sources";
+import type { SourceProvider } from "@onecli/api/services/source-providers";
 
 /**
  * `/v2/vaults/{id}/services`, `/v2/services/{id}` and its permissions, for the
@@ -66,19 +68,31 @@ export type NewKey = Exclude<
 /** The page size the list asks for: the API's own default. */
 export const SERVICES_PAGE_SIZE = 50;
 
+/** What a list of a vault's services is narrowed to: one kind, or the
+ *  keys that read from one secret manager. */
+export interface ServiceListFilter {
+  kind?: Service["kind"] | null;
+  source?: SourceProvider | null;
+}
+
 const serviceUrl = (id: string) => `/services/${encodeURIComponent(id)}`;
 
-/** One page of a vault's services, newest first. `kind`: that kind alone.
- *  `limit`: the page size, for a read that needs only the first rows. */
+/** One page of a vault's services, newest first, narrowed to one kind or
+ *  to one secret manager's keys. `limit`: the page size, for a read that
+ *  needs only the first rows. */
 export const list = (
   vaultId: string,
-  cursor: string | null = null,
-  kind: Service["kind"] | null = null,
-  limit: number = SERVICES_PAGE_SIZE,
+  {
+    cursor = null,
+    kind = null,
+    source = null,
+    limit = SERVICES_PAGE_SIZE,
+  }: ServiceListFilter & { cursor?: string | null; limit?: number } = {},
 ): Promise<V2Page<Service>> =>
   v2Page<Service>(`/vaults/${encodeURIComponent(vaultId)}/services`, {
     cursor: cursor || undefined,
     kind: kind ?? undefined,
+    source: source ?? undefined,
     limit: String(limit),
   });
 
@@ -99,11 +113,6 @@ export const create = (
     idempotencyKey,
   });
 
-/** Moves a key to another vault the person can use. Its permissions start
- *  over with the default there. An app cannot be moved (422). */
-export const move = (id: string, vaultId: string): Promise<Service> =>
-  v2Patch<Service>(serviceUrl(id), { vaultId });
-
 /** Gives a service a new name: a key's name, an app's label. Nothing else
  *  about it changes. A name another service in the vault has answers 409. */
 export const renameService = (id: string, name: string): Promise<Service> =>
@@ -115,6 +124,10 @@ export const setPlainHttp = (
   id: string,
   allowPlainHttp: boolean,
 ): Promise<Service> => v2Patch<Service>(serviceUrl(id), { allowPlainHttp });
+
+/** Turns a service on or off for agent sessions. */
+export const setEnabled = (id: string, enabled: boolean): Promise<Service> =>
+  v2Patch<Service>(serviceUrl(id), { enabled });
 
 export const remove = (id: string): Promise<void> => v2Delete(serviceUrl(id));
 
@@ -142,20 +155,19 @@ export const permissions = (id: string): Promise<ServicePermissions> =>
   v2Get<ServicePermissions>(`${serviceUrl(id)}/permissions`);
 
 /**
- * Sets a key's value, as a new version. `version` is the one the person
- * read: a newer one answers 409 and nothing changes. The body holds the
- * value: it goes to the API once and the answer never brings it back.
+ * Sets a key's value, as a new version: a pasted value, or the source it
+ * reads it from. `version` is the one the person read: a newer one answers
+ * 409 and nothing changes. A pasted value goes to the API once and the
+ * answer never brings it back.
  */
 export const replaceValue = (
   id: string,
-  value: string,
+  value: KeyValueInput,
   version: number,
 ): Promise<ServiceDetails> =>
-  v2Put<ServiceDetails>(
-    `${serviceUrl(id)}/value`,
-    { value },
-    { headers: { "If-Match": `"${String(version)}"` } },
-  );
+  v2Put<ServiceDetails>(`${serviceUrl(id)}/value`, value, {
+    headers: { "If-Match": `"${String(version)}"` },
+  });
 
 export const putPermissions = (
   id: string,

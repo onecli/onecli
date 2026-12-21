@@ -11,7 +11,6 @@ import {
   EmptyHeader,
   EmptyTitle,
 } from "@onecli/ui/components/empty";
-import { Skeleton } from "@onecli/ui/components/skeleton";
 import { useOrgRules } from "@/hooks/use-v2-org-rules";
 import { useVaultNames } from "@/hooks/use-v2-activity";
 import type { OrgRule } from "@/lib/api/v2-org-rules";
@@ -19,8 +18,10 @@ import { isNotYours, requestIdOf } from "@/lib/screens/refusals";
 import { ScreenError } from "@/lib/screens/screen-error";
 import { ScreenNotFound } from "@/lib/screens/screen-not-found";
 import { ConfirmRuleChange, type RuleChange } from "./confirm-rule-change";
+import { OrgRulesListSkeleton } from "./org-rules-list-skeleton";
 import { OrgRulesTable } from "./org-rules-table";
 import { RuleDialog } from "./rule-dialog";
+import { RULES_LINE } from "./rule-words";
 
 /** Which dialog is open: none, a new rule, or one rule's edit. */
 type Editing = { rule: OrgRule | null; key: number } | null;
@@ -58,11 +59,9 @@ export const OrgRulesPage = () => {
   const body = () => {
     if (rules.isPending)
       return (
-        <div className="flex flex-col gap-2" aria-busy="true">
+        <div aria-busy="true">
           <span className="sr-only">Loading the rules</span>
-          {[0, 1, 2].map((n) => (
-            <Skeleton key={n} className="h-12 w-full" />
-          ))}
+          <OrgRulesListSkeleton />
         </div>
       );
     if (rules.isError)
@@ -106,8 +105,7 @@ export const OrgRulesPage = () => {
       <SettingsLine
         action={rules.isSuccess && rules.data.data.length > 0 ? newRule : null}
       >
-        Rules on top of every vault&apos;s permissions. The strictest one wins:
-        a rule can block or ask, never allow more.
+        {RULES_LINE}
       </SettingsLine>
       {body()}
       {editing ? (

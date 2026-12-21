@@ -8,25 +8,19 @@ export interface UsageNavProps {
   orgId: string;
   /** The page this nav sits on. */
   current: UsagePage;
-  /** The page's filters. The two both pages have go along: `vault` and
-   *  `session`. */
+  /** The page's filters. The one both pages have goes along: `vault`. */
   filters: URLSearchParams;
 }
 
-const KEPT = ["vault", "session"] as const;
-
 /**
  * Summary | Activity: two pages over the same requests, the counts and
- * the log. Links, not tabs, since each is its own address. The Vault and
- * Agent session filters go along.
+ * the log. Links, not tabs, since each is its own address. The Vault
+ * filter goes along; each page's time and the log's other filters are
+ * its own.
  */
 export const UsageNav = ({ orgId, current, filters }: UsageNavProps) => {
-  const query = new URLSearchParams();
-  for (const key of KEPT) {
-    const value = filters.get(key);
-    if (value) query.set(key, value);
-  }
-  const qs = query.toString();
+  const vault = filters.get("vault");
+  const qs = vault ? new URLSearchParams({ vault }).toString() : "";
   const hrefOf = (page: UsagePage) => {
     const path =
       page === "activity"

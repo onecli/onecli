@@ -39,7 +39,7 @@ export const AddServiceFooter = ({
         <RequestIdLine requestId={problem.requestId} />
       </p>
     ) : null}
-    <DialogFooter className="mt-auto pt-6 sm:justify-between">
+    <DialogFooter className="mt-auto pt-4 sm:justify-between">
       <HelpLink className="self-center" />
       <div className="flex flex-col-reverse gap-2 sm:flex-row">
         <Button

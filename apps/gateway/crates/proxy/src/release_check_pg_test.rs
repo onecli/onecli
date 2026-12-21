@@ -86,6 +86,7 @@ async fn released(
         session_id: Some(session.to_string()),
         session_name: None,
         session_token: String::new(),
+        unclaimed_until_ms: None,
     };
     let carried = [key.to_string()];
     let held = HeldRequest {
@@ -93,6 +94,7 @@ async fn released(
         policy_host: HOST,
         method: "POST",
         path: "/v1/things",
+        body: policy::ConditionBody::None,
         has_injections: true,
         is_llm_host: false,
         winning_connection_id: None,

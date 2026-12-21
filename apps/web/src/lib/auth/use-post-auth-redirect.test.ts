@@ -258,13 +258,13 @@ describe("usePostAuthRedirect: a brand-new account", () => {
 
 describe("usePostAuthRedirect: a page that sent the person to sign in", () => {
   it("returns to the parked page once, after the sync, and clears the slot", async () => {
-    localStorage.setItem("postAuthCallbackUrl", "/start-session");
+    localStorage.setItem("postAuthCallbackUrl", "/claim");
     apiFetch.mockResolvedValue(response(true, 200, { workspaceId: "ws-1" }));
 
     renderHook(() => usePostAuthRedirect());
 
     await waitFor(() => {
-      expect(replace).toHaveBeenCalledWith("/start-session");
+      expect(replace).toHaveBeenCalledWith("/claim");
     });
     expect(replace).toHaveBeenCalledTimes(1);
     // The plain sync, so a new person still gets their organization.
@@ -277,7 +277,7 @@ describe("usePostAuthRedirect: a page that sent the person to sign in", () => {
     ["a backslash host", "/\\evil.example"],
     ["another origin", "https://evil.example"],
     ["a script", "javascript:alert(1)"],
-    ["a page with a query", "/start-session?code=KTRM-DQWX"],
+    ["a page with a query", "/claim?code=KTRM-DQWX"],
     ["a page that is not a return page", "/o/o1/vaults"],
   ])("ignores %s and clears it", async (_what, parked) => {
     localStorage.setItem("postAuthCallbackUrl", parked);
