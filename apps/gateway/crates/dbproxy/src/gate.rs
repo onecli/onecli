@@ -400,6 +400,8 @@ impl Gate<'_> {
                         policy_host: &self.login.policy_host,
                         method,
                         path,
+                        // As at the first judgement, which reads no body.
+                        body: policy::ConditionBody::None,
                         // As at the first judgement: the connection's
                         // credential is what the session logs in with.
                         has_injections: true,

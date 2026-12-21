@@ -38,11 +38,12 @@ use super::types::{Action, NewRule, PolicyRequest, RateWindow, Scope};
 /// - a rule carries a `body contains` condition on a target that can match
 ///   this request's host (without the body a restrictive rule would decide on
 ///   nothing; with #999's fail-closed truncation it would over-block instead);
-/// - a rule's app/connection target names a `graphqlOps`-discriminated tool
-///   whose host surface covers this request (without the body the classifier
-///   fail-closes every request to "mutation", so an allow on the query tool
-///   would stop matching and break allowed queries - deny stays safe,
-///   usability does not).
+/// - a rule's app/connection target names a body-discriminated tool
+///   (`graphqlOps`, or `lfsOps` on a Git LFS batch request) whose host
+///   surface covers this request (without the body the classifiers
+///   fail-close every request to "mutation" or "upload", so an allow on the
+///   query or clone tool would stop matching and break allowed queries and
+///   downloads - deny stays safe, usability does not).
 ///
 /// HOST-NARROWED (#999): the pre-#999 form armed on ANY body-needing rule for
 /// EVERY request through the workspace, which dragged large-bodied
@@ -90,7 +91,7 @@ pub fn needs_body_buffer(v2: &PolicyV2Rules, policy_host: &str, path: &str) -> b
                             .map(String::as_str)
                     });
                     provider.is_some_and(|provider| {
-                        super::catalog::any_graphql_discriminated_for_host(
+                        super::catalog::any_body_discriminated_for_host(
                             provider,
                             &t.app_tools,
                             host,
@@ -444,7 +445,8 @@ pub enum PreviewDecision {
 /// - whether a rate limit is used up, so a rate-limited allow is
 ///   [`PreviewDecision::AllowWithinLimit`], never a refusal;
 /// - the request's body, so a rule whose conditions need one resolves by
-///   its own polarity, as in [`would_allow`].
+///   its own polarity, as in [`would_allow`]. A caller that holds the body
+///   passes it to [`preview_with_body`].
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn preview(
@@ -452,6 +454,40 @@ pub fn preview(
     host: &str,
     method: &str,
     path: &str,
+    has_injections: bool,
+    is_llm_host: bool,
+    winning_connection_id: Option<&str>,
+    injected_secret_ids: &[String],
+    v2: &PolicyV2Rules,
+) -> (PreviewDecision, Option<MatchedRule>) {
+    preview_with_body(
+        proxy_ctx,
+        host,
+        method,
+        path,
+        ConditionBody::None,
+        has_injections,
+        is_llm_host,
+        winning_connection_id,
+        injected_secret_ids,
+        v2,
+    )
+}
+
+/// [`preview`] of a request whose body the caller holds, as [`evaluate`]
+/// saw it. A rule that reads the body (its conditions, a GraphQL tool, a
+/// Git LFS tool) then decides as it did for the request itself. An
+/// approved request is decided again this way at its release, so an LFS
+/// download held by "Git clone" is still a download there, not the upload
+/// an unread body classifies as.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn preview_with_body(
+    proxy_ctx: &ProxyContext,
+    host: &str,
+    method: &str,
+    path: &str,
+    body: ConditionBody<'_>,
     has_injections: bool,
     is_llm_host: bool,
     winning_connection_id: Option<&str>,
@@ -478,7 +514,7 @@ pub fn preview(
             Scope::Organization => "organization".to_string(),
             Scope::Workspace => "workspace".to_string(),
         },
-        always_allow_tool: always_allow_tool_of(rule, &request, ConditionBody::None),
+        always_allow_tool: always_allow_tool_of(rule, &request, body),
     };
     let returns_secret = secret_read(host, path, has_injections).is_some();
     let held_for_secret = || {
@@ -489,7 +525,7 @@ pub fn preview(
             None,
         )
     };
-    match evaluate_outcome(&rules, &request, ConditionBody::None) {
+    match evaluate_outcome(&rules, &request, body) {
         Outcome::Rule(rule)
             if returns_secret && rule.action == Action::Allow && !rule.require_approval =>
         {
@@ -885,6 +921,7 @@ mod would_allow_tests {
             session_id: Some("s1".into()),
             session_name: None,
             session_token: "not-a-onecli-token".into(),
+            unclaimed_until_ms: None,
         }
     }
 
@@ -1001,6 +1038,7 @@ mod secret_read_floor_tests {
             session_id: Some("s1".into()),
             session_name: None,
             session_token: "not-a-onecli-token".into(),
+            unclaimed_until_ms: None,
         }
     }
 
@@ -1406,5 +1444,125 @@ mod secret_read_floor_tests {
             assert_eq!(seen, PreviewDecision::BlockedByDefault, "missing {part}");
             assert!(matched.is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod preview_with_body_tests {
+    use super::*;
+    use db::{PolicyIdentityRow, PolicyRuleV2Row, PolicyTargetRow};
+    use sqlx::types::Json;
+
+    const GIT: &str = "github.com";
+    const LFS_BATCH: &str = "/acme/app.git/info/lfs/objects/batch";
+    const DOWNLOAD: &[u8] = br#"{"operation":"download","objects":[{"oid":"a","size":1}]}"#;
+    const UPLOAD: &[u8] = br#"{"operation":"upload","objects":[{"oid":"a","size":1}]}"#;
+
+    fn ctx() -> ProxyContext {
+        ProxyContext {
+            workspace_id: Some("w1".into()),
+            organization_id: Some("o1".into()),
+            session_id: Some("s1".into()),
+            session_name: None,
+            session_token: "not-a-onecli-token".into(),
+            unclaimed_until_ms: None,
+        }
+    }
+
+    /// The vault's permission on one GitHub tool.
+    fn tool_rule(id: &str, tool: &str, action: &str, require_approval: bool) -> PolicyRuleV2Row {
+        PolicyRuleV2Row {
+            id: id.into(),
+            logical_id: format!("l{id}"),
+            name: tool.into(),
+            source: "permission".into(),
+            priority: 1,
+            is_default: false,
+            action: action.into(),
+            rate_limit: None,
+            rate_limit_window: None,
+            require_approval,
+            conditions: None,
+            identities: Json(vec![PolicyIdentityRow {
+                user_id: None,
+                group_id: None,
+                profile_id: Some("p1".into()),
+            }]),
+            targets: Json(vec![PolicyTargetRow {
+                kind: "app".into(),
+                app_provider: Some("github".into()),
+                app_tools: vec![tool.into()],
+                app_connection_scope: None,
+                app_connection_id: None,
+                secret_id: None,
+                secret_scope: None,
+                host_pattern: None,
+                path_pattern: None,
+                method: None,
+            }]),
+        }
+    }
+
+    /// Git clone asks, Git push is never.
+    fn clone_asks_push_never() -> PolicyV2Rules {
+        PolicyV2Rules {
+            workspace: vec![
+                tool_rule("clone", "git_clone", "allow", true),
+                tool_rule("push", "git_push", "block", false),
+            ],
+            profile_id: Some("p1".into()),
+            ..Default::default()
+        }
+    }
+
+    fn lfs_batch(body: ConditionBody<'_>) -> PreviewDecision {
+        preview_with_body(
+            &ctx(),
+            GIT,
+            "POST",
+            LFS_BATCH,
+            body,
+            true,
+            false,
+            None,
+            &[],
+            &clone_asks_push_never(),
+        )
+        .0
+    }
+
+    /// An LFS download is held by Git clone, and decided again on its body
+    /// it is still that: an approval of it lets it go at its release.
+    /// Decided on no body it reads as an upload, which Git push refuses:
+    /// that was the approved download refused at its release.
+    #[test]
+    fn an_lfs_download_decided_on_its_body_is_the_clone_it_was_held_as() {
+        assert!(matches!(
+            lfs_batch(ConditionBody::Full(DOWNLOAD)),
+            PreviewDecision::NeedsApproval { .. }
+        ));
+        assert!(matches!(
+            lfs_batch(ConditionBody::Full(UPLOAD)),
+            PreviewDecision::Blocked { .. }
+        ));
+        assert!(matches!(
+            lfs_batch(ConditionBody::None),
+            PreviewDecision::Blocked { .. }
+        ));
+        // A cut body is never read as a download.
+        assert!(matches!(
+            lfs_batch(ConditionBody::Truncated(DOWNLOAD)),
+            PreviewDecision::Blocked { .. }
+        ));
+    }
+
+    /// `preview` is `preview_with_body` with no body.
+    #[test]
+    fn a_preview_is_a_preview_with_no_body() {
+        let v2 = clone_asks_push_never();
+        assert_eq!(
+            preview(&ctx(), GIT, "POST", LFS_BATCH, true, false, None, &[], &v2).0,
+            lfs_batch(ConditionBody::None)
+        );
     }
 }

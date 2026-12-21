@@ -2,8 +2,10 @@
 
 import type { Named, Usage } from "@/lib/api/v2-usage";
 import {
-  sessionWords,
+  repeatedNames,
   resultWords,
+  sessionWords,
+  shortId,
 } from "@/lib/screens/activity/activity-words";
 import {
   activityHref,
@@ -22,7 +24,7 @@ import { UsageTiles, type UsageScope } from "./usage-tiles";
 export interface UsageBodyProps {
   orgId: string;
   usage: Usage;
-  /** The vault and session the counts are narrowed to (the page's filters). */
+  /** The vault the counts are narrowed to (the page's Vault filter). */
   scope: UsageScope;
   /** The counts are the last filter's, and new ones are loading. */
   stale: boolean;
@@ -62,9 +64,8 @@ const resultLabel = (result: Result): string =>
   result === "approval" ? "Asked first" : resultWords(result);
 
 /** The tiles, the chart a day and the three "By" cards. A count opens
- *  the log over what it counted: the same days, and the page's vault and
- *  session when they are picked. A session opens in its panel, over this
- *  page. */
+ *  the log over what it counted: the same days, and the page's vault when
+ *  one is picked. A session opens in its panel, over this page. */
 export const UsageBody = ({
   orgId,
   usage,
@@ -76,6 +77,18 @@ export const UsageBody = ({
   const span = usageSpan(usage.byDay);
   const log = (filters: ActivityLinkFilters) =>
     activityHref(orgId, { ...scope, ...span, ...filters });
+  // Two vaults, or two sessions, can share a name: those rows show the
+  // start of their ids.
+  const vaultRows = usage.byVault.map((row) => ({
+    ...row,
+    label: nameOf(vaults, row.vaultId),
+  }));
+  const repeatedVaults = repeatedNames(vaultRows.map(({ label }) => label));
+  const sessions = usage.bySession.map((row) => ({
+    ...row,
+    label: sessionWords(row),
+  }));
+  const repeated = repeatedNames(sessions.map(({ label }) => label));
   return (
     <div className="flex flex-col gap-4" aria-busy={stale}>
       <UsageTiles usage={usage} orgId={orgId} scope={scope} />
@@ -89,7 +102,7 @@ export const UsageBody = ({
           <UsageChart
             byDay={usage.byDay}
             // The log is every vault's: a day opens it over that day, kept
-            // to the page's vault and session when they are picked.
+            // to the page's vault when one is picked.
             dayHref={(date) =>
               activityHref(orgId, { ...scope, days: { first: date } })
             }
@@ -106,15 +119,12 @@ export const UsageBody = ({
             limit={LIST_ROWS}
             total={usage.total}
             empty="No vault has had a request."
-            rows={usage.byVault.map(({ vaultId, count }) => ({
+            rows={vaultRows.map(({ vaultId, label, count }) => ({
               key: vaultId,
-              label: nameOf(vaults, vaultId),
+              label,
+              detail: repeatedVaults.has(label) ? shortId(vaultId) : undefined,
               count,
-              // The count is narrowed to the page's session too: so is its log.
-              href: vaultActivityHref(orgId, vaultId, {
-                ...span,
-                session: scope.session,
-              }),
+              href: vaultActivityHref(orgId, vaultId, span),
             }))}
           />
           <CountList
@@ -141,10 +151,11 @@ export const UsageBody = ({
             limit={LIST_ROWS}
             total={usage.total}
             empty="No session has made a request."
-            rows={usage.bySession.map(({ sessionId, sessionName, count }) => ({
+            rows={sessions.map(({ sessionId, sessionName, label, count }) => ({
               key: sessionId,
               // The Activity log's words, and quieter, as there.
-              label: sessionWords({ sessionId, sessionName }),
+              label,
+              detail: repeated.has(label) ? shortId(sessionId) : undefined,
               quiet: sessionName === null,
               count,
               // A session opens in its panel, over this page. One that is

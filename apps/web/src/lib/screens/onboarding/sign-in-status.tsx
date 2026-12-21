@@ -3,7 +3,7 @@
 import { Check, Circle, LoaderCircle } from "lucide-react";
 
 export interface SignInStatusProps {
-  /** The agent's sign-in is there. Null until the first check answers, so
+  /** The CLI's sign-in is there. Null until the first check answers, so
    *  the page never asks to approve a sign-in that is already done. */
   signedIn: boolean | null;
   /** The page stopped asking (left alone for 10 minutes). */
@@ -12,7 +12,7 @@ export interface SignInStatusProps {
 }
 
 /**
- * The first-run page's one line: whether the agent has signed in, followed
+ * The first-run page's one line: whether the CLI has signed in, followed
  * until it has. What comes after (a service, an agent session) is the
  * vault's own Get started card.
  */
@@ -48,12 +48,16 @@ export const SignInStatus = ({
               ? "Signed in from your terminal"
               : timedOut
                 ? "Not signed in yet"
-                : "Waiting for your agent to sign in"}
+                : "Waiting for the CLI to sign in"}
           </p>
           {/* Asked for only once a check found none. */}
           {signedIn === false ? (
             <p className="text-muted-foreground mt-0.5 text-xs break-words">
-              Approve the link your agent shows you.
+              Approve the link{" "}
+              <code className="text-foreground font-mono" translate="no">
+                onecli login
+              </code>{" "}
+              shows.
             </p>
           ) : null}
         </div>

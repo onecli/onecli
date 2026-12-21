@@ -33,7 +33,17 @@ import {
   hostPatternSchema,
   injectionFormsSchema,
 } from "../../validations/secret";
-import type { ServiceView } from "../../services/service-service";
+import {
+  SOURCE_PROVIDER_IDS,
+  isSourceProvider,
+  sourceInputSchema,
+  type SourceInput,
+  type SourceProvider,
+} from "../../validations/source-ref";
+import type {
+  KeyValueInput,
+  ServiceView,
+} from "../../services/service-service";
 import {
   PERMISSION_LEVELS,
   TOOL_CLASSES,
@@ -56,6 +66,7 @@ import { VAULT_AUTH } from "./vaults";
  *
  * Never a value back: the create takes one (it is the key), and no answer
  * has a field for one. The service never loads one (`service-service.ts`).
+ * A key read from a secret manager answers where (`source`), never what.
  * `v2-zero-credentials.test.ts` walks the OpenAPI file and fails on a
  * field named like a value.
  */
@@ -73,6 +84,25 @@ export const permissionSummarySchema = z
     never: z.number().int().openapi({ description: "Tools refused." }),
   })
   .openapi("PermissionSummary");
+
+export const keySourceSchema = z
+  .object({
+    provider: z.string().openapi({
+      description: "The secret manager: onepassword or bitwarden.",
+    }),
+    ref: z.string().openapi({
+      description:
+        "The item's reference, for example op://Engineering/OpenAI/credential or bw://<item id>/password. Never the value.",
+    }),
+    label: z.array(z.string()).nullable().openapi({
+      description:
+        'The names it was picked by, for display, for example ["Engineering", "OpenAI", "credential"]. null: none kept.',
+    }),
+  })
+  .openapi("KeySource", {
+    description:
+      "Where a key reads its value: an item in a secret manager connected to its vault. The gateway reads the value when an agent's call needs it, and sends it to the key's own host only.",
+  });
 
 export const serviceSchema = z
   .object({
@@ -121,6 +151,10 @@ export const serviceSchema = z
       description:
         "ISO 8601. When a deleted service is destroyed for good, unless restored first. null: a live service.",
     }),
+    source: keySourceSchema.nullable().openapi({
+      description:
+        "Where the key reads its value. null: a value kept here, or an app.",
+    }),
   })
   .openapi("Service");
 
@@ -146,9 +180,9 @@ export const serviceVersionSchema = z
     }),
     current: z.boolean(),
     hosts: z.array(z.string()),
-    source: z.enum(["inline", "onepassword"]).openapi({
+    source: z.enum(["inline", ...SOURCE_PROVIDER_IDS]).openapi({
       description:
-        "inline: a value kept here. onepassword: a 1Password reference, read when used.",
+        "inline: a value kept here. Otherwise the secret manager whose item it read, when used.",
     }),
   })
   .openapi("ServiceVersion");
@@ -218,6 +252,11 @@ export const serviceToWire = (
         service.deletedAt.getTime() + RETENTION_DAYS * 24 * 60 * 60 * 1000,
       ).toISOString()
     : null,
+  source: service.source && {
+    provider: service.source.provider,
+    ref: service.source.ref,
+    label: service.source.label,
+  },
 });
 
 const detailsToWire = (
@@ -248,7 +287,7 @@ export const listServicesRoute = v2Route({
   authOptions: VAULT_AUTH,
   summary: "List a vault's services",
   description:
-    "The apps and keys in one vault, newest first. Never a value, and nothing derived from one. With kind, services of that kind alone. With deleted=true, the vault's deleted services instead (Recently deleted), the last deleted first. An identity reads the services of a vault it reaches, to choose them for a session, and not the deleted ones (403).",
+    "The apps and keys in one vault, newest first. Never a value, and nothing derived from one. With kind, services of that kind alone. With source, the keys that read their value from that secret manager. With deleted=true, the vault's deleted services instead (Recently deleted), the last deleted first. An identity reads the services of a vault it reaches, to choose them for a session, and not the deleted ones (403).",
   request: {
     params: idParams("The vault's id."),
     query: pageQuerySchema.extend({
@@ -259,6 +298,10 @@ export const listServicesRoute = v2Route({
       kind: z.enum(SERVICE_KINDS).optional().openapi({
         description:
           "Only services of this kind. Not taken together with deleted=true.",
+      }),
+      source: z.enum(SOURCE_PROVIDER_IDS).optional().openapi({
+        description:
+          "Only keys that read their value from this secret manager. Not taken together with deleted=true.",
       }),
     }),
   },
@@ -310,13 +353,67 @@ export const getPermissionsRoute = v2Route({
   },
 });
 
-const keyFields = {
-  name: z.string().trim().min(1).max(255),
-  value: z.string().min(1).max(10000).openapi({
-    description:
-      "The key itself. Stored encrypted. No answer ever carries it back.",
-  }),
+const keyName = z.string().trim().min(1).max(255);
+
+const keyValue = z.string().min(1).max(10000).openapi({
+  description:
+    "The key itself. Stored encrypted. No answer ever carries it back.",
+});
+
+/**
+ * `.meta()`, not `.openapi()`: the schema comes from
+ * `validations/source-ref`, which builds on plain `zod` (see
+ * `injectionField`).
+ */
+const keySource = sourceInputSchema.meta({
+  description: [
+    "Where the gateway reads the value instead of one kept here: an item in a secret manager connected to this vault. Needs vault manage.",
+    "",
+    "- `provider`: `onepassword` or `bitwarden`.",
+    "- `ref`: for onepassword `op://vault/item/field` or `op://vault/item/section/field`; for bitwarden `bw://<item id>/password` or `bw://<item id>/username`. `GET /v2/sources/{id}/entries` lists them.",
+    "- `label`: up to 4 names to show for it, for example the vault, item and field. Each is kept trimmed and cut to 200 characters (ending in …), and an empty one is left out.",
+  ].join("\n"),
+  example: {
+    provider: "onepassword",
+    ref: "op://Engineering/OpenAI/credential",
+    label: ["Engineering", "OpenAI", "credential"],
+  },
+});
+
+/**
+ * A key's value: pasted, or read from a source, exactly one. Both refusals
+ * are issue `value_or_source`. Fixed words: no issue ever quotes the value
+ * back.
+ */
+const valueOrSource = (
+  body: { value?: string; source?: unknown },
+  ctx: z.RefinementCtx,
+): void => {
+  if (body.value === undefined && body.source === undefined) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["value"],
+      params: { issue: "value_or_source" },
+      message: "Enter a value.",
+    });
+  } else if (body.value !== undefined && body.source !== undefined) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["source"],
+      params: { issue: "value_or_source" },
+      message: "Send a value or a source, not both.",
+    });
+  }
 };
+
+/** The body's value or source, of which the schema let exactly one through. */
+const keyValueOf = ({
+  value,
+  source,
+}: {
+  value?: string;
+  source?: SourceInput;
+}): KeyValueInput => (source ? { source } : { value: value ?? "" });
 
 /**
  * Where an API key goes in a call. Required: the API refuses a key with no
@@ -338,43 +435,71 @@ const injectionField = injectionFormsSchema.meta({
   example: { headerName: "Authorization", valueFormat: "Bearer {value}" },
 });
 
+const apiKeyFields = {
+  kind: z.literal("api_key"),
+  name: keyName,
+  hostPattern: hostPatternSchema.meta({
+    description:
+      "The host the gateway sends the key to, for example `api.example.com`, or a wildcard such as `*.example.com`. Never a URL, a path, or a wildcard over a public suffix such as `*.com`.",
+    example: "api.example.com",
+  }),
+  pathPattern: z.string().max(1000).optional().openapi({
+    description:
+      "Only calls whose path matches, for example `/v1/*` (that path and everything under it). Left out: every path on the host.",
+  }),
+  injectionConfig: injectionField,
+};
+
+const llmKeyFields = {
+  kind: z.literal("llm_key"),
+  name: keyName.optional().openapi({
+    description:
+      'Left out, the API names the key by its kind: "Anthropic API key" for an API key, "Claude account" or "ChatGPT account" for a subscription\'s credential, or "Anthropic API key 2" and so on when that name is taken. A name you send must be free.',
+  }),
+  provider: z.enum(["anthropic", "openai"]),
+};
+
+const appNotMadeHere = z
+  .object({ kind: z.literal("app") })
+  .passthrough()
+  .openapi({
+    description: "Not made here: answers 422. Connect an app in its flow.",
+  });
+
+/** A vault's key: its value, or an item of a source connected to the vault. */
+const valueOrSourceFields = {
+  value: keyValue.optional().openapi({
+    description:
+      "The key itself. Stored encrypted. No answer ever carries it back. Send this or source.",
+  }),
+  source: keySource.optional(),
+};
+
 export const createServiceBodySchema = z
   .discriminatedUnion("kind", [
     z
-      .object({
-        kind: z.literal("api_key"),
-        ...keyFields,
-        hostPattern: hostPatternSchema.meta({
-          description:
-            "The host the gateway sends the key to, for example `api.example.com`, or a wildcard such as `*.example.com`. Never a URL, a path, or a wildcard over a public suffix such as `*.com`.",
-          example: "api.example.com",
-        }),
-        pathPattern: z.string().max(1000).optional().openapi({
-          description:
-            "Only calls whose path matches, for example `/v1/*` (that path and everything under it). Left out: every path on the host.",
-        }),
-        injectionConfig: injectionField,
-      })
-      .strict(),
+      .object({ ...apiKeyFields, ...valueOrSourceFields })
+      .strict()
+      .superRefine(valueOrSource),
     z
-      .object({
-        kind: z.literal("llm_key"),
-        ...keyFields,
-        name: keyFields.name.optional().openapi({
-          description:
-            'Left out, the API names the key by its kind: "Anthropic API key" for an API key, "Claude account" or "ChatGPT account" for a subscription\'s credential, or "Anthropic API key 2" and so on when that name is taken. A name you send must be free.',
-        }),
-        provider: z.enum(["anthropic", "openai"]),
-      })
-      .strict(),
-    z
-      .object({ kind: z.literal("app") })
-      .passthrough()
-      .openapi({
-        description: "Not made here: answers 422. Connect an app in its flow.",
-      }),
+      .object({ ...llmKeyFields, ...valueOrSourceFields })
+      .strict()
+      .superRefine(valueOrSource),
+    appNotMadeHere,
   ])
   .openapi("ServiceCreate");
+
+/**
+ * A shared key holds its value: a source is connected to one vault, and a
+ * shared key is in none.
+ */
+export const createSharedKeyBodySchema = z
+  .discriminatedUnion("kind", [
+    z.object({ ...apiKeyFields, value: keyValue }).strict(),
+    z.object({ ...llmKeyFields, value: keyValue }).strict(),
+    appNotMadeHere,
+  ])
+  .openapi("SharedServiceCreate");
 
 export const updateServiceBodySchema = z
   .union([
@@ -415,7 +540,7 @@ export const createServiceRoute = v2Route({
   authOptions: VAULT_AUTH,
   summary: "Add a key to a vault",
   description:
-    "Adds an API key or an LLM key, allowed on the vault at once. An agent session uses it only when it lists it: one started later with it or with all the services, or one a person adds it to. A session that is running does not get it. The answer never carries the value.",
+    "Adds an API key or an LLM key, allowed on the vault at once. Its value is sent here, or read by the gateway from an item in a secret manager connected to the vault (source, for who manages the vault). An agent session uses it only when it lists it: one started later with it or with all the services, or one a person adds it to. A session that is running does not get it. The answer never carries the value.",
   request: {
     params: idParams("The vault's id."),
     body: {
@@ -425,9 +550,13 @@ export const createServiceRoute = v2Route({
   },
   responses: {
     201: serviceAnswer("The new service."),
-    403: errorJson("You cannot use this vault."),
+    403: errorJson(
+      "You cannot use this vault, or a source needs you to manage it.",
+    ),
     404: errorJson("No such vault in this organization."),
-    409: errorJson("The vault already holds a service with this name."),
+    409: errorJson(
+      "The vault already holds a service with this name, or the secret manager is not connected to it (issue source_not_connected).",
+    ),
     422: errorJson("Not valid, or an app (connect apps in their flow)."),
   },
 });
@@ -454,7 +583,7 @@ export const updateServiceRoute = v2Route({
   authOptions: VAULT_AUTH,
   summary: "Rename, move, turn off, or set plain http for a service",
   description:
-    "Renames a service, moves a key to another vault you can use, turns it on or off for agents, or turns plain http on or off for it. A move resets the key's permissions to the default on the new vault.",
+    "Renames a service, moves a key to another vault you can use, turns it on or off for agents, or turns plain http on or off for it. A move resets the key's permissions to the default on the new vault. A key read from a secret manager stays in its vault: its source is connected there.",
   request: {
     params: idParams("The service's id."),
     headers: ifMatchHeaders,
@@ -470,7 +599,9 @@ export const updateServiceRoute = v2Route({
     409: errorJson(
       "The name is taken, a policy rule names the key, or If-Match is stale.",
     ),
-    422: errorJson("Not valid, or an app (apps cannot be moved)."),
+    422: errorJson(
+      "Not valid, an app (apps cannot be moved), or a key read from a secret manager (issue source_key_not_movable).",
+    ),
   },
 });
 
@@ -504,13 +635,19 @@ export const replaceValueBodySchema = z
       .string({ error: "Enter a value." })
       .min(1, { error: "Enter a value." })
       .max(10000, { error: "The value is too long." })
+      .optional()
       .openapi({
         description:
-          "The key's new value. Stored encrypted. No answer ever carries it back.",
+          "The key's new value. Stored encrypted. No answer ever carries it back. Send this or source.",
       }),
+    source: keySource.optional(),
   })
   .strict()
-  .openapi("ReplaceServiceValue");
+  .superRefine(valueOrSource)
+  .openapi("ReplaceServiceValue", {
+    description:
+      "Exactly one of value (a value kept here) and source (an item the gateway reads from a secret manager connected to the vault).",
+  });
 
 const requiredIfMatchHeaders = z.object({
   "if-match": ifMatchVersion.openapi({
@@ -527,7 +664,7 @@ export const replaceValueRoute = v2Route({
   authOptions: VAULT_AUTH,
   summary: "Replace a key's value",
   description:
-    "Sets a new value on a key, as a new version. Agents use it on their next request. Never answers with the value. Audited as rotate.",
+    "Sets a new value on a key, as a new version: a value sent here, or an item in a secret manager connected to the vault (source, for who manages the vault). Agents use it on their next request. Never answers with the value. Audited as rotate.",
   request: {
     params: idParams("The service's id."),
     headers: requiredIfMatchHeaders,
@@ -541,12 +678,14 @@ export const replaceValueRoute = v2Route({
       description: "The service, at its new version. Never the value.",
       content: { "application/json": { schema: serviceDetailsSchema } },
     },
-    403: errorJson("You cannot use this service's vault."),
-    404: errorJson("No such key in this organization."),
-    409: errorJson("If-Match is stale: the key changed since you read it."),
-    422: errorJson(
-      "Not valid, an app, a key read from 1Password, or a value a URL path cannot carry.",
+    403: errorJson(
+      "You cannot use this service's vault, or a source needs you to manage it.",
     ),
+    404: errorJson("No such key in this organization."),
+    409: errorJson(
+      "If-Match is stale (the key changed since you read it), or the secret manager is not connected to the vault (issue source_not_connected).",
+    ),
+    422: errorJson("Not valid, an app, or a value a URL path cannot carry."),
     428: errorJson("No If-Match: send the version you read."),
   },
 });
@@ -558,7 +697,7 @@ export const restoreVersionRoute = v2Route({
   authOptions: VAULT_AUTH,
   summary: "Put an earlier version back",
   description:
-    "Makes version n the key's value again, as a new version. A 1Password version brings back its reference. Audited as restore.",
+    "Makes version n the key's value again, as a new version. A version read from a secret manager brings back its reference: for who manages the vault, while that source is connected to it. Audited as restore.",
   request: {
     params: z.object({
       id: z
@@ -578,7 +717,13 @@ export const restoreVersionRoute = v2Route({
       description: "The service, now at a new version.",
       content: { "application/json": { schema: restoredSchema } },
     },
+    403: errorJson(
+      "You cannot use this service's vault, or the version reads from a source and you do not manage the vault.",
+    ),
     404: errorJson("No such service or version in this organization."),
+    409: errorJson(
+      "The version's secret manager is not connected to the vault (issue source_not_connected).",
+    ),
     422: errorJson("An app, which has no versions."),
   },
 });
@@ -659,9 +804,9 @@ export const putPermissionsRoute = v2Route({
   },
 });
 
-/** Where a version's value is: kept here, or a 1Password reference. */
-const sourceOf = (valueSource: string): "inline" | "onepassword" =>
-  valueSource === "onepassword" ? "onepassword" : "inline";
+/** Where a version's value is: kept here, or a source's item. */
+const sourceOf = (valueSource: string): "inline" | SourceProvider =>
+  isSourceProvider(valueSource) ? valueSource : "inline";
 
 /** A key is audited as a secret, an app as its connection. */
 const auditResourceOf = (kind: ServiceView["kind"]) =>
@@ -678,11 +823,17 @@ export const registerServiceRoutes = (app: OpenAPIHono<ApiEnv>) => {
         "Apps are connected through the app flow, not made here.",
       );
     }
-    const service = await withAudit(
-      () => createKeyService(auth, id, body),
+    const { value, source, ...key } = body;
+    const valueSource = source?.provider ?? "inline";
+    // The key and its audit row commit together: no row, no key.
+    const service = await createKeyService(
+      auth,
+      id,
+      { ...key, ...keyValueOf({ value, source }) },
+      undefined,
       (made) => ({
         organizationId: auth.organizationId,
-        workspaceId: made.vaultId,
+        workspaceId: id,
         userId: auth.userId,
         userEmail: auth.userEmail,
         action: AUDIT_ACTIONS.CREATE,
@@ -690,8 +841,9 @@ export const registerServiceRoutes = (app: OpenAPIHono<ApiEnv>) => {
         source: AUDIT_SOURCE.API,
         metadata: {
           serviceId: made.id,
-          vaultId: made.vaultId,
+          vaultId: id,
           name: made.name,
+          valueSource,
         },
       }),
     );
@@ -901,11 +1053,15 @@ export const registerServiceRoutes = (app: OpenAPIHono<ApiEnv>) => {
         "Send If-Match with the version you read.",
       );
     }
-    const { value } = c.req.valid("json");
-    await withAudit(
-      () => replaceServiceValue(auth, id, value, ifMatch),
-      // Ids and version numbers only, never the value. withAudit flushes
-      // the vault at the gateway, so the next request uses the new value.
+    const given = keyValueOf(c.req.valid("json"));
+    await replaceServiceValue(
+      auth,
+      id,
+      given,
+      ifMatch,
+      // Ids, version numbers and where the value is read, never the value.
+      // Written with the new version, and the vault is flushed at the
+      // gateway after the commit, so the next request uses the new value.
       (r) => ({
         organizationId: auth.organizationId,
         workspaceId: r.vaultId,
@@ -919,6 +1075,7 @@ export const registerServiceRoutes = (app: OpenAPIHono<ApiEnv>) => {
           vaultId: r.vaultId,
           fromVersion: r.fromVersion,
           version: r.version,
+          valueSource: given.source?.provider ?? "inline",
         },
       }),
     );
@@ -928,20 +1085,23 @@ export const registerServiceRoutes = (app: OpenAPIHono<ApiEnv>) => {
   app.openapi(restoreVersionRoute, async (c) => {
     const auth = c.get("auth");
     const { id, version } = c.req.valid("param");
-    const done = await withAudit(
-      () => restoreServiceVersion(auth, id, version),
-      // Ids and version numbers only, never a value.
+    const done = await restoreServiceVersion(
+      auth,
+      id,
+      version,
+      // Ids and version numbers only, never a value. Written with the
+      // restored version, in its transaction.
       (r) => ({
         organizationId: auth.organizationId,
-        workspaceId: r.service.vaultId,
+        workspaceId: r.vaultId,
         userId: auth.userId,
         userEmail: auth.userEmail,
         action: AUDIT_ACTIONS.RESTORE,
         resource: AUDIT_RESOURCES.SECRET,
         source: AUDIT_SOURCE.API,
         metadata: {
-          serviceId: r.service.id,
-          vaultId: r.service.vaultId,
+          serviceId: id,
+          vaultId: r.vaultId,
           fromVersion: r.fromVersion,
           version: r.version,
         },
@@ -964,24 +1124,29 @@ export const registerServiceRoutes = (app: OpenAPIHono<ApiEnv>) => {
     const query = c.req.valid("query");
     const deleted = query.deleted === "true";
     const kind = query.kind ?? null;
-    if (deleted && kind)
+    const source = query.source ?? null;
+    if (deleted && (kind || source))
       throw new ServiceError(
         "BAD_REQUEST",
-        "kind cannot be used with deleted=true.",
+        "kind and source cannot be used with deleted=true.",
       );
     // A cursor names its list: a page of live services never continues the
-    // deleted list, or the other way round, and a page of one kind never
+    // deleted list, or the other way round, and a page of one filter never
     // continues another's.
     const scope = {
       list: deleted ? "vault_deleted_services" : "vault_services",
       organizationId: auth.organizationId,
-      filters: { vault: id, ...(kind ? { kind } : {}) },
+      filters: {
+        vault: id,
+        ...(kind ? { kind } : {}),
+        ...(source ? { source } : {}),
+      },
     };
     const after = query.cursor ? decodeCursor(query.cursor, scope) : null;
     const read = { after, take: query.limit + 1 };
     let rows;
     if (!deleted) {
-      rows = await listVaultServices(auth, id, read, kind);
+      rows = await listVaultServices(auth, id, read, { kind, source });
     } else if (isCallingIdentity(auth)) {
       throw new ServiceError(
         "FORBIDDEN",

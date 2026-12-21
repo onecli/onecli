@@ -1,5 +1,6 @@
 "use client";
 
+import type { KeyValueInput } from "@/lib/api/v2-sources";
 import { AppIcon } from "./app-icon";
 import type { AddServiceProblem, LLM_PROVIDERS } from "./add-service-words";
 import type { LlmSignIn } from "./llm-key-form";
@@ -15,7 +16,9 @@ export interface LlmProviderSectionProps {
   /** Why the API refused this block's last key, drawn under its line. */
   problem: AddServiceProblem | null;
   onOpenChange: (open: boolean) => void;
-  onSubmitKey: (value: string) => void;
+  onSubmitKey: (value: KeyValueInput) => void;
+  /** The vault the key goes into, to pick it from a secret manager. */
+  vaultId?: string;
   /** Left out, the provider offers its API key only. */
   signIn?: LlmSignIn;
 }
@@ -32,6 +35,7 @@ export const LlmProviderSection = ({
   problem,
   onOpenChange,
   onSubmitKey,
+  vaultId,
   signIn,
 }: LlmProviderSectionProps) => (
   <section
@@ -59,6 +63,8 @@ export const LlmProviderSection = ({
       />
     ) : null}
     <LlmKeyRow
+      vaultId={vaultId}
+      host={provider.host}
       label={provider.keyLabel}
       keyUrl={provider.keyUrl}
       pending={pending}

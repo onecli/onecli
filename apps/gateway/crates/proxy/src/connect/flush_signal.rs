@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use cache::flush::{FlushHandler, FlushMessage, Refused};
+use cache::flush::{FlushHandler, Refused, Signal};
 use tracing::{info, warn};
 
 use super::sealed::{plain_cache, PlainCache};
@@ -25,11 +25,11 @@ impl PlainCacheFlush {
 
 impl FlushHandler for PlainCacheFlush {
     fn on_message(&self, payload: &str) {
-        match FlushMessage::decode(payload) {
+        match Signal::decode(payload) {
             // The publishing process receives its own message too. It has
             // already dropped the workspace, and dropping it again is
             // harmless, so its own messages are not filtered out.
-            Ok(message) => {
+            Ok(Signal::Workspace(message)) => {
                 self.plain.drop_workspace(&message.workspace);
                 // What the process that took the flush did for itself: a
                 // session that ran out and was given more time works at
@@ -40,10 +40,13 @@ impl FlushHandler for PlainCacheFlush {
                 // Ids only: the message carries nothing else.
                 info!(workspace_id = %message.workspace, "flush signal: workspace dropped");
             }
+            // The sources' own handler drops it (`external_source`).
+            Ok(Signal::SourceValue(_)) => {}
             // A fixed line per reason: never the body.
             Err(Refused::Shape) => warn!("flush signal refused: not the message's shape"),
             Err(Refused::Version) => warn!("flush signal refused: unknown version"),
             Err(Refused::NoWorkspace) => warn!("flush signal refused: no workspace"),
+            Err(Refused::NoSourceValue) => warn!("flush signal refused: no source value"),
         }
     }
 
@@ -82,6 +85,7 @@ mod tests {
                 value: value.into(),
             }],
             secret: None,
+            llm: None,
             service: None,
             allow_plain_http: false,
         }]

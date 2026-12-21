@@ -38,8 +38,8 @@ export const SETUP_STEP_WORDS: Record<
   { title: string; help: string }
 > = {
   agent: {
-    title: "Connect your agent",
-    help: "Give it a prompt, then approve its sign-in.",
+    title: "Sign in the CLI",
+    help: "Install it, then run onecli login.",
   },
   service: {
     title: "Add a service",
@@ -53,7 +53,7 @@ export const SETUP_STEP_WORDS: Record<
 
 /**
  * Where a step's link goes. A step to do opens where it is done (the
- * first-run prompt, or a list page with its "new" dialog open). A step
+ * first-run page, or a list page with its "new" dialog open). A step
  * that is done opens where what it made is listed.
  */
 export const setupStepHref = (

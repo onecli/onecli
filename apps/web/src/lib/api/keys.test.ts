@@ -11,3 +11,12 @@ describe("queryKeys.me()", () => {
     expect(queryKeysFor({}).me()).toEqual(["me"]);
   });
 });
+
+describe("queryKeys.signupClaim()", () => {
+  it("names no organization, and takes nothing of the link", () => {
+    // The claim page reads one link, before any sign-in. Its token is a
+    // secret: the key has no place for it.
+    expect(queryKeysFor({}).signupClaim()).toEqual(["signup-claim"]);
+    expect(queryKeysFor({}).signupClaim).toHaveLength(0);
+  });
+});

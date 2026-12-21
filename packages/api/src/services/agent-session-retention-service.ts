@@ -14,8 +14,7 @@ import {
  * The daily clean-up of agent sessions.
  *
  * - An agent session that ended or ran out more than SESSION_RETENTION_DAYS ago is
- *   deleted. What hangs on it goes with it: its access rows cascade, and a
- *   demo sandbox that named it is set to null. Its request log and credit
+ *   deleted. Its access rows cascade with it. Its request log and credit
  *   rows stay: they hold the session's id without a foreign key, as
  *   records.
  * - A session that is not over and has no starter (the account that

@@ -210,7 +210,7 @@ pub fn extract_assume_role_params(
     let external_id = headers
         .get("x-onecli-aws-external-id")
         .context(
-            "missing x-onecli-aws-external-id header — refusing to assume the role without \
+            "missing x-onecli-aws-external-id header: refusing to assume the role without \
              the external ID that defends against the confused-deputy problem",
         )?
         .to_str()
@@ -222,7 +222,7 @@ pub fn extract_assume_role_params(
     // rejected call or — worse, if that ever changed — an unprotected one.
     if external_id.trim().is_empty() {
         anyhow::bail!(
-            "empty x-onecli-aws-external-id header — refusing to assume the role without \
+            "empty x-onecli-aws-external-id header: refusing to assume the role without \
              the external ID that defends against the confused-deputy problem"
         );
     }

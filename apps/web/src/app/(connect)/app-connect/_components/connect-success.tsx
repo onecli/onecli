@@ -1,9 +1,13 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Button } from "@onecli/ui/components/button";
 import type { MissingPermission } from "@onecli/api/apps/missing-permissions";
 import { MissingPermissionsNotice } from "@/lib/components/missing-permissions-notice";
+import { ConnectDone } from "@/lib/connect/connect-done";
+import { useQueryKeys } from "@/hooks/use-query-keys";
+import { useLinkedVault } from "@/hooks/use-vault-link";
 
 interface ConnectSuccessProps {
   appName: string;
@@ -20,9 +24,12 @@ interface ConnectSuccessProps {
   missingPermissions?: MissingPermission[];
   /** Re-run the consent screen for the same connection. */
   onRetry?: () => void;
-  /** Where a tab that cannot close itself goes once the countdown ends: the
-   * vault the account was connected in. An in-app path only. */
-  returnTo?: string;
+  /** The vault the account was connected in. A tab no window opened (an
+   * agent's link) ends on what was connected there, and stays. */
+  vaultId?: string;
+  /** The vault's organization, when the connect knows it: the done
+   *  screen's link then opens the vault at once. */
+  orgId?: string;
 }
 
 export const ConnectSuccess = ({
@@ -31,15 +38,20 @@ export const ConnectSuccess = ({
   connectedId,
   missingPermissions = [],
   onRetry,
-  returnTo,
+  vaultId,
+  orgId,
 }: ConnectSuccessProps) => {
+  const queryClient = useQueryClient();
+  const queryKeys = useQueryKeys();
   const partial = missingPermissions.length > 0;
   const [countdown, setCountdown] = useState(3);
   // A tab the person opened (an agent's link) may not close itself: the
   // browser only lets a script close a window a script opened.
   const [stillOpen, setStillOpen] = useState(false);
-  // No window opened this tab, so it will not close: it goes to the vault.
-  const [leaving, setLeaving] = useState(false);
+  // No window opened this tab (an agent's link): it says where the app is
+  // and stays, for the person to close.
+  const [fullPage, setFullPage] = useState(false);
+  const vault = useLinkedVault(fullPage ? vaultId : undefined);
 
   useEffect(() => {
     // Notify the parent window
@@ -53,26 +65,36 @@ export const ConnectSuccess = ({
     // A partial grant keeps the window open: the user has something to fix.
     if (partial) return;
 
-    setLeaving(!window.opener && !!returnTo);
+    if (!window.opener && vaultId) {
+      setFullPage(true);
+      // No window waits to refresh what this tab read before the connect
+      // (the vault and its services, on an agent's link): refresh it here,
+      // under the organization the link named. This page's address names
+      // none.
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.v2.services.root(orgId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.v2.vaults.root(orgId),
+      });
+      return;
+    }
 
     const interval = setInterval(() => {
       setCountdown((prev) => Math.max(prev - 1, 0));
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [provider, connectedId, partial, returnTo]);
+  }, [provider, connectedId, partial, vaultId, orgId, queryClient, queryKeys]);
 
-  // The countdown's end: close, and if the browser left the tab open, send
-  // it to the vault, or say it can be closed when there is nowhere to go.
+  // The countdown's end: close, and if the browser left the tab open, say
+  // it can be closed.
   useEffect(() => {
-    if (partial || countdown > 0) return;
+    if (partial || fullPage || countdown > 0) return;
     window.close();
-    const timeout = setTimeout(() => {
-      if (!window.opener && returnTo) window.location.href = returnTo;
-      else setStillOpen(true);
-    }, 300);
+    const timeout = setTimeout(() => setStillOpen(true), 300);
     return () => clearTimeout(timeout);
-  }, [countdown, partial, returnTo]);
+  }, [countdown, partial, fullPage]);
 
   if (partial) {
     return (
@@ -91,17 +113,22 @@ export const ConnectSuccess = ({
     );
   }
 
-  const ending = stillOpen
-    ? "You can close this tab."
-    : leaving
-      ? `Opening your vault in ${countdown}s`
-      : null;
+  if (fullPage && vaultId)
+    return (
+      <ConnectDone
+        name={appName}
+        vault={{ id: vaultId, name: vault.data?.name ?? null }}
+        orgId={orgId}
+      />
+    );
 
   return (
     <div className="flex flex-col items-center gap-2 py-4">
       <p className="text-sm font-medium">{appName} connected successfully</p>
       <p className="text-muted-foreground text-xs">
-        {ending ?? `This window will close in ${countdown}s`}
+        {stillOpen
+          ? "You can close this tab."
+          : `This window will close in ${countdown}s`}
       </p>
     </div>
   );

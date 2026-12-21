@@ -27,6 +27,8 @@
  * one, with the reason and what removes it. Any other route returning one
  * fails. A managing key's token is seeded too: no GET may return it. So is
  * an agent session's token, made by starting one: no GET may return it.
+ * An agent's sign-up is started as well, and the walk calls as its key: no
+ * GET may return that key, the sign-up's claim token or its code.
  *
  * Creates and updates: the plan asks for GETs. One test covers only
  * the seven writes that take a stored value from the caller (a secret or an
@@ -36,7 +38,7 @@
  * credential once by design (`/v2/agent-sessions`,
  * `/v1/user/api-key/regenerate`, `/v2/keys`).
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Hono } from "hono";
 import { z } from "zod";
@@ -98,6 +100,8 @@ const CLI_TOKEN = known("clihand");
 const MACHINE = `${P}machine`;
 /** The person's device, signed in by `onecli login`. */
 const CLI_DEVICE = `${P}cli-device`;
+/** What the walk's agent sign-up calls its machine: the clean-up finds it by this. */
+const SIGNUP_NAME = `${P}signup`;
 
 /** Every 8-character slice of a value (8 is the shortest the rule bans). */
 const slicesOf = (value: string) =>
@@ -129,7 +133,10 @@ const PARAMS_FOR: Record<string, Record<string, string>> = {
   // On /v2 a vault is the seeded workspace and a service is a row in it.
   "/v2/vaults/:id": { id: WS },
   "/v2/vaults/:id/services": { id: WS },
+  "/v2/vaults/:id/requested-services": { id: WS },
   "/v2/vaults/:id/sources": { id: WS },
+  "/v2/sources/:id": { id: SOURCE },
+  "/v2/sources/:id/entries": { id: SOURCE },
   "/v2/services/:id": { id: SECRET_WS },
   "/v2/services/:id/permissions": { id: SECRET_WS },
   "/v2/services/:id/versions": { id: SECRET_WS },
@@ -144,6 +151,8 @@ const PARAMS_FOR: Record<string, Record<string, string>> = {
     key: IMAGE_KEY,
   },
   "/v2/vault-logos/:vaultId/:key": { vaultId: WS, key: IMAGE_KEY },
+  // One of the files the skill's page names. It reads nothing stored.
+  "/v2/skill/:file": { file: "run.md" },
   "/v1/org/apps/github-app/connections/:connectionId/repositories": {
     connectionId: CONN_ORG,
   },
@@ -154,6 +163,8 @@ const QUERY_FOR: Record<string, string> = {
   "/v1/auth/cli/poll": `?code=${CLI_CODE}`,
   "/v1/policy/effective-app-permissions": "?provider=github",
   "/v1/org/policy/effective-app-permissions": "?provider=github",
+  // The seeded source is a Bitwarden one: it is searched by website.
+  "/v2/sources/:id/entries": "?search=example.com",
 };
 
 const fill = (path: string, extra: Record<string, string> = {}) =>
@@ -222,8 +233,19 @@ let managingKeyId = "";
 let managingKeyToken = "";
 let authKeyToken = "";
 let deviceKeyToken = "";
+/** The walk's agent sign-up: its key, and what proves a claim of it. */
+let signup = { key: "", claimToken: "", code: "" };
 
 const cleanup = async () => {
+  // The agent sign-up first: its unclaimed account and its row, by the
+  // hourly clean-up's own deletion.
+  const { endUnclaimedSignup } =
+    await import("../services/agent-signup-service.js");
+  const signups = await db.signup.findMany({
+    where: { name: SIGNUP_NAME },
+    select: { id: true, organizationId: true, placeholderUserId: true },
+  });
+  for (const row of signups) await endUnclaimedSignup(row);
   await db.auditLog.deleteMany({ where: { userId: USER } });
   await db.cliAuthSession.deleteMany({ where: { code: CLI_CODE } });
   await db.identity.deleteMany({
@@ -269,6 +291,8 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
     const { createApiApp } = await import("../app.js");
     const { initSessionEnforcer } =
       await import("../providers/session-enforcer.js");
+    const { testCapabilities } =
+      await import("../testing/build-capabilities.js");
     initSessionEnforcer(async () => null);
     app = createApiApp(
       {
@@ -282,6 +306,7 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
         // reads on either edition. Each allows everything: the walk is
         // about what an answer holds, never about who may ask.
         hooks: {
+          capabilities: testCapabilities(false),
           accessCheck: {
             roleOf: async () => "owner",
             canUseVault: async () => true,
@@ -388,7 +413,7 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
         serviceIds: [SECRET_WS, CONN],
       },
     });
-    // One paired password manager. Its pairing data is the planted value,
+    // One paired secret manager. Its pairing data is the planted value,
     // in the field the gateway keeps it in.
     await db.vaultConnection.create({
       data: {
@@ -464,6 +489,26 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
       ),
     );
     deviceKeyToken = signedIn.token;
+    // An agent's sign-up, unclaimed, so the walk also calls as its key. The
+    // address is this run's own (the documentation range): one address may
+    // sign up 20 times an hour, and no earlier run uses that up.
+    const { startSignup } = await import("../services/agent-signup-service.js");
+    const [high, low] = [randomBytes(2), randomBytes(2)].map((bytes) =>
+      bytes.toString("hex"),
+    );
+    const signedUp = await startSignup({
+      computer: "person",
+      name: SIGNUP_NAME,
+      address: `2001:db8:${high}:${low}::1`,
+    });
+    if (signedUp.kind !== "started") {
+      throw new Error(`the sign-up did not start: ${signedUp.kind}`);
+    }
+    signup = {
+      key: signedUp.started.key,
+      claimToken: signedUp.started.claimToken,
+      code: signedUp.started.code,
+    };
     await db.cliAuthSession.create({
       data: {
         // The id is set here so the copy is sealed for its own row.
@@ -751,15 +796,35 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
     expect([...paths].some((p) => p.startsWith("/v1/secrets"))).toBe(true);
     expect([...paths].some((p) => p.startsWith("/v2/"))).toBe(true);
 
-    // The waiting requests are read from the gateway, which the test does
-    // not run. This stands in for that one call, by the api's own door or
-    // by a person's key, and passes every other
-    // one through. It answers a held request with a stored value where a
-    // header, a body and a preview would be: none may reach an answer.
+    // The waiting requests and a source's state and entries are read from
+    // the gateway, which the test does not run. This stands in for those
+    // calls, by the api's own door or by a person's key, and passes every
+    // other one through. It answers a held request with a stored value
+    // where a header, a body and a preview would be: none may reach an
+    // answer.
     const realFetch = globalThis.fetch;
     const gateway = vi
       .spyOn(globalThis, "fetch")
       .mockImplementation(async (input, init) => {
+        const sourceDoor = /\/internal\/sources\/(status|entries)$/.exec(
+          String(input),
+        );
+        if (sourceDoor?.[1] === "status") {
+          return Response.json({ connected: true, problem: null });
+        }
+        if (sourceDoor?.[1] === "entries") {
+          return Response.json({
+            entries: [
+              {
+                id: `${P}item`,
+                kind: "item",
+                name: "Example",
+                detail: "example.com",
+                ref: null,
+              },
+            ],
+          });
+        }
         if (!/\/(v1|internal)\/approvals\/pending/.test(String(input))) {
           return realFetch(input, init);
         }
@@ -798,6 +863,7 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
     const sessionTokenSecret = sessionToken.split("_").at(-1) ?? "";
     expect(sessionTokenSecret.length).toBeGreaterThanOrEqual(32);
     const asSession = { authorization: `Bearer ${sessionToken}` };
+    const asSignup = { authorization: `Bearer ${signup.key}` };
 
     const callers: Record<string, string>[] = [
       asWorkspace,
@@ -806,6 +872,7 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
       asSession,
       { authorization: `Bearer ${authKeyToken}` },
       { authorization: `Bearer ${deviceKeyToken}` },
+      asSignup,
     ];
     const credentials: Record<string, string[]> = {
       apiKey: slicesOf(API_KEY),
@@ -815,6 +882,10 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
       // Their secret parts, as the session token's above.
       authKey: slicesOf(authKeyToken.split("_").at(-1) ?? ""),
       deviceKey: slicesOf(deviceKeyToken.split("_").at(-1) ?? ""),
+      signupKey: slicesOf(signup.key.split("_").at(-1) ?? ""),
+      claimToken: slicesOf(signup.claimToken.split("_").at(-1) ?? ""),
+      // The code as the agent shows it, and as it is typed without its dash.
+      signupCode: [signup.code, signup.code.replace("-", "")],
     };
 
     const leaks: string[] = [];
@@ -906,6 +977,8 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
       ["/v2/agent-sessions/me/services", asSession, CONN],
       [`/v2/agent-sessions/${sessionId}`, asOrganization, SECRET_WS],
       ["/v2/agent-sessions", asOrganization, sessionId],
+      // The sign-up's own read carries the name it gave its machine.
+      ["/v2/signups/me", asSignup, SIGNUP_NAME],
     ] satisfies [string, Record<string, string>, string][]) {
       const res = await app.request(path, { headers });
       expect(res.status, path).toBe(200);

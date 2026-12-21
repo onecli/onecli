@@ -1,7 +1,5 @@
 "use client";
 
-import { RotateCcw } from "lucide-react";
-import { Button } from "@onecli/ui/components/button";
 import {
   Table,
   TableBody,
@@ -10,27 +8,22 @@ import {
 } from "@onecli/ui/components/table";
 import { cn } from "@onecli/ui/lib/utils";
 import type { AgentSessionSummary } from "@/lib/api/v2-agent-sessions";
+import { ExactTimeTip } from "@/lib/components/exact-time-tip";
 import { plainClick } from "@/lib/plain-click";
 import { pushUrl } from "@/lib/shallow-url";
+import { useApps } from "@/hooks/use-apps";
+import { SessionEndCell } from "./session-end-cell";
 import { SessionName } from "./session-name";
+import { withSessionPanelTab } from "./session-panel-place";
 import { SessionRowMenu } from "./session-row-menu";
+import { SessionServiceIcons } from "./session-service-icons";
 import { SessionStatusBadge } from "./session-status-badge";
 import {
   SESSIONS_SHOWN as SHOWN,
   SessionsTableHead,
-  sessionsTableActions,
 } from "./sessions-table-head";
 import { SessionsTableSkeleton } from "./sessions-table-skeleton";
-import {
-  dayOf,
-  endsLabel,
-  isNotOver,
-  lastUsed,
-  momentOf,
-  serviceCountLabel,
-  sessionEndedAt,
-  type SessionListTab,
-} from "./session-words";
+import { dayOf, isNotOver, lastUsed } from "./session-words";
 
 export interface SessionsTableProps {
   /** Where a session opens. */
@@ -39,56 +32,50 @@ export interface SessionsTableProps {
    *  row opens it, in place. Left out: the name alone is a link, to
    *  another page. */
   inPlace?: boolean;
-  /** Which tab of the list this is: with the sessions that are over among
-   *  the rows, the last column has room for Start again. */
-  state: SessionListTab;
   /** The page's rows. `undefined` while the first answer is on its way. */
   sessions: AgentSessionSummary[] | undefined;
   /** The rows are the last answer's, and a new one is loading. */
   stale?: boolean;
   /** Each is given the row's own button, to give the keyboard back to. */
+  onRename: (session: AgentSessionSummary, opener: HTMLElement | null) => void;
   onChangeEnd: (
     session: AgentSessionSummary,
     opener: HTMLElement | null,
   ) => void;
   onEnd: (session: AgentSessionSummary, opener: HTMLElement | null) => void;
-  /** Unset where a row that is over offers nothing (an identity's own
-   *  list). */
-  onStartAgain?: (
-    session: AgentSessionSummary,
-    opener: HTMLElement | null,
-  ) => void;
 }
 
 /**
  * One vault's agent sessions, a row each. Its columns are what `GET
- * /v2/agent-sessions` returns. Who started a session is its picture
- * (`SessionTile`, named on hover), and in words on the session itself. In
- * a narrow table the name, its status and its action always stay, and
- * Start again is its icon alone. A live row's action is its menu (Change
- * end, End). A row that is over offers Start again, where the list can
- * start one. The columns keep their place from one tab to the other.
+ * /v2/agent-sessions` returns: Requests is how many the session has sent
+ * through the gateway, whatever was decided. Who started a session is its
+ * picture (`SessionTile`, named on hover), and in words on the session
+ * itself. In a narrow table the name, its status and its menu always stay.
+ * Every row has the one menu (`SessionRowMenu`), with the same lines on
+ * every row. The columns keep their place from one tab to the other.
  */
 export const SessionsTable = ({
   hrefOf,
   inPlace = false,
-  state,
   sessions,
   stale = false,
+  onRename,
   onChangeEnd,
   onEnd,
-  onStartAgain,
 }: SessionsTableProps) => {
-  const actions = sessionsTableActions({
-    canStartAgain: onStartAgain !== undefined,
-    state,
-    sessions,
+  // The catalogue has the apps' marks. Read once for the list, and only
+  // when a row has an app among its services.
+  const apps = useApps({
+    vaultId: sessions?.[0]?.vaultId,
+    enabled:
+      sessions?.some((session) =>
+        session.services.some((service) => service.kind === "app"),
+      ) ?? false,
   });
-  const hasActions = actions !== "none";
   if (sessions === undefined)
     return (
       <div aria-busy="true">
-        <SessionsTableSkeleton actions={actions} />
+        <SessionsTableSkeleton />
         <span className="sr-only">Loading agent sessions</span>
       </div>
     );
@@ -98,10 +85,9 @@ export const SessionsTable = ({
       aria-busy={stale}
     >
       <Table>
-        <SessionsTableHead actions={actions} />
+        <SessionsTableHead />
         <TableBody>
           {sessions.map((session) => {
-            const stopped = sessionEndedAt(session);
             return (
               <TableRow
                 key={session.id}
@@ -132,51 +118,40 @@ export const SessionsTable = ({
                   />
                 </TableCell>
                 <TableCell className={SHOWN.services}>
-                  {serviceCountLabel(session.serviceCount)}
+                  <SessionServiceIcons
+                    services={session.services}
+                    apps={apps.data}
+                    href={withSessionPanelTab(hrefOf(session), "services")}
+                    inPlace={inPlace}
+                  />
+                </TableCell>
+                <TableCell
+                  className={cn(
+                    "text-muted-foreground tabular-nums",
+                    SHOWN.requests,
+                  )}
+                >
+                  {session.requestCount.toLocaleString()}
                 </TableCell>
                 <TableCell
                   className={cn("text-muted-foreground", SHOWN.created)}
                 >
-                  <time
-                    dateTime={session.createdAt}
-                    title={momentOf(session.createdAt)}
-                  >
+                  <ExactTimeTip iso={session.createdAt}>
                     {dayOf(session.createdAt)}
-                  </time>
+                  </ExactTimeTip>
                 </TableCell>
                 <TableCell
-                  className={cn(
-                    "text-muted-foreground whitespace-normal",
-                    SHOWN.expires,
-                  )}
+                  className={cn("text-muted-foreground", SHOWN.expires)}
                 >
-                  {isNotOver(session) ? (
-                    session.expiresAt ? (
-                      <time
-                        dateTime={session.expiresAt}
-                        title={momentOf(session.expiresAt)}
-                      >
-                        {endsLabel(session)}
-                      </time>
-                    ) : (
-                      endsLabel(session)
-                    )
-                  ) : stopped ? (
-                    <time dateTime={stopped} title={momentOf(stopped)}>
-                      {endsLabel(session)}
-                    </time>
-                  ) : null}
+                  <SessionEndCell session={session} />
                 </TableCell>
                 <TableCell
                   className={cn("text-muted-foreground", SHOWN.lastUsed)}
                 >
                   {session.lastUsedAt ? (
-                    <time
-                      dateTime={session.lastUsedAt}
-                      title={momentOf(session.lastUsedAt)}
-                    >
+                    <ExactTimeTip iso={session.lastUsedAt}>
                       {lastUsed(session)}
-                    </time>
+                    </ExactTimeTip>
                   ) : (
                     lastUsed(session)
                   )}
@@ -184,33 +159,17 @@ export const SessionsTable = ({
                 <TableCell>
                   <SessionStatusBadge status={session.status} />
                 </TableCell>
-                {hasActions ? (
-                  <TableCell className="py-1 text-right">
-                    {isNotOver(session) ? (
-                      <SessionRowMenu
-                        name={session.name}
-                        onChangeEnd={(opener) => onChangeEnd(session, opener)}
-                        onEnd={(opener) => onEnd(session, opener)}
-                      />
-                    ) : onStartAgain ? (
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        // The words on the button come first in its name, so a person
-                        // who says them (voice control) reaches it.
-                        aria-label={`Start again: ${session.name}`}
-                        onClick={(event) =>
-                          onStartAgain(session, event.currentTarget)
-                        }
-                      >
-                        <RotateCcw aria-hidden="true" />
-                        <span className="sr-only @5xl:not-sr-only">
-                          Start again
-                        </span>
-                      </Button>
-                    ) : null}
-                  </TableCell>
-                ) : null}
+                <TableCell className="py-1 text-right">
+                  <SessionRowMenu
+                    name={session.name}
+                    live={isNotOver(session)}
+                    logsHref={hrefOf(session)}
+                    inPlace={inPlace}
+                    onRename={(opener) => onRename(session, opener)}
+                    onChangeEnd={(opener) => onChangeEnd(session, opener)}
+                    onEnd={(opener) => onEnd(session, opener)}
+                  />
+                </TableCell>
               </TableRow>
             );
           })}

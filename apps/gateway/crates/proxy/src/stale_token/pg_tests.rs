@@ -310,10 +310,12 @@ impl World {
                     value: format!("Bearer {token}").into(),
                 }],
                 secret: None,
+                llm: None,
                 service: None,
                 allow_plain_http: false,
             }],
             pending_injections: Vec::new(),
+            source_values: Vec::new(),
             policy_rules_v2: db::PolicyV2Rules::default(),
             reachable_apps: db::ReachableApps::default(),
             not_in_session: None,
@@ -423,6 +425,7 @@ async fn gateway(
         session_id: Some("session".to_string()),
         session_name: None,
         session_token: "session-token".to_string(),
+        unclaimed_until_ms: None,
     });
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.expect("accept");
@@ -629,7 +632,7 @@ async fn a_refused_recovery_is_not_recovered_again() {
     );
     let body: serde_json::Value = resp.json().await.expect("json body");
     assert_eq!(body["error"], "service_needs_reconnect");
-    assert!(body["connect_url"]
+    assert!(body["url"]
         .as_str()
         .is_some_and(|u| u.contains(&format!("/v/{}?reconnect=", h.world.workspace_id))));
     assert!(!body.to_string().contains(&fresh), "no token in the answer");

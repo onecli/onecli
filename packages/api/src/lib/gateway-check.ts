@@ -51,6 +51,10 @@ const decidedSchema = z.object({
     .string()
     .regex(/^[a-z][a-z0-9_]{0,63}$/)
     .optional(),
+  url: z.string().url().max(2048).optional(),
+  app: z
+    .object({ id: z.string().max(64), name: z.string().max(128) })
+    .optional(),
 });
 
 const undecidedSchema = z.object({
@@ -69,6 +73,11 @@ export type GatewayCheckResult =
        * one: a usage limit's, or not_in_session, permission_not_set or
        * permission_never beside a no_service decision. */
       code: string | null;
+      /** The link a person opens to fix it, the one the call's own error
+       * would carry. null: nothing is for a person to do. */
+      url: string | null;
+      /** The app the call is for, when the gateway knows it. */
+      app: { id: string; name: string } | null;
     }
   /** The gateway did not decide, or could not be asked. */
   | { kind: "unknown"; reason: string }
@@ -83,6 +92,8 @@ export interface GatewayCheckInput {
   sessionId: string;
   method: string;
   url: string;
+  /** The service the call would name, as its `x-onecli-service-id` header. */
+  serviceId?: string;
 }
 
 const NOT_ASKED = "The gateway could not be asked.";
@@ -137,6 +148,7 @@ export const checkWithGateway = async (
         ...who,
         method: input.method,
         url: input.url,
+        ...(input.serviceId && { serviceId: input.serviceId }),
       }),
       redirect: "manual",
       signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
@@ -159,6 +171,8 @@ export const checkWithGateway = async (
       serviceId: decided.data.service?.id ?? null,
       rule: decided.data.rule ?? null,
       code: decided.data.code ?? null,
+      url: decided.data.url ?? null,
+      app: decided.data.app ?? null,
     };
   }
   if (res.status === 503) {

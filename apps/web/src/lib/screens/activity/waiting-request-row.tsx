@@ -7,6 +7,7 @@ import type { V2Approval } from "@/lib/api/v2-approvals";
 import { requestWords, shortId, waitedFor } from "./activity-words";
 import { AlwaysAllowButton } from "./always-allow-button";
 import { canAlwaysAllow } from "./always-allowable";
+import { MethodWord } from "./method-word";
 import { useCanAlwaysAllow } from "./use-can-always-allow";
 
 export interface WaitingRequestRowProps {
@@ -16,7 +17,7 @@ export interface WaitingRequestRowProps {
   /** `compact`: the bell's stacked row. `wide`: the Activity box's grid row. */
   layout: "compact" | "wide";
   /** Given in a list of more than one vault's requests (the bell): the
-   *  row says which vault. A session's name is its own only within one. */
+   *  row says which vault. */
   vaultName?: string;
 }
 
@@ -48,12 +49,21 @@ export const WaitingRequestRow = ({
       {waitedFor(approval.createdAt)}
     </time>
   ) : null;
-  // The name is cut to its box, so its title carries all of it.
+  // The name is cut to its box, so its title carries all of it. A name is
+  // a label two sessions can share, so the start of the session's id
+  // under it tells which one asks.
   const name = approval.sessionName ?? "Removed session";
-  const sessionName = (
-    <p className="truncate text-sm font-medium" title={name}>
-      {name}
-    </p>
+  const session = (
+    <div className="min-w-0">
+      <p className="truncate text-sm font-medium" title={name}>
+        {name}
+      </p>
+      {approval.sessionId ? (
+        <p className="text-muted-foreground truncate font-mono text-xs">
+          {shortId(approval.sessionId)}
+        </p>
+      ) : null}
+    </div>
   );
   const request = (
     <div className="min-w-0">
@@ -66,10 +76,7 @@ export const WaitingRequestRow = ({
         className="text-muted-foreground truncate font-mono text-xs"
         title={requestWords(approval.request)}
       >
-        <span className="text-foreground font-semibold">
-          {approval.request.method}
-        </span>{" "}
-        {approval.request.host}
+        <MethodWord method={approval.request.method} /> {approval.request.host}
         {approval.request.path}
       </p>
     </div>
@@ -104,7 +111,7 @@ export const WaitingRequestRow = ({
     return (
       <li className="flex flex-col gap-2 px-4 py-3">
         <div className="flex items-baseline justify-between gap-2">
-          {sessionName}
+          {session}
           {waited}
         </div>
         {vaultName ? (
@@ -128,14 +135,7 @@ export const WaitingRequestRow = ({
           className="bg-ask mt-1.5 size-2 shrink-0 rounded-none"
           aria-hidden="true"
         />
-        <div className="min-w-0">
-          {sessionName}
-          {approval.sessionId ? (
-            <p className="text-muted-foreground truncate font-mono text-xs">
-              {shortId(approval.sessionId)}
-            </p>
-          ) : null}
-        </div>
+        {session}
       </div>
       {request}
       <div className="flex flex-wrap items-center justify-end gap-2">

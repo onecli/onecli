@@ -13,9 +13,9 @@ import { V2ApiError, v2Get } from "./v2-client";
  * to be on: a short link's address names none.
  */
 
-type VaultId = Pick<z.infer<typeof vaultSchema>, "id">;
-type Owned = Pick<z.infer<typeof agentSessionSchema>, "id" | "vaultId"> &
-  Pick<z.infer<typeof serviceSchema>, "id" | "vaultId">;
+type VaultNamed = Pick<z.infer<typeof vaultSchema>, "id" | "name">;
+type Session = Pick<z.infer<typeof agentSessionSchema>, "id" | "vaultId">;
+type Service = Pick<z.infer<typeof serviceSchema>, "id" | "vaultId" | "app">;
 
 // `inOrganization` is called before each `try`: an empty id throws out of
 // the read, and the lookup ends as not found, where a caught throw would
@@ -36,11 +36,11 @@ const me: VaultLinkReads["me"] = async () => {
 const vault: VaultLinkReads["vault"] = async (vaultId, orgId) => {
   const scope = inOrganization(orgId);
   try {
-    const body = await v2Get<VaultId>(
+    const body = await v2Get<VaultNamed>(
       `/vaults/${encodeURIComponent(vaultId)}`,
       scope,
     );
-    return { status: 200, id: body.id };
+    return { status: 200, id: body.id, name: body.name };
   } catch (error) {
     // 0: no HTTP answer at all.
     return { status: error instanceof V2ApiError ? error.status : 0 };
@@ -48,14 +48,13 @@ const vault: VaultLinkReads["vault"] = async (vaultId, orgId) => {
 };
 
 /** One session or service, or null when the API will not answer for it. */
-const owned = async (
+const owned = async <T extends Session>(
   path: string,
   orgId: string,
-): Promise<OwnedAnswer | null> => {
+): Promise<T | null> => {
   const scope = inOrganization(orgId);
   try {
-    const body = await v2Get<Owned>(path, scope);
-    return { id: body.id, vaultId: body.vaultId };
+    return await v2Get<T>(path, scope);
   } catch {
     return null;
   }
@@ -64,7 +63,18 @@ const owned = async (
 export const vaultLinkReads: VaultLinkReads = {
   me,
   vault,
-  session: (id, orgId) =>
-    owned(`/agent-sessions/${encodeURIComponent(id)}`, orgId),
-  service: (id, orgId) => owned(`/services/${encodeURIComponent(id)}`, orgId),
+  session: async (id, orgId): Promise<OwnedAnswer | null> => {
+    const body = await owned<Session>(
+      `/agent-sessions/${encodeURIComponent(id)}`,
+      orgId,
+    );
+    return body && { id: body.id, vaultId: body.vaultId };
+  },
+  service: async (id, orgId): Promise<OwnedAnswer | null> => {
+    const body = await owned<Service>(
+      `/services/${encodeURIComponent(id)}`,
+      orgId,
+    );
+    return body && { id: body.id, vaultId: body.vaultId, app: body.app };
+  },
 };

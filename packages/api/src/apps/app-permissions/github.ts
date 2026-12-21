@@ -1,4 +1,4 @@
-import type { AppPermissionDefinition, AppToolGroup } from "./types";
+import type { AppPermissionDefinition, AppTool, AppToolGroup } from "./types";
 
 const githubGroups: AppToolGroup[] = [
   {
@@ -7,10 +7,16 @@ const githubGroups: AppToolGroup[] = [
       {
         id: "git_clone",
         name: "Git clone / pull",
-        description: "Clone or pull repository contents via git over HTTPS",
+        description:
+          "Clone or pull repository contents via git over HTTPS, download Git LFS files and check their locks",
         hostPattern: "github.com",
         pathPattern: "/*/*/git-upload-pack",
+        aliasPatterns: [
+          "/*/*/info/lfs/objects/batch",
+          "/*/*/info/lfs/locks/verify",
+        ],
         method: "POST",
+        lfsOps: "download",
       },
       {
         id: "get_repo",
@@ -79,10 +85,17 @@ const githubGroups: AppToolGroup[] = [
       {
         id: "git_push",
         name: "Git push",
-        description: "Push commits to a repository via git over HTTPS",
+        description:
+          "Push commits to a repository via git over HTTPS, upload Git LFS files, and lock or unlock them",
         hostPattern: "github.com",
         pathPattern: "/*/*/git-receive-pack",
+        aliasPatterns: [
+          "/*/*/info/lfs/objects/batch",
+          "/*/*/info/lfs/locks",
+          "/*/*/info/lfs/locks/*/unlock",
+        ],
         method: "POST",
+        lfsOps: "upload",
       },
       {
         id: "create_pull",
@@ -144,9 +157,41 @@ const githubGroups: AppToolGroup[] = [
         pathPattern: "/repos/*/*/git/refs/*",
         method: "DELETE",
       },
+      {
+        id: "upload_release_asset",
+        name: "Upload release asset",
+        description: "Attach a file to a release (how gh release upload works)",
+        hostPattern: "uploads.github.com",
+        pathPattern: "/repos/*/*/releases/*/assets",
+        method: "POST",
+      },
     ],
   },
 ];
+
+/**
+ * A gist is a git repository on its own host: `gist.github.com/<id>.git`, or
+ * `gist.github.com/<user>/<id>.git`. Only a person's own account reaches
+ * gists (a GitHub App has none, and the gateway injects no App token there),
+ * so only the personal app's git tools cover them.
+ */
+const GIST_HOST = "gist.github.com";
+
+/** The git tools, by the pack service each one names. */
+const GIT_PACK_SERVICES: ReadonlyMap<string, string> = new Map([
+  ["git_clone", "git-upload-pack"],
+  ["git_push", "git-receive-pack"],
+]);
+
+const withGists = (tool: AppTool): AppTool => {
+  const service = GIT_PACK_SERVICES.get(tool.id);
+  if (!service) return tool;
+  return {
+    ...tool,
+    hostAliasPatterns: [GIST_HOST],
+    aliasPatterns: [...(tool.aliasPatterns ?? []), `/*/${service}`],
+  };
+};
 
 // Other reads stay on Always allow: the one GET family that returns a secret
 // (secret scanning alerts) is held by the gateway whatever a grant allows
@@ -154,7 +199,10 @@ const githubGroups: AppToolGroup[] = [
 export const githubPermissions: AppPermissionDefinition = {
   provider: "github",
   unlistedReads: "allow",
-  groups: githubGroups,
+  groups: githubGroups.map((group) => ({
+    ...group,
+    tools: group.tools.map(withGists),
+  })),
 };
 
 export const githubAppPermissions: AppPermissionDefinition = {

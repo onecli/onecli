@@ -41,10 +41,11 @@ members = [
 # the members that use them, so the graph is readable per crate. The private
 # gateway workspace repeats the pins it shares with this list.
 anyhow = "1"
-ap-client = "0.9.0"
-ap-noise = "0.9.0"
-ap-proxy-client = "0.9.0"
-ap-proxy-protocol = "0.9.0"
+ap-client = "0.11.0"
+ap-noise = "0.11.0"
+# Tests only: names the relay's message type, for a relay in memory.
+ap-proxy-client = "0.11.0"
+ap-proxy-protocol = "0.11.0"
 async-trait = "0.1"
 aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-credential-types = "1"

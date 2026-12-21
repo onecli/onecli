@@ -27,7 +27,7 @@ import {
   resultWords,
   steppedIn,
 } from "./activity-words";
-import { ExactTime } from "./exact-time";
+import { ExactTime } from "@/lib/components/exact-time";
 import { MethodBadge } from "./method-badge";
 import { OutcomeBadge } from "./outcome-badge";
 import { ProviderName } from "./provider-name";
@@ -131,7 +131,7 @@ export const ActivityDetailDialog = ({
             <dl className="divide-border-soft border-border-soft divide-y border-y text-sm">
               <Fact term="Result">
                 {steppedIn(row.result) ? (
-                  <OutcomeBadge result={row.result} />
+                  <OutcomeBadge result={row.result} approval={row.approval} />
                 ) : (
                   <span
                     className={

@@ -2,8 +2,8 @@
 
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
+import { useOrgExit } from "@/hooks/use-org-exit";
 import { useQueryKeys } from "@/hooks/use-query-keys";
-import { get as getMe } from "@/lib/api/me";
 import {
   create as createOrg,
   remove as removeOrg,
@@ -11,13 +11,8 @@ import {
   rename as renameOrg,
   setLogo as setOrgLogo,
 } from "@/lib/api/v2-org";
-import {
-  clearDefaultOrgCookie,
-  pickDefaultOrg,
-  readDefaultOrgCookie,
-  writeDefaultOrgCookie,
-} from "@/lib/auth/default-org-client";
-import { orgHomePath, vaultPath } from "@/lib/navigation";
+import { writeDefaultOrgCookie } from "@/lib/auth/default-org-client";
+import { vaultPath } from "@/lib/navigation";
 
 /**
  * The organization's own name, logo and deletion, through `/v2/org` (owner
@@ -91,25 +86,14 @@ export const useRemoveOrgLogo = (orgId: string) => {
 };
 
 /**
- * Answers with where to go next: the person's next organization (the
- * cookie's pick if still theirs, else their oldest), or making one. Read
- * from `/v2/me` after the delete, so the deleted org is no longer listed.
+ * Deletes the organization, then moves to the person's next one
+ * (`useOrgExit`). Pending until the move starts; a refusal is the caller's
+ * to show.
  */
 export const useDeleteOrg = (orgId: string) => {
-  const queryKeys = useQueryKeys();
-  const queryClient = useQueryClient();
+  const exit = useOrgExit();
   return useMutation({
-    mutationFn: async (): Promise<{ redirectTo: string }> => {
-      await removeOrg(orgId);
-      const me = await getMe();
-      const next = pickDefaultOrg(
-        me.organizations.filter((o) => o.id !== orgId),
-        readDefaultOrgCookie(),
-      );
-      if (next) writeDefaultOrgCookie(next.id);
-      else clearDefaultOrgCookie();
-      queryClient.setQueryData(queryKeys.me(), me);
-      return { redirectTo: next ? orgHomePath(next.id) : "/create-org" };
-    },
+    mutationFn: () => removeOrg(orgId),
+    onSuccess: () => exit(orgId),
   });
 };

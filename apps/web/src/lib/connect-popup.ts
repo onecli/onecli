@@ -11,6 +11,8 @@
  * with `useAppMessages`.
  */
 
+import { appConnectPath } from "@/lib/navigation";
+
 export interface ConnectPopupOptions {
   /** Re-authenticate this existing connection instead of creating one. */
   connectionId?: string;
@@ -55,16 +57,15 @@ export const openConnectPopup = (
   provider: string,
   options?: ConnectPopupOptions,
 ): WindowProxy | null => {
-  const params = new URLSearchParams();
-  if (options?.connectionId) params.set("connectionId", options.connectionId);
-  if (options?.vaultId) params.set("vaultId", options.vaultId);
-  if (options?.orgId) params.set("orgId", options.orgId);
-  const qs = params.toString();
   // The GitHub App's install / Configure pages are desktop layouts. (The
   // OAuth "github" app's consent page fits the default size.)
   const github = provider === "github-app";
   return openCenteredPopup(
-    `/app-connect/${encodeURIComponent(provider)}${qs ? `?${qs}` : ""}`,
+    appConnectPath(provider, {
+      connectionId: options?.connectionId,
+      vaultId: options?.vaultId,
+      orgId: options?.orgId,
+    }),
     `connect-${provider}-${options?.connectionId ?? "new"}`,
     options?.height ?? (github ? GITHUB_POPUP.height : undefined),
     github ? GITHUB_POPUP.width : undefined,

@@ -28,6 +28,23 @@ vi.mock("@/lib/feature-gate", () => ({
     words: { tab: "locked-word" },
   }),
 }));
+// The viewer's role in each organization, as `/v2/me` answers it.
+const viewer = vi.hoisted(() => ({
+  roles: { o1: "owner" } as Record<string, "owner" | "admin" | "member">,
+  pending: false,
+}));
+vi.mock("@/hooks/use-me", () => ({
+  useMe: () => ({
+    data: viewer.pending
+      ? undefined
+      : {
+          organizations: Object.entries(viewer.roles).map(([id, role]) => ({
+            id,
+            role,
+          })),
+        },
+  }),
+}));
 
 import { SETTINGS_PAGES } from "./settings-pages";
 import { SettingsTabs, settingsTabFrom } from "./settings-tabs";
@@ -47,6 +64,8 @@ afterEach(() => {
   cleanup();
   nav.pathname = "/o/o1/settings/general";
   gate.locked = [];
+  viewer.roles = { o1: "owner" };
+  viewer.pending = false;
 });
 
 describe("the settings pages", () => {
@@ -154,5 +173,37 @@ describe("the settings bar", () => {
   it("locks nothing while every feature is open", () => {
     render(<SettingsTabs orgId="o1" />);
     expect(screen.queryByText(/locked-word/)).toBeNull();
+  });
+});
+
+describe("the settings bar, by role", () => {
+  const titles = () =>
+    within(screen.getByRole("navigation", { name: "Settings pages" }))
+      .getAllByRole("link")
+      .map((link) => link.textContent);
+
+  it.each(["owner", "admin"] as const)("shows the %s every page", (role) => {
+    viewer.roles = { o1: role };
+    render(<SettingsTabs orgId="o1" />);
+    expect(titles()).toEqual(SETTINGS_PAGES.map((entry) => entry.title));
+  });
+
+  // A member gets no tab that would answer "not found".
+  it("shows a member only the pages a member can use", () => {
+    viewer.roles = { o1: "member" };
+    render(<SettingsTabs orgId="o1" />);
+    expect(titles()).toEqual(["General", "API keys"]);
+  });
+
+  it("goes by the role in the organization on screen, not another", () => {
+    viewer.roles = { o1: "member", o2: "owner" };
+    render(<SettingsTabs orgId="o1" />);
+    expect(titles()).toEqual(["General", "API keys"]);
+  });
+
+  it("shows no admin page before /v2/me answers", () => {
+    viewer.pending = true;
+    render(<SettingsTabs orgId="o1" />);
+    expect(titles()).toEqual(["General", "API keys"]);
   });
 });

@@ -1,105 +1,118 @@
-# Vault Integration
+# Secret managers
 
-Connect an external password manager to a OneCLI vault so the gateway can inject credentials on demand, without storing them on the server. Each vault has its own connections: connect a password manager to every vault whose agent sessions should use it. The two providers reach a session in different ways. Bitwarden serves only a session that lists it. 1Password needs no listing: a session that has a key that points at 1Password gets its value. Two providers are supported, with different models:
+A vault can connect a **secret manager** (1Password or Bitwarden). A key of that vault can then read its value from one item there, by a **reference**, instead of holding a pasted value. The gateway reads the value when a request needs it and sends it only where the key's host and injection rule say. OneCLI never stores it and the API never shows it. The API calls a connected secret manager a **source** (`/v2/sources`).
 
-- **[Bitwarden](https://bitwarden.com)** (via the [Agent Access SDK](https://github.com/bitwarden/agent-access)): an on-demand fallback. When no service in the OneCLI vault matches a request's host, and the session lists Bitwarden, the gateway asks your Bitwarden vault for a credential by domain.
-- **[1Password](https://1password.com)** (via a Service Account): a value source for explicit keys. A key can reference `op://vault/item/field` instead of storing an encrypted value, and the gateway resolves the reference at request time.
+Two providers are supported:
 
-Most of this page covers the Bitwarden flow. See [1Password](#1password) below for its setup.
+| Provider                           | Connects with                                                                                                   | Reference                                                                 | Finding an item                        |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | -------------------------------------- |
+| [1Password](https://1password.com) | a [Service Account](https://developer.1password.com/docs/service-accounts/) token                               | `op://vault/item/field` or `op://vault/item/section/field`, by name or id | browse vaults, items and fields        |
+| [Bitwarden](https://bitwarden.com) | a pairing code from the [Agent Access](https://github.com/bitwarden/agent-access) listener (`aac listen --psk`) | `bw://<item id>/password` or `bw://<item id>/username`                    | search by website, or paste an item id |
 
-## How It Works
+## The model
 
-1. You pair your Bitwarden desktop app with a OneCLI vault (one-time setup)
-2. When an agent session that lists Bitwarden makes an HTTPS request and no service in the vault matches its host, the gateway asks your Bitwarden vault for a credential
-3. Bitwarden searches by domain/URI and returns the match through an encrypted channel
-4. The gateway injects the credential as a header (e.g. `x-api-key` for Anthropic, `Authorization: Bearer` for others) and forwards the request
-5. The credential is cached in memory for 60 seconds, then discarded
+1. **Connect a secret manager to a vault.** Only people who manage the vault can connect, reconnect or disconnect one. They can then point keys at anything its account can read, so give that account only what the vault's agents need.
+2. **Point a key at an item.** When a key is added or its value is replaced, it takes either a pasted value or a reference, never both. Only people who manage the vault can point a key at an item, and only in a secret manager connected to that vault.
+3. **The gateway reads the value per request.** A session that lists the key gets the value on the key's host, as the key's injection rule says. A session never lists a secret manager itself, only keys.
 
-Credentials never hit disk or the database. Bitwarden is a fallback: the vault's own services always take priority. It never stands in for a service the vault has for that host and the session was not given.
+What a key reads from a secret manager:
 
-## Prerequisites
+- **Bound to its destination.** The value goes only to the key's host and path, like a pasted value.
+- **Header safe.** A value must be printable ASCII (bytes `0x21` to `0x7E`), 1 to 8192 bytes. Anything else is never sent. A key whose injection puts the value in the URL path also needs a value that is safe in a path.
+- **Cached for a short while.** A value found is kept in memory for `SOURCE_VALUE_CACHE_SECS` (300 seconds by default). A reference that finds nothing is remembered for 30 seconds. After the provider fails (unreachable, rate limited, refused), the secret manager rests for 60 seconds. A host's answer that went out without a key, because its secret manager gave no value, is kept for 5 seconds instead of the usual 60, so the key comes back soon after the secret manager does (a re-pair included).
+- **Read again when refused.** When the destination answers 401 or 403 to a request that carried a source value, the gateway drops the cached value, at most once per 30 seconds per reference, so a rotated value is picked up on the next request.
+- **Fail closed.** When the secret manager is disconnected or unreachable, or the reference finds nothing, the key sends nothing and the agent is told its credential could not be read. A value whose read was still waiting when the secret manager was disconnected or connected again (a Bitwarden approval, say) is not sent either.
 
-- OneCLI running, hosted or self-hosted
-- An agent session on the vault that lists Bitwarden. Start it after pairing (step 2): tick Bitwarden's row under **Password managers** in **New agent session**, on the vault's **Agent sessions** page, or pass `--sources bitwarden` to `onecli connect --vault`, `onecli run` or `onecli sessions create`. **Select all** and `--services all` never include it. A session that already runs can be given it on its page, or with `onecli sessions services add <session> bitwarden`
-- [Bitwarden Agent Access CLI](https://github.com/bitwarden/agent-access/releases) (`aac`) installed
-- A Bitwarden account with credentials stored as login items (the password field is used for injection)
+A key that reads from a secret manager stays in its vault: moving it to another vault is refused. Organization-level keys take pasted values only.
 
-## Setup
+## Using it
 
-### 1. Start the `aac` listener
+**Dashboard.** Open the vault's **Secret managers** page and press **Connect**. The page shows whether each one works now and links to the keys that use it. Then, in the value field of an API key or an LLM key (when adding one, or with **Replace value**), the secret manager's logo opens its picker. **Check** asks whether the reference reads a usable value, without showing it.
 
-```bash
-aac listen --psk
-```
+**CLI.** `onecli vaults sources connect`, `list` and `disconnect` manage secret managers. Keys take `--from 1password --ref <op://...>`, or `--from bitwarden --item <id> [--field password|username]` or `--find <website>`.
 
-This generates a pairing code (two 64-character hex strings joined by `_`). Keep this terminal open.
+**API** (`/v2`):
 
-### 2. Pair it with a vault
+| Call                                      | What it does                                                                  |
+| ----------------------------------------- | ----------------------------------------------------------------------------- |
+| `GET /v2/vaults/{id}/sources`             | The vault's sources, with what each can do and how many keys use it           |
+| `POST /v2/vaults/{id}/sources`            | Connect (`201`) or replace (`200`) the vault's source of one provider         |
+| `GET /v2/sources/{id}`                    | One source, and whether the gateway reaches it now                            |
+| `DELETE /v2/sources/{id}`                 | Disconnect it. Keys that point at it send nothing until it is connected again |
+| `GET /v2/sources/{id}/entries`            | Browse (`parent`) or search (`search`) names and references, never values     |
+| `POST /v2/sources/{id}/checks`            | Whether a reference reads a usable value                                      |
+| `POST /v2/vaults/{id}/services`           | `api_key` and `llm_key` take `value` or `source: { provider, ref, label? }`   |
+| `PUT /v2/services/{id}/value`             | Replace a key's value with `{ value }` or `{ source }`                        |
+| `GET /v2/vaults/{id}/services?source=...` | The keys that read from one provider                                          |
 
-Open the vault's **Services** page in the dashboard, open its **...** menu and choose **External sources**. Click **Connect** on **Bitwarden**, paste the pairing code and click **Connect Bitwarden**.
+Errors carry an `issue` in `details[0]`: `connection_rejected` (422, the provider refused the token or pairing code), `not_found`, `not_header_safe`, `invalid_ref` and `not_supported` (422), `not_connected` and `source_not_connected` (409), `source_key_not_movable` (422), `value_or_source` (422, a key write with both or neither of `value` and `source`), and `source_not_listable` (422, a session write that still names a source), plus `503` when the source cannot be reached and `429` when it limits requests.
 
-The gateway establishes an encrypted Noise protocol session with your Bitwarden app through a WebSocket relay.
+## Bitwarden
 
-### 3. Test it
+Bitwarden is reached through the Agent Access protocol: the gateway pairs with an `aac` listener that a person runs, over an encrypted Noise channel through a relay.
 
-Where the agent runs, in a session that lists Bitwarden, load its settings and make a request:
+1. Run `aac listen --psk` and keep it running. It prints a pairing code.
+2. Connect Bitwarden to the vault with that code. A wrong, used or expired code is refused after about 10 seconds, and a refused code leaves a working connection as it was.
+3. Point keys at items by item id. The listener may ask the person to approve each request.
 
-```bash
-# onecli connect writes agent.env and prints where
-. ~/.config/onecli/agent.env
-curl https://httpbin.org/headers
-```
+Find by website asks the listener for one login whose name, username or URI contains the website's host (a pasted URL is cut to its host). The listener answers only when exactly one login matches: a site with two logins finds nothing, so name the item by its id. A request the person denies, and a listener whose vault is locked, also read as not found.
 
-If your Bitwarden vault has a login item with `httpbin.org` as the URI, the password will be injected as `Authorization: Bearer <password>`. If nothing is injected, check that the session lists Bitwarden: `onecli sessions get <session>` shows it under **Password managers**.
+When the listener stops, keys that read from Bitwarden send nothing until it runs again. The relay cannot tell the gateway whether a listener is up, and the gateway never asks a question just to find out (the listener could prompt the person). So the Secret managers page says **Listener offline** once a real request went unanswered, on every gateway (the mark lives in the cache store), and Connected again after the next answer, a new pairing or 15 minutes. A session the gateway holds is dropped after 30 minutes unused and restored from the stored pairing on the next request. If the listener's identity changes (a reinstall), disconnect and pair again.
 
-## Credential Matching
-
-The gateway asks Bitwarden for credentials by domain. Bitwarden matches against the URI field of the login items in your Bitwarden vault. The injection rule depends on the host:
-
-| Host                | Header          | Format           |
-| ------------------- | --------------- | ---------------- |
-| `api.anthropic.com` | `x-api-key`     | Raw value        |
-| Everything else     | `Authorization` | `Bearer <value>` |
-
-To use this with Anthropic, store your API key as the password in a Bitwarden login item with URI `api.anthropic.com`.
-
-## Environment Variables
-
-| Variable              | Default                     | Description                                              |
-| --------------------- | --------------------------- | -------------------------------------------------------- |
-| `BITWARDEN_PROXY_URL` | `wss://ap.lesspassword.dev` | WebSocket relay for the Bitwarden Remote Access protocol |
-
-## Session Behavior
-
-- Sessions are restored from the database on first credential request after a gateway restart, not at startup.
-- Sessions unused for 30 minutes are evicted from memory. The next request restores them from the database automatically.
-- If a session can't be restored (e.g. the Bitwarden app was reinstalled), disconnect it in the vault's **External sources** panel and pair again with a new code.
+| Variable              | Default                     | Description                                |
+| --------------------- | --------------------------- | ------------------------------------------ |
+| `BITWARDEN_PROXY_URL` | `wss://ap.lesspassword.dev` | The relay the gateway reaches listeners by |
 
 ## 1Password
 
-1Password connects with a [Service Account](https://developer.1password.com/docs/service-accounts/) token instead of app pairing, and it is not a hostname-matched fallback: it supplies values for keys you explicitly point at it. A key with an `op://vault/item/field` reference is resolved through the 1Password SDK at request time, so the value never sits in the OneCLI database.
-
-Setup: on the vault's **Services** page, open the **...** menu, choose **External sources**, click **Connect** on **1Password** and paste a Service Account token. Keys that reference 1Password items are created through the API: `POST /v1/secrets` with `valueSource: "onepassword"` and an `opRef`, for the vault named in `X-Workspace-Id`. The gateway lists the token's vaults, items and fields at `GET /v1/vault/onepassword/{vaults,items,fields}`.
+1Password is reached through a Service Account token, through the API's 1Password SDK service. The token is sealed at rest. Grant the service account read access to the vaults the keys need, and nothing more.
 
 ## Architecture
 
-The integration is provider-agnostic: each provider implements the `ExternalSourceProvider` trait, and pairing/status/disconnect are served on provider-generic routes.
-
 ```
-Browser ──► Gateway /v1/vault/:provider/pair   (pairing / connecting)
-Agent   ──► Gateway CONNECT host:443            (credential injection)
-              │
-              ├─ Service matched? ──► inject it (op:// values resolve via 1Password)
-              └─ No match + the session lists Bitwarden? ──► ask Bitwarden ──► inject
+Dashboard / CLI / SDK ──► API /v2/sources/*        (manage check, audit)
+                            │
+                            ▼
+                         Gateway /internal/sources/{connect,disconnect,status,entries,check}
+                            (shared internal secret, vault fenced to its organization)
+
+Agent ──► Gateway CONNECT host:443
+            └─ a listed key whose value_source is a provider
+                 ──► that vault's source ──► header-safe value ──► inject on the key's host
 ```
 
-Key files:
+| Where                                                             | Role                                                                    |
+| ----------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `apps/gateway/crates/external-source/src/lib.rs`                  | `SourceProvider` trait, `SourceError`, `ExternalSourceService` routing  |
+| `apps/gateway/crates/external-source/src/source_ref.rs`           | `SourceRef`, the parsed reference                                       |
+| `apps/gateway/crates/external-source/src/source_ref_vectors.json` | Valid and invalid references, read by the gateway's and the API's tests |
+| `apps/gateway/crates/external-source/src/session.rs`              | One session per vault, checked against its row, idle eviction           |
+| `apps/gateway/crates/external-source/src/value_cache.rs`          | The value cache, negative cache and error rest                          |
+| `apps/gateway/crates/external-source/src/onepassword.rs`          | The 1Password provider                                                  |
+| `apps/gateway/crates/external-source/src/bitwarden.rs`            | The Bitwarden provider                                                  |
+| `apps/gateway/crates/server/src/internal_sources.rs`              | The internal door the API calls                                         |
+| `apps/gateway/crates/proxy/src/source_refresh.rs`                 | Dropping a refused value                                                |
+| `packages/api/src/validations/source-ref.ts`                      | The reference grammar, as the API checks it                             |
+| `packages/api/src/services/source-providers.ts`                   | The providers as the API names them, and what each can do               |
+| `packages/api/src/lib/openapi/sources.ts`                         | The `/v2` source routes and their connect bodies                        |
+| `apps/web/src/lib/screens/sources/`                               | The Secret managers page, connect forms, pickers and the source button  |
 
-| File                                                         | Role                                                                  |
-| ------------------------------------------------------------ | --------------------------------------------------------------------- |
-| `apps/gateway/crates/external-source/src/lib.rs`             | `ExternalSourceProvider` trait + `ExternalSourceService` orchestrator |
-| `apps/gateway/crates/external-source/src/bitwarden.rs`       | Bitwarden provider (sessions, pairing, caching)                       |
-| `apps/gateway/crates/external-source/src/bitwarden_db.rs`    | DB-backed identity + session storage                                  |
-| `apps/gateway/crates/external-source/src/onepassword.rs`     | 1Password provider (Service Account session, `op://` cache)           |
-| `apps/gateway/crates/external-source/src/onepassword_api.rs` | Bridge to the Node 1Password SDK service                              |
-| `apps/gateway/crates/server/src/external_source_api.rs`      | REST endpoints for pair/status/disconnect + the 1P picker             |
+## Adding a provider
+
+A provider is one module per layer and one row in each registry. Nothing else changes: the session map, the cache, the door, the routes, the key forms and the injection path are shared.
+
+1. **Gateway module** in `apps/gateway/crates/external-source/src/`: a `pub const PROVIDER` id and a type that implements `SourceProvider` (`parse_ref`, `connect`, `status`, `disconnect`, `resolve`, `forget_value`, and `entries` when it can browse or search). What it can do (browse, search) is the API's to say, in step 5, not the gateway's. Keep one session per vault with `session.rs` and its values in `value_cache.rs`. Map every provider failure to a `SourceError`, never to the provider's own text.
+2. **Seal what it stores**: a new cell in `apps/gateway/crates/crypto/src/owners.rs` for its connection data.
+3. **Register it** where the running gateway builds `ExternalSourceService` (`apps/gateway/crates/onecli-gateway/src/lib.rs`). The test engine in `apps/gateway/crates/context/src/lib.rs` builds its own list, so add it there too when tests should reach it.
+4. **References**: its grammar in `source_ref.rs` and `packages/api/src/validations/source-ref.ts`, with valid and invalid vectors in `source_ref_vectors.json`. Both test suites read the file.
+5. **API row** in `packages/api/src/services/source-providers.ts` (name and capabilities; `source-providers.test.ts` holds it to the gateway's ids) and its connect body in `packages/api/src/lib/openapi/sources.ts`. Run `pnpm --filter @onecli/api openapi:write`.
+6. **Dashboard row** in `apps/web/src/lib/screens/sources/source-providers.ts` and `source-provider-ui.ts`: its words and logo, a connect form, and a picker.
+
+Rules every provider keeps:
+
+- **Its egress is guarded.** It talks only to the provider's own endpoint, follows no redirect and caps the size of an answer.
+- **Values are strings and header safe.** A non-string field, an empty value or one outside printable ASCII is `NotHeaderSafe`, never sent.
+- **Errors are fixed words.** Nothing a provider answers reaches a log line, an API answer or the dashboard verbatim, since it may repeat what was sent.
+- **Revocation is the row.** Disconnecting deletes the vault's row first, and every gateway instance drops its session when the row no longer matches.
+
+A worked example, HashiCorp Vault KV v2: references like `vault://<mount>/<path>#<field>` (an optional `?version=` pin), connected with AppRole, a token or JWT, with an optional namespace header. `resolve` reads `GET /v1/<mount>/data/<path>` and takes one string field. `entries` lists with `LIST /v1/<mount>/metadata/<path>`, so it browses. A 403 logs in again once. Its address is checked against private ranges unless the self-hoster allows them.

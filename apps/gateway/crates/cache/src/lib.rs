@@ -52,7 +52,6 @@ pub trait CacheStore: Send + Sync {
     async fn set_raw(&self, key: &str, value: &str, ttl_secs: u64);
 
     /// Delete a key.
-    #[allow(dead_code)]
     async fn del(&self, key: &str);
 
     /// Delete all keys matching a prefix.

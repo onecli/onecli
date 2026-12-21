@@ -42,6 +42,10 @@ use super::{
 pub struct CheckRequest<'a> {
     pub method: &'a str,
     pub url: &'a str,
+    /// The service the request would name, as its `x-onecli-service-id`
+    /// header or a `service-<id>` proxy user does: where more than one of
+    /// the session's services could serve it, the check uses that one.
+    pub service_id: Option<&'a str>,
 }
 
 /// What would happen to the request.
@@ -142,11 +146,34 @@ pub struct CheckAnswer {
     pub service: Option<ServiceRef>,
     pub rule: Option<CheckRule>,
     pub reason: String,
-    /// Set when the usage meter refuses (the code as the meter gave it), or
+    /// Set when the usage meter refuses (the code as the meter gave it),
     /// when the vault has a service for the host that gives the session
-    /// nothing (`not_in_session`, `permission_not_set`, `permission_never`):
-    /// the code a real request would be answered with.
+    /// nothing (`not_in_session`, `permission_not_set`, `permission_never`),
+    /// or when the request names a service the session has none of for it
+    /// (`service_not_found`): the code a real request would be answered with.
     pub code: Option<String>,
+    /// The link a person opens to fix what the answer says: the same link
+    /// the real request's error carries ([`crate::links`]). `None` when
+    /// nothing is for a person to do.
+    pub url: Option<String>,
+    /// The app the request is for, when known.
+    pub app: Option<CheckApp>,
+}
+
+/// The app an answer is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckApp {
+    pub id: String,
+    pub name: String,
+}
+
+impl CheckApp {
+    fn of(provider: Option<&str>, hostname: &str, path: &str) -> Option<Self> {
+        crate::links::app_for(provider, hostname, path).map(|(id, name)| Self {
+            id: id.to_string(),
+            name: name.to_string(),
+        })
+    }
 }
 
 /// Why there is no answer.
@@ -166,6 +193,8 @@ const MORE_THAN_ONE: &str =
 const NEEDS_THE_CREDENTIAL: &str =
     "Which service serves this request can only be told with the service's credential, which a check never reads.";
 const BROKEN_LINK: &str = "This agent session's link to its vault is broken.";
+/// Said when the request names a service the session has none of for it.
+const SERVICE_NOT_FOUND: &str = "The service this request names is not one of this agent session's services for this host. The request would be refused.";
 /// Said when the session includes a service for the request and the vault
 /// has set no permission for it.
 const PERMISSION_NOT_SET: &str = "This agent session includes a service for this host, but what agents may do with it is not set. Ask your person to set it. The request would be sent with no credential.";
@@ -239,6 +268,15 @@ pub async fn check(
     .await
 }
 
+/// A request that names a service the session has none of for it: the
+/// real request is refused with `service_not_found`.
+fn service_not_found() -> CheckAnswer {
+    CheckAnswer {
+        code: Some(crate::response::ERROR_SERVICE_NOT_FOUND.to_string()),
+        ..answer(CheckDecision::Blocked, SERVICE_NOT_FOUND)
+    }
+}
+
 fn answer(decision: CheckDecision, reason: impl Into<String>) -> CheckAnswer {
     CheckAnswer {
         decision,
@@ -246,6 +284,8 @@ fn answer(decision: CheckDecision, reason: impl Into<String>) -> CheckAnswer {
         rule: None,
         reason: reason.into(),
         code: None,
+        url: None,
+        app: None,
     }
 }
 
@@ -267,11 +307,38 @@ async fn check_with(
     let Some(hostname) = url.host_str() else {
         return Err(CheckFailure::InvalidUrl);
     };
-    let method = request.method.to_ascii_uppercase();
     let path = match url.query() {
         Some(query) => format!("{}?{query}", url.path()),
         None => url.path().to_string(),
     };
+    let mut answer = decide(
+        engine, session, request, &url, hostname, &path, cache, meter,
+    )
+    .await?;
+    // An answer about a service names that service's app. Any other names
+    // the app that owns the request's host, when one does.
+    if answer.app.is_none() {
+        answer.app = CheckApp::of(None, hostname, &path);
+    }
+    Ok(answer)
+}
+
+/// The steps of [`check_with`], on the parsed request.
+#[allow(clippy::too_many_arguments)]
+async fn decide(
+    engine: &PolicyEngine,
+    session: &db::SessionRow,
+    request: &CheckRequest<'_>,
+    url: &reqwest::Url,
+    hostname: &str,
+    path: &str,
+    cache: &dyn CacheStore,
+    meter: &dyn UsageMeter,
+) -> Result<CheckAnswer, CheckFailure> {
+    let scheme = url.scheme();
+    let path = path.to_string();
+    let method = request.method.to_ascii_uppercase();
+    let vault_id = Some(session.workspace_id.as_str());
 
     // The destination guard, on the address alone. No name is looked up.
     if crate::egress::check_url(crate::egress::policy(), url.as_str()).is_err() {
@@ -306,31 +373,42 @@ async fn check_with(
         .await
         .map_err(unreadable)?;
 
-    // The secrets: the same rows, the same one per provider, the same rule
-    // shape, with an empty value where the real build puts the secret's.
+    // The secrets: the same rows, the same LLM keys, the same rule shape,
+    // with an empty value where the real build puts the secret's.
     let secrets = engine
         .select_secrets_for_host(session, hostname, &selection)
         .await
         .map_err(unreadable)?;
-    let secret_rules: Vec<InjectionRule> = secret_inject::one_credential_per_llm_provider(&secrets)
-        .into_iter()
-        .map(|secret| secret_injection_rule(secret, ""))
+    let secret_rules: Vec<InjectionRule> = secrets
+        .iter()
+        .map(|secret| secret_injection_rule(secret, "", secret_inject::llm_key(secret, &secrets)))
         .collect();
     let app_connections = engine
         .resolve_app_connections(session, hostname, &selection)
         .await
         .map_err(unreadable)?;
-    let secret_rules = match super::select_secret_rules(
+    // A pin that names nothing here is refused before anything is chosen,
+    // whatever else could serve the call, as a real request is.
+    if super::unknown_pin_choices(
+        request.service_id,
+        &secret_rules,
+        &app_connections,
+        hostname,
+    )
+    .is_some()
+    {
+        return Ok(service_not_found());
+    }
+    let (secret_rules, app_pin) = match super::select_secret_rules(
         secret_rules,
         &app_connections,
         hostname,
         Some(&path),
-        None,
+        request.service_id,
     ) {
-        SecretSelection::Rules { rules, .. } => rules,
-        SecretSelection::Ambiguous(_) | SecretSelection::NotFound(_) => {
-            return Err(CheckFailure::Undecided(MORE_THAN_ONE));
-        }
+        SecretSelection::Rules { rules, app_pin, .. } => (rules, app_pin),
+        SecretSelection::Ambiguous(_) => return Err(CheckFailure::Undecided(MORE_THAN_ONE)),
+        SecretSelection::NotFound(_) => return Ok(service_not_found()),
     };
 
     // The app connection that serves, chosen as a real request chooses it.
@@ -343,7 +421,7 @@ async fn check_with(
                 &app_connections,
                 hostname,
                 Some(&path),
-                None,
+                app_pin.as_deref(),
                 &session.organization_id,
                 &session.workspace_id,
                 cache,
@@ -362,10 +440,10 @@ async fn check_with(
             Ok(AppConnectionResult::NoConnections) => {}
             // A real request goes on with its secret rules alone here.
             Ok(_) | Err(_) if secrets_serve => {}
+            Ok(AppConnectionResult::NotFound { .. }) => return Ok(service_not_found()),
             Ok(
                 AppConnectionResult::Ambiguous { .. }
-                | AppConnectionResult::MultipleProviders { .. }
-                | AppConnectionResult::NotFound { .. },
+                | AppConnectionResult::MultipleProviders { .. },
             ) => return Err(CheckFailure::Undecided(MORE_THAN_ONE)),
             Ok(_) | Err(_) => return Err(CheckFailure::Undecided(NEEDS_THE_CREDENTIAL)),
         }
@@ -409,6 +487,7 @@ async fn check_with(
         session_id: Some(session.id.clone()),
         session_name: None,
         session_token: String::new(),
+        unclaimed_until_ms: session.unclaimed_until_ms,
     };
     let (decision, matched) = policy_engine::preview(
         &ctx,
@@ -426,9 +505,32 @@ async fn check_with(
     // The service whose rule applies on this path, as the request log names it.
     let mut scratch_headers = hyper::HeaderMap::new();
     let mut scratch_path = path.clone();
-    let (_, services) =
+    let (injection_count, services) =
         inject::apply_injections_tracked(&mut scratch_headers, &mut scratch_path, &rules);
     let service = services.into_iter().next();
+
+    // An unclaimed account's request that would carry no credential is
+    // refused where a real one is (`crate::unclaimed`): after a rule's
+    // block, before anything can hold it. Its hourly count is a counter, and
+    // a check moves none.
+    let blocked = matches!(
+        decision,
+        PreviewDecision::Blocked { .. } | PreviewDecision::BlockedByDefault
+    );
+    if let Some(unclaimed_until_ms) = session
+        .unclaimed_until_ms
+        .filter(|_| injection_count == 0 && !blocked)
+    {
+        return Ok(CheckAnswer {
+            decision: CheckDecision::Blocked,
+            service: None,
+            rule: None,
+            reason: crate::response::claim_required_message(hostname, &path, unclaimed_until_ms),
+            code: Some(crate::response::ERROR_CLAIM_REQUIRED.to_string()),
+            url: None,
+            app: None,
+        });
+    }
 
     let (decision, reason) = match decision {
         PreviewDecision::Blocked { rule_name } => (
@@ -458,20 +560,26 @@ async fn check_with(
                 .await
                 .map_err(unreadable)?;
             let unlisted = match unused.not_in_session {
-                Some(super::OutOfSession::Secret(id)) => Some(ServiceRef::secret(id)),
+                Some(super::OutOfSession::Secret(id)) => Some((ServiceRef::secret(id), None)),
                 Some(super::OutOfSession::AppConnections(apps)) => {
-                    super::unlisted_app_for(&apps, hostname, &path)
-                        .map(|app| ServiceRef::app_connection(&app.service_id))
+                    super::unlisted_app_for(&apps, hostname, &path).map(|app| {
+                        (
+                            ServiceRef::app_connection(&app.service_id),
+                            CheckApp::of(Some(&app.provider), hostname, &path),
+                        )
+                    })
                 }
                 None => None,
             };
-            if let Some(service) = unlisted {
+            if let Some((service, app)) = unlisted {
                 return Ok(CheckAnswer {
                     decision: CheckDecision::NoService,
                     reason: "The vault has a service for this host, but this agent session does not include it. A person can add it on the session's page. The request would be sent with no credential.".to_string(),
                     service: Some(service),
                     rule,
                     code: Some(crate::response::ERROR_NOT_IN_SESSION.to_string()),
+                    url: Some(crate::links::session(Some(&session.id), vault_id)),
+                    app,
                 });
             }
             let withheld = super::withheld_for(&unused.withheld, hostname, &path);
@@ -489,6 +597,8 @@ async fn check_with(
                     }),
                     rule,
                     code: Some(crate::response::withheld_code(withheld.why).to_string()),
+                    url: Some(crate::links::service(&withheld.service_id, vault_id)),
+                    app: CheckApp::of(withheld.provider.as_deref(), hostname, &path),
                 },
                 None => CheckAnswer {
                     decision: CheckDecision::NoService,
@@ -496,6 +606,8 @@ async fn check_with(
                     rule,
                     reason: "No service of this agent session serves this host and path. The request would be sent with no credential.".to_string(),
                     code: None,
+                    url: Some(crate::links::add(hostname, &path, vault_id)),
+                    app: None,
                 },
             });
         }
@@ -539,16 +651,28 @@ async fn check_with(
                 rule: None,
                 reason,
                 code,
+                url: None,
+                app: None,
             });
         }
     }
 
+    // A block by a rule links the session's page, as the real refusal does.
+    let url = (decision == CheckDecision::Blocked)
+        .then(|| crate::links::policy(Some(&session.id), vault_id));
+    // The app of the connection that would serve, when one would.
+    let app = serving_connection
+        .as_deref()
+        .and_then(|id| app_connections.iter().find(|c| c.id == id))
+        .and_then(|c| CheckApp::of(Some(&c.provider), hostname, &path));
     Ok(CheckAnswer {
         decision,
         service,
         rule,
         reason,
         code: None,
+        url,
+        app,
     })
 }
 
@@ -800,7 +924,16 @@ mod tests {
     }
 
     async fn ask(world: &World, method: &str, url: &str) -> Result<CheckAnswer, CheckFailure> {
-        check(&world.engine, &world.session, &CheckRequest { method, url }).await
+        check(
+            &world.engine,
+            &world.session,
+            &CheckRequest {
+                method,
+                url,
+                service_id: None,
+            },
+        )
+        .await
     }
 
     /// What a real request to `path` on `HOST` would get: the service its
@@ -829,6 +962,7 @@ mod tests {
             session_id: Some(world.session.id.clone()),
             session_name: None,
             session_token: String::new(),
+            unclaimed_until_ms: None,
         };
         let (decision, _) = policy_engine::evaluate(
             &ctx,
@@ -863,12 +997,22 @@ mod tests {
         let rule = allowed.rule.expect("the rule that allowed it");
         assert_eq!(rule.name, "gwchk-d-r-secret");
         assert!(rule.id.is_some());
+        // Nothing for a person to do, and a host no app owns.
+        assert_eq!(allowed.url, None);
+        assert_eq!(allowed.app, None);
+        let vault = &world.session.workspace_id;
+        let base = context::dashboard_url();
 
         let blocked = ask(&world, "GET", &url("/blocked/x")).await.unwrap();
         assert_eq!(blocked.decision, CheckDecision::Blocked);
         assert_eq!(
             blocked.rule.map(|r| r.name),
             Some(format!("{}r-block", "gwchk-d-"))
+        );
+        // The session's page, as the real refusal links it.
+        assert_eq!(
+            blocked.url,
+            Some(format!("{base}/v/{vault}?session={}", world.session.id))
         );
 
         let held = ask(&world, "POST", &url("/ask/x")).await.unwrap();
@@ -889,6 +1033,25 @@ mod tests {
             .unwrap();
         assert_eq!(none.decision, CheckDecision::NoService);
         assert_eq!(none.service, None);
+        assert_eq!(
+            none.url,
+            Some(format!("{base}/v/{vault}?add=api.elsewhere.test"))
+        );
+
+        // A known app's host: the answer names the app and links its
+        // connect flow, the link the real request's `no_service` carries.
+        let app = ask(&world, "POST", "https://api.resend.com/emails")
+            .await
+            .unwrap();
+        assert_eq!(app.decision, CheckDecision::NoService);
+        assert_eq!(
+            app.app,
+            Some(CheckApp {
+                id: "resend".to_string(),
+                name: "Resend".to_string()
+            })
+        );
+        assert_eq!(app.url, Some(format!("{base}/v/{vault}?add=resend")));
 
         let refused = ask(&world, "GET", "https://10.0.0.1/v1").await.unwrap();
         assert_eq!(refused.decision, CheckDecision::DestinationRefused);
@@ -900,6 +1063,215 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    /// With two of the session's services on one host, the check names the
+    /// one the request would name, as the real request's pin does. A pin
+    /// naming none of them is refused, as the real request is, even where
+    /// one service alone would serve the call.
+    #[tokio::test]
+    async fn check_pg_uses_the_service_the_request_names() {
+        let prefix = "gwchk-pin-";
+        let Some(world) = world(prefix, None).await else {
+            return;
+        };
+        let url = format!("https://{HOST}/v1/things");
+        let pinned = |service_id| CheckRequest {
+            method: "GET",
+            url: &url,
+            service_id,
+        };
+        let refused_as_unknown = |answer: CheckAnswer| {
+            assert_eq!(answer.decision, CheckDecision::Blocked);
+            assert_eq!(
+                answer.code.as_deref(),
+                Some(crate::response::ERROR_SERVICE_NOT_FOUND)
+            );
+            assert_eq!(answer.service, None);
+        };
+
+        refused_as_unknown(
+            check(
+                &world.engine,
+                &world.session,
+                &pinned(Some("no-such-service")),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let pool = &world.engine.pool;
+        let other = format!("{prefix}other");
+        let vault = &world.session.workspace_id;
+        secret(
+            pool,
+            &other,
+            vault,
+            &sealed(&world.engine, &world.org, &other).await,
+        )
+        .await;
+        lists(pool, &world.session.id, &world.org, Listed::Secret(&other)).await;
+        let rule_id = format!("{prefix}r-other");
+        rule(
+            pool,
+            Rule {
+                id: &rule_id,
+                vault,
+                profile: &vault_profile_id(vault),
+                priority: 50,
+                action: "allow",
+                require_approval: false,
+                rate_limit: None,
+                target: ("secret", &[("secret_id", &other)]),
+            },
+        )
+        .await;
+
+        assert_eq!(
+            check(&world.engine, &world.session, &pinned(None)).await,
+            Err(CheckFailure::Undecided(MORE_THAN_ONE))
+        );
+
+        let named = check(&world.engine, &world.session, &pinned(Some(other.as_str())))
+            .await
+            .unwrap();
+        assert_eq!(named.decision, CheckDecision::Allowed);
+        assert_eq!(named.service, Some(ServiceRef::secret(&other)));
+
+        refused_as_unknown(
+            check(
+                &world.engine,
+                &world.session,
+                &pinned(Some("no-such-service")),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+
+    /// A session's two Anthropic keys on one host: a request naming none is
+    /// checked against the default (the lower id), and one naming the other
+    /// against that key, its service and its own permission. The keys are
+    /// on a host of their own, away from the world's generic secret.
+    #[tokio::test]
+    async fn check_pg_names_the_llm_key_the_request_names() {
+        let prefix = "gwchk-llm-";
+        let Some(world) = world(prefix, None).await else {
+            return;
+        };
+        let host = "api.llm-check.test";
+        let pool = &world.engine.pool;
+        let vault = &world.session.workspace_id;
+        let (default, asked) = (format!("{prefix}key-a"), format!("{prefix}key-b"));
+        for (key, require_approval) in [(&default, false), (&asked, true)] {
+            sqlx::query(
+                "INSERT INTO secrets
+                   (id, scope, vault_id, name, type, encrypted_value, host_pattern, updated_at)
+                 VALUES ($1, 'workspace', $2, $1, 'anthropic', $3, $4, now())",
+            )
+            .bind(key)
+            .bind(vault)
+            .bind(sealed(&world.engine, &world.org, key).await)
+            .bind(host)
+            .execute(pool)
+            .await
+            .unwrap();
+            lists(pool, &world.session.id, &world.org, Listed::Secret(key)).await;
+            let rule_id = format!("{key}-rule");
+            rule(
+                pool,
+                Rule {
+                    id: &rule_id,
+                    vault,
+                    profile: &vault_profile_id(vault),
+                    priority: 50,
+                    action: "allow",
+                    require_approval,
+                    rate_limit: None,
+                    target: ("secret", &[("secret_id", key)]),
+                },
+            )
+            .await;
+            // A permission governs its own key, never a sibling's on the
+            // host (`policy_engine::evaluate`): what a person's level is.
+            sqlx::query("UPDATE policy_rules SET source = 'permission' WHERE id = $1")
+                .bind(&rule_id)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        let url = format!("https://{host}/v1/messages");
+        let naming = |service_id| CheckRequest {
+            method: "POST",
+            url: &url,
+            service_id,
+        };
+
+        let unnamed = check(&world.engine, &world.session, &naming(None))
+            .await
+            .unwrap();
+        assert_eq!(unnamed.decision, CheckDecision::Allowed);
+        assert_eq!(unnamed.service, Some(ServiceRef::secret(&default)));
+
+        let named = check(&world.engine, &world.session, &naming(Some(asked.as_str())))
+            .await
+            .unwrap();
+        assert_eq!(named.decision, CheckDecision::NeedsApproval);
+        assert_eq!(named.service, Some(ServiceRef::secret(&asked)));
+    }
+
+    /// A session of an unclaimed account: a request that would carry no
+    /// credential is blocked with the code and the words the real one gets.
+    /// One that carries the session's own, and one a rule blocks, are
+    /// answered as for any session.
+    #[tokio::test]
+    async fn check_pg_tells_an_unclaimed_account_to_claim_where_nothing_would_be_added() {
+        let Some(mut world) = world("gwchk-u-", None).await else {
+            return;
+        };
+        // 22 Dec 2026, 10:00 UTC.
+        sqlx::query(
+            "UPDATE organizations SET unclaimed_until = '2026-12-22 10:00:00' WHERE id = $1",
+        )
+        .bind(&world.org)
+        .execute(&world.engine.pool)
+        .await
+        .unwrap();
+        world.session = db::find_session_by_id_in_organization(
+            &world.engine.pool,
+            &world.org,
+            &world.session.id,
+        )
+        .await
+        .unwrap()
+        .expect("the session, now of an unclaimed organization");
+        let url = |path: &str| format!("https://{HOST}{path}");
+
+        let bare = ask(&world, "GET", "https://api.elsewhere.test/v1")
+            .await
+            .unwrap();
+        assert_eq!(bare.decision, CheckDecision::Blocked);
+        assert_eq!(bare.code.as_deref(), Some("claim_required"));
+        assert_eq!(
+            bare.reason,
+            "api.elsewhere.test is not connected yet: this OneCLI account waits for your person to claim it. \
+             It ends on 22 Dec. Run `onecli status` for the link."
+        );
+        assert_eq!((bare.service, bare.rule), (None, None));
+
+        let own = ask(&world, "GET", &url("/v1/things")).await.unwrap();
+        assert_eq!((own.decision, own.code), (CheckDecision::Allowed, None));
+        let held = ask(&world, "POST", &url("/ask/x")).await.unwrap();
+        assert_eq!(
+            (held.decision, held.code),
+            (CheckDecision::NeedsApproval, None)
+        );
+        let blocked = ask(&world, "GET", &url("/blocked/x")).await.unwrap();
+        assert_eq!(
+            (blocked.decision, blocked.code),
+            (CheckDecision::Blocked, None)
+        );
+        assert!(blocked.rule.is_some(), "the rule's own block, named");
     }
 
     /// A usage meter that writes down what it is asked and told, and
@@ -940,7 +1312,11 @@ mod tests {
     impl UsageMeter for DefaultMeter {}
 
     async fn ask_with(world: &World, url: &str, meter: &dyn UsageMeter) -> CheckAnswer {
-        let request = CheckRequest { method: "GET", url };
+        let request = CheckRequest {
+            method: "GET",
+            url,
+            service_id: None,
+        };
         check_with(&world.engine, &world.session, &request, &NoStore, meter)
             .await
             .unwrap()
@@ -1010,6 +1386,8 @@ mod tests {
                 rule: None,
                 reason: REFUSAL_WORDS.to_string(),
                 code: Some(REFUSAL_CODE.to_string()),
+                url: None,
+                app: None,
             }
         );
 
@@ -1116,6 +1494,7 @@ mod tests {
             let request = CheckRequest {
                 method: "GET",
                 url: &url,
+                service_id: None,
             };
             for _ in 0..5 {
                 assert_eq!(
@@ -1297,6 +1676,10 @@ mod tests {
         assert_eq!(answer.decision, CheckDecision::NoService);
         assert_eq!(answer.code.as_deref(), Some("not_in_session"));
         assert_eq!(answer.service, Some(ServiceRef::secret(&unlisted)));
+        assert_eq!(
+            answer.url,
+            Some(crate::links::session(Some(&world.session.id), Some(vault)))
+        );
         assert!(
             answer
                 .reason
@@ -1323,6 +1706,7 @@ mod tests {
         let answer = ask(&world, "GET", &url).await.unwrap();
         assert_eq!(answer.decision, CheckDecision::Allowed);
         assert_eq!(answer.code, None);
+        assert_eq!(answer.url, None);
         assert_eq!(answer.service, Some(ServiceRef::secret(&unlisted)));
     }
 
@@ -1381,6 +1765,7 @@ mod tests {
             let request = CheckRequest {
                 method: "GET",
                 url: &url,
+                service_id: None,
             };
             check(engine, session, &request).await.unwrap()
         }

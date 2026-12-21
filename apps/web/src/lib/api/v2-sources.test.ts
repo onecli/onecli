@@ -6,7 +6,8 @@ const apiFetch = vi.hoisted(() =>
 );
 vi.mock("@/lib/api-fetch", () => ({ apiFetch }));
 
-const { list } = await import("./v2-sources");
+const { check, connect, disconnect, entries, get, list } =
+  await import("./v2-sources");
 const { V2ApiError } = await import("./v2-client");
 
 const SOURCE = {
@@ -14,6 +15,9 @@ const SOURCE = {
   provider: "bitwarden",
   name: "Team vault",
   status: "paired",
+  capabilities: { browse: false, search: true },
+  usedBy: 2,
+  sessionsCanList: false,
   lastConnectedAt: null,
   createdAt: "2026-11-04T10:00:00.000Z",
 };
@@ -79,6 +83,70 @@ describe("/v2/vaults/{id}/sources client", () => {
       status: 404,
       code: "not_found",
       requestId: "req-7",
+    });
+  });
+});
+
+describe("/v2/sources/{id} client", () => {
+  const TOKEN = "ops_planted-service-account-token";
+
+  it("reads one source by its id", async () => {
+    apiFetch.mockResolvedValue(
+      json({ ...SOURCE, live: { connected: true, problem: null } }),
+    );
+    await get("a/b");
+    expect(call().path).toBe("/v2/sources/a%2Fb");
+    expect(call().init?.method).toBe("GET");
+  });
+
+  it("connects with what was typed in the body alone", async () => {
+    apiFetch.mockResolvedValue(json(SOURCE, 201));
+    await connect("vault-1", {
+      provider: "onepassword",
+      serviceAccountToken: TOKEN,
+    });
+    expect(call().path).toBe("/v2/vaults/vault-1/sources");
+    expect(call().init?.method).toBe("POST");
+    expect(JSON.parse(String(call().init?.body))).toEqual({
+      provider: "onepassword",
+      serviceAccountToken: TOKEN,
+    });
+    expect(call().path).not.toContain(TOKEN);
+  });
+
+  it("disconnects with DELETE and no body", async () => {
+    apiFetch.mockResolvedValue(new Response(null, { status: 204 }));
+    await expect(disconnect("src-1")).resolves.toBeUndefined();
+    expect(call().path).toBe("/v2/sources/src-1");
+    expect(call().init?.method).toBe("DELETE");
+    expect(call().init?.body).toBeUndefined();
+  });
+
+  it("lists entries under a parent, by a search and a cursor, in the query", async () => {
+    apiFetch.mockResolvedValue(json({ data: [], nextCursor: null }));
+    await entries("src-1", { parent: "v1/i1", search: "open", cursor: "c2" });
+    const url = new URL(String(call().path), "http://x");
+    expect(url.pathname).toBe("/v2/sources/src-1/entries");
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      parent: "v1/i1",
+      search: "open",
+      cursor: "c2",
+    });
+  });
+
+  it("leaves out what is not given", async () => {
+    apiFetch.mockResolvedValue(json({ data: [], nextCursor: null }));
+    await entries("src-1");
+    expect(call().path).toBe("/v2/sources/src-1/entries");
+  });
+
+  it("checks a reference in the body", async () => {
+    apiFetch.mockResolvedValue(json({ found: true }));
+    await check("src-1", "op://v/i/f");
+    expect(call().path).toBe("/v2/sources/src-1/checks");
+    expect(call().init?.method).toBe("POST");
+    expect(JSON.parse(String(call().init?.body))).toEqual({
+      ref: "op://v/i/f",
     });
   });
 });

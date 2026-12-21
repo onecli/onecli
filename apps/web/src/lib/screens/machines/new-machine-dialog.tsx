@@ -17,7 +17,6 @@ import { CreatedAuthKey } from "./created-auth-key";
 import { FirstKeyFailed } from "./first-key-failed";
 import {
   AUTH_KEY_SHOWN_WORDS,
-  DEFAULT_AUTH_KEY_EXPIRY,
   FIRST_AUTH_KEY_NAME,
   FIRST_KEY_LOST,
   createAuthKeyProblem,
@@ -35,11 +34,7 @@ export interface NewMachineDialogProps {
   onCloseAutoFocus?: (event: Event) => void;
 }
 
-const EMPTY_DRAFT: NewMachineDraft = {
-  name: "",
-  description: "",
-  expiry: DEFAULT_AUTH_KEY_EXPIRY,
-};
+const EMPTY_DRAFT: NewMachineDraft = { name: "", description: "" };
 
 const STEP_WORDS = {
   form: {
@@ -107,10 +102,7 @@ export const NewMachineDialog = ({
     createKey
       .mutateAsync({
         machineId: machine.id,
-        authKey: {
-          name: FIRST_AUTH_KEY_NAME,
-          expiresInDays: Number(draft.expiry),
-        },
+        authKey: { name: FIRST_AUTH_KEY_NAME },
         reveal: setToken,
       })
       .catch((error: unknown) => {

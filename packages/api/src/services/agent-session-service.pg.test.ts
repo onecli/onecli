@@ -113,6 +113,7 @@ const start = (
 const reset = async () => {
   await db.auditLog.deleteMany({ where: { organizationId: { in: ORGS } } });
   await db.agentSession.deleteMany({ where: { organizationId: { in: ORGS } } });
+  await db.requestLog.deleteMany({ where: { workspaceId: { in: VAULTS } } });
   await db.managingKey.deleteMany({ where: { organizationId: { in: ORGS } } });
   await db.policyRuleV2.deleteMany({ where: { workspaceId: { in: VAULTS } } });
   await db.vaultConnection.deleteMany({ where: { id: { startsWith: P } } });
@@ -266,7 +267,7 @@ describe.skipIf(!PROOF_URL)("agent sessions (real PostgreSQL)", () => {
     it("makes a session with the chosen services and a token shown once", async () => {
       const { session, token } = await start(person(), {
         services: [KEY_A, APP_A],
-        sourceIds: [SOURCE],
+        sourceIds: [],
         kind: "claude",
       });
       expect(token).toMatch(/^oc_agent_/);
@@ -275,7 +276,7 @@ describe.skipIf(!PROOF_URL)("agent sessions (real PostgreSQL)", () => {
         vault: { id: VAULT, name: VAULT },
         kind: "claude",
         status: "live",
-        serviceCount: 3,
+        serviceCount: 2,
         startedBy: { via: "dashboard", person: USER, keyName: null },
       });
       expect(session.name).toMatch(/^claude-[0-9a-f]{4}$/);
@@ -283,7 +284,6 @@ describe.skipIf(!PROOF_URL)("agent sessions (real PostgreSQL)", () => {
         expect.arrayContaining([
           [KEY_A, "api_key"],
           [APP_A, "app"],
-          [SOURCE, "source"],
         ]),
       );
       // Only the id inside the token and its hash are stored.
@@ -313,7 +313,7 @@ describe.skipIf(!PROOF_URL)("agent sessions (real PostgreSQL)", () => {
       expect(text).not.toContain(row.secretHash);
     });
 
-    it('"all" takes every service the vault has now, its own and the shared ones, and never a source', async () => {
+    it('"all" takes every service the vault has now, its own and the shared ones', async () => {
       linkHooks.initServiceLinkHooks({
         linkedServiceIds: async (_client, ask) =>
           ask.table === "secret" ? [ORG_KEY, OTHER_KEY, VAULT_2_KEY] : [],
@@ -324,7 +324,28 @@ describe.skipIf(!PROOF_URL)("agent sessions (real PostgreSQL)", () => {
       expect(session.services.map((s) => s.id).sort()).toEqual(
         [APP_A, KEY_A, ORG_KEY].sort(),
       );
-      expect(session.services.some((s) => s.kind === "source")).toBe(false);
+    });
+
+    it("refuses any secret manager, and writes nothing", async () => {
+      const before = await db.agentSession.count();
+      for (const sourceIds of [[SOURCE], [VAULT_2_SOURCE], [`${P}nothing`]]) {
+        const err = await start(person(), { sourceIds }).catch(
+          (caught: unknown) => caught,
+        );
+        expect(err).toBeInstanceOf(errors.ServiceError);
+        expect(err).toMatchObject({
+          code: "UNPROCESSABLE",
+          details: [
+            {
+              field: "sourceIds",
+              issue: "source_not_listable",
+              message:
+                "Secret managers are no longer added to sessions. Point a key at an item instead.",
+            },
+          ],
+        });
+      }
+      expect(await db.agentSession.count()).toBe(before);
     });
 
     it("refuses the whole start when one id is not a live service of that vault", async () => {
@@ -340,11 +361,6 @@ describe.skipIf(!PROOF_URL)("agent sessions (real PostgreSQL)", () => {
         data: { deletedAt: NOW },
       });
       expect(await codeOf(start())).toBe("NOT_FOUND");
-      expect(
-        await codeOf(
-          start(person(), { services: [], sourceIds: [VAULT_2_SOURCE] }),
-        ),
-      ).toBe("NOT_FOUND");
       expect(await db.agentSession.count()).toBe(before);
     });
 
@@ -386,18 +402,12 @@ describe.skipIf(!PROOF_URL)("agent sessions (real PostgreSQL)", () => {
       expect(edge.session.expiresAt).toEqual(new Date(NOW.getTime() + 300_000));
     });
 
-    it("a name a live session on the vault holds is refused, and is free once that one is over", async () => {
+    // A name is a label, not a handle: a session is found by its id.
+    it("a name a live session on the vault has may be another's too", async () => {
       const first = await start(person(), { name: "boat" });
-      expect(await codeOf(start(person(), { name: "boat" }))).toBe("CONFLICT");
-      // The same name on another vault is another matter.
-      const elsewhere = await start(person(), {
-        vaultId: VAULT_2,
-        services: [],
-        name: "boat",
-      });
-      expect(elsewhere.session.name).toBe("boat");
-      await sessions.endAgentSession(person(), first.session.id, NOW);
-      expect(await codeOf(start(person(), { name: "boat" }))).toBe("ok");
+      const second = await start(person(), { name: "boat" });
+      expect(second.session.name).toBe("boat");
+      expect(second.session.id).not.toBe(first.session.id);
     });
 
     it("two starts cannot both pass the limit on live sessions", async () => {
@@ -762,6 +772,78 @@ describe.skipIf(!PROOF_URL)("agent sessions (real PostgreSQL)", () => {
       ]);
       expect(b.session.id).not.toBe(c.session.id);
     });
+
+    it("counts the requests each session sent, whatever was decided", async () => {
+      const busy = await start(person(), { name: "busy" });
+      await start(person(), { name: "quiet" });
+      const elsewhere = await start(person(), {
+        name: "elsewhere",
+        vaultId: VAULT_2,
+        services: [],
+      });
+      const theirs = await db.agentSession.findFirstOrThrow({
+        where: { organizationId: OTHER_ORG },
+      });
+      /** A request as the gateway logs it. */
+      const sent = (
+        session: { id: string; vaultId: string },
+        decision: string | null,
+        extra: { createdAt?: Date; workspaceId?: string } = {},
+      ) =>
+        db.requestLog.create({
+          data: {
+            workspaceId: session.vaultId,
+            agentSessionId: session.id,
+            method: "GET",
+            host: "api.example.com",
+            path: "/",
+            provider: "custom",
+            status: decision === "blocked" ? 403 : 200,
+            latencyMs: 12,
+            injectionCount: 0,
+            decision,
+            ...extra,
+          },
+        });
+      await sent(busy.session, "allowed");
+      await sent(busy.session, "blocked");
+      // A row from before decisions were written.
+      await sent(busy.session, null);
+      // A row stamped before the session's own time: its Activity tab lists
+      // it, so it counts. No clock decides the number.
+      await sent(busy.session, "allowed", {
+        createdAt: new Date(Date.now() - 60 * 60_000),
+      });
+      // A row that names the session on another vault is not its own.
+      await sent(busy.session, "allowed", { workspaceId: VAULT_2 });
+      await sent(elsewhere.session, "allowed");
+      await sent(theirs, "allowed");
+
+      const listed = await sessions.listAgentSessions(
+        person(),
+        {},
+        {
+          where: {},
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+          take: 50,
+        },
+        NOW,
+      );
+      expect(listed.map((s) => [s.name, s.requestCount]).sort()).toEqual([
+        ["busy", 4],
+        ["elsewhere", 1],
+        ["quiet", 0],
+      ]);
+      // One read of a session says the same as its row in the list.
+      expect(
+        (await sessions.getAgentSession(person(), busy.session.id, NOW))
+          .requestCount,
+      ).toBe(4);
+      // A session that has just started has sent nothing.
+      expect(
+        (await start(person(), { name: "new" })).session.requestCount,
+      ).toBe(0);
+    });
   });
 
   describe("changing", () => {
@@ -834,16 +916,15 @@ describe.skipIf(!PROOF_URL)("agent sessions (real PostgreSQL)", () => {
     it("renames and moves the end of a live session, and refuses one that is over", async () => {
       const { session } = await start(person(), { name: "one" });
       await start(person(), { name: "two" });
+      // The name of another live session is no refusal.
       expect(
-        await codeOf(
-          sessions.changeAgentSession(
-            person(),
-            session.id,
-            { name: "two" },
-            NOW,
-          ),
+        await sessions.changeAgentSession(
+          person(),
+          session.id,
+          { name: "two" },
+          NOW,
         ),
-      ).toBe("CONFLICT");
+      ).toMatchObject({ name: "two" });
       const changed = await sessions.changeAgentSession(
         person(),
         session.id,
@@ -888,18 +969,23 @@ describe.skipIf(!PROOF_URL)("agent sessions (real PostgreSQL)", () => {
       ).toBe("CONFLICT");
     });
 
-    it("adds and removes a service or a source of its own vault only", async () => {
+    it("adds and removes a service of its own vault only, never a secret manager", async () => {
       const { session } = await start();
       const ids = async () =>
         (await sessions.getAgentSession(person(), session.id, NOW)).services
           .map((s) => s.id)
           .sort();
       await sessions.addAgentSessionService(person(), session.id, APP_A, NOW);
-      await sessions.addAgentSessionService(person(), session.id, SOURCE, NOW);
       // Adding what it has already changes nothing.
       await sessions.addAgentSessionService(person(), session.id, APP_A, NOW);
-      expect(await ids()).toEqual([APP_A, KEY_A, SOURCE].sort());
-      for (const id of [VAULT_2_KEY, OTHER_KEY, VAULT_2_SOURCE, ORG_KEY]) {
+      expect(await ids()).toEqual([APP_A, KEY_A].sort());
+      for (const id of [
+        SOURCE,
+        VAULT_2_KEY,
+        OTHER_KEY,
+        VAULT_2_SOURCE,
+        ORG_KEY,
+      ]) {
         expect(
           await codeOf(
             sessions.addAgentSessionService(person(), session.id, id, NOW),
@@ -913,7 +999,7 @@ describe.skipIf(!PROOF_URL)("agent sessions (real PostgreSQL)", () => {
         KEY_A,
         NOW,
       );
-      expect(await ids()).toEqual([APP_A, SOURCE].sort());
+      expect(await ids()).toEqual([APP_A]);
       // Taking away what it does not have changes nothing, and writes nothing.
       const audited = () =>
         db.auditLog.count({
@@ -931,12 +1017,6 @@ describe.skipIf(!PROOF_URL)("agent sessions (real PostgreSQL)", () => {
         person(),
         session.id,
         APP_A,
-        NOW,
-      );
-      await sessions.removeAgentSessionService(
-        person(),
-        session.id,
-        SOURCE,
         NOW,
       );
       const empty = await sessions.getAgentSession(person(), session.id, NOW);
@@ -974,8 +1054,9 @@ describe.skipIf(!PROOF_URL)("agent sessions (real PostgreSQL)", () => {
       // The database lets a session's row name any key, app or source: its
       // links to them carry no organization and no vault. The writers never
       // make such a row. If one is ever there, the read must not list it:
-      // every row is held again to the vault's own services, the ones
-      // shared with it and its own sources.
+      // every row is held again to the vault's own services and the ones
+      // shared with it. A row naming a secret manager, even the vault's
+      // own (written before they left sessions), is never listed.
       const { session } = await start(person(), { services: [KEY_A] });
       const row = { organizationId: ORG, sessionId: session.id };
       await db.agentSessionAccess.createMany({
@@ -988,12 +1069,14 @@ describe.skipIf(!PROOF_URL)("agent sessions (real PostgreSQL)", () => {
           { ...row, secretId: ORG_KEY },
           // Another vault's source.
           { ...row, externalSourceId: VAULT_2_SOURCE },
+          // The vault's own source, an old row.
+          { ...row, externalSourceId: SOURCE },
         ],
       });
       // The control: the rows are stored.
       expect(
         await db.agentSessionAccess.count({ where: { sessionId: session.id } }),
-      ).toBe(5);
+      ).toBe(6);
 
       const read = await sessions.getAgentSession(person(), session.id, NOW);
       expect(read.services.map((s) => s.id)).toEqual([KEY_A]);
@@ -1039,52 +1122,20 @@ describe.skipIf(!PROOF_URL)("agent sessions (real PostgreSQL)", () => {
     });
   });
 
-  describe("asked before a later start", () => {
-    it("gives every refusal of a start and makes nothing", async () => {
-      const ask = (input: {
-        organizationId: string;
-        vaultId: string;
-        name?: string;
-      }) =>
-        db.$transaction((tx) =>
-          sessions.assertCanStartAgentSessionInTx(tx, input, NOW),
-        );
-      const before = await db.agentSession.count();
-      await ask({ organizationId: ORG, vaultId: VAULT, name: "free" });
-      expect(
-        await codeOf(ask({ organizationId: ORG, vaultId: OTHER_VAULT })),
-      ).toBe("NOT_FOUND");
-      expect(
-        await codeOf(ask({ organizationId: ORG, vaultId: BARE_VAULT })),
-      ).toBe("CONFLICT");
-      await start(person(), { name: "taken" });
-      expect(
-        await codeOf(
-          ask({ organizationId: ORG, vaultId: VAULT, name: "taken" }),
-        ),
-      ).toBe("CONFLICT");
-      // The same name on another vault is free.
-      await ask({ organizationId: ORG, vaultId: VAULT_2, name: "taken" });
-      providers.initResourceHooks({
-        ...providers.getResourceHooks(),
-        beforeStartAgentSession: async () => {
-          throw new errors.ServiceError("FORBIDDEN", "plan limit");
-        },
-      });
-      expect(await codeOf(ask({ organizationId: ORG, vaultId: VAULT }))).toBe(
-        "FORBIDDEN",
-      );
-      expect(await db.agentSession.count()).toBe(before + 1);
-    });
-  });
-
   describe("listed by a service", () => {
     it("lists only the caller's sessions that were given it", async () => {
       const a = await start(person(), { name: "has-a", services: [KEY_A] });
       const b = await start(person(), {
         name: "has-app",
         services: [APP_A],
-        sourceIds: [SOURCE],
+      });
+      // An old row naming a secret manager: no list finds it by it.
+      await db.agentSessionAccess.create({
+        data: {
+          organizationId: ORG,
+          sessionId: b.session.id,
+          externalSourceId: SOURCE,
+        },
       });
       const over = await start(person(), { name: "over", services: [KEY_A] });
       await sessions.endAgentSession(person(), over.session.id, NOW);
@@ -1116,9 +1167,7 @@ describe.skipIf(!PROOF_URL)("agent sessions (real PostgreSQL)", () => {
       expect(await names(person(), { serviceId: APP_A })).toEqual([
         b.session.name,
       ]);
-      expect(await names(person(), { serviceId: SOURCE })).toEqual([
-        b.session.name,
-      ]);
+      expect(await names(person(), { serviceId: SOURCE })).toEqual([]);
       expect(
         await names(person(), { serviceId: KEY_A, vaultId: VAULT_2 }),
       ).toEqual([]);
@@ -1251,22 +1300,22 @@ describe.skipIf(!PROOF_URL)("agent sessions (real PostgreSQL)", () => {
       return reads;
     };
 
-    /** The sessions each count of services names, while `run` runs. */
-    const countedSessions = async (run: () => Promise<unknown>) => {
+    /** The sessions each read of service rows names, while `run` runs. */
+    const readSessions = async (run: () => Promise<unknown>) => {
       const model = db.agentSessionAccess;
-      const count = model.groupBy;
+      const read = model.findMany;
       const named: string[][] = [];
-      Reflect.set(model, "groupBy", (...args: unknown[]) => {
+      Reflect.set(model, "findMany", (...args: unknown[]) => {
         const [{ where }] = args as [
           { where: { sessionId: { in: string[] } } },
         ];
         named.push([...where.sessionId.in].sort());
-        return Reflect.apply(count, model, args);
+        return Reflect.apply(read, model, args);
       });
       try {
         await run();
       } finally {
-        Reflect.set(model, "groupBy", count);
+        Reflect.set(model, "findMany", read);
       }
       return named;
     };
@@ -1290,7 +1339,7 @@ describe.skipIf(!PROOF_URL)("agent sessions (real PostgreSQL)", () => {
       return { asked, restore: () => access.initAccessCheck(real) };
     };
 
-    it("counts services in the database, asks the link hook once for all the vaults, and reads who can use them once a starter", async () => {
+    it("reads the services once a vault, asks the link hook once for all the vaults, and reads who can use them once a starter", async () => {
       const asks = { oneVault: 0, manyVaults: 0 };
       linkHooks.initServiceLinkHooks({
         linkedServiceIds: async (_client, ask) => {
@@ -1330,23 +1379,13 @@ describe.skipIf(!PROOF_URL)("agent sessions (real PostgreSQL)", () => {
       const { asked, restore } = await countedAccessCheck();
       try {
         let listed: Awaited<ReturnType<typeof sessions.listAgentSessions>> = [];
-        let counted: string[][] = [];
-        // No service row is loaded for a list: the database counts.
-        expect(
-          await serviceRowReads(async () => {
-            counted = await countedSessions(async () => {
-              listed = await sessions.listAgentSessions(
-                person(),
-                {},
-                page,
-                NOW,
-              );
-            });
-          }),
-        ).toBe(0);
-        // One count a vault, each over that vault's sessions alone. One
-        // count over every vault joins six tables a vault, and the
+        // A list names each session's services, so it reads their rows:
+        // one read a vault, each over that vault's sessions alone. One
+        // read over every vault joins six tables a vault, and the
         // database then takes longer to plan the read than to run it.
+        const counted = await readSessions(async () => {
+          listed = await sessions.listAgentSessions(person(), {}, page, NOW);
+        });
         const idsOn = (vaultId: string) =>
           listed
             .filter((row) => row.vaultId === vaultId)
@@ -1368,15 +1407,14 @@ describe.skipIf(!PROOF_URL)("agent sessions (real PostgreSQL)", () => {
         ).toEqual(
           given.map(([name, , ids]) => [name, ids.length, "live"]).sort(),
         );
-        expect(mine.every((row) => !("services" in row))).toBe(true);
-        // The count is the number one session's own read lists. And the
-        // control of the counter: one session's read does load its rows.
+        // A row is told what one session's own read is told, which reads
+        // its rows once.
         for (const row of mine) {
           let one: Awaited<ReturnType<typeof sessions.getAgentSession>>;
           expect(
             await serviceRowReads(async () => {
               one = await sessions.getAgentSession(person(), row.id, NOW);
-              expect(one.services).toHaveLength(row.serviceCount);
+              expect(one.services).toEqual(row.services);
               expect(one.serviceCount).toBe(row.serviceCount);
             }),
           ).toBe(1);

@@ -980,7 +980,9 @@ describe.skipIf(!PROOF_URL)("/v2/approvals (real PostgreSQL)", () => {
       ]);
     });
 
-    it("a session with a source is not said to lack a service the source may hold", async () => {
+    it("an old row naming a secret manager does not stand in for a service", async () => {
+      // Left by an earlier build, which gave sessions sources: no read
+      // counts it now.
       await db.vaultConnection.create({
         data: {
           id: SOURCE,
@@ -1000,9 +1002,16 @@ describe.skipIf(!PROOF_URL)("/v2/approvals (real PostgreSQL)", () => {
           },
         }),
       ];
-      expect((await listed(`?vault=${V1}`)).data.map((row) => row.id)).toEqual([
-        "ap-s",
-      ]);
+      expect((await listed(`?vault=${V1}`)).data.map((row) => row.id)).toEqual(
+        [],
+      );
+      const res = await patch("ap-s", { vault: V1, decision: "approve" });
+      expect(await refusal(res)).toEqual({
+        status: 409,
+        code: "conflict",
+        message: NO_SERVICE,
+      });
+      expect(decisions).toEqual([]);
     });
   });
 

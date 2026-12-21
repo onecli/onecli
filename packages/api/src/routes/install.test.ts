@@ -116,6 +116,7 @@ describe("GET /cli — script shape", () => {
       ["cursor", "cursor"],
       ["codex", "codex"],
       ["hermes", "hermes"],
+      ["jcode", "jcode"],
       ["opencode", "opencode"],
       ["openclaw", "openclaw"],
     ]) {

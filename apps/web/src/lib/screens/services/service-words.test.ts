@@ -3,6 +3,7 @@ import { V2ApiError } from "@/lib/api/v2-client";
 import type { Service } from "@/lib/api/v2-services";
 import {
   KIND_WORDS,
+  briefSummaryWords,
   dayOf,
   deleteServiceWarning,
   destroyServiceWarning,
@@ -12,6 +13,7 @@ import {
   stateWords,
   summaryWords,
   unusedFlag,
+  withProvider,
   worksOn,
 } from "./service-words";
 import { SERVICE_WRITES, serviceWriteProblem } from "./service-writes";
@@ -34,6 +36,22 @@ const refusal = (status: number) =>
     details: [],
     requestId: "req-1",
   });
+
+describe("the brief permission word of a picker row", () => {
+  it.each([
+    [summary("allow"), null],
+    [summary("allow", 24), null],
+    [summary("ask"), { tone: "ask", text: "Needs approval" }],
+    [summary("allow", 0, 3), { tone: "ask", text: "Needs approval" }],
+    [summary("allow", 20, 4), { tone: "mixed", text: "Some need approval" }],
+    [summary("allow", 20, 0, 4), { tone: "mixed", text: "Partly allowed" }],
+    [summary("allow", 0, 0, 3), { tone: "never", text: "No tool allowed" }],
+    [summary("never"), { tone: "off", text: "Never" }],
+    [summary(null), { tone: "unset", text: "Not set" }],
+  ])("%j reads %j, with no count", (given, words) => {
+    expect(briefSummaryWords(given)).toEqual(words);
+  });
+});
 
 describe("the permission summary of a list row", () => {
   it("a key says its one level", () => {
@@ -94,6 +112,19 @@ describe("the permission summary of a list row", () => {
     expect(summaryWords(summary("ask", 0, 2, 1)).text).toBe(
       "2 need approval, 1 never",
     );
+  });
+});
+
+describe("a service's name with its provider", () => {
+  it("puts the provider first", () => {
+    expect(withProvider("Gmail", "ada@example.com")).toBe(
+      "Gmail: ada@example.com",
+    );
+  });
+
+  it("says a name that is the provider's own once, whatever its case", () => {
+    expect(withProvider("Gmail", " gmail ")).toBe(" gmail ");
+    expect(withProvider("Anthropic", "Anthropic")).toBe("Anthropic");
   });
 });
 
@@ -202,21 +233,6 @@ describe("what a refused service write says", () => {
     );
   });
 
-  it("explains a move that the API refuses, by status", () => {
-    expect(serviceWriteProblem(refusal(403), "move").message).toBe(
-      "You do not have permission to move this service to that vault.",
-    );
-    expect(serviceWriteProblem(refusal(404), "move").message).toBe(
-      "This service, or the vault you picked, no longer exists.",
-    );
-    expect(serviceWriteProblem(refusal(409), "move").message).toBe(
-      "This service cannot be moved there. Either that vault already has a service with this name, or a rule names this key.",
-    );
-    expect(serviceWriteProblem(refusal(422), "move").message).toBe(
-      "A connected app cannot be moved. Connect it again in the other vault.",
-    );
-  });
-
   it("names both reasons for a 403 on a save that asks for approval, one otherwise", () => {
     expect(
       serviceWriteProblem(refusal(403), "permissions", { asks: true }).message,
@@ -233,7 +249,6 @@ describe("what a refused service write says", () => {
 
   const PLAIN = [
     ["rename", "Could not rename the service. Nothing changed. Try again."],
-    ["move", "Could not move the service. Nothing changed. Try again."],
     ["delete", "Could not delete the service. Nothing changed. Try again."],
     // A failed save says the changes are kept.
     ["permissions", "Could not save. Your changes are still here. Try again."],
@@ -272,7 +287,7 @@ describe("what a refused service write says", () => {
       "These permissions no longer fit this service. Reload the page and try again.",
     );
     expect(serviceWriteProblem(refusal(422), "replaceValue").message).toBe(
-      "This value cannot be used for this key. A key read from 1Password is changed in 1Password, and a key sent in the URL path cannot hold / ? # % or spaces.",
+      "This value cannot be used for this key. A key sent in the URL path cannot hold / ? # % or spaces.",
     );
     expect(serviceWriteProblem(refusal(409), "replaceValue").message).toBe(
       "This key changed since you opened it. Reload the page to see the new version, then try again.",
