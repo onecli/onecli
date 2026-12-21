@@ -41,7 +41,7 @@ describe("PendingDashboard", () => {
   // vault the `/v2` lookup has not found yet): the landing's picture, not
   // a guessed page of blocks.
   it("draws the landing skeleton on an address that only forwards", () => {
-    for (const path of ["/org", "/v/v1", "/o/o1/settings"]) {
+    for (const path of ["/org", "/o/o1/settings"]) {
       const page = view(path);
       expect(page.querySelector("[data-pending-landing]"), path).not.toBeNull();
       expect(page.querySelectorAll("[aria-busy]"), path).toHaveLength(1);
@@ -64,6 +64,15 @@ describe("PendingDashboard", () => {
       expect(page.querySelector(".bg-canvas"), path).toBeNull();
       cleanup();
     }
+  });
+
+  it("draws the page it is given in the shell's panel, in place of the blocks", () => {
+    state.pathname = "/o/o1/v/v1/sessions";
+    const page = render(
+      <PendingDashboard page={<p data-testid="own">own picture</p>} />,
+    ).container;
+    expect(page.querySelector(".max-w-6xl [data-testid=own]")).not.toBeNull();
+    expect(page.querySelector(".max-w-6xl [aria-busy]")).toBeNull();
   });
 
   it("never falls back to a spinner or loading text", () => {

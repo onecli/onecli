@@ -270,6 +270,20 @@ fn level_match<'a>(
             rank: strictness_rank(rule),
             rule,
         });
+    match (custom, service_match(&ordered, request, body)) {
+        (Some(c), Some(i)) => Some(if i.rank < c.rank { i } else { c }),
+        (c, i) => c.or(i),
+    }
+}
+
+/// The service layer of one level (see [`level_match`]): the strictest of
+/// the services `request` carries, each decided by its first matching
+/// permission rule in `ordered`, the earliest on a tie.
+fn service_match<'a>(
+    ordered: &[&'a NewRule],
+    request: &PolicyRequest,
+    body: ConditionBody<'_>,
+) -> Option<LevelMatch<'a>> {
     // Services already decided by their first match. A request carries a
     // handful of services, so a linear scan beats a set.
     let mut decided: Vec<&str> = Vec::new();
@@ -285,10 +299,30 @@ fn level_match<'a>(
             service = Some(LevelMatch { rank, rule });
         }
     }
-    match (custom, service) {
-        (Some(c), Some(i)) => Some(if i.rank < c.rank { i } else { c }),
-        (c, i) => c.or(i),
-    }
+    service
+}
+
+/// The permission rule that decides for the services `request` carries,
+/// alone: each level's service layer, the stricter of the two, the org's on
+/// a tie. `None` when no carried service has a permission rule. Every other
+/// rule is left out: none of them turns on which credential a request
+/// carries.
+pub(super) fn carried_service_rule<'a>(
+    rules: &'a [NewRule],
+    request: &PolicyRequest,
+    body: ConditionBody<'_>,
+) -> Option<&'a NewRule> {
+    [Scope::Organization, Scope::Workspace]
+        .into_iter()
+        .filter_map(|scope| {
+            let level: Vec<&NewRule> = rules
+                .iter()
+                .filter(|r| !r.is_default && r.scope == scope)
+                .collect();
+            service_match(&in_order(&level), request, body)
+        })
+        .min_by_key(|m| m.rank)
+        .map(|m| m.rule)
 }
 
 fn in_order<'a>(rules: &[&'a NewRule]) -> Vec<&'a NewRule> {

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { V2ApiError } from "@/lib/api/v2-client";
 import {
   SESSION_NAME_MAX,
-  isSessionNameTaken,
+  renameProblem,
   sessionNameProblem,
 } from "./session-name-rule";
 
@@ -36,20 +36,40 @@ describe("a session's name", () => {
   });
 });
 
-describe("a name the API refused as taken", () => {
-  const refusal = (issue: string) =>
+describe("why a rename failed", () => {
+  const refused = (status: number, message = "Refused.") =>
     new V2ApiError({
-      status: 409,
+      status,
       code: null,
-      // The sentence must not be what is read.
-      message: "A live session on this vault already has this name.",
-      details: [{ field: "name", issue, message: "" }],
-      requestId: null,
+      message,
+      details: [],
+      requestId: "req_1",
     });
 
-  it("is read from the refusal's issue, never from its sentence", () => {
-    expect(isSessionNameTaken(refusal("name_taken"))).toBe(true);
-    expect(isSessionNameTaken(refusal("too_long"))).toBe(false);
-    expect(isSessionNameTaken(new Error("name_taken"))).toBe(false);
+  it("explains a refusal it knows, with no request id to quote", () => {
+    expect(renameProblem(refused(404))).toEqual({
+      message:
+        "This session is no longer here, or you can no longer use its vault.",
+      requestId: null,
+    });
+    expect(renameProblem(refused(409))).toEqual({
+      message: "This session is over, so its name cannot change.",
+      requestId: null,
+    });
+    expect(renameProblem(refused(422, "Use at most 64 characters."))).toEqual({
+      message: "Use at most 64 characters.",
+      requestId: null,
+    });
+  });
+
+  it("gives the request id only for a failure it cannot explain", () => {
+    expect(renameProblem(refused(500))).toEqual({
+      message: "Could not rename the session. Try again.",
+      requestId: "req_1",
+    });
+    expect(renameProblem(new TypeError("Failed to fetch"))).toEqual({
+      message: "Could not rename the session. Try again.",
+      requestId: null,
+    });
   });
 });

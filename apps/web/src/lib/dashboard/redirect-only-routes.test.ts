@@ -110,12 +110,9 @@ describe("REDIRECT_ONLY_ROUTES", () => {
   });
 
   it("leaves out every page that renders something", () => {
-    // The short link's page renders a skeleton while its lookup runs, then
-    // forwards: it is matched on purpose (`VAULT_LINK`), so skip it here.
     const rendering = pages
       .filter((f) => !onlyRedirects(f))
       .map(routeOf)
-      .filter((route) => route !== "/v/*")
       // The org index forwards from the browser too (`ORG_INDEX`).
       .filter((route) => route !== "/org");
     expect(rendering.length).toBeGreaterThan(5);
@@ -150,11 +147,9 @@ describe("isRedirectOnlyPath", () => {
     expect(isRedirectOnlyPath("/org/o1")).toBe(false);
   });
 
-  it("matches the short link to a vault, and nothing under it", () => {
-    for (const path of ["/v/v1", "/v/v1/"]) {
-      expect(isRedirectOnlyPath(path), path).toBe(true);
-    }
-    expect(isRedirectOnlyPath("/v/v1/services")).toBe(false);
+  // The short link draws outside the dashboard now (`(connect)/v`).
+  it("does not match the short link to a vault", () => {
+    expect(isRedirectOnlyPath("/v/v1")).toBe(false);
   });
 });
 

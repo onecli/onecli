@@ -1,5 +1,7 @@
+import type { App } from "@/lib/api/v2-apps";
 import type { Service } from "@/lib/api/v2-services";
 import {
+  KIND_WORDS,
   SERVICE_NEVER_NOTE,
   summaryWords,
 } from "@/lib/screens/services/service-words";
@@ -49,6 +51,23 @@ export const givesNothingLine = (
   return null;
 };
 
-/** "2 of 6 selected". */
-export const selectedLine = (selected: number, total: number): string =>
-  `${selected} of ${total} selected`;
+/**
+ * A service's two words in a picker: what a person picks it by, then which
+ * one it is, greyed beside it. A connected app reads as its app ("Gmail")
+ * then its account ("ada@example.com"), since a person gives an agent
+ * Gmail, not an address. A key reads as its own name then its kind. Until
+ * the catalogue is read, an app reads as its own name then "Connected app".
+ */
+export const pickerLines = (
+  service: Pick<PickableService, "kind" | "name">,
+  app: Pick<App, "name"> | null,
+): { title: string; detail: string | null } => {
+  if (service.kind !== "app" || app === null)
+    return { title: service.name, detail: KIND_WORDS[service.kind] };
+  const same =
+    service.name.trim().toLowerCase() === app.name.trim().toLowerCase();
+  return { title: app.name, detail: same ? null : service.name };
+};
+
+/** How many rows the picker lists before it offers a search. */
+export const PICKER_SEARCH_FROM = 9;

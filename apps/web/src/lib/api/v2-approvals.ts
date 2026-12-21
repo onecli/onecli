@@ -5,6 +5,7 @@ import type {
   approvalListSchema,
   approvalSchema,
 } from "@onecli/api/lib/openapi/approvals";
+import { inOrganization } from "./in-organization";
 import { v2Get, v2Patch } from "./v2-client";
 
 /** A request the gateway holds for a person's answer (`/v2/approvals`). */
@@ -22,18 +23,35 @@ export type V2ApprovalDecision = z.infer<
   typeof approvalDecisionBodySchema
 >["decision"];
 
-/** The waiting requests on one vault, or on every vault the person uses. */
-export const list = (vault: string | null): Promise<V2ApprovalList> => {
+/** Left out: the screen's own organization. Named: that one, and an empty
+ *  name is refused, never read as "the screen's". */
+const scopeOf = (organizationId: string | undefined) =>
+  organizationId === undefined ? undefined : inOrganization(organizationId);
+
+/**
+ * The waiting requests on one vault, or on every vault the person uses.
+ * `organizationId`: for a page whose address names no organization (the
+ * approve page), the one to ask in. Unset: the screen's own, as ever.
+ */
+export const list = (
+  vault: string | null,
+  organizationId?: string,
+): Promise<V2ApprovalList> => {
   const query = vault ? `?${new URLSearchParams({ vault })}` : "";
-  return v2Get<V2ApprovalList>(`/approvals${query}`);
+  return v2Get<V2ApprovalList>(`/approvals${query}`, scopeOf(organizationId));
 };
 
-/** Answers one waiting request on its vault (`PATCH /v2/approvals/{id}`). */
+/**
+ * Answers one waiting request on its vault (`PATCH /v2/approvals/{id}`).
+ * `organizationId`: the one to answer in, as for `list`.
+ */
 export const decide = (
   approval: Pick<V2Approval, "id" | "vaultId">,
   decision: V2ApprovalDecision,
+  organizationId?: string,
 ): Promise<V2ApprovalDecided> =>
-  v2Patch<V2ApprovalDecided>(`/approvals/${encodeURIComponent(approval.id)}`, {
-    decision,
-    vault: approval.vaultId,
-  });
+  v2Patch<V2ApprovalDecided>(
+    `/approvals/${encodeURIComponent(approval.id)}`,
+    { decision, vault: approval.vaultId },
+    scopeOf(organizationId),
+  );

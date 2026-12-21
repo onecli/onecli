@@ -50,86 +50,17 @@ impl GraphqlOpKind {
 /// Classify a raw request body (the JSON envelope `{"query": "..."}`).
 /// `Query` only for a provably pure query document; `Mutation` otherwise.
 pub fn classify_graphql_body(body: Option<&[u8]>) -> GraphqlOpKind {
-    let Some(bytes) = body else {
-        return GraphqlOpKind::Mutation;
-    };
-    if bytes.is_empty() {
-        return GraphqlOpKind::Mutation;
-    }
-    let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return GraphqlOpKind::Mutation;
-    };
-    let Some(document) = parsed
-        .as_object()
-        .and_then(|o| o.get("query"))
-        .and_then(|q| q.as_str())
-    else {
-        return GraphqlOpKind::Mutation;
-    };
     // Parser-differential guard: serde_json is last-wins on duplicate keys,
     // but an upstream's parser might be first-wins - a duplicate `"query"`
     // key would then execute a different document than the one classified.
-    // Demand exactly one LITERAL top-level `"query"` key (an escaped key
-    // also fails - legitimate clients never escape it), so the classified
-    // document is provably the one every JSON parser extracts. Mirrors the
-    // TS twin's `countTopLevelLiteralQueryKeys`.
-    if count_top_level_literal_query_keys(bytes) != 1 {
-        return GraphqlOpKind::Mutation;
+    // `sole_string_field` demands exactly one LITERAL top-level `"query"`
+    // key (an escaped key also fails - legitimate clients never escape it),
+    // so the classified document is provably the one every JSON parser
+    // extracts. Mirrors the TS twin's `countTopLevelLiteralKeys`.
+    match body.and_then(|bytes| common::json::sole_string_field(bytes, "query")) {
+        Some(document) => classify_graphql_document(&document),
+        None => GraphqlOpKind::Mutation,
     }
-    classify_graphql_document(document)
-}
-
-/// Count top-level object keys that are LITERALLY `query` in raw JSON text.
-/// Returns -1 (→ fail closed) when any top-level key contains a backslash
-/// escape, since a decoded key could then alias `query` without matching
-/// literally. Assumes `text` already parsed as a JSON object (checked by the
-/// caller), so the scan only needs string/depth tracking, not validation.
-fn count_top_level_literal_query_keys(text: &[u8]) -> i32 {
-    let mut count: i32 = 0;
-    let mut depth: i32 = 0;
-    let mut i = 0usize;
-    let len = text.len();
-    while i < len {
-        let c = text[i];
-        if c == b'"' {
-            let start = i + 1;
-            let mut has_escape = false;
-            i += 1;
-            while i < len && text[i] != b'"' {
-                if text[i] == b'\\' {
-                    has_escape = true;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            if i >= len {
-                return -1; // unterminated (can't happen post-parse)
-            }
-            let value = &text[start..i];
-            i += 1; // closing quote
-            let mut j = i;
-            while j < len && matches!(text[j], b' ' | b'\t' | b'\n' | b'\r') {
-                j += 1;
-            }
-            if depth == 1 && j < len && text[j] == b':' {
-                if has_escape {
-                    return -1;
-                }
-                if value == b"query" {
-                    count += 1;
-                }
-            }
-            continue;
-        }
-        if c == b'{' || c == b'[' {
-            depth += 1;
-        } else if c == b'}' || c == b']' {
-            depth -= 1;
-        }
-        i += 1;
-    }
-    count
 }
 
 /// Classify a GraphQL document string. `Query` iff every definition is a

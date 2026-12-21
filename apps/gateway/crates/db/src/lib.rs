@@ -140,6 +140,11 @@ pub struct SessionRow {
     /// When the session stops, in milliseconds since the epoch. `None` for
     /// one that stops only when it is ended.
     pub expires_at_ms: Option<i64>,
+    /// When the session's organization ends unless a person claims it, in
+    /// milliseconds since the epoch. `None` for every organization a person
+    /// has. Set for an account an agent made by itself: its sessions send
+    /// only calls that carry a credential of their own (`proxy::unclaimed`).
+    pub unclaimed_until_ms: Option<i64>,
     /// What started the session. It works only while its starter may use
     /// its vault: the caller asks (`starter_may_use_vault`, which takes this
     /// row whole).
@@ -264,15 +269,15 @@ pub struct SecretRow {
     pub scope: String,
     #[sqlx(rename = "type")]
     pub type_: String,
-    /// "inline" (value stored in `encrypted_value`) | "onepassword" (value
-    /// resolved from `op_ref` via the 1Password connection at request time).
+    /// Where the value comes from: `inline` (stored in `encrypted_value`) or
+    /// the id of the source provider whose reference `source_ref` names.
     pub value_source: String,
-    /// Present for inline secrets; `None` for 1Password-sourced ones.
+    /// Present for inline secrets; `None` for ones read from a source.
     pub encrypted_value: Option<String>,
-    /// `op://vault/item/field` reference, set for 1Password-sourced secrets.
-    /// The column is `onepassword_ref`.
-    #[sqlx(rename = "onepassword_ref")]
-    pub op_ref: Option<String>,
+    /// The reference into the vault's source, for a secret read from one.
+    /// Read as `COALESCE(source_ref, onepassword_ref)`: older rows carry it
+    /// in the second column only.
+    pub source_ref: Option<String>,
     pub host_pattern: String,
     pub path_pattern: Option<String>,
     pub injection_config: Option<serde_json::Value>,
@@ -284,6 +289,16 @@ pub struct SecretRow {
     pub workspace_id: Option<String>,
     /// The person allowed this secret over plain `http://`.
     pub allow_plain_http: bool,
+    /// The version of the value now in place (`current_version`), 0 for a
+    /// value written before versions. A refusal of an LLM key's sign-in
+    /// holds for this value only (`proxy::llm_chain`).
+    pub current_version: i32,
+    /// Its place in the order of its vault's LLM keys (`vault_llm_key_order`),
+    /// lowest first, set by [`place_llm_keys`] for the vault a session uses.
+    /// `None` for a key the order does not place, and for every other
+    /// secret. Not a column of `secrets`: no query selects it.
+    #[sqlx(default)]
+    pub llm_position: Option<i32>,
 }
 
 /// A credential row that knows its vault: what [`within_vault`] checks.
@@ -340,43 +355,32 @@ pub fn within_vault<T: InVault>(rows: &mut Vec<T>, vault_id: &str, shared: &[Str
 pub struct SessionServices {
     pub secret_ids: std::collections::HashSet<String>,
     pub app_connection_ids: std::collections::HashSet<String>,
-    /// The providers of the paired password managers of the session's vault
-    /// that the session lists (`"bitwarden"`, `"onepassword"`).
-    pub source_providers: Vec<String>,
 }
 
-/// What `session_id` lists, read inside its organization and its vault. A
-/// row naming another organization's session, or a password manager of
-/// another vault, is not read. A listed secret or connection is only ever an
-/// id to keep: the rows themselves come from the vault's own reads, so a bad
-/// row can narrow what a session uses and can never widen it.
+/// What `session_id` lists, read inside its organization. A row naming
+/// another organization's session is not read. A listed secret or connection
+/// is only ever an id to keep: the rows themselves come from the vault's own
+/// reads, so a bad row can narrow what a session uses and can never widen it.
 pub async fn find_session_services(
     pool: &PgPool,
     organization_id: &str,
-    vault_id: &str,
     session_id: &str,
 ) -> Result<SessionServices> {
-    let rows: Vec<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
-        r#"SELECT a.secret_id, a.app_connection_id, src.provider
-           FROM agent_session_access a
-           LEFT JOIN external_sources src
-                  ON src.id = a.external_source_id AND src.vault_id = $3
-           WHERE a.session_id = $1 AND a.organization_id = $2"#,
+    let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+        r#"SELECT secret_id, app_connection_id
+           FROM agent_session_access
+           WHERE session_id = $1 AND organization_id = $2"#,
     )
     .bind(session_id)
     .bind(organization_id)
-    .bind(vault_id)
     .fetch_all(pool)
     .await
     .context("querying agent_session_access")?;
     let mut services = SessionServices::default();
-    for (secret_id, app_connection_id, source_provider) in rows {
+    for (secret_id, app_connection_id) in rows {
         services.secret_ids.extend(secret_id);
         services.app_connection_ids.extend(app_connection_id);
-        services.source_providers.extend(source_provider);
     }
-    services.source_providers.sort();
-    services.source_providers.dedup();
     Ok(services)
 }
 
@@ -605,6 +609,7 @@ macro_rules! session_lookup_sql {
                   prof.id AS profile_id,
                   s.token_id,
                   (floor(extract(epoch FROM s.expires_at) * 1000))::bigint AS expires_at_ms,
+                  (floor(extract(epoch FROM o.unclaimed_until) * 1000))::bigint AS unclaimed_until_ms,
                   u.id AS starter_user_id,
                   i.id AS identity_id,
                   (i.vault_id IS NOT NULL) AS identity_is_machine,
@@ -612,6 +617,7 @@ macro_rules! session_lookup_sql {
             $columns,
             " FROM agent_sessions s
            JOIN vaults p ON p.id = s.vault_id AND p.organization_id = s.organization_id
+           JOIN organizations o ON o.id = s.organization_id
            LEFT JOIN identities i
                   ON i.id = s.started_by_identity_id
                  AND i.organization_id = s.organization_id
@@ -829,13 +835,31 @@ pub async fn find_organization_id_by_workspace(
     Ok(row.map(|(oid,)| oid))
 }
 
+/// Whether vault `vault_id` exists in organization `organization_id`. Both
+/// ids are in the query's own `WHERE`, so a vault of another organization
+/// reads as no vault.
+pub async fn vault_in_organization(
+    pool: &PgPool,
+    organization_id: &str,
+    vault_id: &str,
+) -> Result<bool> {
+    let row: Option<(i32,)> =
+        sqlx::query_as(r#"SELECT 1 FROM vaults WHERE id = $1 AND organization_id = $2"#)
+            .bind(vault_id)
+            .bind(organization_id)
+            .fetch_optional(pool)
+            .await
+            .context("querying a vault in its organization")?;
+    Ok(row.is_some())
+}
+
 /// Find all secrets for a given workspace.
 pub async fn find_secrets_by_workspace(
     pool: &PgPool,
     workspace_id: &str,
 ) -> Result<Vec<SecretRow>> {
     sqlx::query_as::<_, SecretRow>(
-        r#"SELECT id, name, scope, type, value_source, encrypted_value, onepassword_ref, host_pattern, path_pattern, injection_config, metadata, vault_id, allow_plain_http FROM secrets WHERE vault_id = $1 AND enabled AND deleted_at IS NULL"#,
+        r#"SELECT id, name, scope, type, value_source, encrypted_value, COALESCE(source_ref, onepassword_ref) AS source_ref, host_pattern, path_pattern, injection_config, metadata, vault_id, allow_plain_http, current_version FROM secrets WHERE vault_id = $1 AND enabled AND deleted_at IS NULL"#,
     )
     .bind(workspace_id)
     .fetch_all(pool)
@@ -855,7 +879,7 @@ pub async fn find_org_secrets_by_ids(
         return Ok(Vec::new());
     }
     sqlx::query_as::<_, SecretRow>(
-        r#"SELECT id, name, scope, type, value_source, encrypted_value, onepassword_ref, host_pattern, path_pattern, injection_config, metadata, vault_id, allow_plain_http
+        r#"SELECT id, name, scope, type, value_source, encrypted_value, COALESCE(source_ref, onepassword_ref) AS source_ref, host_pattern, path_pattern, injection_config, metadata, vault_id, allow_plain_http, current_version
            FROM secrets
            WHERE organization_id = $1 AND scope = 'organization' AND vault_id IS NULL
              AND enabled AND deleted_at IS NULL AND id = ANY($2)"#,
@@ -865,6 +889,65 @@ pub async fn find_org_secrets_by_ids(
     .fetch_all(pool)
     .await
     .context("querying shared secrets by id")
+}
+
+/// The value versions ([`SecretRow::current_version`]) of `organization_id`'s
+/// secrets among `ids`, by id: one read, fenced by the organization in its
+/// own `WHERE` (a shared secret's own column, a vault's secret through its
+/// vault). An id of another organization, or of a removed secret, finds
+/// nothing.
+pub async fn secret_versions(
+    pool: &PgPool,
+    organization_id: &str,
+    ids: &[String],
+) -> Result<std::collections::HashMap<String, i32>> {
+    if ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows: Vec<(String, i32)> = sqlx::query_as(
+        r#"SELECT s.id, s.current_version FROM secrets s
+           LEFT JOIN vaults v ON v.id = s.vault_id
+           WHERE s.id = ANY($2) AND s.deleted_at IS NULL
+             AND (v.organization_id = $1
+                  OR (s.vault_id IS NULL AND s.organization_id = $1))"#,
+    )
+    .bind(organization_id)
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+    .context("querying secret versions by id")?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Set each secret's [`SecretRow::llm_position`] from `vault_id`'s order of
+/// its LLM keys: one indexed read, fenced by `organization_id` in its own
+/// `WHERE`. A secret the order does not place keeps `None`. Called on the
+/// rows a session reads for its vault, after [`within_vault`], so another
+/// vault's order never applies.
+pub async fn place_llm_keys(
+    pool: &PgPool,
+    organization_id: &str,
+    vault_id: &str,
+    secrets: &mut [SecretRow],
+) -> Result<()> {
+    if secrets.is_empty() {
+        return Ok(());
+    }
+    let places: std::collections::HashMap<String, i32> = sqlx::query_as::<_, (String, i32)>(
+        r#"SELECT secret_id, position FROM vault_llm_key_order
+           WHERE organization_id = $1 AND vault_id = $2"#,
+    )
+    .bind(organization_id)
+    .bind(vault_id)
+    .fetch_all(pool)
+    .await
+    .context("querying the vault's LLM key order")?
+    .into_iter()
+    .collect();
+    for secret in secrets.iter_mut() {
+        secret.llm_position = places.get(&secret.id).copied();
+    }
+    Ok(())
 }
 
 /// Update a secret's encrypted value (used for token refresh). The value
@@ -1944,6 +2027,29 @@ pub async fn find_external_source_generation(
     .context("querying external_sources generation")
 }
 
+/// [`find_external_source_generation`], with the row locked `FOR SHARE`
+/// until the transaction `conn` is in ends. A disconnect (which deletes the
+/// row) and a new connection (which writes it again) wait for that, and so
+/// does the flush that follows either, so what the transaction caches
+/// meanwhile is flushed after them. A shared lock does not change the
+/// row's `xmin`, so its generation reads the same.
+pub async fn lock_external_source_generation(
+    conn: &mut sqlx::PgConnection,
+    workspace_id: &str,
+    provider: &str,
+) -> Result<Option<ExternalSourceGeneration>> {
+    sqlx::query_scalar::<_, ExternalSourceGeneration>(
+        r#"SELECT xmin::text::bigint FROM external_sources
+           WHERE vault_id = $1 AND provider = $2 LIMIT 1
+           FOR SHARE"#,
+    )
+    .bind(workspace_id)
+    .bind(provider)
+    .fetch_optional(&mut *conn)
+    .await
+    .context("locking external_sources generation")
+}
+
 /// The owner of a workspace's vault connection values: the workspace's
 /// organization and the row's id, or a fresh id when no row exists yet (the
 /// pairing inserts with it, see [`upsert_external_source`]). `None` when
@@ -1998,41 +2104,46 @@ pub async fn upsert_external_source(
     .context("vault connection changed during pairing; try again")
 }
 
-/// Update only the connection_data JSON for an existing vault connection.
-/// Returns the row's new generation, or `None` when no row exists (the
-/// connection was disconnected).
+/// Update only the connection_data JSON of a vault connection, when the row
+/// is still at `expected`. Returns the row's new generation, or `None` when
+/// the row was replaced (a newer pairing) or removed (a disconnect), so a
+/// late write of an old session never overwrites a newer one.
 pub async fn update_external_source_data(
     pool: &PgPool,
     workspace_id: &str,
     provider: &str,
     connection_data: &serde_json::Value,
+    expected: ExternalSourceGeneration,
 ) -> Result<Option<ExternalSourceGeneration>> {
     sqlx::query_scalar::<_, ExternalSourceGeneration>(
         r#"UPDATE external_sources SET connection_data = $3, updated_at = NOW()
-           WHERE vault_id = $1 AND provider = $2
+           WHERE vault_id = $1 AND provider = $2 AND xmin::text::bigint = $4
            RETURNING xmin::text::bigint"#,
     )
     .bind(workspace_id)
     .bind(provider)
     .bind(connection_data)
+    .bind(expected)
     .fetch_optional(pool)
     .await
     .context("updating external_sources connection_data")
 }
 
-/// Delete a vault connection for a workspace + provider pair.
+/// Delete a vault connection for a workspace + provider pair. Answers whether
+/// there was one.
 pub async fn delete_external_source(
     pool: &PgPool,
     workspace_id: &str,
     provider: &str,
-) -> Result<()> {
-    sqlx::query(r#"DELETE FROM external_sources WHERE vault_id = $1 AND provider = $2"#)
-        .bind(workspace_id)
-        .bind(provider)
-        .execute(pool)
-        .await
-        .context("deleting external_sources")?;
-    Ok(())
+) -> Result<bool> {
+    let deleted =
+        sqlx::query(r#"DELETE FROM external_sources WHERE vault_id = $1 AND provider = $2"#)
+            .bind(workspace_id)
+            .bind(provider)
+            .execute(pool)
+            .await
+            .context("deleting external_sources")?;
+    Ok(deleted.rows_affected() > 0)
 }
 
 #[cfg(test)]
@@ -2182,7 +2293,6 @@ mod in_session_tests {
         SessionServices {
             secret_ids: secrets.iter().map(|s| (*s).to_string()).collect(),
             app_connection_ids: connections.iter().map(|s| (*s).to_string()).collect(),
-            source_providers: Vec::new(),
         }
     }
 

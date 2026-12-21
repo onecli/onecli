@@ -44,6 +44,15 @@ describe("queryKeys.v2", () => {
       "list",
       "v1",
     ]);
+    // Under the vaults' lists: a service that is added leaves it too.
+    expect(k().services.requested("v1")).toEqual([
+      "v2",
+      "org-1",
+      "services",
+      "list",
+      "requested",
+      "v1",
+    ]);
     expect(k().services.detail("svc-1")).toEqual([
       "v2",
       "org-1",
@@ -151,8 +160,8 @@ describe("queryKeys.v2", () => {
     // made-up arguments: a new group or a new key is walked with no list
     // to add it to.
     const groups = Object.entries(k()).flatMap(([name, group]) => {
-      // `startSession` has no root: its keys name the organization the
-      // person picked, not the page's, and nothing sweeps them.
+      // `claim` has no root: its keys name the organization the person
+      // picked, not the page's, and nothing sweeps them.
       if (typeof group === "function" || !("root" in group)) return [];
       const root: readonly unknown[] = group.root();
       const keys = Object.entries(group)

@@ -64,8 +64,8 @@ describe("GET /auth.md", () => {
       headers: { Host: "evil.example.test", "X-Forwarded-Host": "evil.test" },
     });
     const text = await res.text();
-    expect(text).toContain(`POST ${API}/v2/agent-session-requests`);
-    expect(text).toContain(`${APP}/start-session`);
+    expect(text).toContain(`POST ${API}/v2/signups`);
+    expect(text).toContain(`${APP}/claim`);
     expect(text).toContain(WWW_AUTHENTICATE);
     expect(text).not.toContain("evil");
   });
@@ -73,7 +73,9 @@ describe("GET /auth.md", () => {
   it("names only calls the API serves", async () => {
     const text = await (await app.request("/auth.md")).text();
     for (const path of [
-      "/v2/agent-session-requests",
+      "/v2/signups",
+      "/v2/signups/me/key",
+      "/v2/agent-sessions",
       "/v2/agent-sessions/me",
       "/v2/skill",
       "/v1/gateway/ca",
@@ -88,7 +90,7 @@ describe("GET /auth.md", () => {
     for (const kind of ["identity_assertion", "service_auth", "anonymous"]) {
       expect(text).toContain(`\`${kind}\``);
     }
-    expect(text).toContain("A person approves every new agent");
+    expect(text).toContain("There is no anonymous access to them.");
   });
 
   it("holds no token and no long opaque string", async () => {

@@ -171,11 +171,11 @@ describe("credential guidance", () => {
 
     expect(res.status).toBe(401);
     expect(res.header("x-should-retry")).toBe("false");
-    const body = res.json() as { error: string; secret_url: string };
+    const body = res.json() as { error: string; url: string };
     expect(body.error).toBe("no_service");
     // The link is the whole point of the response, and it is assembled from
     // APP_URL plus the workspace id — both of which a restructure can drop.
-    expect(body.secret_url).toContain(GATEWAY_APP_URL);
+    expect(body.url).toContain(GATEWAY_APP_URL);
   });
 
   scenario("passes a credentialed 401 through untouched", async (cx) => {

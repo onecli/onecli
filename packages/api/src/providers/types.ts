@@ -120,12 +120,12 @@ export type SessionEnforcer = (
 export type SessionThrottle = import("hono").MiddlewareHandler;
 
 /**
- * Edition throttle in front of the `/v2/agent-session-requests` calls that need no
- * sign-in (start a request, collect its token). A refusal (429) comes
- * before the handler opens a transaction. The hosted build injects the
- * per-address Redis limiter. With no hook there is none.
+ * Edition throttle in front of the `/v2/signups` calls that need no sign-in
+ * (start a sign-up, look one up by its link). A refusal (429) comes before
+ * the handler opens a transaction. The hosted build injects the per-address
+ * Redis limiter. With no hook there is none.
  */
-export type AgentSessionRequestThrottle = import("hono").MiddlewareHandler;
+export type SignupThrottle = import("hono").MiddlewareHandler;
 
 /**
  * Edition limit on failed tries of an identity's key (`oc_auth_` or

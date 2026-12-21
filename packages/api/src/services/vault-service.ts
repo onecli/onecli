@@ -62,6 +62,8 @@ export interface VaultView {
    *  `memberCount` is the whole number. */
   members: VaultMember[];
   memberCount: number;
+  /** The caller made this vault. Always false for an identity. */
+  createdByYou: boolean;
 }
 
 export type VaultMember = VaultMemberView;
@@ -105,6 +107,7 @@ const vaultSelect = (now: Date) =>
     slug: true,
     color: true,
     createdAt: true,
+    createdByUserId: true,
     logo: { select: { key: true } },
     _count: { select: { agentSessions: { where: liveSessionWhere(now) } } },
   }) satisfies Prisma.WorkspaceSelect;
@@ -228,7 +231,12 @@ export const shownVaultName = (row: {
   slug: string | null;
 }): string => row.name ?? row.slug ?? row.id;
 
+/** The person who called, or null for an identity. */
+const personOf = (caller: VaultReader): string | null =>
+  isCallingIdentity(caller) ? null : caller.userId;
+
 const toView = (
+  caller: VaultReader,
   row: VaultRow,
   services: Map<string, ServiceTally>,
   members: Map<string, MemberTally>,
@@ -244,6 +252,8 @@ const toView = (
   createdAt: row.createdAt,
   members: members.get(row.id)?.members ?? [],
   memberCount: members.get(row.id)?.count ?? 0,
+  createdByYou:
+    row.createdByUserId !== null && row.createdByUserId === personOf(caller),
 });
 
 /**
@@ -392,7 +402,7 @@ export const listVaults = async (
     serviceCounts(caller.organizationId, ids),
     membersShownTo(caller, ids),
   ]);
-  return rows.map((row) => toView(row, services, members));
+  return rows.map((row) => toView(caller, row, services, members));
 };
 
 const vaultNotFound = () => new ServiceError("NOT_FOUND", "Vault not found.");
@@ -448,7 +458,7 @@ export const getVault = async (
     serviceCounts(caller.organizationId, [row.id]),
     membersShownTo(caller, [row.id]),
   ]);
-  return toView(row, services, members);
+  return toView(caller, row, services, members);
 };
 
 // ── Vault writes ─────────────────────────────────────────────────────────

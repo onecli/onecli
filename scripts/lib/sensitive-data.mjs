@@ -83,6 +83,8 @@ export const ALLOWED = new Map([
   ],
   // Service addresses, not people.
   ["git@github.com", "GitHub's SSH remote user"],
+  ["git@gist.github.com", "GitHub Gist's SSH remote user"],
+  ["git@gitlab.com", "GitLab's SSH remote user"],
 ]);
 
 /** Domains made up by convention (RFC 2606 and 6761, and the usual fakes). */

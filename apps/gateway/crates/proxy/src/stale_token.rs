@@ -38,7 +38,7 @@ use tracing::{info, warn};
 
 use cache::CacheStore;
 
-use crate::connect::{connect_cache_prefix, connection_injection_cache_prefix, PolicyEngine};
+use crate::connect::{connection_injection_cache_prefix, drop_connect_cache, PolicyEngine};
 use crate::mitm::ResolvedRules;
 use crate::refresh::{refresh_oauth_token, OAuthRefresh, RefreshOutcome};
 
@@ -204,9 +204,7 @@ pub async fn recover(
             connection_id,
         ))
         .await;
-    cache
-        .del_by_prefix(&connect_cache_prefix(organization_id, workspace_id))
-        .await;
+    drop_connect_cache(cache, organization_id, workspace_id).await;
 
     match outcome {
         RefreshOutcome::Token { access_token, .. } if access_token != rejected => {

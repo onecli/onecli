@@ -91,9 +91,9 @@ checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
 name = "ap-client"
-version = "0.9.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c7dfbe9db85d3e17e654afa4117ae76c5ec16750cee817a80432b2e93f724a2"
+checksum = "43466681e78c64cfa17d6f7f299cbb5fb4816fca434a7cb08f27c6091fe2a5cd"
 dependencies = [
  "ap-error",
  "ap-noise",
@@ -112,22 +112,23 @@ dependencies = [
  "tracing",
  "wasm-bindgen-futures",
  "web-time",
+ "zeroize",
 ]
 
 [[package]]
 name = "ap-error"
-version = "0.9.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38c9d529290fadfe7392c25126f6c42bed43fa4202d7830a48bcae27985c74fc"
+checksum = "7e3cb7d261590d06df04ee24ef70a20cc21d68b4af8110453e0259f7f59695f2"
 dependencies = [
  "ap-error-macro",
 ]
 
 [[package]]
 name = "ap-error-macro"
-version = "0.9.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7422d6bcec53bd0e1e065301a189589c4e14d3001de65527a46141055f55f706"
+checksum = "e0bac79900c329c2f880ae4706d65ce80d489b7e0961bffcd53cf8918aff1fe0"
 dependencies = [
  "darling",
  "proc-macro2",
@@ -137,9 +138,9 @@ dependencies = [
 
 [[package]]
 name = "ap-noise"
-version = "0.9.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb50d08d415c780b0eb690e30f53ac5038a1a6905eca8bc66e2b4976ab4f1fdc"
+checksum = "50d017dd5277c1663b3e94dcdaaad9e46a1e9a22b6783b7e044a773c10fdf86a"
 dependencies = [
  "ap-error",
  "base64",
@@ -159,9 +160,9 @@ dependencies = [
 
 [[package]]
 name = "ap-proxy-client"
-version = "0.9.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17077cecf093e2fd976ed58ca67e2c83a5663afdbdff3dd363f723941f0cf1a8"
+checksum = "dc808f7dcaa20da3010a4dcaa3743f8b626dc67e4f5fc6e483f2d3155de1cb26"
 dependencies = [
  "ap-proxy-protocol",
  "futures-util",
@@ -173,9 +174,9 @@ dependencies = [
 
 [[package]]
 name = "ap-proxy-protocol"
-version = "0.9.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "855d786e9b01d4759c68f7df7e2929a17ff2d79f56c5087f2560bddae2a28f06"
+checksum = "51ab023cdf05c8fd50785f0160e656b09b30572da2806e004b90e63a18addfc6"
 dependencies = [
  "ap-error",
  "coset",
@@ -1310,7 +1311,7 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "serde_json",
- "socket2 0.6.3",
+ "socket2",
  "sqlx",
  "summary",
  "telemetry",
@@ -1499,15 +1500,16 @@ dependencies = [
  "anyhow",
  "ap-client",
  "ap-noise",
+ "ap-proxy-client",
  "ap-proxy-protocol",
  "async-trait",
- "axum",
  "base64",
+ "cache",
  "crypto",
  "dashmap",
  "db",
+ "futures-util",
  "hex",
- "hyper",
  "reqwest",
  "ring",
  "serde",
@@ -1515,6 +1517,7 @@ dependencies = [
  "sqlx",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -2016,7 +2019,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.5.10",
+ "socket2",
  "tokio",
  "tower-service",
  "tracing",
@@ -2158,7 +2161,6 @@ dependencies = [
  "crypto",
  "dashmap",
  "db",
- "external-source",
  "form_urlencoded",
  "hyper",
  "regex",
@@ -3030,6 +3032,7 @@ dependencies = [
  "crypto",
  "dashmap",
  "db",
+ "external-source",
  "flate2",
  "futures-util",
  "hex",
@@ -3070,7 +3073,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash 2.1.1",
  "rustls",
- "socket2 0.5.10",
+ "socket2",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
@@ -3107,7 +3110,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.5.10",
+ "socket2",
  "tracing",
  "windows-sys 0.60.2",
 ]
@@ -3765,16 +3768,6 @@ dependencies = [
 
 [[package]]
 name = "socket2"
-version = "0.5.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e22376abed350d73dd1cd119b57ffccad95b4e585a7cda43e286245ce23c0678"
-dependencies = [
- "libc",
- "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "socket2"
 version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a766e1110788c36f4fa1c2b71b387a7815aa65f88ce0229841826633d93723e"
@@ -4036,6 +4029,7 @@ name = "summary"
 version = "0.0.0"
 dependencies = [
  "base64",
+ "common",
  "form_urlencoded",
  "percent-encoding",
  "serde",
@@ -4262,7 +4256,7 @@ dependencies = [
  "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
- "socket2 0.6.3",
+ "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
 ]
@@ -5231,6 +5225,7 @@ version = "1.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b97154e67e32c85465826e8bcc1c59429aaaf107c1e4a9e53c8d8ccd5eff88d0"
 dependencies = [
+ "serde",
  "zeroize_derive",
 ]
 

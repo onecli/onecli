@@ -6,7 +6,7 @@ import {
   rawExchange,
 } from "../src/proxy-protocol.js";
 import { openWireSession } from "../src/pg-wire.js";
-import { throughProxy } from "../src/proxy.js";
+import { connectThroughProxy, throughProxy } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
 import { endSession } from "../src/session.js";
 
@@ -97,6 +97,39 @@ describe("the bad-credential throttle", () => {
       expect(gw.logs()).toContain("198.51.100.7");
       expect(gw.logs()).toContain('"kind":"throttled"');
       expect(gw.logs()).not.toContain("tok_bad_");
+    },
+  );
+
+  scenario(
+    "a client that asks with no credential first, as git does, is never blocked",
+    async (cx) => {
+      const upstream = await cx.upstream();
+      await cx.seed();
+      const gw = await cx.startGateway();
+      const token = cx.ids.sessionToken;
+
+      // git (libcurl) sends each CONNECT with no credential, and again with
+      // it once the gateway asks. Far more rounds than the throttle's limit
+      // (20), on both proxy doors.
+      for (let i = 0; i < 25; i++) {
+        const ask = await connectThroughProxy(gw.origin, upstream.authority);
+        expect(ask.status).toBe(407);
+        const tunnel = await connectThroughProxy(
+          gw.origin,
+          upstream.authority,
+          {
+            token,
+          },
+        );
+        expect(tunnel.status).toBe(200);
+        const url = upstream.url("/v1/models");
+        expect((await throughProxy(gw.origin, { url })).status).toBe(407);
+        expect((await throughProxy(gw.origin, { url, token })).status).toBe(
+          200,
+        );
+      }
+      expect(gw.logs()).toContain('"kind":"missing"');
+      expect(gw.logs()).not.toContain("address blocked");
     },
   );
 

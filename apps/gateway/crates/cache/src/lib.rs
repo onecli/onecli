@@ -36,6 +36,19 @@ pub fn loggable_key(key: &str) -> String {
     format!("{namespace}:#{short}")
 }
 
+/// The store could not do what was asked: a shared store that is down or
+/// refused the command. The store logs why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreUnavailable;
+
+impl std::fmt::Display for StoreUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the cache store could not be reached")
+    }
+}
+
+impl std::error::Error for StoreUnavailable {}
+
 /// Generic key-value cache with TTL.
 ///
 /// Implementations must be `Send + Sync` for use in async contexts.
@@ -48,12 +61,24 @@ pub trait CacheStore: Send + Sync {
     /// Get a value by key. Returns `None` on miss or expiry.
     async fn get_raw(&self, key: &str) -> Option<String>;
 
+    /// [`get_raw`](Self::get_raw), telling a miss (`Ok(None)`) from a store
+    /// that could not be read. A store that cannot fail keeps this default.
+    async fn try_get_raw(&self, key: &str) -> Result<Option<String>, StoreUnavailable> {
+        Ok(self.get_raw(key).await)
+    }
+
     /// Set a raw string value with a TTL in seconds.
     async fn set_raw(&self, key: &str, value: &str, ttl_secs: u64);
 
     /// Delete a key.
-    #[allow(dead_code)]
     async fn del(&self, key: &str);
+
+    /// [`del`](Self::del), saying when the store did not take it. A store
+    /// that cannot fail keeps this default.
+    async fn try_del(&self, key: &str) -> Result<(), StoreUnavailable> {
+        self.del(key).await;
+        Ok(())
+    }
 
     /// Delete all keys matching a prefix.
     async fn del_by_prefix(&self, prefix: &str);
@@ -68,26 +93,42 @@ pub trait CacheStore: Send + Sync {
     async fn incrby(&self, key: &str, amount: u64, ttl_secs: u64) -> Option<u64>;
 }
 
+/// A cached value as `T`. One that does not decode is a miss.
+fn decode<T: DeserializeOwned>(key: &str, raw: &str) -> Option<T> {
+    match serde_json::from_str(raw) {
+        Ok(val) => Some(val),
+        Err(e) => {
+            // Never the error's text: serde quotes the input it choked
+            // on, and the input is the cached value.
+            warn!(
+                key = %loggable_key(key),
+                error = ?e.classify(),
+                line = e.line(),
+                column = e.column(),
+                "cache deserialization failed, treating as miss"
+            );
+            None
+        }
+    }
+}
+
 /// Extension methods for typed get/set on any `CacheStore`.
 impl dyn CacheStore + '_ {
     /// Get a typed value by key.
     pub async fn get<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
-        let raw = self.get_raw(key).await?;
-        match serde_json::from_str(&raw) {
-            Ok(val) => Some(val),
-            Err(e) => {
-                // Never the error's text: serde quotes the input it choked
-                // on, and the input is the cached value.
-                warn!(
-                    key = %loggable_key(key),
-                    error = ?e.classify(),
-                    line = e.line(),
-                    column = e.column(),
-                    "cache deserialization failed, treating as miss"
-                );
-                None
-            }
-        }
+        decode(key, &self.get_raw(key).await?)
+    }
+
+    /// [`get`](Self::get), telling a miss (`Ok(None)`) from a store that
+    /// could not be read.
+    pub async fn try_get<T: DeserializeOwned>(
+        &self,
+        key: &str,
+    ) -> Result<Option<T>, StoreUnavailable> {
+        Ok(self
+            .try_get_raw(key)
+            .await?
+            .and_then(|raw| decode(key, &raw)))
     }
 
     /// Set a typed value with TTL.

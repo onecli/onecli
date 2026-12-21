@@ -134,9 +134,7 @@ describe("GitHub organization access (wire-level)", () => {
         });
         // The link opens the vault's page on adding GitHub, naming the
         // org, as the dashboard and the chat card parse it.
-        const link = new URL(
-          (res.json() as { connect_url: string }).connect_url,
-        );
+        const link = new URL((res.json() as { url: string }).url);
         expect(link.pathname).toBe(`/v/${cx.ids.vault}`);
         expect(link.searchParams.get("add")).toBe("github");
         expect(link.searchParams.get("org_access")).toBe("acme-labs");

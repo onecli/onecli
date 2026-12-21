@@ -1,7 +1,8 @@
 //! The routes only the API calls: a cache flush for a scope the API names,
-//! a check of what the gateway would decide for one session's request, and
-//! the held approvals of a workspace, read and decided in the name of a
-//! person the API names.
+//! a check of what the gateway would decide for one session's request, the
+//! rests of an organization's LLM keys, read and woken, and the held
+//! approvals of a workspace, read and decided in the name of a person the
+//! API names.
 //!
 //! The caller is the API itself, proven by the shared secret
 //! ([`InternalCaller`]). No key, session or session token is read here, so a
@@ -43,7 +44,7 @@ pub(crate) struct FlushBody {
     organization_id: Option<String>,
 }
 
-fn failure(status: StatusCode, code: &str, message: &str) -> Response {
+pub(crate) fn failure(status: StatusCode, code: &str, message: &str) -> Response {
     (
         status,
         Json(serde_json::json!({"error":{"code":code,"message":message,"details":[]}})),
@@ -51,7 +52,7 @@ fn failure(status: StatusCode, code: &str, message: &str) -> Response {
         .into_response()
 }
 
-fn usable_id(id: &str) -> bool {
+pub(crate) fn usable_id(id: &str) -> bool {
     !id.trim().is_empty() && id.len() <= MAX_ID_LENGTH
 }
 
@@ -148,6 +149,9 @@ pub(crate) struct CheckBody {
     session_id: String,
     method: String,
     url: String,
+    /// The service the request would name (`x-onecli-service-id`), if any.
+    #[serde(default)]
+    service_id: Option<String>,
 }
 
 /// The answer when the gateway did not decide: 503, and never a decision
@@ -160,14 +164,19 @@ fn undecided(reason: &str) -> Response {
         .into_response()
 }
 
-/// `POST /internal/check`, body `{ organizationId, sessionId, method, url }`.
-/// Answers what the gateway would decide for that request of that agent:
-/// `{ decision, service?, rule?, reason, code? }`. `code` is there only when
-/// the build's usage meter refuses, and is the code the real request would
-/// be answered with. Nothing is sent, no credential is read, nothing is
-/// cached, no rate limit is counted and no usage is counted
-/// ([`proxy::connect::check`]). An agent's checks have a budget of their
-/// own ([`proxy::connect::check::budget_spent`]): past it the answer is 429.
+/// `POST /internal/check`, body `{ organizationId, sessionId, method, url,
+/// serviceId? }`. Answers what the gateway would decide for that request of
+/// that agent, naming `serviceId` as the request's `x-onecli-service-id`
+/// header would:
+/// `{ decision, service?, rule?, reason, code?, url?, app? }`. `url` is the
+/// link a person opens to fix it, the one the real request's error carries,
+/// and `app` (`{ id, name }`) the app the request is for, when known. `code`
+/// is the code the real request would be answered with, when it has one
+/// ([`proxy::connect::check::CheckAnswer::code`]). Nothing is sent, no
+/// credential is read, nothing is cached, no rate limit is counted and no
+/// usage is counted ([`proxy::connect::check`]). An agent's checks have a
+/// budget of their own ([`proxy::connect::check::budget_spent`]): past it
+/// the answer is 429.
 ///
 /// The session is read by its id inside the organization the API names, in
 /// one query. An id of another organization's session answers 404, as an
@@ -190,6 +199,7 @@ pub(crate) async fn check(
         && body.method.bytes().all(|b| b.is_ascii_alphabetic());
     if !usable_id(&body.organization_id)
         || !usable_id(&body.session_id)
+        || body.service_id.as_deref().is_some_and(|id| !usable_id(id))
         || !method_usable
         || body.url.len() > MAX_URL_LENGTH
     {
@@ -247,6 +257,7 @@ pub(crate) async fn check(
         let request = proxy::connect::check::CheckRequest {
             method: &body.method,
             url: &body.url,
+            service_id: body.service_id.as_deref(),
         };
         match proxy::connect::check::check(engine, &session, &request).await {
             Ok(answer) => {
@@ -263,6 +274,12 @@ pub(crate) async fn check(
                 }
                 if let Some(code) = answer.code {
                     out["code"] = serde_json::json!(code);
+                }
+                if let Some(url) = answer.url {
+                    out["url"] = serde_json::json!(url);
+                }
+                if let Some(app) = answer.app {
+                    out["app"] = serde_json::json!({ "id": app.id, "name": app.name });
                 }
                 Json(out).into_response()
             }
@@ -456,9 +473,157 @@ pub(crate) async fn decide_approval(
     .await
 }
 
+/// The most keys one rests read may name. A vault's order is far fewer.
+const MAX_KEYS: usize = 100;
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RestsQuery {
+    organization_id: String,
+    /// Comma separated.
+    key_ids: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct OrganizationQuery {
+    organization_id: String,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RestAnswer<'a> {
+    key_id: &'a str,
+    wakes_at_ms: u64,
+    reason: Option<proxy::llm_chain::RestReason>,
+}
+
+fn invalid_query(message: &str) -> Response {
+    failure(StatusCode::BAD_REQUEST, "INVALID_QUERY", message)
+}
+
+/// `GET /internal/llm-rests?organizationId=&keyIds=a,b`. The rests still
+/// running of those LLM keys in that organization: read from the cache, and
+/// held to each key's value now (one fenced read of their versions). A key
+/// of another organization, or a removed one, reads nothing.
+pub(crate) async fn llm_rests(
+    _caller: InternalCaller,
+    State(state): State<GatewayState>,
+    query: Result<Query<RestsQuery>, QueryRejection>,
+) -> Response {
+    let Ok(Query(query)) = query else {
+        return invalid_query("Send organizationId and keyIds.");
+    };
+    let key_ids: Vec<String> = query.key_ids.split(',').map(str::to_string).collect();
+    if !usable_id(&query.organization_id)
+        || key_ids.len() > MAX_KEYS
+        || !key_ids.iter().all(|id| usable_id(id))
+    {
+        return invalid_query("An id is not usable.");
+    }
+    let span = info_span!(
+        "llm_rests",
+        auth_method = "internal",
+        organization_id = %query.organization_id,
+    );
+    async move {
+        let Ok(versions) =
+            db::secret_versions(&state.policy_engine.pool, &query.organization_id, &key_ids).await
+        else {
+            return failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "UNAVAILABLE",
+                "The keys could not be read.",
+            );
+        };
+        let keys: Vec<(String, i32)> = key_ids
+            .into_iter()
+            .filter_map(|id| versions.get(&id).map(|version| (id, *version)))
+            .collect();
+        let Ok(rests) = proxy::llm_chain::rests_of(
+            &*state.cache,
+            &query.organization_id,
+            &keys,
+            std::time::SystemTime::now(),
+        )
+        .await
+        else {
+            return cache_unavailable("The rests could not be read.");
+        };
+        info!(keys = keys.len(), resting = rests.len(), "LLM rests read");
+        let rests: Vec<RestAnswer> = rests
+            .iter()
+            .map(|rest| RestAnswer {
+                key_id: &rest.key_id,
+                wakes_at_ms: rest.wakes_ms,
+                reason: rest.reason,
+            })
+            .collect();
+        Json(serde_json::json!({ "rests": rests })).into_response()
+    }
+    .instrument(span)
+    .await
+}
+
+/// `DELETE /internal/llm-rests/{keyId}?organizationId=`. Wakes the key in
+/// that organization. 204 whether it rested or not, 503 when the cache did
+/// not take it.
+pub(crate) async fn wake_llm_key(
+    _caller: InternalCaller,
+    State(state): State<GatewayState>,
+    Path(key_id): Path<String>,
+    query: Result<Query<OrganizationQuery>, QueryRejection>,
+) -> Response {
+    let Ok(Query(query)) = query else {
+        return invalid_query("Send organizationId.");
+    };
+    if !usable_id(&query.organization_id) || !usable_id(&key_id) {
+        return invalid_query("An id is not usable.");
+    }
+    let span = info_span!(
+        "llm_wake",
+        auth_method = "internal",
+        organization_id = %query.organization_id,
+    );
+    match proxy::llm_chain::wake(&*state.cache, &query.organization_id, &key_id)
+        .instrument(span)
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(_) => cache_unavailable("The key could not be woken."),
+    }
+}
+
+/// The cache did not answer a rests read or wake: 503, never an empty
+/// answer a caller could read as none resting, or as woken.
+fn cache_unavailable(message: &str) -> Response {
+    failure(StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE", message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rests_query_takes_the_two_fields_and_no_other() {
+        let parse = |query: &str| {
+            let uri: axum::http::Uri = format!("/internal/llm-rests?{query}").parse().unwrap();
+            Query::<RestsQuery>::try_from_uri(&uri).map(|Query(q)| (q.organization_id, q.key_ids))
+        };
+        assert_eq!(
+            parse("organizationId=o&keyIds=a,b").unwrap(),
+            ("o".into(), "a,b".into())
+        );
+        for bad in [
+            "keyIds=a",
+            "organizationId=o",
+            "organizationId=o&keyIds=a&workspaceId=w",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        let uri: axum::http::Uri = "/x?organizationId=o&x=1".parse().unwrap();
+        assert!(Query::<OrganizationQuery>::try_from_uri(&uri).is_err());
+    }
 
     #[test]
     fn a_check_body_takes_the_four_fields_and_no_other() {

@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { KeyRound, Plus, X } from "lucide-react";
+import { Plus, X } from "lucide-react";
 import { Button } from "@onecli/ui/components/button";
 import { cn } from "@onecli/ui/lib/utils";
 import { useRemoveSessionService } from "@/hooks/use-agent-sessions";
@@ -53,9 +53,6 @@ const removeProblem = (error: unknown): string =>
  * with what agents may do with it, and a way to take it away. Add service
  * gives it one more of its vault's. A session that is over shows the same
  * list, read only: it is what Start again starts from.
- *
- * A source (a paired password manager) is not a service of the vault: it
- * has no permission and no page, so its row says only what it is.
  */
 export const SessionServices = ({
   orgId,
@@ -133,47 +130,25 @@ export const SessionServices = ({
             return (
               <li key={service.id} className="flex flex-col">
                 <div className={SESSION_SERVICE_ROW_GRID}>
-                  {service.kind === "source" ? (
-                    <div className="flex min-w-0 items-center gap-3">
-                      <span
-                        aria-hidden="true"
-                        className="bg-muted text-muted-foreground hidden size-8 shrink-0 items-center justify-center sm:flex"
-                      >
-                        <KeyRound className="size-4" />
-                      </span>
-                      <div className="flex min-w-0 flex-col gap-0.5">
-                        <span
-                          className="truncate text-sm font-medium"
-                          title={service.name}
-                        >
-                          {service.name}
-                        </span>
-                        <span className="text-muted-foreground text-xs">
-                          External source
-                        </span>
-                      </div>
-                    </div>
-                  ) : (
-                    <ServiceName
-                      service={{
-                        kind: service.kind,
-                        app: service.app,
-                        name: service.name,
-                        state: own?.state ?? "ready",
-                      }}
-                      apps={apps.data}
-                      href={
-                        serviceLink(
-                          orgId,
-                          session.vaultId,
-                          service,
-                          canOpenShared,
-                        ) ?? undefined
-                      }
-                    >
-                      {service.shared ? <SharedChip /> : null}
-                    </ServiceName>
-                  )}
+                  <ServiceName
+                    service={{
+                      kind: service.kind,
+                      app: service.app,
+                      name: service.name,
+                      state: own?.state ?? "ready",
+                    }}
+                    apps={apps.data}
+                    href={
+                      serviceLink(
+                        orgId,
+                        session.vaultId,
+                        service,
+                        canOpenShared,
+                      ) ?? undefined
+                    }
+                  >
+                    {service.shared ? <SharedChip /> : null}
+                  </ServiceName>
                   <span className="hidden sm:block">
                     {own ? (
                       <PermissionSummary summary={own.permissionSummary} />

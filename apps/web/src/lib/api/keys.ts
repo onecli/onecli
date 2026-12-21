@@ -1,4 +1,5 @@
 import type { ApiScope } from "./api-scope";
+import type { ServiceListFilter } from "./v2-services";
 
 /**
  * The query keys of one scope: the organization the page being drawn
@@ -69,6 +70,12 @@ export const queryKeysFor = (apiScope: ApiScope) => {
      */
     me: () => ["me"] as const,
     /**
+     * `POST /v2/signups/lookup`: the sign-up a claim link names, read before
+     * any sign-in. The link's token is never part of the key: one `/claim`
+     * page reads one link.
+     */
+    signupClaim: () => ["signup-claim"] as const,
+    /**
      * The `/v2` screens' keys. Scoped by organization only: a `/v2` read
      * never depends on the URL's vault. Each resource has a `root()` so
      * one invalidation sweeps all of its keys.
@@ -81,6 +88,10 @@ export const queryKeysFor = (apiScope: ApiScope) => {
        *  carries. */
       vaultLink: (vaultId: string, query: string) =>
         [...queryKeys.v2.root(), "vault-link", vaultId, query] as const,
+      /** A vault named by id alone, found in the person's organizations
+       *  (the page an app's connect returns to). */
+      linkedVault: (vaultId: string) =>
+        [...queryKeys.v2.root(), "linked-vault", vaultId] as const,
       vaults: {
         root: (orgId?: string) =>
           [...queryKeys.v2.root(orgId), "vaults"] as const,
@@ -95,7 +106,10 @@ export const queryKeysFor = (apiScope: ApiScope) => {
           [...queryKeys.v2.vaults.root(), "picker", q] as const,
       },
       services: {
-        root: () => [...queryKeys.v2.root(), "services"] as const,
+        /** `orgId`: an organization the page does not name (a connect
+         *  page, which a vault's connect link opened). */
+        root: (orgId?: string) =>
+          [...queryKeys.v2.root(orgId), "services"] as const,
         /** Every vault's service list, and no single service. */
         lists: () => [...queryKeys.v2.services.root(), "list"] as const,
         list: (vaultId: string) =>
@@ -104,22 +118,43 @@ export const queryKeysFor = (apiScope: ApiScope) => {
          *  vault's list, so a service write asks it again. */
         setup: (vaultId: string) =>
           [...queryKeys.v2.services.list(vaultId), "setup"] as const,
-        /** One page of a vault's services: of every kind, or of one. */
+        /** One page of a vault's services: of every kind, of one kind, or
+         *  of one secret manager's keys. */
         page: (
           vaultId: string,
           cursor: string | null,
-          kind: string | null = null,
+          { kind = null, source = null }: ServiceListFilter = {},
         ) =>
-          kind === null
+          kind === null && source === null
             ? ([...queryKeys.v2.services.list(vaultId), cursor] as const)
-            : ([...queryKeys.v2.services.list(vaultId), cursor, kind] as const),
+            : ([
+                ...queryKeys.v2.services.list(vaultId),
+                cursor,
+                kind,
+                source,
+              ] as const),
         /** Every service of a vault, read page after page. */
         every: (vaultId: string) =>
           [...queryKeys.v2.services.list(vaultId), "every"] as const,
+        /** Every app of a vault, read page after page with no limit. */
+        everyApp: (vaultId: string) =>
+          [...queryKeys.v2.services.list(vaultId), "every", "app"] as const,
         /** A vault's deleted services. Under `lists()`, so every write that
          *  refreshes the lists refreshes this one too. */
         deleted: (vaultId: string) =>
           [...queryKeys.v2.services.lists(), "deleted", vaultId] as const,
+        /** What agents asked for on a vault and it lacks. Under `lists()`:
+         *  a service that is added leaves this list too. */
+        requested: (vaultId: string) =>
+          [...queryKeys.v2.services.lists(), "requested", vaultId] as const,
+        /** The order a vault's LLM keys are tried in. Under the vault's
+         *  list, so a key added or removed asks it again. */
+        llmKeyOrder: (vaultId: string) =>
+          [...queryKeys.v2.services.list(vaultId), "llm-key-order"] as const,
+        /** Which of a vault's LLM keys rest now. Under the vault's list, so
+         *  a service write (a value replaced, a sign-in) asks it again. */
+        llmKeyRests: (vaultId: string) =>
+          [...queryKeys.v2.services.list(vaultId), "llm-key-rests"] as const,
         detail: (id: string) =>
           [...queryKeys.v2.services.root(), "detail", id] as const,
       },
@@ -171,6 +206,8 @@ export const queryKeysFor = (apiScope: ApiScope) => {
           [...queryKeys.v2.devices.root(), "first-device"] as const,
         /** Get started's check for a device of the person's. */
         setup: () => [...queryKeys.v2.devices.root(), "setup"] as const,
+        /** Whether a device of the person's is signed in here. */
+        signedIn: () => [...queryKeys.v2.devices.root(), "signed-in"] as const,
       },
       /** The organization's own OAuth apps (`/v2/org/apps`). */
       orgApps: {
@@ -179,22 +216,37 @@ export const queryKeysFor = (apiScope: ApiScope) => {
         detail: (provider: string) =>
           [...queryKeys.v2.orgApps.root(), "detail", provider] as const,
       },
-      /** A vault's password managers: the paired ones (`/v2`), and what the
-       *  gateway says of each. The vault is its own part, so one vault's
-       *  reads share a prefix and another vault's are never touched. */
+      /** A vault's secret managers: the connected ones, one with its
+       *  live state, and what one holds. The vault is its own part, so one
+       *  vault's reads share a prefix and another vault's are never touched. */
       sources: {
         root: () => [...queryKeys.v2.root(), "sources"] as const,
         vault: (vaultId: string) =>
           [...queryKeys.v2.sources.root(), vaultId] as const,
         list: (vaultId: string) =>
           [...queryKeys.v2.sources.vault(vaultId), "list"] as const,
-        status: (vaultId: string, provider: string) =>
-          [...queryKeys.v2.sources.vault(vaultId), "status", provider] as const,
+        detail: (vaultId: string, sourceId: string) =>
+          [...queryKeys.v2.sources.vault(vaultId), "detail", sourceId] as const,
+        entries: (
+          vaultId: string,
+          sourceId: string,
+          parent: string | null,
+          search: string,
+        ) =>
+          [
+            ...queryKeys.v2.sources.vault(vaultId),
+            "entries",
+            sourceId,
+            parent,
+            search,
+          ] as const,
       },
       /** The request log and its counts. Read-only, 30 s stale, never
        *  invalidated by a write. */
       activity: {
-        root: () => [...queryKeys.v2.root(), "activity"] as const,
+        /** `orgId`: another organization's, as `v2.root` reads it. */
+        root: (orgId?: string) =>
+          [...queryKeys.v2.root(orgId), "activity"] as const,
         /** The vault is its own part, so one vault's pages share a prefix. */
         vaultLists: (vault: string | null) =>
           [...queryKeys.v2.activity.root(), "list", vault] as const,
@@ -207,6 +259,9 @@ export const queryKeysFor = (apiScope: ApiScope) => {
             filters,
             cursor,
           ] as const,
+        /** New agent session's wait for a session's first call. */
+        firstCall: (sessionId: string | null) =>
+          [...queryKeys.v2.activity.root(), "first-call", sessionId] as const,
       },
       usage: {
         root: () => [...queryKeys.v2.root(), "usage"] as const,
@@ -216,14 +271,13 @@ export const queryKeysFor = (apiScope: ApiScope) => {
         ) => [...queryKeys.v2.usage.root(), "summary", days, filters] as const,
         vaultNames: () =>
           [...queryKeys.v2.usage.root(), "vault-names"] as const,
-        /** One vault's sessions, or (null) the organization's. */
-        sessionNames: (vault: string | null) =>
-          [...queryKeys.v2.usage.root(), "session-names", vault] as const,
       },
       /** `GET /v2/approvals`: the requests waiting on the person, per vault
        *  (null: every vault). Activity's waiting box reads it. */
       approvals: {
-        root: () => [...queryKeys.v2.root(), "approvals"] as const,
+        /** `orgId`: another organization's, as `v2.root` reads it. */
+        root: (orgId?: string) =>
+          [...queryKeys.v2.root(orgId), "approvals"] as const,
         list: (vault: string | null) =>
           [...queryKeys.v2.approvals.root(), "list", vault] as const,
       },
@@ -265,32 +319,74 @@ export const queryKeysFor = (apiScope: ApiScope) => {
         /** Get started's check for a session of the vault, live or over. */
         setup: (vaultId: string) =>
           [...queryKeys.v2.agentSessions.vaultLists(vaultId), "setup"] as const,
+        /** New agent session's wait for the session an agent starts
+         *  outside the dashboard. */
+        arrival: (
+          vaultId: string,
+          match: {
+            starter: string;
+            provider: string | null;
+            machineName: string | null;
+          },
+        ) =>
+          [
+            ...queryKeys.v2.agentSessions.vaultLists(vaultId),
+            "arrival",
+            match.starter,
+            match.provider,
+            match.machineName,
+          ] as const,
       },
       /**
-       * The `/start-session` screen. Its URL names no organization, so the
-       * one the person picked is in the key itself.
+       * The approve page (`/approve/<vaultId>/<sessionId>`). Its URL names
+       * no organization: the lookup is keyed by the ids of the link, and
+       * every read after it by the organization the lookup found.
        */
-      startSession: {
+      approve: {
+        link: (vaultId: string, sessionId: string) =>
+          [
+            ...queryKeys.v2.root(),
+            "approve",
+            "link",
+            vaultId,
+            sessionId,
+          ] as const,
+        session: (organizationId: string, sessionId: string) =>
+          [
+            ...queryKeys.v2.root(organizationId),
+            "approve",
+            "session",
+            sessionId,
+          ] as const,
+        waiting: (organizationId: string, vaultId: string) =>
+          [
+            ...queryKeys.v2.root(organizationId),
+            "approve",
+            "waiting",
+            vaultId,
+          ] as const,
+      },
+      /**
+       * A pick of a vault (the claim page, a connect link's pick). Its URL
+       * names no organization, so the one the person picked is in the key
+       * itself.
+       */
+      vaultPick: {
         vaults: (organizationId: string) =>
           [
             ...queryKeys.v2.root(organizationId),
-            "start-session",
+            "vault-pick",
             "vaults",
-          ] as const,
-        sources: (organizationId: string, vaultId: string) =>
-          [
-            ...queryKeys.v2.root(organizationId),
-            "start-session",
-            "sources",
-            vaultId,
           ] as const,
         services: (organizationId: string, vaultId: string) =>
           [
             ...queryKeys.v2.root(organizationId),
-            "start-session",
+            "vault-pick",
             "services",
             vaultId,
           ] as const,
+        apps: (organizationId: string) =>
+          [...queryKeys.v2.root(organizationId), "vault-pick", "apps"] as const,
       },
     },
   };

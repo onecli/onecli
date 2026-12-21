@@ -129,24 +129,22 @@ describe("Get started", () => {
       within(region).getByRole("heading", { name: "Get started" }),
     ).toBeVisible();
     expect(within(region).getByText("0 of 3")).toBeVisible();
-    // Connecting the agent is the first-run prompt, which comes back to
+    // Signing in the CLI is the first-run page, which comes back to
     // the vault; the others open their page's own dialog.
-    expect(hrefOf(region, "Connect your agent")).toBe(
-      "/o/o1/onboarding?vault=v1",
-    );
+    expect(hrefOf(region, "Sign in the CLI")).toBe("/o/o1/onboarding?vault=v1");
     expect(hrefOf(region, "Add a service")).toBe("/o/o1/v/v1/services?new=1");
     expect(hrefOf(region, "Start an agent session")).toBe(
       "/o/o1/v/v1/sessions?new=1",
     );
-    expect(stateOf(region, "Connect your agent")).toBe("current");
+    expect(stateOf(region, "Sign in the CLI")).toBe("current");
     expect(stateOf(region, "Add a service")).toBe("upcoming");
     expect(stateOf(region, "Start an agent session")).toBe("upcoming");
     expect(
       within(region).getByRole("link", { current: "step" }),
-    ).toHaveAccessibleName(/^Connect your agent/);
+    ).toHaveAccessibleName(/^Sign in the CLI/);
     // Only the current step explains itself.
     expect(
-      within(region).getByText("Give it a prompt, then approve its sign-in."),
+      within(region).getByText("Install it, then run onecli login."),
     ).toBeVisible();
     expect(
       within(region).queryByText("An app or key your agent can use."),
@@ -158,7 +156,7 @@ describe("Get started", () => {
     await card();
     expect(devices.listDevices).toHaveBeenCalledWith(null, 1);
     expect(machines.listOfVault).toHaveBeenCalledWith("v1", null, 1);
-    expect(services.list).toHaveBeenCalledWith("v1", null, null, 2);
+    expect(services.list).toHaveBeenCalledWith("v1", { limit: 2 });
     expect(sessions.list).toHaveBeenCalledWith({ vaultId: "v1", limit: 1 });
   });
 
@@ -167,8 +165,8 @@ describe("Get started", () => {
     show();
     const region = await card();
     expect(within(region).getByText("1 of 3")).toBeVisible();
-    expect(stateOf(region, "Connect your agent")).toBe("done");
-    expect(hrefOf(region, "Connect your agent")).toBe("/account");
+    expect(stateOf(region, "Sign in the CLI")).toBe("done");
+    expect(hrefOf(region, "Sign in the CLI")).toBe("/account");
     // The seeded key is there, and the step is still to do.
     expect(stateOf(region, "Add a service")).toBe("current");
   });
@@ -177,8 +175,8 @@ describe("Get started", () => {
     machines.listOfVault.mockResolvedValue(page([aMachine()]));
     show();
     const region = await card();
-    expect(stateOf(region, "Connect your agent")).toBe("done");
-    expect(hrefOf(region, "Connect your agent")).toBe(
+    expect(stateOf(region, "Sign in the CLI")).toBe("done");
+    expect(hrefOf(region, "Sign in the CLI")).toBe(
       "/o/o1/v/v1/access?tab=machines",
     );
   });
@@ -188,7 +186,7 @@ describe("Get started", () => {
     show();
     const region = await card();
     expect(within(region).getByText("1 of 3")).toBeVisible();
-    expect(stateOf(region, "Connect your agent")).toBe("current");
+    expect(stateOf(region, "Sign in the CLI")).toBe("current");
     expect(stateOf(region, "Start an agent session")).toBe("done");
     expect(hrefOf(region, "Start an agent session")).toBe(
       "/o/o1/v/v1/sessions",
@@ -261,7 +259,7 @@ describe("Get started", () => {
       "a machine is made",
       () => queryKeys.v2.machines.root(),
       () => machines.listOfVault.mockResolvedValue(page([aMachine()])),
-      "Connect your agent",
+      "Sign in the CLI",
     ],
     [
       "a service is added",

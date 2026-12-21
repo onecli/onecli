@@ -5,6 +5,7 @@ import {
   type SessionListState,
 } from "@/lib/api/v2-agent-sessions";
 import { dateLabel } from "@/lib/screens/dates";
+import { providerLabel } from "./sandboxes";
 
 const TIME = new Intl.DateTimeFormat(undefined, { timeStyle: "short" });
 const RELATIVE = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
@@ -20,24 +21,23 @@ const RUNTIMES = new Map([
   ["linux", "Linux"],
 ]);
 
-const PROVIDERS = new Map([
-  ["boat", "Boat"],
-  ["e2b", "E2B"],
-  ["daytona", "Daytona"],
-  ["aws-ec2", "AWS EC2"],
-  ["docker", "Docker"],
-]);
+/** Labels of providers no sandbox tile offers. */
+const OTHER_PROVIDERS = new Map([["aws-ec2", "AWS EC2"]]);
 
 /**
  * Where a session's agent runs, as one label: its provider when it named
- * one (Boat, E2B, Daytona), else its machine (macOS, Linux, Docker). A
+ * one (boat, E2B, Daytona), else its machine (macOS, Linux, Docker). A
  * label this build does not know is shown as sent. `null`: it said neither.
  */
 export const whereItRuns = (
   session: Pick<AgentSessionSummary, "provider" | "runtime">,
 ): string | null => {
   if (session.provider)
-    return PROVIDERS.get(session.provider) ?? session.provider;
+    return (
+      providerLabel(session.provider) ??
+      OTHER_PROVIDERS.get(session.provider) ??
+      session.provider
+    );
   if (session.runtime) return RUNTIMES.get(session.runtime) ?? session.runtime;
   return null;
 };
@@ -48,14 +48,17 @@ export interface SessionKind {
   icon: string;
 }
 
-const KINDS = new Map<string, SessionKind>([
-  ["claude", { label: "Claude Code", icon: "/icons/claude-code.svg" }],
-  ["codex", { label: "Codex", icon: "/icons/codex.svg" }],
-  ["cursor", { label: "Cursor", icon: "/icons/cursor.svg" }],
-  ["hermes", { label: "Hermes", icon: "/icons/hermes.png" }],
-  ["openclaw", { label: "OpenClaw", icon: "/icons/openclaw.svg" }],
-  ["opencode", { label: "OpenCode", icon: "/icons/opencode.svg" }],
-]);
+/** The agents a session can say it is, by their `kind` label. */
+export const SESSION_KINDS = {
+  claude: { label: "Claude Code", icon: "/icons/claude-code.svg" },
+  codex: { label: "Codex", icon: "/icons/codex.svg" },
+  cursor: { label: "Cursor", icon: "/icons/cursor.svg" },
+  hermes: { label: "Hermes", icon: "/icons/hermes.png" },
+  openclaw: { label: "OpenClaw", icon: "/icons/openclaw.svg" },
+  opencode: { label: "OpenCode", icon: "/icons/opencode.svg" },
+} as const satisfies Record<string, SessionKind>;
+
+const KINDS = new Map<string, SessionKind>(Object.entries(SESSION_KINDS));
 
 /** Which agent a session says it is, with its icon. `null`: it did not
  *  say, or it named one this build has no icon for. */
@@ -125,50 +128,21 @@ export const pausedSentence = (startedBy: AgentSessionStartedBy): string => {
 };
 
 /**
- * Who started a session and how: "Ada Lovelace, in the dashboard", "Ada
- * Lovelace, with the key ci-deploy", "Ada Lovelace approved its request".
- * A person whose account is gone has no name: the session works no more,
- * and the words say so. A machine is its name ("ci-runner"), a device its
- * name with its person ("ada-mbp, Ada Lovelace's device"), and either
- * keeps its name once deleted.
+ * Who started a session, as its picture and its Started by fact name them:
+ * the machine ("ci-runner"), the device with its person ("ada-mbp, Ada
+ * Lovelace's device"), either keeping its name once deleted, else the
+ * person, else "A removed account" once theirs is gone. How a person
+ * started it (the dashboard, a key, a request) is left out.
  */
-export const startedByLabel = (startedBy: AgentSessionStartedBy): string => {
-  const { person } = startedBy;
-  switch (startedBy.via) {
-    case "dashboard":
-      return person
-        ? `${person}, in the dashboard`
-        : "A removed account, in the dashboard";
-    case "key": {
-      const how = startedBy.keyName
-        ? `with the key ${startedBy.keyName}`
-        : "with an API key";
-      return `${person ?? "A removed account"}, ${how}`;
-    }
-    case "request":
-      return person
-        ? `${person} approved its request`
-        : "A removed account approved its request";
-    case "identity": {
-      const { identity } = startedBy;
-      if (!identity) return "A machine or device";
-      const whose =
-        identity.kind === "device" && person ? `, ${person}'s device` : "";
-      return `${identity.name}${whose}${identity.deleted ? ", deleted" : ""}`;
-    }
-  }
+export const starterLabel = ({
+  identity,
+  person,
+}: AgentSessionStartedBy): string => {
+  if (!identity) return person ?? "A removed account";
+  const whose =
+    identity.kind === "device" && person ? `, ${person}'s device` : "";
+  return `${identity.name}${whose}${identity.deleted ? ", deleted" : ""}`;
 };
-
-/**
- * Who started a session, as its Started by fact names them: the machine or
- * device (as `startedByLabel` says it), else the person, else "A removed
- * account" once theirs is gone. How a person started it (the dashboard,
- * a key, a request) is left out.
- */
-export const starterLabel = (startedBy: AgentSessionStartedBy): string =>
-  startedBy.identity
-    ? startedByLabel(startedBy)
-    : (startedBy.person ?? "A removed account");
 
 /**
  * The machine whose page the starter's name opens: a vault's machine that
@@ -200,8 +174,23 @@ export const momentOf = (iso: string): string => {
 };
 
 /**
- * "just now", "5 minutes ago", "3 days ago", from `now`. A time in the
- * future (a clock that is off) reads as "just now", not "in 2 minutes".
+ * How many days apart `from` and `to` are on the viewer's calendar: 1 for
+ * any time tomorrow, whatever the hour. Counting 24-hour spans would call
+ * an end 47 hours away "tomorrow" when it is the day after.
+ */
+const calendarDaysBetween = (from: number, to: number): number => {
+  const dayOf = (at: number) => {
+    const date = new Date(at);
+    // The local day as a UTC midnight: no daylight saving step between.
+    return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+  };
+  return Math.round((dayOf(to) - dayOf(from)) / DAY_MS);
+};
+
+/**
+ * "just now", "5 minutes ago", "yesterday", "3 days ago", from `now`. A
+ * day or more is counted on the calendar. A time in the future (a clock
+ * that is off) reads as "just now", not "in 2 minutes".
  */
 export const agoOf = (iso: string, now: number = Date.now()): string => {
   const at = Date.parse(iso);
@@ -210,7 +199,7 @@ export const agoOf = (iso: string, now: number = Date.now()): string => {
   if (gone < MINUTE) return "just now";
   if (gone < HOUR) return RELATIVE.format(-Math.floor(gone / MINUTE), "minute");
   if (gone < DAY_MS) return RELATIVE.format(-Math.floor(gone / HOUR), "hour");
-  return RELATIVE.format(-Math.floor(gone / DAY_MS), "day");
+  return RELATIVE.format(-calendarDaysBetween(at, now), "day");
 };
 
 /** When the gateway last checked the session's token, or "Never used". */
@@ -221,9 +210,9 @@ export const lastUsed = (
   session.lastUsedAt ? agoOf(session.lastUsedAt, now) : "Never used";
 
 /**
- * A time ahead, in words: "in 40 minutes", "in 5 hours" inside a day, and
- * the day itself beyond ("14 Dec 2026"). A time already past reads "any
- * moment": the list is a few seconds behind the server's clock.
+ * A time ahead, in words: "in 40 minutes", "in 5 hours", "tomorrow", "in 4
+ * days". A day or more is counted on the calendar. A time already past
+ * reads "any moment": the list is a few seconds behind the server's clock.
  */
 const aheadOf = (iso: string, now: number): string => {
   const at = Date.parse(iso);
@@ -233,16 +222,17 @@ const aheadOf = (iso: string, now: number): string => {
   if (left < HOUR)
     return RELATIVE.format(Math.max(1, Math.floor(left / MINUTE)), "minute");
   if (left < DAY_MS) return RELATIVE.format(Math.floor(left / HOUR), "hour");
-  return dateLabel(iso);
+  return RELATIVE.format(calendarDaysBetween(now, at), "day");
 };
 
 type SessionEnd = Pick<AgentSessionSummary, "status" | "expiresAt" | "endedAt">;
 
 /**
- * The Expires column. A live session: when it stops by itself ("in 5
- * hours", "14 Dec 2026"), or "Until ended" when it has no end. One that
- * is over: how and on which day it stopped ("Ended 3 Dec 2026"), so the day
- * does not read as an end still ahead.
+ * The Expires column, from now. A live session: when it stops by itself
+ * ("in 5 hours", "in 4 days"), or "Until ended" when it has no end. One
+ * that is over: how long ago it stopped ("6 days ago"), which cannot read
+ * as an end still ahead. Its badge says whether it was ended or expired,
+ * and `SessionEndCell` shows the exact time on hover.
  */
 export const endsLabel = (
   session: SessionEnd,
@@ -251,7 +241,7 @@ export const endsLabel = (
   if (isNotOver(session))
     return session.expiresAt ? aheadOf(session.expiresAt, now) : "Until ended";
   const at = sessionEndedAt(session);
-  return at ? `${SESSION_STATUS_WORDS[session.status]} ${dayOf(at)}` : "";
+  return at ? agoOf(at, now) : "";
 };
 
 /** When a session that is over stopped: the day it was ended, else the
@@ -259,8 +249,7 @@ export const endsLabel = (
 export const sessionEndedAt = (session: SessionEnd): string | null =>
   isNotOver(session) ? null : (session.endedAt ?? session.expiresAt);
 
-/** "1 service", "6 services": how many services and sources a session
- *  may use. */
+/** "1 service", "6 services": how many services a session may use. */
 export const serviceCountLabel = (count: number): string =>
   `${count.toLocaleString()} ${count === 1 ? "service" : "services"}`;
 
@@ -314,11 +303,21 @@ export const sessionStatusOf = (
   tab: SessionListTab,
 ): SessionListState | null => (tab === "live" ? "live" : null);
 
+/** Where a vault's list of sessions is: its tab, its search, its page. */
+export interface SessionListPlace {
+  /** `?status=`: every session (the default), or `live` for the active. */
+  state: SessionListTab;
+  /** `?q=`: the search, or "" for none. */
+  q: string;
+  /** `?cursor=`: the page of the list, or null for the first. */
+  cursor: string | null;
+}
+
 /** Where a sessions list stands, read from its page's address: `?status=`,
  *  `?q=` and `?cursor=`. */
 export const sessionPlaceFrom = (params: {
   get: (name: string) => string | null;
-}) => ({
+}): SessionListPlace => ({
   state: sessionStateFrom(params.get("status")),
   q: sessionSearchFrom(params.get("q")),
   cursor: params.get("cursor") || null,

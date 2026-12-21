@@ -7,6 +7,12 @@ import {
   type OwnerScope,
 } from "../lib/ciphertext-owners";
 import { ServiceError } from "./errors";
+import { sourceMetadata, valueMetadata } from "./key-metadata";
+import {
+  keySourceOf,
+  sourceColumns,
+  type KeySourceView,
+} from "./key-source-service";
 
 /**
  * A key's versions: one row per value a person set (create, a new value, a
@@ -24,8 +30,8 @@ export const VERSIONS_KEPT = 10;
 
 /** The non-secret part of a key at one version. */
 export interface VersionConfig {
-  valueSource: string;
-  opRef: string | null;
+  /** Where the value is read. Null: a pasted value, sealed in the version. */
+  source: KeySourceView | null;
   hostPattern: string;
   pathPattern: string | null;
   injectionConfig: Prisma.JsonValue | null;
@@ -49,8 +55,14 @@ const configOf = (value: Prisma.JsonValue): VersionConfig => {
   const text = (v: Prisma.JsonValue | undefined): string | null =>
     typeof v === "string" ? v : null;
   return {
-    valueSource: text(o.valueSource) ?? "inline",
-    opRef: text(o.opRef),
+    // A version written before `sourceRef` has its 1Password reference in
+    // `opRef` only. Its `sourceLabel` is read as a key's metadata's.
+    source: keySourceOf({
+      valueSource: text(o.valueSource) ?? "inline",
+      sourceRef: text(o.sourceRef),
+      opRef: text(o.opRef),
+      metadata: o,
+    }),
     hostPattern: text(o.hostPattern) ?? "",
     pathPattern: text(o.pathPattern),
     injectionConfig: o.injectionConfig ?? null,
@@ -60,14 +72,20 @@ const configOf = (value: Prisma.JsonValue): VersionConfig => {
 /** The config of a key as it is written (a create's data, or the row
  *  after an update). */
 export const versionConfigOf = (row: {
-  valueSource?: string | null;
+  valueSource?: string;
+  sourceRef?: string | null;
   opRef?: string | null;
+  metadata?: unknown;
   hostPattern: string;
   pathPattern?: string | null;
   injectionConfig?: unknown;
 }): VersionConfig => ({
-  valueSource: row.valueSource ?? "inline",
-  opRef: row.opRef ?? null,
+  source: keySourceOf({
+    valueSource: row.valueSource ?? "inline",
+    sourceRef: row.sourceRef ?? null,
+    opRef: row.opRef ?? null,
+    metadata: jsonOrNull(row.metadata),
+  }),
   hostPattern: row.hostPattern,
   pathPattern: row.pathPattern ?? null,
   injectionConfig: jsonOrNull(row.injectionConfig),
@@ -83,8 +101,9 @@ const jsonOrNull = (v: unknown): Prisma.JsonValue | null => {
 };
 
 const toJson = (config: VersionConfig): Prisma.InputJsonObject => ({
-  valueSource: config.valueSource,
-  opRef: config.opRef,
+  // `opRef` too: what an API server from before `sourceRef` reads.
+  ...sourceColumns(config.source),
+  sourceLabel: config.source?.label ?? null,
   hostPattern: config.hostPattern,
   pathPattern: config.pathPattern,
   injectionConfig: config.injectionConfig ?? null,
@@ -218,17 +237,36 @@ export const listVersions = async (
       current: r.version === secret.currentVersion,
       hostPattern: config.hostPattern,
       pathPattern: config.pathPattern,
-      valueSource: config.valueSource,
+      valueSource: config.source?.provider ?? "inline",
     };
   });
 };
 
 /**
+ * Where version `n` of a key reads its value, fenced by its organization.
+ * Null: a pasted value, or no such version. A version never changes once
+ * written, so the answer still holds for a restore that runs after it.
+ */
+export const versionSourceOf = async (
+  organizationId: string,
+  secretId: string,
+  n: number,
+): Promise<KeySourceView | null> => {
+  const row = await db.serviceVersion.findFirst({
+    where: { secretId, organizationId, version: n },
+    select: { config: true },
+  });
+  return row ? configOf(row.config).source : null;
+};
+
+/**
  * Puts version `n` back as the key's value, as a new version, in the
  * caller's transaction. The value is opened for its version row and sealed
- * again for the key's own row. Returns the new version and when the
- * restored one was made (the dashboard warns when it is older than the
- * last rotation).
+ * again for the key's own row, or the key points at the version's source
+ * again (the caller checks it may first: `versionSourceOf`). Its metadata
+ * is written again for what comes back. Returns the new version and when
+ * the restored one was made (the dashboard warns when it is older than
+ * the last rotation).
  *
  * The key is locked first, fenced by `service.scope` (the vault the caller
  * was checked against): a key moved out of it since answers 404, before
@@ -240,6 +278,8 @@ export const restoreVersionInTx = async (
     secretId: string;
     organizationId: string;
     scope: OwnerScope;
+    /** The key's type, which its metadata is written for. */
+    type: string;
   },
   n: number,
   userId: string,
@@ -274,12 +314,14 @@ export const restoreVersionInTx = async (
   await tx.secret.update({
     where: { id: service.secretId },
     data: {
-      valueSource: config.valueSource,
-      opRef: config.opRef,
+      ...sourceColumns(config.source),
       encryptedValue:
         plaintext === null
           ? null
           : await getCrypto().encrypt(plaintext, serviceOwner),
+      metadata: config.source
+        ? sourceMetadata(service.type, config.source.label)
+        : valueMetadata(service.type, plaintext ?? ""),
       hostPattern: config.hostPattern,
       pathPattern: config.pathPattern,
       injectionConfig:

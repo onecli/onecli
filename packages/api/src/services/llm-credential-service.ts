@@ -119,6 +119,6 @@ export const resolveVaultLlmCredential = async (
     authMode: authModeOf(winner.type, winner.metadata),
     scope: winner.scope,
     hasReadableValue:
-      winner.valueSource !== "onepassword" && winner.encryptedValue !== null,
+      winner.valueSource === "inline" && winner.encryptedValue !== null,
   };
 };

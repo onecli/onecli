@@ -8,7 +8,7 @@ import { encodeSecret } from "@onecli/api/lib/credentials";
  * These ids are not cosmetic — they are the suite's Redis isolation mechanism.
  * Per-test databases isolate rows, but Redis is a single shared instance that is
  * never flushed between tests, and the gateway keys its state by these ids:
- * the connect cache as `connect:v11:{org}:{vault}:{session}:{host}` with a
+ * the connect cache as `connect:v15:{org}:{vault}:{session}:{host}` with a
  * 60-second TTL, and rate-limit counters as
  * `rate:{org}:{vault}:{rule}:{window}`. Keys hold ids only, never
  * the session's token.

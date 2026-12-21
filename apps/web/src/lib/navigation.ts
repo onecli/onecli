@@ -146,6 +146,7 @@ export const VAULT_PAGES = [
   "",
   "sessions",
   "services",
+  "secret-managers",
   "access",
   "activity",
 ] as const;
@@ -165,11 +166,12 @@ export const screensVaultPage = (pathname: string): VaultPage | null => {
   return VAULT_PAGES.find((known) => known === page) ?? null;
 };
 
-/** Where a list of a page stands: `?status=`, `?cursor=` and `?q=`. Each
- *  is left out when empty. */
+/** Where a list of a page stands: `?status=`, `?kind=`, `?source=`,
+ *  `?cursor=` and `?q=`. Each is left out when empty. */
 interface ListPlaceQuery {
   status?: string | null;
   kind?: string | null;
+  source?: string | null;
   cursor?: string | null;
   q?: string;
 }
@@ -177,11 +179,12 @@ interface ListPlaceQuery {
 /** `base` with the list's place as its query. */
 const withListPlace = (
   base: string,
-  { status, kind, cursor, q }: ListPlaceQuery,
+  { status, kind, source, cursor, q }: ListPlaceQuery,
 ): string => {
   const query = new URLSearchParams();
   if (status) query.set("status", status);
   if (kind) query.set("kind", kind);
+  if (source) query.set("source", source);
   if (cursor) query.set("cursor", cursor);
   if (q) query.set("q", q);
   const qs = query.toString();
@@ -192,8 +195,9 @@ const withListPlace = (
  * `/o/<orgId>/v/<vaultId>` and the pages under it, with the place in a
  * page's list: `?status=` for the half of a list that has two (the agent
  * sessions that are over), `?kind=` for one kind of a list that has
- * several (a vault's services), `?cursor=` for a later page (the API's
- * `nextCursor`), `?q=` for its search.
+ * several (a vault's services), `?source=` for the keys that read from one
+ * secret manager, `?cursor=` for a later page (the API's `nextCursor`),
+ * `?q=` for its search.
  */
 export const vaultPath = (
   orgId: string,
@@ -205,12 +209,37 @@ export const vaultPath = (
   return withListPlace(page === "" ? vault : `${vault}/${page}`, place);
 };
 
-/** `/o/<orgId>/v/<vaultId>/services/<serviceId>`: one service of a vault. */
+/** `?open=` on a vault's Services that opens a service in its panel over
+ *  the list. */
+export const SERVICE_PANEL_PARAM = "open";
+/** The tab a link opens the panel on (`?panel=permissions`). Unset: the
+ *  first one, Details. */
+export const SERVICE_PANEL_TAB_PARAM = "panel";
+/** `?reconnect=1`: the panel opens with its app's Reconnect dialog up. */
+export const SERVICE_RECONNECT_PARAM = "reconnect";
+
+/** The panel's two tabs, in order: the first is open when it opens. */
+export const SERVICE_PANEL_TABS = ["details", "permissions"] as const;
+export type ServicePanelTab = (typeof SERVICE_PANEL_TABS)[number];
+
+/**
+ * `/o/<orgId>/v/<vaultId>/services?open=<serviceId>`: one service of a
+ * vault, in its panel over the vault's Services. A service has no page of
+ * its own: its old address (`/services/<serviceId>`) forwards here. `at`
+ * opens the panel on its Permissions tab, or with Reconnect up.
+ */
 export const servicePath = (
   orgId: string,
   vaultId: string,
   serviceId: string,
-): string => `${vaultPath(orgId, vaultId, "services")}/${seg(serviceId)}`;
+  at: { tab?: ServicePanelTab; reconnect?: boolean } = {},
+): string => {
+  const query = new URLSearchParams({ [SERVICE_PANEL_PARAM]: serviceId });
+  if (at.tab && at.tab !== SERVICE_PANEL_TABS[0])
+    query.set(SERVICE_PANEL_TAB_PARAM, at.tab);
+  if (at.reconnect) query.set(SERVICE_RECONNECT_PARAM, "1");
+  return `${vaultPath(orgId, vaultId, "services")}?${query.toString()}`;
+};
 
 /** `?open=` on a list that opens an agent session in its panel over it. */
 export const SESSION_PANEL_PARAM = "open";
@@ -304,11 +333,11 @@ export interface LinkedService {
 
 /**
  * Where a service's name links to, from a vault's pages. The vault's own
- * service: its page in the vault. A shared service has no page there (the
- * vault cannot read it as its own, 404): it links to the organization's
- * page for it when this person may open that (`canOpenShared`), and to
- * nothing when they may not, so the name is drawn as text. Every list
- * that names a service builds its link here.
+ * service: its panel over the vault's Services. A shared service has none
+ * there (the vault cannot read it as its own, 404): it links to the
+ * organization's page for it when this person may open that
+ * (`canOpenShared`), and to nothing when they may not, so the name is
+ * drawn as text. Every list that names a service builds its link here.
  */
 export const serviceLink = (
   orgId: string,
@@ -322,8 +351,8 @@ export const serviceLink = (
 
 /**
  * Where what agents may do with a service is set, for a vault.
- * The vault's own service: its page. A shared service: the vault's
- * Services page, whose "Shared by your organization" list sets it for this
+ * The vault's own service: its panel, on Permissions. A shared service:
+ * the vault's Services page, whose "Shared by your organization" list sets it for this
  * vault, and which everyone who can use the vault can open.
  */
 export const servicePermissionPath = (
@@ -333,7 +362,7 @@ export const servicePermissionPath = (
 ): string =>
   service.shared
     ? vaultPath(orgId, vaultId, "services")
-    : servicePath(orgId, vaultId, service.id);
+    : servicePath(orgId, vaultId, service.id, { tab: "permissions" });
 
 /**
  * Where "go to this org" lands: the org switcher, every post-join /
@@ -352,10 +381,54 @@ export const orgHomePath = (orgId: string): string => screenPath(orgId);
  */
 export const shortVaultPath = (vaultId: string): string => `/v/${seg(vaultId)}`;
 
+/**
+ * `/o/<orgId>/v/<vaultId>/connect?<query>`: one connect into a vault, full
+ * page and outside the dashboard (what an agent's `?add=` link opens).
+ * `query` is a short link's own (`vaultLinkQuery`).
+ */
+export const vaultConnectPath = (
+  orgId: string,
+  vaultId: string,
+  query: string,
+): string =>
+  `/o/${seg(orgId)}/v/${seg(vaultId)}/connect${query ? `?${query}` : ""}`;
+
+export interface AppConnectOptions {
+  /** Sign in again for this account instead of adding one. */
+  connectionId?: string;
+  vaultId?: string;
+  /** The organization the connect is for: an organization's own (shared)
+   *  service. Never with a vault's connect. */
+  orgId?: string;
+  /** The organization whose settings hold the app's OAuth app, for a full
+   *  page with no window to hand "Configure credentials" back to. It does
+   *  not make the connection the organization's. */
+  settingsOrgId?: string;
+  /** Go to the app's sign-in at once, with no countdown (a link the
+   *  person opened to connect just this). */
+  now?: boolean;
+}
+
+/** `/app-connect/<app>`: the connect window of one app. */
+export const appConnectPath = (
+  appId: string,
+  { connectionId, vaultId, orgId, settingsOrgId, now }: AppConnectOptions = {},
+): string => {
+  const query = new URLSearchParams();
+  if (connectionId) query.set("connectionId", connectionId);
+  if (vaultId) query.set("vaultId", vaultId);
+  if (orgId) query.set("orgId", orgId);
+  if (settingsOrgId) query.set("settingsOrg", settingsOrgId);
+  if (now) query.set("start", "now");
+  const qs = query.toString();
+  return `/app-connect/${seg(appId)}${qs ? `?${qs}` : ""}`;
+};
+
 /** The last-visited org, written client-side on org pages and read by the
  * server's default-org resolution. One definition so writer and reader
  * can't drift. */
 export const DEFAULT_ORG_COOKIE = "onecli-default-org";
 
-/** The page where a person approves an agent's request for a session. */
-export const START_SESSION_PATH = "/start-session";
+/** The page where a person claims the account their agent signed up for.
+ *  The agent's link adds a token as its fragment, never as a query. */
+export const CLAIM_PATH = "/claim";

@@ -17,5 +17,6 @@ export const aVault = (over: Partial<Vault> = {}): Vault => ({
   members: [],
   memberCount: 0,
   canManage: true,
+  createdByYou: true,
   ...over,
 });

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createServiceBodySchema } from "@onecli/api/lib/openapi/services";
 import { V2ApiError } from "@/lib/api/v2-client";
+import { keyValueOf, type KeySource } from "@/lib/api/v2-sources";
 import type { App } from "@/lib/api/v2-apps";
 import {
   APPS_PER_PAGE,
@@ -9,8 +10,9 @@ import {
   apiKeyBody,
   apiKeyProblems,
   appsPage,
-  popularFirst,
-  POPULAR_APPS,
+  leadingFirst,
+  LEADING_APPS,
+  LLM_PROVIDER_TILES,
   connectProblem,
   type ConnectStop,
   headerProblem,
@@ -197,6 +199,21 @@ describe("an API key's body", () => {
     });
   });
 
+  it("sends the picked source and no value, and checks no pasted value", () => {
+    const source: KeySource = {
+      provider: "onepassword",
+      ref: "op://v1/i1/f1",
+      label: ["Engineering", "Stripe", "credential"],
+    };
+    const fields = { ...FIELDS, value: "" };
+    expect(apiKeyProblems(fields)).toHaveProperty("value");
+    expect(apiKeyProblems(fields, true)).toEqual({});
+    const body = apiKeyBody({ ...FIELDS, value: "typed then picked" }, source);
+    expect(body).toMatchObject({ source });
+    expect(body).not.toHaveProperty("value");
+    expect(createServiceBodySchema.safeParse(body).success).toBe(true);
+  });
+
   it("sends a path when one was given", () => {
     const body = apiKeyBody({ ...FIELDS, path: " /v1/* " });
     expect(body).toMatchObject({ pathPattern: "/v1/*" });
@@ -218,8 +235,21 @@ describe("an LLM key's body", () => {
   it("is a body the API's schema takes, with no name, host or header", () => {
     const body = llmKeyBody({
       provider: "anthropic",
-      value: " sk-ant-planted\n",
+      value: keyValueOf(" sk-ant-planted\n", null),
     });
+    const sourced = llmKeyBody({
+      provider: "openai",
+      value: keyValueOf("", {
+        provider: "bitwarden",
+        ref: "bw://abc/password",
+      }),
+    });
+    expect(sourced).toEqual({
+      kind: "llm_key",
+      source: { provider: "bitwarden", ref: "bw://abc/password" },
+      provider: "openai",
+    });
+    expect(createServiceBodySchema.safeParse(sourced).success).toBe(true);
     // The API names it by its kind: "Anthropic API key", or "... 2" when
     // that is taken.
     expect(body).toEqual({
@@ -311,41 +341,98 @@ describe("a refused add", () => {
 });
 
 describe("the apps grid", () => {
-  it("shows sixteen apps a page, the popular ones first", () => {
-    expect(APPS_PER_PAGE).toBe(16);
+  it("shows fifteen apps a page, the leading ones first", () => {
+    expect(APPS_PER_PAGE).toBe(15);
     const first = appsPage(APPS, "", 1);
-    // The fixtures hold none of the popular apps, so they keep their order.
+    // The fixtures hold none of the leading apps, so they keep their order.
     expect(first.apps.map((a) => a.id)).toEqual(
-      APPS.slice(0, 16).map((a) => a.id),
+      APPS.slice(0, 15).map((a) => a.id),
     );
     expect(first).toMatchObject({ page: 1, pages: 2, total: 30 });
     const last = appsPage(APPS, "", 2);
-    expect(last.apps).toHaveLength(14);
+    expect(last.apps).toHaveLength(15);
   });
 
-  it("leads with the apps most organizations connect, in that order", () => {
+  it("leads with a developer's tools, in our order, before mail and calendars", () => {
     const apps = [
       app(1, { id: "affinity", name: "Affinity" }),
-      app(2, { id: "github", name: "GitHub" }),
-      app(3, { id: "gmail", name: "Gmail" }),
-      app(4, { id: "aws", name: "AWS" }),
-      app(5, { id: "notion", name: "Notion" }),
+      app(2, { id: "gmail", name: "Gmail" }),
+      app(3, { id: "aws", name: "AWS" }),
+      app(4, { id: "notion", name: "Notion" }),
+      app(5, { id: "github", name: "GitHub" }),
     ];
-    expect(popularFirst(apps).map((a) => a.id)).toEqual([
-      "gmail",
+    expect(leadingFirst(apps).map((a) => a.id)).toEqual([
       "github",
-      "notion",
-      "affinity",
       "aws",
+      "notion",
+      "gmail",
+      "affinity",
     ]);
-    expect(appsPage(apps, "", 1).apps[0]?.id).toBe("gmail");
-    // A search keeps the alphabetical list: the person is reading names.
+    expect(appsPage(apps, "", 1).apps[0]?.id).toBe("github");
+    // A search lists by name: the person is reading names.
     expect(appsPage(apps, "a", 1).apps.map((a) => a.id)).toEqual([
       "affinity",
-      "gmail",
       "aws",
+      "gmail",
     ]);
-    expect(POPULAR_APPS).toHaveLength(16);
+  });
+
+  it("lists a search by name, the providers' tiles among the apps", () => {
+    const apps = [
+      ...LLM_PROVIDER_TILES,
+      app(1, { id: "cloudflare", name: "Cloudflare" }),
+      app(2, { id: "notion", name: "Notion" }),
+    ];
+    // With nothing typed the providers lead. A search finds them in their
+    // place among the names.
+    expect(appsPage(apps, "", 1).apps.map((a) => a.name)).toEqual([
+      "Anthropic",
+      "OpenAI",
+      "Notion",
+      "Cloudflare",
+    ]);
+    expect(appsPage(apps, "o", 1).apps.map((a) => a.name)).toEqual([
+      "Anthropic",
+      "Cloudflare",
+      "Notion",
+      "OpenAI",
+    ]);
+  });
+
+  it("leads with the LLM providers, then a developer's tools, and names none twice", () => {
+    // The providers are tiles of the All tab alone.
+    expect(LEADING_APPS.slice(0, 2)).toEqual(["anthropic", "openai"]);
+    expect(LLM_PROVIDER_TILES.map((tile) => tile.id)).toEqual([
+      "anthropic",
+      "openai",
+    ]);
+    expect(LLM_PROVIDER_TILES.every((tile) => isLlmProvider(tile.id))).toBe(
+      true,
+    );
+    expect(LEADING_APPS.slice(2, 16)).toEqual([
+      "github",
+      "linear",
+      "aws",
+      "notion",
+      "supabase",
+      "vercel",
+      "cloudflare",
+      "sentry",
+      "attio",
+      "flyio",
+      "fathom",
+      "fireflies",
+      "granola",
+      "posthog",
+    ]);
+    // No Google or Microsoft app on the first page, with the providers
+    // on it (All) or without them (App).
+    expect(
+      LEADING_APPS.slice(0, APPS_PER_PAGE + 2).filter((id) =>
+        /^(gmail|google-|outlook-|microsoft-)/.test(id),
+      ),
+    ).toEqual([]);
+    expect(new Set(LEADING_APPS).size).toBe(LEADING_APPS.length);
   });
 
   it("finds by name, whatever the case, and not by description or id", () => {
@@ -376,8 +463,8 @@ describe("the apps grid", () => {
     expect(appsPage(APPS, "", -4).page).toBe(1);
     expect(appsPage(APPS, "", Number.NaN).page).toBe(1);
     expect(appsPage(APPS, "", 2.9).page).toBe(2);
-    expect(appsPage(APPS.slice(0, 16), "", 1).pages).toBe(1);
-    expect(appsPage(APPS.slice(0, 17), "", 1).pages).toBe(2);
+    expect(appsPage(APPS.slice(0, 15), "", 1).pages).toBe(1);
+    expect(appsPage(APPS.slice(0, 16), "", 1).pages).toBe(2);
   });
 });
 

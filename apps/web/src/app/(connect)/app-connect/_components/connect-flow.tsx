@@ -14,7 +14,7 @@ import { Button } from "@onecli/ui/components/button";
 import { managedShortcut } from "@private/guide-links";
 import { API_ORIGIN, getAuthToken } from "@/lib/api-fetch";
 import { SetupGuideLink } from "@/lib/components/setup-guide-link";
-import { orgAppPath, shortVaultPath } from "@/lib/navigation";
+import { orgAppPath } from "@/lib/navigation";
 import { AccessLevelSelect } from "./access-level-select";
 import { ConnectLayout } from "./connect-layout";
 import { ConnectSuccess } from "./connect-success";
@@ -60,6 +60,9 @@ interface ConnectFlowProps {
    * on the consent screen). The success screen warns and offers a retry,
    * which re-authenticates `connectionId` (so it can't create a second). */
   missingPermissions?: MissingPermission[];
+  /** A link the person opened to connect just this app: the app's sign-in
+   *  opens at once, with no countdown, when there is nothing to choose. */
+  startNow?: boolean;
 }
 
 export const ConnectFlow = ({
@@ -74,6 +77,7 @@ export const ConnectFlow = ({
   orgId,
   settingsOrgId,
   missingPermissions = [],
+  startNow = false,
 }: ConnectFlowProps) => {
   const [state, setState] = useState<FlowState>(
     status === "success" ? "success" : status === "error" ? "error" : "ready",
@@ -125,9 +129,14 @@ export const ConnectFlow = ({
     window.location.href = authorizeUrl;
   }, [app.id, connectionId, accessLevel, explicitVaultId, orgId]);
 
+  // A connect link: straight to the app's sign-in.
+  useEffect(() => {
+    if (state === "ready" && autoRedirects && startNow) void doRedirect();
+  }, [state, autoRedirects, startNow, doRedirect]);
+
   // Countdown timer for auto-redirect
   useEffect(() => {
-    if (state !== "ready" || !autoRedirects) return;
+    if (state !== "ready" || !autoRedirects || startNow) return;
 
     setCountdown(3);
     const interval = setInterval(() => {
@@ -142,7 +151,7 @@ export const ConnectFlow = ({
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [state, autoRedirects, doRedirect]);
+  }, [state, autoRedirects, startNow, doRedirect]);
 
   if (state === "success") {
     return (
@@ -158,9 +167,8 @@ export const ConnectFlow = ({
           provider={app.id}
           connectedId={connectedId ?? createdConnectionId}
           missingPermissions={missingPermissions}
-          returnTo={
-            explicitVaultId ? shortVaultPath(explicitVaultId) : undefined
-          }
+          vaultId={explicitVaultId}
+          orgId={settingsOrgId}
           onRetry={() => {
             redirectedRef.current = false;
             void doRedirect();
@@ -325,8 +333,9 @@ export const ConnectFlow = ({
   }
 
   // Ready / redirecting state
-  const isRedirecting = state === "redirecting";
-  const showCountdown = state === "ready" && autoRedirects && countdown > 0;
+  const isRedirecting = state === "redirecting" || (startNow && autoRedirects);
+  const showCountdown =
+    state === "ready" && autoRedirects && !startNow && countdown > 0;
   const totalSeconds = 3;
   const progress = showCountdown
     ? Math.round(((totalSeconds - countdown) / totalSeconds) * 100)

@@ -30,9 +30,9 @@ describe("ONECLI_EXTERNAL_URL in agent-facing links", () => {
       });
 
       expect(res.status).toBe(401);
-      const body = res.json() as { secret_url: string };
-      expect(body.secret_url).toContain("http://canonical.e2e.test:10254");
-      expect(body.secret_url).not.toContain(GATEWAY_APP_URL);
+      const body = res.json() as { url: string };
+      expect(body.url).toContain("http://canonical.e2e.test:10254");
+      expect(body.url).not.toContain(GATEWAY_APP_URL);
     },
   );
 });

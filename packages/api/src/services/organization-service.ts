@@ -172,17 +172,24 @@ const createFirstVaultInTx = async (
  *
  * A new organization starts with that one vault. Every other vault is made
  * by hand.
+ *
+ * `unclaimedUntil` marks the organization as an unclaimed account an agent
+ * made (`agent-signup-service.ts`), with its end. Every other caller leaves
+ * it out.
+ *
+ * Seed what it made once the transaction committed (`seedNewOrganization`).
  */
-const createOrgWithDefaultWorkspace = async (
+export const createOrgWithDefaultWorkspace = async (
   client: Prisma.TransactionClient,
   args: {
     userId: string;
     userEmail: string;
     orgName: string;
     orgSlug: string;
+    unclaimedUntil?: Date;
   },
 ) => {
-  const { userId, userEmail, orgName, orgSlug } = args;
+  const { userId, userEmail, orgName, orgSlug, unclaimedUntil } = args;
   // Made here, not inline, because the vault's access profile names it.
   const organizationId = generateOrganizationId();
   const org = await client.organization.create({
@@ -190,6 +197,7 @@ const createOrgWithDefaultWorkspace = async (
       id: organizationId,
       name: orgName,
       slug: orgSlug,
+      unclaimedUntil,
       members: { create: { userId, userEmail, role: "owner" } },
     },
     select: { id: true },
@@ -234,14 +242,30 @@ export const bootstrapOrganization = async (
     }),
   );
 
-  await seedNewOrgPolicy(result.organization.id, result.workspace.id);
-  await seedNewOrgTestKey(
+  await seedNewOrganization(
     result.organization.id,
     result.workspace.id,
     userId,
     userEmail,
   );
   return result;
+};
+
+/**
+ * What a new organization is given once its bootstrap committed: its first
+ * published policy, then a Test key in its first vault. Both are best
+ * effort, so a hiccup never fails the sign-in that made the organization.
+ * Answers whether the Test key is there, for the one caller that needs it:
+ * an agent's sign-up proves itself with that key.
+ */
+export const seedNewOrganization = async (
+  organizationId: string,
+  workspaceId: string,
+  userId: string,
+  userEmail: string,
+): Promise<boolean> => {
+  await seedNewOrgPolicy(organizationId, workspaceId);
+  return seedNewOrgTestKey(organizationId, workspaceId, userId, userEmail);
 };
 
 /**
@@ -267,18 +291,21 @@ const seedNewOrgPolicy = async (
  * seed. Lazy import keeps the secret/service graph out of the bootstrap's
  * module-load path. Runs only after the bootstrap committed, never on a
  * converge, a repair, or when a member joins an existing organization.
+ * Answers whether the key was seeded.
  */
 const seedNewOrgTestKey = async (
   organizationId: string,
   workspaceId: string,
   userId: string,
   userEmail: string,
-): Promise<void> => {
+): Promise<boolean> => {
   try {
     const { seedTestKey } = await import("./test-key-seed");
     await seedTestKey(organizationId, workspaceId, userId, userEmail);
+    return true;
   } catch (err) {
     logger.warn({ err, organizationId }, "new-org test key seed failed");
+    return false;
   }
 };
 

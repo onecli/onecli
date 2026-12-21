@@ -14,37 +14,42 @@ datasource db {
 // multiple organizations (today: one auto-created on signup; future: invited
 // to others, can create more). Workspaces under an org share its plan/quotas.
 model Organization {
-  id                      String   @id @default(uuid())
+  id                      String    @id @default(uuid())
   name                    String
-  slug                    String   @unique
-  stripeCustomerId        String?  @unique @map("stripe_customer_id")
-  subscriptionStatus      String   @default("free") @map("usage_tier")
+  slug                    String    @unique
+  stripeCustomerId        String?   @unique @map("stripe_customer_id")
+  subscriptionStatus      String    @default("free") @map("usage_tier")
   // Cloud-only (inert in OSS): ops-set per-org override of the plan's limit
   // on live agent sessions (SQL only, no UI). It lets a self-serve org exceed
   // its plan's maxLiveSessions without moving to the sales-managed enterprise
   // plan. Null = plan default.
-  maxLiveSessionsOverride Int?     @map("max_live_sessions_override")
+  maxLiveSessionsOverride Int?      @map("max_live_sessions_override")
   // Cloud-only (inert in OSS): ops-set per-org seat-cap override (SQL only,
   // no UI): the seat twin of maxLiveSessionsOverride, for negotiated deals that
   // buy extra seats without moving to the sales-managed enterprise plan.
   // Null = plan default. Seats in use = members + pending invitations, so
   // this caps that same total.
-  maxMembersOverride      Int?     @map("max_members_override")
-  awsExternalId           String?  @map("aws_external_id")
+  maxMembersOverride      Int?      @map("max_members_override")
+  awsExternalId           String?   @map("aws_external_id")
   // App-availability posture (step 7): "open" = every app connectable (default,
   // = today's behavior); "restricted" = allowlist — an app is available to a
   // workspace when an AppAvailabilityRule that grants it names one of the workspace's
   // WorkspaceAccess people. Cloud/EE-only (directory-dependent); inert in OSS.
-  appAvailabilityMode     String   @default("open") @map("app_availability_mode") // "open" | "restricted"
+  appAvailabilityMode     String    @default("open") @map("app_availability_mode") // "open" | "restricted"
   // Cloud-only (inert in OSS): members of this org's verified domains must
   // sign in through the org's SSO connection (break-glass via
   // OrganizationMember.ssoExempt).
-  ssoRequired             Boolean  @default(false) @map("sso_required")
+  ssoRequired             Boolean   @default(false) @map("sso_required")
   // Cloud-only (inert in OSS): first SSO login on a verified domain
   // auto-joins the org as a member.
-  jitEnabled              Boolean  @default(true) @map("jit_enabled")
-  createdAt               DateTime @default(now()) @map("created_at")
-  updatedAt               DateTime @updatedAt @map("updated_at")
+  jitEnabled              Boolean   @default(true) @map("jit_enabled")
+  // Set while the organization is an unclaimed account an agent made
+  // (`signups`): when it ends unless a person claims it. Null for every
+  // organization a person has. The gateway reads it: a session of a marked
+  // organization sends only the calls that carry one of its services.
+  unclaimedUntil          DateTime? @map("unclaimed_until")
+  createdAt               DateTime  @default(now()) @map("created_at")
+  updatedAt               DateTime  @updatedAt @map("updated_at")
 
   workspaces                   Workspace[]
   members                      OrganizationMember[]
@@ -336,44 +341,6 @@ model ManagingKey {
   @@map("managing_keys")
 }
 
-// A free demo sandbox a deployment made for a person on its own Boat
-// account, with one agent session on a vault the person can use. One live
-// row per person and organization. `boatSandboxId` is Boat's id and never
-// leaves the server. No credential is stored here.
-model DemoSandbox {
-  id               String    @id @default(uuid())
-  organizationId   String    @map("organization_id")
-  userId           String    @map("user_id")
-  // The vault the box's agent session is on.
-  vaultId          String    @map("vault_id")
-  // Boat's id for the box. Null until Boat made one.
-  boatSandboxId    String?   @unique @map("boat_sandbox_id")
-  // The box's agent session. Null before it started, and again once that
-  // session is deleted: the row then reads as ended.
-  agentSessionId   String?   @map("agent_session_id")
-  // The session's name, kept here so the row can say it after the session
-  // is gone.
-  agentSessionName String    @map("agent_session_name")
-  // "starting" | "connected" | "failed" | "ended"
-  state            String
-  // When Boat stops the box by itself.
-  endsAt           DateTime  @map("ends_at")
-  endedAt          DateTime? @map("ended_at")
-  createdAt        DateTime  @default(now()) @map("created_at")
-  updatedAt        DateTime  @updatedAt @map("updated_at")
-
-  vault        Workspace     @relation("VaultDemoSandboxes", fields: [vaultId, organizationId], references: [id, organizationId], onDelete: Cascade, map: "demo_sandboxes_vault_in_org_fkey")
-  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
-  agentSession AgentSession? @relation(fields: [agentSessionId], references: [id], onDelete: SetNull)
-
-  @@index([organizationId, userId])
-  @@index([userId])
-  @@index([state, endsAt])
-  @@index([agentSessionId])
-  @@index([vaultId, organizationId])
-  @@map("demo_sandboxes")
-}
-
 model Workspace {
   id                 String   @id @default(uuid())
   name               String?
@@ -404,9 +371,9 @@ model Workspace {
   // Never read: it only carries the composite key.
   accessProfileInOrg AccessProfileVault[] @relation("VaultLinkInOrg")
   serviceVaultLinks  ServiceVaultLink[]
-  demoSandboxes      DemoSandbox[]        @relation("VaultDemoSandboxes")
   identities         Identity[]           @relation("VaultIdentities")
   logo               VaultLogo?
+  llmKeyOrder        VaultLlmKeyOrder[]
 
   @@unique([organizationId, slug])
   // The target of the vault link's composite key.
@@ -455,7 +422,6 @@ model User {
   managingKeys                  ManagingKey[]
   startedAgentSessions          AgentSession[]                @relation("AgentSessionStarter")
   computers                     Identity[]                    @relation("IdentityPerson")
-  demoSandboxes                 DemoSandbox[]
   groupMemberships              GroupMember[]                 @relation("GroupMemberUser")
   createdGroupMembers           GroupMember[]                 @relation("GroupMemberCreator")
   serviceVersions               ServiceVersion[]
@@ -520,7 +486,6 @@ model AgentSession {
   startedBy         User?                @relation("AgentSessionStarter", fields: [startedByUserId], references: [id], onDelete: SetNull)
   startedByIdentity Identity?            @relation(fields: [startedByIdentityId], references: [id], onDelete: SetNull)
   access            AgentSessionAccess[]
-  demoSandboxes     DemoSandbox[]
 
   // The target of the access rows' composite key.
   @@unique([id, organizationId])
@@ -586,9 +551,11 @@ model Identity {
 // device key (`oc_device_...`). The prefix names the family, and the family
 // must match the owner: an auth key is found only on a machine, a device key
 // only on a device. Only the HMAC of the whole token is stored
-// (`lib/credentials.ts`), never the token. It always has an end. Soft revoke
-// keeps the row as the audit anchor. A live key's name is unique per
-// identity (a partial index in the migration).
+// (`lib/credentials.ts`), never the token. A device key always has an end.
+// An auth key may have none (`expiresAt` null): it then stops by itself
+// after 90 days unused (`lib/auth-key-idle.ts`). Soft revoke keeps the row
+// as the audit anchor. A live key's name is unique per identity (a partial
+// index in the migration).
 model IdentityAuthKey {
   id              String    @id @default(uuid())
   organizationId  String    @map("organization_id")
@@ -604,7 +571,7 @@ model IdentityAuthKey {
   // For a device key: which agent ran `onecli login` (claude, codex, ...),
   // as the CLI said. A label only. Null: unknown, and for an auth key.
   agentKind       String?   @map("agent_kind")
-  expiresAt       DateTime  @map("expires_at")
+  expiresAt       DateTime? @map("expires_at")
   revokedAt       DateTime? @map("revoked_at")
   lastUsedAt      DateTime? @map("last_used_at")
   createdByUserId String?   @map("created_by_user_id")
@@ -622,7 +589,7 @@ model IdentityAuthKey {
 }
 
 // One thing an agent session may use: a key (`secretId`), an app
-// (`appConnectionId`) or a paired password manager (`externalSourceId`).
+// (`appConnectionId`) or a paired secret manager (`externalSourceId`).
 // Exactly one of the three is set (a CHECK, in SQL). Deleting the session
 // or the thing deletes the row.
 model AgentSessionAccess {
@@ -659,10 +626,17 @@ model Secret {
   organizationId    String?       @map("organization_id")
   name              String
   type              String // "anthropic", "generic"
-  // Value source: "inline" (encryptedValue) or "onepassword" (resolved from opRef at request time)
+  // Where the value comes from: "inline" (encryptedValue) or the provider of
+  // a connected source ("onepassword", "bitwarden"), read from sourceRef at
+  // request time.
   valueSource       String        @default("inline") @map("value_source")
-  encryptedValue    String?       @map("encrypted_value") // AES-256-GCM via CryptoService; null when valueSource = "onepassword"
-  opRef             String?       @map("onepassword_ref") // 1Password reference op://vault/item/field (valueSource = "onepassword")
+  encryptedValue    String?       @map("encrypted_value") // AES-256-GCM via CryptoService; null when the value comes from a source
+  // The reference in the source: op://vault/item/field, bw://item/field.
+  sourceRef         String?       @map("source_ref")
+  // The 1Password reference as written before sourceRef. Written alongside
+  // sourceRef for 1Password keys while gateways that read only this column
+  // may still run. Read as the fallback of sourceRef.
+  opRef             String?       @map("onepassword_ref")
   hostPattern       String        @map("host_pattern") // "api.anthropic.com" or "*.example.com"
   pathPattern       String?       @map("path_pattern") // "/v1/*", null = all paths
   injectionConfig   Json?         @map("injection_config") // type-specific config (generic: { headerName, valueFormat })
@@ -695,6 +669,7 @@ model Secret {
   serviceVaultLinks ServiceVaultLink[]
   versions          ServiceVersion[]
   sessionAccess     AgentSessionAccess[]
+  llmKeyOrder       VaultLlmKeyOrder[]
   // The version the value now in place is. 0: written before versions.
   currentVersion    Int                  @default(0) @map("current_version")
 
@@ -917,6 +892,27 @@ model ServiceVaultLink {
   @@map("service_vault_links")
 }
 
+// A vault's order for its LLM keys (`services/llm-key-order-service.ts`):
+// one row per placed key, own or shared into the vault. The gateway puts
+// the first key in order that is not resting on a request that names no
+// key, and moves to the next when one is refused for its own reason. A key
+// with no row comes after the placed ones (subscriptions before API keys).
+model VaultLlmKeyOrder {
+  organizationId String @map("organization_id")
+  vaultId        String @map("vault_id")
+  secretId       String @map("secret_id")
+  // Lowest first. Only the order counts: the values need not follow on.
+  position       Int
+
+  vault  Workspace @relation(fields: [vaultId, organizationId], references: [id, organizationId], onDelete: Cascade, onUpdate: NoAction, map: "vault_llm_key_order_vault_in_org_fkey")
+  secret Secret    @relation(fields: [secretId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@id([vaultId, secretId])
+  @@index([organizationId])
+  @@index([secretId])
+  @@map("vault_llm_key_order")
+}
+
 // One target row per (rule, destination). Empty set on a rule = "any
 // destination". `kind` selects which columns are populated (DB CHECK).
 model PolicyRuleTarget {
@@ -1021,6 +1017,9 @@ model RequestLog {
   createdAt            DateTime @default(now()) @map("created_at")
 
   @@index([workspaceId, createdAt])
+  // One session's rows, newest first: its Activity tab and its request
+  // count in a list. Built CONCURRENTLY by its own migration.
+  @@index([agentSessionId, createdAt])
   // Built CONCURRENTLY by its own migration (no write lock on a live table).
   @@index([serviceIds], type: Gin)
   @@map("request_logs")
@@ -1522,59 +1521,14 @@ model CreditNotice {
   @@map("credit_notices")
 }
 
-// An agent session request: an agent with no token asks its person for a
-// session. It holds a poll token, and shows its person a short code. Neither
-// is stored: each column holds the HMAC that `lib/credentials.ts` makes, so
-// a read of this table hands out no live code. The row names no
-// organization until a signed-in person approves it. The session itself is
-// made when the poll token's holder collects, and `sessionId` is set then.
-// Rows live 15 minutes and an hourly job in the api-server deletes the
-// expired ones.
-// No foreign key: rows are short-lived and the clean-up removes them.
-model AgentSessionRequest {
-  id                  String    @id @default(uuid())
-  userCodeHash        String    @unique @map("user_code_hash")
-  pollTokenHash       String    @map("poll_token_hash")
-  // What the agent proposed. null: the server picks a name.
-  name                String?
-  // Where the agent says it runs. Null: it did not say.
-  runtime             String?
-  // Which agent it says it is ("claude", "codex"): a label for the agent
-  // the collect makes. It never decides access. Null: not known.
-  kind                String?
-  // "pending" | "approved" | "denied" | "used"
-  status              String    @default("pending")
-  // Set by the approval, and null until then.
-  organizationId      String?   @map("organization_id")
-  vaultId             String?   @map("vault_id")
-  decidedByUserId     String?   @map("decided_by_user_id")
-  decidedByUserEmail  String?   @map("decided_by_user_email")
-  decidedAt           DateTime? @map("decided_at")
-  // What the approval chose for the session: its services and sources
-  // (ids, already resolved in the vault) and its end. A null end on an
-  // approved row means "until ended".
-  serviceIds          String[]  @default([]) @map("service_ids")
-  sourceIds           String[]  @default([]) @map("source_ids")
-  sessionExpiresAt    DateTime? @map("session_expires_at")
-  // The agent session the collect made.
-  sessionId           String?   @map("session_id")
-  // Seconds the agent must leave between polls. Grows by 5 on a poll that
-  // came too soon.
-  pollIntervalSeconds Int       @default(5) @map("poll_interval_seconds")
-  lastPolledAt        DateTime? @map("last_polled_at")
-  expiresAt           DateTime  @map("expires_at")
-  createdAt           DateTime  @default(now()) @map("created_at")
-
-  @@index([expiresAt])
-  @@map("agent_session_requests")
-}
-
-// The counters behind the limits on agent session requests, shared by every
-// API process: one row per client address (requests made in an hour) and one
-// per person (wrong codes in 15 minutes, then a lock). An address row's `key` holds a keyed
-// hash, never the address. A person row's holds the person's id. The
-// hourly clean-up deletes rows whose window and lock are over.
-model AgentSessionRequestThrottle {
+// The counters behind the limits on sign-ups (`signups`), shared by every
+// API process: one row per client address (what it started in an hour,
+// under a prefix for each kind) and one per person (wrong codes in 15
+// minutes, then a lock). An address row's `key` holds a keyed hash, never
+// the address. A person row's holds the person's id. The hourly clean-up
+// deletes rows whose window and lock are over. The table keeps the name of
+// its first user, the agent session requests, which are gone.
+model ThrottleCounter {
   key         String    @id
   windowStart DateTime  @map("window_start")
   count       Int
@@ -1582,6 +1536,78 @@ model AgentSessionRequestThrottle {
 
   @@index([windowStart])
   @@map("agent_session_request_throttles")
+}
+
+// A sign-up: an agent with no account made an unclaimed account for its
+// person to claim (`POST /v2/signups`). The row is made in one transaction
+// with its organization (marked `unclaimed_until`), its placeholder person
+// and the identity the agent's key is on: a device of the placeholder when
+// the agent said the computer is its person's, a machine on the unclaimed
+// vault when it said the computer is its own. The link the agent hands over
+// carries a token, and a person may be shown or asked for a short code.
+// Neither is stored: each column holds the HMAC that `lib/credentials.ts`
+// makes, so a read of this table hands out no live link. The claim moves
+// the key onto an identity of the person's choice in their organization,
+// and the unclaimed organization is then deleted. The row stays 30 days
+// more, for the services the agent asked for. A person's own sign-up has
+// no row here.
+// No foreign key: the organization and the person are deleted on their own
+// schedule, and an hourly job in the api-server deletes the rows.
+model Signup {
+  id                    String    @id @default(uuid())
+  claimTokenHash        String    @unique @map("claim_token_hash")
+  codeHash              String    @map("code_hash")
+  // Whose computer the agent said it runs on: "person" or "agent".
+  computer              String    @default("person")
+  // The sign-up's own key, as its id and HMAC (never the key): the key the
+  // agent holds, which reads and changes this row (`/v2/signups/me`). The
+  // same values sit on the key's own row while it has one. A claim that
+  // picks the other kind deletes that row with the unclaimed account, and
+  // these then let the agent's key fetch its replacement, and nothing else.
+  keyTokenId            String    @unique @map("key_token_id")
+  keySecretHash         String    @map("key_secret_hash")
+  // The unclaimed organization and its placeholder person. Null once they
+  // are deleted: after the claim, or at the end.
+  organizationId        String?   @unique @map("organization_id")
+  placeholderUserId     String?   @map("placeholder_user_id")
+  // What the agent calls its machine and itself, in its own words.
+  name                  String?
+  kind                  String?
+  // The agent asked for a key that only starts agent sessions.
+  useOnly               Boolean   @default(false) @map("use_only")
+  // What the agent asked for: app ids of the catalogue, or hosts.
+  services              String[]  @default([])
+  // The address the claim is bound to: a keyed hash to compare and a
+  // masked form to show, never the address. Null: any signed-in person may
+  // claim. Both are cleared at the claim.
+  emailHash             String?   @map("email_hash")
+  emailMasked           String?   @map("email_masked")
+  // "unclaimed" | "claimed"
+  status                String    @default("unclaimed")
+  openedAt              DateTime? @map("opened_at")
+  claimedAt             DateTime? @map("claimed_at")
+  claimedByUserId       String?   @map("claimed_by_user_id")
+  claimedOrganizationId String?   @map("claimed_organization_id")
+  claimedVaultId        String?   @map("claimed_vault_id")
+  // What the claim made of the agent: "device" or "machine". Null before.
+  claimedAs             String?   @map("claimed_as")
+  // A claim that picked the other kind than the agent's key made the key
+  // of that kind: its row, whose token nobody holds until the agent fetches
+  // it (`POST /v2/signups/me/key`). Null otherwise, and after the fetch.
+  replaceKeyId          String?   @unique @map("replace_key_id")
+  // When a person cleared the vault's list of asked services.
+  servicesDismissedAt   DateTime? @map("services_dismissed_at")
+  // Unclaimed: when the account ends. Claimed: when this row is deleted.
+  expiresAt             DateTime  @map("expires_at")
+  createdAt             DateTime  @default(now()) @map("created_at")
+
+  // The hourly clean-up, and the count of live unclaimed accounts.
+  @@index([status, expiresAt])
+  // The mailed link: the unclaimed sign-ups bound to a person's address.
+  @@index([emailHash])
+  // A vault's asked services.
+  @@index([claimedVaultId])
+  @@map("signups")
 }
 
 // A Stripe webhook event this server has taken, by Stripe's event id. The

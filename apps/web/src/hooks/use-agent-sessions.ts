@@ -1,5 +1,6 @@
 "use client";
 
+import { useRef } from "react";
 import {
   useMutation,
   useQuery,
@@ -27,6 +28,14 @@ import {
 } from "@/lib/api/v2-agent-sessions";
 import type { V2Page } from "@/lib/api/v2-client";
 import { retryUnlessRefused } from "@/lib/screens/refusals";
+import { listAllDevices } from "@/hooks/use-devices";
+import {
+  arrivedSession,
+  baselineOf,
+  type ArrivalMatch,
+  type Baseline,
+} from "@/lib/screens/sessions/new-session/session-watch";
+import { usePollUntilFound } from "./use-poll-until-found";
 
 /**
  * One page of a vault's agent sessions (`GET /v2/agent-sessions?vault=`),
@@ -59,7 +68,7 @@ export const useVaultSessions = (
   });
 };
 
-/** How many sessions the service page lists before it points to the
+/** How many sessions a service's panel lists before it points to the
  *  vault's own list. */
 export const SERVICE_SESSIONS_SHOWN = 10;
 
@@ -107,11 +116,60 @@ export const useAgentSession = (id: string, enabled = true) => {
   });
 };
 
+/** How many of a vault's newest sessions the wait for a new one reads. */
+const ARRIVAL_ROWS = 20;
+
+/** The person's own devices, by id. Null when they cannot be read: then
+ *  any device's session counts, as it is only a hint on screen. */
+const ownDeviceIds = async (): Promise<ReadonlySet<string> | null> => {
+  try {
+    return new Set((await listAllDevices()).map((device) => device.id));
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * The session an agent starts outside the dashboard, once it is there: a
+ * vault's newest sessions are read every 2 s while `enabled`, and the
+ * first read is the baseline, so only a session made after it matches.
+ * A device's session counts only from one of the person's own devices,
+ * read once a candidate is there. Null until then.
+ */
+export const useSessionArrival = (
+  vaultId: string,
+  match: ArrivalMatch,
+  enabled: boolean,
+) => {
+  const queryKeys = useQueryKeys();
+  // Not drawn from: what was there when the wait began.
+  const baseline = useRef<Baseline | null>(null);
+  return usePollUntilFound(
+    queryKeys.v2.agentSessions.arrival(vaultId, match),
+    async () => {
+      const { data } = await list({ vaultId, limit: ARRIVAL_ROWS });
+      if (baseline.current === null) {
+        baseline.current = baselineOf(data);
+        return null;
+      }
+      const candidate = arrivedSession(data, baseline.current, match);
+      if (candidate === null || match.starter !== "device") return candidate;
+      return arrivedSession(
+        data,
+        baseline.current,
+        match,
+        await ownDeviceIds(),
+      );
+    },
+    enabled,
+  );
+};
+
 /**
  * What a session write makes stale: every session read, the vaults (whose
  * rows count their live sessions), the machines and devices (whose rows
- * count theirs too), and usage (its filter lists the
- * sessions by name, a new one too). The API tells the gateway itself.
+ * count theirs too), and usage (it names the sessions it counts, so a
+ * renamed one too). The API tells the gateway itself.
  */
 const afterSessionWrite = (queryClient: QueryClient, queryKeys: QueryKeys) =>
   Promise.all([
@@ -131,11 +189,12 @@ const afterSessionWrite = (queryClient: QueryClient, queryKeys: QueryKeys) =>
 export interface StartSessionInput {
   session: StartAgentSession;
   /**
-   * Given the session's token, once. It goes to the caller's own state and
-   * nowhere else: what this mutation returns, and so what the cache holds,
-   * is the session without it.
+   * Given the session's token, once, with the session. The token goes to
+   * the caller's own state and nowhere else: what this mutation returns,
+   * and so what the cache holds, is the session without it. Called as
+   * soon as the start answers, before the lists are read again.
    */
-  reveal: (token: string) => void;
+  reveal: (token: string, session: AgentSession) => void;
 }
 
 /**
@@ -151,7 +210,7 @@ export const useStartSession = () => {
       reveal,
     }: StartSessionInput): Promise<AgentSession> => {
       const { token, ...started } = await start(session);
-      reveal(token);
+      reveal(token, started);
       return started;
     },
     // Nothing of a finished call is kept once its dialog is gone.
@@ -232,7 +291,7 @@ export interface SessionServiceInput {
 
 export interface AddSessionServicesInput {
   session: SessionRef;
-  /** Services of the session's vault, or its paired password managers. */
+  /** Services of the session's vault, or its paired secret managers. */
   serviceIds: readonly string[];
   /** Told as each one lands, so the caller can untick it. */
   onAdded?: (serviceId: string) => void;

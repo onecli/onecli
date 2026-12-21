@@ -6,6 +6,7 @@ import {
   SidebarMenuItem,
   useSidebar,
 } from "@onecli/ui/components/sidebar";
+import { TOUCH_ROW_CLASS } from "@/lib/components/touch-target-classes";
 import { NavLinkLabel } from "@/lib/dashboard/shell/nav-link-label";
 import { useNavIconLoop } from "@/lib/dashboard/shell/use-nav-icon-loop";
 import type { ScreensNavRow } from "./screens-nav";
@@ -40,7 +41,12 @@ export const ScreensNavLink = ({
   const { setOpenMobile } = useSidebar();
   return (
     <SidebarMenuItem>
-      <SidebarMenuButton asChild isActive={active} tooltip={row.title}>
+      <SidebarMenuButton
+        asChild
+        isActive={active}
+        tooltip={row.title}
+        className={TOUCH_ROW_CLASS}
+      >
         <Link
           href={row.href}
           aria-current={active ? current : undefined}

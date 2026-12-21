@@ -15,18 +15,19 @@ export const VaultSharedServices = (props: VaultSharedServicesProps) => {
 
 export interface SharedServiceOptionsAsk {
   vaultId: string | undefined;
-  organizationId?: string;
   enabled?: boolean;
+  every?: boolean;
 }
 
 const NONE: {
   data: PickableService[] | undefined;
   isError: boolean;
   error: unknown;
-} = { data: [], isError: false, error: null };
+  complete: boolean;
+} = { data: [], isError: false, error: null, complete: true };
 
 /** No shared services in this build: a picker lists the vault's own and
- *  nothing else, and never waits. */
+ *  nothing else, never waits, and the list is always whole. */
 export const useSharedServiceOptions = (ask: SharedServiceOptionsAsk) => {
   void ask;
   return NONE;

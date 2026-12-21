@@ -12,6 +12,7 @@ import {
 } from "./gateway-approvals";
 import { assertVaultAccess, usableVaultsWhere } from "./vault-service";
 import { sessionNamesIn } from "./agent-session-live";
+import { approvalDetails } from "./approval-records";
 import { assertHeldCallsStand, heldCallStandings } from "./held-call-standing";
 
 /**
@@ -39,10 +40,6 @@ export const APPROVAL_VAULTS_MAX = 50;
 export const APPROVAL_VAULTS_SCANNED = 1000;
 /** How many of those calls run at once. */
 const GATEWAY_CALLS_AT_ONCE = 5;
-/** The most summary rows answered for one request, and their length. */
-const DETAILS_MAX = 50;
-const DETAIL_LABEL_MAX = 120;
-const DETAIL_TEXT_MAX = 3000;
 
 export type ApprovalDecision = "approve" | "deny" | "always_allow";
 
@@ -68,8 +65,9 @@ export interface ApprovalView {
     path: string;
     /** The gateway's one line for what the request does. */
     action: string | null;
-    /** Rows of the gateway's summary. `text`, since no answer field of
-     * this surface may be named like a stored value. */
+    /** Rows of the gateway's summary, or a row per record of a change to
+     * records. `text`, since no answer field of this surface may be named
+     * like a stored value. */
     details: { label: string; text: string }[];
   };
   createdAt: string | null;
@@ -84,9 +82,6 @@ export class GatewayUnavailableError extends Error {
     this.name = "GatewayUnavailableError";
   }
 }
-
-const cut = (text: string, max: number): string =>
-  text.length > max ? text.slice(0, max) : text;
 
 const toView = (
   vaultId: string,
@@ -111,12 +106,7 @@ const toView = (
       host: row.host ?? "",
       path: row.path ?? "",
       action: row.summary?.action ?? null,
-      details: (row.summary?.details ?? [])
-        .slice(0, DETAILS_MAX)
-        .map((detail) => ({
-          label: cut(detail.label, DETAIL_LABEL_MAX),
-          text: cut(detail.value, DETAIL_TEXT_MAX),
-        })),
+      details: approvalDetails(row.summary),
     },
     createdAt: row.createdAt ?? null,
     expiresAt: row.expiresAt ?? null,
@@ -182,16 +172,30 @@ const actorOn = (caller: ApprovalCaller, vaultId: string) => ({
   userId: caller.userId,
 });
 
-const pendingOn = async (
-  caller: ApprovalCaller,
-  vaultId: string,
-): Promise<ApprovalView[]> => {
+/**
+ * The calls the gateway holds on one vault that still wait on a person,
+ * asked in the name of `userId`. The one read behind the person's list and
+ * a session's own list, so both show the same calls.
+ *
+ * The person was checked against the vault by the caller, or is the one a
+ * session's token answers for. The gateway checks them again on its side.
+ * A gateway that did not answer, or refused the person, is
+ * `GatewayUnavailableError`: never "nothing waits".
+ */
+export const heldCallsWaiting = async (scope: {
+  userId: string;
+  organizationId: string;
+  vaultId: string;
+}): Promise<GatewayPendingApproval[]> => {
+  const { userId, organizationId, vaultId } = scope;
   let rows: GatewayPendingApproval[];
-  const actor = actorOn(caller, vaultId);
   // Outside the catch below: no door is not "the gateway did not answer".
   requireGatewayDoor();
   try {
-    rows = await listPendingApprovalsAtGateway(actor);
+    rows = await listPendingApprovalsAtGateway({
+      workspaceId: vaultId,
+      userId,
+    });
   } catch {
     throw new GatewayUnavailableError();
   }
@@ -203,10 +207,29 @@ const pendingOn = async (
   // A call whose session is over, or lost the service it uses, waits on
   // nobody: no answer can release it, so it is not shown or counted.
   const standings = await heldCallStandings(
-    { organizationId: caller.organizationId, vaultId },
+    { organizationId, vaultId },
     onVault,
   );
-  const shown = onVault.filter((row) => standings.get(row.id) === "stands");
+  return onVault.filter((row) => standings.get(row.id) === "stands");
+};
+
+/** The order of every list of held calls: newest first, then by id. */
+export const newestHeldFirst = (
+  a: { id: string; createdAt: string | null },
+  b: { id: string; createdAt: string | null },
+): number =>
+  (b.createdAt ?? "").localeCompare(a.createdAt ?? "", "en") ||
+  a.id.localeCompare(b.id, "en");
+
+const pendingOn = async (
+  caller: ApprovalCaller,
+  vaultId: string,
+): Promise<ApprovalView[]> => {
+  const shown = await heldCallsWaiting({
+    userId: caller.userId,
+    organizationId: caller.organizationId,
+    vaultId,
+  });
   // Named as Activity names them, so a person's device reads with its
   // person.
   const names = await sessionNamesIn(
@@ -255,11 +278,7 @@ export const listVaultApprovals = async (
       if (result.status === "fulfilled") approvals.push(...result.value);
     }
   }
-  approvals.sort(
-    (a, b) =>
-      (b.createdAt ?? "").localeCompare(a.createdAt ?? "", "en") ||
-      a.id.localeCompare(b.id, "en"),
-  );
+  approvals.sort(newestHeldFirst);
   return { approvals, truncated };
 };
 

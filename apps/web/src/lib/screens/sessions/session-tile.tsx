@@ -3,6 +3,7 @@ import { cn } from "@onecli/ui/lib/utils";
 import type { AgentSessionStartedBy } from "@/lib/api/v2-agent-sessions";
 import { PersonInitials } from "@/lib/components/person-initials";
 import { pictureProps } from "@/lib/components/picture-props";
+import { PictureTip } from "@/lib/components/picture-tip";
 import { MachineTile } from "@/lib/screens/machines/machine-tile";
 import { starterLabel } from "./session-words";
 
@@ -41,14 +42,16 @@ export const SessionTile = ({ startedBy, className }: SessionTileProps) => {
       />
     );
   return (
-    <span
-      {...pictureProps(label)}
-      className={cn(
-        "bg-brand-wash text-brand-ink flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-none",
-        className,
-      )}
-    >
-      <Bot className="size-3/5" />
-    </span>
+    <PictureTip label={label}>
+      <span
+        {...pictureProps(label)}
+        className={cn(
+          "bg-brand-wash text-brand-ink flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-none",
+          className,
+        )}
+      >
+        <Bot className="size-3/5" />
+      </span>
+    </PictureTip>
   );
 };

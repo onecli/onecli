@@ -279,8 +279,53 @@
     cursor: pointer;
   }
 
+  /* Phones. No grey flash over a tapped control (the press state below
+     answers instead), and no text the browser enlarges on its own when the
+     phone is turned. */
+  html {
+    -webkit-tap-highlight-color: transparent;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
+
+  /* A tap is a tap: the browser does not wait for a second one (double-tap
+     zoom) before it answers. Pinch zoom stays. */
+  a,
+  button,
+  summary,
+  label,
+  [role="button"],
+  [role="tab"],
+  [role="menuitem"],
+  [role="option"] {
+    touch-action: manipulation;
+  }
+
+  /* Touch has no hover, so a control answers the finger the moment it
+     lands. Not a disabled one, which does nothing (Radix marks one
+     data-disabled="", cmdk "true", and cmdk marks every other "false"). */
+  @variant pointer-coarse {
+    :where(
+        a,
+        button,
+        summary,
+        [role="button"],
+        [role="tab"],
+        [role="menuitem"],
+        [role="option"]
+      ):not(
+        [disabled],
+        [aria-disabled="true"],
+        [data-disabled=""],
+        [data-disabled="true"]
+      ):active {
+      opacity: 0.6;
+    }
+  }
+
   /* Asked for less motion: overlays, list changes and hover touches land
-     at once. The nav icon loops check the same query before they play. */
+     at once. Motion run from script (the nav icon loops, a tab bar's
+     sideways scroll) checks the same query before it plays. */
   @media (prefers-reduced-motion: reduce) {
     *,
     ::before,
@@ -325,6 +370,26 @@
   scrollbar-gutter: stable;
 }
 
+/* A finger needs 44px. On a touch screen a control marked `touch-reach`
+   keeps the size it is drawn at and takes taps from a 44px box centred on
+   it: an unseen ::before, as much larger than the control as the control
+   is short of 44px. Only for a control with that room free around it,
+   such as the top bar's: a reach that lies over another control takes
+   that control's taps. Everywhere else the browser's own touch adjustment
+   sends a tap that misses to the nearest control, and never takes one
+   that lands on a control away from it. */
+@utility touch-reach {
+  @variant pointer-coarse {
+    position: relative;
+    &::before {
+      content: "";
+      position: absolute;
+      inset-block: min(0px, calc((100% - 2.75rem) / 2));
+      inset-inline: min(0px, calc((100% - 2.75rem) / 2));
+    }
+  }
+}
+
 /* Fade the last few lines at the viewport's bottom edge so clipped content
    reads as "more below", not as a hard cut. */
 @utility scroll-fade-b {
@@ -346,4 +411,92 @@
 
 @utility panel-enter {
   animation: panel-enter 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* New agent session's picture of a call: a dot goes along the first wire
+   to OneCLI, then along the second to the app. Each runs on a track as
+   wide as its wire less the dot, so 100% lands it at the end, and only
+   `transform` and `opacity` move. Reduced motion ends both at once, on
+   their last frame: hidden (the base rule above). */
+@keyframes wire-in {
+  0% {
+    transform: translateX(0);
+    opacity: 0;
+  }
+  5% {
+    opacity: 1;
+  }
+  38% {
+    transform: translateX(100%);
+    opacity: 1;
+  }
+  42%,
+  100% {
+    transform: translateX(100%);
+    opacity: 0;
+  }
+}
+
+@keyframes wire-out {
+  0%,
+  50% {
+    transform: translateX(0);
+    opacity: 0;
+  }
+  54% {
+    opacity: 1;
+  }
+  88% {
+    transform: translateX(100%);
+    opacity: 1;
+  }
+  92%,
+  100% {
+    transform: translateX(100%);
+    opacity: 0;
+  }
+}
+
+@utility wire-in {
+  animation: wire-in 3.2s linear infinite;
+}
+
+@utility wire-out {
+  animation: wire-out 3.2s linear infinite;
+}
+
+/* The info hint's note: it fades in moving 4px out from its "?", and
+   fades out the way it came. The attribute twice, so it outranks the
+   tooltip's own enter and exit animations. Reduced motion needs nothing
+   here: the base rule above lands every animation at once. */
+@keyframes hint-in {
+  from {
+    opacity: 0;
+    transform: var(--hint-from);
+  }
+}
+@keyframes hint-out {
+  to {
+    opacity: 0;
+    transform: var(--hint-from);
+  }
+}
+@utility hint-motion {
+  --hint-from: translateX(-4px);
+  &[data-side="left"] {
+    --hint-from: translateX(4px);
+  }
+  &[data-side="bottom"] {
+    --hint-from: translateY(-4px);
+  }
+  &[data-side="top"] {
+    --hint-from: translateY(4px);
+  }
+  &[data-state][data-state="delayed-open"],
+  &[data-state][data-state="instant-open"] {
+    animation: hint-in 180ms cubic-bezier(0.23, 1, 0.32, 1);
+  }
+  &[data-state][data-state="closed"] {
+    animation: hint-out 150ms ease forwards;
+  }
 }

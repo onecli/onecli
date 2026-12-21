@@ -52,4 +52,16 @@ describe("llmKeyName", () => {
     });
     expect(llmKeyName("openai", authJson)).toBe("ChatGPT account");
   });
+
+  it("puts what the provider says of the key after its kind", () => {
+    expect(
+      llmKeyName("anthropic", "sk-ant-oat01-planted", "ada@example.test"),
+    ).toBe("Claude account (ada@example.test)");
+    expect(llmKeyName("anthropic", "sk-ant-api03-planted", "Acme")).toBe(
+      "Anthropic API key (Acme)",
+    );
+    expect(llmKeyName("anthropic", "sk-ant-api03-planted", null)).toBe(
+      "Anthropic API key",
+    );
+  });
 });

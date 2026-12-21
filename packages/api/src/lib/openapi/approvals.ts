@@ -54,7 +54,7 @@ export const approvalSchema = z
         .array(z.object({ label: z.string(), text: z.string() }))
         .openapi({
           description:
-            "What the request would do, as rows to read before answering. Never a header, and never the body as it was sent.",
+            "What the request would do, as rows to read before answering: for a change to records, a row per record with each value it sets. Never a header, and never the body as it was sent.",
         }),
     }),
     createdAt: z.string().nullable().openapi({ description: "ISO 8601." }),

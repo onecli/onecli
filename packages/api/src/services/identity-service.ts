@@ -2,18 +2,18 @@ import { db } from "@onecli/db";
 import type { Prisma } from "@onecli/db";
 import { keyAllows } from "../providers/types";
 import type { AuthContext } from "../providers/types";
+import { firstUntakenName } from "../lib/free-name";
 import { isNameTaken } from "../lib/key-rules";
 import { shownPerson } from "../lib/person-name";
 import { endSessionsOfIdentitiesInTx } from "./agent-session-end";
 import type { EndedSessions, SessionEndReason } from "./agent-session-end";
 import { liveSessionWhere } from "./agent-session-live";
-import {
-  liveAuthKeyWhere,
-  revokeAuthKeysOfIdentitiesInTx,
-} from "./auth-key-service";
+import { liveAuthKeyWhere } from "../lib/auth-key-life";
+import { revokeAuthKeysOfIdentitiesInTx } from "./auth-key-service";
 import { ServiceError, nameTakenError } from "./errors";
 import { identityOwnerOf } from "./identity-auth";
 import type { IdentityPrincipal } from "./identity-auth";
+import { activeMembershipWhere } from "./organization-service";
 import { assertVaultAccess, usableVaultsWhere } from "./vault-service";
 import type { PageSlice } from "./vault-service";
 import {
@@ -68,8 +68,12 @@ export interface MachineView {
   authKeyCount: number;
   /** Its agent sessions that are not over. */
   liveSessionCount: number;
-  /** Names only: never a key's id. */
-  createdBy: { person: string | null; keyName: string | null };
+  /**
+   * Names only: never a key's id. `left`: the person who made it is no
+   * longer an active member of the organization. The machine works on:
+   * it belongs to its vault, not to them.
+   */
+  createdBy: { person: string | null; keyName: string | null; left: boolean };
   /** Whether the caller may rename, pause, turn on and delete it. */
   canChange: boolean;
 }
@@ -173,7 +177,10 @@ const mayChangeMachines = async (
 
 // ── Reads ────────────────────────────────────────────────────────────────
 
-/** Who made these machines, by name: one read of people, one of keys. */
+/**
+ * Who made these machines, by name, and which of those people are still
+ * active members: one read of people, one of memberships, one of keys.
+ */
 const creatorsOf = async (
   organizationId: string,
   rows: readonly MachineRow[],
@@ -183,12 +190,22 @@ const creatorsOf = async (
   ];
   const userIds = idsOf((row) => row.createdByUserId);
   const keyIds = idsOf((row) => row.createdByKeyId);
-  const [users, keys] = await Promise.all([
+  const [users, members, keys] = await Promise.all([
     userIds.length === 0
       ? []
       : db.user.findMany({
           where: { id: { in: userIds } },
           select: { id: true, name: true, email: true },
+        }),
+    userIds.length === 0
+      ? []
+      : db.organizationMember.findMany({
+          where: {
+            organizationId,
+            userId: { in: userIds },
+            ...activeMembershipWhere,
+          },
+          select: { userId: true },
         }),
     keyIds.length === 0
       ? []
@@ -199,6 +216,7 @@ const creatorsOf = async (
   ]);
   return {
     people: new Map(users.map((user) => [user.id, shownPerson(user)])),
+    members: new Set(members.map((member) => member.userId)),
     keyNames: new Map(keys.map((key) => [key.id, key.name])),
   };
 };
@@ -232,6 +250,9 @@ const toViews = async (
       keyName: row.createdByKeyId
         ? (creators.keyNames.get(row.createdByKeyId) ?? null)
         : null,
+      left:
+        row.createdByUserId !== null &&
+        !creators.members.has(row.createdByUserId),
     },
     canChange: changeable.has(row.id),
   }));
@@ -339,7 +360,8 @@ export interface OwnIdentity {
     vaultId: string | null;
   };
   organization: { id: string; name: string; slug: string | null };
-  key: { id: string; name: string; expiresAt: Date };
+  /** `expiresAt` null: a machine's key with no end. */
+  key: { id: string; name: string; expiresAt: Date | null };
 }
 
 /**
@@ -416,6 +438,28 @@ export interface WrittenIdentity {
   /** Set for a machine, so its audit row carries the vault. */
   vaultId: string | null;
 }
+
+/**
+ * The first free name for a new machine on this vault: `base`, else
+ * `base (2)`, ... The insert's unique key still guards a name taken in
+ * between: a 409, as for any name.
+ */
+export const freeMachineNameInTx = async (
+  tx: Prisma.TransactionClient,
+  vaultId: string,
+  base: string,
+): Promise<string> => {
+  const name = await firstUntakenName(
+    base,
+    MAX_IDENTITY_NAME_LENGTH,
+    async (name) =>
+      (await tx.identity.count({
+        where: { vaultId, name, deletedAt: null },
+      })) > 0,
+  );
+  if (!name) throw nameTaken();
+  return name;
+};
 
 /**
  * Makes a machine identity. The caller has checked `assertMayAddMachine`.

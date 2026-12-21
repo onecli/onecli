@@ -131,7 +131,7 @@ describe("Change end, refused", () => {
       refusal(422, "A session started by a key cannot outlive the key."),
     );
     const dialog = await openDialog();
-    await choose(dialog, "In 90 days");
+    await choose(dialog, "In 30 days");
     await save(dialog);
     const alert = await dialog.findByRole("alert");
     expect(alert).toHaveTextContent(

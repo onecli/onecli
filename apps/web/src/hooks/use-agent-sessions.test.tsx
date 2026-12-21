@@ -101,7 +101,7 @@ describe("the session writes: what each makes stale", () => {
     } as AgentSession & { token: string });
     const { client, wrapper } = setupClient();
     const { result } = renderHook(() => useStartSession(), { wrapper });
-    const reveal = vi.fn<(token: string) => void>();
+    const reveal = vi.fn<(token: string, session: AgentSession) => void>();
     let answer: unknown;
     const stale = await staleAfter(client, KEYS, async () => {
       answer = await result.current.mutateAsync({
@@ -110,28 +110,33 @@ describe("the session writes: what each makes stale", () => {
       });
     });
     expect(stale).toEqual(SESSION_READS);
-    expect(reveal).toHaveBeenCalledExactlyOnceWith(TOKEN);
+    expect(reveal).toHaveBeenCalledOnce();
+    expect(reveal.mock.calls[0]?.[0]).toBe(TOKEN);
+    // The session it is handed with is the one without its token.
+    expect(reveal.mock.calls[0]?.[1]).toMatchObject({ id: aSession().id });
+    expect(JSON.stringify(reveal.mock.calls[0]?.[1])).not.toContain(TOKEN);
     expect(JSON.stringify(answer)).not.toContain(TOKEN);
   });
 
-  it("a start: the Session filter's names go stale, and what a session has no part in stays as read", async () => {
+  it("a start: usage's counts go stale, and what a session has no part in stays as read", async () => {
     api.start.mockResolvedValue({
       ...aSession(),
       token: TOKEN,
       gateway: { address: "gw.test:10255", scheme: "http" },
     } as AgentSession & { token: string });
     const { client, wrapper } = setupClient();
-    // Activity's Session filter, for the organization and for one vault.
+    // Usage names the sessions it counts, for the organization and for
+    // one vault.
     const stale = [
-      KEYS.usage.sessionNames(null),
-      KEYS.usage.sessionNames("v1"),
+      KEYS.usage.summary(30, {}),
+      KEYS.usage.summary(30, { vault: "v1" }),
     ];
     const fresh = [KEYS.apiKeys.root(), KEYS.sources.root()];
     for (const key of [...stale, ...fresh]) client.setQueryData(key, []);
     const { result } = renderHook(() => useStartSession(), { wrapper });
     await result.current.mutateAsync({
       session: { vaultId: "v1", name: "Deploy", services: "all" },
-      reveal: vi.fn<(token: string) => void>(),
+      reveal: vi.fn<(token: string, session: AgentSession) => void>(),
     });
     for (const key of stale)
       expect(client.getQueryState(key)?.isInvalidated, key.join("/")).toBe(

@@ -63,11 +63,12 @@ export interface ServicePermissionsEditorProps<TInput> {
   problemOf?: (error: unknown, asks: boolean) => ServiceWriteProblem;
   /**
    * card: its own bordered card with a heading and the note. sheet: fills
-   * a sheet whose header already names the service and says the note, with a
-   * footer that is always there and Save off until something changed.
+   * a tab of the service's panel, which already names the service and says
+   * the note, with a footer that is always there and Save off until
+   * something changed.
    */
   layout?: "card" | "sheet";
-  /** In a sheet: Cancel with nothing changed closes it. */
+  /** In the panel: Cancel with nothing changed closes it. */
   onCancel?: () => void;
 }
 
@@ -170,14 +171,14 @@ export const ServicePermissionsEditor = <TInput,>({
       aria-labelledby={headingId}
       aria-busy={permissions.isPending}
       className={cn(
-        "bg-card w-full",
+        "w-full",
         inSheet
           ? "flex min-h-0 flex-1 flex-col"
-          : "max-w-2xl rounded-lg border",
+          : "bg-card max-w-2xl rounded-lg border",
       )}
     >
       {inSheet ? (
-        // The sheet's own header names the service and says the note.
+        // The panel names the service and says the note.
         <h2 id={headingId} className="sr-only">
           What agents may do
         </h2>
@@ -217,7 +218,7 @@ export const ServicePermissionsEditor = <TInput,>({
       <div
         className={cn(
           inSheet
-            ? "min-h-0 flex-1 space-y-6 overflow-y-auto overscroll-contain px-6 py-5"
+            ? "min-h-0 flex-1 space-y-6 overflow-y-auto overscroll-contain p-4"
             : !isKey && read && "space-y-6 p-3",
         )}
       >
@@ -341,7 +342,7 @@ export const ServicePermissionsEditor = <TInput,>({
         <footer
           className={cn(
             "flex flex-wrap items-center justify-end gap-2 border-t px-3 py-2.5",
-            inSheet && "bg-card sticky bottom-0 mt-auto px-6 py-4",
+            inSheet && "bg-background sticky bottom-0 mt-auto p-4",
           )}
         >
           {problem ? (

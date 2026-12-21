@@ -20,7 +20,9 @@ import {
   AUTH_KEY_TRIES_MESSAGE,
   authKeyRefusalMessage,
   checkIdentityKey,
+  checkSignupKey,
 } from "../../services/auth-key-check";
+import { NO_SIGNUP_MESSAGE } from "../../services/signup-key";
 import type { IdentityKeyCheck } from "../../services/auth-key-check";
 import { clientAddress } from "../client-address";
 import { parseCredential } from "../credentials";
@@ -64,6 +66,11 @@ import { z } from "@hono/zod-openapi";
  *
  * `device`: a device key and nothing else, the device acting as itself.
  *
+ * `signupKey`: the key an agent's sign-up gave it (`oc_device_...` or
+ * `oc_auth_...`), on the routes of that sign-up and nothing else. It is
+ * the one mode that takes a key with no row of its own: a sign-up's key
+ * whose claim picked the other kind, until it fetches its replacement.
+ *
  * `userOrIdentity`: a person (as `user`, a device key that may `manage`
  * included), or an identity's key. The whole list of what an identity may
  * call is the routes in these three modes: every other route answers a
@@ -74,6 +81,7 @@ const V2_AUTH_MODES = [
   "agentSession",
   "identity",
   "device",
+  "signupKey",
   "userOrIdentity",
   "person",
   "none",
@@ -108,6 +116,12 @@ export const SECURITY_SCHEMES = {
     description:
       "A device key (oc_device_...), the key onecli login keeps on a person's device, acting as its device.",
   },
+  signupKeyBearer: {
+    type: "http",
+    scheme: "bearer",
+    description:
+      "The key an agent's sign-up gave it (oc_device_... or oc_auth_..., from POST /v2/signups or POST /v2/signups/me/key). It reads, changes and deletes its own sign-up, and fetches a replacement key when the sign-up says replaceKey.",
+  },
   personSession: {
     type: "http",
     scheme: "bearer",
@@ -121,6 +135,7 @@ const SECURITY_FOR: Record<V2Auth, RouteConfig["security"]> = {
   agentSession: [{ agentSessionBearer: [] }],
   identity: [{ identityBearer: [] }],
   device: [{ deviceBearer: [] }],
+  signupKey: [{ signupKeyBearer: [] }],
   userOrIdentity: [{ userBearer: [] }, { identityBearer: [] }],
   person: [{ personSession: [] }],
   none: [],
@@ -174,6 +189,7 @@ const accessFor = (
   }
   if (mode === "identity") return { credentials: ["authKey", "deviceKey"] };
   if (mode === "device") return { credentials: ["deviceKey"] };
+  if (mode === "signupKey") return { credentials: ["authKey", "deviceKey"] };
   if (mode === "person") return { credentials: ["personSession"] };
   const keys = options?.keys !== false;
   return {
@@ -346,6 +362,34 @@ const v2DeviceAuth = createMiddleware<ApiEnv>(async (c, next) => {
   return identityFrom(c, next, token, standing);
 });
 
+/**
+ * A sign-up's own key, on the routes of its sign-up. A key that checks out
+ * as an identity's key is answered as on an identity route, and goes on
+ * only when it made a sign-up. A key that waits for its replacement goes
+ * on as that sign-up's, with no identity: it has no row of its own.
+ */
+const v2SignupKeyAuth = createMiddleware<ApiEnv>(async (c, next) => {
+  const token = apiKeyBearer(c.req.raw);
+  const check = token
+    ? await checkSignupKey(token, () => clientAddress(c))
+    : null;
+  if (check?.is === "replacing") {
+    c.set("signupKey", { signupId: check.signupId, identity: null });
+    recordRequestOrg(c.req.raw, check.organizationId);
+    return next();
+  }
+  if (check?.is === "works") {
+    if (!check.signupId) {
+      return errorResponse(c, "not_found", NO_SIGNUP_MESSAGE);
+    }
+    c.set("signupKey", {
+      signupId: check.signupId,
+      identity: check.principal,
+    });
+  }
+  return identityFrom(c, next, token, check);
+});
+
 /** The answer of an identity route to a checked bearer, or its handler. */
 const identityFrom = async (
   c: Context<ApiEnv>,
@@ -452,6 +496,7 @@ const middlewareFor = (
   if (mode === "agentSession") return [v2AgentSessionAuth];
   if (mode === "identity") return [v2IdentityAuth];
   if (mode === "device") return [v2DeviceAuth];
+  if (mode === "signupKey") return [v2SignupKeyAuth];
   if (mode === "userOrIdentity") {
     return [v2UserOrIdentityAuth({ ...options, role })];
   }
@@ -493,6 +538,7 @@ const sharedErrors = (mode: V2Auth): SharedErrors => ({
               403: errorJson(
                 mode === "identity" ||
                   mode === "device" ||
+                  mode === "signupKey" ||
                   mode === "userOrIdentity"
                   ? "Not allowed. A key that is right but whose identity is paused is told so: the first detail's issue is identity_paused."
                   : "Not allowed.",
@@ -589,7 +635,10 @@ export const v2Route = <P extends string, R extends V2RouteInput<P>>(
   // Nothing of an organization's person applies to a call that has none.
   if (
     authOptions !== undefined &&
-    (authMode === "person" || authMode === "identity" || authMode === "device")
+    (authMode === "person" ||
+      authMode === "identity" ||
+      authMode === "device" ||
+      authMode === "signupKey")
   ) {
     throw new Error(
       `v2Route ${config.method.toUpperCase()} ${config.path}: authOptions needs auth "user"`,

@@ -137,7 +137,8 @@ const confirmedDeviceOf = async (session: { deviceKeyId: string | null }) => {
     },
   });
   const userId = key?.identity.userId;
-  if (!key || !userId) return null;
+  // A confirm makes a device key, and a device key always has its end.
+  if (!key || !userId || !key.expiresAt) return null;
   return {
     organizationId: key.organizationId,
     userId,
@@ -306,7 +307,7 @@ export const firstRunVaultFor = async (
 };
 
 /** What a confirm made and changed: what its audit rows name. */
-export type ConfirmedCliAuth = Omit<SignedInDevice, "token">;
+export type ConfirmedCliAuth = Omit<SignedInDevice, "token" | "tokenId">;
 
 /**
  * Confirm a CLI auth session for the person in this organization: sign
@@ -355,18 +356,19 @@ export const confirmCliAuthSession = async (
 
   const { organizationId, userId } = input;
   return inTx(tx, async (tx) => {
-    const { token, ...signedIn } = await signInDeviceInTx(
-      tx,
-      {
-        organizationId,
-        userId,
-        deviceId: session.deviceId,
-        deviceName: session.deviceName,
-        agentKind: session.agentKind,
-        useOnly: session.useOnly,
-      },
-      new Date(),
-    );
+    const { token, device, key, manages, replacedKeyCount } =
+      await signInDeviceInTx(
+        tx,
+        {
+          organizationId,
+          userId,
+          deviceId: session.deviceId,
+          deviceName: session.deviceName,
+          agentKind: session.agentKind,
+          useOnly: session.useOnly,
+        },
+        new Date(),
+      );
     // Sealed for this session row in the device's organization.
     const keyCiphertext = await getCrypto().encrypt(
       JSON.stringify({
@@ -383,13 +385,13 @@ export const confirmCliAuthSession = async (
       data: {
         status: "confirmed",
         keyCiphertext,
-        deviceKeyId: signedIn.key.id,
+        deviceKeyId: key.id,
       },
     });
     if (count === 0) {
       throw new ServiceError("CONFLICT", "Session already confirmed");
     }
-    return signedIn;
+    return { device, key, manages, replacedKeyCount };
   });
 };
 

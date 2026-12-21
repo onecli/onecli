@@ -1470,22 +1470,29 @@
         "bitbucket.org"
       ],
       "paths": [
-        "/*/*/git-upload-pack"
+        "/*/*/git-upload-pack",
+        "/*/*/info/lfs/objects/batch",
+        "/*/*/info/lfs/locks/verify"
       ],
       "methods": [
         "POST"
-      ]
+      ],
+      "lfsOps": "download"
     },
     "git_push": {
       "hosts": [
         "bitbucket.org"
       ],
       "paths": [
-        "/*/*/git-receive-pack"
+        "/*/*/git-receive-pack",
+        "/*/*/info/lfs/objects/batch",
+        "/*/*/info/lfs/locks",
+        "/*/*/info/lfs/locks/*/unlock"
       ],
       "methods": [
         "POST"
-      ]
+      ],
+      "lfsOps": "upload"
     },
     "list_pipelines": {
       "hosts": [
@@ -3589,25 +3596,36 @@
     },
     "git_clone": {
       "hosts": [
-        "github.com"
+        "github.com",
+        "gist.github.com"
       ],
       "paths": [
-        "/*/*/git-upload-pack"
+        "/*/*/git-upload-pack",
+        "/*/*/info/lfs/objects/batch",
+        "/*/*/info/lfs/locks/verify",
+        "/*/git-upload-pack"
       ],
       "methods": [
         "POST"
-      ]
+      ],
+      "lfsOps": "download"
     },
     "git_push": {
       "hosts": [
-        "github.com"
+        "github.com",
+        "gist.github.com"
       ],
       "paths": [
-        "/*/*/git-receive-pack"
+        "/*/*/git-receive-pack",
+        "/*/*/info/lfs/objects/batch",
+        "/*/*/info/lfs/locks",
+        "/*/*/info/lfs/locks/*/unlock",
+        "/*/git-receive-pack"
       ],
       "methods": [
         "POST"
-      ]
+      ],
+      "lfsOps": "upload"
     },
     "graphql_mutation": {
       "hosts": [
@@ -3708,6 +3726,17 @@
       ],
       "methods": [
         "PATCH"
+      ]
+    },
+    "upload_release_asset": {
+      "hosts": [
+        "uploads.github.com"
+      ],
+      "paths": [
+        "/repos/*/*/releases/*/assets"
+      ],
+      "methods": [
+        "POST"
       ]
     }
   },
@@ -3772,22 +3801,29 @@
         "github.com"
       ],
       "paths": [
-        "/*/*/git-upload-pack"
+        "/*/*/git-upload-pack",
+        "/*/*/info/lfs/objects/batch",
+        "/*/*/info/lfs/locks/verify"
       ],
       "methods": [
         "POST"
-      ]
+      ],
+      "lfsOps": "download"
     },
     "git_push": {
       "hosts": [
         "github.com"
       ],
       "paths": [
-        "/*/*/git-receive-pack"
+        "/*/*/git-receive-pack",
+        "/*/*/info/lfs/objects/batch",
+        "/*/*/info/lfs/locks",
+        "/*/*/info/lfs/locks/*/unlock"
       ],
       "methods": [
         "POST"
-      ]
+      ],
+      "lfsOps": "upload"
     },
     "graphql_mutation": {
       "hosts": [
@@ -3888,6 +3924,17 @@
       ],
       "methods": [
         "PATCH"
+      ]
+    },
+    "upload_release_asset": {
+      "hosts": [
+        "uploads.github.com"
+      ],
+      "paths": [
+        "/repos/*/*/releases/*/assets"
+      ],
+      "methods": [
+        "POST"
       ]
     }
   },

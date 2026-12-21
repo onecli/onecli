@@ -1,17 +1,22 @@
 "use client";
 
 import Image from "next/image";
+import { KeyRound } from "lucide-react";
 import type { ReactNode } from "react";
 import { Progress } from "@onecli/ui/components/progress";
 import { cn } from "@onecli/ui/lib/utils";
 
 interface ConnectLayoutProps {
   appName: string;
-  appIcon: string;
+  /** The app's mark. None: a key's (a host no app owns). */
+  appIcon?: string;
   appDarkIcon?: string;
   children: ReactNode;
   variant?: "default" | "success" | "error";
   progress?: number | null;
+  /** The heading. Default: "OneCLI wants to connect to your <app>", and
+   *  "Done" once it is connected. */
+  title?: ReactNode;
 }
 
 export const ConnectLayout = ({
@@ -21,6 +26,7 @@ export const ConnectLayout = ({
   children,
   variant = "default",
   progress = null,
+  title,
 }: ConnectLayoutProps) => {
   return (
     <div className="w-full max-w-md overflow-hidden rounded-2xl border bg-card shadow-lg">
@@ -33,7 +39,12 @@ export const ConnectLayout = ({
           </div>
           <LogoConnector variant={variant} />
           <div className="flex size-14 items-center justify-center rounded-2xl border bg-card shadow-sm">
-            {appDarkIcon ? (
+            {!appIcon ? (
+              <KeyRound
+                className="size-6 text-muted-foreground"
+                aria-hidden="true"
+              />
+            ) : appDarkIcon ? (
               <>
                 <Image
                   src={appIcon}
@@ -57,9 +68,13 @@ export const ConnectLayout = ({
         </div>
 
         <h1 className="text-center text-lg font-semibold leading-snug tracking-tight">
-          OneCLI wants to connect
-          <br />
-          to your {appName}
+          {title ?? (variant === "success" ? "Done" : null) ?? (
+            <>
+              OneCLI wants to connect
+              <br />
+              to your {appName}
+            </>
+          )}
         </h1>
       </div>
 
