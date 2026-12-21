@@ -19,9 +19,13 @@
 //! The rests live in the shared cache ([`CacheStore`]): every gateway
 //! instance of a cloud deployment sees them, and a self-hosted gateway keeps
 //! them in its memory. A rest is a hint about the provider, never a
-//! credential: losing one only costs a refused try.
+//! credential: losing one only costs a refused try. A refused sign-in keeps
+//! a salted digest of the value that was refused ([`RefusedValue`]), which
+//! tells a new value from it and gives nothing of it back.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use ring::rand::SecureRandom as _;
 
 use anyhow::Context as _;
 use futures_util::StreamExt as _;
@@ -279,17 +283,86 @@ struct Rest {
     /// refused sign-in, the value that was refused.
     #[serde(default)]
     version: i32,
+    /// For a refused sign-in, the value that was refused. The version alone
+    /// does not tell a new value of a key read from a secret manager: one
+    /// changed there keeps its version here. `None` for every other reason,
+    /// and for a record written before it was kept.
+    #[serde(default)]
+    refused: Option<RefusedValue>,
 }
 
 impl Rest {
-    /// Whether it still holds for the key's value at `version`. A refused
-    /// sign-in is about the value that was sent: a new one (a person's, or
-    /// the sign-in's refresh) is a fresh try, even when the refusal of the
-    /// old one comes back later. A used-up plan, a rate limit or no credit
-    /// are the account's, and outlast a new value of it.
-    fn holds_for(&self, version: i32) -> bool {
-        self.reason != Some(RestReason::KeyRefused) || self.version == version
+    /// Whether it still holds for the key's value at `version`, as `sent`
+    /// would carry it (`None` when the value is not at hand). A refused
+    /// sign-in is about the value that was sent: a new one (a person's, the
+    /// sign-in's refresh, or a new one in the secret manager it is read
+    /// from) is a fresh try, even when the refusal of the old one comes back
+    /// later. A used-up plan, a rate limit or no credit are the account's,
+    /// and outlast a new value of it.
+    fn holds_for(&self, version: i32, sent: Option<&InjectionRule>) -> bool {
+        self.reason != Some(RestReason::KeyRefused)
+            || (self.version == version
+                && match (&self.refused, sent) {
+                    (Some(refused), Some(sent)) => refused.is(sent),
+                    _ => true,
+                })
     }
+}
+
+/// A value a provider refused, as a rest keeps it: a digest of the value
+/// under a salt of its own, never the value. The values a chain holds are
+/// API keys and sign-in tokens, far too long to be guessed back from it,
+/// and the salt keeps two rests of one value from matching each other.
+#[derive(Debug, Serialize, Deserialize)]
+struct RefusedValue {
+    salt: String,
+    digest: String,
+}
+
+/// Salt bytes, and how much of the digest is kept: enough that a new value
+/// never reads as the refused one.
+const SALT_LEN: usize = 16;
+const DIGEST_LEN: usize = 16;
+
+impl RefusedValue {
+    /// The value `sent` carries, under a new salt. `None` when no salt can
+    /// be drawn: the rest then holds by version alone, as before.
+    fn of(sent: &InjectionRule) -> Option<Self> {
+        let mut salt = [0u8; SALT_LEN];
+        ring::rand::SystemRandom::new().fill(&mut salt).ok()?;
+        Some(Self {
+            salt: hex::encode(salt),
+            digest: value_digest(&salt, sent),
+        })
+    }
+
+    /// Whether `sent` carries the value that was refused. A record that
+    /// does not decode holds, as one without a value does.
+    fn is(&self, sent: &InjectionRule) -> bool {
+        hex::decode(&self.salt).map_or(true, |salt| value_digest(&salt, sent) == self.digest)
+    }
+}
+
+/// The digest of what `sent` puts on a request under `salt`: every value it
+/// carries, each with its length before it, so no two lists of values read
+/// alike.
+fn value_digest(salt: &[u8], sent: &InjectionRule) -> String {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    context.update(salt);
+    for injection in &sent.injections {
+        let value = match injection {
+            inject::Injection::SetHeader { value, .. }
+            | inject::Injection::SetParam { value, .. }
+            | inject::Injection::SetPath { value, .. }
+            | inject::Injection::ReplacePathRegex { value, .. } => value.expose(),
+            inject::Injection::RemoveHeader { .. } | inject::Injection::AddHeaderItem { .. } => {
+                continue
+            }
+        };
+        context.update(&(value.len() as u64).to_le_bytes());
+        context.update(value.as_bytes());
+    }
+    hex::encode(&context.finish().as_ref()[..DIGEST_LEN])
 }
 
 /// The cache key of a key's rest. Fenced by the organization, as every
@@ -305,9 +378,9 @@ fn epoch_ms(at: SystemTime) -> u64 {
     })
 }
 
-/// Rest `key` for `rest` from `now`: the requests that follow start past it
-/// until it wakes, while its value is the one that was sent
-/// ([`Rest::holds_for`]). A late answer for an older value never cuts a
+/// Rest the key `sent` went with for `rest` from `now`: the requests that
+/// follow start past it until it wakes, while its value is the one that was
+/// sent ([`Rest::holds_for`]). A late answer for an older value never cuts a
 /// newer value's running rest short: a refused sign-in of the old value is
 /// that value's alone, and a limit of the account replaces the newer rest
 /// only when it lasts longer. The store has no compare-and-set, so two
@@ -316,11 +389,14 @@ fn epoch_ms(at: SystemTime) -> u64 {
 pub async fn rest(
     cache: &dyn CacheStore,
     organization_id: &str,
-    key: &LlmKey,
+    sent: &InjectionRule,
     rest: Duration,
     reason: RestReason,
     now: SystemTime,
 ) {
+    let Some(key) = sent.llm.as_ref() else {
+        return;
+    };
     let cache_key = rest_key(organization_id, &key.id);
     let wakes_ms = epoch_ms(now + rest);
     let held = cache
@@ -346,6 +422,9 @@ pub async fn rest(
                 // outlasts a newer rest keeps the newer version, so a later
                 // answer for the older value still cannot cut it short.
                 version: held.map_or(key.version, |held| held.version.max(key.version)),
+                refused: (reason == RestReason::KeyRefused)
+                    .then(|| RefusedValue::of(sent))
+                    .flatten(),
             },
             rest.as_secs().max(1),
         )
@@ -382,7 +461,8 @@ pub async fn rests_of(
         .await;
     let mut rests = Vec::new();
     for ((key_id, version), rest) in keys.iter().zip(read) {
-        if let Some(rest) = rest?.filter(|rest| rest.wakes_ms > now_ms && rest.holds_for(*version))
+        if let Some(rest) =
+            rest?.filter(|rest| rest.wakes_ms > now_ms && rest.holds_for(*version, None))
         {
             rests.push(KeyRest {
                 key_id: key_id.clone(),
@@ -465,7 +545,10 @@ pub async fn pass_over(
 /// The chained keys among `rules` that rest now, and those `session_id`
 /// passes over ([`pass_over`]). Read only when a provider has two or more
 /// of them: a single key has nowhere to move, so it is sent whatever its
-/// rest. The reads run together.
+/// rest. The reads run together. A refused sign-in whose key now carries
+/// another value at the same version (one changed in its secret manager)
+/// is over, for every session and for the rests a person sees
+/// ([`rests_of`], which never holds the value): it is ended here.
 pub async fn rests(
     cache: &dyn CacheStore,
     organization_id: &str,
@@ -473,23 +556,22 @@ pub async fn rests(
     rules: &[InjectionRule],
     now: SystemTime,
 ) -> Rests {
-    let keys: Vec<&LlmKey> = rules
+    let keys: Vec<(&InjectionRule, &LlmKey)> = rules
         .iter()
-        .filter_map(|rule| rule.llm.as_ref())
-        .filter(|key| key.chains() && !key.unavailable)
+        .filter_map(|rule| rule.llm.as_ref().map(|key| (rule, key)))
+        .filter(|(_, key)| key.chains() && !key.unavailable)
         .collect();
-    let chained = keys.iter().any(|key| {
+    let chained = keys.iter().any(|(_, key)| {
         keys.iter()
-            .any(|other| other.provider == key.provider && other.id != key.id)
+            .any(|(_, other)| other.provider == key.provider && other.id != key.id)
     });
     if !chained {
         return Rests::new();
     }
     let now_ms = epoch_ms(now);
-    let rested =
-        futures_util::future::join_all(keys.iter().map(|key| async move {
-            cache.get::<Rest>(&rest_key(organization_id, &key.id)).await
-        }));
+    let rested = futures_util::future::join_all(keys.iter().map(|(_, key)| async move {
+        cache.get::<Rest>(&rest_key(organization_id, &key.id)).await
+    }));
     let passed = async {
         match session_id {
             Some(session_id) => {
@@ -501,17 +583,28 @@ pub async fn rests(
         }
     };
     let (rested, passed) = futures_util::join!(rested, passed);
-    let mut rests: Rests = keys
-        .iter()
-        .zip(rested)
-        .filter_map(|(key, rest)| {
-            rest.filter(|rest| rest.wakes_ms > now_ms && rest.holds_for(key.version))
-                .map(|rest| (key.id.clone(), rest.wakes_ms))
-        })
-        .collect();
+    let mut rests = Rests::new();
+    let mut over = Vec::new();
+    for ((rule, key), rest) in keys.iter().zip(rested) {
+        let Some(rest) = rest.filter(|rest| rest.wakes_ms > now_ms) else {
+            continue;
+        };
+        if rest.holds_for(key.version, Some(rule)) {
+            rests.insert(key.id.clone(), rest.wakes_ms);
+        } else if rest.holds_for(key.version, None) {
+            over.push(key.id.as_str());
+        }
+    }
+    if !over.is_empty() {
+        futures_util::future::join_all(over.iter().map(|id| async move {
+            info!(key_id = %id, "LLM key read with a new value; its refused sign-in's rest ends");
+            cache.del(&rest_key(organization_id, id)).await;
+        }))
+        .await;
+    }
     if let Some(passed) = passed.filter(|passed| passed.wakes_ms > now_ms) {
         for id in passed.key_ids {
-            if keys.iter().any(|key| key.id == id) {
+            if keys.iter().any(|(_, key)| key.id == id) {
                 let wakes = rests.entry(id).or_default();
                 *wakes = (*wakes).max(passed.wakes_ms);
             }
@@ -523,9 +616,10 @@ pub async fn rests(
 /// What the session holds now for `next`, read again before a request
 /// moves to it: while the request waited on its first key, a person may
 /// have taken `next` out of the session, turned it off or changed its
-/// permission (the API flushes the cache on each). Its rule, with the
-/// permissions as they are now. `None` when the session is over or paused,
-/// cannot be read, or no longer holds `next` readable for `path`.
+/// permission (the API flushes the cache on each). Its rule, and the whole
+/// answer it was read from: the rest of what the request carries and the
+/// rules are checked against it too. `None` when the session is over or
+/// paused, cannot be read, or no longer holds `next` readable for `path`.
 pub async fn held_now(
     engine: &crate::connect::PolicyEngine,
     cache: &dyn CacheStore,
@@ -533,7 +627,7 @@ pub async fn held_now(
     policy_host: &str,
     next: &LlmKey,
     path: &str,
-) -> Option<(InjectionRule, db::PolicyV2Rules)> {
+) -> Option<(InjectionRule, crate::connect::ConnectResponse)> {
     let (Some(organization_id), Some(workspace_id), Some(session_id)) = (
         proxy_ctx.organization_id.as_deref(),
         proxy_ctx.workspace_id.as_deref(),
@@ -560,14 +654,18 @@ pub async fn held_now(
         }
     })
     .ok()?;
-    let rule = now.injection_rules.into_iter().find(|rule| {
-        rule.llm
-            .as_ref()
-            .is_some_and(|key| key.id == next.id && !key.unavailable)
-            && !rule.injections.is_empty()
-            && inject::path_matches(path, &rule.path_pattern)
-    })?;
-    Some((rule, now.policy_rules_v2))
+    let rule = now
+        .injection_rules
+        .iter()
+        .find(|rule| {
+            rule.llm
+                .as_ref()
+                .is_some_and(|key| key.id == next.id && !key.unavailable)
+                && !rule.injections.is_empty()
+                && inject::path_matches(path, &rule.path_pattern)
+        })?
+        .clone();
+    Some((rule, now))
 }
 
 /// Whether a request is a model call, the only kind that moves to another
@@ -857,6 +955,15 @@ mod tests {
         }
     }
 
+    /// What a request went with on `key`: its rule, carrying the key's id
+    /// as its value.
+    fn sent(key: LlmKey) -> InjectionRule {
+        InjectionRule {
+            llm: Some(key.clone()),
+            ..chained_rule(&key.id)
+        }
+    }
+
     #[test]
     fn only_a_model_call_moves() {
         use hyper::Method;
@@ -887,7 +994,7 @@ mod tests {
         rest(
             &*cache,
             "org",
-            &key("a", false),
+            &sent(key("a", false)),
             Duration::from_secs(60),
             RestReason::RateLimited,
             now(),
@@ -929,7 +1036,7 @@ mod tests {
             rest(
                 &*cache,
                 "org",
-                &key(id, true),
+                &sent(key(id, true)),
                 Duration::from_secs(60),
                 reason,
                 now(),
@@ -963,6 +1070,99 @@ mod tests {
         assert_eq!(read(2).await, ["b"]);
     }
 
+    /// A key whose value is `value`, at the same version: what a session
+    /// reads after the value changed in the secret manager it comes from.
+    fn chained_rule_valued(id: &str, value: &str) -> InjectionRule {
+        InjectionRule {
+            injections: vec![Injection::SetHeader {
+                name: "x-api-key".to_string(),
+                value: value.to_string().into(),
+            }],
+            ..chained_rule(id)
+        }
+    }
+
+    /// A value changed in a secret manager keeps its version: the refused
+    /// sign-in's rest ends when the key is read with the new value, for the
+    /// rests a person sees too. A plan's limit is the account's and stays.
+    #[tokio::test]
+    async fn a_refused_sign_in_ends_when_its_secret_manager_gives_a_new_value() {
+        let cache = cache::in_memory();
+        for (id, reason) in [
+            ("a", RestReason::KeyRefused),
+            ("b", RestReason::PlanLimitReached),
+        ] {
+            rest(
+                &*cache,
+                "org",
+                &sent(key(id, true)),
+                Duration::from_secs(300),
+                reason,
+                now(),
+            )
+            .await;
+        }
+        let wakes = (NOW_SECS + 300) * 1_000;
+        let both = Rests::from([("a".to_string(), wakes), ("b".to_string(), wakes)]);
+        let shown = || {
+            let cache = &cache;
+            async move {
+                let keys = [("a".to_string(), 1), ("b".to_string(), 1)];
+                rests_of(&**cache, "org", &keys, now())
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|rest| rest.key_id)
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        // The value that was refused, read again: it still rests.
+        let same = vec![chained_rule("a"), chained_rule("b")];
+        assert_eq!(rests(&*cache, "org", None, &same, now()).await, both);
+        assert_eq!(shown().await, ["a", "b"]);
+
+        // New values at the same version: "a" is tried, "b" still rests.
+        let changed = vec![
+            chained_rule_valued("a", "a-new"),
+            chained_rule_valued("b", "b-new"),
+        ];
+        assert_eq!(
+            rests(&*cache, "org", None, &changed, now()).await,
+            Rests::from([("b".to_string(), wakes)])
+        );
+        assert_eq!(shown().await, ["b"]);
+        // And a session still on the old value tries it too: the rest is over.
+        assert_eq!(
+            rests(&*cache, "org", None, &same, now()).await,
+            Rests::from([("b".to_string(), wakes)])
+        );
+    }
+
+    /// The rest keeps a digest of the refused value under a salt of its own,
+    /// never the value.
+    #[tokio::test]
+    async fn a_refused_sign_in_keeps_no_value() {
+        let cache = cache::in_memory();
+        let secret = "sk-ant-the-refused-value";
+        rest(
+            &*cache,
+            "org",
+            &chained_rule_valued("a", secret),
+            Duration::from_secs(300),
+            RestReason::KeyRefused,
+            now(),
+        )
+        .await;
+        let raw = cache.get_raw(&rest_key("org", "a")).await.expect("a rest");
+        assert!(!raw.contains(secret), "{raw}");
+        assert!(!raw.contains(&hex::encode(secret)), "{raw}");
+        let held: Rest = serde_json::from_str(&raw).expect("a rest record");
+        let refused = held.refused.expect("the refused value");
+        assert!(refused.is(&chained_rule_valued("a", secret)));
+        assert!(!refused.is(&chained_rule_valued("a", "sk-ant-another-value")));
+    }
+
     #[tokio::test]
     async fn a_late_answer_for_an_older_value_never_cuts_a_newer_rest_short() {
         let cache = cache::in_memory();
@@ -975,7 +1175,7 @@ mod tests {
             let cache = &cache;
             async move {
                 let rest_for = Duration::from_secs(secs);
-                rest(&**cache, "org", &key, rest_for, reason, now()).await;
+                rest(&**cache, "org", &sent(key), rest_for, reason, now()).await;
             }
         };
         let read = || rests(&*cache, "org", None, &rules, now());
@@ -1009,7 +1209,7 @@ mod tests {
         rest(
             &*cache,
             "org",
-            &key("a", true),
+            &sent(key("a", true)),
             Duration::from_secs(60),
             RestReason::PlanLimitReached,
             now(),
@@ -1086,6 +1286,7 @@ mod tests {
             Err(StoreUnavailable)
         }
         async fn del_by_prefix(&self, _prefix: &str) {}
+        async fn del_by_parts(&self, _head: &str, _part: &str) {}
         async fn incr(&self, _key: &str, _ttl_secs: u64) -> Option<u64> {
             None
         }
@@ -1154,7 +1355,7 @@ mod tests {
         rest(
             &*cache,
             "org",
-            &key("a", false),
+            &sent(key("a", false)),
             Duration::from_secs(600),
             RestReason::RateLimited,
             now(),

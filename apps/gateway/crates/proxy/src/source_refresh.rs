@@ -281,6 +281,9 @@ mod tests {
         async fn del_by_prefix(&self, _prefix: &str) {
             panic!("a refusal must never sweep the shared store");
         }
+        async fn del_by_parts(&self, _head: &str, _part: &str) {
+            panic!("a refusal must never sweep the shared store");
+        }
         async fn incr(&self, key: &str, ttl_secs: u64) -> Option<u64> {
             self.0.incr(key, ttl_secs).await
         }

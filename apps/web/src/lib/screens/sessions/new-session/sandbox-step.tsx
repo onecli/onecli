@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { Box } from "lucide-react";
+import { Skeleton } from "@onecli/ui/components/skeleton";
 import { API_ORIGIN } from "@/lib/api-fetch";
 import { AppMark } from "@/lib/components/app-mark";
 import { PromptCopy } from "@/lib/screens/onboarding/prompt-copy";
@@ -68,21 +69,34 @@ export const SandboxStep = ({
           machineName: sandbox.machineName,
         },
   );
-  const prompt = sandboxPrompt({
-    sandbox,
-    starter,
-    vault: vaultRef(vault),
-    services: access.refs,
-    apiOrigin: API_ORIGIN,
-  });
+  // No prompt until the services it names are known: one drawn sooner
+  // would give every service.
+  const { refs } = access;
+  const prompt =
+    refs === undefined
+      ? undefined
+      : sandboxPrompt({
+          sandbox,
+          starter,
+          vault: vaultRef(vault),
+          services: refs,
+          apiOrigin: API_ORIGIN,
+        });
   const one = sandbox.boxes === "containers" ? "container" : "sandbox";
-  const promptBox = access.none ? null : prompt ? (
-    <PromptCopy prompt={prompt} />
-  ) : (
-    <p role="alert" className="text-sm">
-      Could not show the prompt. Check the API address.
-    </p>
-  );
+  const promptBox =
+    access.none || access.failed ? null : prompt === undefined ? (
+      <Skeleton
+        role="status"
+        aria-label="Loading the prompt"
+        className="h-24 w-full"
+      />
+    ) : prompt ? (
+      <PromptCopy prompt={prompt} />
+    ) : (
+      <p role="alert" className="text-sm">
+        Could not show the prompt. Check the API address.
+      </p>
+    );
 
   return (
     <>

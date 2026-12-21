@@ -606,7 +606,7 @@ describe("My computer", () => {
     expect(command(dialog)).not.toHaveDisplayValue(/stripe/);
   });
 
-  it("while the shared services are still read, waits to offer a pick, and the command gives every one", async () => {
+  it("while the shared services are still read, waits to offer a pick and a command", async () => {
     servicesApi.list.mockResolvedValue(
       page([service(1, { name: "stripe" }), service(2, { name: "github" })]),
     );
@@ -617,9 +617,11 @@ describe("My computer", () => {
       dialog.getByRole("status", { name: "Loading services" }),
     ).toBeInTheDocument();
     expect(dialog.queryByRole("button", { name: /can use/ })).toBeNull();
-    expect(command(dialog)).toHaveValue(
-      "onecli run --vault engineering -- claude",
-    );
+    expect(
+      dialog.getByRole("status", { name: "Loading the command" }),
+    ).toBeInTheDocument();
+    expect(dialog.queryByLabelText("The command to run")).toBeNull();
+    expect(dialog.queryByText(/onecli run/)).toBeNull();
   });
 
   it("when the shared services cannot be read, names the vault's own: never ones nobody was shown", async () => {
@@ -641,6 +643,29 @@ describe("My computer", () => {
         "Could not load the services shared with this vault.",
       ),
     ).toBeInTheDocument();
+  });
+
+  it("shows no command while the services are read: it would give every one", async () => {
+    let answer: (value: ReturnType<typeof page<Service>>) => void = () => {};
+    servicesApi.list.mockReturnValue(
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+    );
+    // Only the vault's own can be named, so the command names them.
+    sharedSeam.failed = true;
+    const dialog = await openAt(/^My computer/);
+    expect(
+      await dialog.findByRole("status", { name: "Loading the command" }),
+    ).toBeInTheDocument();
+    expect(dialog.queryByLabelText("The command to run")).toBeNull();
+    expect(dialog.queryByText(/onecli run/)).toBeNull();
+    answer(page([service(1, { name: "stripe" })]));
+    await waitFor(() =>
+      expect(command(dialog)).toHaveValue(
+        "onecli run --vault engineering --services stripe -- claude",
+      ),
+    );
   });
 
   it("when the shared services cannot be read and the vault has none of its own, still offers every way in", async () => {
@@ -676,19 +701,22 @@ describe("My computer", () => {
     ).toBeInTheDocument();
   });
 
-  it("says so when the services cannot be read, and the command still gives every one", async () => {
+  it("says so when the services cannot be read, and offers no command until they are", async () => {
     servicesApi.list.mockRejectedValue(refusal(403));
     const dialog = await openAt(/^My computer/);
     const alert = await dialog.findByRole("alert");
     expect(alert).toHaveTextContent("Could not load this vault’s services.");
     expect(alert).toHaveTextContent("Request id: req-7");
-    expect(command(dialog)).toHaveValue(
-      "onecli run --vault engineering -- claude",
-    );
+    // It would give every service, ones nobody was shown too.
+    expect(dialog.queryByLabelText("The command to run")).toBeNull();
+    expect(dialog.queryByText(/onecli run/)).toBeNull();
     servicesApi.list.mockResolvedValue(page([service(1)]));
     await userEvent.click(dialog.getByRole("button", { name: "Try again" }));
     expect(await dialog.findByText("Claude Code can use")).toBeInTheDocument();
     expect(dialog.queryByRole("alert")).toBeNull();
+    expect(command(dialog)).toHaveValue(
+      "onecli run --vault engineering -- claude",
+    );
   });
 
   it("follows the agent live: connected, then the first credential added", async () => {

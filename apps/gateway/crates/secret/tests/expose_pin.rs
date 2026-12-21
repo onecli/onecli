@@ -17,7 +17,7 @@ const PINNED: &[(&str, usize)] = &[
     ("dbproxy", 1),
     ("external-source", 6),
     ("inject", 5),
-    ("proxy", 14),
+    ("proxy", 15),
     ("secret", 1),
     ("server", 1),
 ];

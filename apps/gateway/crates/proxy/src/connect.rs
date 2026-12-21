@@ -118,13 +118,6 @@ static STOPPED_SESSIONS: std::sync::LazyLock<dashmap::DashMap<String, StoppedSes
 /// no credential instead of reading it.
 const CONNECT_CACHE_VERSION: &str = "v15";
 
-/// The connect cache version before [`CONNECT_CACHE_VERSION`]. A rolling
-/// deploy runs gateways of both versions on one shared store for a while,
-/// each reading its own namespace, and a flush lands on one of them: it
-/// drops both namespaces ([`drop_connect_cache`]), so a change reaches the
-/// older gateways' entries too.
-const PREVIOUS_CONNECT_CACHE_VERSION: &str = "v14";
-
 /// The version in the app injection cache's namespace. Raise it when
 /// `CachedAppInjection` changes shape. v3 holds the rules sealed, v4 adds
 /// each rule's service ref (so a v3 entry, without it, is never read), v5 adds
@@ -141,18 +134,18 @@ pub fn connect_cache_prefix(organization_id: &str, workspace_id: &str) -> String
     format!("connect:{CONNECT_CACHE_VERSION}:{organization_id}:{workspace_id}:")
 }
 
-/// Drops every cached connect response of one workspace, in this version's
-/// namespace and the one before ([`PREVIOUS_CONNECT_CACHE_VERSION`]). What
-/// a flush runs: anything that replaces a credential, or takes a service
-/// out, must reach the entries an older gateway still reads.
+/// Drops every cached connect response of one workspace, in every version's
+/// namespace. What a flush runs: anything that replaces a credential, or
+/// takes a service out, must reach the entries an older gateway still reads.
+/// A rolling deploy runs gateways of two versions on one shared store for a
+/// while, each reading its own namespace, and the older one may be any
+/// version before this one (an upgrade that skips releases): one pass over
+/// the store drops them all. A key of another workspace never holds this
+/// one's ids after its version, so it stays.
 pub async fn drop_connect_cache(cache: &dyn CacheStore, organization_id: &str, workspace_id: &str) {
-    for version in [CONNECT_CACHE_VERSION, PREVIOUS_CONNECT_CACHE_VERSION] {
-        cache
-            .del_by_prefix(&format!(
-                "connect:{version}:{organization_id}:{workspace_id}:"
-            ))
-            .await;
-    }
+    cache
+        .del_by_parts("connect:", &format!(":{organization_id}:{workspace_id}:"))
+        .await;
 }
 
 /// The cache key of one agent session's connect response for one host. It
@@ -678,6 +671,35 @@ pub async fn release_check(engine: &PolicyEngine, held: &HeldRequest<'_>) -> Rel
     }
 }
 
+/// Whether every service a call carries on `path` (`secret_ids`, and the
+/// app connection `winning_connection_id`) is still one the session may use
+/// under `now`, what it resolves to at this moment: still listed, not
+/// deleted, not set to never, and read. For a call decided earlier and sent
+/// only now: an approved one at its release, a refused one moving to its
+/// next LLM key (`llm_chain`).
+#[must_use]
+pub fn still_carried(
+    now: &ConnectResponse,
+    path: &str,
+    secret_ids: &[String],
+    winning_connection_id: Option<&str>,
+) -> bool {
+    let secrets_now = inject::secret_ids_on_path(&now.injection_rules, path);
+    // An LLM key whose value cannot be read now carries nothing, as a
+    // secret that is not an LLM key and cannot be read is absent. So does
+    // one left unread: the call's keys are named, so a carried key is read,
+    // and one that was not is not known to be readable.
+    let unread: Vec<&str> = inject::llm_choice::llm_keys(&now.injection_rules)
+        .into_iter()
+        .filter(|key| key.unread())
+        .map(|key| key.id.as_str())
+        .collect();
+    secret_ids
+        .iter()
+        .all(|id| secrets_now.contains(id) && !unread.contains(&id.as_str()))
+        && winning_connection_id.is_none_or(|id| now.app_connections.iter().any(|c| c.id == id))
+}
+
 /// Whether a person approved the call being decided again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Approved {
@@ -692,24 +714,12 @@ enum Approved {
 /// still be one the session may use (still listed, not deleted, not set to
 /// never), and the rules must not refuse it.
 fn still_allowed(now: &ConnectResponse, held: &HeldRequest<'_>, approved: Approved) -> bool {
-    let secrets_now = inject::secret_ids_on_path(&now.injection_rules, held.path);
-    // An LLM key whose value cannot be read now carries nothing, as a
-    // secret that is not an LLM key and cannot be read is absent. So does
-    // one left unread: the call's keys are named, so a carried key is read,
-    // and one that was not is not known to be readable.
-    let unread: Vec<&str> = inject::llm_choice::llm_keys(&now.injection_rules)
-        .into_iter()
-        .filter(|key| key.unread())
-        .map(|key| key.id.as_str())
-        .collect();
-    let services_still_there = held
-        .injected_secret_ids
-        .iter()
-        .all(|id| secrets_now.contains(id) && !unread.contains(&id.as_str()))
-        && held
-            .winning_connection_id
-            .is_none_or(|id| now.app_connections.iter().any(|c| c.id == id));
-    if !services_still_there {
+    if !still_carried(
+        now,
+        held.path,
+        held.injected_secret_ids,
+        held.winning_connection_id,
+    ) {
         return false;
     }
     let (decision, _) = policy_engine::preview_with_body(
@@ -5145,6 +5155,7 @@ mod tests {
         }
         async fn del(&self, _key: &str) {}
         async fn del_by_prefix(&self, _prefix: &str) {}
+        async fn del_by_parts(&self, _head: &str, _part: &str) {}
         async fn incr(&self, _key: &str, _ttl_secs: u64) -> Option<u64> {
             None
         }
@@ -5414,16 +5425,19 @@ mod tests {
     }
 
     /// A flush drops the workspace's entries in this version's namespace and
-    /// in the one an older gateway reads during a rolling deploy, and leaves
-    /// another workspace's alone.
+    /// in any older one a gateway still reads during a rolling deploy (an
+    /// upgrade from the last release skips versions), and leaves another
+    /// workspace's alone.
     #[tokio::test]
-    async fn a_flush_drops_both_namespaces_of_a_rolling_deploy() {
+    async fn a_flush_drops_every_namespace_of_a_rolling_deploy() {
         let store = cache::in_memory();
         let keys = [
             "connect:v15:o:w:s:api.example.com",
             "connect:v14:o:w:s:api.example.com",
+            "connect:v11:o:w:s:api.example.com",
             "connect:v15:o:other:s:api.example.com",
-            "connect:v14:o:other:s:api.example.com",
+            "connect:v11:o:other:s:api.example.com",
+            "connect:v15:other:w:s:api.example.com",
         ];
         for key in keys {
             store.set_raw(key, "{}", 60).await;
@@ -5435,7 +5449,7 @@ mod tests {
                 left.push(key);
             }
         }
-        assert_eq!(left, &keys[2..]);
+        assert_eq!(left, &keys[3..]);
     }
 
     /// The redacted Debug of a cached session never prints its token.
@@ -7295,6 +7309,9 @@ mod app_preview_tests {
             self.touch();
         }
         async fn del_by_prefix(&self, _prefix: &str) {
+            self.touch();
+        }
+        async fn del_by_parts(&self, _head: &str, _part: &str) {
             self.touch();
         }
         async fn incr(&self, _key: &str, _ttl_secs: u64) -> Option<u64> {

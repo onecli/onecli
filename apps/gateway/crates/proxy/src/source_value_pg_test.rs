@@ -1086,6 +1086,9 @@ impl cache::CacheStore for ReadsMeet {
     async fn del_by_prefix(&self, prefix: &str) {
         self.inner.del_by_prefix(prefix).await;
     }
+    async fn del_by_parts(&self, head: &str, part: &str) {
+        self.inner.del_by_parts(head, part).await;
+    }
     async fn incr(&self, key: &str, ttl_secs: u64) -> Option<u64> {
         self.inner.incr(key, ttl_secs).await
     }
@@ -1234,6 +1237,9 @@ impl cache::CacheStore for DisconnectsOnStore {
     async fn del_by_prefix(&self, prefix: &str) {
         self.inner.del_by_prefix(prefix).await;
     }
+    async fn del_by_parts(&self, head: &str, part: &str) {
+        self.inner.del_by_parts(head, part).await;
+    }
     async fn incr(&self, key: &str, ttl_secs: u64) -> Option<u64> {
         self.inner.incr(key, ttl_secs).await
     }
@@ -1310,6 +1316,9 @@ impl cache::CacheStore for SlowWrites {
     }
     async fn del_by_prefix(&self, prefix: &str) {
         self.inner.del_by_prefix(prefix).await;
+    }
+    async fn del_by_parts(&self, head: &str, part: &str) {
+        self.inner.del_by_parts(head, part).await;
     }
     async fn incr(&self, key: &str, ttl_secs: u64) -> Option<u64> {
         self.inner.incr(key, ttl_secs).await

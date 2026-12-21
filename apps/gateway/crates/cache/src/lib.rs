@@ -83,6 +83,12 @@ pub trait CacheStore: Send + Sync {
     /// Delete all keys matching a prefix.
     async fn del_by_prefix(&self, prefix: &str);
 
+    /// Delete every key that starts with `head` and holds `part` anywhere
+    /// after it: a family of keys with a segment that varies between the
+    /// two, such as the connect cache's version before the ids it is fenced
+    /// by. One pass over the store, whatever the segment holds.
+    async fn del_by_parts(&self, head: &str, part: &str);
+
     /// Atomically increment a counter at `key`.
     /// Sets TTL only on first increment (new key / expired key).
     /// Returns the new count, or `None` on error (graceful fallback).
@@ -236,6 +242,13 @@ impl CacheStore for InMemoryCacheStore {
         self.map.retain(|key, _| !key.starts_with(prefix));
     }
 
+    async fn del_by_parts(&self, head: &str, part: &str) {
+        self.map.retain(|key, _| {
+            key.strip_prefix(head)
+                .is_none_or(|rest| !rest.contains(part))
+        });
+    }
+
     async fn incr(&self, key: &str, ttl_secs: u64) -> Option<u64> {
         self.incrby(key, 1, ttl_secs).await
     }
@@ -336,6 +349,31 @@ mod tests {
         store.del("key1").await;
         let result: Option<String> = store.get("key1").await;
         assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn del_by_parts_removes_the_keys_holding_the_part_after_the_head() {
+        let store = new_store();
+        let keys = [
+            "connect:v2:acc1:ws1:s:host",
+            "connect:v1:acc1:ws1:s:host",
+            "connect:v2:acc1:ws2:s:host",
+            "connect:v2:acc2:ws1:s:host",
+            "rate:acc1:ws1:",
+        ];
+        for key in keys {
+            store.set(key, &"v", 60).await;
+        }
+
+        store.del_by_parts("connect:", ":acc1:ws1:").await;
+
+        let mut left = Vec::new();
+        for key in keys {
+            if store.get::<String>(key).await.is_some() {
+                left.push(key);
+            }
+        }
+        assert_eq!(left, &keys[2..]);
     }
 
     #[tokio::test]

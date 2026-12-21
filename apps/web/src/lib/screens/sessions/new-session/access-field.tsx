@@ -20,8 +20,8 @@ export interface AccessFieldProps {
  * "<who> can use", over the services the session gets, as the command or
  * the prompt names them: a field of chips that opens the list to pick
  * from (`ServicesPicker`). With none of the vault's own to pick, the
- * chips alone. When the services cannot be read it says so: the command
- * or the prompt still gives every one.
+ * chips alone. When the services cannot be read it says so, and no
+ * command or prompt is shown: it would give every one.
  */
 export const AccessField = ({ who, access }: AccessFieldProps) => {
   const labelId = useId();

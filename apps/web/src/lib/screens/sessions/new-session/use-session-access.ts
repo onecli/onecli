@@ -86,12 +86,18 @@ export const useSessionAccess = (vaultId: string) => {
     /** What the session gets, for the chips. */
     gets: ticked ?? all,
     /** As `--services` takes them. Null: all of them. By id when the
-     *  vault has more of its own than the picker read. */
-    refs: serviceRefs(
-      ticked ?? "all",
-      own ?? [],
-      every.data?.truncated === false,
-    ),
+     *  vault has more of its own than the picker read. Undefined until
+     *  both lists are read, and when the vault's own cannot be read:
+     *  what the session gets is not known yet, and a command or a prompt
+     *  drawn then would give every service. */
+    refs:
+      services === undefined
+        ? undefined
+        : serviceRefs(
+            ticked ?? "all",
+            own ?? [],
+            every.data?.truncated === false,
+          ),
     /** Nothing is ticked: there is nothing to start. */
     none: ticked !== null && ticked.length === 0,
     /** A service by the word a person picks it by ("GitHub"). */

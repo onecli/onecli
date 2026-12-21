@@ -243,6 +243,7 @@ impl CacheStore for NoStore {
     async fn set_raw(&self, _key: &str, _value: &str, _ttl_secs: u64) {}
     async fn del(&self, _key: &str) {}
     async fn del_by_prefix(&self, _prefix: &str) {}
+    async fn del_by_parts(&self, _head: &str, _part: &str) {}
     async fn incr(&self, _key: &str, _ttl_secs: u64) -> Option<u64> {
         None
     }
@@ -727,6 +728,9 @@ mod tests {
             self.touch();
         }
         async fn del_by_prefix(&self, _prefix: &str) {
+            self.touch();
+        }
+        async fn del_by_parts(&self, _head: &str, _part: &str) {
             self.touch();
         }
         async fn incr(&self, key: &str, _ttl_secs: u64) -> Option<u64> {

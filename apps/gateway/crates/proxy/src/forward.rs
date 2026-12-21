@@ -1781,7 +1781,7 @@ async fn forward_request_metered(
                 super::llm_chain::rest(
                     cache,
                     organization_id,
-                    key,
+                    &sent_rule,
                     rest,
                     why,
                     std::time::SystemTime::now(),
@@ -1800,33 +1800,81 @@ async fn forward_request_metered(
         };
         // Read again: a person may have changed the session while the first
         // key answered.
-        let Some((next, permissions)) =
+        let Some((next, now)) =
             super::llm_chain::held_now(engine, cache, proxy_ctx, policy_host, next, &path).await
         else {
             info!(method = %method, url = %url, key_id = %key.id, reason, "LLM key refused, and the session no longer holds the next one");
             break;
         };
         let next_rules = super::llm_chain::swap_key(&injection_rules, &sent_rule, &next);
+        let next_secret_ids = inject::secret_ids_on_path(&next_rules, &path);
+        // The rest of what it carries goes again only while the session
+        // still holds it: a custom key or an app taken out while the first
+        // key answered stops the move, as it stops an approved call at its
+        // release.
+        if !super::connect::still_carried(
+            &now,
+            &path,
+            &next_secret_ids,
+            rules.winning_connection_id.as_deref(),
+        ) {
+            info!(method = %method, url = %url, key_id = %key.id, reason, "LLM key refused, and the session no longer holds a service the request carries");
+            break;
+        }
         if scheme == "http" && !inject::cleartext_allowed(&next_rules, [], false) {
             info!(method = %method, url = %url, key_id = %key.id, reason, "LLM key refused, and the next one is not allowed over plain http");
             break;
         }
-        // The next key goes on only where its permission is a plain allow.
-        // Every other rule turns on the request alone, and let it out
-        // already. A key a person approves calls for stops the move: the
-        // agent gets the refusal, and its retry starts at that key, held as
-        // any request.
-        match policy_engine::carried_services_permission(
+        // The next key goes on only where the rules as they are now let the
+        // request out, read without counting: the first send took its count
+        // of a rate limit, and this is the same call. A block saved while
+        // the first key answered stops the move. So does a rule that asks a
+        // person, unless a person already approved this call: the request
+        // is held as a new one when the agent sends it again.
+        let ask = match policy_engine::preview_with_body(
+            proxy_ctx,
+            policy_host,
+            method.as_str(),
+            &path,
+            policy::ConditionBody::from_buffered(condition_buffer.as_ref()),
+            true,
+            policy::is_llm_host(host),
+            rules.winning_connection_id.as_deref(),
+            &next_secret_ids,
+            &now.policy_rules_v2,
+        )
+        .0
+        {
+            policy_engine::PreviewDecision::Blocked { .. }
+            | policy_engine::PreviewDecision::BlockedByDefault => {
+                info!(method = %method, url = %url, key_id = %key.id, reason, "LLM key refused, and the rules refuse the request now");
+                break;
+            }
+            policy_engine::PreviewDecision::NeedsApproval { .. } => {
+                approval_id_for_telemetry.is_none()
+            }
+            policy_engine::PreviewDecision::Allow
+            | policy_engine::PreviewDecision::AllowWithinLimit { .. } => false,
+        };
+        // The next key's own permission decides too, whatever a person
+        // approved: they approved the call with the key it went with. A key
+        // a person approves calls for stops the move: the agent gets the
+        // refusal, and its retry starts at that key, held as any request.
+        let permission = match policy_engine::carried_services_permission(
             proxy_ctx,
             policy_host,
             method.as_str(),
             &path,
             policy::is_llm_host(host),
             rules.winning_connection_id.as_deref(),
-            &inject::secret_ids_on_path(&next_rules, &path),
-            &permissions,
+            &next_secret_ids,
+            &now.policy_rules_v2,
             policy::ConditionBody::from_buffered(condition_buffer.as_ref()),
         ) {
+            policy_engine::CarriedPermission::Allow if ask => policy_engine::CarriedPermission::Ask,
+            permission => permission,
+        };
+        match permission {
             policy_engine::CarriedPermission::Allow => {}
             policy_engine::CarriedPermission::Ask => {
                 if let (Some(organization_id), Some(session_id)) = (
@@ -5011,6 +5059,20 @@ pub(crate) mod tests {
         meter: Arc<TestMeter>,
         approvals: Arc<dyn ApprovalStore>,
     ) -> std::net::SocketAddr {
+        changed_gateway(upstream, rules, rules, meter, approvals).await
+    }
+
+    /// [`metered_gateway_with_approvals`] whose session reads as `now` when
+    /// it is read again, as a move to the next LLM key does
+    /// (`llm_chain::held_now`): what a person changed while the first key
+    /// answered. The request itself goes with `rules`.
+    async fn changed_gateway(
+        upstream: std::net::SocketAddr,
+        rules: fn() -> ResolvedRules,
+        now: fn() -> ResolvedRules,
+        meter: Arc<TestMeter>,
+        approvals: Arc<dyn ApprovalStore>,
+    ) -> std::net::SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind gateway");
@@ -5033,9 +5095,10 @@ pub(crate) mod tests {
                         unclaimed_until_ms: None,
                     };
                     let host = format!("api.github.com:{}", upstream.port());
-                    // The session as it resolved, where a move to the next
-                    // LLM key reads it again (`llm_chain::held_now`).
-                    let resolved = rules();
+                    // The session as it resolves when it is read again,
+                    // where a move to the next LLM key reads it
+                    // (`llm_chain::held_now`).
+                    let resolved = now();
                     crate::connect::seed_connect_cache(
                         &*cache,
                         "org_1",
@@ -5478,10 +5541,27 @@ pub(crate) mod tests {
     async fn through_the_chain(
         answer: fn(&str) -> (u16, &'static str, &'static str),
     ) -> (u16, String, Vec<Try>, Vec<Metered>) {
+        through_a_changed_chain(chain_rules, chain_rules, answer).await
+    }
+
+    /// [`through_the_chain`] for a request that goes with `rules`, in a
+    /// session that reads as `now` when it is read again.
+    async fn through_a_changed_chain(
+        rules: fn() -> ResolvedRules,
+        now: fn() -> ResolvedRules,
+        answer: fn(&str) -> (u16, &'static str, &'static str),
+    ) -> (u16, String, Vec<Try>, Vec<Metered>) {
         pin_test_header_timeout();
         let (upstream, tries) = keyed_upstream(answer);
         let meter = Arc::new(TestMeter::default());
-        let gateway = metered_gateway(upstream, chain_rules, Arc::clone(&meter)).await;
+        let gateway = changed_gateway(
+            upstream,
+            rules,
+            now,
+            Arc::clone(&meter),
+            approval::in_memory(),
+        )
+        .await;
         let response = reqwest::Client::new()
             .post(format!("http://{gateway}/v1/messages"))
             .body("the conversation")
@@ -5551,5 +5631,161 @@ pub(crate) mod tests {
             )
         );
         assert_eq!(tries, tried(&["sub-a", "sub-b"]));
+    }
+
+    /// `sub-a`'s plan is used up, and `sub-b` serves.
+    fn sub_a_used_up(key: &str) -> (u16, &'static str, &'static str) {
+        match key {
+            "sub-a" => (
+                429,
+                "anthropic-ratelimit-unified-status: rejected\r\n",
+                r#"{"type":"error"}"#,
+            ),
+            _ => (200, "", r#"{"served":"b"}"#),
+        }
+    }
+
+    /// A custom key the request carries beside its LLM key, put on as
+    /// `x-custom`.
+    fn custom_key(id: &str) -> inject::InjectionRule {
+        inject::InjectionRule {
+            path_pattern: "*".to_string(),
+            injections: vec![inject::Injection::SetHeader {
+                name: "x-custom".to_string(),
+                value: id.to_string().into(),
+            }],
+            secret: None,
+            llm: None,
+            service: Some(common::service_ref::ServiceRef::secret(id)),
+            allow_plain_http: true,
+        }
+    }
+
+    /// [`chain_rules`] with the custom key `c1` on the request too.
+    fn chain_rules_with_a_custom_key() -> ResolvedRules {
+        let mut rules = chain_rules();
+        rules.injection_rules.push(custom_key("c1"));
+        rules
+    }
+
+    /// A custom rule of the vault on every call to the test host.
+    fn host_rule(name: &str, action: &str, require_approval: bool) -> db::PolicyRuleV2Row {
+        db::PolicyRuleV2Row {
+            id: name.to_string(),
+            logical_id: name.to_string(),
+            name: name.to_string(),
+            source: "custom".to_string(),
+            priority: 1,
+            is_default: false,
+            action: action.to_string(),
+            rate_limit: None,
+            rate_limit_window: None,
+            require_approval,
+            conditions: None,
+            identities: sqlx::types::Json(Vec::new()),
+            targets: sqlx::types::Json(vec![db::PolicyTargetRow {
+                kind: "network".to_string(),
+                app_provider: None,
+                app_tools: Vec::new(),
+                app_connection_scope: None,
+                app_connection_id: None,
+                secret_id: None,
+                secret_scope: None,
+                host_pattern: Some("api.github.com".to_string()),
+                path_pattern: None,
+                method: None,
+            }]),
+        }
+    }
+
+    /// [`chain_rules`] under a block saved while the first key answered.
+    fn chain_rules_blocked() -> ResolvedRules {
+        let mut rules = chain_rules();
+        rules.policy_rules_v2.workspace = vec![host_rule("blocked", "block", false)];
+        rules
+    }
+
+    /// [`chain_rules`] under a rule that asks a person.
+    fn chain_rules_asking() -> ResolvedRules {
+        let mut rules = chain_rules();
+        rules.policy_rules_v2.workspace = vec![host_rule("ask first", "allow", true)];
+        rules
+    }
+
+    /// A custom key taken out of the session while the first key answered
+    /// is not sent again with the next: the request does not move, and the
+    /// agent gets the first key's refusal.
+    #[tokio::test]
+    async fn a_key_taken_out_while_the_first_key_answers_stops_the_move() {
+        let (status, _, tries, _) =
+            through_a_changed_chain(chain_rules_with_a_custom_key, chain_rules, sub_a_used_up)
+                .await;
+        assert_eq!(status, 429);
+        assert_eq!(tries, tried(&["sub-a"]));
+    }
+
+    /// A custom key the session still holds goes on with the next key.
+    #[tokio::test]
+    async fn a_key_still_held_moves_with_the_request() {
+        let (status, _, tries, _) = through_a_changed_chain(
+            chain_rules_with_a_custom_key,
+            chain_rules_with_a_custom_key,
+            sub_a_used_up,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(tries, tried(&["sub-a", "sub-b"]));
+    }
+
+    /// A block saved while the first key answered stops the move, though it
+    /// names no key.
+    #[tokio::test]
+    async fn a_block_saved_while_the_first_key_answers_stops_the_move() {
+        let (status, _, tries, _) =
+            through_a_changed_chain(chain_rules, chain_rules_blocked, sub_a_used_up).await;
+        assert_eq!(status, 429);
+        assert_eq!(tries, tried(&["sub-a"]));
+    }
+
+    /// A rule that asks a person, saved while the first key answered, stops
+    /// the move: the agent's next try is held for that person.
+    #[tokio::test]
+    async fn a_question_saved_while_the_first_key_answers_stops_the_move() {
+        let (status, _, tries, _) =
+            through_a_changed_chain(chain_rules, chain_rules_asking, sub_a_used_up).await;
+        assert_eq!(status, 429);
+        assert_eq!(tries, tried(&["sub-a"]));
+    }
+
+    /// A call a person approved moves to the next key under the rule it was
+    /// approved under: the person answered for the call, not for its key.
+    #[tokio::test]
+    async fn an_approved_call_moves_under_the_rule_it_was_approved_under() {
+        pin_test_header_timeout();
+        let (upstream, tries) = keyed_upstream(sub_a_used_up);
+        let approvals = approval::in_memory();
+        let gateway = changed_gateway(
+            upstream,
+            chain_rules_asking,
+            chain_rules_asking,
+            Arc::new(TestMeter::default()),
+            Arc::clone(&approvals),
+        )
+        .await;
+        let call = tokio::spawn(
+            reqwest::Client::new()
+                .post(format!("http://{gateway}/v1/messages"))
+                .body("the conversation")
+                .send(),
+        );
+        let id = held_approval_id(&approvals).await;
+        approve(&approvals, &id).await;
+        let response = tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .expect("the approved call was answered")
+            .expect("client task")
+            .expect("gateway responded");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(*tries.lock().expect("tries"), tried(&["sub-a", "sub-b"]));
     }
 }

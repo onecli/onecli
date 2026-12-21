@@ -150,6 +150,9 @@ mod tests {
         async fn del_by_prefix(&self, _prefix: &str) {
             unreachable!("a call is only counted")
         }
+        async fn del_by_parts(&self, _head: &str, _part: &str) {
+            unreachable!("a call is only counted")
+        }
         async fn incr(&self, _key: &str, _ttl_secs: u64) -> Option<u64> {
             self.asked.fetch_add(1, Ordering::SeqCst);
             None

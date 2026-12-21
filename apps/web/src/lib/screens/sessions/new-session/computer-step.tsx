@@ -3,6 +3,7 @@
 import { useId, useState } from "react";
 import { Button } from "@onecli/ui/components/button";
 import { Input } from "@onecli/ui/components/input";
+import { Skeleton } from "@onecli/ui/components/skeleton";
 import { useSignedInDevice } from "@/hooks/use-devices";
 import { CopyField } from "@/lib/components/copy-field";
 import { CliSetupStep } from "@/lib/screens/onboarding/cli-setup-step";
@@ -65,11 +66,12 @@ export const ComputerStep = ({
     ? agent.command
     : other.trim().replace(/\s+/g, " ") || OTHER_AGENT_COMMAND;
   const name = agent?.kind.label ?? "Your agent";
-  const line = runCommand({
-    vault: vaultRef(vault),
-    services: access.refs,
-    command,
-  });
+  // No command until the services it names are known: one drawn sooner
+  // would give every service.
+  const line =
+    access.refs === undefined
+      ? null
+      : runCommand({ vault: vaultRef(vault), services: access.refs, command });
   // Until the check answers, the computer reads as signed in: the
   // command is what everyone needs, and the setup lines only join it.
   const setup = setupShown || signedIn.data === false;
@@ -112,18 +114,26 @@ export const ComputerStep = ({
         {/* What the agent gets, over the command that gives it. */}
         <AccessField who={agent ? name : "It"} access={access} />
 
-        {access.none ? null : (
+        {access.none || access.failed ? null : (
           <div className="flex flex-col gap-3 text-sm">
             {setup ? <CliSetupStep /> : null}
             <div className="flex flex-col gap-1.5">
               <p className="font-medium">
                 {setup ? "Run your agent" : "Run this in your terminal"}
               </p>
-              <CopyField
-                value={line}
-                label="The command to run"
-                copyLabel="Copy the command"
-              />
+              {line === null ? (
+                <Skeleton
+                  role="status"
+                  aria-label="Loading the command"
+                  className="h-9 w-full"
+                />
+              ) : (
+                <CopyField
+                  value={line}
+                  label="The command to run"
+                  copyLabel="Copy the command"
+                />
+              )}
             </div>
             {setup ? null : (
               <Button
