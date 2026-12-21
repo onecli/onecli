@@ -1,7 +1,5 @@
-import type { Metadata } from "next";
-import { ServiceScreen } from "./_components/service-screen";
-
-export const metadata: Metadata = { title: "Service" };
+import { redirect } from "next/navigation";
+import { servicePath } from "@/lib/navigation";
 
 interface Props {
   params: Promise<{ orgId: string; vaultId: string; serviceId: string }>;
@@ -11,19 +9,18 @@ interface Props {
   }>;
 }
 
+/**
+ * A service has no page of its own: it opens in a panel over its vault's
+ * Services. An old link to one lands there, on the tab it asked for
+ * (`?permissions=1`) or with its Reconnect dialog up (`?reconnect=1`).
+ */
 export default async function ServicePage({ params, searchParams }: Props) {
   const { orgId, vaultId, serviceId } = await params;
-  // `?reconnect=1`: where a short link's `?reconnect=<service>` lands.
-  // `?permissions=1`: where its `?service=<service>` lands, with what
-  // agents may do with the service open.
   const { reconnect, permissions } = await searchParams;
-  return (
-    <ServiceScreen
-      orgId={orgId}
-      vaultId={vaultId}
-      serviceId={serviceId}
-      reconnect={reconnect === "1"}
-      permissions={permissions === "1"}
-    />
+  redirect(
+    servicePath(orgId, vaultId, serviceId, {
+      tab: permissions === "1" ? "permissions" : "details",
+      reconnect: reconnect === "1",
+    }),
   );
 }

@@ -3,8 +3,10 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import * as vaultSharedServices from "@private/vault-shared-services";
 import * as llmSignIn from "@private/llm-sign-in";
+import * as orgLeave from "@private/org-leave";
 import * as vaultSharedServicesFallback from "../private-fallback/vault-shared-services";
 import * as llmSignInFallback from "../private-fallback/llm-sign-in";
+import * as orgLeaveFallback from "../private-fallback/org-leave";
 
 // The `@private/*` alias picks the private folder when the build has one and
 // the fallback otherwise. This pins it for client components, in both
@@ -25,6 +27,9 @@ describe("@private client entries", () => {
     expect(same(llmSignIn.LlmSignInRow, llmSignInFallback.LlmSignInRow)).toBe(
       !hasPrivate,
     );
+    expect(same(orgLeave.LeaveOrgCard, orgLeaveFallback.LeaveOrgCard)).toBe(
+      !hasPrivate,
+    );
   });
 
   it("the stand-ins render nothing", () => {
@@ -43,6 +48,14 @@ describe("@private client entries", () => {
         vault: { id: "v1", name: "Engineering", color: "navy" },
         onAdded: () => undefined,
         onBusy: () => undefined,
+      }),
+    ).toBeNull();
+    // A self-hosted person owns their only organization: nothing to leave.
+    expect(
+      orgLeaveFallback.LeaveOrgCard({
+        orgId: "o1",
+        orgName: "Acme",
+        isOwner: true,
       }),
     ).toBeNull();
   });

@@ -26,8 +26,7 @@ import { FieldInput } from "./field-input";
 import { ConnectionStringPaste } from "./connection-string-paste";
 import { ConnectionTestError } from "@/lib/api/connection-test-error";
 import { ConnectionTestResult } from "@/lib/connections/connection-test-result";
-
-const focusFeedback = (node: HTMLDivElement | null) => node?.focus();
+import { focusOnMount } from "@/lib/focus-on-mount";
 
 /** Defaults are submitted even when Advanced is never opened. */
 const initialValues = (fields: ConnectFormField[]): Record<string, string> =>
@@ -381,14 +380,14 @@ export const CredentialsFlow = ({
           (testError?.code === "SERVER_NO_TLS" ? (
             // A server setting to change, not a failure: the same amber
             // view, with the SSL guide, as the connection card shows.
-            <div tabIndex={-1} ref={focusFeedback}>
+            <div tabIndex={-1} ref={focusOnMount}>
               <ConnectionTestResult pending={false} error={testError} />
             </div>
           ) : (
             <div
               role="alert"
               tabIndex={-1}
-              ref={focusFeedback}
+              ref={focusOnMount}
               className="space-y-1 text-sm text-destructive dark:text-destructive-foreground break-words"
             >
               <p>{error}</p>

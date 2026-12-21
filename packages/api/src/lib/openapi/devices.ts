@@ -11,6 +11,7 @@ import {
 import {
   deviceReachOf,
   getOwnDevice,
+  KEY_LEFT_DEVICE,
   listOwnDevices,
   renameOwnDeviceInTx,
   signOutDevices,
@@ -24,15 +25,16 @@ import { MAX_IDENTITY_NAME_LENGTH } from "../../services/identity-service";
 import { resolveUserEmail } from "../../middleware/auth/resolve";
 import { pageArgs, pageQuerySchema, pageSchema, toPage } from "./cursor";
 import { errorJson, idParams } from "./errors";
-import { identityOf } from "./caller";
+import { deviceOf } from "./caller";
 import { v2Route } from "./route";
 
 /**
  * `/v2/me/devices`: the caller's own devices, the terminals `onecli login`
- * signed in. Only their person reads and signs them out: no route shows
- * another person's devices. A session that names no organization reaches
- * the devices of every organization its person is an active member of; a
- * key, or a session that names one, reaches that organization's.
+ * signed in and the machines whose agent sign-up they claimed. Only their
+ * person reads and signs them out: no route shows another person's
+ * devices. A session that names no organization reaches the devices of
+ * every organization its person is an active member of. A key, or a
+ * session that names one, reaches that organization's.
  *
  * `DELETE /v2/me/device` is the device signing itself out with its own key
  * (`onecli logout`).
@@ -51,7 +53,7 @@ export const deviceSchema = z
     organization: z.object({ id: z.string(), name: z.string() }),
     agentKind: z.string().nullable().openapi({
       description:
-        "Which agent ran onecli login (claude, codex, ...), as the CLI said. A label only. null when signed out, or unknown.",
+        "Which agent ran onecli login or onecli signup (claude, codex, ...), as the CLI said. A label only. null when signed out, or unknown.",
     }),
     status: z.enum(["signed_in", "signed_out", "paused"]).openapi({
       description:
@@ -111,7 +113,7 @@ export const listMyDevicesRoute = v2Route({
   authOptions: PERSON_AUTH,
   summary: "List your devices",
   description:
-    "Your devices, newest first: the terminals onecli login signed in, signed in or not. A signed-in session that names no organization lists them in every organization you are an active member of; a key, or a session that names one, in that organization.",
+    "Your devices, newest first: the terminals onecli login signed in and the machines whose agent sign-up you claimed, signed in or not. A signed-in session that names no organization lists them in every organization you are an active member of; a key, or a session that names one, in that organization.",
   request: { query: pageQuerySchema },
   responses: {
     200: {
@@ -185,6 +187,9 @@ export const signOutThisDeviceRoute = v2Route({
     "The device whose key makes this call signs itself out (onecli logout): its key stops at once, the agent sessions it started end, and it is removed. Works for a key that only starts agent sessions. A machine's auth key is refused.",
   responses: {
     204: { description: "Signed out." },
+    409: errorJson(
+      `Not signed out: a person claimed this device's sign-up during the call. ${KEY_LEFT_DEVICE}`,
+    ),
   },
 });
 
@@ -273,10 +278,7 @@ export const registerDeviceRoutes = (app: OpenAPIHono<ApiEnv>) => {
   });
 
   app.openapi(signOutThisDeviceRoute, async (c) => {
-    const device = identityOf(c);
-    if (device.kind !== "device") {
-      throw new Error("a device route was called by a machine");
-    }
+    const device = deviceOf(c);
     await signOutDevices(
       {
         userId: device.userId,

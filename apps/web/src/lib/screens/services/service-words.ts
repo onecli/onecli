@@ -10,6 +10,17 @@ export const KIND_WORDS: Record<Service["kind"], string> = {
   llm_key: "LLM key",
 };
 
+/**
+ * A service's name with whose it is, for a tooltip or a screen reader:
+ * "Gmail: ada@example.com". An account's name alone does not say which
+ * app it is, and one person's Gmail and Calendar share it. A name that is
+ * the provider's own is said once.
+ */
+export const withProvider = (provider: string, name: string): string =>
+  provider.toLowerCase() === name.trim().toLowerCase()
+    ? name
+    : `${provider}: ${name}`;
+
 const KIND_ORDER: Record<Service["kind"], number> = {
   app: 0,
   llm_key: 1,
@@ -157,6 +168,35 @@ export const summaryWords = (
     never > 0 ? `${never} never` : null,
   ].filter((part) => part !== null);
   return { tone: "mixed", text: parts.join(", ") };
+};
+
+/**
+ * What a session picker says of a service's permission: nothing when
+ * agents may use all of it, which is what a person ticking it expects, and
+ * a short word for anything else. No counts: which tool is at which level
+ * is the service panel's business, not the picker's.
+ */
+export const briefSummaryWords = (
+  summary: Service["permissionSummary"],
+): SummaryWords | null => {
+  const { tone } = summaryWords(summary);
+  switch (tone) {
+    case "allow":
+      return null;
+    case "ask":
+      return { tone, text: "Needs approval" };
+    case "mixed":
+      return {
+        tone,
+        text: summary.ask > 0 ? "Some need approval" : "Partly allowed",
+      };
+    case "never":
+      return { tone, text: "No tool allowed" };
+    case "off":
+      return OFF;
+    case "unset":
+      return { tone, text: "Not set" };
+  }
 };
 
 /** What deleting a service takes away, naming its vault. */

@@ -11,9 +11,10 @@ import {
 import { Button } from "@onecli/ui/components/button";
 import { Input } from "@onecli/ui/components/input";
 import { Label } from "@onecli/ui/components/label";
-import { Skeleton } from "@onecli/ui/components/skeleton";
 import { toast } from "sonner";
 import { useMe, useUpdateMe } from "@/hooks/use-me";
+import { ProfileFormSkeleton } from "./profile-form-skeleton";
+import { PROFILE_FORM_WORDS } from "./profile-form-words";
 
 /**
  * Your name and email, from `GET /v2/me`. Saving sends `PATCH /v2/me`. The
@@ -38,35 +39,15 @@ export const ProfileForm = () => {
     });
   };
 
-  if (me.isPending) {
-    return (
-      <Card>
-        <CardHeader>
-          <Skeleton className="h-5 w-28" />
-          <Skeleton className="h-4 w-40" />
-        </CardHeader>
-        <CardContent className="flex flex-col gap-4">
-          <div className="grid gap-2">
-            <Skeleton className="h-4 w-12" />
-            <Skeleton className="h-8 w-full" />
-          </div>
-          <div className="grid gap-2">
-            <Skeleton className="h-4 w-12" />
-            <Skeleton className="h-8 w-full" />
-          </div>
-          <Skeleton className="h-8 w-24" />
-        </CardContent>
-      </Card>
-    );
-  }
+  if (me.isPending) return <ProfileFormSkeleton />;
 
   const signsInWithEmail = me.data?.user.signsInWithEmail ?? false;
 
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Your details</CardTitle>
-        <CardDescription>Update your display name.</CardDescription>
+        <CardTitle>{PROFILE_FORM_WORDS.title}</CardTitle>
+        <CardDescription>{PROFILE_FORM_WORDS.description}</CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         <div className="grid gap-2">
@@ -93,7 +74,7 @@ export const ProfileForm = () => {
           disabled={name === storedName || update.isPending}
           className="w-fit"
         >
-          {update.isPending ? "Saving..." : "Save changes"}
+          {update.isPending ? "Saving..." : PROFILE_FORM_WORDS.save}
         </Button>
       </CardContent>
     </Card>

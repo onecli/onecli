@@ -8,7 +8,11 @@ import {
 } from "lucide-react";
 import { Badge } from "@onecli/ui/components/badge";
 import type { Service } from "@/lib/api/v2-services";
-import { summaryWords, type SummaryTone } from "./service-words";
+import {
+  briefSummaryWords,
+  summaryWords,
+  type SummaryTone,
+} from "./service-words";
 
 const MARKS = {
   allow: { variant: "allow", Icon: Check },
@@ -24,6 +28,9 @@ const MARKS = {
 
 export interface PermissionSummaryProps {
   summary: Service["permissionSummary"];
+  /** A picker's line (`briefSummaryWords`): nothing when agents may use
+   *  all of it, and no counts. */
+  brief?: boolean;
 }
 
 /**
@@ -31,8 +38,13 @@ export interface PermissionSummaryProps {
  * and the words. The mark's colour and icon repeat what the words say, so
  * neither is the only sign.
  */
-export const PermissionSummary = ({ summary }: PermissionSummaryProps) => {
-  const { tone, text } = summaryWords(summary);
+export const PermissionSummary = ({
+  summary,
+  brief = false,
+}: PermissionSummaryProps) => {
+  const words = brief ? briefSummaryWords(summary) : summaryWords(summary);
+  if (words === null) return null;
+  const { tone, text } = words;
   const { variant, Icon } = MARKS[tone];
   return (
     <Badge variant={variant} className="max-w-full font-normal">

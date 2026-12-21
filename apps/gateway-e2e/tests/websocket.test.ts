@@ -300,6 +300,64 @@ describe("websocket routing", () => {
   );
 });
 
+/**
+ * An upgrade that would carry a stored AWS credential. Nothing signs a
+ * handshake, and the credential's fields travel as the gateway's own headers,
+ * its secret key included, until the HTTP lane signs with them. So the
+ * upgrade is refused before anything is dialed.
+ *
+ * The host is under the AWS zone, so the credential is injected, and does not
+ * resolve: a gateway that dialed it answers 502 or 504, never this 403.
+ */
+describe("websocket AWS credentials", () => {
+  const AWS_WS_HOST = "e2e-ws.invalid.amazonaws.com";
+
+  const connections = {
+    aws: {
+      accessKeyId: "AKIAE2EWSCANARY00001",
+      secretAccessKey: "e2e-ws-aws-secret-canary",
+      region: "us-east-1",
+    },
+    "aws-role": {
+      roleArn: "arn:aws:iam::000000000000:role/e2e-ws-role",
+      externalId: "e2e-ws-external-id",
+      region: "us-east-1",
+    },
+  } as const;
+
+  for (const [provider, credentials] of Object.entries(connections)) {
+    scenario(
+      `refuses an upgrade that would carry an ${provider} credential`,
+      async (cx) => {
+        await cx.seed({
+          permitAll: true,
+          appConnections: [{ provider, credentials }],
+        });
+        const gw = await cx.startGateway();
+
+        const res = await websocketUpgrade(gw.origin, {
+          authority: `${AWS_WS_HOST}:443`,
+          path: `${WS_PATH}?token=abc`,
+          token: cx.ids.sessionToken,
+          caPath: gw.caPath,
+        });
+
+        expect(res.status).toBe(403);
+        expect(res.header("x-onecli-decision")).toBe("blocked");
+        expect(res.header("x-should-retry")).toBe("false");
+        expect(res.json()).toMatchObject({
+          error: "websocket_signing_unsupported",
+          host: AWS_WS_HOST,
+        });
+        // The host only: never a credential field, nor the path or query.
+        for (const value of [...Object.values(credentials), WS_PATH, "abc"]) {
+          expect(res.body).not.toContain(value);
+        }
+      },
+    );
+  }
+});
+
 describe("websocket upstream TLS", () => {
   scenario(
     "verifies the upstream unless the operator exempted it",
@@ -367,6 +425,7 @@ describe("websocket sessions", () => {
         authorization: "Bearer client-supplied",
         te: "trailers",
         "x-onecli-service-id": `${cx.ids.vault}-sec-0`,
+        "x-onecli-aws-secret-access-key": "agent-sent",
       },
     });
 
@@ -385,10 +444,12 @@ describe("websocket sessions", () => {
     expect(seen?.header("x-custom-header")).toBe("kept");
     // Forwarded on purpose — the client's own credential is its business.
     expect(seen?.header("authorization")).toBe("Bearer client-supplied");
-    // Hop-by-hop, and the gateway's internal routing header: neither belongs
-    // upstream.
+    // Hop-by-hop, and the gateway's internal headers: none belongs upstream.
+    // An AWS one the agent sent is dropped as on HTTP: only the gateway may
+    // set one.
     expect(seen?.header("te")).toBeUndefined();
     expect(seen?.header("x-onecli-service-id")).toBeUndefined();
+    expect(seen?.header("x-onecli-aws-secret-access-key")).toBeUndefined();
     // The gateway sets Host itself, so the client's copy must be dropped —
     // and only counting the raw list can tell that apart from Node collapsing
     // a duplicate.

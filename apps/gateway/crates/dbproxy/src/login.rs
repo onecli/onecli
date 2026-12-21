@@ -183,6 +183,7 @@ pub async fn authorize(
         session_id: resolved.session_id.clone(),
         session_name: resolved.session_name.clone(),
         session_token: session_token.to_string(),
+        unclaimed_until_ms: resolved.unclaimed_until_ms,
     };
     Ok(Login {
         proxy_ctx,

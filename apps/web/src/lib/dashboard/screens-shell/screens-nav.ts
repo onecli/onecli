@@ -4,6 +4,7 @@ import {
   IdCard,
   KeyRound,
   LayoutGrid,
+  LockKeyhole,
   type LucideIcon,
 } from "lucide-react";
 import {
@@ -17,7 +18,7 @@ import {
 } from "@/lib/navigation";
 
 /**
- * The sidebar's rows. The first four are the open vault's pages: a session
+ * The sidebar's rows. The first five are the open vault's pages: a session
  * sits under Agent sessions, a service under Services, a machine under
  * Access. Usage is the organization's, and the one organization row every
  * build draws. Activity is a tab of Usage.
@@ -25,6 +26,7 @@ import {
 export type ScreensNavId =
   | "overview"
   | "services"
+  | "secret-managers"
   | "access"
   | "sessions"
   | "usage";
@@ -45,6 +47,12 @@ const VAULT_ROWS: readonly {
   { id: "overview", title: "Overview", icon: LayoutGrid, page: "" },
   { id: "sessions", title: "Agent sessions", icon: Bot, page: "sessions" },
   { id: "services", title: "Services", icon: KeyRound, page: "services" },
+  {
+    id: "secret-managers",
+    title: "Secret managers",
+    icon: LockKeyhole,
+    page: "secret-managers",
+  },
   { id: "access", title: "Access", icon: IdCard, page: "access" },
 ];
 

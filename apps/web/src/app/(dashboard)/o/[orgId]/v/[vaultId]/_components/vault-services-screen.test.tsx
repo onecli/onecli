@@ -7,11 +7,15 @@ import type { V2Page } from "@/lib/api/v2-client";
 import type { App } from "@/lib/api/v2-apps";
 import type {
   Service,
+  ServiceDetails,
+  ServiceListFilter,
   ServicePermissions,
   PermissionsWrite,
 } from "@/lib/api/v2-services";
 import { aService } from "@/lib/screens/services/service-fixtures";
 import type { Vault } from "@/lib/api/v2-vaults";
+import type { LlmKeyOrder } from "@/lib/api/v2-llm-key-order";
+import { tabsLineOf } from "@/test/tabs-line";
 
 // The address the screen reads and moves. The router (a real navigation)
 // and the shallow pair (a move in place) are apart: see the stand-in.
@@ -44,8 +48,12 @@ vi.mock("@/lib/api/v2-vaults", () => vaultsApi);
 vi.mock("@/lib/preload-image", () => ({ preloadImage: async () => {} }));
 
 const servicesApi = vi.hoisted(() => ({
+  get: vi.fn<(id: string) => Promise<ServiceDetails>>(),
   list: vi.fn<
-    (vaultId: string, cursor?: string | null) => Promise<V2Page<Service>>
+    (
+      vaultId: string,
+      options?: ServiceListFilter & { cursor?: string | null },
+    ) => Promise<V2Page<Service>>
   >(),
   listDeleted:
     vi.fn<
@@ -53,6 +61,8 @@ const servicesApi = vi.hoisted(() => ({
     >(),
   restore: vi.fn<(id: string) => Promise<Service>>(),
   destroy: vi.fn<(id: string) => Promise<void>>(),
+  remove: vi.fn<(id: string) => Promise<void>>(),
+  renameService: vi.fn<(id: string, name: string) => Promise<Service>>(),
   permissions: vi.fn<(id: string) => Promise<ServicePermissions>>(),
   putPermissions:
     vi.fn<
@@ -85,10 +95,31 @@ vi.mock("@/lib/api/v2-activity", async (original) => ({
   ...(await original<typeof import("@/lib/api/v2-activity")>()),
   list: activityApi.list,
 }));
+// What an agent asked for on the vault: its own test file covers the card.
+// Here the vault has none.
+vi.mock("@/lib/api/v2-requested-services", () => ({
+  list: vi.fn(async () => []),
+}));
+
 vi.mock("@/lib/api/v2-usage", () => ({
   vaultNames: vi.fn(async () => []),
-  sessionNames: vi.fn(async () => []),
 }));
+
+// The LLM keys tab's Claude key order: its own test file covers the line.
+// Here a vault with none, unless a test answers otherwise.
+const orderApi = vi.hoisted(() => ({
+  getLlmKeyOrder: vi.fn<(vaultId: string) => Promise<LlmKeyOrder[]>>(
+    async () => [],
+  ),
+}));
+vi.mock("@/lib/api/v2-llm-key-order", () => orderApi);
+
+// Which LLM keys rest: none, unless a test answers otherwise.
+const restsApi = vi.hoisted(() => ({
+  getLlmKeyRests: vi.fn(async (): Promise<unknown[]> => []),
+  wakeLlmKey: vi.fn(),
+}));
+vi.mock("@/lib/api/v2-llm-key-rests", () => restsApi);
 
 // The services an admin shared with the vault: their own test file covers
 // the section. Here, only where it sits and which vault it is told.
@@ -103,6 +134,7 @@ vi.mock("@private/vault-shared-services", () => ({
 const { VaultServicesScreen } = await import("./vault-services-screen");
 const { V2ApiError } = await import("@/lib/api/v2-client");
 const { aVault } = await import("@/lib/screens/vaults/vault-fixtures");
+const { QUERY_STALE_MS } = await import("@/providers/query-provider");
 
 const VAULT: Vault = aVault({
   sessionCount: 2,
@@ -129,7 +161,14 @@ const refusal = (status: number) =>
 const show = (search = "") => {
   nav.start(search);
   const client = new QueryClient({
-    defaultOptions: { queries: { retry: false, retryDelay: 0 } },
+    defaultOptions: {
+      queries: {
+        retry: false,
+        retryDelay: 0,
+        // As the app's client: a page under its screen reads fresh.
+        staleTime: QUERY_STALE_MS,
+      },
+    },
   });
   return render(
     <QueryClientProvider client={client}>
@@ -147,13 +186,20 @@ const rowFor = (name: string) => {
 afterEach(() => {
   vi.useRealTimers();
   for (const fn of Object.values(vaultsApi)) fn.mockReset();
+  servicesApi.get.mockReset();
   servicesApi.list.mockReset();
   servicesApi.listDeleted.mockReset();
   servicesApi.restore.mockReset();
   servicesApi.destroy.mockReset();
+  servicesApi.remove.mockReset();
+  servicesApi.renameService.mockReset();
   servicesApi.permissions.mockReset();
   servicesApi.putPermissions.mockReset();
   appsApi.list.mockReset();
+  orderApi.getLlmKeyOrder.mockReset();
+  orderApi.getLlmKeyOrder.mockResolvedValue([]);
+  restsApi.getLlmKeyRests.mockClear();
+  restsApi.getLlmKeyRests.mockResolvedValue([]);
   nav.reset();
 });
 
@@ -222,21 +268,30 @@ describe("a vault: reading", () => {
     show();
     expect(
       await screen.findByRole("link", { name: "Stripe test key" }),
-    ).toHaveAttribute("href", "/o/o1/v/v1/services/svc1");
-    expect(servicesApi.list).toHaveBeenCalledWith("v1", null, null);
-    // Three columns: no "Last used" in the list.
+    ).toHaveAttribute("href", "/o/o1/v/v1/services?open=svc1");
+    expect(servicesApi.list).toHaveBeenCalledWith("v1", {
+      kind: null,
+      source: null,
+      cursor: null,
+    });
+    // No "Last used" in the list. The last column is each row's menu.
     expect(
       screen.getAllByRole("columnheader").map((h) => h.textContent),
-    ).toEqual(["Service", "Works on", "Permissions"]);
+    ).toEqual(["Service", "Works on", "Permissions", "Actions"]);
 
     const key = rowFor("Stripe test key");
     expect(key.getByText("API key")).toBeInTheDocument();
     expect(key.getByText("api.stripe.com")).toBeInTheDocument();
-    expect(
-      key.getByRole("button", {
-        name: "Manage permissions of Stripe test key",
-      }),
-    ).toHaveTextContent("Manage");
+    // Manage opens the service's panel on Permissions: a link, so a new
+    // tab opens the same.
+    const manage = key.getByRole("link", {
+      name: "Manage permissions of Stripe test key",
+    });
+    expect(manage).toHaveTextContent("Manage");
+    expect(manage).toHaveAttribute(
+      "href",
+      "/o/o1/v/v1/services?open=svc1&panel=permissions",
+    );
 
     const app = rowFor("GitHub");
     // The app's name and mark come from the catalogue, read once an app
@@ -261,6 +316,127 @@ describe("a vault: reading", () => {
     expect(llm.queryByText("Never")).toBeNull();
   });
 
+  describe("a row's menu", () => {
+    /** Opens the menu at the end of a service's row. */
+    const openMenu = async (name: string) => {
+      const button = rowFor(name).getByRole("button", {
+        name: `More actions for ${name}`,
+      });
+      await userEvent.click(button);
+      return { button, menu: within(await screen.findByRole("menu")) };
+    };
+    const keyAndApp = () => {
+      vaultsApi.get.mockResolvedValue(VAULT);
+      appsApi.list.mockResolvedValue({ data: [], nextCursor: null });
+      servicesApi.list.mockResolvedValue(
+        page([
+          service(1, { name: "Stripe test key" }),
+          service(2, { name: "GitHub", kind: "app", app: "github" }),
+        ]),
+      );
+    };
+
+    it("is the service's own, after Manage: Edit, Rename and Delete, and Reconnect for an app", async () => {
+      keyAndApp();
+      show();
+      await screen.findByRole("link", { name: "Stripe test key" });
+      // The menu ends the row, after Manage.
+      const row = rowFor("Stripe test key");
+      const manage = row.getByRole("link", {
+        name: "Manage permissions of Stripe test key",
+      });
+      const more = row.getByRole("button", {
+        name: "More actions for Stripe test key",
+      });
+      expect(row.getAllByRole("button")).toEqual([more]);
+      expect(
+        manage.compareDocumentPosition(more) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+
+      const key = await openMenu("Stripe test key");
+      expect(
+        key.menu.getAllByRole("menuitem").map((item) => item.textContent),
+      ).toEqual(["Edit", "Rename", "Delete"]);
+      // Edit is a link that opens the service's panel over this list.
+      expect(key.menu.getByRole("menuitem", { name: "Edit" })).toHaveAttribute(
+        "href",
+        "/o/o1/v/v1/services?open=svc1",
+      );
+      await userEvent.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+
+      const app = await openMenu("GitHub");
+      expect(
+        app.menu.getAllByRole("menuitem").map((item) => item.textContent),
+      ).toEqual(["Edit", "Rename", "Reconnect", "Delete"]);
+    });
+
+    it("renames from the row, and gives the keyboard back to the row's button", async () => {
+      keyAndApp();
+      servicesApi.renameService.mockResolvedValue(
+        service(1, { name: "Stripe live key" }),
+      );
+      show();
+      await screen.findByRole("link", { name: "Stripe test key" });
+      const { button, menu } = await openMenu("Stripe test key");
+      await userEvent.click(menu.getByRole("menuitem", { name: "Rename" }));
+      const dialog = within(
+        await screen.findByRole("dialog", { name: "Rename service" }),
+      );
+      const field = dialog.getByRole("textbox");
+      expect(field).toHaveValue("Stripe test key");
+      await userEvent.clear(field);
+      await userEvent.type(field, "Stripe live key");
+      await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+      await waitFor(() =>
+        expect(servicesApi.renameService.mock.calls[0]).toEqual([
+          "svc1",
+          "Stripe live key",
+        ]),
+      );
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("dialog", { name: "Rename service" }),
+        ).toBeNull(),
+      );
+      await waitFor(() => expect(button).toHaveFocus());
+    });
+
+    it("deletes from the row, warning with the vault's name, and stays on the list", async () => {
+      keyAndApp();
+      servicesApi.remove.mockResolvedValue(undefined);
+      show();
+      await screen.findByRole("link", { name: "Stripe test key" });
+      const { menu } = await openMenu("Stripe test key");
+      await userEvent.click(menu.getByRole("menuitem", { name: "Delete" }));
+      const dialog = within(await screen.findByRole("alertdialog"));
+      // The vault has two live sessions: the warning is the page's own.
+      expect(
+        dialog.getByText(
+          new RegExp(`Agent sessions on ${VAULT.name} that have it lose it`),
+        ),
+      ).toBeInTheDocument();
+      // The list is asked for again, without the service.
+      servicesApi.list.mockResolvedValue(
+        page([service(2, { name: "GitHub", kind: "app", app: "github" })]),
+      );
+      await userEvent.click(
+        dialog.getByRole("button", { name: "Delete service" }),
+      );
+      await waitFor(() =>
+        expect(servicesApi.remove.mock.calls[0]?.[0]).toBe("svc1"),
+      );
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("link", { name: "Stripe test key" }),
+        ).toBeNull(),
+      );
+      expect(screen.getByRole("link", { name: "GitHub" })).toBeInTheDocument();
+      expect(nav.router.replace).not.toHaveBeenCalled();
+      expect(nav.router.push).not.toHaveBeenCalled();
+    });
+  });
+
   it("orders the rows by kind, apps then LLM keys then API keys, then by app and name", async () => {
     vaultsApi.get.mockResolvedValue(VAULT);
     appsApi.list.mockResolvedValue({ data: [], nextCursor: null });
@@ -280,7 +456,8 @@ describe("a vault: reading", () => {
     const names = screen
       .getAllByRole("row")
       .slice(1)
-      .map((row) => within(row).getByRole("link").textContent);
+      // A row's first link is its name. Manage is its other one.
+      .map((row) => within(row).getAllByRole("link")[0]?.textContent);
     // Apps by app, LLM keys by provider then name, API keys by name.
     expect(names).toEqual([
       "GitHub",
@@ -339,124 +516,237 @@ describe("a vault: reading", () => {
     );
   });
 
-  describe("Manage", () => {
-    it("opens a sheet with an app's tools in groups, and Save only once something changed", async () => {
+  it("on the LLM keys tab, keeps the rows' skeleton until the Claude key order is in, so the order never pushes the table down", async () => {
+    vaultsApi.get.mockResolvedValue(VAULT);
+    servicesApi.list.mockResolvedValue(
+      page([
+        service(1, { name: "Work plan", kind: "llm_key", app: "anthropic" }),
+        service(2, { name: "Paid key", kind: "llm_key", app: "anthropic" }),
+      ]),
+    );
+    let answer: (order: LlmKeyOrder[]) => void = () => {};
+    orderApi.getLlmKeyOrder.mockReturnValue(
+      new Promise<LlmKeyOrder[]>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    show("?kind=llm_key");
+    await waitFor(() => expect(servicesApi.list).toHaveBeenCalled());
+    await waitFor(() => expect(orderApi.getLlmKeyOrder).toHaveBeenCalled());
+    expect(screen.getByText("Loading services")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Work plan" })).toBeNull();
+    answer([
+      {
+        provider: "anthropic",
+        custom: false,
+        services: [
+          {
+            id: "svc1",
+            name: "Work plan",
+            plan: "subscription",
+            shared: false,
+            enabled: true,
+          },
+          {
+            id: "svc2",
+            name: "Paid key",
+            plan: "api_key",
+            shared: false,
+            enabled: true,
+          },
+        ],
+      },
+    ]);
+    await screen.findByRole("link", { name: "Work plan" });
+    expect(screen.getByText("Claude key order")).toBeInTheDocument();
+  });
+
+  it("on the LLM keys tab, a key order that cannot be read holds nothing back", async () => {
+    vaultsApi.get.mockResolvedValue(VAULT);
+    servicesApi.list.mockResolvedValue(
+      page([
+        service(1, { name: "Work plan", kind: "llm_key", app: "anthropic" }),
+      ]),
+    );
+    orderApi.getLlmKeyOrder.mockRejectedValue(refusal(500));
+    show("?kind=llm_key");
+    await screen.findByRole("link", { name: "Work plan" });
+    expect(screen.queryByText("Claude key order")).toBeNull();
+  });
+
+  describe("a service's panel, over the list", () => {
+    const GITHUB = service(2, { name: "GitHub", kind: "app", app: "github" });
+    const listed = () => {
       vaultsApi.get.mockResolvedValue(VAULT);
       appsApi.list.mockResolvedValue({ data: [], nextCursor: null });
-      servicesApi.list.mockResolvedValue(
-        page([service(2, { name: "GitHub", kind: "app", app: "github" })]),
-      );
+      servicesApi.list.mockResolvedValue(page([GITHUB]));
+      servicesApi.get.mockResolvedValue(GITHUB);
       servicesApi.permissions.mockResolvedValue({
         service: "ask",
-        tools: [
-          {
-            tool: "list_repos",
-            name: "List repositories",
-            description: "Repositories the token can see.",
-            class: "read",
-            level: "allow",
-          },
-          { tool: "create_issue", class: "write", level: "ask" },
-        ],
+        tools: [{ tool: "create_issue", class: "write", level: "ask" }],
       });
-      servicesApi.putPermissions.mockImplementation(async (_id, write) => ({
-        service: write.service,
-        tools: [
-          { tool: "list_repos", class: "read", level: "allow" },
-          { tool: "create_issue", class: "write", level: "allow" },
-        ],
-      }));
+    };
+
+    it("Manage opens it on Permissions, in place, and the list stays under it", async () => {
+      listed();
       show();
       await userEvent.click(
-        await screen.findByRole("button", {
+        await screen.findByRole("link", {
           name: "Manage permissions of GitHub",
         }),
       );
-      const sheet = within(await screen.findByRole("dialog"));
+      // A move in place, and a new entry: Back closes the panel.
+      expect(nav.shallow.push.mock.calls).toEqual([
+        ["/o/o1/v/v1/services?open=svc2&panel=permissions"],
+      ]);
+      expect(nav.router.push).not.toHaveBeenCalled();
+      const panel = within(
+        await screen.findByRole("dialog", { name: "GitHub" }),
+      );
+      expect(panel.getByRole("tab", { name: "Permissions" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
       expect(
-        sheet.getByRole("heading", { name: "Manage permissions · GitHub" }),
-      ).toBeInTheDocument();
-      expect(
-        sheet.getByText(
+        await panel.findByText(
           "Applies to every agent session on Engineering, from its next request after you save.",
         ),
       ).toBeInTheDocument();
+      expect(await panel.findByText("create_issue")).toBeInTheDocument();
+      expect(servicesApi.get).toHaveBeenCalledWith("svc2");
       expect(servicesApi.permissions).toHaveBeenCalledWith("svc2");
-      expect(
-        await sheet.findByRole("button", {
-          name: "Read-only: Always allow. Set all",
-        }),
-      ).toBeInTheDocument();
-      expect(
-        sheet.getByRole("button", {
-          name: "Write / delete: Needs approval. Set all",
-        }),
-      ).toBeInTheDocument();
-      expect(sheet.getByText("create_issue")).toBeInTheDocument();
-      // A tool the API names shows its name and what it does; one it does
-      // not shows its id. No search and no on/off switch above the list.
-      expect(sheet.getByText("List repositories")).toBeInTheDocument();
-      expect(
-        sheet.getByText("Repositories the token can see."),
-      ).toBeInTheDocument();
-      expect(sheet.queryByText("list_repos")).toBeNull();
-      expect(sheet.queryByRole("searchbox")).toBeNull();
-      expect(sheet.queryByRole("switch")).toBeNull();
-      expect(
-        within(sheet.getByRole("region", { name: "Read-only" })).getByLabelText(
-          "1 tool",
-        ),
-      ).toHaveTextContent("1");
-      const save = sheet.getByRole("button", { name: "Save" });
-      expect(save).toBeDisabled();
-
-      const row = within(sheet.getByRole("group", { name: "create_issue" }));
-      await userEvent.click(row.getByRole("radio", { name: "Always allow" }));
-      expect(save).toBeEnabled();
-      await userEvent.click(save);
-      await waitFor(() =>
-        expect(servicesApi.putPermissions).toHaveBeenCalledWith("svc2", {
-          service: "ask",
-          tools: [
-            { tool: "list_repos", level: "allow" },
-            { tool: "create_issue", level: "allow" },
-          ],
-        }),
-      );
-      await waitFor(() => expect(save).toBeDisabled());
+      // The list was not read again for it.
+      expect(servicesApi.list).toHaveBeenCalledTimes(1);
     });
 
-    it("shows a key's one level, and Cancel with nothing changed closes the sheet", async () => {
-      vaultsApi.get.mockResolvedValue(VAULT);
-      servicesApi.list.mockResolvedValue(
-        page([
-          service(3, { name: "Claude", kind: "llm_key", app: "anthropic" }),
+    it("the name opens it on Details, and closing it leaves the list as it was", async () => {
+      listed();
+      show();
+      await userEvent.click(
+        await screen.findByRole("link", { name: "GitHub" }),
+      );
+      expect(nav.shallow.push.mock.calls).toEqual([
+        ["/o/o1/v/v1/services?open=svc2"],
+      ]);
+      const panel = within(
+        await screen.findByRole("dialog", { name: "GitHub" }),
+      );
+      expect(panel.getByRole("tab", { name: "Details" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      expect(servicesApi.permissions).not.toHaveBeenCalled();
+      await userEvent.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(nav.shallow.push.mock.calls.at(-1)).toEqual([
+        "/o/o1/v/v1/services",
+      ]);
+      expect(servicesApi.list).toHaveBeenCalledTimes(1);
+    });
+
+    it("a link that names a service opens the list with its panel up", async () => {
+      listed();
+      show("?open=svc2");
+      expect(
+        await screen.findByRole("dialog", { name: "GitHub" }),
+      ).toBeInTheDocument();
+      expect(nav.shallow.push).not.toHaveBeenCalled();
+    });
+
+    it("its links keep the list's place: the kind and the page under the panel", async () => {
+      listed();
+      show("?kind=app&cursor=c2");
+      expect(
+        await screen.findByRole("link", { name: "GitHub" }),
+      ).toHaveAttribute(
+        "href",
+        "/o/o1/v/v1/services?kind=app&cursor=c2&open=svc2",
+      );
+      expect(
+        screen.getByRole("link", { name: "Manage permissions of GitHub" }),
+      ).toHaveAttribute(
+        "href",
+        "/o/o1/v/v1/services?kind=app&cursor=c2&open=svc2&panel=permissions",
+      );
+      // Closing puts back the same list.
+      await userEvent.click(screen.getByRole("link", { name: "GitHub" }));
+      await screen.findByRole("dialog", { name: "GitHub" });
+      await userEvent.keyboard("{Escape}");
+      await waitFor(() =>
+        expect(nav.shallow.push.mock.calls.at(-1)).toEqual([
+          "/o/o1/v/v1/services?kind=app&cursor=c2",
         ]),
       );
-      servicesApi.permissions.mockResolvedValue({
-        service: "allow",
-        tools: [],
-      });
+    });
+
+    it("no panel is drawn, and no service read, when the address names none", async () => {
+      listed();
       show();
-      const button = await screen.findByRole("button", {
-        name: "Manage permissions of Claude",
+      await screen.findByRole("link", { name: "GitHub" });
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(servicesApi.get).not.toHaveBeenCalled();
+    });
+
+    // The openers are links, not the sheet's own trigger: the panel keeps
+    // what the keyboard was on as it opens, and gives it back on close.
+    it.each([
+      ["the name", () => screen.getByRole("link", { name: "GitHub" })],
+      [
+        "Manage",
+        () =>
+          screen.getByRole("link", { name: "Manage permissions of GitHub" }),
+      ],
+    ])(
+      "closed, gives the keyboard back to %s that opened it",
+      async (_, opener) => {
+        listed();
+        show();
+        await screen.findByRole("link", { name: "GitHub" });
+        const link = opener();
+        link.focus();
+        await userEvent.keyboard("{Enter}");
+        await screen.findByRole("dialog", { name: "GitHub" });
+        expect(link).not.toHaveFocus();
+        await userEvent.keyboard("{Escape}");
+        await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+        expect(link).toHaveFocus();
+      },
+    );
+
+    it("closed after the row menu's Edit, gives the keyboard back to the menu's button", async () => {
+      listed();
+      show();
+      await screen.findByRole("link", { name: "GitHub" });
+      const more = rowFor("GitHub").getByRole("button", {
+        name: "More actions for GitHub",
       });
-      await userEvent.click(button);
-      const sheet = within(await screen.findByRole("dialog"));
+      more.focus();
+      await userEvent.keyboard("{Enter}");
+      const menu = within(await screen.findByRole("menu"));
+      menu.getByRole("menuitem", { name: "Edit" }).focus();
+      await userEvent.keyboard("{Enter}");
+      await screen.findByRole("dialog", { name: "GitHub" });
+      await userEvent.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(more).toHaveFocus();
+    });
+
+    // The panel is not under the vault's gate: an old link to a key that
+    // has moved since, from a vault the person can no longer read, still
+    // follows the key.
+    it("follows a moved key to its own vault, even when the address's vault is gone", async () => {
+      vaultsApi.get.mockRejectedValue(refusal(404));
+      servicesApi.get.mockResolvedValue({ ...GITHUB, vaultId: "v2" });
+      show("?open=svc2");
+      // Under the panel, the vault's own page says Not found.
       expect(
-        await sheet.findByText("Every request that uses this key."),
+        await screen.findByRole("heading", { name: "Not found", hidden: true }),
       ).toBeInTheDocument();
-      expect(
-        sheet.getByRole("group", {
-          name: "What agents may do with Claude",
-        }),
-      ).toBeInTheDocument();
-      expect(sheet.getByRole("button", { name: "Save" })).toBeDisabled();
-      await userEvent.click(sheet.getByRole("button", { name: "Cancel" }));
       await waitFor(() =>
-        expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+        expect(nav.router.replace.mock.calls).toEqual([
+          ["/o/o1/v/v2/services?open=svc2"],
+        ]),
       );
-      await waitFor(() => expect(button).toHaveFocus());
     });
   });
 
@@ -477,6 +767,35 @@ describe("a vault: reading", () => {
     expect(rowFor("Linear").getByText("Disconnected")).toBeInTheDocument();
     expect(rowFor("Notion").queryByText("Sign in again")).toBeNull();
     expect(rowFor("Notion").queryByText("Disconnected")).toBeNull();
+  });
+
+  it("reads no rests while no row is an LLM key", async () => {
+    vaultsApi.get.mockResolvedValue(VAULT);
+    servicesApi.list.mockResolvedValue(page([service(1, { name: "Plain" })]));
+    show();
+    await screen.findByRole("link", { name: "Plain" });
+    expect(restsApi.getLlmKeyRests).not.toHaveBeenCalled();
+  });
+
+  it("marks a resting LLM key Resting until", async () => {
+    vaultsApi.get.mockResolvedValue(VAULT);
+    const until = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    servicesApi.list.mockResolvedValue(
+      page([
+        service(1, { name: "Work plan", kind: "llm_key", app: "anthropic" }),
+        service(2, { name: "Paid key", kind: "llm_key", app: "anthropic" }),
+      ]),
+    );
+    restsApi.getLlmKeyRests.mockResolvedValue([
+      { serviceId: "svc1", provider: "anthropic", until, reason: null },
+    ]);
+    show();
+    await screen.findByRole("link", { name: "Work plan" });
+    expect(
+      await rowFor("Work plan").findByText(/^Resting until /),
+    ).toBeInTheDocument();
+    expect(restsApi.getLlmKeyRests).toHaveBeenCalledWith("v1");
+    expect(rowFor("Paid key").queryByText(/^Resting until /)).toBeNull();
   });
 
   it("flags a service not used in 90 days, and never a new one", async () => {
@@ -530,16 +849,25 @@ describe("a vault: reading", () => {
         expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
       );
 
-    it("opens from the header, and gives the keyboard back to its button", async () => {
+    it("opens from the kinds' line, and gives the keyboard back to its button", async () => {
       vaultsApi.get.mockResolvedValue(VAULT);
       servicesApi.list.mockResolvedValue(page([service(1)]));
       appsApi.list.mockResolvedValue({ data: [], nextCursor: null });
       show();
       const button = await screen.findByRole("button", { name: "Add service" });
-      // Only the header offers it while the vault has services.
+      // Only the kinds' line offers it while the vault has services: the
+      // button is at the end of that line, after the kinds.
       expect(
         screen.getAllByRole("button", { name: "Add service" }),
       ).toHaveLength(1);
+      const kinds = screen.getByRole("navigation", {
+        name: "Kinds of service",
+      });
+      expect(tabsLineOf(kinds)).toContainElement(button);
+      expect(
+        kinds.compareDocumentPosition(button) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
       await userEvent.click(button);
       await opened();
       await userEvent.keyboard("{Escape}");
@@ -555,6 +883,11 @@ describe("a vault: reading", () => {
       await screen.findByText("No services yet");
       const buttons = screen.getAllByRole("button", { name: "Add service" });
       expect(buttons).toHaveLength(2);
+      // No kinds to narrow to, and the page's menu is still there.
+      expect(
+        screen.queryByRole("navigation", { name: "Kinds of service" }),
+      ).toBeNull();
+      expect(screen.getByRole("button", { name: /^More/ })).toBeVisible();
       const inEmpty = buttons[1];
       if (!inEmpty) throw new Error("no Add service in the empty vault");
       await userEvent.click(inEmpty);
@@ -581,7 +914,7 @@ describe("a vault: reading", () => {
   // One picture for "does not exist" and "not yours", and for neither does
   // the screen go on to ask for the vault's services.
   it.each([404, 403])(
-    "shows Not found for a %i, and never asks for its services",
+    "shows Not found for a %i, and draws none of its services",
     async (status) => {
       vaultsApi.get.mockRejectedValue(refusal(status));
       show();
@@ -591,7 +924,7 @@ describe("a vault: reading", () => {
       expect(screen.queryByText("Vault not found.")).toBeNull();
       expect(screen.queryByText(/req-7/)).toBeNull();
       expect(vaultsApi.get).toHaveBeenCalledTimes(1);
-      expect(servicesApi.list).not.toHaveBeenCalled();
+      expect(screen.queryByRole("table")).toBeNull();
     },
   );
 
@@ -664,8 +997,8 @@ describe("a vault: pages of services", () => {
   // full 50 the case drew a hundred rows, 3 s of it on a busy machine.
   it("walks to the next page and back, with the cursor in the URL", async () => {
     vaultsApi.get.mockResolvedValue(VAULT);
-    servicesApi.list.mockImplementation(async (_vault, cursor) =>
-      cursor === "c2"
+    servicesApi.list.mockImplementation(async (_vault, options) =>
+      options?.cursor === "c2"
         ? page([service(51), service(52)])
         : page([service(1), service(2), service(3)], "c2"),
     );
@@ -691,7 +1024,11 @@ describe("a vault: pages of services", () => {
     expect(
       await screen.findByRole("link", { name: "Service 51" }),
     ).toBeInTheDocument();
-    expect(servicesApi.list).toHaveBeenLastCalledWith("v1", "c2", null);
+    expect(servicesApi.list).toHaveBeenLastCalledWith("v1", {
+      kind: null,
+      source: null,
+      cursor: "c2",
+    });
     expect(screen.getByText("Showing 51 to 52")).toBeInTheDocument();
 
     const back = within(
@@ -734,7 +1071,11 @@ describe("a vault: pages of services", () => {
       servicesApi.list.mockResolvedValue(page([service(1)], "c2"));
       show("?kind=api_key");
       await screen.findByRole("link", { name: "Service 1" });
-      expect(servicesApi.list).toHaveBeenCalledWith("v1", null, "api_key");
+      expect(servicesApi.list).toHaveBeenCalledWith("v1", {
+        kind: "api_key",
+        source: null,
+        cursor: null,
+      });
       expect(tabs().getByRole("link", { name: "API keys" })).toHaveAttribute(
         "aria-current",
         "page",
@@ -757,7 +1098,7 @@ describe("a vault: pages of services", () => {
     });
 
     it.each([
-      ["app", "Connect an app", "Connected app"],
+      ["app", "Connect an app", "All services"],
       ["api_key", "Add an API key", "API key"],
       ["llm_key", "Add an LLM key", "LLM key"],
     ])(
@@ -790,7 +1131,7 @@ describe("a vault: pages of services", () => {
       await screen.findByRole("link", { name: "Service 1" });
       expect(
         screen.getAllByRole("columnheader").map((h) => h.textContent),
-      ).toEqual(["Service", column, "Permissions"]);
+      ).toEqual(["Service", column, "Permissions", "Actions"]);
     });
 
     it("a tab moves the address in place, and the rows of another kind never read as an empty tab", async () => {
@@ -823,7 +1164,11 @@ describe("a vault: pages of services", () => {
       servicesApi.list.mockResolvedValue(page([service(1)]));
       show("?kind=oauth");
       await screen.findByRole("link", { name: "Service 1" });
-      expect(servicesApi.list).toHaveBeenCalledWith("v1", null, null);
+      expect(servicesApi.list).toHaveBeenCalledWith("v1", {
+        kind: null,
+        source: null,
+        cursor: null,
+      });
     });
   });
 
@@ -832,7 +1177,11 @@ describe("a vault: pages of services", () => {
     servicesApi.list.mockResolvedValue(page([service(51)]));
     show("?cursor=c2");
     await screen.findByRole("link", { name: "Service 51" });
-    expect(servicesApi.list).toHaveBeenCalledWith("v1", "c2", null);
+    expect(servicesApi.list).toHaveBeenCalledWith("v1", {
+      kind: null,
+      source: null,
+      cursor: "c2",
+    });
     expect(
       screen.getByText("Showing a later page of services"),
     ).toBeInTheDocument();
@@ -854,8 +1203,9 @@ describe("a vault: pages of services", () => {
       screen.getByRole("link", { name: "Go to the first page" }),
     ).toHaveAttribute("href", "/o/o1/v/v1/services");
     expect(screen.queryByText(/Could not load/)).toBeNull();
-    // A refusal is not asked for twice.
-    expect(servicesApi.list).toHaveBeenCalledTimes(1);
+    // Never retried: asked once beside the vault, and once more when the
+    // list mounts on the refusal (an errored read asks again on mount).
+    expect(servicesApi.list).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -1152,7 +1502,7 @@ describe("a vault's services: a link that asks to add", () => {
     const second = within(
       await screen.findByRole("dialog", { name: "Add to a vault" }),
     );
-    expect(second.getByRole("tab", { name: "Connected app" })).toHaveAttribute(
+    expect(second.getByRole("tab", { name: "All services" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
@@ -1172,6 +1522,22 @@ describe("a vault's services: a link that asks to add", () => {
       await dialog.findByRole("button", { name: "Linear", pressed: false }),
     ).toBeInTheDocument();
     await waitFor(() => expect(nav.state.search).toBe("?kind=app"));
+  });
+
+  // An agent's "add a key" link: the list's kind picks the dialog's tab.
+  it("?kind=llm_key&new=1 opens Add service on the LLM key tab", async () => {
+    vaultsApi.get.mockResolvedValue(VAULT);
+    servicesApi.list.mockResolvedValue(page([]));
+    appsApi.list.mockResolvedValue({ data: [LINEAR], nextCursor: null });
+    show("?kind=llm_key&new=1");
+    const dialog = within(
+      await screen.findByRole("dialog", { name: "Add to a vault" }),
+    );
+    expect(dialog.getByRole("tab", { name: "LLM key" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await waitFor(() => expect(nav.state.search).toBe("?kind=llm_key"));
   });
 });
 
@@ -1203,5 +1569,46 @@ describe("a vault's services: a GitHub organization that refused", () => {
     expect(
       screen.queryByRole("dialog", { name: /has not let OneCLI in/ }),
     ).toBeNull();
+  });
+});
+
+describe("a vault's Services: first reads", () => {
+  it("asks for the list's page beside the vault, once, before the vault answers", async () => {
+    servicesApi.list.mockResolvedValue(page([service(1)]));
+    let answer: (vault: Vault) => void = () => {};
+    vaultsApi.get.mockReturnValue(
+      new Promise<Vault>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    show("?kind=api_key&cursor=c2");
+    await waitFor(() => expect(servicesApi.list).toHaveBeenCalledTimes(1));
+    answer(VAULT);
+    await screen.findByRole("heading", { level: 1, name: "Services" });
+    expect(servicesApi.list).toHaveBeenCalledTimes(1);
+  });
+
+  it("is still Not found for a refused vault, and tries its early read once", async () => {
+    vaultsApi.get.mockRejectedValue(refusal(404));
+    servicesApi.list.mockRejectedValue(refusal(404));
+    show("?kind=api_key&cursor=c2");
+    expect(
+      await screen.findByRole("heading", { name: "Not found" }),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(servicesApi.list).toHaveBeenCalledTimes(1));
+    // A refusal is not asked again.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(servicesApi.list).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks for the list's page at the address's place", async () => {
+    vaultsApi.get.mockReturnValue(new Promise<Vault>(() => {}));
+    servicesApi.list.mockResolvedValue(page([service(1)]));
+    show("?kind=api_key&source=onepassword&cursor=c2");
+    await waitFor(() =>
+      expect(servicesApi.list.mock.calls).toEqual([
+        ["v1", { kind: "api_key", source: "onepassword", cursor: "c2" }],
+      ]),
+    );
   });
 });

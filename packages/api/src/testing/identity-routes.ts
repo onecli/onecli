@@ -3,9 +3,10 @@ import { z } from "@hono/zod-openapi";
 
 /**
  * Which operations of an OpenAPI file let an identity in as itself: a
- * machine's auth key, or a device key acting as its device. Read from each
- * operation's `security`, which `v2Route` writes from the route's auth mode
- * (`identityBearer`, `deviceBearer`), so it cannot say other than what the
+ * machine's auth key, or a device key acting as its device, or either one
+ * as the key a sign-up gave. Read from each operation's `security`, which
+ * `v2Route` writes from the route's auth mode (`identityBearer`,
+ * `deviceBearer`, `signupKeyBearer`), so it cannot say other than what the
  * route does. A device key that acts as its person (`userBearer`) is a
  * person, and is not counted. Nothing in `v2Route` limits which route may
  * choose those modes, so the tests that pin the list read it from the
@@ -13,7 +14,7 @@ import { z } from "@hono/zod-openapi";
  */
 
 /** The security schemes under which an identity calls as itself. */
-const IDENTITY_SCHEMES = ["identityBearer", "deviceBearer"];
+const IDENTITY_SCHEMES = ["identityBearer", "deviceBearer", "signupKeyBearer"];
 
 // Only what this check reads of an OpenAPI file. Parsed, not assumed: a
 // file of another shape fails here and not as a wrong "none".

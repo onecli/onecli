@@ -6,13 +6,14 @@
 //!
 //! Cache keys hold ids only, never a token: a key can reach a log line or a
 //! `SCAN` listing where a value never does. Each cached type's namespace
-//! carries a version (`connect:v11:`), raised when the type's shape changes, so
+//! carries a version (`connect:v15:`), raised when the type's shape changes, so
 //! a deploy reads the old entries as a clean miss instead of failing to parse
 //! each one.
 
 mod cached_rules;
 pub mod check;
 pub mod flush_signal;
+mod github_account;
 mod held_watch;
 mod open_watch;
 pub use held_watch::Stopped;
@@ -32,6 +33,29 @@ use inject::{Injection, InjectionRule, Secret};
 
 /// How long to cache resolved connect responses before re-checking.
 const CACHE_TTL_SECS: u64 = 60;
+
+/// How long to cache a connect response that skipped a key whose value
+/// could not be read ([`ConnectResponse::credential_skipped`], or an LLM key
+/// marked [`inject::llm_choice::LlmKey::unavailable`]). A secret
+/// manager out of reach for a moment (a Bitwarden listener that stopped,
+/// a slow answer that ended after a reconnect) must not keep the host
+/// without its key for a whole [`CACHE_TTL_SECS`]: a flush cannot reach an
+/// answer that was still being resolved when it ran. The source service's
+/// own cache keeps the secret manager from being asked on every request.
+const SKIPPED_CACHE_TTL_SECS: u64 = 5;
+
+/// How long `response` stays cached.
+fn connect_ttl(response: &ConnectResponse) -> u64 {
+    let llm_key_unread = response
+        .injection_rules
+        .iter()
+        .any(|rule| rule.llm.as_ref().is_some_and(|key| key.unavailable));
+    if response.credential_skipped || llm_key_unread {
+        SKIPPED_CACHE_TTL_SECS
+    } else {
+        CACHE_TTL_SECS
+    }
+}
 
 /// A stored hash no token has, compared when a token id finds no session.
 const NO_SESSION_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -81,7 +105,18 @@ static STOPPED_SESSIONS: std::sync::LazyLock<dashmap::DashMap<String, StoppedSes
 /// v11: an entry is an agent session's, keyed by the session's id, and holds
 /// only what the session lists. No v10 entry (an agent's, with everything
 /// its vault allows) is read as that answer.
-const CONNECT_CACHE_VERSION: &str = "v11";
+/// v12: a rule may hold an `add_header_item` injection, which a v11 reader
+/// cannot parse, and a v11 entry's Anthropic OAuth rule lacks its beta flag.
+/// v13: an entry holds every LLM key of the session for the host, each
+/// tagged with whether it is its provider's default, and no rule holds a
+/// `replace_header`. A v12 reader would put every key on the request.
+/// v14: each LLM key carries its rank among its provider's keys (the
+/// vault's order), whether it is a subscription and its value's version, in
+/// place of the default flag. A v13 entry has no rank to chain by.
+/// v15: an LLM key may be held unread (`deferred`), with no credential, until
+/// a request names it. A v14 reader would send a request that names it with
+/// no credential instead of reading it.
+const CONNECT_CACHE_VERSION: &str = "v15";
 
 /// The version in the app injection cache's namespace. Raise it when
 /// `CachedAppInjection` changes shape. v3 holds the rules sealed, v4 adds
@@ -97,6 +132,20 @@ const INJECTION_CACHE_VERSION: &str = "v6";
 #[must_use]
 pub fn connect_cache_prefix(organization_id: &str, workspace_id: &str) -> String {
     format!("connect:{CONNECT_CACHE_VERSION}:{organization_id}:{workspace_id}:")
+}
+
+/// Drops every cached connect response of one workspace, in every version's
+/// namespace. What a flush runs: anything that replaces a credential, or
+/// takes a service out, must reach the entries an older gateway still reads.
+/// A rolling deploy runs gateways of two versions on one shared store for a
+/// while, each reading its own namespace, and the older one may be any
+/// version before this one (an upgrade that skips releases): one pass over
+/// the store drops them all. A key of another workspace never holds this
+/// one's ids after its version, so it stays.
+pub async fn drop_connect_cache(cache: &dyn CacheStore, organization_id: &str, workspace_id: &str) {
+    cache
+        .del_by_parts("connect:", &format!(":{organization_id}:{workspace_id}:"))
+        .await;
 }
 
 /// The cache key of one agent session's connect response for one host. It
@@ -187,14 +236,9 @@ pub(crate) async fn session_selection(
     session: &db::SessionRow,
     rules: &db::PolicyV2Rules,
 ) -> Result<db::InjectSelection, ConnectError> {
-    let listed = db::find_session_services(
-        &engine.pool,
-        &session.organization_id,
-        &session.workspace_id,
-        &session.id,
-    )
-    .await
-    .map_err(db_err)?;
+    let listed = db::find_session_services(&engine.pool, &session.organization_id, &session.id)
+        .await
+        .map_err(db_err)?;
     Ok(
         policy_engine::derive_inject_selection(rules, context::hooks::request_scope())
             .in_session(listed),
@@ -394,6 +438,7 @@ impl OpenCall {
             policy_host: &self.policy_host,
             method: "GET",
             path: &self.path,
+            body: policy::ConditionBody::None,
             has_injections: self.has_injections,
             is_llm_host: self.is_llm_host,
             winning_connection_id: self.winning_connection_id.as_deref(),
@@ -455,7 +500,13 @@ pub(crate) async fn open_call_check(
     ) else {
         return Allowed::Unknown;
     };
-    let now = resolve_from_cache(
+    // Its keys are read, so one that can no longer be read refuses it.
+    let named: Vec<&str> = call
+        .injected_secret_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let now = resolve_from_cache_naming(
         CachedSession {
             organization_id,
             workspace_id: vault_id,
@@ -465,6 +516,7 @@ pub(crate) async fn open_call_check(
         &call.policy_host,
         engine,
         cache,
+        &named,
     )
     .await;
     match now {
@@ -556,6 +608,12 @@ pub struct HeldRequest<'a> {
     pub policy_host: &'a str,
     pub method: &'a str,
     pub path: &'a str,
+    /// The body the call was decided with, as the gateway buffered it
+    /// (`None` when it read none, as for a WebSocket upgrade). A rule that
+    /// reads the body (a Git LFS or GraphQL tool, a body condition) must
+    /// decide again on the same body: decided on none, an approved LFS
+    /// download reads as an upload.
+    pub body: policy::ConditionBody<'a>,
     pub has_injections: bool,
     pub is_llm_host: bool,
     pub winning_connection_id: Option<&'a str>,
@@ -583,7 +641,17 @@ pub async fn release_check(engine: &PolicyEngine, held: &HeldRequest<'_>) -> Rel
             return Release::Unavailable;
         }
     };
-    let now = match engine.resolve_uncached(&session, held.policy_host).await {
+    // The keys the call goes out with are read, so one that can no longer
+    // be read refuses it, a key read only when named included.
+    let named: Vec<&str> = held
+        .injected_secret_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let now = match engine
+        .resolve_naming(&session, held.policy_host, &named)
+        .await
+    {
         Ok(now) => now,
         Err(ConnectError::StoppedSession | ConnectError::InvalidToken) => {
             return Release::SessionOver
@@ -603,6 +671,35 @@ pub async fn release_check(engine: &PolicyEngine, held: &HeldRequest<'_>) -> Rel
     }
 }
 
+/// Whether every service a call carries on `path` (`secret_ids`, and the
+/// app connection `winning_connection_id`) is still one the session may use
+/// under `now`, what it resolves to at this moment: still listed, not
+/// deleted, not set to never, and read. For a call decided earlier and sent
+/// only now: an approved one at its release, a refused one moving to its
+/// next LLM key (`llm_chain`).
+#[must_use]
+pub fn still_carried(
+    now: &ConnectResponse,
+    path: &str,
+    secret_ids: &[String],
+    winning_connection_id: Option<&str>,
+) -> bool {
+    let secrets_now = inject::secret_ids_on_path(&now.injection_rules, path);
+    // An LLM key whose value cannot be read now carries nothing, as a
+    // secret that is not an LLM key and cannot be read is absent. So does
+    // one left unread: the call's keys are named, so a carried key is read,
+    // and one that was not is not known to be readable.
+    let unread: Vec<&str> = inject::llm_choice::llm_keys(&now.injection_rules)
+        .into_iter()
+        .filter(|key| key.unread())
+        .map(|key| key.id.as_str())
+        .collect();
+    secret_ids
+        .iter()
+        .all(|id| secrets_now.contains(id) && !unread.contains(&id.as_str()))
+        && winning_connection_id.is_none_or(|id| now.app_connections.iter().any(|c| c.id == id))
+}
+
 /// Whether a person approved the call being decided again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Approved {
@@ -617,22 +714,20 @@ enum Approved {
 /// still be one the session may use (still listed, not deleted, not set to
 /// never), and the rules must not refuse it.
 fn still_allowed(now: &ConnectResponse, held: &HeldRequest<'_>, approved: Approved) -> bool {
-    let secrets_now = inject::secret_ids_on_path(&now.injection_rules, held.path);
-    let services_still_there = held
-        .injected_secret_ids
-        .iter()
-        .all(|id| secrets_now.contains(id))
-        && held
-            .winning_connection_id
-            .is_none_or(|id| now.app_connections.iter().any(|c| c.id == id));
-    if !services_still_there {
+    if !still_carried(
+        now,
+        held.path,
+        held.injected_secret_ids,
+        held.winning_connection_id,
+    ) {
         return false;
     }
-    let (decision, _) = policy_engine::preview(
+    let (decision, _) = policy_engine::preview_with_body(
         held.proxy_ctx,
         held.policy_host,
         held.method,
         held.path,
+        held.body,
         held.has_injections,
         held.is_llm_host,
         held.winning_connection_id,
@@ -688,7 +783,7 @@ pub enum OutOfSession {
     /// Connected accounts of the host's apps exist. Holds the apps the
     /// session could be given (each an [`UnlistedApp`]). An empty list (every
     /// account already usable, or waiting on a reconnect) still means the
-    /// host is credentialed, so the vault fallback stays off for it.
+    /// host is credentialed.
     AppConnections(Vec<UnlistedApp>),
 }
 
@@ -899,6 +994,29 @@ pub struct SecretInjections {
     /// A selected secret for this host was skipped because its value could not
     /// be produced: its id (see [`ConnectResponse::credential_unavailable`]).
     pub unavailable: Option<String>,
+    /// The secrets among `rules` whose value came from a source.
+    pub source_values: Vec<SourceValue>,
+}
+
+/// A secret whose value came from a source, by reference: what a refused
+/// request drops so the next one reads the source again
+/// ([`crate::source_refresh`]). Never the value.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SourceValue {
+    pub secret_id: String,
+    pub vault_id: String,
+    pub provider: String,
+    pub source_ref: String,
+    /// The generation of the vault's connection to the source
+    /// ([`db::ExternalSourceGeneration`]) as it stood just before the value
+    /// was read, kept for a key that may be carried into an answer built
+    /// again ([`store_keeping_read_keys`]). The value is current while the
+    /// row still has it: a disconnect deletes the row, a new connection
+    /// writes it again. Read before the value, so a change during the read
+    /// can only make the value look older than it is, never current when
+    /// it is not. `None`: not kept, or not known, and never carried.
+    #[serde(default)]
+    pub generation: Option<i64>,
 }
 
 /// Result of policy resolution for a CONNECT request.
@@ -915,10 +1033,14 @@ pub struct ConnectResponse {
     pub organization_id: Option<String>,
     pub session_id: Option<String>,
     pub session_name: Option<String>,
-    /// The providers of the paired password managers the session lists
-    /// (`agent_session_access.external_source_id`). Only these are ever
-    /// asked for a credential on the session's behalf. Empty: none is.
-    pub sources: Vec<String>,
+    /// When the session's organization ends unless a person claims it
+    /// (`db::SessionRow::unclaimed_until_ms`). `None` for every organization
+    /// a person has, and for a cache entry written before the field.
+    #[serde(default)]
+    pub unclaimed_until_ms: Option<i64>,
+    /// The injected secrets whose value came from a source.
+    #[serde(default)]
+    pub source_values: Vec<SourceValue>,
     /// Set when the vault has a service (a secret or an app connection) for
     /// this host that the session cannot use: which one, so an upstream auth
     /// failure is answered with `not_in_session` naming it, instead of
@@ -935,7 +1057,9 @@ pub struct ConnectResponse {
     /// not resolve), so nothing injected: the secret's id. An upstream auth
     /// failure is then answered with `credential_unavailable` instead of
     /// `not_in_session`: the fix is re-entering the stored value on the
-    /// service's page.
+    /// service's page. Secrets that are not LLM keys only: an LLM key that
+    /// could not be read stays among the rules, marked, and decides this per
+    /// request ([`unread_for_request`]).
     #[serde(default)]
     pub credential_unavailable: Option<String>,
     /// Set when ANY selected secret for this host was skipped because its value
@@ -943,6 +1067,7 @@ pub struct ConnectResponse {
     /// `X-OneCLI-Credential: unavailable` response header and the request
     /// log's `extra_data.credential_unavailable`. A cache entry from a version
     /// without the field reads as `false`, the answer that version gave.
+    /// Secrets that are not LLM keys only, as for `credential_unavailable`.
     #[serde(default)]
     pub credential_skipped: bool,
     /// The organization's usage tier label, as the usage meter gave it (see
@@ -968,22 +1093,6 @@ pub struct ConnectResponse {
     /// to, instead of a generic "no credentials" nudge. Empty elsewhere.
     #[serde(default)]
     pub alias_connections: Vec<db::AppConnectionRow>,
-}
-
-impl ConnectResponse {
-    /// Whether a password manager the session lists may fill in for this
-    /// host. Never when the vault holds a service for the host that the
-    /// session may not use: one left off its list, one its permission
-    /// withholds, or a key that could not be read. Those are answered as
-    /// what they are, with no credential. The one rule for every way in:
-    /// CONNECT, each request of a tunnel, the plain proxy and the address
-    /// form.
-    #[must_use]
-    pub fn source_may_fill_in(&self) -> bool {
-        self.not_in_session.is_none()
-            && self.withheld.is_empty()
-            && self.credential_unavailable.is_none()
-    }
 }
 
 /// Result of per-request app connection resolution.
@@ -1184,10 +1293,149 @@ async fn reachable_apps(engine: &PolicyEngine, session: &db::SessionRow) -> db::
         .await
 }
 
+/// The `value_source` of a pasted secret.
+const INLINE: &str = "inline";
+
+/// Where a secret's value comes from.
+#[derive(Debug, PartialEq, Eq)]
+enum ValueOrigin {
+    /// Its stored ciphertext.
+    Inline,
+    /// Its own vault's source.
+    Source(SourceValue),
+    /// Nowhere the gateway may read: nothing is sent for it.
+    Unusable(&'static str),
+}
+
+/// Where `secret`'s value comes from. Fails closed: a source value needs a
+/// reference and a vault of its own (an organization-level secret has no
+/// source to read), and an unknown `value_source` is never treated as
+/// pasted. Whether the provider exists is the source service's to answer.
+fn secret_value_origin(secret: &db::SecretRow) -> ValueOrigin {
+    if secret.value_source == INLINE {
+        return ValueOrigin::Inline;
+    }
+    match (secret.source_ref.as_deref(), secret.workspace_id.as_deref()) {
+        (Some(source_ref), Some(vault_id)) => ValueOrigin::Source(SourceValue {
+            secret_id: secret.id.clone(),
+            vault_id: vault_id.to_string(),
+            provider: secret.value_source.clone(),
+            source_ref: source_ref.to_string(),
+            generation: None,
+        }),
+        (None, _) => ValueOrigin::Unusable("no source reference"),
+        (Some(_), None) => ValueOrigin::Unusable("an organization secret has no source"),
+    }
+}
+
+/// A secret's value as the rules are built: read, or left for a request
+/// that names it ([`read_only_when_named`]).
+enum ValueRead {
+    Done((Option<Secret>, Option<SourceValue>)),
+    Deferred,
+}
+
+/// Whether `secret`'s value is left unread until a request names it: an
+/// LLM key a request goes with only when it names it
+/// ([`inject::llm_choice::LlmKey::only_when_named`]), read from a secret
+/// manager, and not in `named`. A request that names no key never goes
+/// with it, so it never waits on a secret manager for it. A pasted key is
+/// opened from its stored value as before, and every key of a chain is
+/// read: a request that names none may go with any of them.
+fn read_only_when_named(
+    secret: &db::SecretRow,
+    llm: Option<&inject::llm_choice::LlmKey>,
+    named: &[&str],
+) -> bool {
+    may_be_left_unread(secret, llm) && llm.is_some_and(|key| !named.contains(&key.id.as_str()))
+}
+
+/// Whether `secret` is read only for a request that names it: an LLM key a
+/// request goes with only when it names it, read from a secret manager. Its
+/// value, once read, may be carried into an answer built again for another
+/// key ([`store_keeping_read_keys`]), so its read keeps the generation of
+/// its source ([`SourceValue::generation`]).
+fn may_be_left_unread(secret: &db::SecretRow, llm: Option<&inject::llm_choice::LlmKey>) -> bool {
+    llm.is_some_and(inject::llm_choice::LlmKey::only_when_named)
+        && matches!(secret_value_origin(secret), ValueOrigin::Source(_))
+}
+
+/// The current generation of the connection `source` is read through, as
+/// [`SourceValue::generation`] holds it. `None` when the vault has no such
+/// connection, or the row cannot be read.
+async fn source_generation(pool: &sqlx::PgPool, source: &SourceValue) -> Option<i64> {
+    match db::find_external_source_generation(pool, &source.vault_id, &source.provider).await {
+        Ok(generation) => generation.map(|g| g.0),
+        Err(e) => {
+            warn!(
+                secret_id = %source.secret_id,
+                provider = %source.provider,
+                error = %e,
+                "source generation could not be read; the value is not carried"
+            );
+            None
+        }
+    }
+}
+
+/// The ids of the secrets among `sources` whose value is current: its
+/// generation is known, and the vault's connection to its source still has
+/// it ([`SourceValue::generation`]). Each connection's row is read once,
+/// and locked until the transaction `conn` is in ends
+/// ([`db::lock_external_source_generation`]). A row that cannot be read
+/// counts as changed.
+async fn lock_current_sources(
+    conn: &mut sqlx::PgConnection,
+    sources: &[SourceValue],
+) -> std::collections::HashSet<String> {
+    let mut rows: std::collections::HashMap<(&str, &str), Option<i64>> =
+        std::collections::HashMap::new();
+    let mut current = std::collections::HashSet::new();
+    for source in sources {
+        let Some(generation) = source.generation else {
+            continue;
+        };
+        let key = (source.vault_id.as_str(), source.provider.as_str());
+        let now = match rows.get(&key) {
+            Some(now) => *now,
+            None => {
+                let now = match db::lock_external_source_generation(
+                    conn,
+                    &source.vault_id,
+                    &source.provider,
+                )
+                .await
+                {
+                    Ok(now) => now.map(|g| g.0),
+                    Err(e) => {
+                        warn!(
+                            provider = %source.provider,
+                            error = %e,
+                            "source connection could not be locked; its keys are not carried"
+                        );
+                        None
+                    }
+                };
+                rows.insert(key, now);
+                now
+            }
+        };
+        if now == Some(generation) {
+            current.insert(source.secret_id.clone());
+        }
+    }
+    current
+}
+
 /// The injection rule of one stored secret carrying `value`. Shared by the
 /// real build and the check, which passes an empty value, so both have the
-/// same path, slots and service.
-fn secret_injection_rule(secret: &db::SecretRow, value: &str) -> InjectionRule {
+/// same path, slots and service. `llm` is the secret's place among the
+/// session's LLM keys for the host ([`secret_inject::llm_key`]).
+fn secret_injection_rule(
+    secret: &db::SecretRow,
+    value: &str,
+    llm: Option<inject::llm_choice::LlmKey>,
+) -> InjectionRule {
     InjectionRule {
         path_pattern: secret
             .path_pattern
@@ -1200,12 +1448,13 @@ fn secret_injection_rule(secret: &db::SecretRow, value: &str) -> InjectionRule {
             secret.metadata.as_ref(),
         ),
         // Only custom secrets are disambiguation candidates: LLM keys are
-        // collapsed to one per provider before a rule is built.
+        // chosen among by `llm`.
         secret: (secret.type_ == "generic").then(|| inject::secret_choice::SecretRef {
             id: secret.id.clone(),
             name: secret.name.clone(),
             scope: secret.scope.clone(),
         }),
+        llm,
         service: Some(common::service_ref::ServiceRef::secret(&secret.id)),
         allow_plain_http: secret.allow_plain_http,
     }
@@ -1230,6 +1479,7 @@ fn connection_rule_shapes(
                 path_pattern,
                 injections,
                 secret: None,
+                llm: None,
                 service: service.clone(),
                 allow_plain_http: conn.allow_plain_http,
             })
@@ -1248,6 +1498,7 @@ fn connection_rule_shapes(
             path_pattern: "*".to_string(),
             injections: Vec::with_capacity(capacity),
             secret: None,
+            llm: None,
             service,
             allow_plain_http: conn.allow_plain_http,
         });
@@ -1451,16 +1702,47 @@ async fn store_connect(
     bound: &Bound,
     response: &ConnectResponse,
 ) {
-    match sealed::seal(crypto, slot, &response.injection_rules).await {
-        Ok(sealed_rules) => {
-            let entry = CachedConnectRef {
-                bound,
-                response,
-                sealed_rules,
-            };
-            cache.set(slot.key, &entry, CACHE_TTL_SECS).await;
+    if let Some(sealed) = seal_connect(crypto, slot, bound, response).await {
+        cache.set_raw(slot.key, &sealed.json, sealed.ttl_secs).await;
+    }
+}
+
+/// A connect response as [`store_connect`] writes it: the entry's JSON,
+/// its rules sealed, and how long it lasts.
+struct SealedConnect {
+    json: String,
+    ttl_secs: u64,
+}
+
+/// [`store_connect`] up to the write. `None`: the rules did not seal, or the
+/// entry did not serialize, and nothing is cached, never plain rules.
+async fn seal_connect(
+    crypto: &crypto::CryptoService,
+    slot: sealed::CacheSlot<'_>,
+    bound: &Bound,
+    response: &ConnectResponse,
+) -> Option<SealedConnect> {
+    let sealed_rules = match sealed::seal(crypto, slot, &response.injection_rules).await {
+        Ok(sealed_rules) => sealed_rules,
+        Err(e) => {
+            warn!(error = ?e, "connect response not cached: rules did not seal");
+            return None;
         }
-        Err(e) => warn!(error = ?e, "connect response not cached: rules did not seal"),
+    };
+    let entry = CachedConnectRef {
+        bound,
+        response,
+        sealed_rules,
+    };
+    match serde_json::to_string(&entry) {
+        Ok(json) => Some(SealedConnect {
+            json,
+            ttl_secs: connect_ttl(response),
+        }),
+        Err(e) => {
+            warn!(error = ?e.classify(), "connect response not cached: it did not serialize");
+            None
+        }
     }
 }
 
@@ -1571,6 +1853,18 @@ impl ServiceChoice {
         }
     }
 
+    /// An LLM key offered as a choice among its provider's keys. The label is
+    /// the sanitized secret name, as for a custom secret.
+    pub fn from_llm_key(key: &inject::llm_choice::LlmKey, host: &str) -> Self {
+        Self {
+            id: key.id.clone(),
+            label: Some(inject::secret_choice::display_label(&key.name)),
+            provider: key.provider.clone(),
+            display_name: secret_inject::llm_provider_display_name(&key.provider),
+            host: Some(host.to_string()),
+        }
+    }
+
     /// The same choice, annotated with the host its credential is bound to.
     #[must_use]
     pub fn with_host(mut self, host: Option<String>) -> Self {
@@ -1589,11 +1883,18 @@ pub enum SecretSelection {
     /// `app_pin` is the pin to hand the app resolver: `None` when it named a
     /// secret. `advertised` is every custom secret that collides on a slot on
     /// this host, listed in `x-onecli-services` so the agent learns the
-    /// ids before it hits a collision.
+    /// ids before it hits a collision. `unavailable` is the LLM key left
+    /// for this request whose value could not be read: the request goes
+    /// without a key of its provider, and is answered as such
+    /// ([`ConnectResponse::credential_unavailable`]). `llm_fallbacks` are
+    /// the keys the request may move to when its own is refused
+    /// (`crate::llm_chain`).
     Rules {
         rules: Vec<InjectionRule>,
         app_pin: Option<String>,
         advertised: Vec<ServiceChoice>,
+        unavailable: Option<String>,
+        llm_fallbacks: Vec<InjectionRule>,
     },
     /// Two or more custom secrets fill one slot and no pin chose.
     Ambiguous(Vec<ServiceChoice>),
@@ -1602,18 +1903,27 @@ pub enum SecretSelection {
     NotFound(Vec<ServiceChoice>),
 }
 
-/// The colliding custom secrets on this host, as connection choices.
+/// The secrets on this host an agent chooses between, as connection
+/// choices: the custom secrets that collide on a slot, then the LLM keys of
+/// a provider with two or more.
 fn secret_choices(rules: &[InjectionRule], host: &str) -> Vec<ServiceChoice> {
     inject::secret_choice::colliding_secrets(rules)
         .iter()
         .map(|s| ServiceChoice::from_secret(s, host))
+        .chain(
+            inject::llm_choice::choosable_llm_keys(rules)
+                .into_iter()
+                .map(|key| ServiceChoice::from_llm_key(key, host)),
+        )
         .collect()
 }
 
-/// Choose among the custom secrets that would fill the same injection slot
-/// for this request (see `inject::secret_choice`). `rules` and
-/// `app_connections` are the session's already-fenced pools, so a pin can
-/// only ever select something the session is allowed to use.
+/// Choose, for this request, the LLM keys of each provider (see
+/// `inject::llm_choice`; `rests` are the keys resting now) and among the
+/// custom secrets that would fill the same injection slot (see
+/// `inject::secret_choice`). `rules` and `app_connections` are the
+/// session's already-fenced pools, so a pin can only ever select something
+/// the session is allowed to use.
 #[must_use]
 pub fn select_secret_rules(
     rules: Vec<InjectionRule>,
@@ -1621,27 +1931,37 @@ pub fn select_secret_rules(
     host: &str,
     request_path: Option<&str>,
     pin: Option<&str>,
+    rests: &inject::llm_choice::Rests,
 ) -> SecretSelection {
+    use inject::llm_choice::{choose_llm_keys, names_llm_key, take_unavailable, LlmChoice};
     use inject::secret_choice::{
         disambiguate_secret_rules, rules_name_secret, SecretDisambiguation,
     };
 
     let pin_is_secret = pin.is_some_and(|p| rules_name_secret(&rules, p));
+    let pin_is_llm_key = pin.is_some_and(|p| names_llm_key(&rules, p));
     let pin_is_app = pin.is_some_and(|p| app_connections.iter().any(|c| c.id == p));
-    let app_pin = if pin_is_secret {
-        None
-    } else {
-        pin.map(str::to_string)
-    };
+    let app_pin = pin
+        .filter(|_| !pin_is_secret && !pin_is_llm_key)
+        .map(str::to_string);
     let advertised = secret_choices(&rules, host);
+    // A request with no path is sent to `/`.
+    let path = request_path.unwrap_or("/");
+    let LlmChoice {
+        mut rules,
+        fallbacks: llm_fallbacks,
+    } = choose_llm_keys(rules, pin, path, rests);
+    let unavailable = take_unavailable(&mut rules, path);
     match disambiguate_secret_rules(rules, request_path, pin.filter(|_| pin_is_secret)) {
         SecretDisambiguation::Resolved(rules) => SecretSelection::Rules {
             rules,
             app_pin,
             advertised,
+            unavailable,
+            llm_fallbacks,
         },
         SecretDisambiguation::Ambiguous(secrets) => {
-            if pin.is_some() && !pin_is_app {
+            if pin.is_some() && !pin_is_app && !pin_is_llm_key {
                 // An unknown pin: answer like an unknown app connection id.
                 let mut choices: Vec<ServiceChoice> = app_connections
                     .iter()
@@ -1658,6 +1978,21 @@ pub fn select_secret_rules(
             )
         }
     }
+}
+
+/// What one request reports of keys that could not be read, as
+/// `(credential_unavailable, credential_skipped)`: the response's, for the
+/// keys that are not LLM keys, and the LLM key chosen for this request
+/// whose value could not be read ([`SecretSelection::Rules`]). A request
+/// that names a readable key is not told of the default it did not use.
+#[must_use]
+pub fn unread_for_request(
+    credential_unavailable: Option<String>,
+    credential_skipped: bool,
+    llm_key: Option<String>,
+) -> (Option<String>, bool) {
+    let skipped = credential_skipped || llm_key.is_some();
+    (credential_unavailable.or(llm_key), skipped)
 }
 
 /// The service a request names in its [`SERVICE_ID_HEADER`]. A value that
@@ -1684,6 +2019,15 @@ pub struct ServicePins<'a> {
 }
 
 impl<'a> ServicePins<'a> {
+    /// The key this request may go with by name, before the session's
+    /// services are known: the header's, which always stands, else the
+    /// proxy username's. Read first where it was left unread, and the only
+    /// one read: a pin the header overrides is never waited on.
+    #[must_use]
+    pub fn named(self) -> Option<&'a str> {
+        self.header.or(self.proxy_user)
+    }
+
     /// The pin this request resolves with, given the session's services on
     /// this host (`rules`, `app_connections`). The header always stands.
     /// The proxy username's pin stands only where it names one of
@@ -1700,6 +2044,7 @@ impl<'a> ServicePins<'a> {
             self.proxy_user.filter(|pin| {
                 app_connections.iter().any(|c| c.id == *pin)
                     || inject::secret_choice::rules_name_secret(rules, pin)
+                    || inject::llm_choice::names_llm_key(rules, pin)
             })
         })
     }
@@ -1738,6 +2083,11 @@ pub fn unknown_pin_choices(
             choices.push(ServiceChoice::from_secret(secret, host));
         }
     }
+    choices.extend(
+        inject::llm_choice::llm_keys(rules)
+            .into_iter()
+            .map(|key| ServiceChoice::from_llm_key(key, host)),
+    );
     Some(choices)
 }
 
@@ -1861,11 +2211,16 @@ pub trait PolicyEngineExt {
         session_token: &str,
     ) -> Result<db::SessionRow, ConnectError>;
 
-    /// Resolve what to do for a session + host combination (without caching).
-    async fn resolve_uncached(
+    /// Resolve what to do for a session + host combination (without
+    /// caching), with the LLM keys whose ids are in `named` read even where
+    /// they would be left unread ([`inject::llm_choice::LlmKey::deferred`]):
+    /// the keys a request names, or the keys a call that waited went out
+    /// with. A request that names no key passes none.
+    async fn resolve_naming(
         &self,
         session: &db::SessionRow,
         hostname: &str,
+        named: &[&str],
     ) -> Result<ConnectResponse, ConnectError>;
 
     /// The secrets the session's rules select that inject on this host, as
@@ -1878,23 +2233,46 @@ pub trait PolicyEngineExt {
         selection: &db::InjectSelection,
     ) -> Result<Vec<db::SecretRow>, ConnectError>;
 
-    /// Build injection rules from secrets matching this host.
+    /// Build injection rules from secrets matching this host. An LLM key a
+    /// request goes with only when it names it
+    /// ([`inject::llm_choice::LlmKey::only_when_named`]) that comes from a
+    /// secret manager is read only when `named` names it.
     async fn resolve_secret_injections(
         &self,
         session: &db::SessionRow,
         hostname: &str,
         selection: &db::InjectSelection,
+        named: &[&str],
     ) -> Result<SecretInjections, ConnectError>;
 
-    /// Produce a secret's plaintext value from its source — the encrypted column
-    /// (inline) or a live 1Password reference. Returns `None` (after logging) when
-    /// the value can't be produced, so the caller skips the secret exactly as it
-    /// always has on a decrypt failure.
-    async fn resolve_secret_value(
+    /// A pasted secret's value, or `None` (after logging) when it cannot be
+    /// opened: the caller skips the secret.
+    async fn inline_value(
         &self,
         secret: &db::SecretRow,
         session: &db::SessionRow,
     ) -> Option<Secret>;
+
+    /// A value read from a source, or `None` (after logging) when the source
+    /// gives none: the caller skips the secret.
+    async fn source_value(&self, secret: &db::SecretRow, source: &SourceValue) -> Option<Secret>;
+
+    /// A secret's value by its origin, with the source reference it came
+    /// from when a source gave it. `None` (after logging) skips the secret.
+    async fn secret_value(
+        &self,
+        secret: &db::SecretRow,
+        session: &db::SessionRow,
+    ) -> (Option<Secret>, Option<SourceValue>);
+
+    /// A secret's value as it goes on the wire: [`Self::secret_value`], with
+    /// a pasted OpenAI login refreshed when it has expired. A value from a
+    /// source is a raw key: the gateway never writes to it.
+    async fn injected_value(
+        &self,
+        secret: &db::SecretRow,
+        session: &db::SessionRow,
+    ) -> (Option<Secret>, Option<SourceValue>);
 
     /// Fetch app connections matching providers for this host (deferred resolution).
     ///
@@ -2207,11 +2585,11 @@ impl PolicyEngineExt for PolicyEngine {
         }
         Ok(row.session)
     }
-    /// Resolve what to do for a session + host combination (without caching).
-    async fn resolve_uncached(
+    async fn resolve_naming(
         &self,
         session: &db::SessionRow,
         hostname: &str,
+        named: &[&str],
     ) -> Result<ConnectResponse, ConnectError> {
         // Load the published new-model policy for this connection's scopes FIRST
         // (cached with the rest of ConnectResponse, so the per-request path never
@@ -2244,8 +2622,9 @@ impl PolicyEngineExt for PolicyEngine {
         let SecretInjections {
             rules: injection_rules,
             unavailable: secret_unavailable,
+            source_values,
         } = self
-            .resolve_secret_injections(session, hostname, &inject_selection)
+            .resolve_secret_injections(session, hostname, &inject_selection, named)
             .await?;
         let app_connections = self
             .resolve_app_connections(session, hostname, &inject_selection)
@@ -2256,10 +2635,7 @@ impl PolicyEngineExt for PolicyEngine {
         // Intercept when this host has a credential to inject. Enforcement does
         // NOT depend on this: `server/src/lib.rs` forces MITM for every authenticated
         // agent, so a block / rate-limit / approval rule on an uncredentialed host
-        // is intercepted and enforced regardless. Keeping a rule-derived term here
-        // would only suppress the password manager fallback for hosts some
-        // rule happens to name. Whether that fallback may run is
-        // `ConnectResponse::source_may_fill_in`.
+        // is intercepted and enforced regardless.
         let has_credentials = !injection_rules.is_empty() || !app_connections.is_empty();
 
         // Whether the vault has a service for this host that the session
@@ -2268,11 +2644,23 @@ impl PolicyEngineExt for PolicyEngine {
         // read: telling it to ask for a key it already holds sends the person
         // to the wrong fix (`credential_unavailable` answers instead).
         let credential_skipped = secret_unavailable.is_some();
-        let credential_unavailable = secret_unavailable.filter(|_| injection_rules.is_empty());
+        // What a request naming no key carries: an LLM key whose value could
+        // not be read, or one ranked after the first of a provider whose
+        // keys do not chain, serves no such request.
+        let injects_unpinned = injection_rules.iter().any(InjectionRule::injects_unpinned);
+        let credential_unavailable = secret_unavailable.filter(|_| !injects_unpinned);
+        // An LLM key that could not be read, where it is the one such a
+        // request would carry, answers the request itself, per request
+        // (`select_secret_rules`).
+        let llm_key_unread = injection_rules.iter().any(|rule| {
+            rule.llm
+                .as_ref()
+                .is_some_and(|key| key.unavailable && (key.rank == 0 || key.chains()))
+        });
         let Unused {
             not_in_session,
             withheld,
-        } = if injection_rules.is_empty() && credential_unavailable.is_none() {
+        } = if !injects_unpinned && credential_unavailable.is_none() && !llm_key_unread {
             self.unused(session, hostname, &inject_selection, &policy_rules_v2)
                 .await?
         } else {
@@ -2297,7 +2685,8 @@ impl PolicyEngineExt for PolicyEngine {
             organization_id: Some(session.organization_id.clone()),
             session_id: Some(session.id.clone()),
             session_name: Some(session.name.clone()),
-            sources: inject_selection.session().source_providers.clone(),
+            unclaimed_until_ms: session.unclaimed_until_ms,
+            source_values,
             not_in_session,
             withheld,
             credential_unavailable,
@@ -2344,7 +2733,7 @@ impl PolicyEngineExt for PolicyEngine {
         // can't pull it (the id simply isn't in the pool).
         secrets.retain(|s| selection.selects_secret(&s.id, &s.scope));
 
-        let matching: Vec<_> = secrets
+        let mut matching: Vec<_> = secrets
             .into_iter()
             .filter(|s| {
                 // Injection covers every host this secret's credential is valid on —
@@ -2362,6 +2751,23 @@ impl PolicyEngineExt for PolicyEngine {
             })
             .collect();
 
+        // Keys that chain are ranked by the vault's order, read only when a
+        // provider has two of them here: one key has no order to keep.
+        let chained_keys = matching
+            .iter()
+            .filter(|s| secret_inject::llm_provider_chains(&s.type_))
+            .count();
+        if chained_keys > 1 {
+            db::place_llm_keys(
+                &self.pool,
+                &session.organization_id,
+                &session.workspace_id,
+                &mut matching,
+            )
+            .await
+            .map_err(db_err)?;
+        }
+
         Ok(matching)
     }
     /// Build injection rules from secrets matching this host.
@@ -2370,117 +2776,199 @@ impl PolicyEngineExt for PolicyEngine {
         session: &db::SessionRow,
         hostname: &str,
         selection: &db::InjectSelection,
+        named: &[&str],
     ) -> Result<SecretInjections, ConnectError> {
         let matching = self
             .select_secrets_for_host(session, hostname, selection)
             .await?;
 
-        // One credential per LLM provider type, workspace over organization,
-        // for INJECTION only. The org and workspace pools are concatenated
-        // above, and two Anthropic credentials in different auth modes emit
-        // different header shapes, so the later rule does not override the
-        // earlier one and the ORG key ends up on the wire; see
-        // `one_credential_per_llm_provider` for the mechanism.
-        let injectable = secret_inject::one_credential_per_llm_provider(&matching);
+        // Every secret becomes a rule, each LLM key tagged with its rank
+        // among its provider's keys, which says which goes on a request that
+        // names none (`inject::llm_choice`). Values are read together, a
+        // pasted OpenAI login's refresh included: a source read or a refresh
+        // is a round trip, and a host served by several keys should wait for
+        // the slowest, not the sum. A key a request goes with only when it
+        // names it, read from a secret manager, is not read unless `named`
+        // names it: a request that names no key never waits on a secret
+        // manager for a key it does not use.
+        let llm: Vec<_> = matching
+            .iter()
+            .map(|secret| secret_inject::llm_key(secret, &matching))
+            .collect();
+        let values = futures_util::future::join_all(matching.iter().zip(&llm).map(
+            |(secret, llm)| async move {
+                if read_only_when_named(secret, llm.as_ref(), named) {
+                    ValueRead::Deferred
+                } else if may_be_left_unread(secret, llm.as_ref()) {
+                    // Its generation first, then its value
+                    // (`SourceValue::generation`).
+                    let generation = match secret_value_origin(secret) {
+                        ValueOrigin::Source(source) => source_generation(&self.pool, &source).await,
+                        _ => None,
+                    };
+                    let (value, source) = self.injected_value(secret, session).await;
+                    ValueRead::Done((
+                        value,
+                        source.map(|source| SourceValue {
+                            generation,
+                            ..source
+                        }),
+                    ))
+                } else {
+                    ValueRead::Done(self.injected_value(secret, session).await)
+                }
+            },
+        ))
+        .await;
 
-        let mut rules = Vec::with_capacity(injectable.len());
+        let mut rules = Vec::with_capacity(matching.len());
         let mut unavailable = None;
-        for secret in injectable {
-            // Resolve the value from its source (inline column or live 1Password
-            // reference); a failure skips the secret, exactly as a decrypt
-            // failure always has, and is remembered so an upstream auth failure
-            // is answered with the truth (a selected credential that could not
-            // be read) instead of "this session has no access".
-            let Some(value) = self.resolve_secret_value(secret, session).await else {
-                unavailable = Some(secret.id.clone());
+        let mut source_values = Vec::new();
+        for ((secret, llm), read) in matching.iter().zip(llm).zip(values) {
+            let (value, source) = match read {
+                ValueRead::Done(read) => read,
+                ValueRead::Deferred => {
+                    // Kept with no credential, and marked: a request that
+                    // names it resolves again with it read
+                    // (`resolve_from_cache_naming`).
+                    rules.push(InjectionRule {
+                        injections: Vec::new(),
+                        ..secret_injection_rule(
+                            secret,
+                            "",
+                            llm.map(|key| inject::llm_choice::LlmKey {
+                                deferred: true,
+                                ..key
+                            }),
+                        )
+                    });
+                    continue;
+                }
+            };
+            let Some(value) = value else {
+                match llm {
+                    // Kept with no credential, and marked: a chain passes
+                    // over it, and a request left with it goes without a
+                    // key of its provider, never with another one, and is
+                    // told why (`select_secret_rules`).
+                    Some(key) => rules.push(InjectionRule {
+                        injections: Vec::new(),
+                        ..secret_injection_rule(
+                            secret,
+                            "",
+                            Some(inject::llm_choice::LlmKey {
+                                unavailable: true,
+                                ..key
+                            }),
+                        )
+                    }),
+                    // Skipped, and remembered, so an upstream auth failure
+                    // is answered with the truth (a selected credential
+                    // that could not be read) instead of "this session has
+                    // no access".
+                    None => unavailable = Some(secret.id.clone()),
+                }
                 continue;
             };
-
-            // OAuth token refresh applies only to inline OpenAI secrets; a
-            // 1Password-sourced value is always a raw API key (api-key metadata).
-            let is_openai_oauth = secret.value_source != "onepassword"
-                && secret.type_ == "openai"
-                && secret_inject::is_oauth_mode(secret.metadata.as_ref());
-
-            let effective_value = if is_openai_oauth {
-                match secret_inject::refresh_openai_oauth_if_expired(
-                    &self.crypto,
-                    &self.pool,
-                    value.expose(),
-                    &session.organization_id,
-                    &secret.id,
-                )
-                .await
-                {
-                    Some(refreshed) => Secret::new(refreshed),
-                    None => value,
-                }
-            } else {
-                value
-            };
-
-            rules.push(secret_injection_rule(secret, effective_value.expose()));
+            source_values.extend(source);
+            rules.push(secret_injection_rule(secret, value.expose(), llm));
         }
 
-        Ok(SecretInjections { rules, unavailable })
+        Ok(SecretInjections {
+            rules,
+            unavailable,
+            source_values,
+        })
     }
-    /// Produce a secret's plaintext value from its source — the encrypted column
-    /// (inline) or a live 1Password reference. Returns `None` (after logging) when
-    /// the value can't be produced, so the caller skips the secret exactly as it
-    /// always has on a decrypt failure.
-    async fn resolve_secret_value(
+
+    async fn injected_value(
+        &self,
+        secret: &db::SecretRow,
+        session: &db::SessionRow,
+    ) -> (Option<Secret>, Option<SourceValue>) {
+        let (Some(value), source) = self.secret_value(secret, session).await else {
+            return (None, None);
+        };
+        let is_openai_oauth = secret.value_source == INLINE
+            && secret.type_ == "openai"
+            && secret_inject::is_oauth_mode(secret.metadata.as_ref());
+        if !is_openai_oauth {
+            return (Some(value), source);
+        }
+        let refreshed = secret_inject::refresh_openai_oauth_if_expired(
+            &self.crypto,
+            &self.pool,
+            value.expose(),
+            &session.organization_id,
+            &secret.id,
+        )
+        .await;
+        (Some(refreshed.map_or(value, Secret::new)), source)
+    }
+
+    async fn secret_value(
+        &self,
+        secret: &db::SecretRow,
+        session: &db::SessionRow,
+    ) -> (Option<Secret>, Option<SourceValue>) {
+        match secret_value_origin(secret) {
+            ValueOrigin::Inline => (self.inline_value(secret, session).await, None),
+            ValueOrigin::Source(source) => match self.source_value(secret, &source).await {
+                Some(value) => (Some(value), Some(source)),
+                None => (None, None),
+            },
+            ValueOrigin::Unusable(reason) => {
+                warn!(
+                    secret_id = %secret.id,
+                    value_source = %secret.value_source,
+                    reason,
+                    "skipping secret: its value has no usable origin"
+                );
+                (None, None)
+            }
+        }
+    }
+    /// A pasted secret's value, opened from its stored ciphertext.
+    async fn inline_value(
         &self,
         secret: &db::SecretRow,
         session: &db::SessionRow,
     ) -> Option<Secret> {
-        let workspace_id = session.workspace_id.as_str();
-        match secret.value_source.as_str() {
-            "onepassword" => {
-                let Some(op_ref) = secret.op_ref.as_deref() else {
-                    warn!(
-                        host_pattern = %secret.host_pattern,
-                        secret_type = %secret.type_,
-                        "skipping 1Password secret: missing op_ref"
-                    );
-                    return None;
-                };
-                match self.onepassword.resolve_ref(workspace_id, op_ref).await {
-                    Ok(v) => Some(Secret::new(v)),
-                    Err(e) => {
-                        warn!(
-                            host_pattern = %secret.host_pattern,
-                            secret_type = %secret.type_,
-                            error = %e,
-                            "skipping secret: 1Password resolution failed"
-                        );
-                        None
-                    }
-                }
+        let Some(encrypted) = secret.encrypted_value.as_deref() else {
+            warn!(secret_id = %secret.id, "skipping secret: inline secret has no stored value");
+            return None;
+        };
+        // Both secret pools are fetched fenced to the session's
+        // organization, so it is the secret's owner organization.
+        let owner = owners::SECRET_VALUE.owner(&session.organization_id, &secret.id);
+        match self.crypto.decrypt(encrypted, &owner).await {
+            Ok(v) => Some(v),
+            Err(e) => {
+                warn!(
+                    secret_id = %secret.id,
+                    error = ?e,
+                    "skipping secret: decryption failed (wrong key or format mismatch)"
+                );
+                None
             }
-            _ => {
-                let Some(encrypted) = secret.encrypted_value.as_deref() else {
-                    warn!(
-                        host_pattern = %secret.host_pattern,
-                        secret_type = %secret.type_,
-                        "skipping secret: inline secret has no stored value"
-                    );
-                    return None;
-                };
-                // Both secret pools are fetched fenced to the session's
-                // organization, so it is the secret's owner organization.
-                let owner = owners::SECRET_VALUE.owner(&session.organization_id, &secret.id);
-                match self.crypto.decrypt(encrypted, &owner).await {
-                    Ok(v) => Some(v),
-                    Err(e) => {
-                        warn!(
-                            host_pattern = %secret.host_pattern,
-                            secret_type = %secret.type_,
-                            error = ?e,
-                            "skipping secret: decryption failed (wrong key or format mismatch)"
-                        );
-                        None
-                    }
-                }
+        }
+    }
+    /// A value read through the secret's own vault's source.
+    async fn source_value(&self, secret: &db::SecretRow, source: &SourceValue) -> Option<Secret> {
+        match self
+            .sources
+            .resolve(&source.vault_id, &source.provider, &source.source_ref)
+            .await
+        {
+            Ok(value) => Some(value),
+            Err(e) => {
+                warn!(
+                    secret_id = %secret.id,
+                    provider = %source.provider,
+                    error = %e,
+                    "skipping secret: its source gave no value"
+                );
+                None
             }
         }
     }
@@ -2633,7 +3121,12 @@ impl PolicyEngineExt for PolicyEngine {
         // same-provider connections (e.g. two Gmail accounts) don't make
         // Calendar/Drive requests, which are unambiguous by path, falsely
         // ambiguous. Dedicated hosts and no-path cases fall through unchanged.
+        // Then, of several GitHub services, keep the one for the account the
+        // path names (a GitHub App on the repo's owner, else the person's own
+        // account), so git and gh need no service header.
         let candidates = narrow_connections_by_path(app_connections, hostname, request_path);
+        let candidates =
+            github_account::narrow_connections_by_account(candidates, hostname, request_path);
         let app_connections: &[db::AppConnectionRow] = &candidates;
 
         // Single connection — use it directly. Its rules always merge (they
@@ -3556,13 +4049,26 @@ fn db_err(e: anyhow::Error) -> ConnectError {
 
 /// Resolve with caching. Checks the generic `CacheStore` first, then
 /// queries the DB if needed. The cache key is [`connect_cache_key`]
-/// (`connect:v11:{org}:{workspace}:{session_id}:{hostname}`), so cache
+/// (`connect:v15:{org}:{workspace}:{session_id}:{hostname}`), so cache
 /// invalidation can target all entries for a workspace by prefix.
 pub async fn resolve(
     session_token: &str,
     hostname: &str,
     policy_engine: &PolicyEngine,
     cache: &dyn CacheStore,
+) -> Result<ConnectResponse, ConnectError> {
+    resolve_naming(session_token, hostname, policy_engine, cache, &[]).await
+}
+
+/// [`resolve`] for a request that names `named` (its pin): a cached answer
+/// that left that LLM key unread is resolved again with it read
+/// ([`named_hit`]), and cached in its place.
+pub async fn resolve_naming(
+    session_token: &str,
+    hostname: &str,
+    policy_engine: &PolicyEngine,
+    cache: &dyn CacheStore,
+    named: &[&str],
 ) -> Result<ConnectResponse, ConnectError> {
     // Look up the session first: its ids make the cache key. The token is
     // never part of it. This runs on every call, so the credential itself
@@ -3589,29 +4095,200 @@ pub async fn resolve(
     )
     .await
     {
-        Loaded::Hit(response) => {
-            debug!(host = %hostname, intercept = response.intercept, "resolve: cache hit");
-            return Ok(*response);
-        }
+        Loaded::Hit(response) => match named_hit(response, named) {
+            NamedHit::Use(response) => {
+                debug!(host = %hostname, intercept = response.intercept, "resolve: cache hit");
+                return Ok(*response);
+            }
+            NamedHit::ReadAgain => {
+                debug!(host = %hostname, "resolve: a named key is unread, resolving again");
+            }
+        },
         Loaded::Expired => return Err(expired_on_hit(&session.id)),
-        Loaded::Miss => {}
+        Loaded::Miss => debug!(host = %hostname, "resolve: cache miss, querying DB"),
     }
 
-    debug!(host = %hostname, "resolve: cache miss, querying DB");
-
     // Query the database (session already resolved, avoids re-querying)
-    let response = policy_engine.resolve_uncached(&session, hostname).await?;
-
-    store_connect(
-        &policy_engine.crypto,
+    let mut response = policy_engine
+        .resolve_naming(&session, hostname, named)
+        .await?;
+    store_keeping_read_keys(
+        policy_engine,
         cache,
         slot,
         &Bound::of(&session),
-        &response,
+        session_token,
+        &mut response,
     )
     .await;
 
     Ok(response)
+}
+
+/// What a cache hit is to a request that names `named`.
+enum NamedHit {
+    /// The hit, to use as it is.
+    Use(Box<ConnectResponse>),
+    /// The hit left a named LLM key unread: resolve again reading the named
+    /// keys ([`store_keeping_read_keys`] then keeps the keys it had read).
+    ReadAgain,
+}
+
+/// [`NamedHit`] for `response`, a cache hit, and the keys `named`.
+fn named_hit(response: Box<ConnectResponse>, named: &[&str]) -> NamedHit {
+    if inject::llm_choice::names_deferred_llm_key(&response.injection_rules, named) {
+        NamedHit::ReadAgain
+    } else {
+        NamedHit::Use(response)
+    }
+}
+
+/// How many turns [`store_keeping_read_keys`] spreads its entries over.
+const FILL_TURNS: usize = 64;
+
+/// One turn per group of connect cache entries: in this process, the
+/// answers stored at one entry while it holds keys left unread take turns.
+static FILL_TURN: std::sync::LazyLock<[tokio::sync::Mutex<()>; FILL_TURNS]> =
+    std::sync::LazyLock::new(|| std::array::from_fn(|_| tokio::sync::Mutex::new(())));
+
+/// The turn of the entry at `key`.
+fn fill_turn(key: &str) -> &'static tokio::sync::Mutex<()> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    key.hash(&mut hasher);
+    let [low, ..] = hasher.finish().to_le_bytes();
+    &FILL_TURN[usize::from(low) % FILL_TURNS]
+}
+
+/// How long a fill's cache write may take while its sources' rows are
+/// locked ([`store_keeping_read_keys`]). A write that does not finish in
+/// time is taken back before the rows are let go.
+const FILL_WRITE_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Cache `response`, resolved for the entry at `slot` (bound to `bound`,
+/// opened with `token`), and first fill the LLM keys it left unread with the
+/// ones the entry cached there now has read, and their source references
+/// ([`inject::llm_choice::keep_read_keys`]). They are not read again: the
+/// source's value cache is this process's own, so on another gateway than
+/// the one that read them a slow secret manager would hold up the request
+/// for a key it does not use. Requests that take turns naming two keys then
+/// find both read, and stay hits.
+///
+/// Nothing a revocation took comes back:
+/// - The entry is read here, once the resolve is done, never before it: a
+///   flush during the resolve (a key taken out, a source disconnected) has
+///   dropped it.
+/// - A key is carried only while its source's connection still has the
+///   generation its value was read at ([`SourceValue::generation`]), so a
+///   source disconnected or connected again whose flush has not landed yet
+///   is not carried either.
+/// - Those rows stay locked from that check until the entry is written
+///   ([`db::lock_external_source_generation`]). A disconnect or a new
+///   connection that comes meanwhile waits, and its flush, which follows
+///   it, drops this entry. The entry is sealed before the rows are locked,
+///   and its write is bounded ([`FILL_WRITE_LIMIT`]), so the locks and the
+///   database connection are held for the check and one write. When a
+///   carried key's source has changed, nothing is carried, and the answer
+///   is stored as the resolve built it, with the rows let go.
+///
+/// In this process the stores at one entry take turns, so two requests that
+/// named two keys together leave both read. Across processes, the later of
+/// two stores at once can still drop the key the other read, and the next
+/// request that names it reads it again.
+async fn store_keeping_read_keys(
+    policy_engine: &PolicyEngine,
+    cache: &dyn CacheStore,
+    slot: sealed::CacheSlot<'_>,
+    bound: &Bound,
+    token: &str,
+    response: &mut ConnectResponse,
+) {
+    let crypto = &policy_engine.crypto;
+    let leaves_unread = response
+        .injection_rules
+        .iter()
+        .any(|rule| rule.llm.as_ref().is_some_and(|key| key.deferred));
+    if !leaves_unread {
+        store_connect(crypto, cache, slot, bound, response).await;
+        return;
+    }
+    let _turn = fill_turn(slot.key).lock().await;
+    let Loaded::Hit(cached) = load_connect(crypto, cache, slot, token, credentials::now_ms()).await
+    else {
+        store_connect(crypto, cache, slot, bound, response).await;
+        return;
+    };
+    // What could be carried: the keys whose source generation is known.
+    let known = |id: &str| {
+        cached
+            .source_values
+            .iter()
+            .any(|source| source.secret_id == id && source.generation.is_some())
+    };
+    let kept: Vec<InjectionRule> = cached
+        .injection_rules
+        .iter()
+        .filter(|rule| rule.llm.as_ref().is_some_and(|key| known(&key.id)))
+        .cloned()
+        .collect();
+    let mut filled = response.clone();
+    let filled_ids = inject::llm_choice::keep_read_keys(&mut filled.injection_rules, &kept);
+    if filled_ids.is_empty() {
+        store_connect(crypto, cache, slot, bound, response).await;
+        return;
+    }
+    let carried: Vec<SourceValue> = cached
+        .source_values
+        .into_iter()
+        .filter(|source| filled_ids.contains(&source.secret_id))
+        .collect();
+    for source in &carried {
+        if !filled.source_values.contains(source) {
+            filled.source_values.push(source.clone());
+        }
+    }
+    let Some(sealed) = seal_connect(crypto, slot, bound, &filled).await else {
+        return;
+    };
+
+    let mut tx = match policy_engine.pool.begin().await {
+        Ok(tx) => tx,
+        Err(e) => {
+            warn!(error = %e, "no transaction to lock sources in; no key is carried");
+            store_connect(crypto, cache, slot, bound, response).await;
+            return;
+        }
+    };
+    let current = lock_current_sources(&mut tx, &carried).await;
+    if !carried
+        .iter()
+        .all(|source| current.contains(&source.secret_id))
+    {
+        let _ = tx.commit().await;
+        info!(
+            organization_id = slot.organization_id,
+            "a source changed since its key was read; no key is carried"
+        );
+        store_connect(crypto, cache, slot, bound, response).await;
+        return;
+    }
+    let written = tokio::time::timeout(
+        FILL_WRITE_LIMIT,
+        cache.set_raw(slot.key, &sealed.json, sealed.ttl_secs),
+    )
+    .await;
+    if written.is_err() {
+        // Sent after the write on the same store, so it lands after it.
+        warn!("connect entry write timed out while sources were locked; taken back");
+        let _ = tokio::time::timeout(FILL_WRITE_LIMIT, cache.del(slot.key)).await;
+    } else {
+        *response = filled;
+    }
+    // The locks end here, after the write. Read only, so a failed commit
+    // rolls back to the same.
+    if let Err(e) = tx.commit().await {
+        warn!(error = %e, "source lock transaction did not commit");
+    }
 }
 
 /// A token of a session this process saw stop: within the last
@@ -3655,6 +4332,21 @@ pub async fn resolve_from_cache(
     policy_engine: &PolicyEngine,
     cache: &dyn CacheStore,
 ) -> Result<ConnectResponse, ConnectError> {
+    resolve_from_cache_naming(session, hostname, policy_engine, cache, &[]).await
+}
+
+/// [`resolve_from_cache`] for a request that names `named` (its pins, or
+/// the keys a call that waited went out with). A cached answer that left
+/// one of those LLM keys unread ([`inject::llm_choice::LlmKey::deferred`])
+/// is resolved again with it read ([`named_hit`]), and that answer is
+/// cached in its place, so the next request that names it is a hit.
+pub async fn resolve_from_cache_naming(
+    session: CachedSession<'_>,
+    hostname: &str,
+    policy_engine: &PolicyEngine,
+    cache: &dyn CacheStore,
+    named: &[&str],
+) -> Result<ConnectResponse, ConnectError> {
     let cache_key = connect_cache_key(
         session.organization_id,
         session.workspace_id,
@@ -3675,25 +4367,30 @@ pub async fn resolve_from_cache(
     )
     .await
     {
-        Loaded::Hit(response) => return Ok(*response),
+        Loaded::Hit(response) => match named_hit(response, named) {
+            NamedHit::Use(response) => return Ok(*response),
+            NamedHit::ReadAgain => {
+                debug!(host = %hostname, "resolve_from_cache: a named key is unread, resolving again");
+            }
+        },
         Loaded::Expired => return Err(expired_on_hit(session.session_id)),
-        Loaded::Miss => {}
+        Loaded::Miss => debug!(host = %hostname, "resolve_from_cache: cache miss, querying DB"),
     }
 
-    debug!(host = %hostname, "resolve_from_cache: cache miss, querying DB");
-
     let row = policy_engine.find_session(session.token).await?;
-    let response = policy_engine.resolve_uncached(&row, hostname).await?;
+    let mut response = policy_engine.resolve_naming(&row, hostname, named).await?;
     // A token is one session's for good (its id is the session's own unique
     // column), so the row found is the session this tunnel connected as.
-    // Checked all the same before its answer fills that session's key.
+    // Checked all the same before its answer fills that session's key, or
+    // takes keys from it.
     if row.id == session.session_id {
-        store_connect(
-            &policy_engine.crypto,
+        store_keeping_read_keys(
+            policy_engine,
             cache,
             slot,
             &Bound::of(&row),
-            &response,
+            session.token,
+            &mut response,
         )
         .await;
     }
@@ -3918,35 +4615,6 @@ fn credential_host_mismatch(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_password_manager_never_fills_in_for_a_service_the_session_may_not_use() {
-        use super::{ConnectResponse, OutOfSession, Withheld, Withholding};
-        assert!(ConnectResponse::default().source_may_fill_in());
-
-        let never = ConnectResponse {
-            withheld: vec![Withheld {
-                service_id: "sec-1".to_string(),
-                provider: None,
-                why: Withholding::Never,
-            }],
-            ..Default::default()
-        };
-        assert!(!never.source_may_fill_in());
-
-        let off_the_list = ConnectResponse {
-            not_in_session: Some(OutOfSession::Secret("sec-1".to_string())),
-            ..Default::default()
-        };
-        assert!(!off_the_list.source_may_fill_in());
-
-        // The session has a key here whose value could not be read.
-        let unreadable = ConnectResponse {
-            credential_unavailable: Some("sec-1".to_string()),
-            ..Default::default()
-        };
-        assert!(!unreadable.source_may_fill_in());
-    }
-
-    #[test]
     fn the_credential_header_is_set_only_when_a_secret_was_skipped() {
         let mut skipped = hyper::Response::new(());
         super::mark_credential_unavailable(&mut skipped, true);
@@ -4064,6 +4732,7 @@ mod tests {
             organization_id: None,
             session_id: None,
             session_name: None,
+            unclaimed_until_ms: None,
             not_in_session: None,
             withheld: Vec::new(),
             credential_unavailable: None,
@@ -4072,19 +4741,19 @@ mod tests {
             policy_rules_v2: db::PolicyV2Rules::default(),
             reachable_apps: db::ReachableApps::default(),
             alias_connections: Vec::new(),
-            sources: Vec::new(),
+            source_values: Vec::new(),
         };
 
         store
             .set(
-                "connect:v11:acc_123:ws_1:session_1:api.anthropic.com",
+                "connect:v15:acc_123:ws_1:session_1:api.anthropic.com",
                 &response,
                 60,
             )
             .await;
 
         let cached: Option<ConnectResponse> = store
-            .get("connect:v11:acc_123:ws_1:session_1:api.anthropic.com")
+            .get("connect:v15:acc_123:ws_1:session_1:api.anthropic.com")
             .await;
         assert_eq!(cached, Some(response));
     }
@@ -4107,6 +4776,7 @@ mod tests {
                 path_pattern: "*".to_string(),
                 injections: vec![],
                 secret: None,
+                llm: None,
                 service: None,
                 allow_plain_http: false,
             }],
@@ -4115,6 +4785,7 @@ mod tests {
             organization_id: Some("org_1".to_string()),
             session_id: Some("session_1".to_string()),
             session_name: Some("Test".to_string()),
+            unclaimed_until_ms: None,
             not_in_session: None,
             withheld: Vec::new(),
             credential_unavailable: None,
@@ -4123,7 +4794,7 @@ mod tests {
             policy_rules_v2: db::PolicyV2Rules::default(),
             reachable_apps: db::ReachableApps::default(),
             alias_connections: Vec::new(),
-            sources: Vec::new(),
+            source_values: Vec::new(),
         };
 
         // Pre-populate the cache under the key resolve() writes.
@@ -4269,12 +4940,14 @@ mod tests {
                 session_id,
                 session_name: None,
                 session_token: "test-token".to_string(),
+                unclaimed_until_ms: None,
             };
             let held = HeldRequest {
                 proxy_ctx: &ctx,
                 policy_host: "api.example.com",
                 method: "POST",
                 path: "/v1/things",
+                body: policy::ConditionBody::None,
                 has_injections: true,
                 is_llm_host: false,
                 winning_connection_id: None,
@@ -4338,7 +5011,7 @@ mod tests {
     #[test]
     fn connect_cache_key_holds_ids_only() {
         let key = connect_cache_key("org_1", "ws_1", "session_1", "api.example.com");
-        assert_eq!(key, "connect:v11:org_1:ws_1:session_1:api.example.com");
+        assert_eq!(key, "connect:v15:org_1:ws_1:session_1:api.example.com");
         assert!(key.starts_with(&connect_cache_prefix("org_1", "ws_1")));
         assert!(injection_cache_prefix("org_1", "ws_1").starts_with("app_injection:v6:"));
     }
@@ -4363,6 +5036,7 @@ mod tests {
                 },
             ],
             secret: None,
+            llm: None,
             service: None,
             allow_plain_http: false,
         }];
@@ -4465,13 +5139,70 @@ mod tests {
         }
     }
 
+    /// A store that keeps nothing and remembers the lifetime of each write.
+    #[derive(Default)]
+    struct TtlStore {
+        ttls: std::sync::Mutex<Vec<u64>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CacheStore for TtlStore {
+        async fn get_raw(&self, _key: &str) -> Option<String> {
+            None
+        }
+        async fn set_raw(&self, _key: &str, _value: &str, ttl_secs: u64) {
+            self.ttls.lock().expect("ttls").push(ttl_secs);
+        }
+        async fn del(&self, _key: &str) {}
+        async fn del_by_prefix(&self, _prefix: &str) {}
+        async fn del_by_parts(&self, _head: &str, _part: &str) {}
+        async fn incr(&self, _key: &str, _ttl_secs: u64) -> Option<u64> {
+            None
+        }
+        async fn incrby(&self, _key: &str, _amount: u64, _ttl_secs: u64) -> Option<u64> {
+            None
+        }
+    }
+
+    /// An answer that went out without a key whose value could not be read
+    /// (a secret manager out of reach, or a read that ended after a
+    /// reconnect) is kept for seconds, so the key comes back soon after its
+    /// source does. A complete answer keeps the full window.
+    #[tokio::test]
+    async fn an_answer_that_skipped_a_key_is_kept_for_seconds_only() {
+        let store = TtlStore::default();
+        let bound = Bound {
+            token_id: "aaaaaaaaaaaa".to_string(),
+            expires_at_ms: None,
+        };
+        for credential_skipped in [true, false] {
+            let response = ConnectResponse {
+                intercept: true,
+                credential_skipped,
+                ..Default::default()
+            };
+            store_connect(
+                &PolicyEngine::test_stub().crypto,
+                &store,
+                slot_of("connect:v15:org_1:ws_1:session_1:api.example.com"),
+                &bound,
+                &response,
+            )
+            .await;
+        }
+        assert_eq!(
+            *store.ttls.lock().expect("ttls"),
+            [SKIPPED_CACHE_TTL_SECS, CACHE_TTL_SECS]
+        );
+    }
+
     /// A session's answer is cached under the session's id: neither the key
     /// nor the entry holds the token or its secret part.
     #[tokio::test]
     async fn a_session_is_cached_by_its_id_never_by_the_token() {
         let store = new_store().await;
         let key = connect_cache_key("org_1", "ws_1", "session_1", "api.example.com");
-        assert_eq!(key, "connect:v11:org_1:ws_1:session_1:api.example.com");
+        assert_eq!(key, "connect:v15:org_1:ws_1:session_1:api.example.com");
         // The vault's flush prefix still covers it.
         assert!(key.starts_with(&connect_cache_prefix("org_1", "ws_1")));
 
@@ -4689,8 +5420,36 @@ mod tests {
     /// current key is a different key.
     #[test]
     fn the_namespaces_moved_past_the_plain_shape() {
-        assert!(connect_cache_prefix("o", "w").starts_with("connect:v11:"));
+        assert!(connect_cache_prefix("o", "w").starts_with("connect:v15:"));
         assert!(injection_cache_prefix("o", "w").starts_with("app_injection:v6:"));
+    }
+
+    /// A flush drops the workspace's entries in this version's namespace and
+    /// in any older one a gateway still reads during a rolling deploy (an
+    /// upgrade from the last release skips versions), and leaves another
+    /// workspace's alone.
+    #[tokio::test]
+    async fn a_flush_drops_every_namespace_of_a_rolling_deploy() {
+        let store = cache::in_memory();
+        let keys = [
+            "connect:v15:o:w:s:api.example.com",
+            "connect:v14:o:w:s:api.example.com",
+            "connect:v11:o:w:s:api.example.com",
+            "connect:v15:o:other:s:api.example.com",
+            "connect:v11:o:other:s:api.example.com",
+            "connect:v15:other:w:s:api.example.com",
+        ];
+        for key in keys {
+            store.set_raw(key, "{}", 60).await;
+        }
+        drop_connect_cache(&*store, "o", "w").await;
+        let mut left = Vec::new();
+        for key in keys {
+            if store.get_raw(key).await.is_some() {
+                left.push(key);
+            }
+        }
+        assert_eq!(left, &keys[3..]);
     }
 
     /// The redacted Debug of a cached session never prints its token.
@@ -4718,6 +5477,7 @@ mod tests {
             organization_id: Some("org_restricted".to_string()),
             session_id: Some("session_selective".to_string()),
             session_name: Some("Selective session".to_string()),
+            unclaimed_until_ms: None,
             not_in_session: Some(OutOfSession::AppConnections(vec![UnlistedApp {
                 provider: "resend".to_string(),
                 service_id: "conn_1".to_string(),
@@ -4733,19 +5493,19 @@ mod tests {
             policy_rules_v2: db::PolicyV2Rules::default(),
             reachable_apps: db::ReachableApps::default(),
             alias_connections: Vec::new(),
-            sources: Vec::new(),
+            source_values: Vec::new(),
         };
 
         store
             .set(
-                "connect:v11:org_restricted:proj_restricted:session_selective:api.resend.com",
+                "connect:v15:org_restricted:proj_restricted:session_selective:api.resend.com",
                 &response,
                 60,
             )
             .await;
 
         let cached: Option<ConnectResponse> = store
-            .get("connect:v11:org_restricted:proj_restricted:session_selective:api.resend.com")
+            .get("connect:v15:org_restricted:proj_restricted:session_selective:api.resend.com")
             .await;
         let cached = cached.expect("should be cached");
         assert_eq!(cached, response);
@@ -4760,12 +5520,51 @@ mod tests {
             type_: type_.to_string(),
             value_source: "inline".to_string(),
             encrypted_value: None,
-            op_ref: None,
+            source_ref: None,
             host_pattern: host_pattern.to_string(),
             path_pattern: None,
             injection_config: None,
             metadata: None,
             ..Default::default()
+        }
+    }
+
+    /// Where a value is read from fails closed: only `inline` opens the
+    /// stored ciphertext, a source needs a reference and a vault of the
+    /// key's own, and a provider the row names is never taken for pasted.
+    #[test]
+    fn a_value_is_read_from_its_own_vaults_source_or_not_at_all() {
+        let row =
+            |value_source: &str, source_ref: Option<&str>, vault: Option<&str>| db::SecretRow {
+                value_source: value_source.to_string(),
+                source_ref: source_ref.map(str::to_string),
+                workspace_id: vault.map(str::to_string),
+                ..secret_row("generic", "api.example.com")
+            };
+        let pasted = row("inline", Some("op://ignored/item/field"), Some("v1"));
+        assert_eq!(secret_value_origin(&pasted), ValueOrigin::Inline);
+
+        let sourced = row("bitwarden", Some("bw://item/password"), Some("v1"));
+        assert_eq!(
+            secret_value_origin(&sourced),
+            ValueOrigin::Source(SourceValue {
+                secret_id: sourced.id.clone(),
+                vault_id: "v1".to_string(),
+                provider: "bitwarden".to_string(),
+                source_ref: "bw://item/password".to_string(),
+                generation: None,
+            })
+        );
+
+        for unusable in [
+            row("onepassword", None, Some("v1")),
+            row("onepassword", Some("op://v/i/f"), None),
+            row("", None, Some("v1")),
+        ] {
+            assert!(
+                matches!(secret_value_origin(&unusable), ValueOrigin::Unusable(_)),
+                "{unusable:?}"
+            );
         }
     }
 
@@ -5621,6 +6420,7 @@ mod tests {
                 value: format!("Bearer {token}").into(),
             }],
             secret: None,
+            llm: None,
             service: None,
             allow_plain_http: false,
         }
@@ -6390,6 +7190,7 @@ mod deferred_injection_tests {
                     value: "Bearer cached".to_string().into(),
                 }],
                 secret: None,
+                llm: None,
                 service: None,
                 allow_plain_http: false,
             }],
@@ -6440,6 +7241,7 @@ mod deferred_injection_tests {
                     value: "Bearer cached".to_string().into(),
                 }],
                 secret: None,
+                llm: None,
                 service: Some(common::service_ref::ServiceRef::app_connection(&conn.id)),
                 allow_plain_http: false,
             }],
@@ -6507,6 +7309,9 @@ mod app_preview_tests {
             self.touch();
         }
         async fn del_by_prefix(&self, _prefix: &str) {
+            self.touch();
+        }
+        async fn del_by_parts(&self, _head: &str, _part: &str) {
             self.touch();
         }
         async fn incr(&self, _key: &str, _ttl_secs: u64) -> Option<u64> {
@@ -6786,6 +7591,7 @@ mod connection_pins_tests {
                 name: id.into(),
                 scope: "workspace".into(),
             }),
+            llm: None,
             service: None,
             allow_plain_http: false,
         }
@@ -6815,6 +7621,215 @@ mod connection_pins_tests {
         let conns = [conn("c1")];
         assert_eq!(pins(None, Some("elsewhere")).choose(&rules, &conns), None);
         assert_eq!(pins(None, None).choose(&rules, &conns), None);
+    }
+
+    #[test]
+    fn the_proxy_user_pin_stands_where_it_names_an_llm_key_here() {
+        let rules = llm_key_selection_tests::anthropic_keys();
+        assert_eq!(pins(None, Some("sub-2")).choose(&rules, &[]), Some("sub-2"));
+    }
+
+    /// The key read before the rules are known is the one the request may
+    /// go with: the header's over the proxy username's, as `choose` has it,
+    /// so a key the header overrides is never waited on.
+    #[test]
+    fn the_key_named_is_the_headers_over_the_proxy_users() {
+        assert_eq!(pins(Some("sub-1"), Some("sub-2")).named(), Some("sub-1"));
+        assert_eq!(pins(None, Some("sub-2")).named(), Some("sub-2"));
+        assert_eq!(pins(None, None).named(), None);
+        let rules = llm_key_selection_tests::anthropic_keys();
+        let both = pins(Some("sub-1"), Some("sub-2"));
+        assert_eq!(both.named(), both.choose(&rules, &[]));
+    }
+}
+
+#[cfg(test)]
+mod llm_key_selection_tests {
+    use super::*;
+    use inject::llm_choice::{LlmKey, Rests};
+
+    const HOST: &str = "api.anthropic.com";
+
+    fn llm_rule(id: &str, rank: u16) -> InjectionRule {
+        InjectionRule {
+            path_pattern: "*".into(),
+            injections: vec![Injection::SetHeader {
+                name: "x-api-key".into(),
+                value: id.to_string().into(),
+            }],
+            secret: None,
+            llm: Some(LlmKey {
+                id: id.into(),
+                name: format!("{id} name"),
+                provider: "anthropic".into(),
+                rank,
+                subscription: true,
+                unavailable: false,
+                version: 0,
+                deferred: false,
+            }),
+            service: Some(common::service_ref::ServiceRef::secret(id)),
+            allow_plain_http: false,
+        }
+    }
+
+    /// A session's two Claude subscriptions, `sub-1` ranked first.
+    pub(super) fn anthropic_keys() -> Vec<InjectionRule> {
+        vec![llm_rule("sub-1", 0), llm_rule("sub-2", 1)]
+    }
+
+    /// The LLM keys a selection puts on the request, its app pin, the keys
+    /// it lists to the agent, and the keys it may move to.
+    fn chosen(
+        selection: SecretSelection,
+    ) -> (Vec<String>, Option<String>, Vec<String>, Vec<String>) {
+        let SecretSelection::Rules {
+            rules,
+            app_pin,
+            advertised,
+            llm_fallbacks,
+            ..
+        } = selection
+        else {
+            panic!("expected rules, got {selection:?}");
+        };
+        let ids = |rules: &[InjectionRule]| {
+            rules
+                .iter()
+                .filter_map(|rule| rule.llm.as_ref().map(|key| key.id.clone()))
+                .collect()
+        };
+        let advertised = advertised.into_iter().map(|choice| choice.id).collect();
+        (ids(&rules), app_pin, advertised, ids(&llm_fallbacks))
+    }
+
+    #[test]
+    fn no_pin_goes_with_the_first_key_and_may_move_to_the_next() {
+        let selection = select_secret_rules(
+            anthropic_keys(),
+            &[],
+            HOST,
+            Some("/v1/messages"),
+            None,
+            &Rests::new(),
+        );
+        assert_eq!(
+            chosen(selection),
+            (
+                vec!["sub-1".into()],
+                None,
+                vec!["sub-1".into(), "sub-2".into()],
+                vec!["sub-2".into()]
+            )
+        );
+    }
+
+    #[test]
+    fn a_resting_first_key_is_passed_over() {
+        let rests = Rests::from([("sub-1".to_string(), u64::MAX)]);
+        let selection = select_secret_rules(
+            anthropic_keys(),
+            &[],
+            HOST,
+            Some("/v1/messages"),
+            None,
+            &rests,
+        );
+        let (ids, _, _, fallbacks) = chosen(selection);
+        assert_eq!(ids, ["sub-2"]);
+        assert!(fallbacks.is_empty());
+    }
+
+    #[test]
+    fn a_pin_goes_with_the_key_it_names_and_is_no_app_pin() {
+        let selection = select_secret_rules(
+            anthropic_keys(),
+            &[],
+            HOST,
+            Some("/v1/messages"),
+            Some("sub-2"),
+            &Rests::new(),
+        );
+        let (ids, app_pin, _, fallbacks) = chosen(selection);
+        assert_eq!(ids, ["sub-2"]);
+        assert_eq!(app_pin, None);
+        assert!(fallbacks.is_empty());
+    }
+
+    /// A named key that cannot be read, scoped to `/v1/*`, is reported to a
+    /// request on its path, and not to one on another path, which it would
+    /// never serve.
+    #[test]
+    fn an_unreadable_key_is_reported_only_on_its_paths() {
+        let unavailable = |path| {
+            let mut first = llm_rule("sub-1", 0);
+            first.path_pattern = "/v1/*".into();
+            first.injections.clear();
+            if let Some(key) = first.llm.as_mut() {
+                key.unavailable = true;
+            }
+            let rules = vec![first, llm_rule("sub-2", 1)];
+            let SecretSelection::Rules {
+                rules, unavailable, ..
+            } = select_secret_rules(rules, &[], HOST, Some(path), Some("sub-1"), &Rests::new())
+            else {
+                panic!("expected rules");
+            };
+            assert!(rules.iter().all(|rule| rule.llm.is_none()), "{rules:?}");
+            unavailable
+        };
+        assert_eq!(unavailable("/v1/messages").as_deref(), Some("sub-1"));
+        assert_eq!(unavailable("/health"), None);
+    }
+
+    /// Two custom secrets fill one slot and the pin names an LLM key: the
+    /// custom secrets still need a choice, and the pin is no unknown one.
+    #[test]
+    fn an_llm_key_pin_leaves_colliding_custom_secrets_ambiguous() {
+        let custom = |id: &str| InjectionRule {
+            secret: Some(inject::secret_choice::SecretRef {
+                id: id.into(),
+                name: id.into(),
+                scope: "workspace".into(),
+            }),
+            llm: None,
+            injections: vec![Injection::SetHeader {
+                name: "x-team".into(),
+                value: id.to_string().into(),
+            }],
+            ..llm_rule(id, 0)
+        };
+        let mut rules = anthropic_keys();
+        rules.extend([custom("c1"), custom("c2")]);
+        let selection = select_secret_rules(
+            rules,
+            &[],
+            HOST,
+            Some("/v1/messages"),
+            Some("sub-2"),
+            &Rests::new(),
+        );
+        assert!(
+            matches!(selection, SecretSelection::Ambiguous(_)),
+            "{selection:?}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_pin_is_answered_with_every_llm_key() {
+        let rules = anthropic_keys();
+        assert!(unknown_pin_choices(Some("sub-2"), &rules, &[], HOST).is_none());
+        assert!(unknown_pin_choices(None, &rules, &[], HOST).is_none());
+
+        let choices = unknown_pin_choices(Some("sub-3"), &rules, &[], HOST).expect("refused");
+        let json = serde_json::to_value(&choices).expect("json");
+        assert_eq!(
+            json,
+            serde_json::json!([
+                {"id": "sub-1", "label": "sub-1 name", "provider": "anthropic", "display_name": "Anthropic", "host": HOST},
+                {"id": "sub-2", "label": "sub-2 name", "provider": "anthropic", "display_name": "Anthropic", "host": HOST},
+            ])
+        );
     }
 }
 

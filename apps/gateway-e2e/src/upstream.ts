@@ -103,6 +103,11 @@ export interface StubUpstream {
   /** What the stub answers with. Defaults to `200 {}`. */
   respond(response: StubResponse): void;
   /**
+   * Answer each request by what it carries, e.g. by the credential on it.
+   * Replaces `respond` and a stream until set again.
+   */
+  respondBy(answer: (req: RecordedRequest) => StubResponse): void;
+  /**
    * Answer in timed chunks instead of one write.
    *
    * A gateway that buffers to EOF and a gateway that streams are
@@ -285,6 +290,7 @@ export const startStubUpstream = async (
   const received: RecordedRequest[] = [];
   let fallback: StubResponse = { status: 200, body: "{}" };
   let streamed: StubStream | undefined;
+  let answerBy: ((req: RecordedRequest) => StubResponse) | undefined;
   const waiters = new Set<CountWaiter>();
 
   const writeStream = async (
@@ -325,12 +331,17 @@ export const startStubUpstream = async (
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
     req.on("end", () => {
-      received.push(record(req, Buffer.concat(chunks).toString("utf8")));
+      const seen = record(req, Buffer.concat(chunks).toString("utf8"));
+      received.push(seen);
       for (const w of waiters) {
         if (received.length >= w.count) {
           waiters.delete(w);
           w.resolve();
         }
+      }
+      if (answerBy !== undefined) {
+        void writeFallback(res, answerBy(seen)).catch(() => undefined);
+        return;
       }
       if (streamed !== undefined) {
         // An explicit catch, not a bare `void`: a rejection here would surface
@@ -457,14 +468,21 @@ export const startStubUpstream = async (
     cert: tls?.cert,
     url: (path: string) =>
       `${scheme}://${authority}${path.startsWith("/") ? path : `/${path}`}`,
+    respondBy: (answer) => {
+      answerBy = answer;
+      streamed = undefined;
+    },
     respond: (response: StubResponse) => {
       fallback = response;
+      answerBy = undefined;
       // Cleared, because `handle` checks the stream first: leaving it set would
       // make every later respond() on this stub silently do nothing.
       streamed = undefined;
     },
     respondStream: (stream: StubStream) => {
       streamed = stream;
+      // Cleared, because `handle` answers by `answerBy` first.
+      answerBy = undefined;
     },
     requests: () => received,
     openConnections: () => open,

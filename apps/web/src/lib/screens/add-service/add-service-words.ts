@@ -2,6 +2,11 @@ import { hostPatternSchema } from "@onecli/api/validations/secret";
 import { V2ApiError } from "@/lib/api/v2-client";
 import type { App } from "@/lib/api/v2-apps";
 import type { NewKey } from "@/lib/api/v2-services";
+import {
+  keyValueOf,
+  type KeySource,
+  type KeyValueInput,
+} from "@/lib/api/v2-sources";
 
 /**
  * The rules of `POST /v2/vaults/{id}/services`, checked before the call so
@@ -29,6 +34,7 @@ export const LLM_PROVIDERS = [
     name: "Anthropic",
     icon: "/icons/anthropic.svg",
     darkIcon: "/icons/anthropic-light.svg",
+    host: "api.anthropic.com",
     keyLabel: "Anthropic API key",
     keyUrl: "https://platform.claude.com/settings/keys",
     planLabel: "Claude subscription",
@@ -39,6 +45,7 @@ export const LLM_PROVIDERS = [
     name: "OpenAI",
     icon: "/icons/openai-mark.svg",
     darkIcon: "/icons/openai-mark-light.svg",
+    host: "api.openai.com",
     keyLabel: "OpenAI API key",
     keyUrl: "https://platform.openai.com/api-keys",
     planLabel: "ChatGPT subscription",
@@ -223,11 +230,15 @@ const kept = <T extends string>(
   return out;
 };
 
-/** Only the fields the chosen way reads are checked. */
-export const apiKeyProblems = (fields: ApiKeyFields): ApiKeyProblems =>
+/** Only the fields the chosen way reads are checked, and the value only
+ *  when it is pasted (`sourced`: it is read from a secret manager). */
+export const apiKeyProblems = (
+  fields: ApiKeyFields,
+  sourced = false,
+): ApiKeyProblems =>
   kept({
     name: nameProblem(fields.name),
-    value: valueProblem(fields.value),
+    value: sourced ? null : valueProblem(fields.value),
     host: hostProblem(fields.host),
     header: fields.sentAs === "header" ? headerProblem(fields.header) : null,
     param: fields.sentAs === "param" ? paramProblem(fields.param) : null,
@@ -254,14 +265,17 @@ export const apiKeyInjection = (
   }
 };
 
-/** The body for an API key. Call only when `apiKeyProblems` found none. */
-export const apiKeyBody = (fields: ApiKeyFields): NewKey => {
+/** The body for an API key: its pasted value, or the source it reads it
+ *  from. Call only when `apiKeyProblems` found none. */
+export const apiKeyBody = (
+  fields: ApiKeyFields,
+  source: KeySource | null = null,
+): NewKey => {
   const path = fields.sentAs === "path" ? "" : fields.path.trim();
   return {
     kind: "api_key",
     name: fields.name.trim(),
-    // A pasted key often ends with a line break, which is not part of it.
-    value: fields.value.trim(),
+    ...keyValueOf(fields.value, source),
     hostPattern: fields.host.trim(),
     ...(path ? { pathPattern: path } : {}),
     injectionConfig: apiKeyInjection(fields),
@@ -270,18 +284,18 @@ export const apiKeyBody = (fields: ApiKeyFields): NewKey => {
 
 export interface LlmKeyFields {
   provider: LlmProvider;
-  value: string;
+  value: KeyValueInput;
 }
 
 /**
  * The body for an LLM key. Call only when `valueProblem` found none. It
- * has no name: the API names it by the kind of key ("Anthropic API key",
- * then "Anthropic API key 2"; "Claude account" for a pasted subscription
- * token), and never after anything in the key, since an agent session can read a name.
+ * has no name: the API names it by the kind of key and what the provider
+ * says of it ("Claude account (ada@example.com)", "Anthropic API key
+ * (Acme)"), or the kind alone when the provider says nothing.
  */
 export const llmKeyBody = (fields: LlmKeyFields): NewKey => ({
   kind: "llm_key",
-  value: fields.value.trim(),
+  ...fields.value,
   provider: fields.provider,
 });
 
@@ -365,54 +379,102 @@ export const connectProblem = (
   }
 };
 
-/** How many apps the grid shows at a time. */
-export const APPS_PER_PAGE = 16;
+/** How many apps the grid shows at a time: with the tile that asks for a
+ *  missing app, which leads every page, four rows of four. */
+export const APPS_PER_PAGE = 15;
 
 /**
- * The apps the most organizations connect, so the first page shows what a
- * person most likely came for (ranked from usage, 30 Nov 2026; recount now
- * and then). The rest follow in the list's own order.
+ * The apps that lead the grid, in this order: a choice of ours, not a
+ * count. The people who set OneCLI up are developers giving an agent their
+ * tools, so the first page is the tools a developer's agent works with.
+ * The rest follow in the list's own order.
  */
-export const POPULAR_APPS: readonly string[] = [
-  // Grouped by family, so an app sits beside its siblings: Google, GitHub,
-  // Microsoft, then the rest by count.
+export const LEADING_APPS: readonly string[] = [
+  // The LLM providers, which only All services lists.
+  "anthropic",
+  "openai",
+  // The first page: what a developer's agent is given first.
+  "github",
+  "linear",
+  "aws",
+  "notion",
+  "supabase",
+  "vercel",
+  "cloudflare",
+  "sentry",
+  "attio",
+  "flyio",
+  "fathom",
+  "fireflies",
+  "granola",
+  "posthog",
+  // The second way in to two of them.
+  "github-app",
+  "aws-role",
+  // More of a developer's tools.
+  "gitlab",
+  "bitbucket",
+  "jira",
+  "stripe",
+  "datadog",
+  "pagerduty",
+  "resend",
+  // Then mail, calendars and documents, each family together.
   "gmail",
   "google-calendar",
   "google-drive",
   "google-sheets",
-  "github",
-  "github-app",
   "outlook-mail",
   "outlook-calendar",
   "microsoft-word",
-  "notion",
-  "linear",
   "linkedin",
-  "vercel",
-  "supabase",
-  "cloudflare",
   "google-search-console",
 ];
 
-/** The popular apps first, in their order; then the rest as they came. */
-export const popularFirst = (apps: readonly App[]): App[] => {
-  const rank = new Map(POPULAR_APPS.map((id, n) => [id, n]));
-  const popular = [...apps]
+/**
+ * The LLM providers as tiles of the apps grid, for All services. A provider
+ * is no app: nothing connects it. Its tile is a way to its tab, where its
+ * key is added, so a press on one opens the LLM key tab (`isLlmProvider`
+ * tells them from an app, whose id is never a provider's).
+ */
+export const LLM_PROVIDER_TILES: readonly App[] = LLM_PROVIDERS.map(
+  ({ id, name, icon, darkIcon }) => ({
+    id,
+    name,
+    description: "",
+    icon,
+    darkIcon,
+    connection: "api_key",
+    database: false,
+    setup: "ready",
+    available: true,
+  }),
+);
+
+/** The leading apps first, in their order; then the rest as they came. */
+export const leadingFirst = (apps: readonly App[]): App[] => {
+  const rank = new Map(LEADING_APPS.map((id, n) => [id, n]));
+  const leading = [...apps]
     .filter((app) => rank.has(app.id))
     .sort((a, b) => (rank.get(a.id) ?? 0) - (rank.get(b.id) ?? 0));
   const rest = apps.filter((app) => !rank.has(app.id));
-  return [...popular, ...rest];
+  return [...leading, ...rest];
 };
 
 /**
  * The apps whose name holds what was typed. With nothing typed, the
- * popular ones lead; a search keeps the list's own (alphabetical) order.
+ * leading ones come first. A search lists by name, whatever leads the
+ * grid (the LLM providers' tiles too): the person is reading names.
  */
 export const matchingApps = (apps: readonly App[], query: string): App[] => {
   const q = query.trim().toLowerCase();
   return q === ""
-    ? popularFirst(apps)
-    : apps.filter((app) => app.name.toLowerCase().includes(q));
+    ? leadingFirst(apps)
+    : apps
+        .filter((app) => app.name.toLowerCase().includes(q))
+        .sort((a, b) =>
+          a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
+        );
 };
 
 export interface AppsPage {

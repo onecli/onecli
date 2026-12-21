@@ -16,7 +16,10 @@ vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
 const api = vi.hoisted(() => ({
   list: vi.fn<
-    (vaultId: string, cursor?: string | null) => Promise<V2Page<Service>>
+    (
+      vaultId: string,
+      options?: { cursor?: string | null },
+    ) => Promise<V2Page<Service>>
   >(),
 }));
 vi.mock("@/lib/api/v2-services", () => api);
@@ -61,9 +64,9 @@ describe("every service of a vault, for a picker", () => {
       .mockResolvedValueOnce({ data: services(101, 1), nextCursor: null });
     const { client, result } = await read();
     expect(api.list.mock.calls).toEqual([
-      ["v1", null],
-      ["v1", "c2"],
-      ["v1", "c3"],
+      ["v1", { cursor: null }],
+      ["v1", { cursor: "c2" }],
+      ["v1", { cursor: "c3" }],
     ]);
     expect(result.current.data?.services.map((service) => service.id)).toEqual(
       services(1, 101).map((service) => service.id),

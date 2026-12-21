@@ -153,7 +153,7 @@ describe("a session's services", () => {
         message: `A service for 127.0.0.1 is in this agent session, but what agents may do with it is not set. Ask your person to set it: ${page}`,
         provider: "127.0.0.1",
         service_id: secretId,
-        manage_url: page,
+        url: page,
       });
       // One request reached the stub, with no credential.
       const seen = await upstream.waitForRequests(1);
@@ -169,6 +169,7 @@ describe("a session's services", () => {
         reason:
           "This agent session includes a service for this host, but what agents may do with it is not set. Ask your person to set it. The request would be sent with no credential.",
         service: { id: secretId, kind: "secret" },
+        url: page,
       });
       expect(upstream.requests()).toHaveLength(1);
     },
@@ -216,7 +217,7 @@ describe("a session's services", () => {
         message: `A service for 127.0.0.1 is in this agent session, but this vault is set to never give it to agents, so the call went out without it. Only your person can change that: ${page}`,
         provider: "127.0.0.1",
         service_id: secretId,
-        manage_url: page,
+        url: page,
       });
       // It left the gateway, with no credential.
       const seen = await upstream.waitForRequests(1);
@@ -233,6 +234,7 @@ describe("a session's services", () => {
         reason:
           "This agent session includes a service for this host, but this vault is set to never give it to agents. Only your person can change that. The request would be sent with no credential.",
         service: { id: secretId, kind: "secret" },
+        url: page,
       });
       expect(upstream.requests()).toHaveLength(1);
     },
@@ -283,7 +285,7 @@ describe("a session's services", () => {
         "A person can add it on the session's page",
       );
       // The link is the session's page on its vault.
-      expect(link(body.manage_url ?? "")).toEqual({
+      expect(link(body.url ?? "")).toEqual({
         page: `${GATEWAY_APP_URL}/v/${cx.ids.vault}`,
         query: { session: cx.ids.session },
       });
@@ -415,7 +417,7 @@ describe("a session's services", () => {
       const body = stringFields(res.json());
       expect(body.error).toBe("credential_unavailable");
       expect(body.service_id).toBe(secretId);
-      expect(link(body.manage_url ?? "")).toEqual({
+      expect(link(body.url ?? "")).toEqual({
         page: `${GATEWAY_APP_URL}/v/${cx.ids.vault}`,
         query: { service: secretId },
       });

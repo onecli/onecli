@@ -392,6 +392,7 @@ mod tests {
             session_id: Some("session".into()),
             session_name: None,
             session_token: "not-a-onecli-token".into(),
+            unclaimed_until_ms: None,
         }
     }
 

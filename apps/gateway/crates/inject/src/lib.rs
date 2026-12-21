@@ -7,6 +7,7 @@
 //! - Path pattern matching for injection rules
 
 pub mod default_interceptions;
+pub mod llm_choice;
 pub mod secret_choice;
 pub mod secret_inject;
 
@@ -20,7 +21,6 @@ use hyper::Request;
 use regex::Regex;
 use tracing::warn;
 
-use external_source::ExternalSourceCredential;
 pub use secret::Secret;
 
 // ── Data types ──────────────────────────────────────────────────────────
@@ -37,15 +37,24 @@ pub enum Injection {
         name: String,
         value: Secret,
     },
-    /// Replace a header only if it already exists in the request.
-    /// Used for OAuth: replace Authorization when the SDK sends the exchange
-    /// request, but leave x-api-key untouched on subsequent requests.
-    ReplaceHeader {
-        name: String,
-        value: Secret,
-    },
+    /// Remove the client's header `name`, which the rule's credential stands
+    /// in for (an Anthropic key sent in the header the agent did not use).
+    /// Applied after its rule's credential, and only when it went on, as
+    /// [`Injection::AddHeaderItem`] is: a credential that cannot be written
+    /// leaves the request as the agent sent it.
     RemoveHeader {
         name: String,
+    },
+    /// Add `item` to the comma-separated list in header `name`, keeping the
+    /// items the client listed, for a credential that is only read with a
+    /// flag beside it: an Anthropic OAuth token needs
+    /// `anthropic-beta: oauth-2025-04-20`. Applied after its rule's
+    /// credential, and only when it went on, so it travels with the
+    /// credential and never without it. Not counted as an injection of its
+    /// own.
+    AddHeaderItem {
+        name: String,
+        item: String,
     },
     /// Add or replace a URL query parameter.
     SetParam {
@@ -83,6 +92,9 @@ pub struct InjectionRule {
     /// The custom (generic) secret this rule came from, if any. Drives
     /// per-request disambiguation (`secret_choice`).
     pub secret: Option<secret_choice::SecretRef>,
+    /// The LLM key this rule came from, if any. Drives the per-request
+    /// choice among one provider's keys (`llm_choice`).
+    pub llm: Option<llm_choice::LlmKey>,
     /// The service whose value this rule carries (any secret, or an app
     /// connection), for the request log. Ids only: the event copies this
     /// ref out and never holds the rule.
@@ -167,7 +179,7 @@ impl ProxyLane {
 pub struct ProxyCredential {
     /// The username, when the pair had one. Carries no identity (the token
     /// does): it selects the [`ProxyLane`], and a service for the connection
-    /// ([`Self::connection_id`]).
+    /// ([`Self::service_id`]).
     pub user: Option<String>,
     /// The session token. May be empty; callers reject that.
     pub token: String,
@@ -261,8 +273,11 @@ pub fn apply_injections_tracked(
         if !path_matches(request_path, &rule.path_pattern) {
             continue;
         }
-        let before = count;
-
+        // The rule's credential first. What only goes with it (the agent's
+        // header it stands in for, a flag it needs) follows once it is on,
+        // so a credential that cannot be written leaves the request as the
+        // agent sent it, and counts as nothing.
+        let mut applied = 0;
         for injection in &rule.injections {
             match injection {
                 Injection::SetHeader { name, value } => {
@@ -271,7 +286,7 @@ pub fn apply_injections_tracked(
                         HeaderValue::from_str(value.expose()),
                     ) {
                         headers.insert(header_name, header_value);
-                        count += 1;
+                        applied += 1;
                     } else {
                         warn!(
                             header = %name,
@@ -279,30 +294,13 @@ pub fn apply_injections_tracked(
                         );
                     }
                 }
-                Injection::ReplaceHeader { name, value } => {
-                    if let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) {
-                        if headers.contains_key(&header_name) {
-                            if let Ok(header_value) = HeaderValue::from_str(value.expose()) {
-                                headers.insert(header_name, header_value);
-                                count += 1;
-                            }
-                        }
-                    }
-                }
-                Injection::RemoveHeader { name } => {
-                    if let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) {
-                        if headers.remove(&header_name).is_some() {
-                            count += 1;
-                        }
-                    }
-                }
                 Injection::SetParam { name, value } => {
                     apply_set_param(request_path, name, value.expose());
-                    count += 1;
+                    applied += 1;
                 }
                 Injection::SetPath { template, value } => {
                     if apply_set_path(request_path, template, value.expose()) {
-                        count += 1;
+                        applied += 1;
                     }
                 }
                 Injection::ReplacePathRegex {
@@ -312,19 +310,70 @@ pub fn apply_injections_tracked(
                 } => {
                     if apply_replace_path_regex(request_path, pattern, replacement, value.expose())
                     {
-                        count += 1;
+                        applied += 1;
                     }
                 }
+                Injection::RemoveHeader { .. } | Injection::AddHeaderItem { .. } => {}
             }
         }
-        if count > before {
-            if let Some(service) = &rule.service {
-                common::service_ref::push_unique(&mut services, service);
+        if applied == 0 {
+            continue;
+        }
+        for injection in &rule.injections {
+            match injection {
+                Injection::RemoveHeader { name } => {
+                    if let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) {
+                        if headers.remove(&header_name).is_some() {
+                            applied += 1;
+                        }
+                    }
+                }
+                Injection::AddHeaderItem { name, item } => add_header_item(headers, name, item),
+                _ => {}
             }
+        }
+        count += applied;
+        if let Some(service) = &rule.service {
+            common::service_ref::push_unique(&mut services, service);
         }
     }
 
     (count, services)
+}
+
+/// Add `item` to the comma-separated list in header `name` unless it is
+/// listed already. The list stays on one line, since a server may read only
+/// the first, and keeps every item the client sent, in its order.
+fn add_header_item(headers: &mut hyper::HeaderMap, name: &str, item: &str) {
+    let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) else {
+        warn!(header = %name, "header item skipped: invalid header name");
+        return;
+    };
+    let list = {
+        let mut items: Vec<&str> = Vec::new();
+        for value in headers.get_all(&header_name) {
+            let Ok(text) = value.to_str() else {
+                warn!(header = %name, "header item skipped: the client's value is not text");
+                return;
+            };
+            items.extend(
+                text.split(',')
+                    .map(str::trim)
+                    .filter(|listed| !listed.is_empty()),
+            );
+        }
+        if items.iter().any(|listed| listed.eq_ignore_ascii_case(item)) {
+            return;
+        }
+        items.push(item);
+        items.join(",")
+    };
+    match HeaderValue::from_str(&list) {
+        Ok(list) => {
+            headers.insert(header_name, list);
+        }
+        Err(_) => warn!(header = %name, "header item skipped: invalid header value"),
+    }
 }
 
 /// The rules whose path pattern covers `request_path`, in order: the filter
@@ -358,11 +407,10 @@ pub fn secret_ids_on_path(rules: &[InjectionRule], request_path: &str) -> Vec<St
 }
 
 /// The names of the headers [`apply_injections`] sets on `request_path`:
-/// every `SetHeader` / `ReplaceHeader` of a matching rule whose value is a
-/// valid header value (one that is not is skipped there, and would leave the
-/// agent's own header in place). A replace of an absent header sets nothing,
-/// and there is nothing under its name to carry. What a request carries in
-/// these after injection is the credential, and only that.
+/// every `SetHeader` of a matching rule whose value is a valid header value
+/// (one that is not is skipped there, and would leave the agent's own header
+/// in place). What a request carries in these after injection is the
+/// credential, and only that.
 pub fn injected_header_names(rules: &[InjectionRule], request_path: &str) -> Vec<HeaderName> {
     let mut names: Vec<HeaderName> = Vec::new();
     for rule in rules {
@@ -370,9 +418,7 @@ pub fn injected_header_names(rules: &[InjectionRule], request_path: &str) -> Vec
             continue;
         }
         for injection in &rule.injections {
-            let (Injection::SetHeader { name, value } | Injection::ReplaceHeader { name, value }) =
-                injection
-            else {
+            let Injection::SetHeader { name, value } = injection else {
                 continue;
             };
             let (Ok(name), Ok(_)) = (
@@ -773,46 +819,6 @@ fn segment_matches(segment: &str, pattern: &str) -> bool {
                 && segment.len() >= prefix.len() + suffix.len()
         }
     }
-}
-
-// ── Vault credential → injection rules ──────────────────────────────
-
-/// Convert a vault credential to injection rules for a given hostname.
-/// Anthropic uses `x-api-key`, everything else defaults to `Authorization: Bearer`.
-pub fn external_source_credential_to_rules(
-    hostname: &str,
-    cred: &ExternalSourceCredential,
-) -> Vec<InjectionRule> {
-    let password = match cred.password.as_deref() {
-        Some(p) if !p.is_empty() => p,
-        _ => return vec![],
-    };
-
-    let injections = match hostname {
-        "api.anthropic.com" => vec![
-            Injection::SetHeader {
-                name: "x-api-key".to_string(),
-                value: password.to_string().into(),
-            },
-            Injection::RemoveHeader {
-                name: "authorization".to_string(),
-            },
-        ],
-        _ => vec![Injection::SetHeader {
-            name: "authorization".to_string(),
-            value: format!("Bearer {password}").into(),
-        }],
-    };
-
-    vec![InjectionRule {
-        path_pattern: "*".to_string(),
-        injections,
-        secret: None,
-        // An external vault's entry has no stored service id to name.
-        service: None,
-        // Nor a setting to allow it over clear text: never sent over http://.
-        allow_plain_http: false,
-    }]
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────
@@ -1423,6 +1429,7 @@ mod tests {
             path_pattern: path_pattern.to_string(),
             injections,
             secret: None,
+            llm: None,
             service: None,
             allow_plain_http: false,
         }
@@ -1461,20 +1468,6 @@ mod tests {
         // A skipped credential refuses even when the rest allow it.
         assert!(!cleartext_allowed(&[], &[], true));
         assert!(!cleartext_allowed(&[on], &[true], true));
-    }
-
-    #[test]
-    fn a_vault_rule_is_never_allowed_over_cleartext() {
-        let rules = external_source_credential_to_rules(
-            "api.example.com",
-            &ExternalSourceCredential {
-                username: None,
-                password: Some("p".to_string()),
-            },
-        );
-        assert!(!rules.is_empty());
-        assert!(rules.iter().all(|r| !r.allow_plain_http));
-        assert!(!cleartext_allowed(&rules, &[], false));
     }
 
     // ── the services a request carried ────────────────────────────────────
@@ -1552,16 +1545,10 @@ mod tests {
         let rules = vec![
             // Path does not match.
             from_service("/v2/*", "x-a", ServiceRef::secret("s1")),
-            // Matches, but a replace of an absent header does nothing.
+            // Matches, but removing an absent header does nothing.
             InjectionRule {
                 service: Some(ServiceRef::secret("s2")),
-                ..make_rule(
-                    "*",
-                    vec![Injection::ReplaceHeader {
-                        name: "authorization".into(),
-                        value: "v".into(),
-                    }],
-                )
+                ..make_rule("*", vec![remove_header("authorization")])
             },
             // Applies, but carries no service (an external vault's entry).
             make_rule("*", vec![set_header("x-b", "v")]),
@@ -1607,10 +1594,7 @@ mod tests {
             make_rule(
                 "*",
                 vec![
-                    Injection::ReplaceHeader {
-                        name: "authorization".into(),
-                        value: "Bearer t".into(),
-                    },
+                    set_header("authorization", "Bearer t"),
                     Injection::RemoveHeader {
                         name: "cookie".into(),
                     },
@@ -1785,45 +1769,114 @@ mod tests {
         assert_eq!(headers.get("authorization").unwrap(), "Bearer new-token");
     }
 
+    /// The rule an Anthropic OAuth token makes: the token, and its beta flag.
+    fn oauth_rule() -> InjectionRule {
+        oauth_rule_with("Bearer real-token")
+    }
+
+    fn oauth_rule_with(bearer: &str) -> InjectionRule {
+        make_rule(
+            "*",
+            vec![
+                set_header("authorization", bearer),
+                Injection::AddHeaderItem {
+                    name: "anthropic-beta".to_string(),
+                    item: "oauth-2025-04-20".to_string(),
+                },
+            ],
+        )
+    }
+
     #[test]
-    fn inject_replace_header_when_present() {
+    fn header_item_joins_the_clients_list_when_the_credential_goes_on() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer placeholder"),
+        );
+        headers.insert(
+            "anthropic-beta",
+            HeaderValue::from_static("claude-code-20250219, interleaved-thinking-2025-05-14"),
+        );
+
+        let count = apply_injections(&mut headers, &mut "/".to_string(), &[oauth_rule()]);
+        // The flag is not an injection of its own.
+        assert_eq!(count, 1);
+        assert_eq!(headers.get("authorization").unwrap(), "Bearer real-token");
+        assert_eq!(
+            headers.get("anthropic-beta").unwrap(),
+            "claude-code-20250219,interleaved-thinking-2025-05-14,oauth-2025-04-20"
+        );
+    }
+
+    #[test]
+    fn header_item_is_the_whole_list_when_the_client_sent_none() {
         let mut headers = hyper::HeaderMap::new();
         headers.insert(
             "authorization",
             HeaderValue::from_static("Bearer placeholder"),
         );
 
-        let rules = vec![make_rule(
-            "*",
-            vec![Injection::ReplaceHeader {
-                name: "authorization".to_string(),
-                value: "Bearer real-token".to_string().into(),
-            }],
-        )];
-
-        let count = apply_injections(&mut headers, &mut "/".to_string(), &rules);
-        assert_eq!(count, 1);
-        assert_eq!(headers.get("authorization").unwrap(), "Bearer real-token");
+        apply_injections(&mut headers, &mut "/".to_string(), &[oauth_rule()]);
+        assert_eq!(headers.get("anthropic-beta").unwrap(), "oauth-2025-04-20");
     }
 
     #[test]
-    fn inject_replace_header_skips_when_absent() {
+    fn header_item_listed_already_leaves_the_header_as_sent() {
         let mut headers = hyper::HeaderMap::new();
-        headers.insert("x-api-key", HeaderValue::from_static("temp-key"));
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer placeholder"),
+        );
+        headers.insert(
+            "anthropic-beta",
+            HeaderValue::from_static("claude-code-20250219, OAuth-2025-04-20"),
+        );
 
-        let rules = vec![make_rule(
-            "*",
-            vec![Injection::ReplaceHeader {
-                name: "authorization".to_string(),
-                value: "Bearer real-token".to_string().into(),
-            }],
-        )];
+        apply_injections(&mut headers, &mut "/".to_string(), &[oauth_rule()]);
+        assert_eq!(
+            headers.get("anthropic-beta").unwrap(),
+            "claude-code-20250219, OAuth-2025-04-20"
+        );
+    }
 
-        let count = apply_injections(&mut headers, &mut "/".to_string(), &rules);
+    #[test]
+    fn header_item_folds_several_lines_into_one() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer placeholder"),
+        );
+        headers.append("anthropic-beta", HeaderValue::from_static("a-2025-01-01"));
+        headers.append("anthropic-beta", HeaderValue::from_static("b-2025-01-01"));
+
+        apply_injections(&mut headers, &mut "/".to_string(), &[oauth_rule()]);
+        let lines: Vec<_> = headers.get_all("anthropic-beta").iter().collect();
+        assert_eq!(lines, ["a-2025-01-01,b-2025-01-01,oauth-2025-04-20"]);
+    }
+
+    /// A token that cannot be a header value is skipped, and its flag with
+    /// it: the flag never goes on without its credential.
+    #[test]
+    fn header_item_never_goes_on_without_the_credential() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(
+            "anthropic-beta",
+            HeaderValue::from_static("claude-code-20250219"),
+        );
+
+        let (count, services) = apply_injections_tracked(
+            &mut headers,
+            &mut "/".to_string(),
+            &[oauth_rule_with("Bearer bad\nvalue")],
+        );
         assert_eq!(count, 0);
+        assert!(services.is_empty());
         assert!(headers.get("authorization").is_none());
-        // x-api-key untouched
-        assert_eq!(headers.get("x-api-key").unwrap(), "temp-key");
+        assert_eq!(
+            headers.get("anthropic-beta").unwrap(),
+            "claude-code-20250219"
+        );
     }
 
     #[test]
@@ -1832,13 +1885,50 @@ mod tests {
         headers.insert("authorization", HeaderValue::from_static("Bearer token"));
         headers.insert("accept", HeaderValue::from_static("application/json"));
 
-        let rules = vec![make_rule("*", vec![remove_header("authorization")])];
+        let rules = vec![make_rule(
+            "*",
+            vec![set_header("x-api-key", "k"), remove_header("authorization")],
+        )];
 
         let count = apply_injections(&mut headers, &mut "/".to_string(), &rules);
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
         assert!(headers.get("authorization").is_none());
         // Other headers preserved
         assert_eq!(headers.get("accept").unwrap(), "application/json");
+    }
+
+    /// A credential that cannot be written takes what goes with it along:
+    /// the agent's header it stands in for stays, no flag is added, and the
+    /// rule counts as nothing and names no service. Built by the real rule
+    /// builder, so an OAuth token's whole rule is what is checked.
+    #[test]
+    fn a_credential_that_cannot_be_written_changes_nothing() {
+        let rule = InjectionRule {
+            service: Some(common::service_ref::ServiceRef::secret("sub")),
+            ..make_rule(
+                "*",
+                secret_inject::build_injections("anthropic", "sk-ant-oat01-bad\nvalue", None, None),
+            )
+        };
+        assert!(
+            rule.injections
+                .iter()
+                .any(|i| matches!(i, Injection::RemoveHeader { name } if name == "x-api-key")),
+            "{:?}",
+            rule.injections
+        );
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("x-api-key", HeaderValue::from_static("agent-key"));
+        headers.insert("anthropic-beta", HeaderValue::from_static("tools-1"));
+
+        let (count, services) =
+            apply_injections_tracked(&mut headers, &mut "/v1/messages".to_string(), &[rule]);
+
+        assert_eq!(count, 0);
+        assert!(services.is_empty(), "{services:?}");
+        assert_eq!(headers.get("x-api-key").unwrap(), "agent-key");
+        assert_eq!(headers.get("anthropic-beta").unwrap(), "tools-1");
+        assert!(headers.get("authorization").is_none());
     }
 
     #[test]
@@ -1846,10 +1936,13 @@ mod tests {
         let mut headers = hyper::HeaderMap::new();
         headers.insert("accept", HeaderValue::from_static("application/json"));
 
-        let rules = vec![make_rule("*", vec![remove_header("x-not-present")])];
+        let rules = vec![make_rule(
+            "*",
+            vec![set_header("x-api-key", "k"), remove_header("x-not-present")],
+        )];
 
         let count = apply_injections(&mut headers, &mut "/".to_string(), &rules);
-        assert_eq!(count, 0);
+        assert_eq!(count, 1);
     }
 
     #[test]
@@ -1907,60 +2000,6 @@ mod tests {
 
         let count = apply_injections(&mut headers, &mut "/anything".to_string(), &[]);
         assert_eq!(count, 0);
-    }
-
-    // ── external_source_credential_to_rules ──────────────────────────────────────
-
-    fn cred(password: Option<&str>) -> ExternalSourceCredential {
-        ExternalSourceCredential {
-            username: None,
-            password: password.map(|s| s.to_string()),
-        }
-    }
-
-    #[test]
-    fn external_source_cred_anthropic_uses_x_api_key() {
-        let rules =
-            external_source_credential_to_rules("api.anthropic.com", &cred(Some("sk-ant-123")));
-        assert_eq!(rules.len(), 1);
-        assert_eq!(rules[0].injections.len(), 2);
-        assert_eq!(
-            rules[0].injections[0],
-            Injection::SetHeader {
-                name: "x-api-key".to_string(),
-                value: "sk-ant-123".to_string().into(),
-            }
-        );
-        assert_eq!(
-            rules[0].injections[1],
-            Injection::RemoveHeader {
-                name: "authorization".to_string(),
-            }
-        );
-    }
-
-    #[test]
-    fn external_source_cred_default_uses_bearer() {
-        let rules =
-            external_source_credential_to_rules("api.openai.com", &cred(Some("sk-proj-abc")));
-        assert_eq!(rules.len(), 1);
-        assert_eq!(
-            rules[0].injections[0],
-            Injection::SetHeader {
-                name: "authorization".to_string(),
-                value: "Bearer sk-proj-abc".to_string().into(),
-            }
-        );
-    }
-
-    #[test]
-    fn external_source_cred_no_password_returns_empty() {
-        assert!(external_source_credential_to_rules("api.openai.com", &cred(None)).is_empty());
-    }
-
-    #[test]
-    fn external_source_cred_empty_password_returns_empty() {
-        assert!(external_source_credential_to_rules("api.openai.com", &cred(Some(""))).is_empty());
     }
 
     // ── SetParam ───────────────────────────────────────────────────────

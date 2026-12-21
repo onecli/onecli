@@ -35,6 +35,11 @@ export interface LlmInlineFieldProps {
   requestId?: string | null;
   /** What to do next, under the field when nothing went wrong. */
   hint?: React.ReactNode;
+  /** Draws the field inside something of the line's (the API key line's
+   *  secret manager button). Unset: the field alone. */
+  wrapField?: (field: React.ReactNode) => React.ReactNode;
+  /** There is something to send. Unset: the field is not empty. */
+  ready?: boolean;
 }
 
 /**
@@ -57,13 +62,14 @@ export const LlmInlineField = ({
   problem,
   requestId = null,
   hint,
+  wrapField = (field) => field,
+  ready = value.trim() !== "",
 }: LlmInlineFieldProps) => {
   const errorId = useId();
-  const empty = value.trim() === "";
 
   return (
     <LlmRow
-      label={
+      label={wrapField(
         <InputGroup className="h-8">
           <InputGroupAddon>
             <KeyRound aria-hidden="true" />
@@ -94,17 +100,17 @@ export const LlmInlineField = ({
               }
             }}
           />
-        </InputGroup>
-      }
+        </InputGroup>,
+      )}
       link={link}
       control={
         <>
           <Button
             type="button"
             size="icon"
-            variant={empty ? "secondary" : "brand"}
+            variant={ready ? "brand" : "secondary"}
             aria-label={submitLabel}
-            disabled={pending || empty}
+            disabled={pending || !ready}
             aria-busy={sending}
             onClick={onSubmit}
           >

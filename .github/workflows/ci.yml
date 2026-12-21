@@ -154,12 +154,13 @@ jobs:
               - 'packages/api/src/lib/trusted-origins-vectors.json'
               - '.github/workflows/ci.yml'
 
+      # The gateway's workspace test build fills most of the 14 GB the
+      # runner image leaves free. 22 GB leaves room to grow.
       - name: Free runner disk
         if: steps.changes.outputs.rust == 'true'
-        run: |
-          df -h /
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
-          df -h /
+        uses: ./.github/actions/free-disk
+        with:
+          need-gb: 22
 
       - name: Setup Node.js
         if: steps.changes.outputs.rust == 'true'
@@ -282,10 +283,10 @@ jobs:
         if: steps.changes.outputs.chart == 'true'
         run: node --test scripts/helm-chart.test.mjs
 
-  # The gateway binary, spawned per test against a cloned database. The job
-  # name stays the same so a branch rule that requires it still matches.
+  # The gateway binary, spawned per test against a cloned database. Its name,
+  # `E2E`, is the check the branch ruleset requires.
   e2e:
-    name: E2E (enterprise)
+    name: E2E
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -304,12 +305,13 @@ jobs:
               - 'packages/db/prisma/**'
               - '.github/workflows/ci.yml'
 
+      # The gateway target, node_modules and the Postgres image take about
+      # 12 GB of the 14 GB the runner image leaves free.
       - name: Free runner disk
         if: steps.changes.outputs.e2e == 'true'
-        run: |
-          df -h /
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
-          df -h /
+        uses: ./.github/actions/free-disk
+        with:
+          need-gb: 20
 
       - name: Setup Node.js
         if: steps.changes.outputs.e2e == 'true'

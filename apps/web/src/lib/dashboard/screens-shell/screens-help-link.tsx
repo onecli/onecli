@@ -6,6 +6,8 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
 } from "@onecli/ui/components/sidebar";
+import { cn } from "@onecli/ui/lib/utils";
+import { TOUCH_ROW_CLASS } from "@/lib/components/touch-target-classes";
 import { LoopIcon } from "@/lib/dashboard/shell/loop-icon";
 import { useNavIconLoop } from "@/lib/dashboard/shell/use-nav-icon-loop";
 
@@ -51,13 +53,18 @@ export const ScreensHelpLink = ({
   );
   return folded ? (
     <SidebarMenuItem>
-      <SidebarMenuButton asChild tooltip={title}>
+      <SidebarMenuButton asChild tooltip={title} className={TOUCH_ROW_CLASS}>
         {link}
       </SidebarMenuButton>
     </SidebarMenuItem>
   ) : (
     // The sidebar's own hairline, not the darker field border.
-    <Button variant="outline" size="sm" className="border-border" asChild>
+    <Button
+      variant="outline"
+      size="sm"
+      className={cn("border-border", TOUCH_ROW_CLASS)}
+      asChild
+    >
       {link}
     </Button>
   );

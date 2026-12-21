@@ -12,8 +12,8 @@ import {
 import { startIdempotencyCleanup } from "@onecli/api/lib/openapi/idempotency";
 import { buildCapability } from "@onecli/api/lib/build-capabilities";
 import { assertOneSessionSecret } from "@onecli/api/lib/session-secret";
-import { startSessionRequestCleanup } from "@onecli/api/services/agent-session-request-service";
 import { startAgentSessionRetention } from "@onecli/api/services/agent-session-retention-service";
+import { startSignupRetention } from "@onecli/api/services/agent-signup-retention-service";
 import { startCliSignInCleanup } from "@onecli/api/services/cli-auth-service";
 import { startServiceRetention } from "@onecli/api/services/service-retention-service";
 import { apiHooks, startJobs } from "@private/server";
@@ -65,11 +65,12 @@ export const serveApiServer = (): void => {
   startIdempotencyCleanup();
   // Daily: destroy vault services deleted more than 30 days ago.
   startServiceRetention();
-  // Hourly: delete agent session requests whose 15 minutes are over.
-  startSessionRequestCleanup();
   // Daily: delete agent sessions that ended or ran out more than 30 days
   // ago.
   startAgentSessionRetention();
+  // Hourly: delete the unclaimed accounts of agent sign-ups whose 7 days
+  // are over, and claimed sign-ups kept their 30 days.
+  startSignupRetention();
   // Every 10 minutes: revoke the device key of a confirmed `onecli login`
   // nobody picked up, and delete sign-ins whose code ended an hour ago.
   startCliSignInCleanup();

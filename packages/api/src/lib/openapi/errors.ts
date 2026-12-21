@@ -24,12 +24,6 @@ export const ERROR_STATUS = {
   idempotency_conflict: 422,
   precondition_required: 428,
   rate_limited: 429,
-  // The four answers of an agent session request's poll that is not done yet or never will
-  // be, with the names and the status RFC 8628 gives them.
-  authorization_pending: 400,
-  slow_down: 400,
-  access_denied: 400,
-  expired_token: 400,
   internal: 500,
   unavailable: 503,
 } as const satisfies Record<string, ContentfulStatusCode>;
@@ -49,10 +43,6 @@ const ERROR_CODE_LIST = [
   "idempotency_conflict",
   "precondition_required",
   "rate_limited",
-  "authorization_pending",
-  "slow_down",
-  "access_denied",
-  "expired_token",
   "internal",
   "unavailable",
 ] as const satisfies readonly ErrorCode[];
@@ -152,10 +142,17 @@ export const errorResponse = (
   details: ErrorDetail[] = [],
 ) => c.json(errorBody(c, code, message, details), ERROR_STATUS[code]);
 
-/** One detail per zod issue, the path joined by dots. */
+/**
+ * One detail per zod issue, the path joined by dots. A refinement names its
+ * own issue with `params: { issue }`, so a client can tell its refusals
+ * apart; any other issue is named by its zod code.
+ */
 export const zodDetails = (error: ZodError): ErrorDetail[] =>
   error.issues.map((issue) => ({
     field: issue.path.map(String).join("."),
-    issue: issue.code,
+    issue:
+      issue.code === "custom" && typeof issue.params?.issue === "string"
+        ? issue.params.issue
+        : issue.code,
     message: issue.message,
   }));

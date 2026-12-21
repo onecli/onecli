@@ -9,6 +9,9 @@ use base64::Engine;
 use common::util::parse_jwt_exp;
 use inject::Injection;
 
+mod github;
+pub use github::{github_target, GitHubTarget, GITHUB_APP_PROVIDER, GITHUB_PROVIDER};
+
 // ── Host rule ──────────────────────────────────────────────────────────
 
 /// Auth injection strategy for a specific host.
@@ -840,7 +843,7 @@ static APP_PROVIDERS: &[AppProvider] = &[
         body_transform: None,
     },
     AppProvider {
-        provider: "github",
+        provider: GITHUB_PROVIDER,
         display_name: "GitHub",
         host_rules: &[
             HostRule {
@@ -857,8 +860,25 @@ static APP_PROVIDERS: &[AppProvider] = &[
                 intercept: false,
                 credential_host_field: None,
             },
+            // A gist is a git repository too. Only a person's own account
+            // reaches it: a GitHub App has no gist host.
+            HostRule {
+                pattern: HostPattern::Exact("gist.github.com"),
+                path_prefix: None,
+                strategy: AuthStrategy::BasicXAccessToken,
+                intercept: false,
+                credential_host_field: None,
+            },
             HostRule {
                 pattern: HostPattern::Exact("raw.githubusercontent.com"),
+                path_prefix: None,
+                strategy: AuthStrategy::Bearer,
+                intercept: false,
+                credential_host_field: None,
+            },
+            // Release assets (`gh release upload`).
+            HostRule {
+                pattern: HostPattern::Exact("uploads.github.com"),
                 path_prefix: None,
                 strategy: AuthStrategy::Bearer,
                 intercept: false,
@@ -874,7 +894,7 @@ static APP_PROVIDERS: &[AppProvider] = &[
         body_transform: None,
     },
     AppProvider {
-        provider: "github-app",
+        provider: GITHUB_APP_PROVIDER,
         display_name: "GitHub App",
         host_rules: &[
             HostRule {
@@ -893,6 +913,13 @@ static APP_PROVIDERS: &[AppProvider] = &[
             },
             HostRule {
                 pattern: HostPattern::Exact("raw.githubusercontent.com"),
+                path_prefix: None,
+                strategy: AuthStrategy::Bearer,
+                intercept: false,
+                credential_host_field: None,
+            },
+            HostRule {
+                pattern: HostPattern::Exact("uploads.github.com"),
                 path_prefix: None,
                 strategy: AuthStrategy::Bearer,
                 intercept: false,
@@ -4267,14 +4294,30 @@ mod tests {
 
     #[test]
     fn providers_for_known_hosts() {
-        let github_hosts = ["api.github.com", "github.com", "raw.githubusercontent.com"];
+        let github_hosts = [
+            "api.github.com",
+            "github.com",
+            "raw.githubusercontent.com",
+            "uploads.github.com",
+        ];
         for host in github_hosts {
             let providers = providers_for_host(host);
             assert!(
                 providers.contains(&"github"),
                 "{host}: expected github provider"
             );
+            assert!(
+                providers.contains(&GITHUB_APP_PROVIDER),
+                "{host}: expected github-app provider"
+            );
         }
+    }
+
+    #[test]
+    fn a_gist_is_reached_with_a_persons_account_only() {
+        let providers = providers_for_host("gist.github.com");
+        assert!(providers.contains(&GITHUB_PROVIDER));
+        assert!(!providers.contains(&GITHUB_APP_PROVIDER));
     }
 
     #[test]

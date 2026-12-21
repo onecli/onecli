@@ -20,7 +20,6 @@ const {
   get,
   list,
   listDeleted,
-  move,
   permissions,
   putPermissions,
   remove,
@@ -71,11 +70,20 @@ describe("/v2 services client", () => {
 
   it("sends the cursor, and keeps a crafted vault id one segment", async () => {
     apiFetch.mockResolvedValue(json({ data: [], nextCursor: null }));
-    await list("../me?x=1", "abc.def");
+    await list("../me?x=1", { cursor: "abc.def" });
     const url = new URL(call().path ?? "", "http://x");
     expect(url.pathname).toBe("/v2/vaults/..%2Fme%3Fx%3D1/services");
     expect(url.searchParams.get("cursor")).toBe("abc.def");
     expect([...url.searchParams.keys()].sort()).toEqual(["cursor", "limit"]);
+  });
+
+  it("narrows to one kind or one secret manager's keys", async () => {
+    apiFetch.mockResolvedValue(json({ data: [], nextCursor: null }));
+    await list("v1", { kind: "api_key", source: "onepassword", limit: 2 });
+    const url = new URL(call().path ?? "", "http://x");
+    expect(url.searchParams.get("kind")).toBe("api_key");
+    expect(url.searchParams.get("source")).toBe("onepassword");
+    expect(url.searchParams.get("limit")).toBe("2");
   });
 
   it("reads a service and its permissions by an encoded id", async () => {
@@ -88,16 +96,6 @@ describe("/v2 services client", () => {
     expect((await permissions("a/b")).service).toBe("ask");
     expect(call(1).path).toBe("/v2/services/a%2Fb/permissions");
     expect(call(1).init?.method).toBe("GET");
-  });
-
-  it("moves with the target vault alone, a body the API's schema takes", async () => {
-    apiFetch.mockResolvedValue(json({ ...SERVICE, vaultId: "v2" }));
-    expect((await move("svc-1", "v2")).vaultId).toBe("v2");
-    expect(call().path).toBe("/v2/services/svc-1");
-    expect(call().init?.method).toBe("PATCH");
-    const body: unknown = JSON.parse(String(call().init?.body));
-    expect(body).toEqual({ vaultId: "v2" });
-    expect(updateServiceBodySchema.safeParse(body).success).toBe(true);
   });
 
   const API_KEY = {
@@ -203,7 +201,7 @@ describe("/v2 services client", () => {
 
   it("replaces a value in the body alone, naming the version the person read in If-Match", async () => {
     apiFetch.mockResolvedValue(json({ ...SERVICE, version: 4 }));
-    await replaceValue("a/b", PLANTED_VALUE, 3);
+    await replaceValue("a/b", { value: PLANTED_VALUE }, 3);
     expect(call().path).toBe("/v2/services/a%2Fb/value");
     expect(call().init?.method).toBe("PUT");
     const body: unknown = JSON.parse(String(call().init?.body));
@@ -251,12 +249,11 @@ describe("/v2 services client", () => {
     await list("v1");
     await get("svc-1");
     await permissions("svc-1");
-    await move("svc-1", "v2");
     await putPermissions("svc-1", { service: "allow", tools: [] });
     apiFetch.mockResolvedValueOnce(new Response(null, { status: 204 }));
     await remove("svc-1");
     await create("v1", API_KEY, "idem-1");
-    expect(apiFetch).toHaveBeenCalledTimes(7);
+    expect(apiFetch).toHaveBeenCalledTimes(6);
     for (const [, init] of apiFetch.mock.calls) {
       const headers = new Headers(init?.headers);
       expect(headers.has("X-Organization-Id")).toBe(false);
@@ -270,7 +267,7 @@ describe("/v2 services client", () => {
         {
           error: {
             code: "conflict",
-            message: "A policy rule names this key.",
+            message: "A service in this vault has this name.",
             details: [],
             requestId: "req-9",
           },
@@ -278,7 +275,9 @@ describe("/v2 services client", () => {
         409,
       ),
     );
-    const error = await move("svc-1", "v2").catch((e: unknown) => e);
+    const error = await renameService("svc-1", "Stripe").catch(
+      (e: unknown) => e,
+    );
     expect(error).toBeInstanceOf(V2ApiError);
     expect(error).toMatchObject({ status: 409, requestId: "req-9" });
   });

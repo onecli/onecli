@@ -16,7 +16,7 @@ const SKELETON_ROWS = [0, 1, 2, 3];
 
 /**
  * The services table while its rows load, in a real row's shape: tile,
- * name over its subtitle, the host chip, Manage. The page's loading state
+ * name over its subtitle, the host chip, Manage, the menu. The page's loading state
  * and the table's own first read draw this one. Silent for a screen
  * reader: what draws it says what is loading.
  */
@@ -35,6 +35,9 @@ export const ServicesTableSkeleton = ({ column }: ServicesTableHeadProps) => (
             </TableCell>
             <TableCell className="text-right">
               <Skeleton className="ml-auto h-8 w-24" />
+            </TableCell>
+            <TableCell className="py-1 text-right">
+              <Skeleton className="ml-auto size-7" />
             </TableCell>
           </TableRow>
         ))}

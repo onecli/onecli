@@ -17,6 +17,7 @@ import type { SessionListTab } from "./session-words";
 import type { Service } from "@/lib/api/v2-services";
 import { aService } from "@/lib/screens/services/service-fixtures";
 import { stubMatchMedia } from "@/test/match-media";
+import { tabsLineOf } from "@/test/tabs-line";
 
 // The two ways to move are kept apart: a list never needs the router.
 const nav = vi.hoisted(() => ({
@@ -143,6 +144,108 @@ beforeEach(() => {
     );
 });
 
+describe("a row's log", () => {
+  it("is the menu's first line: the session's panel, which opens on its log", async () => {
+    show();
+    await userEvent.click(
+      await screen.findByRole("button", { name: "More actions for beta" }),
+    );
+    expect(
+      await screen.findByRole("menuitem", { name: "View session logs" }),
+    ).toHaveAttribute("href", "/o/o1/v/v1/sessions?open=s2");
+  });
+
+  it("opens the panel in place where the list has it over itself", async () => {
+    show("live", { panelHref: (session) => `/here?open=${session.id}` });
+    await openMenu("beta", "View session logs");
+    expect(nav.pushUrl.mock.calls).toEqual([["/here?open=s2"]]);
+  });
+});
+
+describe("a row's Rename", () => {
+  it("opens on the name of the row that was pressed, and saves the new one", async () => {
+    sessionsApi.change.mockResolvedValue(
+      aSession({ id: "s2", name: "deploy bot" }),
+    );
+    show();
+    await openMenu("beta", "Rename");
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(
+      dialog.getByRole("heading", { name: "Rename session" }),
+    ).toBeInTheDocument();
+    const name = dialog.getByLabelText("Name");
+    expect(name).toHaveValue("beta");
+    await userEvent.clear(name);
+    await userEvent.type(name, "  deploy bot ");
+    await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(sessionsApi.change.mock.calls).toEqual([
+        ["s2", { name: "deploy bot" }],
+      ]),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    // The keyboard goes back to the row's own menu.
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "More actions for beta" }),
+      ).toHaveFocus(),
+    );
+  });
+
+  it("sends nothing for a name the rule refuses, and says why", async () => {
+    show();
+    await openMenu("beta", "Rename");
+    const dialog = within(await screen.findByRole("dialog"));
+    await userEvent.clear(dialog.getByLabelText("Name"));
+    await userEvent.type(dialog.getByLabelText("Name"), "x".repeat(65));
+    await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+    expect(dialog.getByRole("alert")).toHaveTextContent(
+      "Use at most 64 characters.",
+    );
+    expect(sessionsApi.change).not.toHaveBeenCalled();
+  });
+
+  it("saves a name another session has: a name is a label", async () => {
+    sessionsApi.change.mockResolvedValue(aSession({ id: "s2", name: "alpha" }));
+    show();
+    await openMenu("beta", "Rename");
+    const dialog = within(await screen.findByRole("dialog"));
+    await userEvent.clear(dialog.getByLabelText("Name"));
+    await userEvent.type(dialog.getByLabelText("Name"), "alpha");
+    await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(sessionsApi.change.mock.calls).toEqual([
+        ["s2", { name: "alpha" }],
+      ]),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("stays open on a session that ended meanwhile, with the reason and no request id", async () => {
+    sessionsApi.change.mockRejectedValue(
+      new V2ApiError({
+        status: 409,
+        code: null,
+        message: "over",
+        requestId: "req_1",
+        details: [],
+      }),
+    );
+    show();
+    await openMenu("beta", "Rename");
+    const dialog = within(await screen.findByRole("dialog"));
+    await userEvent.clear(dialog.getByLabelText("Name"));
+    await userEvent.type(dialog.getByLabelText("Name"), "deploy bot");
+    await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+    const alert = await dialog.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "This session is over, so its name cannot change.",
+    );
+    expect(alert).not.toHaveTextContent("req_1");
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
+});
+
 describe("a row's Change end", () => {
   it("opens the dialog for the row that was pressed, on that session's own end", async () => {
     show();
@@ -261,30 +364,30 @@ describe("the sessions that are over, under All sessions", () => {
     expect(rowOf("old-run").queryByText("Expired")).toBeNull();
     expect(rowOf("timed-out").getByText("Expired")).toBeInTheDocument();
     expect(rowOf("timed-out").queryByText("Ended")).toBeNull();
-    // Neither can be changed: no menu, one button each.
-    expect(screen.queryByRole("button", { name: /^More actions/ })).toBeNull();
   });
 
-  // A row counts its services and does not name them: the session is
-  // read first, and the fields open from that read.
-  it("Start again opens the dialog for the row that was pressed, filled from its own read", async () => {
-    sessionsApi.get.mockResolvedValue(aSession({ ...EXPIRED }));
+  // Neither can be changed: the menu is a live row's, with everything
+  // but the log switched off.
+  it("keeps the menu on a row that is over, with only its log to open", async () => {
     show("all");
     await userEvent.click(
-      await screen.findByRole("button", { name: "Start again: timed-out" }),
+      await screen.findByRole("button", { name: "More actions for old-run" }),
     );
-    const dialog = within(await screen.findByRole("dialog"));
+    const items = await screen.findAllByRole("menuitem");
+    expect(items.map((item) => item.textContent)).toEqual([
+      "View session logs",
+      "Rename",
+      "Change end",
+      "End session",
+    ]);
+    // Its log is all that is left to do: the rest is switched off.
     expect(
-      dialog.getByRole("heading", { name: "Start again" }),
-    ).toBeInTheDocument();
-    expect(await dialog.findByLabelText(/^Name/)).toHaveValue("timed-out");
-    expect(sessionsApi.get.mock.calls).toEqual([["s5"]]);
-    expect(
-      await dialog.findByRole("checkbox", { name: /Stripe test key/ }),
-    ).toBeChecked();
-    expect(dialog.getByRole("checkbox", { name: /GitHub/ })).toBeChecked();
-    // A new session is made: the old one is not touched.
-    expect(sessionsApi.change).not.toHaveBeenCalled();
+      items.map((item) => item.getAttribute("aria-disabled") === "true"),
+    ).toEqual([false, true, true, true]);
+    // A line that is switched off opens nothing.
+    await userEvent.click(items[3]!);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(sessionsApi.end).not.toHaveBeenCalled();
   });
 });
 
@@ -373,36 +476,6 @@ describe("the sessions one identity started", () => {
     ).toBeVisible();
   });
 
-  // Start again would start a session as the person in the dashboard,
-  // which this list never shows. And every row's starter is the page's own.
-  it("has no Start again and no action column, which the vault's list has", async () => {
-    const over = aSessionSummary({
-      id: "s4",
-      name: "old-run",
-      status: "ended",
-      endedAt: "2026-11-20T10:00:00.000Z",
-    });
-    sessionsApi.list.mockResolvedValue(page([over]));
-    const first = show("all", OF_IDENTITY);
-    await screen.findByRole("link", { name: "old-run" });
-    expect(screen.queryByRole("button", { name: /^Start again/ })).toBeNull();
-    expect(screen.queryByRole("columnheader", { name: "Actions" })).toBeNull();
-    expect(screen.getAllByRole("columnheader")).toHaveLength(
-      within(
-        screen.getByRole("link", { name: "old-run" }).closest("tr") ??
-          document.body,
-      ).getAllByRole("cell").length,
-    );
-    first.unmount();
-
-    show("all");
-    await screen.findByRole("link", { name: "old-run" });
-    expect(
-      screen.getByRole("button", { name: "Start again: old-run" }),
-    ).toBeInTheDocument();
-  });
-
-  // A live row keeps its menu: ending a session is not starting one.
   it("keeps the menu of a live row", async () => {
     show("live", OF_IDENTITY);
     expect(
@@ -421,7 +494,7 @@ describe("the sessions one identity started", () => {
 });
 
 describe("the list's other states", () => {
-  it("a paused session keeps its badge and its menu, with both actions", async () => {
+  it("a paused session keeps its badge and its menu, with every action of a live one", async () => {
     sessionsApi.list.mockResolvedValue(
       page([aSessionSummary({ id: "s3", name: "held", status: "paused" })]),
     );
@@ -435,12 +508,8 @@ describe("the list's other states", () => {
       within(row).getByRole("button", { name: "More actions for held" }),
     );
     expect(
-      await screen.findByRole("menuitem", { name: "Change end" }),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("menuitem", { name: "End session" }),
-    ).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /^Start again/ })).toBeNull();
+      (await screen.findAllByRole("menuitem")).map((item) => item.textContent),
+    ).toEqual(["View session logs", "Rename", "Change end", "End session"]);
   });
 
   it("a list that fails says so with the request id, and Try again reads it again", async () => {
@@ -524,12 +593,7 @@ describe("the list's skeleton", () => {
       const loading = columnsIn(list.container);
       list.unmount();
 
-      const { container } = render(
-        <SessionListSkeleton
-          state={state}
-          canStartAgain={identityId === undefined}
-        />,
-      );
+      const { container } = render(<SessionListSkeleton state={state} />);
       expect(columnsIn(container)).toEqual(loading);
     },
   );
@@ -546,10 +610,37 @@ describe("the list's skeleton", () => {
     },
   );
 
-  it("draws what the page puts beside the search", () => {
+  it("draws what the page puts at the end of the tabs' line", () => {
     render(
       <SessionListSkeleton toolbarEnd={<span>A button beside it</span>} />,
     );
     expect(screen.getByText("A button beside it")).toBeInTheDocument();
+  });
+});
+
+describe("the list's one line", () => {
+  it("has the tabs, then the search past a separator, then the page's button", async () => {
+    show("all", {
+      toolbarEnd: <button type="button">The page button</button>,
+    });
+    const search = await screen.findByRole("searchbox", {
+      name: "Search sessions",
+    });
+    const tabs = screen.getByRole("navigation", { name: "Which sessions" });
+    const button = screen.getByRole("button", { name: "The page button" });
+    // One row holds the three, in that order.
+    const row = tabsLineOf(tabs);
+    expect(row).toContainElement(search);
+    expect(row).toContainElement(button);
+    const after = Node.DOCUMENT_POSITION_FOLLOWING;
+    expect(tabs.compareDocumentPosition(search) & after).toBeTruthy();
+    expect(search.compareDocumentPosition(button) & after).toBeTruthy();
+    // The separator stands between the tabs and the search, for the eye
+    // only.
+    const beside = [...(row?.children ?? [])].find((part) =>
+      part.contains(search),
+    );
+    expect(beside).not.toContainElement(tabs);
+    expect(beside?.firstElementChild).toHaveAttribute("aria-hidden", "true");
   });
 });

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { GatewayCheckInput } from "./gateway-check";
 
 // Built here, 32 characters (the floor), so no key-shaped literal sits in
 // the file.
@@ -33,7 +34,7 @@ const INPUT = {
 const json = (status: number, body: unknown, headers?: HeadersInit) =>
   new Response(JSON.stringify(body), { status, headers });
 
-const ask = async (input = INPUT) => {
+const ask = async (input: GatewayCheckInput = INPUT) => {
   const { checkWithGateway } = await import("./gateway-check");
   return checkWithGateway(input);
 };
@@ -65,6 +66,18 @@ describe("checkWithGateway", () => {
     ).toEqual(INPUT);
   });
 
+  it("names the service the call would name, and only when there is one", async () => {
+    fetchMock.mockResolvedValue(
+      json(200, { decision: "allowed", reason: "ok" }),
+    );
+    await ask({ ...INPUT, serviceId: "svc-1" });
+    await ask({ ...INPUT, serviceId: undefined });
+    const sent = fetchMock.mock.calls.map(([, init]) =>
+      typeof init?.body === "string" ? JSON.parse(init.body) : null,
+    );
+    expect(sent).toEqual([{ ...INPUT, serviceId: "svc-1" }, INPUT]);
+  });
+
   it("passes on each decision, with its service and rule", async () => {
     const { CHECK_DECISIONS } = await import("./gateway-check");
     for (const decision of CHECK_DECISIONS) {
@@ -83,6 +96,8 @@ describe("checkWithGateway", () => {
         serviceId: "service-1",
         rule: { id: null, name: "a rule" },
         code: null,
+        url: null,
+        app: null,
       });
     }
     fetchMock.mockResolvedValueOnce(
@@ -95,7 +110,29 @@ describe("checkWithGateway", () => {
       serviceId: null,
       rule: null,
       code: null,
+      url: null,
+      app: null,
     });
+  });
+
+  it("passes on the link for a person and the app", async () => {
+    fetchMock.mockResolvedValueOnce(
+      json(200, {
+        decision: "no_service",
+        reason: "none",
+        url: "https://app.onecli.sh/v/v1?add=gmail",
+        app: { id: "gmail", name: "Gmail", extra: "dropped" },
+      }),
+    );
+    expect(await ask()).toMatchObject({
+      url: "https://app.onecli.sh/v/v1?add=gmail",
+      app: { id: "gmail", name: "Gmail" },
+    });
+    // A link that is not one is no answer.
+    fetchMock.mockResolvedValueOnce(
+      json(200, { decision: "no_service", reason: "none", url: "not a link" }),
+    );
+    expect((await ask()).kind).toBe("unknown");
   });
 
   it("passes on the code of a usage limit's refusal, and no code that is not one", async () => {
@@ -113,6 +150,8 @@ describe("checkWithGateway", () => {
       serviceId: null,
       rule: null,
       code: "limit_used_up",
+      url: null,
+      app: null,
     });
     // A code is a short lower-case word. Anything else is not an answer.
     for (const code of ["", "Has Spaces", "<b>", "x".repeat(65), 7, null]) {

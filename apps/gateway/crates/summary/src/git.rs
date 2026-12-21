@@ -1,50 +1,133 @@
-//! Git smart-HTTP requests (any host): a push (`git-receive-pack`) or a
-//! clone/fetch (`git-upload-pack`) carries a pkt-line header followed by a
-//! binary PACK. Shown raw it is noise ("00b50000…PACK�x…"), so the approval
-//! card says what the push does instead: which branches it creates, updates,
-//! or deletes. The PACK is never rendered.
+//! Git over HTTP (any host): a push (`git-receive-pack`) or a clone/fetch
+//! (`git-upload-pack`) carries a pkt-line header followed by a binary PACK.
+//! Shown raw it is noise ("00b50000…PACK�x…"), so the approval card says
+//! what the request does instead: which branches a push creates, updates or
+//! deletes, which repository a clone reads, and what a Git LFS transfer
+//! moves. The PACK is never rendered.
 
-use super::{one_line, ApprovalSummary, SummaryRequest, MAX_VALUE_LEN};
+use common::git::{Lfs, PackService, LFS_BATCH, LFS_LOCK_CHECK};
+use serde_json::Value;
+
+use super::{human_size, one_line, parse_json, ApprovalSummary, SummaryRequest, MAX_VALUE_LEN};
 
 /// Cap on listed ref updates; a push of hundreds of tags stays readable.
 const MAX_REFS: usize = 10;
 
-/// `Some` for a git smart-HTTP pack request (always a POST), whatever the
-/// provider.
+/// `Some` for a git smart-HTTP or Git LFS request, whatever the provider.
+/// The request is read by `common::git`, as the rules and approvals read it.
 pub(super) fn summarize(req: &SummaryRequest<'_>) -> Option<ApprovalSummary> {
-    if req.method_upper() != "POST" {
-        return None;
+    if let Some(request) = common::git::lfs(req.path) {
+        return lfs(req, request);
     }
-    let path = req.base_path();
-    if let Some(repo) = path.strip_suffix("/git-receive-pack") {
-        let mut s = ApprovalSummary::new("Git push");
-        push_repository(&mut s, repo);
-        let updates = req.body.map(ref_updates).unwrap_or_default();
-        if updates.is_empty() {
-            s.push("Changes", "Pushes commits to the repository");
+    let git = common::git::smart_http(req.method, req.path)?;
+    Some(match (git.service, git.discovery) {
+        (PackService::UploadPack, _) => card("Git clone / fetch", git.repo),
+        (PackService::ReceivePack, true) => {
+            let mut s = card("Git push", git.repo);
+            s.push("Step", "Reads the branches before the push");
+            s
         }
-        for update in updates.iter().take(MAX_REFS) {
-            s.push(update.label(), update.target());
-        }
-        if updates.len() > MAX_REFS {
-            s.push("More", format!("{} more refs", updates.len() - MAX_REFS));
-        }
-        return Some(s);
-    }
-    if let Some(repo) = path.strip_suffix("/git-upload-pack") {
-        let mut s = ApprovalSummary::new("Git clone / fetch");
-        push_repository(&mut s, repo);
-        return Some(s);
-    }
-    None
+        (PackService::ReceivePack, false) => push(req, git.repo),
+    })
 }
 
-/// The repository is the whole path before the pack service, without its
-/// `.git`: `owner/repo` on GitHub and Bitbucket, `group/sub/repo` on GitLab.
-fn push_repository(s: &mut ApprovalSummary, repo: &str) {
-    let repo = repo.trim_matches('/');
-    let repo = repo.strip_suffix(".git").unwrap_or(repo);
-    s.push("Repository", one_line(repo, MAX_VALUE_LEN));
+/// The push itself: the branches it creates, updates or deletes.
+fn push(req: &SummaryRequest<'_>, repo: &str) -> ApprovalSummary {
+    let mut s = card("Git push", repo);
+    let updates = req.body.map(ref_updates).unwrap_or_default();
+    if updates.is_empty() {
+        s.push("Changes", "Pushes commits to the repository");
+    }
+    for update in updates.iter().take(MAX_REFS) {
+        s.push(update.label(), update.target());
+    }
+    if updates.len() > MAX_REFS {
+        s.push("More", format!("{} more refs", updates.len() - MAX_REFS));
+    }
+    s
+}
+
+/// A Git LFS request: a batch of files to move, or a file lock.
+fn lfs(req: &SummaryRequest<'_>, request: Lfs<'_>) -> Option<ApprovalSummary> {
+    let body = req.body.and_then(parse_json);
+    let field = |name: &str| body.as_ref().and_then(|b| b.get(name));
+    let mut rows: Vec<(&str, String)> = Vec::new();
+    let action = match (req.method_upper().as_str(), request.endpoint) {
+        ("POST", LFS_BATCH) => {
+            if let Some(objects) = field("objects").and_then(Value::as_array) {
+                rows.push(("Files", count(objects.len(), "file")));
+                // No total when a size is missing or the sum does not fit.
+                let total = objects.iter().try_fold(0u64, |total, o| {
+                    total.checked_add(o.get("size").and_then(Value::as_u64)?)
+                });
+                if let Some(total) = total {
+                    rows.push((
+                        "Size",
+                        human_size(usize::try_from(total).unwrap_or(usize::MAX)),
+                    ));
+                }
+            }
+            // Named only as the rule reads it (`common::json`), so a body
+            // a parser could read either way is never called a download.
+            match req
+                .body
+                .and_then(|b| common::json::sole_string_field(b, "operation"))
+                .as_deref()
+            {
+                Some("download") => "Git LFS download",
+                Some("upload") => "Git LFS upload",
+                _ => "Git LFS transfer",
+            }
+        }
+        ("GET", "locks") => "Git LFS list locks",
+        ("POST", "locks") => {
+            if let Some(file) = field("path").and_then(Value::as_str) {
+                rows.push(("File", file.to_string()));
+            }
+            "Git LFS lock"
+        }
+        ("POST", LFS_LOCK_CHECK) => "Git LFS lock check",
+        ("POST", unlock) => {
+            let id = unlock.strip_prefix("locks/")?.strip_suffix("/unlock")?;
+            rows.push(("Lock", id.to_string()));
+            if field("force").and_then(Value::as_bool) == Some(true) {
+                rows.push(("Force", "Removes another person's lock".to_string()));
+            }
+            "Git LFS unlock"
+        }
+        _ => return None,
+    };
+    let mut s = card(action, request.repo);
+    if let Some(branch) = field("ref")
+        .and_then(|r| r.get("name"))
+        .and_then(Value::as_str)
+    {
+        s.push(
+            "Branch",
+            branch.strip_prefix("refs/heads/").unwrap_or(branch),
+        );
+    }
+    for (label, value) in rows {
+        s.push(label, value);
+    }
+    Some(s)
+}
+
+/// "1 file", "3 files".
+fn count(n: usize, word: &str) -> String {
+    if n == 1 {
+        format!("1 {word}")
+    } else {
+        format!("{n} {word}s")
+    }
+}
+
+/// A card for `action` on `repo`, the repository as `common::git` reads it:
+/// `owner/repo` on GitHub and Bitbucket, `group/sub/repo` on GitLab.
+fn card(action: &str, repo: &str) -> ApprovalSummary {
+    let mut s = ApprovalSummary::new(action);
+    s.push("Repository", repo);
+    s
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -78,64 +161,22 @@ impl RefUpdate {
     }
 }
 
-/// An object id as git writes it: SHA-1 (40) or SHA-256 (64) hex digits.
-fn is_oid(s: &str) -> bool {
-    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// The all-zero id a command uses for "no ref" (create from, delete to).
-fn is_zero_oid(s: &str) -> bool {
-    s.bytes().all(|b| b == b'0')
-}
-
-/// Parse the receive-pack command list: pkt-lines of
-/// `<old-oid> <new-oid> <ref>[\0capabilities]`, after any `shallow <oid>`
-/// lines and ending at a flush (`0000`) before the PACK. Stops at anything
-/// malformed: the summary never guesses.
+/// The refs a push changes, read by `common::git::push_commands`.
 fn ref_updates(body: &[u8]) -> Vec<RefUpdate> {
-    let mut out = Vec::new();
-    let mut rest = body;
-    while rest.len() >= 4 {
-        // A pkt-line length is exactly four hex digits (`from_str_radix`
-        // alone would also take a sign).
-        let Some(len) = std::str::from_utf8(&rest[..4])
-            .ok()
-            .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
-            .and_then(|h| usize::from_str_radix(h, 16).ok())
-        else {
-            break;
-        };
-        if len < 4 || len > rest.len() {
-            break; // flush (end of commands) or truncated
-        }
-        let line = &rest[4..len];
-        rest = &rest[len..];
-        let line = line.split(|&b| b == 0).next().unwrap_or_default();
-        let Ok(text) = std::str::from_utf8(line) else {
-            break;
-        };
-        let text = text.trim_end();
-        if text.strip_prefix("shallow ").is_some_and(is_oid) {
-            continue;
-        }
-        let mut fields = text.splitn(3, ' ');
-        let (Some(old), Some(new), Some(name)) = (fields.next(), fields.next(), fields.next())
-        else {
-            break;
-        };
-        if !is_oid(old) || !is_oid(new) {
-            break;
-        }
-        let name = name.to_string();
-        out.push(if is_zero_oid(old) {
-            RefUpdate::Create(name)
-        } else if is_zero_oid(new) {
-            RefUpdate::Delete(name)
-        } else {
-            RefUpdate::Update(name)
-        });
-    }
-    out
+    common::git::push_commands(body)
+        .commands
+        .iter()
+        .map(|c| {
+            let name = c.name.to_string();
+            if c.creates() {
+                RefUpdate::Create(name)
+            } else if c.deletes() {
+                RefUpdate::Delete(name)
+            } else {
+                RefUpdate::Update(name)
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -269,14 +310,133 @@ mod tests {
     }
 
     #[test]
-    fn only_a_pack_post_is_ours() {
-        assert!(summarize(&req("GET", "/o/r.git/git-receive-pack", b"")).is_none());
-        assert!(summarize(&req(
+    fn a_ref_discovery_is_named_for_its_operation() {
+        let clone = summarize(&req(
             "GET",
-            "/o/r.git/info/refs?service=git-receive-pack",
-            b""
+            "/acme/web.git/info/refs?service=git-upload-pack",
+            b"",
         ))
-        .is_none());
-        assert!(summarize(&req("POST", "/2.0/repositories/o/r/pullrequests", b"{}")).is_none());
+        .unwrap();
+        assert_eq!(clone.action, "Git clone / fetch");
+        assert_eq!(rows(&clone), vec![("Repository".into(), "acme/web".into())]);
+
+        let push = summarize(&req(
+            "GET",
+            "/acme/web.git/info/refs?service=git-receive-pack",
+            b"",
+        ))
+        .unwrap();
+        assert_eq!(push.action, "Git push");
+        assert_eq!(
+            rows(&push),
+            vec![
+                ("Repository".into(), "acme/web".into()),
+                ("Step".into(), "Reads the branches before the push".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_lfs_batch_says_which_way_and_how_much() {
+        let body = br#"{"operation":"download","ref":{"name":"refs/heads/main"},
+            "objects":[{"oid":"a","size":1048576},{"oid":"b","size":2097152}]}"#;
+        let s = summarize(&req("POST", "/acme/web.git/info/lfs/objects/batch", body)).unwrap();
+        assert_eq!(s.action, "Git LFS download");
+        assert_eq!(
+            rows(&s),
+            vec![
+                ("Repository".into(), "acme/web".into()),
+                ("Branch".into(), "main".into()),
+                ("Files".into(), "2 files".into()),
+                ("Size".into(), "3.0 MB".into()),
+            ]
+        );
+        let up = br#"{"operation":"upload","objects":[{"oid":"a","size":10}]}"#;
+        let s = summarize(&req("POST", "/acme/web.git/info/lfs/objects/batch", up)).unwrap();
+        assert_eq!(s.action, "Git LFS upload");
+        assert!(rows(&s).contains(&("Files".into(), "1 file".into())));
+        // A body that cannot be read says so in the title, and names no files.
+        let s = summarize(&req(
+            "POST",
+            "/acme/web.git/info/lfs/objects/batch",
+            b"{\"oper",
+        ))
+        .unwrap();
+        assert_eq!(s.action, "Git LFS transfer");
+        assert_eq!(rows(&s), vec![("Repository".into(), "acme/web".into())]);
+        // So does one a parser could read either way.
+        let twice = br#"{"operation":"upload","operation":"download","objects":[]}"#;
+        let s = summarize(&req("POST", "/acme/web.git/info/lfs/objects/batch", twice)).unwrap();
+        assert_eq!(s.action, "Git LFS transfer");
+        // Sizes whose sum does not fit give no total.
+        let huge = br#"{"operation":"upload",
+            "objects":[{"oid":"a","size":18446744073709551615},{"oid":"b","size":1}]}"#;
+        let s = summarize(&req("POST", "/acme/web.git/info/lfs/objects/batch", huge)).unwrap();
+        assert_eq!(
+            rows(&s),
+            vec![
+                ("Repository".into(), "acme/web".into()),
+                ("Files".into(), "2 files".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn lfs_locks_are_named() {
+        let lock = summarize(&req(
+            "POST",
+            "/acme/web.git/info/lfs/locks",
+            br#"{"path":"art/logo.psd","ref":{"name":"refs/heads/main"}}"#,
+        ))
+        .unwrap();
+        assert_eq!(lock.action, "Git LFS lock");
+        assert_eq!(
+            rows(&lock),
+            vec![
+                ("Repository".into(), "acme/web".into()),
+                ("Branch".into(), "main".into()),
+                ("File".into(), "art/logo.psd".into()),
+            ]
+        );
+        let unlock = summarize(&req(
+            "POST",
+            "/acme/web.git/info/lfs/locks/42/unlock",
+            br#"{"force":true}"#,
+        ))
+        .unwrap();
+        assert_eq!(unlock.action, "Git LFS unlock");
+        assert!(rows(&unlock).contains(&("Lock".into(), "42".into())));
+        assert!(rows(&unlock).iter().any(|(label, _)| label == "Force"));
+        for (method, path, action) in [
+            ("GET", "/acme/web.git/info/lfs/locks", "Git LFS list locks"),
+            (
+                "POST",
+                "/acme/web.git/info/lfs/locks/verify",
+                "Git LFS lock check",
+            ),
+        ] {
+            assert_eq!(summarize(&req(method, path, b"")).unwrap().action, action);
+        }
+    }
+
+    #[test]
+    fn anything_else_is_not_ours() {
+        for (method, path) in [
+            ("GET", "/o/r.git/git-receive-pack"),
+            ("GET", "/o/r.git/info/refs"),
+            ("GET", "/o/r.git/info/refs?service=git-upload-archive"),
+            (
+                "GET",
+                "/o/r.git/info/refs?service=unknown&service=git-receive-pack",
+            ),
+            ("POST", "/2.0/repositories/o/r/pullrequests"),
+            ("PUT", "/o/r.git/info/lfs/objects/batch"),
+            ("POST", "/o/r.git/info/lfs/locks/42"),
+        ] {
+            assert!(
+                summarize(&req(method, path, b"{}")).is_none(),
+                "{method} {path}"
+            );
+        }
     }
 }

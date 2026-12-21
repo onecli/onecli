@@ -7,9 +7,7 @@ describe("the manager prompt", () => {
     expect(text).toBe(
       `Use curl to read ${AGENT_QUICKSTART_URL}, then follow it to set up OneCLI for me.`,
     );
-    expect(text).not.toMatch(
-      /oc_agent_|oc_key_|oc_poll_|Bearer |api\.onecli\.sh/,
-    );
+    expect(text).not.toMatch(/oc_agent_|oc_key_|Bearer |api\.onecli\.sh/);
     expect(text).toBe(buildConnectPrompt("https://api.onecli.sh/"));
   });
   it("reads the page over https from the docs site", () => {
@@ -20,6 +18,14 @@ describe("the manager prompt", () => {
       `Use curl to read ${AGENT_QUICKSTART_URL}, then follow it to set up OneCLI for me. My OneCLI API is at http://localhost:10256`,
     );
   });
+  it("names an IPv6 API address in its brackets", () => {
+    expect(buildConnectPrompt("http://[::1]:10256")).toBe(
+      `Use curl to read ${AGENT_QUICKSTART_URL}, then follow it to set up OneCLI for me. My OneCLI API is at http://[::1]:10256`,
+    );
+    expect(buildConnectPrompt("https://[2001:DB8::1]/x")).toContain(
+      "My OneCLI API is at https://[2001:db8::1]",
+    );
+  });
   it.each([
     "javascript:alert(1)",
     "https://api.$(id).test",
@@ -28,6 +34,7 @@ describe("the manager prompt", () => {
     "",
     "not an origin",
     "https://a;echo.test",
+    "http://[fe80::1%25eth0]:10256",
   ])("refuses unsafe shell origin %s", (origin) => {
     expect(buildConnectPrompt(origin)).toBeNull();
   });

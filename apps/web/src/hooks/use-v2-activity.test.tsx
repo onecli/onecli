@@ -21,17 +21,11 @@ vi.mock("@/lib/api/v2-activity", () => activityApi);
 const usageApi = vi.hoisted(() => ({
   summary: vi.fn<(days: UsageDays, f: UsageFilters) => Promise<Usage>>(),
   vaultNames: vi.fn(),
-  sessionNames: vi.fn(),
 }));
 vi.mock("@/lib/api/v2-usage", () => usageApi);
 
-const {
-  ACTIVITY_STALE_MS,
-  useActivity,
-  useSessionNames,
-  useUsage,
-  useVaultNames,
-} = await import("./use-v2-activity");
+const { ACTIVITY_STALE_MS, useActivity, useUsage, useVaultNames } =
+  await import("./use-v2-activity");
 
 const row = (id: string, vaultId: string): ActivityRow => ({
   id,
@@ -46,6 +40,7 @@ const row = (id: string, vaultId: string): ActivityRow => ({
   status: 200,
   latencyMs: 12,
   result: "allowed",
+  approval: null,
   serviceIds: [],
   services: [],
 });
@@ -150,10 +145,9 @@ describe("useUsage", () => {
   it("asks for the span with only the filters set, 30 s fresh", async () => {
     usageApi.summary.mockResolvedValue(USAGE);
     const { client, wrapper } = setup();
-    const { result } = renderHook(
-      () => useUsage(4, { vault: "v1", session: "" }),
-      { wrapper },
-    );
+    const { result } = renderHook(() => useUsage(4, { vault: "v1" }), {
+      wrapper,
+    });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(usageApi.summary).toHaveBeenCalledWith(4, { vault: "v1" });
     expect(result.current.isStale).toBe(false);
@@ -161,6 +155,16 @@ describe("useUsage", () => {
       .getQueryCache()
       .find({ queryKey: queryKeys.v2.usage.summary(4, { vault: "v1" }) });
     expect(query?.observers[0]?.options.staleTime).toBe(ACTIVITY_STALE_MS);
+  });
+
+  it("asks with no filter while no vault is picked", async () => {
+    usageApi.summary.mockResolvedValue(USAGE);
+    const { wrapper } = setup();
+    const { result } = renderHook(() => useUsage(30, { vault: null }), {
+      wrapper,
+    });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(usageApi.summary).toHaveBeenCalledWith(30, {});
   });
 });
 
@@ -175,19 +179,6 @@ describe("the names for the filters", () => {
     const query = client
       .getQueryCache()
       .find({ queryKey: queryKeys.v2.usage.vaultNames() });
-    expect(query?.observers[0]?.options.staleTime).toBe(ACTIVITY_STALE_MS);
-  });
-
-  it("session names are 30 s fresh, asked for the page's vault", async () => {
-    usageApi.sessionNames.mockResolvedValue([{ id: "s1", name: "qa-7f3a" }]);
-    const { client, wrapper } = setup();
-    const { result } = renderHook(() => useSessionNames("v1"), { wrapper });
-    await waitFor(() => expect(result.current.isSuccess).toBe(true));
-    expect(usageApi.sessionNames).toHaveBeenCalledWith("v1");
-    expect(result.current.isStale).toBe(false);
-    const query = client
-      .getQueryCache()
-      .find({ queryKey: queryKeys.v2.usage.sessionNames("v1") });
     expect(query?.observers[0]?.options.staleTime).toBe(ACTIVITY_STALE_MS);
   });
 });

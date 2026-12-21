@@ -145,7 +145,7 @@ describe("never, for a connected app the session lists (wire-level)", () => {
           message: `Attio is in this agent session, but this vault is set to never give it to agents, so the call went out without it. Only your person can change that: ${page}`,
           provider: "attio",
           service_id: connectionId,
-          manage_url: page,
+          url: page,
         });
       }
     },

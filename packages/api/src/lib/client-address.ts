@@ -158,7 +158,7 @@ const warnUnknownOnce = () => {
   warnedUnknown = true;
   logger.warn(
     { header: PEER_ADDRESS_HEADER },
-    "A call reached the api with no caller address (the peer header is not set), so callers with no address are counted together as one: the limits that count by address (60 agent session requests an hour) are then shared by all of them. The api-server sets this header itself. If another server runs this api, it must set it from the connection.",
+    "A call reached the api with no caller address (the peer header is not set), so callers with no address are counted together as one: the limits that count by address (sign-ups) are then shared by all of them. The api-server sets this header itself. If another server runs this api, it must set it from the connection.",
   );
 };
 
@@ -167,6 +167,33 @@ const unmapped = (address: string): string =>
   address.toLowerCase().startsWith("::ffff:") && isIP(address.slice(7)) === 4
     ? address.slice(7)
     : address;
+
+/**
+ * The address a limit counts by, where one machine may hold many. An IPv4
+ * address counts as itself. An IPv6 address counts as its /64: a machine is
+ * commonly given a whole /64, so a limit on each address of it would be no
+ * limit. Whatever is not an address (`unknown`) is returned as it is.
+ */
+export const countedAddress = (address: string): string => {
+  const plain = unmapped(address).split("%")[0] ?? "";
+  if (isIP(plain) !== 6) return unmapped(address);
+  // `::` stands for the groups left out. An IPv4 tail is the last two
+  // groups, so it is never among the first four.
+  const [head = "", tail] = plain.toLowerCase().split("::");
+  const groups = (part: string) => (part === "" ? [] : part.split(":"));
+  const left = groups(head);
+  const right = groups(tail ?? "");
+  const tailGroups = right.at(-1)?.includes(".")
+    ? right.length + 1
+    : right.length;
+  const zeros = Array<string>(Math.max(0, 8 - left.length - tailGroups)).fill(
+    "0",
+  );
+  const network = [...left, ...zeros, ...right]
+    .slice(0, 4)
+    .map((group) => parseInt(group, 16).toString(16));
+  return `${network.join(":")}::/64`;
+};
 
 const isTrustedProxy = (peer: string): boolean => {
   const address = unmapped(peer);

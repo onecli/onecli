@@ -8,8 +8,6 @@ import {
   Table,
   TableBody,
   TableCell,
-  TableHead,
-  TableHeader,
   TableRow,
 } from "@onecli/ui/components/table";
 import { cn } from "@onecli/ui/lib/utils";
@@ -21,6 +19,8 @@ import { requestIdOf } from "@/lib/screens/refusals";
 import { ScreenError } from "@/lib/screens/screen-error";
 import { lastUsed } from "@/lib/screens/sessions/session-words";
 import { DEVICE_STATUS_WORDS } from "./device-words";
+import { DevicesCardSkeleton } from "./devices-card-skeleton";
+import { DEVICE_COLUMNS_SHOWN, DevicesTableHead } from "./devices-table-head";
 import { RenameDeviceDialog } from "./rename-device-dialog";
 import { SignOutDialog } from "./sign-out-dialog";
 
@@ -32,13 +32,6 @@ const STATUS_BADGE: Record<
   signed_out: "outline",
   paused: "ask",
 };
-
-/** Each optional column shows from this table width up. */
-const SHOWN = {
-  organization: "hidden @lg:table-cell",
-  lastUsed: "hidden @2xl:table-cell",
-  expires: "hidden @3xl:table-cell",
-} as const;
 
 /** Which dialog is open, and for which device. `all`: every device. */
 type Acting =
@@ -72,7 +65,9 @@ export const DevicesCard = () => {
       />
     );
 
-  if (rows?.length === 0)
+  if (rows === undefined) return <DevicesCardSkeleton />;
+
+  if (rows.length === 0)
     return (
       <Card className="text-muted-foreground p-4 text-sm">
         <p>
@@ -87,31 +82,11 @@ export const DevicesCard = () => {
 
   return (
     <div className="flex flex-col gap-3">
-      <div
-        className="bg-card @container overflow-hidden rounded-lg border"
-        aria-busy={rows === undefined}
-      >
+      <div className="bg-card @container overflow-hidden rounded-lg border">
         <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>Device</TableHead>
-              <TableHead className={cn("w-40", SHOWN.organization)}>
-                Organization
-              </TableHead>
-              <TableHead className={cn("w-32", SHOWN.lastUsed)}>
-                Last used
-              </TableHead>
-              <TableHead className={cn("w-32", SHOWN.expires)}>
-                Key expires
-              </TableHead>
-              <TableHead className="w-28">Status</TableHead>
-              <TableHead className="w-44">
-                <span className="sr-only">Actions</span>
-              </TableHead>
-            </TableRow>
-          </TableHeader>
+          <DevicesTableHead />
           <TableBody>
-            {(rows ?? []).map((device) => (
+            {rows.map((device) => (
               <TableRow key={device.id}>
                 <TableCell className="max-w-0 whitespace-normal">
                   {/* Wrapped, never cut: two devices told apart only by
@@ -124,7 +99,7 @@ export const DevicesCard = () => {
                 <TableCell
                   className={cn(
                     "text-muted-foreground max-w-40",
-                    SHOWN.organization,
+                    DEVICE_COLUMNS_SHOWN.organization,
                   )}
                 >
                   <span
@@ -135,12 +110,18 @@ export const DevicesCard = () => {
                   </span>
                 </TableCell>
                 <TableCell
-                  className={cn("text-muted-foreground", SHOWN.lastUsed)}
+                  className={cn(
+                    "text-muted-foreground",
+                    DEVICE_COLUMNS_SHOWN.lastUsed,
+                  )}
                 >
                   {lastUsed(device, now)}
                 </TableCell>
                 <TableCell
-                  className={cn("text-muted-foreground", SHOWN.expires)}
+                  className={cn(
+                    "text-muted-foreground",
+                    DEVICE_COLUMNS_SHOWN.expires,
+                  )}
                 >
                   {dayOrWords(device.expiresAt, "No key")}
                 </TableCell>
@@ -176,11 +157,6 @@ export const DevicesCard = () => {
             ))}
           </TableBody>
         </Table>
-        {rows === undefined ? (
-          <p className="text-muted-foreground p-4 text-sm">
-            Loading your devices…
-          </p>
-        ) : null}
       </div>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <ShowMore
@@ -190,15 +166,13 @@ export const DevicesCard = () => {
           failed={devices.isFetchNextPageError}
           onMore={() => void devices.fetchNextPage()}
         />
-        {rows && rows.length > 0 ? (
-          <Button
-            variant="outline"
-            className="text-destructive-foreground ml-auto"
-            onClick={() => setActing({ kind: "sign-out-all" })}
-          >
-            Sign out of all devices
-          </Button>
-        ) : null}
+        <Button
+          variant="outline"
+          className="text-destructive-foreground ml-auto"
+          onClick={() => setActing({ kind: "sign-out-all" })}
+        >
+          Sign out of all devices
+        </Button>
       </div>
       {acting?.kind === "rename" ? (
         <RenameDeviceDialog device={acting.device} onOpenChange={close} />
