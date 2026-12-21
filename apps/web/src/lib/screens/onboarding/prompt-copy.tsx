@@ -4,7 +4,7 @@ import { useState } from "react";
 import { Check, Copy } from "lucide-react";
 import { Button } from "@onecli/ui/components/button";
 import { useCopyToClipboard } from "@/hooks/use-copy-to-clipboard";
-import { PROMPT_LINES } from "./connect-step-skeleton";
+import { PROMPT_LINES } from "./prompt-placeholder";
 import { CopyFailedNote } from "./copy-failed-note";
 import { PromptBox } from "./prompt-box";
 
