@@ -2,7 +2,6 @@
 
 import { useState } from "react";
 import { Box } from "lucide-react";
-import { Skeleton } from "@onecli/ui/components/skeleton";
 import { API_ORIGIN } from "@/lib/api-fetch";
 import { AppMark } from "@/lib/components/app-mark";
 import { PromptCopy } from "@/lib/screens/onboarding/prompt-copy";
@@ -12,6 +11,7 @@ import { LiveFooter } from "./live-footer";
 import { NumberedStep } from "./numbered-step";
 import type { NewSessionVault } from "./new-session-vault";
 import { SandboxAuthKey } from "./sandbox-auth-key";
+import { SandboxPromptSkeleton } from "./sandbox-prompt-skeleton";
 import { sandboxPrompt, type SandboxStarter } from "./sandbox-prompts";
 import { vaultRef } from "./service-refs";
 import { StarterToggle } from "./starter-toggle";
@@ -85,10 +85,16 @@ export const SandboxStep = ({
   const one = sandbox.boxes === "containers" ? "container" : "sandbox";
   const promptBox =
     access.none || access.failed ? null : prompt === undefined ? (
-      <Skeleton
-        role="status"
-        aria-label="Loading the prompt"
-        className="h-24 w-full"
+      <SandboxPromptSkeleton
+        shape={
+          sandboxPrompt({
+            sandbox,
+            starter,
+            vault: vaultRef(vault),
+            services: null,
+            apiOrigin: API_ORIGIN,
+          }) ?? ""
+        }
       />
     ) : prompt ? (
       <PromptCopy prompt={prompt} />

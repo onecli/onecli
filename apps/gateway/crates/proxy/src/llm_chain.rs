@@ -283,12 +283,15 @@ struct Rest {
     /// refused sign-in, the value that was refused.
     #[serde(default)]
     version: i32,
-    /// For a refused sign-in, the value that was refused. The version alone
-    /// does not tell a new value of a key read from a secret manager: one
-    /// changed there keeps its version here. `None` for every other reason,
-    /// and for a record written before it was kept.
+    /// For a refused sign-in, the values that were refused at `version`,
+    /// the newest last ([`MAX_REFUSED`] at most). The version alone does not
+    /// tell a new value of a key read from a secret manager: one changed
+    /// there keeps its version here. Every one is kept, not only the last:
+    /// a session whose cache still holds an older value is not sent with
+    /// it again. Empty for every other reason, and for a record written
+    /// before they were kept.
     #[serde(default)]
-    refused: Option<RefusedValue>,
+    refused: Vec<RefusedValue>,
 }
 
 impl Rest {
@@ -302,18 +305,24 @@ impl Rest {
     fn holds_for(&self, version: i32, sent: Option<&InjectionRule>) -> bool {
         self.reason != Some(RestReason::KeyRefused)
             || (self.version == version
-                && match (&self.refused, sent) {
-                    (Some(refused), Some(sent)) => refused.is(sent),
+                && match sent {
+                    Some(sent) if !self.refused.is_empty() => {
+                        self.refused.iter().any(|refused| refused.is(sent))
+                    }
                     _ => true,
                 })
     }
 }
 
+/// The most refused values one rest keeps: a value changed in its secret
+/// manager more often than this within one rest is tried again once.
+const MAX_REFUSED: usize = 4;
+
 /// A value a provider refused, as a rest keeps it: a digest of the value
 /// under a salt of its own, never the value. The values a chain holds are
 /// API keys and sign-in tokens, far too long to be guessed back from it,
 /// and the salt keeps two rests of one value from matching each other.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct RefusedValue {
     salt: String,
     digest: String,
@@ -378,14 +387,25 @@ fn epoch_ms(at: SystemTime) -> u64 {
     })
 }
 
+/// The seconds from `now` until `wakes_ms`, one at least: how long the
+/// store keeps a rest.
+fn ttl_secs(wakes_ms: u64, now: SystemTime) -> u64 {
+    wakes_ms
+        .saturating_sub(epoch_ms(now))
+        .div_ceil(1_000)
+        .max(1)
+}
+
 /// Rest the key `sent` went with for `rest` from `now`: the requests that
 /// follow start past it until it wakes, while its value is the one that was
 /// sent ([`Rest::holds_for`]). A late answer for an older value never cuts a
 /// newer value's running rest short: a refused sign-in of the old value is
 /// that value's alone, and a limit of the account replaces the newer rest
-/// only when it lasts longer. The store has no compare-and-set, so two
-/// answers landing at the same moment may still cross: the newer value is
-/// then tried once more, and rests again.
+/// only when it lasts longer. A refused sign-in at the same version (a key
+/// read from a secret manager) adds its value to the running rest's. The
+/// store has no compare-and-set, so two answers landing at the same moment
+/// may still cross: the value one of them refused is then tried once more,
+/// and rests again.
 pub async fn rest(
     cache: &dyn CacheStore,
     organization_id: &str,
@@ -411,6 +431,27 @@ pub async fn rest(
         info!(key_id = %key.id, reason = reason.as_str(), "LLM key refused for an older value; its newer value's rest stands");
         return;
     }
+    // A refused sign-in at the version of a running one adds its value to
+    // it and keeps it running at least as long: both values were refused,
+    // and a session may still hold either.
+    let (wakes_ms, refused) = match (reason, held.as_ref()) {
+        (RestReason::KeyRefused, Some(held))
+            if held.reason == Some(RestReason::KeyRefused) && held.version == key.version =>
+        {
+            let mut refused: Vec<RefusedValue> = held
+                .refused
+                .iter()
+                .filter(|value| !value.is(sent))
+                .cloned()
+                .collect();
+            refused.extend(RefusedValue::of(sent));
+            let over = refused.len().saturating_sub(MAX_REFUSED);
+            refused.drain(..over);
+            (wakes_ms.max(held.wakes_ms), refused)
+        }
+        (RestReason::KeyRefused, _) => (wakes_ms, RefusedValue::of(sent).into_iter().collect()),
+        _ => (wakes_ms, Vec::new()),
+    };
     info!(key_id = %key.id, provider = %key.provider, reason = reason.as_str(), rest_secs = rest.as_secs(), "LLM key rests");
     cache
         .set(
@@ -422,11 +463,9 @@ pub async fn rest(
                 // outlasts a newer rest keeps the newer version, so a later
                 // answer for the older value still cannot cut it short.
                 version: held.map_or(key.version, |held| held.version.max(key.version)),
-                refused: (reason == RestReason::KeyRefused)
-                    .then(|| RefusedValue::of(sent))
-                    .flatten(),
+                refused,
             },
-            rest.as_secs().max(1),
+            ttl_secs(wakes_ms, now),
         )
         .await;
 }
@@ -545,10 +584,11 @@ pub async fn pass_over(
 /// The chained keys among `rules` that rest now, and those `session_id`
 /// passes over ([`pass_over`]). Read only when a provider has two or more
 /// of them: a single key has nowhere to move, so it is sent whatever its
-/// rest. The reads run together. A refused sign-in whose key now carries
-/// another value at the same version (one changed in its secret manager)
-/// is over, for every session and for the rests a person sees
-/// ([`rests_of`], which never holds the value): it is ended here.
+/// rest. The reads run together. A refused sign-in holds only for the
+/// values it refused: a key that now carries another value at the same
+/// version (one changed in its secret manager) is tried. The rest itself
+/// stays: a session may still hold a refused value, and the rests a person
+/// sees ([`rests_of`]) never read a value, so they show it until it ends.
 pub async fn rests(
     cache: &dyn CacheStore,
     organization_id: &str,
@@ -583,25 +623,14 @@ pub async fn rests(
         }
     };
     let (rested, passed) = futures_util::join!(rested, passed);
-    let mut rests = Rests::new();
-    let mut over = Vec::new();
-    for ((rule, key), rest) in keys.iter().zip(rested) {
-        let Some(rest) = rest.filter(|rest| rest.wakes_ms > now_ms) else {
-            continue;
-        };
-        if rest.holds_for(key.version, Some(rule)) {
-            rests.insert(key.id.clone(), rest.wakes_ms);
-        } else if rest.holds_for(key.version, None) {
-            over.push(key.id.as_str());
-        }
-    }
-    if !over.is_empty() {
-        futures_util::future::join_all(over.iter().map(|id| async move {
-            info!(key_id = %id, "LLM key read with a new value; its refused sign-in's rest ends");
-            cache.del(&rest_key(organization_id, id)).await;
-        }))
-        .await;
-    }
+    let mut rests: Rests = keys
+        .iter()
+        .zip(rested)
+        .filter_map(|((rule, key), rest)| {
+            rest.filter(|rest| rest.wakes_ms > now_ms && rest.holds_for(key.version, Some(rule)))
+                .map(|rest| (key.id.clone(), rest.wakes_ms))
+        })
+        .collect();
     if let Some(passed) = passed.filter(|passed| passed.wakes_ms > now_ms) {
         for id in passed.key_ids {
             if keys.iter().any(|(_, key)| key.id == id) {
@@ -1131,11 +1160,53 @@ mod tests {
             rests(&*cache, "org", None, &changed, now()).await,
             Rests::from([("b".to_string(), wakes)])
         );
-        assert_eq!(shown().await, ["b"]);
-        // And a session still on the old value tries it too: the rest is over.
+        // Reading a new value changes nothing shared: a session still on
+        // the old one keeps passing it, and the rests shown, which never
+        // read a value, show it until it ends.
+        assert_eq!(rests(&*cache, "org", None, &same, now()).await, both);
+        assert_eq!(shown().await, ["a", "b"]);
+    }
+
+    /// A session whose cache still holds an older value of a key from a
+    /// secret manager is not sent with it once the new value is refused
+    /// too: the rest keeps every value it refused, and a third is tried.
+    #[tokio::test]
+    async fn an_older_cached_value_still_rests_after_a_newer_refusal() {
+        let cache = cache::in_memory();
+        let refused = |value: &'static str, secs| {
+            let cache = &cache;
+            async move {
+                rest(
+                    &**cache,
+                    "org",
+                    &chained_rule_valued("a", value),
+                    Duration::from_secs(secs),
+                    RestReason::KeyRefused,
+                    now(),
+                )
+                .await;
+            }
+        };
+        let resting = |value: &'static str| {
+            let cache = &cache;
+            async move {
+                let rules = vec![chained_rule_valued("a", value), chained_rule("b")];
+                rests(&**cache, "org", None, &rules, now())
+                    .await
+                    .contains_key("a")
+            }
+        };
+        refused("old", 300).await;
+        refused("new", 60).await;
+        assert!(resting("old").await, "the older value was sent again");
+        assert!(resting("new").await);
+        assert!(!resting("third").await, "a value nobody refused rests");
+        // The older refusal's end is kept, not cut to the newer one's.
+        let wakes = (NOW_SECS + 300) * 1_000;
+        let rules = vec![chained_rule_valued("a", "new"), chained_rule("b")];
         assert_eq!(
-            rests(&*cache, "org", None, &same, now()).await,
-            Rests::from([("b".to_string(), wakes)])
+            rests(&*cache, "org", None, &rules, now()).await,
+            Rests::from([("a".to_string(), wakes)])
         );
     }
 
@@ -1158,7 +1229,7 @@ mod tests {
         assert!(!raw.contains(secret), "{raw}");
         assert!(!raw.contains(&hex::encode(secret)), "{raw}");
         let held: Rest = serde_json::from_str(&raw).expect("a rest record");
-        let refused = held.refused.expect("the refused value");
+        let refused = held.refused.first().expect("the refused value");
         assert!(refused.is(&chained_rule_valued("a", secret)));
         assert!(!refused.is(&chained_rule_valued("a", "sk-ant-another-value")));
     }

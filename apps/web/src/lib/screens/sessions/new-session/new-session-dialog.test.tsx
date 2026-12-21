@@ -1008,6 +1008,57 @@ describe("A sandbox", () => {
     expect(dialog.queryByLabelText("The auth key")).toBeNull();
   });
 
+  describe.each([
+    { choice: "by your coding agent", server: false },
+    { choice: "from a server or CI", server: true },
+  ])("$choice", ({ server }) => {
+    const openChoice = async () => {
+      const dialog = await openSandbox("E2B");
+      if (server) await asServer(dialog);
+      return dialog;
+    };
+
+    it("shows no prompt while the services are read: it would give every one", async () => {
+      let answer: (value: ReturnType<typeof page<Service>>) => void = () => {};
+      servicesApi.list.mockReturnValue(
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+      );
+      // Only the vault's own can be named, so the prompt names them.
+      sharedSeam.failed = true;
+      const dialog = await openChoice();
+      expect(
+        await dialog.findByRole("status", { name: "Loading the prompt" }),
+      ).toBeInTheDocument();
+      expect(dialog.queryByLabelText("Prompt")).toBeNull();
+      answer(page([service(1, { name: "stripe" })]));
+      expect(await dialog.findByLabelText("Prompt")).toHaveTextContent(
+        "Vault: engineering. Services: stripe.",
+      );
+      expect(
+        dialog.queryByRole("status", { name: "Loading the prompt" }),
+      ).toBeNull();
+    });
+
+    it("says so when the services cannot be read, and offers no prompt until they are", async () => {
+      servicesApi.list.mockRejectedValue(refusal(403));
+      const dialog = await openChoice();
+      const alert = await dialog.findByRole("alert");
+      expect(alert).toHaveTextContent("Could not load this vault’s services.");
+      expect(dialog.queryByLabelText("Prompt")).toBeNull();
+      expect(
+        dialog.queryByRole("status", { name: "Loading the prompt" }),
+      ).toBeNull();
+      servicesApi.list.mockResolvedValue(page([service(1)]));
+      await userEvent.click(dialog.getByRole("button", { name: "Try again" }));
+      expect(await dialog.findByLabelText("Prompt")).toHaveTextContent(
+        "Vault: engineering. Services: all.",
+      );
+      expect(dialog.queryByRole("alert")).toBeNull();
+    });
+  });
+
   it("Modal starts only from code: nothing to choose", async () => {
     const dialog = await openSandbox("Modal");
     expect(dialog.queryByRole("radio", { name: /My coding agent/ })).toBeNull();

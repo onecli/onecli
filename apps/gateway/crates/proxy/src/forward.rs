@@ -1830,13 +1830,16 @@ async fn forward_request_metered(
         // of a rate limit, and this is the same call. A block saved while
         // the first key answered stops the move. So does a rule that asks a
         // person, unless a person already approved this call: the request
-        // is held as a new one when the agent sends it again.
+        // is held as a new one when the agent sends it again. Both checks
+        // read the whole body kept for the retry: a rule saved meanwhile
+        // may read a body the first send had no rule to buffer.
+        let whole = policy::ConditionBody::Full(body);
         let ask = match policy_engine::preview_with_body(
             proxy_ctx,
             policy_host,
             method.as_str(),
             &path,
-            policy::ConditionBody::from_buffered(condition_buffer.as_ref()),
+            whole,
             true,
             policy::is_llm_host(host),
             rules.winning_connection_id.as_deref(),
@@ -1869,7 +1872,7 @@ async fn forward_request_metered(
             rules.winning_connection_id.as_deref(),
             &next_secret_ids,
             &now.policy_rules_v2,
-            policy::ConditionBody::from_buffered(condition_buffer.as_ref()),
+            whole,
         ) {
             policy_engine::CarriedPermission::Allow if ask => policy_engine::CarriedPermission::Ask,
             permission => permission,
@@ -5743,6 +5746,29 @@ pub(crate) mod tests {
     async fn a_block_saved_while_the_first_key_answers_stops_the_move() {
         let (status, _, tries, _) =
             through_a_changed_chain(chain_rules, chain_rules_blocked, sub_a_used_up).await;
+        assert_eq!(status, 429);
+        assert_eq!(tries, tried(&["sub-a"]));
+    }
+
+    /// [`chain_rules`] under a block of the calls whose body says
+    /// "conversation": a rule the first send had none like, so it buffered
+    /// no body to read.
+    fn chain_rules_blocked_by_body() -> ResolvedRules {
+        let mut rules = chain_rules();
+        let mut block = host_rule("no conversations", "block", false);
+        block.conditions = Some(serde_json::json!([
+            {"target": "body", "operator": "contains", "value": "conversation"}
+        ]));
+        rules.policy_rules_v2.workspace = vec![block];
+        rules
+    }
+
+    /// A block that reads the body, saved while the first key answered,
+    /// stops the move: the retry is checked on the whole body it keeps.
+    #[tokio::test]
+    async fn a_body_block_saved_while_the_first_key_answers_stops_the_move() {
+        let (status, _, tries, _) =
+            through_a_changed_chain(chain_rules, chain_rules_blocked_by_body, sub_a_used_up).await;
         assert_eq!(status, 429);
         assert_eq!(tries, tried(&["sub-a"]));
     }
