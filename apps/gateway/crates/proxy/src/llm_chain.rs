@@ -20,7 +20,7 @@
 //! instance of a cloud deployment sees them, and a self-hosted gateway keeps
 //! them in its memory. A rest is a hint about the provider, never a
 //! credential: losing one only costs a refused try. A refused sign-in keeps
-//! a salted digest of the value that was refused ([`RefusedValue`]), which
+//! a salted HMAC tag of the value that was refused ([`RefusedValue`]), which
 //! tells a new value from it and gives nothing of it back.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -318,20 +318,20 @@ impl Rest {
 /// manager more often than this within one rest is tried again once.
 const MAX_REFUSED: usize = 4;
 
-/// A value a provider refused, as a rest keeps it: a digest of the value
-/// under a salt of its own, never the value. The values a chain holds are
-/// API keys and sign-in tokens, far too long to be guessed back from it,
-/// and the salt keeps two rests of one value from matching each other.
+/// A value a provider refused, as a rest keeps it: an HMAC-SHA256 tag of
+/// the value under a salt of its own as the key, never the value. The
+/// values a chain holds are API keys and sign-in tokens, far too long to be
+/// guessed back from it, and the salt keeps two rests of one value from
+/// matching each other. The tag is kept whole, so a check of it is
+/// `hmac::verify`, constant time, as every check of a secret is.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RefusedValue {
     salt: String,
-    digest: String,
+    tag: String,
 }
 
-/// Salt bytes, and how much of the digest is kept: enough that a new value
-/// never reads as the refused one.
+/// Salt bytes.
 const SALT_LEN: usize = 16;
-const DIGEST_LEN: usize = 16;
 
 impl RefusedValue {
     /// The value `sent` carries, under a new salt. `None` when no salt can
@@ -339,25 +339,32 @@ impl RefusedValue {
     fn of(sent: &InjectionRule) -> Option<Self> {
         let mut salt = [0u8; SALT_LEN];
         ring::rand::SystemRandom::new().fill(&mut salt).ok()?;
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &salt);
         Some(Self {
             salt: hex::encode(salt),
-            digest: value_digest(&salt, sent),
+            tag: hex::encode(ring::hmac::sign(&key, &carried_values(sent))),
         })
     }
 
-    /// Whether `sent` carries the value that was refused. A record that
-    /// does not decode holds, as one without a value does.
+    /// Whether `sent` carries the value that was refused, checked in
+    /// constant time. A record that does not decode holds, as one without
+    /// a value does.
     fn is(&self, sent: &InjectionRule) -> bool {
-        hex::decode(&self.salt).map_or(true, |salt| value_digest(&salt, sent) == self.digest)
+        match (hex::decode(&self.salt), hex::decode(&self.tag)) {
+            (Ok(salt), Ok(tag)) => {
+                let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &salt);
+                ring::hmac::verify(&key, &carried_values(sent), &tag).is_ok()
+            }
+            _ => true,
+        }
     }
 }
 
-/// The digest of what `sent` puts on a request under `salt`: every value it
-/// carries, each with its length before it, so no two lists of values read
-/// alike.
-fn value_digest(salt: &[u8], sent: &InjectionRule) -> String {
-    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
-    context.update(salt);
+/// What `sent` puts on a request: every value it carries, each with its
+/// length before it, so no two lists of values read alike. Wiped when
+/// dropped, as it holds the values.
+fn carried_values(sent: &InjectionRule) -> zeroize::Zeroizing<Vec<u8>> {
+    let mut out = zeroize::Zeroizing::new(Vec::new());
     for injection in &sent.injections {
         let value = match injection {
             inject::Injection::SetHeader { value, .. }
@@ -368,10 +375,10 @@ fn value_digest(salt: &[u8], sent: &InjectionRule) -> String {
                 continue
             }
         };
-        context.update(&(value.len() as u64).to_le_bytes());
-        context.update(value.as_bytes());
+        out.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        out.extend_from_slice(value.as_bytes());
     }
-    hex::encode(&context.finish().as_ref()[..DIGEST_LEN])
+    out
 }
 
 /// The cache key of a key's rest. Fenced by the organization, as every
@@ -1232,6 +1239,35 @@ mod tests {
         let refused = held.refused.first().expect("the refused value");
         assert!(refused.is(&chained_rule_valued("a", secret)));
         assert!(!refused.is(&chained_rule_valued("a", "sk-ant-another-value")));
+    }
+
+    /// The refused value is kept as a whole HMAC-SHA256 tag under its salt,
+    /// so `is` checks it with `hmac::verify`, in constant time, and never
+    /// compares two strings that say something of a secret.
+    #[tokio::test]
+    async fn a_refused_value_is_a_whole_hmac_tag_under_its_salt() {
+        let cache = cache::in_memory();
+        let sent = chained_rule_valued("a", "sk-ant-the-refused-value");
+        rest(
+            &*cache,
+            "org",
+            &sent,
+            Duration::from_secs(300),
+            RestReason::KeyRefused,
+            now(),
+        )
+        .await;
+        let held: Rest = cache
+            .get(&rest_key("org", "a"))
+            .await
+            .expect("a rest record");
+        let refused = held.refused.first().expect("the refused value");
+        let salt = hex::decode(&refused.salt).expect("a hex salt");
+        let tag = hex::decode(&refused.tag).expect("a hex tag");
+        assert_eq!(salt.len(), SALT_LEN);
+        assert_eq!(tag.len(), ring::digest::SHA256_OUTPUT_LEN);
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &salt);
+        assert!(ring::hmac::verify(&key, &carried_values(&sent), &tag).is_ok());
     }
 
     #[tokio::test]
