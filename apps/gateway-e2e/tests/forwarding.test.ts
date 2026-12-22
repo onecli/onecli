@@ -1,5 +1,6 @@
 import { describe, expect } from "vitest";
 
+import { startForwardProxy } from "../src/forward-proxy.js";
 import { GATEWAY_APP_URL } from "../src/gateway.js";
 import { streamThroughProxy, throughProxy } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
@@ -28,7 +29,7 @@ describe("response passthrough", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/start"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     // The agent decides whether to follow. A gateway that followed would strip
@@ -56,7 +57,7 @@ describe("response passthrough", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/v1/models"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     // Hop-by-hop headers describe the upstream connection, not this one.
@@ -64,6 +65,58 @@ describe("response passthrough", () => {
     expect(res.header("keep-alive")).toBeUndefined();
     expect(res.header("x-passthrough")).toBe("kept");
   });
+
+  // RFC 9110 7.6.1: a header the Connection header names is hop-by-hop for
+  // that message, like the fixed list. A client can name any header there,
+  // so the gateway has to read the list rather than rely on its own.
+  scenario("drops a request header the Connection header names", async (cx) => {
+    const upstream = await cx.upstream();
+    upstream.respond({ status: 200, body: "{}" });
+    await cx.seed();
+    const gw = await cx.startGateway();
+
+    const res = await throughProxy(gw.origin, {
+      url: upstream.url("/v1/models"),
+      token: cx.ids.sessionToken,
+      headers: {
+        connection: "x-secret-hop",
+        "x-secret-hop": "hop-only",
+        "x-passthrough": "kept",
+      },
+    });
+
+    expect(res.status).toBe(200);
+    const [seen] = upstream.requests();
+    expect(seen?.headers["x-secret-hop"]).toBeUndefined();
+    expect(seen?.headers["x-passthrough"]).toBe("kept");
+  });
+
+  scenario(
+    "drops a response header the Connection header names",
+    async (cx) => {
+      const upstream = await cx.upstream();
+      upstream.respond({
+        status: 200,
+        headers: {
+          connection: "x-secret-hop",
+          "x-secret-hop": "hop-only",
+          "x-passthrough": "kept",
+        },
+        body: "{}",
+      });
+      await cx.seed();
+      const gw = await cx.startGateway();
+
+      const res = await throughProxy(gw.origin, {
+        url: upstream.url("/v1/models"),
+        token: cx.ids.sessionToken,
+      });
+
+      expect(res.status).toBe(200);
+      expect(res.header("x-secret-hop")).toBeUndefined();
+      expect(res.header("x-passthrough")).toBe("kept");
+    },
+  );
 
   scenario("streams a chunked response without buffering it", async (cx) => {
     const upstream = await cx.upstream();
@@ -77,7 +130,7 @@ describe("response passthrough", () => {
 
     const res = await streamThroughProxy(gw.origin, {
       url: upstream.url("/v1/messages"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     expect(res.status).toBe(200);
@@ -99,7 +152,7 @@ describe("response passthrough", () => {
 /**
  * When an upstream rejects a request the gateway did NOT credential, it
  * replaces the bare 401/403 with guidance the agent can act on
- * (`forward.rs:683-790`). Nothing else in the suite covers this surface, and it
+ * (`forward.rs`). Nothing else in the suite covers this surface, and it
  * is the gateway's most agent-visible behavior after policy.
  */
 describe("credential guidance", () => {
@@ -113,23 +166,23 @@ describe("credential guidance", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/v1/models?limit=5"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     expect(res.status).toBe(401);
     expect(res.header("x-should-retry")).toBe("false");
-    const body = res.json() as { error: string; secret_url: string };
-    expect(body.error).toBe("credential_not_found");
+    const body = res.json() as { error: string; url: string };
+    expect(body.error).toBe("no_service");
     // The link is the whole point of the response, and it is assembled from
     // APP_URL plus the workspace id — both of which a restructure can drop.
-    expect(body.secret_url).toContain(GATEWAY_APP_URL);
+    expect(body.url).toContain(GATEWAY_APP_URL);
   });
 
   scenario("passes a credentialed 401 through untouched", async (cx) => {
     const upstream = await cx.upstream();
     upstream.respond({ status: 401, body: '{"error":"upstream says no"}' });
     await cx.seed({
-      grantAll: true,
+      permitAll: true,
       secrets: [
         {
           hostPattern: "127.0.0.1",
@@ -142,7 +195,7 @@ describe("credential guidance", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/v1/models"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     // The negative control. A credential WAS injected, so the 401 is the
@@ -161,7 +214,7 @@ describe("credential guidance", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/v1/models"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     // A 400 is sniffed for auth wording before being rewritten. This one has
@@ -180,11 +233,106 @@ describe("credential guidance", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/v1/models"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     expect(res.status).toBe(400);
-    expect(res.json()).toMatchObject({ error: "credential_not_found" });
+    expect(res.json()).toMatchObject({ error: "no_service" });
     expect(res.header("x-should-retry")).toBe("false");
+  });
+
+  /**
+   * A web page is the site's own answer for a person, not an API asking for
+   * a key (onecli/onecli#650): a bot wall on an unknown host reaches the
+   * agent as the site sent it, so the agent can tell it hit a challenge
+   * instead of being told to add a key that would not get past it.
+   */
+  interface WebPage {
+    readonly name: string;
+    readonly status: number;
+    readonly headers: Readonly<Record<string, string>>;
+    readonly body: string;
+  }
+  const challengePage: WebPage = {
+    name: "a Cloudflare challenge page",
+    status: 403,
+    headers: {
+      "content-type": "text/html; charset=UTF-8",
+      "cf-mitigated": "challenge",
+    },
+    body: "<!DOCTYPE html><html><head><title>Just a moment...</title></head></html>",
+  };
+  const webPages: ReadonlyArray<WebPage> = [
+    challengePage,
+    {
+      // Cloudflare's header alone marks a challenge, whatever its body.
+      name: "a challenge marked only by cf-mitigated",
+      status: 403,
+      headers: {
+        "content-type": "application/json",
+        "cf-mitigated": "challenge",
+      },
+      body: '{"error":"challenge"}',
+    },
+    {
+      name: "a 401 sign-in page",
+      status: 401,
+      headers: { "content-type": "text/html" },
+      body: "<html><body>Please sign in</body></html>",
+    },
+    {
+      // Its words read as an auth failure: the page still wins.
+      name: "a 400 page that mentions an API key",
+      status: 400,
+      headers: { "content-type": "application/xhtml+xml" },
+      body: "<html><body><p>invalid API key</p></body></html>",
+    },
+  ];
+  for (const page of webPages) {
+    scenario(`forwards ${page.name} from an unknown host`, async (cx) => {
+      const upstream = await cx.upstream();
+      upstream.respond(page);
+      await cx.seed();
+      const gw = await cx.startGateway();
+
+      const res = await throughProxy(gw.origin, {
+        url: upstream.url("/item/view"),
+        token: cx.ids.sessionToken,
+      });
+
+      expect(res.status).toBe(page.status);
+      expect(res.body).toBe(page.body);
+      expect(res.header("content-type")).toBe(page.headers["content-type"]);
+      expect(res.header("cf-mitigated")).toBe(page.headers["cf-mitigated"]);
+      expect(res.header("x-should-retry")).toBeUndefined();
+    });
+  }
+
+  scenario("keeps guidance for a known app's challenge page", async (cx) => {
+    // The vault has nothing, and the host is an app OneCLI knows: adding
+    // its key is the fix, so the nudge stays even on a web page.
+    await cx.seed();
+    const proxy = await startForwardProxy({ respond: () => challengePage });
+    try {
+      const gw = await cx.startGateway({
+        env: {
+          HTTP_PROXY: proxy.url,
+          HTTPS_PROXY: proxy.url,
+          NO_PROXY: "127.0.0.1",
+        },
+      });
+      const res = await throughProxy(gw.origin, {
+        url: "http://api.resend.com/emails",
+        token: cx.ids.sessionToken,
+        timeoutMs: 30_000,
+      });
+
+      expect(proxy.requests()).toHaveLength(1);
+      expect(res.status).toBe(403);
+      expect(res.json()).toMatchObject({ error: "no_service" });
+      expect(res.header("x-should-retry")).toBe("false");
+    } finally {
+      await proxy.close();
+    }
   });
 });

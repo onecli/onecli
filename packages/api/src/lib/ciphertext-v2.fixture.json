@@ -1,0 +1,245 @@
+{
+  "comment": "TS and Rust v2 ciphertext contract. Both sides seal each case with its fixed IV to the exact string, open each string to its plaintext, and fail every wrong-owner case. The seal covers the id of the key as well as the owner: the additional data is onecli:v2|key=<key id>|org=..|table=..|row=..|col=... Changing this file is a contract change: both tests change in the same commit.",
+  "keyB64": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+  "keyId": "l72cd6e84",
+  "cases": [
+    {
+      "name": "ascii",
+      "ivHex": "000102030405060708090a0b",
+      "plaintext": "sk-fixture-1234567890",
+      "owner": {
+        "orgId": "org_fixture_1",
+        "table": "secrets",
+        "rowId": "row_fixture_1",
+        "column": "encrypted_value"
+      },
+      "expected": "v2.l72cd6e84.AAECAwQFBgcICQoLyM24QEmGcgyMD8r1Elr8lpjxUzPF8V1x2wyLWt_l_VAztalfYg"
+    },
+    {
+      "name": "unicode",
+      "ivHex": "0c0d0e0f1011121314151617",
+      "plaintext": "héllo wörld 🔑 ключ",
+      "owner": {
+        "orgId": "org_fixture_2",
+        "table": "app_connections",
+        "rowId": "row_fixture_2",
+        "column": "credentials"
+      },
+      "expected": "v2.l72cd6e84.DA0ODxAREhMUFRYX-LxUjgLFv0oyZXPSxOJ2_7B3tymHqKTlMB6wBcEqm6m0RkHBmkOULsrZeQ"
+    },
+    {
+      "name": "empty",
+      "ivHex": "18191a1b1c1d1e1f20212223",
+      "plaintext": "",
+      "owner": {
+        "orgId": "org_fixture_1",
+        "table": "secrets",
+        "rowId": "row_fixture_1",
+        "column": "encrypted_value"
+      },
+      "expected": "v2.l72cd6e84.GBkaGxwdHh8gISIjSPBXoOBmQSTOdfgMiOLOrQ"
+    }
+  ],
+  "wrongOwnerCase": 0,
+  "wrongOwners": [
+    {
+      "field": "orgId",
+      "owner": {
+        "orgId": "org_fixture_1_other",
+        "table": "secrets",
+        "rowId": "row_fixture_1",
+        "column": "encrypted_value"
+      }
+    },
+    {
+      "field": "table",
+      "owner": {
+        "orgId": "org_fixture_1",
+        "table": "secrets_other",
+        "rowId": "row_fixture_1",
+        "column": "encrypted_value"
+      }
+    },
+    {
+      "field": "rowId",
+      "owner": {
+        "orgId": "org_fixture_1",
+        "table": "secrets",
+        "rowId": "row_fixture_1_other",
+        "column": "encrypted_value"
+      }
+    },
+    {
+      "field": "column",
+      "owner": {
+        "orgId": "org_fixture_1",
+        "table": "secrets",
+        "rowId": "row_fixture_1",
+        "column": "encrypted_value_other"
+      }
+    }
+  ],
+  "legacyThreePart": {
+    "value": "JCUmJygpKissLS4v:AVYCK5M/lxuuTu2IIPr6rg==:+jI9p/0sZi6uGTjaCbaXVbhusg==",
+    "plaintext": "legacy-3-part-value"
+  },
+  "sealedWithoutKeyId": {
+    "comment": "Case 0 sealed as this format first was, with the owner and no key id in the additional data. It must fail to open.",
+    "case": 0,
+    "value": "v2.l72cd6e84.AAECAwQFBgcICQoLyM24QEmGcgyMD8r1Elr8lpjxUzPFKUZ2DBQbhlHqJsovCW0vvg"
+  },
+  "swappedKeyId": {
+    "comment": "Case 0 with its label changed to another well-formed id. With the right key the open itself must fail, because the seal covers the label.",
+    "case": 0,
+    "toKeyId": "l00000000"
+  },
+  "additionalData": [
+    {
+      "keyId": "l72cd6e84",
+      "owner": {
+        "orgId": "org_fixture_1",
+        "table": "secrets",
+        "rowId": "row_fixture_1",
+        "column": "encrypted_value"
+      },
+      "expected": "onecli:v2|key=l72cd6e84|org=org_fixture_1|table=secrets|row=row_fixture_1|col=encrypted_value"
+    },
+    {
+      "keyId": "k1",
+      "owner": {
+        "orgId": "org_fixture_1",
+        "table": "app_connections",
+        "rowId": "row_fixture_3",
+        "column": "credentials"
+      },
+      "expected": "onecli:v2|key=k1|org=org_fixture_1|table=app_connections|row=row_fixture_3|col=credentials"
+    },
+    {
+      "keyId": "k2",
+      "owner": {
+        "orgId": "a=b",
+        "table": "t",
+        "rowId": "connect:v3:a:b",
+        "column": "connectionData.key_data"
+      },
+      "expected": "onecli:v2|key=k2|org=a=b|table=t|row=connect:v3:a:b|col=connectionData.key_data"
+    }
+  ],
+  "noTwoInputsAlike": [
+    {
+      "keyId": "l1",
+      "owner": { "orgId": "o", "table": "t", "rowId": "r", "column": "c" }
+    },
+    {
+      "keyId": "k1",
+      "owner": { "orgId": "o", "table": "t", "rowId": "r", "column": "c" }
+    },
+    {
+      "keyId": "l1o",
+      "owner": { "orgId": "o", "table": "t", "rowId": "r", "column": "c" }
+    },
+    {
+      "keyId": "l1",
+      "owner": { "orgId": "o=x", "table": "t", "rowId": "r", "column": "c" }
+    },
+    {
+      "keyId": "l1",
+      "owner": { "orgId": "o", "table": "x=t", "rowId": "r", "column": "c" }
+    },
+    {
+      "keyId": "l1",
+      "owner": { "orgId": "o", "table": "t", "rowId": "r", "column": "c=org=o" }
+    },
+    {
+      "keyId": "l1",
+      "owner": { "orgId": "table=t", "table": "t", "rowId": "r", "column": "c" }
+    },
+    {
+      "keyId": "l1",
+      "owner": { "orgId": "o", "table": "t", "rowId": "row=r", "column": "c" }
+    },
+    {
+      "keyId": "l1",
+      "owner": { "orgId": "ot", "table": "t", "rowId": "r", "column": "c" }
+    },
+    {
+      "keyId": "l1",
+      "owner": { "orgId": "o", "table": "tt", "rowId": "r", "column": "c" }
+    },
+    {
+      "keyId": "l1",
+      "owner": { "orgId": "o", "table": "t", "rowId": "rc", "column": "c" }
+    },
+    {
+      "keyId": "l1",
+      "owner": { "orgId": "o", "table": "t", "rowId": "r", "column": "cc" }
+    },
+    {
+      "keyId": "l1",
+      "owner": { "orgId": "t", "table": "o", "rowId": "r", "column": "c" }
+    },
+    {
+      "keyId": "l1",
+      "owner": { "orgId": "o", "table": "t", "rowId": "c", "column": "r" }
+    }
+  ],
+  "oldKeys": {
+    "comment": "SECRET_ENCRYPTION_KEYS_OLD. A value sealed under an old key opens when that key is listed, and is refused naming its id when it is not. Both sides parse each setting to the same ids or refuse it with the same words, and no refusal holds any key, in base64 or hex.",
+    "keyB64": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+    "keyId": "l75877bb4",
+    "sealed": {
+      "case": 0,
+      "expected": "v2.l75877bb4.AAECAwQFBgcICQoLOmPPnLgx-DFZ7W0nrI1RzmUJ-PUjUE7mVYBEFAcoLIKafDMz2A"
+    },
+    "accepted": [
+      {
+        "setting": "",
+        "ids": []
+      },
+      {
+        "setting": "  ",
+        "ids": []
+      },
+      {
+        "setting": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+        "ids": ["l75877bb4"]
+      },
+      {
+        "setting": " AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI= , AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM= ",
+        "ids": ["l75877bb4", "l648aa5c5"]
+      }
+    ],
+    "refused": [
+      {
+        "setting": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+        "current": false,
+        "error": "SECRET_ENCRYPTION_KEYS_OLD is set, but SECRET_ENCRYPTION_KEY is not. Old keys only open values next to a current key: set SECRET_ENCRYPTION_KEY, or unset SECRET_ENCRYPTION_KEYS_OLD."
+      },
+      {
+        "setting": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=,not-a-key",
+        "current": true,
+        "error": "SECRET_ENCRYPTION_KEYS_OLD: the 2nd entry is not a base64 key of 32 bytes. Entries are separated by commas."
+      },
+      {
+        "setting": "AgICAgICAgICAgICAgICAg==",
+        "current": true,
+        "error": "SECRET_ENCRYPTION_KEYS_OLD: the 1st entry is not a base64 key of 32 bytes. Entries are separated by commas."
+      },
+      {
+        "setting": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=,",
+        "current": true,
+        "error": "SECRET_ENCRYPTION_KEYS_OLD: the 2nd entry is not a base64 key of 32 bytes. Entries are separated by commas."
+      },
+      {
+        "setting": "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=,AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+        "current": true,
+        "error": "SECRET_ENCRYPTION_KEYS_OLD: the 2nd entry is the same as SECRET_ENCRYPTION_KEY. List only keys that were current before."
+      },
+      {
+        "setting": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=,AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=,AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+        "current": true,
+        "error": "SECRET_ENCRYPTION_KEYS_OLD: the 3rd entry repeats the 1st entry. List each old key once."
+      }
+    ]
+  }
+}

@@ -1,11 +1,13 @@
 import { Hono } from "hono";
 import type { ApiEnv } from "../types";
-import { authMiddleware } from "../middleware/auth";
+import { agentSessionOrPersonAuth } from "../middleware/auth";
 import { getGatewaySkill } from "../lib/skills/gateway-skill";
 
 export const skillRoutes = () => {
   const app = new Hono<ApiEnv>();
-  app.use("*", authMiddleware);
+  // The text an agent reads: its session's token opens it, and so does a
+  // person's key or sign-in, with no vault named.
+  app.use("*", agentSessionOrPersonAuth());
 
   // GET /skill/gateway?agent_framework=<name>
   app.get("/gateway", (c) => {

@@ -8,9 +8,13 @@ publish = false
 [dependencies]
 async-trait = { workspace = true }
 dashmap = { workspace = true }
+# The short key hash in log lines (`loggable_key`).
+hex = { workspace = true }
+ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
+tracing-subscriber = { workspace = true }

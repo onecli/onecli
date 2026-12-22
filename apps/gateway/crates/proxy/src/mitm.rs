@@ -13,10 +13,10 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use std::fmt;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::connect::PolicyEngineExt as _;
-use crate::connect::{self, AppConnectionResult, ConnectionChoice, PolicyEngine};
+use crate::connect::{self, AppConnectionResult, PolicyEngine, ServiceChoice};
 use approval::ApprovalStore;
 use ca::CertificateAuthority;
 use cache::CacheStore;
@@ -52,7 +52,9 @@ pub async fn mitm(
     // Upstream TLS for the WebSocket leg, already resolved against the
     // operator's skip-verify configuration at CONNECT time.
     ws_connector: TlsConnector,
-    vault_injection_rules: Vec<InjectionRule>,
+    // The service the CONNECT's proxy username names for every request of this
+    // tunnel (`inject::ProxyCredential::service_id`).
+    proxy_user_pin: Option<Arc<str>>,
     cache: Arc<dyn CacheStore>,
     proxy_ctx: Arc<ProxyContext>,
     approval_store: Arc<dyn ApprovalStore>,
@@ -74,7 +76,6 @@ pub async fn mitm(
     debug!(host = %hostname, "TLS handshake with client succeeded");
 
     let host_owned = host.to_string();
-    let vault_injection_rules = Arc::new(vault_injection_rules);
     let io = TokioIo::new(tls_stream);
 
     let conn = http1::Builder::new()
@@ -90,22 +91,31 @@ pub async fn mitm(
                 let ctx = Arc::clone(&proxy_ctx);
                 let approvals = Arc::clone(&approval_store);
                 let engine = Arc::clone(&policy_engine);
-                let vault_rules = Arc::clone(&vault_injection_rules);
+                let proxy_user_pin = proxy_user_pin.clone();
                 async move {
                     let is_ws = super::websocket::is_websocket_upgrade(&req);
-                    let connection_id = connect::extract_connection_id(req.headers());
+                    let service_id = connect::extract_service_id(req.headers());
                     let request_path = req.uri().path_and_query().map(|pq| pq.to_string());
+                    // Kept for a transport failure, which answers after `req`
+                    // has been consumed by the forward.
+                    let failed = FailedRequest {
+                        method: req.method().clone(),
+                        path: request_path.clone().unwrap_or_else(|| "/".to_string()),
+                        start: std::time::Instant::now(),
+                    };
 
                     // Re-resolve rules from cache on each request so that
                     // secret/rule changes take effect without a reconnect.
                     let hostname = common::util::strip_port(&host);
-                    match resolve_rules(
+                    let answer = match resolve_rules(
                         &ctx,
                         hostname,
                         &engine,
                         &*cache,
-                        &vault_rules,
-                        connection_id.as_deref(),
+                        connect::ServicePins {
+                            header: service_id.as_deref(),
+                            proxy_user: proxy_user_pin.as_deref(),
+                        },
                         request_path.as_deref(),
                     )
                     .await
@@ -113,6 +123,7 @@ pub async fn mitm(
                         Ok(ResolveResult::Resolved {
                             rules,
                             app_connections,
+                            secret_choices,
                         }) => {
                             let effective_host = rules.rewrite_host.as_deref().unwrap_or(&host);
                             if is_ws {
@@ -121,7 +132,7 @@ pub async fn mitm(
                                     effective_host, // forward target (may be host-rewritten)
                                     hostname, // policy_host: pre-rewrite host the rules match
                                     &rules,
-                                    &*cache,
+                                    &cache,
                                     &engine,
                                     &ctx,
                                     &ws_tls,
@@ -129,15 +140,20 @@ pub async fn mitm(
                                 .await
                                 {
                                     Ok(mut resp) => {
-                                        connect::inject_connections_header(
+                                        connect::inject_services_header(
                                             &mut resp,
                                             &app_connections,
+                                            &secret_choices,
+                                        );
+                                        connect::mark_credential_unavailable(
+                                            &mut resp,
+                                            rules.credential_skipped,
                                         );
                                         Ok(resp)
                                     }
                                     Err(e) => {
                                         warn!(host = %host, error = ?e, "WebSocket handler failed");
-                                        Ok(response::resolution_failed())
+                                        Ok(transport_failure_response(&rules, &ctx, hostname, &failed, &e))
                                     }
                                 }
                             } else {
@@ -156,33 +172,84 @@ pub async fn mitm(
                                 .await
                                 {
                                     Ok(mut resp) => {
-                                        connect::inject_connections_header(
+                                        connect::inject_services_header(
                                             &mut resp,
                                             &app_connections,
+                                            &secret_choices,
+                                        );
+                                        connect::mark_credential_unavailable(
+                                            &mut resp,
+                                            rules.credential_skipped,
                                         );
                                         Ok(resp)
                                     }
                                     Err(e) => {
                                         warn!(host = %host, error = ?e, "request forwarding failed");
-                                        Ok::<_, anyhow::Error>(response::resolution_failed())
+                                        Ok::<_, anyhow::Error>(transport_failure_response(&rules, &ctx, hostname, &failed, &e))
                                     }
                                 }
                             }
                         }
                         Ok(ResolveResult::Ambiguous(connections)) => {
-                            Ok(response::multiple_connections(&connections))
+                            Ok(response::multiple_services(&connections))
                         }
                         Ok(ResolveResult::MultipleProviders(connections)) => {
-                            Ok(response::multiple_providers(&connections))
+                            Ok(response::multiple_services(&connections))
                         }
                         Ok(ResolveResult::NotFound {
-                            connection_id: cid,
+                            service_id: cid,
                             connections,
-                        }) => Ok(response::connection_not_found(&cid, &connections)),
+                        }) => Ok(response::service_not_found(&cid, &connections)),
+                        // Answered here, before policy and any approval hold:
+                        // approving the request could only forward a dead token.
+                        Ok(ResolveResult::NeedsReconnect(connection)) => {
+                            info!(host = %host, connection_id = %connection.id, provider = %connection.provider, "connection needs reconnect; request not forwarded");
+                            super::hooks::record_needs_reconnect(
+                                &ctx,
+                                hostname,
+                                failed.method.as_str(),
+                                &failed.path,
+                                failed.start,
+                            );
+                            Ok(response::service_needs_reconnect(
+                                &connection,
+                                ctx.workspace_id.as_deref(),
+                            ))
+                        }
+                        // The session ended or ran out inside a connection
+                        // that was accepted. Said in so many words, with the
+                        // connection closed: a 502 here reads as the
+                        // upstream's trouble, and an agent retries it for ever.
+                        Err(
+                            crate::connect::ConnectError::StoppedSession
+                            | crate::connect::ConnectError::InvalidToken,
+                        ) => {
+                            warn!(host = %host, "session over mid-connection; request not forwarded");
+                            Ok(response::session_over())
+                        }
+                        // Paused, not over: its starter cannot use the
+                        // vault now, and the session works again when it
+                        // can. Told so, in the API's own code.
+                        Err(crate::connect::ConnectError::PausedSession) => {
+                            warn!(host = %host, "session paused mid-connection; request not forwarded");
+                            Ok(response::session_paused())
+                        }
                         Err(e) => {
                             warn!(host = %host, error = ?e, "rule resolution failed mid-session");
                             Ok(response::resolution_failed())
                         }
+                    };
+                    // git shows only a text refusal: the gateway's own answer
+                    // to a clone, fetch or push is put in its words.
+                    match answer {
+                        Ok(resp) => Ok(crate::git_answer::readable(
+                            failed.method.as_str(),
+                            &failed.path,
+                            || crate::git_answer::remote_url("https", &host),
+                            resp,
+                        )
+                        .await),
+                        Err(e) => Err(e),
                     }
                 }
             }),
@@ -203,23 +270,105 @@ pub async fn mitm(
     }
 }
 
-/// Pre-computed data for token endpoint interception responses.
+/// Pre-computed data for token endpoint interception responses. The token is
+/// a copy of an injection value, so it is a [`inject::Secret`] too: printed
+/// redacted and wiped on drop.
 #[derive(Debug)]
 pub struct InterceptToken {
-    pub access_token: String,
+    pub access_token: inject::Secret,
     pub expires_in: i64,
+}
+
+/// What a transport-failure answer needs to know about the request it
+/// answers, captured before the forward consumes it.
+struct FailedRequest {
+    method: hyper::Method,
+    path: String,
+    start: std::time::Instant,
+}
+
+/// The response for a request that could not be delivered upstream at all
+/// (DNS, connect, TLS, or an in-flight transport error).
+///
+/// When the request went to a host none of the session's selected host-gated
+/// connections is bound to, THAT is the explanation the agent needs (often a
+/// placeholder hostname that does not resolve), so answer
+/// with the bound host(s), and record it in the activity feed like every
+/// other guidance answer. Otherwise, a failure to reach the upstream says so
+/// (`upstream_unreachable`); anything else keeps the generic 502.
+fn transport_failure_response<S>(
+    rules: &ResolvedRules,
+    proxy_ctx: &ProxyContext,
+    hostname: &str,
+    request: &FailedRequest,
+    error: &anyhow::Error,
+) -> hyper::Response<response::ForwardBody<S>> {
+    match rules.host_mismatch.as_deref() {
+        Some(connections) => {
+            super::hooks::record_host_mismatch_failure(
+                proxy_ctx,
+                hostname,
+                request.method.as_str(),
+                &request.path,
+                request.start,
+            );
+            response::service_host_mismatch(hostname, &request.path, connections)
+        }
+        None => match undelivered(error) {
+            Some(closed_during_handshake) => {
+                forward::undelivered_response(closed_during_handshake, hostname)
+            }
+            None => response::resolution_failed(),
+        },
+    }
+}
+
+/// For a request that never reached the upstream, whether the upstream
+/// closed the TLS handshake on it. That is the upstream client's failed send
+/// (`reqwest`) or a WebSocket upgrade's failed connect. `None` when `error`
+/// is a local failure before either (buffering the request body, preparing a
+/// condition match).
+fn undelivered(error: &anyhow::Error) -> Option<bool> {
+    let send = error
+        .chain()
+        .find_map(|e| e.downcast_ref::<reqwest::Error>());
+    send.map(forward::closed_during_handshake).or_else(|| {
+        error
+            .downcast_ref::<super::websocket::UpstreamUnreached>()
+            .map(|unreached| unreached.closed_during_handshake)
+    })
 }
 
 /// Per-request resolved rules, bundled for passing to `forward_request`.
 #[derive(Debug)]
 pub struct ResolvedRules {
     pub injection_rules: Vec<InjectionRule>,
+    /// The LLM keys this request may move to, in order, when the provider
+    /// refuses the one in `injection_rules` for a reason of the key's own
+    /// (`crate::llm_chain`). Empty for a request that named a key, or whose
+    /// provider has one key here.
+    pub llm_fallbacks: Vec<InjectionRule>,
     /// Connections whose credential is minted only after the request is
     /// allowed (`connect::PendingInjection`). Their rules are NOT yet in
     /// `injection_rules`, so use [`Self::injects`] — never
     /// `injection_rules.is_empty()` — to ask whether a credential is in play.
     pub pending_injections: Vec<crate::connect::PendingInjection>,
-    pub access_restricted: bool,
+    /// The source values among the injected credentials
+    /// (`ConnectResponse::source_values`): what an upstream refusal drops.
+    pub source_values: Vec<crate::connect::SourceValue>,
+    /// What the vault holds for this host that the session cannot use
+    /// (`ConnectResponse::not_in_session`).
+    pub not_in_session: Option<crate::connect::OutOfSession>,
+    /// The session's services for this host that the vault's permissions
+    /// withhold (`ConnectResponse::withheld`).
+    pub withheld: Vec<crate::connect::Withheld>,
+    /// A secret of the session for this host could not be read: its id
+    /// (`ConnectResponse::credential_unavailable`).
+    pub credential_unavailable: Option<String>,
+    /// Some selected secret for this host could not be produced, even if
+    /// another injected (`ConnectResponse::credential_skipped`): the response
+    /// carries `X-OneCLI-Credential: unavailable`.
+    pub credential_skipped: bool,
     /// Ready-to-use interception data when the resolved connection has a
     /// cached token that should be served instead of forwarding.
     pub intercept_token: Option<InterceptToken>,
@@ -237,16 +386,23 @@ pub struct ResolvedRules {
     pub body_transform: Option<apps::BodyTransform>,
     /// Per-agent resource policy (e.g. Dropbox folder allowlist) for the
     /// connection serving this host. Consumed by the cloud request guard to
-    /// enforce granular access; `None` in the common, unrestricted case.
-    pub session_policy: Option<serde_json::Value>,
+    /// enforce an access limit; `None` in the common, unrestricted case.
+    pub access_limit: Option<serde_json::Value>,
     /// Id of the app connection that won injection for this request; `None`
     /// when no connection serves it (secret/vault/uncredentialed traffic, the
     /// non-serving wipe, or a swallowed escalation). Same attribution law as
-    /// `session_policy`. `Target::Connection` policy decisions bind to it.
+    /// `access_limit`. `Target::Connection` policy decisions bind to it.
     pub winning_connection_id: Option<String>,
-    /// Cloud-only: spend budgets governing the effective credential for this host
-    /// (0/1 in practice).
-    pub budget_bindings: Vec<ee::budget::BudgetBinding>,
+    /// Provider of that winning connection (`github-app`, not the `github`
+    /// its shared host resolves to). Request logs are labelled with it, so
+    /// two apps on one host stay distinguishable in the activity feed. Same
+    /// attribution law as `winning_connection_id`.
+    pub winning_provider: Option<String>,
+    /// The `githubOrgAccess` record of the winning connection (as of the
+    /// connect cache), set only when it is the GitHub OAuth connection (see
+    /// `github_org_access::record_for`). Advisory: it lets the hot path skip a
+    /// write the database would also have skipped.
+    pub github_org_access: Option<serde_json::Value>,
     /// The published new-model policy rules for this connection (from
     /// `ConnectResponse`), passed to the enforce seam. Empty when the
     /// engine is off, or before the org is backfilled.
@@ -254,7 +410,15 @@ pub struct ResolvedRules {
     /// The apps this connection's workspace may reach (from `ConnectResponse`), for
     /// the per-request availability pre-check. Unrestricted (all available) in
     /// OSS, when the org is "open", or when enforcement is off.
-    pub available_apps: db::AvailableApps,
+    pub reachable_apps: db::ReachableApps,
+    /// Selected host-gated connections that refused THIS request because it
+    /// went to a host other than their bound one (`AppConnectionResult::
+    /// HostMismatch`), each annotated with that host. Set only when nothing
+    /// else injected. Informational: the request still forwards; when it then
+    /// fails in a way the mismatch explains (transport failure, an auth-class
+    /// upstream response), the failure is answered with these choices instead
+    /// of a misleading generic error.
+    pub host_mismatch: Option<Vec<crate::connect::ServiceChoice>>,
 }
 
 impl ResolvedRules {
@@ -281,48 +445,117 @@ enum ResolveResult {
         /// transparent at the use sites.
         rules: Box<ResolvedRules>,
         app_connections: Vec<db::AppConnectionRow>,
+        /// Custom secrets colliding on a slot on this host, advertised in
+        /// `x-onecli-services` next to the app connections.
+        secret_choices: Vec<ServiceChoice>,
     },
     /// Multiple connections exist and no header was provided.
-    Ambiguous(Vec<ConnectionChoice>),
+    Ambiguous(Vec<ServiceChoice>),
     /// Multiple providers match the same request path.
-    MultipleProviders(Vec<ConnectionChoice>),
+    MultipleProviders(Vec<ServiceChoice>),
     /// The requested connection ID was not found.
     NotFound {
-        connection_id: String,
-        connections: Vec<ConnectionChoice>,
+        service_id: String,
+        connections: Vec<ServiceChoice>,
     },
+    /// The connection serving this request must be reconnected by the user.
+    NeedsReconnect(ServiceChoice),
 }
 
 /// Resolve injection + policy rules from cache, with per-request app connection
 /// disambiguation. Secret and app-connection rules are both path-scoped and are
-/// merged per request (`inject::merge_injection_rules`); vault rules fill in
-/// only when neither source yields any.
+/// merged per request (`inject::merge_injection_rules`).
 async fn resolve_rules(
     ctx: &ProxyContext,
     hostname: &str,
     engine: &PolicyEngine,
     cache: &dyn CacheStore,
-    vault_rules: &[InjectionRule],
-    connection_id: Option<&str>,
+    pins: connect::ServicePins<'_>,
     request_path: Option<&str>,
 ) -> Result<ResolveResult, crate::connect::ConnectError> {
     let workspace_id = ctx.workspace_id.as_deref().ok_or_else(|| {
-        crate::connect::ConnectError::Internal("MITM session missing workspace_id".to_string())
+        crate::connect::ConnectError::Internal(anyhow::anyhow!("MITM session missing workspace_id"))
     })?;
     let organization_id = ctx.organization_id.as_deref().ok_or_else(|| {
-        crate::connect::ConnectError::Internal("MITM session missing organization_id".to_string())
+        crate::connect::ConnectError::Internal(anyhow::anyhow!(
+            "MITM session missing organization_id"
+        ))
     })?;
-    let resp = connect::resolve_from_cache(
-        organization_id,
-        workspace_id,
-        &ctx.agent_token,
+    let session_id = ctx.session_id.as_deref().ok_or_else(|| {
+        crate::connect::ConnectError::Internal(anyhow::anyhow!("MITM session missing session_id"))
+    })?;
+    // The key the request names is read, even one the cached answer left
+    // unread because no request had named it. Only the pin that stands
+    // (`ServicePins::named`): a proxy username the header overrides names
+    // a key this request does not go with, so it is never waited on.
+    let named: Vec<&str> = pins.named().into_iter().collect();
+    let resp = connect::resolve_from_cache_naming(
+        connect::CachedSession {
+            organization_id,
+            workspace_id,
+            session_id,
+            token: &ctx.session_token,
+        },
         hostname,
         engine,
         cache,
+        &named,
     )
     .await?;
 
-    let secret_rules = resp.injection_rules; // from secrets (path-scoped)
+    let service_id = pins.choose(&resp.injection_rules, &resp.app_connections);
+    // A pin that names nothing here is refused before anything is chosen,
+    // whatever else could serve the request.
+    if let Some(connections) = connect::unknown_pin_choices(
+        service_id,
+        &resp.injection_rules,
+        &resp.app_connections,
+        hostname,
+    ) {
+        return Ok(ResolveResult::NotFound {
+            service_id: service_id.unwrap_or("").to_string(),
+            connections,
+        });
+    }
+
+    // Custom secrets that fill the same slot are disambiguated first, so a
+    // pin naming one never reaches the app resolver as an unknown id, and
+    // `secrets_serve` below reflects only the secret that will inject.
+    let rests = crate::llm_chain::rests(
+        cache,
+        organization_id,
+        Some(session_id),
+        &resp.injection_rules,
+        std::time::SystemTime::now(),
+    )
+    .await;
+    let selection = connect::select_secret_rules(
+        resp.injection_rules,
+        &resp.app_connections,
+        hostname,
+        request_path,
+        service_id,
+        &rests,
+    );
+    let (secret_rules, app_pin, secret_choices, llm_key_unread, llm_fallbacks) = match selection {
+        connect::SecretSelection::Rules {
+            rules,
+            app_pin,
+            advertised,
+            unavailable,
+            llm_fallbacks,
+        } => (rules, app_pin, advertised, unavailable, llm_fallbacks),
+        connect::SecretSelection::Ambiguous(connections) => {
+            return Ok(ResolveResult::Ambiguous(connections));
+        }
+        connect::SecretSelection::NotFound(connections) => {
+            return Ok(ResolveResult::NotFound {
+                service_id: service_id.unwrap_or("").to_string(),
+                connections,
+            });
+        }
+    };
+    let service_id = app_pin.as_deref();
     let mut app_rules: Vec<InjectionRule> = Vec::new();
     let mut pending_injections: Vec<crate::connect::PendingInjection> = Vec::new();
     let mut token_expires_at: Option<i64> = None;
@@ -330,20 +563,23 @@ async fn resolve_rules(
     let mut connection_label: Option<String> = None;
     let mut finalizer: Option<apps::RequestFinalizer> = None;
     let mut body_transform: Option<apps::BodyTransform> = None;
-    // Granular-access policy of the connection that wins injection (if any).
-    let mut session_policy: Option<serde_json::Value> = None;
+    // Access limit of the connection that wins injection (if any).
+    let mut access_limit: Option<serde_json::Value> = None;
     // Id of the connection that wins injection (if any) — rides with
-    // `session_policy` under the same attribution law.
+    // `access_limit` under the same attribution law.
     let mut winning_connection_id: Option<String> = None;
+    let mut winning_provider: Option<String> = None;
+    let mut host_mismatch: Option<Vec<crate::connect::ServiceChoice>> = None;
 
     // Resolve app connections whenever any exist and MERGE their rules with
     // the secret rules. A shared host (e.g. www.googleapis.com) can carry
     // both an API-key secret (/youtube/*) and OAuth app connections
     // (/calendar/*, /drive/*); both rule sets are path-scoped and coexist —
-    // a secret must not preempt the apps (#428). When the secret rules
+    // a secret must not preempt the apps. When the secret rules
     // already serve this request's path, app-side escalations (ambiguity,
-    // stale connection id, resolution errors) are best-effort no-ops rather
-    // than failures of a request the secret alone satisfies.
+    // resolution errors) are best-effort no-ops rather than failures of a
+    // request the secret alone satisfies. A pin that names nothing here
+    // never gets this far: it was refused above.
     if !resp.app_connections.is_empty() {
         let secrets_serve = inject::rules_serve_path(&secret_rules, request_path);
         match engine
@@ -351,7 +587,7 @@ async fn resolve_rules(
                 &resp.app_connections,
                 hostname,
                 request_path,
-                connection_id,
+                service_id,
                 organization_id,
                 workspace_id,
                 cache,
@@ -360,13 +596,13 @@ async fn resolve_rules(
         {
             Ok(AppConnectionResult::Rules {
                 rules,
-                provider: _,
+                provider,
                 token_expires_at: exp,
                 rewrite_host: rh,
                 connection_label: cl,
                 finalizer: f,
                 body_transform: bt,
-                session_policy: sp,
+                access_limit: sp,
                 connection_id: cid,
                 pending,
             }) => {
@@ -377,7 +613,8 @@ async fn resolve_rules(
                 connection_label = cl;
                 finalizer = f;
                 body_transform = bt;
-                session_policy = sp;
+                access_limit = sp;
+                winning_provider = cid.is_some().then_some(provider);
                 winning_connection_id = cid;
             }
             Ok(AppConnectionResult::Ambiguous { connections }) => {
@@ -395,13 +632,24 @@ async fn resolve_rules(
             Ok(AppConnectionResult::NotFound { connections }) => {
                 if !secrets_serve {
                     return Ok(ResolveResult::NotFound {
-                        connection_id: connection_id.unwrap_or("").to_string(),
+                        service_id: service_id.unwrap_or("").to_string(),
                         connections,
                     });
                 }
                 debug!(host = %hostname, "requested connection not found; secret rules serve this path");
             }
+            Ok(AppConnectionResult::NeedsReconnect { connection }) => {
+                if !secrets_serve {
+                    return Ok(ResolveResult::NeedsReconnect(connection));
+                }
+                debug!(host = %hostname, "connection needs reconnect; secret rules serve this path");
+            }
             Ok(AppConnectionResult::NoConnections) => {}
+            // Nothing injects, exactly as `NoConnections`; the choices ride
+            // along so a downstream failure can be explained.
+            Ok(AppConnectionResult::HostMismatch { connections }) => {
+                host_mismatch = Some(connections);
+            }
             Err(e) => {
                 if !secrets_serve {
                     return Err(e);
@@ -422,7 +670,10 @@ async fn resolve_rules(
             .find_map(|rule| {
                 rule.injections.iter().find_map(|inj| match inj {
                     inject::Injection::SetHeader { name, value } if name == "authorization" => {
-                        value.strip_prefix("Bearer ").map(|t| t.to_string())
+                        value
+                            .expose()
+                            .strip_prefix("Bearer ")
+                            .map(inject::Secret::new)
                     }
                     _ => None,
                 })
@@ -446,40 +697,58 @@ async fn resolve_rules(
         None
     };
 
-    let mut injection_rules = inject::merge_injection_rules(app_rules, secret_rules);
+    let injection_rules = inject::merge_injection_rules(app_rules, secret_rules);
 
-    // Vault fallback — only when neither secrets nor apps yielded any rules. A
-    // connection awaiting its credential counts as "apps yielded rules": it
-    // will inject once allowed, and adopting a vault credential alongside it
-    // would apply two credentials to the same host.
-    if injection_rules.is_empty() && pending_injections.is_empty() && !vault_rules.is_empty() {
-        injection_rules = vault_rules.to_vec();
-    }
+    // A non-injecting alias host (login.salesforce.com): nothing can inject,
+    // but the session's connection of the owning provider tells it where it
+    // SHOULD have gone.
+    let host_mismatch =
+        host_mismatch.or_else(|| connect::alias_host_choices(&resp.alias_connections));
 
+    let (credential_unavailable, credential_skipped) = connect::unread_for_request(
+        resp.credential_unavailable,
+        resp.credential_skipped,
+        llm_key_unread,
+    );
     Ok(ResolveResult::Resolved {
         rules: Box::new(ResolvedRules {
             injection_rules,
+            llm_fallbacks,
             pending_injections,
+            source_values: resp.source_values,
             policy_rules_v2: resp.policy_rules_v2,
-            available_apps: resp.available_apps,
-            access_restricted: resp.access_restricted,
+            reachable_apps: resp.reachable_apps,
+            not_in_session: resp.not_in_session,
+            withheld: resp.withheld,
+            credential_unavailable,
+            credential_skipped,
             intercept_token,
             plan: resp.plan,
             rewrite_host,
             connection_label,
             finalizer,
             body_transform,
-            session_policy,
+            access_limit,
+            github_org_access: crate::github_org_access::record_for(
+                &resp.app_connections,
+                winning_connection_id.as_deref(),
+            ),
             winning_connection_id,
-            budget_bindings: resp.budget_bindings,
+            winning_provider,
+            host_mismatch,
         }),
         app_connections: resp.app_connections,
+        secret_choices,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The session's token, and the session id its connect cache key names.
+    const TOKEN: &str = "oc_agent_aaaaaaaaaaaa_0000000000000000000000000000000000000000000";
+    const SESSION: &str = "s1";
 
     use crate::connect::{seed_app_injection_cache, ConnectResponse};
     use inject::{apply_injections, Injection};
@@ -490,10 +759,10 @@ mod tests {
         ProxyContext {
             workspace_id: Some("p1".to_string()),
             organization_id: Some("o1".to_string()),
-            agent_id: None,
-            agent_name: None,
-            agent_identifier: None,
-            agent_token: "tok".to_string(),
+            session_id: Some(SESSION.to_string()),
+            session_name: None,
+            session_token: TOKEN.to_string(),
+            unclaimed_until_ms: None,
         }
     }
 
@@ -502,10 +771,12 @@ mod tests {
             id: id.to_string(),
             provider: provider.to_string(),
             scope: "workspace".to_string(),
+            owner_org_id: "org_1".into(),
             credentials: None,
             label: None,
             metadata: None,
-            session_policy: None,
+            access_limit: None,
+            ..Default::default()
         }
     }
 
@@ -514,8 +785,12 @@ mod tests {
             path_pattern: pattern.to_string(),
             injections: vec![Injection::SetHeader {
                 name: "authorization".to_string(),
-                value: value.to_string(),
+                value: value.to_string().into(),
             }],
+            secret: None,
+            llm: None,
+            service: None,
+            allow_plain_http: false,
         }
     }
 
@@ -524,8 +799,12 @@ mod tests {
             path_pattern: pattern.to_string(),
             injections: vec![Injection::SetParam {
                 name: name.to_string(),
-                value: value.to_string(),
+                value: value.to_string().into(),
             }],
+            secret: None,
+            llm: None,
+            service: None,
+            allow_plain_http: false,
         }
     }
 
@@ -542,12 +821,12 @@ mod tests {
             organization_id: Some("o1".to_string()),
             ..Default::default()
         };
-        let key = format!("connect:o1:p1:tok:{hostname}");
-        store.set(&key, &resp, 60).await;
+        let key = crate::connect::connect_cache_key("o1", "p1", SESSION, hostname);
+        crate::connect::seed_connect_cache(store.as_ref(), "o1", &key, TOKEN, &resp).await;
     }
 
     /// Seed the app-injection cache for a fixture connection (no
-    /// session_policy → no cache-key suffix), labeled "Conn".
+    /// access_limit → no cache-key suffix), labeled "Conn".
     async fn seed_app_injection(
         store: &Arc<dyn CacheStore>,
         conn_id: &str,
@@ -578,6 +857,336 @@ mod tests {
         (auth, request_path)
     }
 
+    fn custom_rule(id: &str, scope: &str, value: &str) -> InjectionRule {
+        InjectionRule {
+            secret: Some(inject::secret_choice::SecretRef {
+                id: id.to_string(),
+                name: format!("Key {id}"),
+                scope: scope.to_string(),
+            }),
+            ..header_rule("*", value)
+        }
+    }
+
+    async fn resolve(store: &Arc<dyn CacheStore>, pin: Option<&str>, path: &str) -> ResolveResult {
+        let pins = connect::ServicePins {
+            header: pin,
+            proxy_user: None,
+        };
+        resolve_pinned(store, pins, path).await
+    }
+
+    async fn resolve_pinned(
+        store: &Arc<dyn CacheStore>,
+        pins: connect::ServicePins<'_>,
+        path: &str,
+    ) -> ResolveResult {
+        let engine = PolicyEngine::test_stub();
+        resolve_rules(&ctx(), HOST, &engine, &**store, pins, Some(path))
+            .await
+            .unwrap()
+    }
+
+    fn proxy_user(pin: &str) -> connect::ServicePins<'_> {
+        connect::ServicePins {
+            header: None,
+            proxy_user: Some(pin),
+        }
+    }
+
+    #[tokio::test]
+    async fn colliding_custom_secrets_escalate_then_pin_selects() {
+        let store = cache::in_memory();
+        seed_connect(
+            &store,
+            HOST,
+            vec![
+                custom_rule("s1", "workspace", "one"),
+                custom_rule("s2", "workspace", "two"),
+            ],
+            vec![],
+        )
+        .await;
+
+        let ResolveResult::Ambiguous(choices) = resolve(&store, None, "/x").await else {
+            panic!("expected Ambiguous");
+        };
+        let ids: Vec<&str> = choices.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["s1", "s2"]);
+        assert_eq!(choices[0].provider, "custom");
+        assert_eq!(choices[0].label.as_deref(), Some("Key s1"));
+        assert_eq!(choices[0].host.as_deref(), Some(HOST));
+
+        let ResolveResult::Resolved {
+            rules,
+            secret_choices,
+            ..
+        } = resolve(&store, Some("s1"), "/x").await
+        else {
+            panic!("expected Resolved");
+        };
+        let (auth, _) = applied_auth("/x", &rules.injection_rules);
+        assert_eq!(auth.as_deref(), Some("one"));
+        assert_eq!(secret_choices.len(), 2, "both advertised");
+
+        let ResolveResult::NotFound { service_id, .. } =
+            resolve(&store, Some("foreign"), "/x").await
+        else {
+            panic!("expected NotFound");
+        };
+        assert_eq!(service_id, "foreign");
+    }
+
+    /// The proxy username's pin chooses among colliding secrets the way
+    /// the header does, and a request's own header outranks it.
+    #[tokio::test]
+    async fn proxy_user_pin_selects_a_secret_and_the_header_outranks_it() {
+        let store = cache::in_memory();
+        seed_connect(
+            &store,
+            HOST,
+            vec![
+                custom_rule("s1", "workspace", "one"),
+                custom_rule("s2", "workspace", "two"),
+            ],
+            vec![],
+        )
+        .await;
+
+        let ResolveResult::Resolved { rules, .. } =
+            resolve_pinned(&store, proxy_user("s2"), "/x").await
+        else {
+            panic!("expected Resolved");
+        };
+        assert_eq!(
+            applied_auth("/x", &rules.injection_rules).0.as_deref(),
+            Some("two")
+        );
+
+        let both = connect::ServicePins {
+            header: Some("s1"),
+            proxy_user: Some("s2"),
+        };
+        let ResolveResult::Resolved { rules, .. } = resolve_pinned(&store, both, "/x").await else {
+            panic!("expected Resolved");
+        };
+        assert_eq!(
+            applied_auth("/x", &rules.injection_rules).0.as_deref(),
+            Some("one")
+        );
+    }
+
+    /// One command reaches many hosts with one proxy username. Where the pin
+    /// names none of the session's services, the call resolves as if unpinned:
+    /// a collision still asks (409), and a lone connection still injects,
+    /// where the same id in a header would answer `service_not_found`.
+    #[tokio::test]
+    async fn proxy_user_pin_naming_nothing_here_resolves_as_unpinned() {
+        let store = cache::in_memory();
+        seed_connect(
+            &store,
+            HOST,
+            vec![
+                custom_rule("s1", "workspace", "one"),
+                custom_rule("s2", "workspace", "two"),
+            ],
+            vec![],
+        )
+        .await;
+        assert!(matches!(
+            resolve_pinned(&store, proxy_user("elsewhere"), "/x").await,
+            ResolveResult::Ambiguous(_)
+        ));
+
+        seed_connect(
+            &store,
+            HOST,
+            vec![],
+            vec![app_conn("c1", "google-calendar")],
+        )
+        .await;
+        seed_app_injection(
+            &store,
+            "c1",
+            "google-calendar",
+            HOST,
+            vec![header_rule("/calendar/*", "Bearer cal")],
+        )
+        .await;
+        let ResolveResult::Resolved { rules, .. } =
+            resolve_pinned(&store, proxy_user("elsewhere"), "/calendar/v3/events").await
+        else {
+            panic!("expected Resolved");
+        };
+        assert_eq!(rules.winning_connection_id.as_deref(), Some("c1"));
+        assert!(matches!(
+            resolve(&store, Some("elsewhere"), "/calendar/v3/events").await,
+            ResolveResult::NotFound { .. }
+        ));
+    }
+
+    /// The header always stands. A session with ONE key for the host, and a
+    /// header that names nothing: refused, never sent with that key.
+    #[tokio::test]
+    async fn a_header_pin_naming_nothing_is_refused_though_one_key_serves() {
+        let store = cache::in_memory();
+        seed_connect(
+            &store,
+            HOST,
+            vec![custom_rule("s1", "workspace", "one")],
+            vec![],
+        )
+        .await;
+        // The control: with no pin, and with its own id, the key serves.
+        for pin in [None, Some("s1")] {
+            assert!(matches!(
+                resolve(&store, pin, "/x").await,
+                ResolveResult::Resolved { .. }
+            ));
+        }
+        let ResolveResult::NotFound {
+            service_id,
+            connections,
+        } = resolve(&store, Some("s-mistyped"), "/x").await
+        else {
+            panic!("a header naming nothing was not refused");
+        };
+        assert_eq!(service_id, "s-mistyped");
+        // The answer lists what could have been named.
+        assert_eq!(
+            connections
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            ["s1"]
+        );
+        // The proxy username's pin naming nothing here is still let go.
+        assert!(matches!(
+            resolve_pinned(&store, proxy_user("s-mistyped"), "/x").await,
+            ResolveResult::Resolved { .. }
+        ));
+    }
+
+    /// Two accounts of one app: the proxy username's pin picks one, with no header.
+    #[tokio::test]
+    async fn proxy_user_pin_selects_one_of_two_accounts() {
+        let store = cache::in_memory();
+        seed_connect(
+            &store,
+            HOST,
+            vec![],
+            vec![app_conn("c1", "gmail"), app_conn("c2", "gmail")],
+        )
+        .await;
+        for (id, token) in [("c1", "Bearer one"), ("c2", "Bearer two")] {
+            seed_app_injection(
+                &store,
+                id,
+                "gmail",
+                HOST,
+                vec![header_rule("/gmail/*", token)],
+            )
+            .await;
+        }
+        assert!(matches!(
+            resolve(&store, None, "/gmail/v1/users/me").await,
+            ResolveResult::Ambiguous(_)
+        ));
+
+        let ResolveResult::Resolved { rules, .. } =
+            resolve_pinned(&store, proxy_user("c2"), "/gmail/v1/users/me").await
+        else {
+            panic!("expected Resolved");
+        };
+        assert_eq!(rules.winning_connection_id.as_deref(), Some("c2"));
+        assert_eq!(
+            applied_auth("/gmail/v1/users/me", &rules.injection_rules)
+                .0
+                .as_deref(),
+            Some("Bearer two")
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_custom_secret_shadows_org_without_pin() {
+        let store = cache::in_memory();
+        seed_connect(
+            &store,
+            HOST,
+            vec![
+                custom_rule("org", "organization", "org"),
+                custom_rule("ws", "workspace", "ws"),
+            ],
+            vec![],
+        )
+        .await;
+        let ResolveResult::Resolved { rules, .. } = resolve(&store, None, "/x").await else {
+            panic!("expected Resolved");
+        };
+        assert_eq!(
+            applied_auth("/x", &rules.injection_rules).0.as_deref(),
+            Some("ws")
+        );
+        // A header naming nothing here is refused, colliding or not: the
+        // header always stands.
+        assert!(matches!(
+            resolve(&store, Some("nope"), "/x").await,
+            ResolveResult::NotFound { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn secret_pin_does_not_break_app_resolution() {
+        // A pin naming a custom secret is not handed to the app resolver, so
+        // it never becomes an unknown-connection 404 on the app side.
+        let store = cache::in_memory();
+        seed_connect(
+            &store,
+            HOST,
+            vec![InjectionRule {
+                path_pattern: "/youtube/*".into(),
+                ..custom_rule("s1", "workspace", "yt")
+            }],
+            vec![app_conn("c1", "google-calendar")],
+        )
+        .await;
+        seed_app_injection(
+            &store,
+            "c1",
+            "google-calendar",
+            HOST,
+            vec![header_rule("/calendar/*", "Bearer cal")],
+        )
+        .await;
+        let ResolveResult::Resolved { rules, .. } =
+            resolve(&store, Some("s1"), "/calendar/v3/x").await
+        else {
+            panic!("expected Resolved");
+        };
+        assert_eq!(
+            applied_auth("/calendar/v3/x", &rules.injection_rules)
+                .0
+                .as_deref(),
+            Some("Bearer cal")
+        );
+    }
+
+    #[tokio::test]
+    async fn untagged_llm_rules_are_untouched() {
+        let store = cache::in_memory();
+        seed_connect(
+            &store,
+            HOST,
+            vec![header_rule("*", "a"), header_rule("*", "b")],
+            vec![],
+        )
+        .await;
+        let ResolveResult::Resolved { rules, .. } = resolve(&store, None, "/x").await else {
+            panic!("expected Resolved");
+        };
+        assert_eq!(rules.injection_rules.len(), 2);
+    }
+
     #[tokio::test]
     async fn coexisting_secret_and_app_rules_merge() {
         let engine = PolicyEngine::test_stub();
@@ -604,8 +1213,7 @@ mod tests {
             HOST,
             &engine,
             &*store,
-            &[],
-            None,
+            connect::ServicePins::default(),
             Some("/calendar/v3/users/me/calendarList"),
         )
         .await
@@ -617,17 +1225,20 @@ mod tests {
             applied_auth("/calendar/v3/users/me/calendarList", &rules.injection_rules);
         assert_eq!(auth.as_deref(), Some("Bearer cal"));
         assert!(!path.contains("key=yt-key"));
-        // …and the serving connection's label is attributed.
+        // …and the serving connection's label and provider are attributed:
+        // its request-log rows name `google-calendar`, not the host.
         assert_eq!(rules.connection_label.as_deref(), Some("Conn"));
+        assert_eq!(rules.winning_connection_id.as_deref(), Some("c1"));
+        assert_eq!(rules.winning_provider.as_deref(), Some("google-calendar"));
 
-        // A youtube request still gets the API key and no app metadata.
+        // A youtube request still gets the API key and no app metadata: the
+        // Calendar connection won nothing, so it labels nothing.
         let res = resolve_rules(
             &ctx(),
             HOST,
             &engine,
             &*store,
-            &[],
-            None,
+            connect::ServicePins::default(),
             Some("/youtube/v3/search"),
         )
         .await
@@ -639,7 +1250,9 @@ mod tests {
         assert_eq!(auth, None);
         assert!(path.contains("key=yt-key"));
         assert!(rules.connection_label.is_none());
-        assert!(rules.session_policy.is_none());
+        assert!(rules.access_limit.is_none());
+        assert!(rules.winning_connection_id.is_none());
+        assert!(rules.winning_provider.is_none());
     }
 
     #[tokio::test]
@@ -661,8 +1274,7 @@ mod tests {
             HOST,
             &engine,
             &*store,
-            &[],
-            None,
+            connect::ServicePins::default(),
             Some("/gmail/v1/users/me"),
         )
         .await
@@ -686,8 +1298,7 @@ mod tests {
             HOST,
             &engine,
             &*store,
-            &[],
-            None,
+            connect::ServicePins::default(),
             Some("/gmail/v1/users/me"),
         )
         .await
@@ -696,7 +1307,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_connection_id_swallowed_when_secrets_serve_the_path() {
+    async fn a_stale_connection_id_is_refused_though_a_secret_serves_the_path() {
         let engine = PolicyEngine::test_stub();
         let store = cache::in_memory();
         seed_connect(
@@ -707,23 +1318,36 @@ mod tests {
         )
         .await;
 
-        // Stale explicit id on a secret-served path → proceed with the secret.
+        // A stale explicit id on a secret-served path: refused. The call is
+        // never sent with a credential the agent did not name.
         let res = resolve_rules(
             &ctx(),
             HOST,
             &engine,
             &*store,
-            &[],
-            Some("gone"),
+            connect::ServicePins {
+                header: Some("gone"),
+                proxy_user: None,
+            },
             Some("/youtube/v3/search"),
         )
         .await
         .unwrap();
-        let ResolveResult::Resolved { rules, .. } = res else {
-            panic!("expected Resolved");
+        let ResolveResult::NotFound {
+            service_id,
+            connections,
+        } = res
+        else {
+            panic!("a stale id was not refused");
         };
-        let (_, path) = applied_auth("/youtube/v3/search", &rules.injection_rules);
-        assert!(path.contains("key=yt-key"));
+        assert_eq!(service_id, "gone");
+        assert_eq!(
+            connections
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            ["c1"]
+        );
 
         // On a path the secret does not serve, NotFound still escalates.
         let res = resolve_rules(
@@ -731,8 +1355,10 @@ mod tests {
             HOST,
             &engine,
             &*store,
-            &[],
-            Some("gone"),
+            connect::ServicePins {
+                header: Some("gone"),
+                proxy_user: None,
+            },
             Some("/calendar/v3/events"),
         )
         .await
@@ -764,14 +1390,23 @@ mod tests {
         )
         .await;
 
-        let res = resolve_rules(&ctx(), host, &engine, &*store, &[], None, Some("/token"))
-            .await
-            .unwrap();
+        let res = resolve_rules(
+            &ctx(),
+            host,
+            &engine,
+            &*store,
+            connect::ServicePins::default(),
+            Some("/token"),
+        )
+        .await
+        .unwrap();
         let ResolveResult::Resolved { rules, .. } = res else {
             panic!("expected Resolved");
         };
         let token = rules.intercept_token.expect("intercept token");
         assert_eq!(token.access_token, "app-tok");
+        // Held as a Secret: a Debug of the rules shows no part of it.
+        assert!(!format!("{token:?}").contains("app-tok"), "{token:?}");
     }
 
     #[tokio::test]
@@ -799,8 +1434,7 @@ mod tests {
             HOST,
             &engine,
             &*store,
-            &[],
-            None,
+            connect::ServicePins::default(),
             Some("/calendar/v3/events"),
         )
         .await
@@ -830,38 +1464,255 @@ mod tests {
         )
         .await;
 
-        let res = resolve_rules(&ctx(), HOST, &engine, &*store, &[], None, Some("/v1/x"))
-            .await
-            .unwrap();
-        let ResolveResult::Resolved { rules, .. } = res else {
-            panic!("expected Resolved");
-        };
-        let (auth, _) = applied_auth("/v1/x", &rules.injection_rules);
-        assert_eq!(auth.as_deref(), Some("catch-all"));
-    }
-
-    #[tokio::test]
-    async fn vault_fallback_when_no_secret_or_app_rules() {
-        let engine = PolicyEngine::test_stub();
-        let store = cache::in_memory();
-        seed_connect(&store, HOST, vec![], vec![]).await;
-        let vault_rules = vec![header_rule("*", "Basic vault-cred")];
-
         let res = resolve_rules(
             &ctx(),
             HOST,
             &engine,
             &*store,
-            &vault_rules,
-            None,
-            Some("/anything"),
+            connect::ServicePins::default(),
+            Some("/v1/x"),
         )
         .await
         .unwrap();
         let ResolveResult::Resolved { rules, .. } = res else {
             panic!("expected Resolved");
         };
-        let (auth, _) = applied_auth("/anything", &rules.injection_rules);
-        assert_eq!(auth.as_deref(), Some("Basic vault-cred"));
+        let (auth, _) = applied_auth("/v1/x", &rules.injection_rules);
+        assert_eq!(auth.as_deref(), Some("catch-all"));
+        // A secret is not an app connection: nothing relabels its rows.
+        assert!(rules.winning_connection_id.is_none());
+        assert!(rules.winning_provider.is_none());
+    }
+
+    // ── host mismatch ─────────────────────────────────────────────────────
+
+    use response::test_support::{body_json, TestBody};
+
+    /// A connection row with real encrypted credentials bound to another host.
+    async fn gated_app_conn(
+        engine: &PolicyEngine,
+        id: &str,
+        provider: &str,
+        creds: serde_json::Value,
+    ) -> db::AppConnectionRow {
+        let mut row = app_conn(id, provider);
+        row.credentials = Some(
+            engine
+                .crypto
+                .encrypt(
+                    &creds.to_string(),
+                    // The row's own owner, as resolution opens it.
+                    &crypto::owners::APP_CONNECTION_CREDENTIALS.owner(&row.owner_org_id, id),
+                )
+                .await
+                .expect("encrypt"),
+        );
+        row
+    }
+
+    /// The mismatch is SOFT at resolution: the request still resolves (no
+    /// injection, exactly as before), and the choices ride on `ResolvedRules`
+    /// for the failure paths to explain what happened.
+    #[tokio::test]
+    async fn host_mismatch_resolves_uncredentialed_and_records_the_choices() {
+        let engine = PolicyEngine::test_stub();
+        let store = cache::in_memory();
+        let host = "your-domain.my.salesforce.com";
+        let conn = gated_app_conn(
+            &engine,
+            "sf1",
+            "salesforce",
+            serde_json::json!({ "access_token": "t", "instance_host": "acme.my.salesforce.com" }),
+        )
+        .await;
+        seed_connect(&store, host, vec![], vec![conn]).await;
+
+        let res = resolve_rules(
+            &ctx(),
+            host,
+            &engine,
+            &*store,
+            connect::ServicePins::default(),
+            Some("/services/data/v60.0/sobjects/Opportunity"),
+        )
+        .await
+        .unwrap();
+        let ResolveResult::Resolved { rules, .. } = res else {
+            panic!("expected Resolved");
+        };
+        assert!(!rules.injects(), "a mismatched host must inject nothing");
+        let choices = rules.host_mismatch.as_deref().expect("mismatch recorded");
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].id, "sf1");
+        assert_eq!(choices[0].host.as_deref(), Some("acme.my.salesforce.com"));
+
+        // And the transport-failure answer for these rules is the 421, not
+        // the opaque 502 — the #1137 shape (placeholder host, DNS failure).
+        let resp: hyper::Response<TestBody> = transport_failure_response(
+            &rules,
+            &ctx(),
+            host,
+            &failed_get("/services/data/v60.0/sobjects/Opportunity"),
+            &anyhow::anyhow!("dns error"),
+        );
+        assert_eq!(resp.status(), hyper::StatusCode::MISDIRECTED_REQUEST);
+    }
+
+    fn failed_get(path: &str) -> FailedRequest {
+        FailedRequest {
+            method: hyper::Method::GET,
+            path: path.to_string(),
+            start: std::time::Instant::now(),
+        }
+    }
+
+    /// Without a recorded mismatch, a local failure keeps the generic
+    /// `resolution_failed`, and a request that never reached the upstream,
+    /// sent or upgraded, says the host could not be reached: never "failed
+    /// to resolve rules".
+    #[tokio::test]
+    async fn transport_failure_without_mismatch_names_what_failed() {
+        let engine = PolicyEngine::test_stub();
+        let store = cache::in_memory();
+        seed_connect(&store, HOST, vec![], vec![]).await;
+        let res = resolve_rules(
+            &ctx(),
+            HOST,
+            &engine,
+            &*store,
+            connect::ServicePins::default(),
+            Some("/x"),
+        )
+        .await
+        .unwrap();
+        let ResolveResult::Resolved { rules, .. } = res else {
+            panic!("expected Resolved");
+        };
+        assert!(rules.host_mismatch.is_none());
+
+        let local = anyhow::anyhow!("buffering request body");
+        let resp: hyper::Response<TestBody> =
+            transport_failure_response(&rules, &ctx(), HOST, &failed_get("/x"), &local);
+        assert_eq!(resp.status(), hyper::StatusCode::BAD_GATEWAY);
+        assert_eq!(body_json(resp).await["error"], "resolution_failed");
+
+        // A real reqwest send failure: nothing listens on the discard port.
+        let send_err = reqwest::Client::new()
+            .get("http://127.0.0.1:9/")
+            .send()
+            .await
+            .expect_err("nothing listens on :9");
+        let wrapped = anyhow::Error::new(send_err).context("forwarding to http://127.0.0.1:9/");
+        assert_eq!(undelivered(&wrapped), Some(false));
+        let resp: hyper::Response<TestBody> =
+            transport_failure_response(&rules, &ctx(), HOST, &failed_get("/x"), &wrapped);
+        assert_eq!(resp.status(), hyper::StatusCode::BAD_GATEWAY);
+        let json = body_json(resp).await;
+        assert_eq!(json["error"], "upstream_unreachable");
+        assert_eq!(json["host"], HOST);
+
+        // A WebSocket upgrade that never reached its upstream is answered
+        // the same, and is told when the upstream cut the handshake.
+        for (closed_during_handshake, says) in
+            [(false, "may not exist"), (true, "during the TLS handshake")]
+        {
+            let upgrade = anyhow::anyhow!("TLS handshake with upstream").context(
+                crate::websocket::UpstreamUnreached {
+                    closed_during_handshake,
+                },
+            );
+            let resp: hyper::Response<TestBody> =
+                transport_failure_response(&rules, &ctx(), HOST, &failed_get("/x"), &upgrade);
+            assert_eq!(resp.status(), hyper::StatusCode::BAD_GATEWAY);
+            let json = body_json(resp).await;
+            assert_eq!(json["error"], "upstream_unreachable");
+            assert!(json["message"].as_str().unwrap().contains(says), "{json}");
+        }
+    }
+
+    fn alias_conn(id: &str, instance_host: Option<&str>) -> db::AppConnectionRow {
+        db::AppConnectionRow {
+            id: id.to_string(),
+            provider: "salesforce".to_string(),
+            scope: "workspace".to_string(),
+            owner_org_id: "org_1".into(),
+            credentials: None,
+            label: Some("jane@acme.com".to_string()),
+            metadata: instance_host.map(|h| serde_json::json!({ "bound_host": h })),
+            access_limit: None,
+            ..Default::default()
+        }
+    }
+
+    async fn resolve_alias(
+        host: &str,
+        alias_connections: Vec<db::AppConnectionRow>,
+    ) -> Box<ResolvedRules> {
+        let engine = PolicyEngine::test_stub();
+        let store = cache::in_memory();
+        let resp = ConnectResponse {
+            workspace_id: Some("p1".to_string()),
+            organization_id: Some("o1".to_string()),
+            alias_connections,
+            ..Default::default()
+        };
+        crate::connect::seed_connect_cache(
+            store.as_ref(),
+            "o1",
+            &crate::connect::connect_cache_key("o1", "p1", SESSION, host),
+            TOKEN,
+            &resp,
+        )
+        .await;
+        let res = resolve_rules(
+            &ctx(),
+            host,
+            &engine,
+            &*store,
+            connect::ServicePins::default(),
+            Some("/services/oauth2/userinfo"),
+        )
+        .await
+        .unwrap();
+        let ResolveResult::Resolved { rules, .. } = res else {
+            panic!("expected Resolved");
+        };
+        rules
+    }
+
+    /// An agent with a connected Salesforce org calls `login.salesforce.com`.
+    /// Nothing may inject there, but the request must carry the bound host
+    /// so the failure is answered with it.
+    #[tokio::test]
+    async fn alias_host_records_the_bound_host_without_injecting() {
+        let rules = resolve_alias(
+            "login.salesforce.com",
+            vec![alias_conn("sf1", Some("acme.my.salesforce.com"))],
+        )
+        .await;
+        assert!(!rules.injects(), "an alias host must never inject");
+        let choices = rules.host_mismatch.as_deref().expect("mismatch recorded");
+        assert_eq!(choices[0].id, "sf1");
+        assert_eq!(choices[0].host.as_deref(), Some("acme.my.salesforce.com"));
+    }
+
+    /// A stored host outside the provider's zone is never vouched for.
+    #[tokio::test]
+    async fn alias_host_never_vouches_for_an_out_of_zone_bound_host() {
+        let rules = resolve_alias(
+            "login.salesforce.com",
+            vec![alias_conn("sf1", Some("evil.test"))],
+        )
+        .await;
+        let choices = rules.host_mismatch.as_deref().expect("mismatch recorded");
+        assert_eq!(choices[0].host, None);
+    }
+
+    /// No connection of the owning provider → no mismatch; the failure path
+    /// falls through to the native connect link.
+    #[tokio::test]
+    async fn alias_host_without_connections_records_nothing() {
+        let rules = resolve_alias("login.salesforce.com", vec![]).await;
+        assert!(rules.host_mismatch.is_none());
     }
 }

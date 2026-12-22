@@ -122,25 +122,26 @@ export const detectBindHost = (env = process.env) => {
 };
 
 /**
- * The group that owns the docker socket, which the (unprivileged) runner
- * needs to spawn sandboxes. Read from INSIDE a container, not from the host
- * filesystem: on Docker Desktop the host sees a proxy socket whose GID (1 on
- * macOS) has nothing to do with the 0 that containers see, so a host-side
- * stat produces a group that grants nothing and the runner dies with EACCES.
+ * The bundled database's volume. Compose names the project `onecli` (the
+ * file's `name:`) unless COMPOSE_PROJECT_NAME, from the shell or the .env
+ * beside the file, overrides it.
  */
-export const detectDockerGid = () => {
-  const gid = dockerOut([
-    "run",
-    "--rm",
-    "-v",
-    "/var/run/docker.sock:/var/run/docker.sock",
-    "alpine:3.21",
-    "stat",
-    "-c",
-    "%g",
-    "/var/run/docker.sock",
-  ]);
-  return /^\d+$/.test(gid) ? gid : "0";
+export const pgVolumeName = (shellEnv, fileProject) =>
+  `${shellEnv.COMPOSE_PROJECT_NAME || fileProject || "onecli"}_pgdata`;
+
+/**
+ * Whether the bundled database already exists. A database made before setup
+ * generated a password was made with the compose default.
+ */
+export const databaseVolumeExists = (volume) => {
+  try {
+    execFileSync("docker", ["volume", "inspect", volume], {
+      stdio: "ignore",
+    });
+    return true;
+  } catch {
+    return false;
+  }
 };
 
 /**

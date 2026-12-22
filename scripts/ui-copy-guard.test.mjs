@@ -5,9 +5,9 @@ import { test } from "node:test";
 
 /**
  * Em dashes read as AI-generated writing, so operator-facing setup output
- * bans them (product decision; mirrors the AST guards in apps/web and
- * apps/channel-adapter). These files have no TypeScript toolchain in this
- * suite, so the scan is line-based with comment stripping: comments keep
+ * bans them (product decision; mirrors the AST guard in apps/web). These
+ * files have no TypeScript toolchain in this suite, so the scan is
+ * line-based with comment stripping: comments keep
  * their em dashes (they are not copy). scripts/dev.mjs and scripts/lib are
  * developer tooling, deliberately unguarded.
  */

@@ -1,0 +1,147 @@
+"use client";
+
+import { Button } from "@onecli/ui/components/button";
+import { cn } from "@onecli/ui/lib/utils";
+import type { useDecideV2Approval } from "@/hooks/use-v2-approvals";
+import type { V2Approval } from "@/lib/api/v2-approvals";
+import { requestWords, shortId, waitedFor } from "./activity-words";
+import { AlwaysAllowButton } from "./always-allow-button";
+import { canAlwaysAllow } from "./always-allowable";
+import { MethodWord } from "./method-word";
+import { useCanAlwaysAllow } from "./use-can-always-allow";
+
+export interface WaitingRequestRowProps {
+  approval: V2Approval;
+  /** The shared answer mutation: one answer at a time. */
+  decide: ReturnType<typeof useDecideV2Approval>;
+  /** `compact`: the bell's stacked row. `wide`: the Activity box's grid row. */
+  layout: "compact" | "wide";
+  /** Given in a list of more than one vault's requests (the bell): the
+   *  row says which vault. */
+  vaultName?: string;
+}
+
+/**
+ * One request waiting on the person: which agent, what for, the raw
+ * request, how long it has waited, and Deny and Approve. A request that
+ * uses a tool of an app also offers Always allow, named by that tool, to
+ * the people the API lets use it (`useCanAlwaysAllow`). The
+ * bell and the Activity page's waiting box draw the same row.
+ */
+export const WaitingRequestRow = ({
+  approval,
+  decide,
+  layout,
+  vaultName,
+}: WaitingRequestRowProps) => {
+  const wide = layout === "wide";
+  const mayAlwaysAllow = useCanAlwaysAllow();
+  const busy = (decision: "approve" | "deny") =>
+    decide.isPending &&
+    decide.variables?.approval.id === approval.id &&
+    decide.variables.decision === decision;
+
+  const waited = approval.createdAt ? (
+    <time
+      dateTime={approval.createdAt}
+      className="text-muted-foreground shrink-0 text-xs whitespace-nowrap"
+    >
+      {waitedFor(approval.createdAt)}
+    </time>
+  ) : null;
+  // The name is cut to its box, so its title carries all of it. A name is
+  // a label two sessions can share, so the start of the session's id
+  // under it tells which one asks.
+  const name = approval.sessionName ?? "Removed session";
+  const session = (
+    <div className="min-w-0">
+      <p className="truncate text-sm font-medium" title={name}>
+        {name}
+      </p>
+      {approval.sessionId ? (
+        <p className="text-muted-foreground truncate font-mono text-xs">
+          {shortId(approval.sessionId)}
+        </p>
+      ) : null}
+    </div>
+  );
+  const request = (
+    <div className="min-w-0">
+      {approval.request.action ? (
+        <p className={cn("text-sm", wide && "truncate")}>
+          {approval.request.action}
+        </p>
+      ) : null}
+      <p
+        className="text-muted-foreground truncate font-mono text-xs"
+        title={requestWords(approval.request)}
+      >
+        <MethodWord method={approval.request.method} /> {approval.request.host}
+        {approval.request.path}
+      </p>
+    </div>
+  );
+  const answers = (
+    <>
+      <Button
+        size="sm"
+        variant="outline"
+        className="text-destructive-foreground"
+        disabled={decide.isPending}
+        loading={busy("deny")}
+        onClick={() => decide.mutate({ approval, decision: "deny" })}
+      >
+        {busy("deny") ? "Denying…" : "Deny"}
+      </Button>
+      {mayAlwaysAllow && canAlwaysAllow(approval) ? (
+        <AlwaysAllowButton approval={approval} decide={decide} />
+      ) : null}
+      <Button
+        size="sm"
+        disabled={decide.isPending}
+        loading={busy("approve")}
+        onClick={() => decide.mutate({ approval, decision: "approve" })}
+      >
+        {busy("approve") ? "Approving…" : "Approve"}
+      </Button>
+    </>
+  );
+
+  if (!wide) {
+    return (
+      <li className="flex flex-col gap-2 px-4 py-3">
+        <div className="flex items-baseline justify-between gap-2">
+          {session}
+          {waited}
+        </div>
+        {vaultName ? (
+          <p
+            className="text-muted-foreground truncate text-xs"
+            title={`On ${vaultName}`}
+          >
+            On {vaultName}
+          </p>
+        ) : null}
+        {request}
+        <div className="flex flex-wrap justify-end gap-2">{answers}</div>
+      </li>
+    );
+  }
+
+  return (
+    <li className="grid gap-3 px-4 py-3 sm:grid-cols-[10rem_1fr_auto] sm:items-center">
+      <div className="flex min-w-0 items-start gap-2.5">
+        <span
+          className="bg-ask mt-1.5 size-2 shrink-0 rounded-none"
+          aria-hidden="true"
+        />
+        {session}
+      </div>
+      {request}
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        {waited}
+        {answers}
+      </div>
+    </li>
+  );
+};

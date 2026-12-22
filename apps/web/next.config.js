@@ -1,7 +1,26 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { ORG_TO_SCREENS_REDIRECTS } from "./screens-redirects.js";
+import { loadPrivateRedirects } from "./private-redirects.js";
 
-const isCloud = process.env.NEXT_PUBLIC_EDITION === "cloud";
+// Parsed as packages/api/src/lib/edition.ts parseEdition does (trimmed,
+// case-folded). Next loads this file with plain Node, so it cannot import that
+// .ts module. next-config-bake.test.ts pins the two rules equal.
+export const isHostedSetting = (raw) =>
+  (raw ?? "").trim().toLowerCase() === "cloud";
+// A build-time switch, set by the build that needs it (the cloud image sets
+// it in its Dockerfile, so it cannot be built without it). Unset keeps the
+// self-host behaviour. Any other value fails the build: a typo must never
+// quietly change it.
+const buildFlag = (name, unset) => {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return unset;
+  if (raw === "1" || raw === "true") return true;
+  if (raw === "0" || raw === "false") return false;
+  throw new Error(`${name} must be 1, 0, true or false, not "${raw}"`);
+};
+// Next.js compresses its own responses (off when an edge in front does).
+const compressResponses = buildFlag("ONECLI_COMPRESS", true);
 
 // Build-time app version, exposed to the app as NEXT_PUBLIC_APP_VERSION (client +
 // server, inlined by Next). Cloud stamps APP_VERSION (semver + short git sha, e.g.
@@ -27,7 +46,7 @@ const appVersion = resolveAppVersion();
 // under the dev server, so production builds bake no rewrites at all.
 const isDev = process.env.NODE_ENV === "development";
 
-// Where the dev server proxies `/v1`, better-auth and the gateway to. These are
+// Where the dev server proxies `/v1`, `/v2`, better-auth and the gateway to. These are
 // the services' addresses on the local network — deliberately NOT the public
 // `API_URL`/`GATEWAY_API_URL`: a dev who points those at a tunnel would send
 // the proxy hop back out through the tunnel it came from (web → tunnel → web,
@@ -43,24 +62,21 @@ const devGatewayUrl = (
 const nextConfig = {
   output: "standalone",
   poweredByHeader: false,
-  // Cloud: CloudFront compresses at the edge. Onprem prod: Next.js compresses.
+  // ONECLI_COMPRESS off: the edge in front compresses. Self-host prod:
+  // Next.js compresses.
   // Dev: OFF — the dev server's gzip middleware buffers proxied responses, and
   // the single-origin rewrites now carry the conversation SSE stream and the
   // approvals long-poll through it; compressing those would stall live chat
   // until the stream ended. Dev has no bandwidth concern to trade for it.
-  compress: !isCloud && !isDev,
+  compress: compressResponses && !isDev,
   serverExternalPackages: ["@onecli/db", "@1password/sdk"],
   env: {
-    // One codebase, two editions selected at runtime: `cloud` (the hosted
-    // platform) or `onprem` (self-hosted — the default). No build-time module
-    // swapping: code branches on the CAPS/IS_CLOUD capability layer instead.
+    // The runtime edition, read by the app at runtime. Build behaviour comes
+    // from the build flags above, never from this value.
     NEXT_PUBLIC_EDITION: process.env.NEXT_PUBLIC_EDITION || "onprem",
     NEXT_PUBLIC_APP_VERSION: appVersion,
-    // Baked ONLY when a value was actually provided — full URLs first (what
-    // cloud CI passes), the bare-domain vars as a DEPRECATED fallback for
-    // older build invocations. LEGACY(next-major): delete the fallback here
-    // and the API_DOMAIN/GATEWAY_API_DOMAIN rows in turbo.json together
-    // (ledger: packages/api/src/lib/public-origins.ts).
+    // Baked ONLY when a value was actually provided (the full URLs the cloud
+    // build passes).
     //
     // No localhost fallback here, deliberately: an env{} key is INLINED into
     // the SERVER bundle too, where a baked localhost would read as a
@@ -68,37 +84,23 @@ const nextConfig = {
     // prebuilt self-host image would advertise localhost regardless of
     // ONECLI_EXTERNAL_URL). Left un-baked, the server reads runtime env and
     // the browser bottoms out at the resolver's identical code default.
-    ...(process.env.NEXT_PUBLIC_API_URL || process.env.API_DOMAIN
-      ? {
-          NEXT_PUBLIC_API_URL:
-            process.env.NEXT_PUBLIC_API_URL ||
-            `${isCloud && process.env.NODE_ENV !== "development" ? "https" : "http"}://${process.env.API_DOMAIN}`,
-        }
+    ...(process.env.NEXT_PUBLIC_API_URL
+      ? { NEXT_PUBLIC_API_URL: process.env.NEXT_PUBLIC_API_URL }
       : {}),
-    ...(process.env.NEXT_PUBLIC_GATEWAY_API_URL ||
-    process.env.GATEWAY_API_DOMAIN
-      ? {
-          NEXT_PUBLIC_GATEWAY_API_URL:
-            process.env.NEXT_PUBLIC_GATEWAY_API_URL ||
-            `${isCloud && process.env.NODE_ENV !== "development" ? "https" : "http"}://${process.env.GATEWAY_API_DOMAIN}`,
-        }
+    ...(process.env.NEXT_PUBLIC_GATEWAY_API_URL
+      ? { NEXT_PUBLIC_GATEWAY_API_URL: process.env.NEXT_PUBLIC_GATEWAY_API_URL }
       : {}),
   },
   // `redirects()` carries MOVED routes only — never retired ones. The legacy
   // Rules page and the policyMode toggle still 404 like any other removed
   // route, because there is nowhere left to send them.
-  //
-  // The /p/ → /w/ rules exist only for the project→workspace rename
-  // (temporary — remove with the compat layer, see
-  // packages/api/src/lib/legacy-project-compat.ts): ids survived the rename
-  // migration verbatim, so old /p/ deep links map 1:1 onto /w/.
   redirects: async () => [
-    // Every pre-rename deep link ever delivered (bookmarks, Slack approval
-    // notifications, gateway-minted connect URLs). Permanent: /p/ is never
-    // coming back, so a cached 308 stays correct even after this rule goes.
-    // `:path+` (not `*`): a bare /p never existed, so it stays a plain 404
-    // instead of a permanently-cached redirect to an equally-bare /w.
-    { source: "/p/:path+", destination: "/w/:path+", permanent: true },
+    // First: the old organization addresses onto the 3.0 screens
+    // (`screens-redirects.js`). The rules below run on what they answer.
+    ...ORG_TO_SCREENS_REDIRECTS,
+    // Then the private build's own pages, when it has them
+    // (`private-redirects.js`); none in a build without them.
+    ...(await loadPrivateRedirects()),
     // The docs' two hardcoded pre-org dashboard links.
     { source: "/projects", destination: "/", permanent: false },
     // The retired invite-your-team step's slot MOVED into the create step's
@@ -110,14 +112,6 @@ const nextConfig = {
       source: "/onboarding/team",
       destination: "/onboarding",
       permanent: false,
-    },
-    // Install did not retire, it moved under Workspace Settings, and the
-    // setup one-liner it shows is exactly the kind of page people bookmark
-    // and paste to a teammate. Permanent, because the move is.
-    {
-      source: "/w/:workspaceId/install",
-      destination: "/w/:workspaceId/settings/install",
-      permanent: true,
     },
   ],
   //
@@ -140,7 +134,7 @@ const nextConfig = {
   // `/auth/cli` pages and the `/v1/health` deploy probe. `/gw` is a stripped
   // prefix of our own invention — the gateway's browser routes live under
   // `/v1/*` too, so they'd collide with the api-server's without one. Dev-only
-  // but edition-agnostic: cloud PRODUCTION has CloudFront and a bearer token,
+  // but edition-agnostic: a production deployment has its own edge routing,
   // but cloud DEV behind one tunnel needs the same single origin. For that
   // cloud-dev tunnel, set BOTH baked vars at dev-server start —
   // NEXT_PUBLIC_API_URL=<tunnel-origin> and
@@ -151,6 +145,7 @@ const nextConfig = {
     : async () => ({
         afterFiles: [
           { source: "/v1/:path*", destination: `${devApiUrl}/v1/:path*` },
+          { source: "/v2/:path*", destination: `${devApiUrl}/v2/:path*` },
           { source: "/auth/:path*", destination: `${devApiUrl}/auth/:path*` },
           { source: "/gw/:path*", destination: `${devGatewayUrl}/:path*` },
         ],
@@ -162,6 +157,15 @@ const nextConfig = {
   // it. Inert outside dev (no rewrites exist to proxy).
   experimental: {
     proxyTimeout: 120_000,
+    // A page visited in the last 30 seconds opens again from the router's
+    // cache, with no server render to wait for (Back, a tab, the sidebar).
+    // Next's default for dynamic pages is 0: every visit waits on the
+    // server. The pages' server parts are layouts and guards; every screen
+    // reads its data from `/v2` in the browser through React Query, which
+    // keeps its own freshness and is invalidated by every write.
+    staleTimes: {
+      dynamic: 30,
+    },
   },
 };
 

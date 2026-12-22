@@ -9,7 +9,7 @@ import type { SecretHostSet } from "./secret-hosts";
 
 // Row → evaluator-rule mapper for the reflections. Mirrors
 // the gateway's row decode: identities decode all three
-// kinds (the verify path is agent-only by design and stays untouched), `secret`
+// kinds, `secret`
 // targets resolve to their gated host patterns via the fenced `SecretHostSet`,
 // and `connection` targets resolve to their connection's provider via the
 // fenced provider map (→ an app target carrying the target's own tools — empty
@@ -45,14 +45,14 @@ export interface SimRule {
 
 const decodeIdentities = (row: SimRuleRow): NewIdentity[] =>
   row.identities.map((i): NewIdentity => {
-    if (i.agentId != null) return { type: "agent", id: i.agentId };
     if (i.userId != null) return { type: "user", id: i.userId };
     if (i.groupId != null) return { type: "group", id: i.groupId };
-    // No principal (impossible per the DB `one_principal` CHECK) — mirror the
-    // gateway's `Identity::Unresolved`: keep a NEVER-matching entry so the row
-    // narrows the rule; dropping it would flip `identities: []` = "any agent".
-    // An agent id is never the empty string, so this can't match.
-    return { type: "agent", id: "" };
+    if (i.profileId != null) return { type: "profile", id: i.profileId };
+    // A row with no principal (impossible per the DB `one_principal`
+    // CHECK): mirror the gateway's
+    // `Identity::Unresolved`. Keep a NEVER-matching entry so the row narrows
+    // the rule; dropping it would flip `identities: []` = "every session".
+    return { type: "unresolved" };
   });
 
 /** Mirror of `assemble.rs::secret_target_hosts`: a specific secret → its one
@@ -108,6 +108,8 @@ const decodeTarget = (
           connectionId: id,
           provider,
           tools: target.appTools,
+          // The catch-all split's method narrowing; absent on every other row.
+          ...(target.method ? { method: target.method } : {}),
         };
       }
       return {
@@ -120,6 +122,7 @@ const decodeTarget = (
       return {
         kind: "secret",
         hostPatterns: secretTargetHosts(target, secretHosts),
+        ...(target.secretId ? { secretId: target.secretId } : {}),
       };
     case "network":
       return {
@@ -177,7 +180,7 @@ export const toSimRule = (
       row.source === "blocklist" ||
       row.source === "default" ||
       row.source === "equipment" ||
-      row.source === "grant"
+      row.source === "permission"
         ? row.source
         : "custom",
     name: row.name,

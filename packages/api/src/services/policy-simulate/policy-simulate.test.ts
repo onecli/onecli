@@ -122,6 +122,7 @@ describe("loadSecretHosts (find_secret_hosts mirror)", () => {
     const set = await loadSecretHosts("org-1", "p1");
 
     expect(whereOf("secret")).toEqual({
+      deletedAt: null,
       OR: [
         { workspaceId: "p1" },
         { organizationId: "org-1", scope: "organization" },
@@ -145,6 +146,7 @@ describe("loadConnectionProviders (find_connection_providers mirror)", () => {
     // The fence IS the query — identical shape to the secret-hosts fence, so a
     // rule naming another org's connection id resolves to nothing (fail-closed).
     expect(whereOf("appConnection")).toEqual({
+      deletedAt: null,
       OR: [
         { workspaceId: "p1" },
         { organizationId: "org-1", scope: "organization" },
@@ -174,36 +176,12 @@ describe("loadRulesForSimulation (gateway-load mirror)", () => {
     expect("isDefault" in where).toBe(false);
   });
 
-  it("pins published to the active max generation", async () => {
-    state.aggregate = { _max: { generation: 4 } };
-    await loadRulesForSimulation(
-      { scope: "organization", organizationId: "org-1" },
-      "published",
-    );
-
-    const find = state.calls.find(
-      (c) => c.model === "policyRuleV2" && c.op === "findMany",
-    );
-    expect(
-      (find?.args as { where: { generation: number } }).where.generation,
-    ).toBe(4);
-  });
-
-  it("returns [] when nothing was ever published", async () => {
-    expect(
-      await loadRulesForSimulation(
-        { scope: "organization", organizationId: "org-1" },
-        "published",
-      ),
-    ).toEqual([]);
-  });
-
   // The TS engine's `NewRule` carries no id, so its evaluator can't re-sort by
-  // id — the equal-priority tie-break lives ENTIRELY in this loader's orderBy
+  // id: the equal-priority tie-break lives ENTIRELY in this loader's orderBy
   // (a stable priority-only sort downstream preserves it). Pin it so a regression
   // can't silently desync the reflections from the gateway, which
-  // enforces `ORDER BY r.priority, r.id`.
-  it("orders by (priority, id) — the gateway-consistent tie-break", async () => {
+  // enforces `ORDER BY r.priority, r.logical_id, r.id`.
+  it("orders by priority, stable id, row id: the gateway-consistent tie-break", async () => {
     await loadRulesForSimulation(
       { scope: "workspace", workspaceId: "p1" },
       "draft",
@@ -213,6 +191,7 @@ describe("loadRulesForSimulation (gateway-load mirror)", () => {
     );
     expect((find?.args as { orderBy: unknown }).orderBy).toEqual([
       { priority: "asc" },
+      { logicalId: "asc" },
       { id: "asc" },
     ]);
   });
@@ -254,7 +233,6 @@ const identityRow = (
   ({
     id: "i1",
     ruleId: "r1",
-    agentId: null,
     userId: null,
     groupId: null,
     ...over,
@@ -287,22 +265,22 @@ const emptyHosts = {
 const emptyProviders = new Map<string, string>();
 
 describe("toSimRule (decode_row mirror, full fidelity)", () => {
-  it("decodes all THREE identity kinds", () => {
+  it("decodes every identity kind", () => {
     const { rule } = toSimRule(
       simRow({
         identities: [
-          identityRow({ agentId: "a1" }),
           identityRow({ userId: "u1" }),
           identityRow({ groupId: "g1" }),
+          identityRow({ profileId: "p1" }),
         ],
       }),
       emptyHosts,
       emptyProviders,
     );
     expect(rule.identities).toEqual([
-      { type: "agent", id: "a1" },
       { type: "user", id: "u1" },
       { type: "group", id: "g1" },
+      { type: "profile", id: "p1" },
     ]);
   });
 
@@ -323,9 +301,11 @@ describe("toSimRule (decode_row mirror, full fidelity)", () => {
       hosts,
       emptyProviders,
     );
+    // A specific target keeps its id: a service permission matches it only
+    // when the request carries that secret.
     expect(rule.targets).toEqual([
-      { kind: "secret", hostPatterns: ["api.a.com"] },
-      { kind: "secret", hostPatterns: [] },
+      { kind: "secret", hostPatterns: ["api.a.com"], secretId: "s1" },
+      { kind: "secret", hostPatterns: [], secretId: "missing" },
       { kind: "secret", hostPatterns: ["api.o.com"] },
     ]);
   });
@@ -408,7 +388,7 @@ describe("toSimRule (decode_row mirror, full fidelity)", () => {
       emptyHosts,
       emptyProviders,
     );
-    expect(rule.identities).toEqual([{ type: "agent", id: "" }]);
+    expect(rule.identities).toEqual([{ type: "unresolved" }]);
   });
 
   it("coerces malformed conditions to null, all-or-nothing", () => {

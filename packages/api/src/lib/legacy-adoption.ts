@@ -1,28 +1,29 @@
 import { db } from "@onecli/db";
 import { BETTER_AUTH_ID_PREFIX } from "./better-auth-contract";
-import { IS_CLOUD } from "./env";
+import { buildCapability } from "./build-capabilities";
 import {
   LEGACY_LOCAL_AUTH_ID,
   LEGACY_LOCAL_EMAIL,
 } from "./legacy-local-identity";
 import { logger } from "./logger";
+import { notSignupPlaceholder } from "./signup-placeholder";
 
 /**
  * Hand a pre-2.0 deployment's data to the operator's real account.
  *
  * Before logins existed, a self-hosted install ran as one automatically
  * created user (`legacy-local-identity.ts`) that nobody had a password for.
- * Everything the operator built — their organization, workspaces, agents, API
- * keys, conversations — hangs off that row. When they upgrade and register,
+ * Everything the operator built (their organization, workspaces, agents and
+ * secrets) hangs off that row. When they upgrade and register,
  * the identity layer creates a SECOND user for the registration, and the two
  * have to become one.
  *
  * ## Which row survives
  *
- * The legacy row does. `User` is referenced by more than thirty relations and
- * several of them cascade — deleting it would take the operator's agent
- * conversations with it, and the ones that null out would quietly forget who
- * created what. So the freshly created row is the one that goes: it is
+ * The legacy row does. `User` is referenced by many relations and several of
+ * them cascade — deleting it would take the operator's workspace access with
+ * it, and the ones that null out would quietly forget who created what. So
+ * the freshly created row is the one that goes: it is
  * milliseconds old and owns nothing except the credential and session the
  * registration just produced, both of which move across first.
  *
@@ -46,13 +47,10 @@ const rewriteDenormalizedEmails = async (
   email: string,
 ) => {
   // Live references to who this user IS. Historical columns are deliberately
-  // untouched — an audit entry, a memory revision or an invitation records who
-  // did something at the time, and rewriting that would falsify the record.
+  // untouched: an audit entry, a memory revision or any other authored row
+  // records who did something at the time, and rewriting that would falsify
+  // the record.
   await tx.organizationMember.updateMany({
-    where: { userId },
-    data: { userEmail: email },
-  });
-  await tx.apiKey.updateMany({
     where: { userId },
     data: { userEmail: email },
   });
@@ -74,10 +72,10 @@ export const adoptLegacyInstall = async (
   prisma: typeof db = db,
 ): Promise<boolean> => {
   // (1) Cloud has no legacy local mode to upgrade from and authenticates with
-  // Cognito, so this must never run there — asserted here rather than assumed
+  // the hosted sign-in, so this must never run there. It is asserted here rather than assumed
   // from the caller, because rewriting user rows is not something to leave to
   // wiring.
-  if (IS_CLOUD) return false;
+  if (!buildCapability("localSignIn")) return false;
 
   // The overwhelmingly common case is "no legacy row", and it should not cost
   // a transaction or a lock. Everything this finds is re-checked below.
@@ -123,8 +121,11 @@ export const adoptWithinTransaction = async (
 
   // (2) Exactly two users: the legacy row and the registration. One means
   // there is nothing to adopt yet; three or more means this deployment has
-  // real accounts on it and is nobody's fresh upgrade.
-  if ((await tx.user.count()) !== 2) return false;
+  // real accounts on it and is nobody's fresh upgrade. A sign-up's
+  // placeholder person is not an account.
+  if ((await tx.user.count({ where: notSignupPlaceholder })) !== 2) {
+    return false;
+  }
 
   // (4) The legacy row was never a login. A credential or a linked provider
   // would make it somebody's actual account rather than the passwordless

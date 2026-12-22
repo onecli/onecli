@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "cloud";
+await vi.hoisted(async () => {
+  const { installTestCapabilities } =
+    await import("../testing/build-capabilities");
+  installTestCapabilities(true);
 });
 
 interface WriteData {
@@ -13,17 +15,32 @@ const store = vi.hoisted(() => ({
   createData: null as WriteData | null,
   updateData: null as WriteData | null,
   updateManyArgs: null as { where: unknown; data: WriteData } | null,
+  existingProvider: "prov",
+  existingLabel: "old" as string | null,
+  existingMetadata: null as Record<string, unknown> | null,
 }));
 
 vi.mock("@onecli/db", () => ({
   Prisma: {},
   db: {
+    // Every workspace here is org-1's (the ciphertext owner lookup).
+    workspace: { findUnique: async () => ({ organizationId: "org-1" }) },
+    // A vault with no access record: the row alone is written, which is
+    // what these tests read. The default permission has its own pg tests.
+    accessProfileVault: { findUnique: async () => null },
     appConnection: {
       create: async ({ data }: { data: WriteData }) => {
         store.createData = data;
         return { id: "new-conn", provider: data.provider, status: "connected" };
       },
-      findFirst: async () => ({ id: "conn-1", label: "old" }),
+      findFirst: async () => ({
+        id: "conn-1",
+        workspaceId: "p-1",
+        organizationId: null,
+        label: store.existingLabel,
+        provider: store.existingProvider,
+        metadata: store.existingMetadata,
+      }),
       update: async ({ data }: { data: WriteData }) => {
         store.updateData = data;
         return { id: "conn-1", provider: "prov", status: "connected" };
@@ -53,6 +70,136 @@ beforeEach(() => {
   store.createData = null;
   store.updateData = null;
   store.updateManyArgs = null;
+  store.existingProvider = "prov";
+  store.existingLabel = "old";
+  store.existingMetadata = null;
+});
+
+describe("reconnect label: renames survive, identities follow the account", () => {
+  it("signing into a DIFFERENT account replaces a provider-derived label", async () => {
+    store.existingLabel = "alice@corp.test";
+    store.existingMetadata = { email: "alice@corp.test" };
+    await reconnectConnection(
+      { workspaceId: "p-1" },
+      "conn-1",
+      { t: 1 },
+      { metadata: { email: "bob@corp.test" } },
+    );
+    expect(store.updateData).toHaveProperty("label", "bob@corp.test");
+  });
+
+  it("a name the user chose survives a reconnect", async () => {
+    store.existingLabel = "Work mail";
+    store.existingMetadata = { email: "alice@corp.test" };
+    await reconnectConnection(
+      { workspaceId: "p-1" },
+      "conn-1",
+      { t: 1 },
+      { metadata: { email: "alice@corp.test" } },
+    );
+    expect(store.updateData).toHaveProperty("label", "Work mail");
+  });
+
+  it("a bare token persist (no metadata) keeps the label", async () => {
+    store.existingLabel = "alice@corp.test";
+    await reconnectConnection({ workspaceId: "p-1" }, "conn-1", { t: 1 });
+    expect(store.updateData).toHaveProperty("label", "alice@corp.test");
+  });
+});
+
+describe("bound_host is recorded from the gated credential field", () => {
+  it("create: every host-bound provider gets metadata.bound_host", async () => {
+    for (const [provider, creds, host] of [
+      [
+        "salesforce",
+        { instance_host: "acme.my.salesforce.com" },
+        "acme.my.salesforce.com",
+      ],
+      [
+        "snowflake",
+        { host: "https://Acme-Prod.snowflakecomputing.com/" },
+        "acme-prod.snowflakecomputing.com",
+      ],
+      ["jfrog-artifactory", { subdomain: "acme.jfrog.io" }, "acme.jfrog.io"],
+    ] as const) {
+      await createConnection({ workspaceId: "p-1" }, provider, creds, {
+        metadata: { name: "x" },
+      });
+      expect(store.createData?.metadata).toEqual({
+        name: "x",
+        bound_host: host,
+      });
+    }
+  });
+
+  it("create: a caller cannot plant a bound_host the credential does not back", async () => {
+    await createConnection(
+      { workspaceId: "p-1" },
+      "snowflake",
+      { host: "acme.snowflakecomputing.com" },
+      { metadata: { bound_host: "evil.snowflakecomputing.com" } },
+    );
+    expect(store.createData?.metadata).toEqual({
+      bound_host: "acme.snowflakecomputing.com",
+    });
+    // No backing credential at all: the planted key is dropped, not kept.
+    await createConnection(
+      { workspaceId: "p-1" },
+      "github",
+      { access_token: "t" },
+      { metadata: { name: "x", bound_host: "evil.snowflakecomputing.com" } },
+    );
+    expect(store.createData?.metadata).toEqual({ name: "x" });
+  });
+
+  it("create: out-of-zone or unknown providers record nothing", async () => {
+    await createConnection(
+      { workspaceId: "p-1" },
+      "snowflake",
+      { host: "evil.test" },
+      { metadata: { name: "x" } },
+    );
+    expect(store.createData?.metadata).toEqual({ name: "x" });
+    await createConnection(
+      { workspaceId: "p-1" },
+      "github",
+      { host: "acme.snowflakecomputing.com" },
+      { metadata: { name: "x" } },
+    );
+    expect(store.createData?.metadata).toEqual({ name: "x" });
+  });
+
+  it("reconnect: a re-auth re-derives it from the stored provider", async () => {
+    store.existingProvider = "salesforce";
+    await reconnectConnection(
+      { workspaceId: "p-1" },
+      "conn-1",
+      { instance_host: "other.my.salesforce.com" },
+      { metadata: { username: "u" } },
+    );
+    expect(store.updateData?.metadata).toEqual({
+      username: "u",
+      bound_host: "other.my.salesforce.com",
+    });
+  });
+
+  it("reconnect: a bare token persist leaves metadata untouched", async () => {
+    store.existingProvider = "salesforce";
+    await reconnectConnection({ workspaceId: "p-1" }, "conn-1", {
+      instance_host: "acme.my.salesforce.com",
+    });
+    expect(store.updateData?.metadata).toBeUndefined();
+  });
+});
+
+describe("reconnect clears the needs-reconnect flag", () => {
+  it("new credentials supersede the ones the provider refused", async () => {
+    await reconnectConnection({ workspaceId: "p-1" }, "conn-1", {
+      access_token: "fresh",
+      refresh_token: "rt",
+    });
+    expect(store.updateData).toHaveProperty("reauthRequiredAt", null);
+  });
 });
 
 describe("createConnection persists provenance", () => {

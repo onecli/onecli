@@ -1,17 +1,21 @@
 import { db, type Prisma } from "@onecli/db";
+import { getServiceLinkHooks } from "../providers/hooks/service-link-hooks";
 import { grantedSecretSelection } from "./policy-reflect/injection";
 import { loadInjectionRules } from "./policy-simulate/load-rules";
-import { resolvePrincipalSet } from "./policy-simulate/principal-set";
+import {
+  credentialPoolWhere,
+  principalsForVault,
+  resolvePrincipalSet,
+  vaultProfileOf,
+} from "./policy-simulate/principal-set";
 
 /**
  * Which secrets an agent may actually be handed — the gateway's own selection,
  * reproduced.
  *
- * Its own module rather than a corner of the container-config builder because
- * it now has two consumers with opposite directions of dependency: the builder
- * composes a container from it, and `llm-credential-service` answers "which
- * provider does this agent hold a key for" from it. Keeping it here is what
- * stops those two importing each other.
+ * Its own module rather than a corner of `llm-credential-service`: it is the
+ * one reproduction of the gateway's secret selection, and every reader that
+ * asks "which secrets will this agent get" reads it here.
  *
  * The rule that matters is that nothing else may re-derive this. A second
  * opinion about what will inject produces an agent the dashboard calls ready
@@ -22,8 +26,7 @@ import { resolvePrincipalSet } from "./policy-simulate/principal-set";
  * A `where` selecting exactly the secrets this agent can be handed: the
  * org+workspace fenced pool NARROWED to what its published rules grant —
  * specific secret ids plus any whole-level grants. An agent with no grants
- * selects NOTHING, the same fail-closed answer the gateway gives (step 7:
- * every agent is rule-selected; there is no all-mode whole-pool arm).
+ * selects NOTHING, the same fail-closed answer the gateway gives.
  *
  * The pool is ANDed in rather than trusted away: the gateway selects by fetching
  * the org/workspace-fenced pool and RETAINING the named ids (`connect.rs`), so a
@@ -33,24 +36,34 @@ import { resolvePrincipalSet } from "./policy-simulate/principal-set";
  * rather than through it.
  */
 export const injectableSecretWhere = async (
-  agent: { id: string },
   workspaceId: string,
   organizationId: string,
 ): Promise<Prisma.SecretWhereInput> => {
-  const [principals, orgRules, workspaceRules] = await Promise.all([
-    resolvePrincipalSet(workspaceId, organizationId),
-    loadInjectionRules({ scope: "organization", organizationId }, "published"),
-    loadInjectionRules({ scope: "workspace", workspaceId }, "published"),
-  ]);
+  const [workspacePrincipals, profileId, orgRules, workspaceRules] =
+    await Promise.all([
+      resolvePrincipalSet(workspaceId, organizationId),
+      vaultProfileOf(workspaceId, organizationId),
+      loadInjectionRules(
+        { scope: "organization", organizationId },
+        "published",
+      ),
+      loadInjectionRules({ scope: "workspace", workspaceId }, "published"),
+    ]);
+  const principals = principalsForVault(workspacePrincipals, profileId);
   const granted = grantedSecretSelection(
     [...orgRules, ...workspaceRules],
-    agent.id,
     principals,
   );
 
-  const pool: Prisma.SecretWhereInput = {
-    OR: [{ workspaceId }, { organizationId, scope: "organization" }],
-  };
+  // Never outside the vault: an agent draws from its vault's own secrets
+  // and the organization secrets shared with the vault, as the gateway
+  // does. Read with `db`: no caller runs inside a transaction.
+  const linkedIds = await getServiceLinkHooks().linkedServiceIds(db, {
+    organizationId,
+    vaultId: workspaceId,
+    table: "secret",
+  });
+  const pool = credentialPoolWhere(workspaceId, organizationId, linkedIds);
   // Level grants match the secret's own `scope` column, which is what the
   // gateway compares (`selection.secret_scopes.contains(&s.scope)`).
   const arms: Prisma.SecretWhereInput[] = [];
@@ -61,27 +74,3 @@ export const injectableSecretWhere = async (
   if (arms.length === 0) return { id: { in: [] } };
   return { AND: [pool, { OR: arms }] };
 };
-
-/**
- * Which secret wins when several of a type are reachable. The gateway merges
- * org → workspace with later injections overriding earlier (`connect.rs`), so
- * the WORKSPACE one is what actually gets injected. Descending `scope` orders
- * "workspace" > "organization", reproducing that — an unordered `findFirst`
- * returns whichever row Postgres reaches first, which can hand the container
- * an org secret's auth mode while the gateway injects the workspace's.
- */
-const SCOPE_PRECEDENCE = { scope: "desc" } as const;
-
-/** Pick the secret of `type` this agent would actually be handed: the injectable
- * set, narrowed to the type, resolved in the gateway's precedence order. Both
- * LLM lookups go through here so the ordering can't drift between them. */
-export const findInjectableSecretOfType = async <S extends Prisma.SecretSelect>(
-  where: Prisma.SecretWhereInput,
-  type: string,
-  select: S,
-) =>
-  db.secret.findFirst({
-    where: { AND: [where, { type }] },
-    select,
-    orderBy: SCOPE_PRECEDENCE,
-  });

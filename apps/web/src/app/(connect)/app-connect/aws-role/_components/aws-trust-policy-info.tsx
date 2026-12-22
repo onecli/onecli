@@ -95,7 +95,7 @@ export const AwsTrustPolicyInfo = ({
   <>
     <div className="rounded-lg border border-dashed bg-muted/20 px-4 py-3.5 space-y-3">
       <div className="flex items-center gap-2">
-        <div className="flex size-5 items-center justify-center rounded-full bg-muted text-[10px] font-bold text-muted-foreground">
+        <div className="flex size-5 items-center justify-center rounded-none bg-muted text-[10px] font-bold text-muted-foreground">
           1
         </div>
         <span className="text-xs font-medium">
@@ -125,7 +125,7 @@ export const AwsTrustPolicyInfo = ({
     <div className="flex items-center gap-3">
       <div className="bg-border h-px flex-1" />
       <div className="flex items-center gap-2">
-        <div className="flex size-5 items-center justify-center rounded-full bg-muted text-[10px] font-bold text-muted-foreground">
+        <div className="flex size-5 items-center justify-center rounded-none bg-muted text-[10px] font-bold text-muted-foreground">
           2
         </div>
         <span className="text-muted-foreground/60 text-[10px] uppercase tracking-widest">

@@ -14,6 +14,7 @@ import { Label } from "@onecli/ui/components/label";
 import { PasswordInput } from "@/components/password-input";
 import { createOnpremAuthClient } from "@/lib/auth/auth-client";
 import { authErrorMessage } from "@/lib/auth/auth-errors";
+import { PASSWORD_CARD_WORDS } from "./account-card-words";
 
 /** Matches the identity layer's own floor, so the form refuses before the API does. */
 const MIN_PASSWORD_LENGTH = 8;
@@ -42,7 +43,7 @@ export const ChangePasswordCard = ({
         <CardHeader>
           <CardTitle>Password</CardTitle>
           <CardDescription>
-            This account signs in with Google, so there is no password to
+            You sign in through a sign-in provider, so there is no password to
             change.
           </CardDescription>
         </CardHeader>
@@ -74,10 +75,8 @@ export const ChangePasswordCard = ({
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Password</CardTitle>
-        <CardDescription>
-          Changing it signs out every other session, everywhere.
-        </CardDescription>
+        <CardTitle>{PASSWORD_CARD_WORDS.title}</CardTitle>
+        <CardDescription>{PASSWORD_CARD_WORDS.description}</CardDescription>
       </CardHeader>
       <CardContent>
         <form
@@ -88,7 +87,9 @@ export const ChangePasswordCard = ({
           className="grid max-w-sm gap-4"
         >
           <div className="grid gap-2">
-            <Label htmlFor="current-password">Current password</Label>
+            <Label htmlFor="current-password">
+              {PASSWORD_CARD_WORDS.current}
+            </Label>
             <PasswordInput
               id="current-password"
               value={currentPassword}
@@ -98,7 +99,7 @@ export const ChangePasswordCard = ({
             />
           </div>
           <div className="grid gap-2">
-            <Label htmlFor="new-password">New password</Label>
+            <Label htmlFor="new-password">{PASSWORD_CARD_WORDS.next}</Label>
             <PasswordInput
               id="new-password"
               value={newPassword}
@@ -112,7 +113,7 @@ export const ChangePasswordCard = ({
           </div>
           <div>
             <Button type="submit" loading={saving} disabled={!canSubmit}>
-              {saving ? "Changing..." : "Change password"}
+              {saving ? "Changing..." : PASSWORD_CARD_WORDS.submit}
             </Button>
           </div>
         </form>

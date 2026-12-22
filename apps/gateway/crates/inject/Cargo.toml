@@ -13,10 +13,10 @@ form_urlencoded = { workspace = true }
 common = { path = "../common" }
 crypto = { path = "../crypto" }
 db = { path = "../db" }
-vault = { path = "../vault" }
 hyper = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
+secret = { path = "../secret" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }

@@ -8,16 +8,16 @@
     "dev": "tsx watch src/index.ts",
     "build": "node build.mjs",
     "start": "node dist/index.mjs",
+    "ciphertext-rewrap": "tsx src/ciphertext-rewrap.ts",
     "check-types": "tsc --noEmit",
     "lint": "eslint --max-warnings 0",
     "lint:fix": "eslint --fix --max-warnings 0"
   },
   "dependencies": {
-    "@hono/node-server": "^1.14.1",
+    "@hono/node-server": "^1.19.18",
     "@onecli/api": "workspace:*",
     "@onecli/db": "workspace:*",
-    "hono": "^4.12.0",
-    "jose": "^6.0.11",
+    "hono": "^4.13.23",
     "pino": "^10.3.1"
   },
   "devDependencies": {

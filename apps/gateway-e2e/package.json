@@ -5,7 +5,7 @@
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
-    "test:e2e": "cargo build --manifest-path ../gateway/Cargo.toml --bin onecli-gateway && vitest run",
+    "test:e2e": "cargo build --manifest-path ../gateway/Cargo.toml --bin onecli-gateway && vitest run --project public",
     "test:e2e:no-build": "vitest run",
     "check-types": "tsc --noEmit",
     "lint": "eslint --max-warnings 0",
@@ -15,13 +15,13 @@
     "@onecli/api": "workspace:*",
     "@onecli/db": "workspace:*",
     "@prisma/client": "^6.9.0",
-    "undici": "^8.0.0"
+    "undici": "^8.14.1"
   },
   "devDependencies": {
     "@onecli/eslint-config": "workspace:*",
     "@onecli/typescript-config": "workspace:*",
     "@types/node": "^22.15.3",
-    "better-auth": "1.6.26",
+    "better-auth": "1.7.30",
     "typescript": "5.9.2",
     "vitest": "^3.2.6"
   }

@@ -1,0 +1,26 @@
+# Hooks-driven migrations, a pinned image tag, an external proxy for remote agents.
+externalUrl: https://onecli.example.com
+trustedOrigins: https://onecli-alt.example.com
+image:
+  tag: 2.10.0
+  pullSecrets: [ghcr-pull]
+secrets:
+  existingSecret: onecli-secrets
+gatewayCa:
+  existingSecret: onecli-gateway-ca
+database:
+  enabled: false
+  external:
+    url: postgresql://onecli:secret@db.example.internal:5432/onecli?sslmode=require
+gateway:
+  allowPrivateDestinations: 10.20.0.0/16,jira.corp
+  service:
+    type: LoadBalancer
+    annotations:
+      service.beta.kubernetes.io/aws-load-balancer-scheme: internal
+migrations:
+  useHelmHooks: true
+commonLabels:
+  team: platform
+commonAnnotations:
+  owner: platform@example.com

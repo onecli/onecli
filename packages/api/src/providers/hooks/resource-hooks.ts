@@ -1,18 +1,48 @@
+import type { Prisma } from "@onecli/db";
 import { createEditionSlot } from "../edition-state";
 
+/** How many workspaces an organization may have, for the create button. */
+export interface WorkspaceLimit {
+  /** Workspaces counted against the limit. 0 when there is no limit. */
+  current: number;
+  /** `Infinity` when there is no limit. */
+  limit: number;
+  /** The organization's plan label. "enterprise" (the top tier) without one. */
+  plan: string;
+}
+
 export interface ResourceHooks {
-  beforeCreateAgent(organizationId: string, workspaceId: string): Promise<void>;
+  /**
+   * Throws to refuse a new agent session: the build's limit on live
+   * sessions. Asked inside the transaction that makes the session, which
+   * holds the organization's start lock, so two starts cannot both pass.
+   */
+  beforeStartAgentSession(
+    tx: Prisma.TransactionClient,
+    organizationId: string,
+    now: Date,
+  ): Promise<void>;
   beforeCreateSecret(organizationId: string): Promise<void>;
+  /** Throws to refuse a new workspace. */
+  beforeCreateWorkspace(organizationId: string): Promise<void>;
+  workspaceLimit(organizationId: string): Promise<WorkspaceLimit>;
 }
 
 const noopResourceHooks: ResourceHooks = {
-  beforeCreateAgent: async () => {},
+  beforeStartAgentSession: async () => {},
   beforeCreateSecret: async () => {},
+  beforeCreateWorkspace: async () => {},
+  workspaceLimit: async () => ({
+    current: 0,
+    limit: Infinity,
+    plan: "enterprise",
+  }),
 };
 
-// Edition default: cloud enforces plan quotas before agent/secret creation —
-// injected by `ensureEditionDefaults()`, keeping the quota service (and its
-// Redis client) out of client bundles; onprem has no quotas.
+// Edition default: cloud enforces its limits before an agent session starts
+// and before a secret or a vault is made, injected by
+// `ensureEditionDefaults()`, which keeps the services behind them out of
+// client bundles. Without it nothing is limited.
 const slot = createEditionSlot<ResourceHooks>(
   "resourceHooks",
   noopResourceHooks,

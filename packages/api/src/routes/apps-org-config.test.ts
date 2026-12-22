@@ -8,11 +8,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // With the org provider unwired (a mis-wired host — production servers
 // boot-inject it on every edition), both endpoints behave as before.
 
-// Hermetic to the ambient edition (CI runs with NEXT_PUBLIC_EDITION=cloud):
-// pin everything before any import evaluates (vi.hoisted runs first). Pinned
-// oss so the ambient local session resolves the default workspace header-less.
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+// Select local-session fallback before any import evaluates.
+await vi.hoisted(async () => {
+  const { installTestCapabilities } =
+    await import("../testing/build-capabilities");
+  installTestCapabilities(false);
 });
 
 const USER = "user-1";

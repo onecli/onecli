@@ -1,10 +1,6 @@
 import { describe, expect } from "vitest";
 
-import {
-  decideApproval,
-  waitForApproval,
-  waitForOrgApproval,
-} from "../src/control.js";
+import { decideApproval, waitForApproval } from "../src/control.js";
 import { startHeldRequest } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
 
@@ -36,7 +32,7 @@ describe("manual approval", () => {
       {
         method: "POST",
         url: upstream.url("/v1/send"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         body: "{}",
       },
       HOLD_MS,
@@ -45,13 +41,56 @@ describe("manual approval", () => {
     const approval = await waitForApproval(gw, cx.ids.apiKey);
     expect(approval.url).toContain("/v1/send");
     // The reviewer must never be shown the agent's own credentials.
-    expect(JSON.stringify(approval.headers)).not.toContain(cx.ids.agentToken);
+    expect(JSON.stringify(approval.headers)).not.toContain(cx.ids.sessionToken);
     expect(approval.headers["authorization"]).toBeUndefined();
     expect(upstream.requests()).toHaveLength(0);
 
     await decideApproval(gw, cx.ids.apiKey, approval.id, "deny");
     await held.response;
   });
+
+  scenario(
+    "an agent's batch tag groups the card and never reaches the upstream",
+    async (cx) => {
+      const upstream = await cx.upstream();
+      upstream.respond({ status: 200, body: "{}" });
+      await cx.seed(APPROVAL_WORLD);
+      const gw = await cx.startGateway();
+
+      const held = await startHeldRequest(
+        gw.origin,
+        {
+          method: "POST",
+          url: upstream.url("/v1/contacts"),
+          token: cx.ids.sessionToken,
+          headers: {
+            "X-OneCLI-Batch": "import-7",
+            "X-OneCLI-Batch-Label": " Add 3\tcontacts ",
+            "X-OneCLI-Batch-Total": "3",
+          },
+          body: "{}",
+        },
+        HOLD_MS,
+      );
+      const approval = await waitForApproval(gw, cx.ids.apiKey);
+      // Parsed and sanitized onto the card (the label is one line)...
+      expect(approval.batch).toEqual({
+        id: "import-7",
+        label: "Add 3 contacts",
+        total: 3,
+      });
+
+      await decideApproval(gw, cx.ids.apiKey, approval.id, "approve");
+      expect((await held.response).status).toBe(200);
+      // ...and stripped before forwarding: they are for OneCLI only.
+      const [forwarded] = await upstream.waitForRequests(1);
+      expect(
+        Object.keys(forwarded?.headers ?? {}).filter((h) =>
+          h.startsWith("x-onecli-batch"),
+        ),
+      ).toEqual([]);
+    },
+  );
 
   scenario("resumes the original request when approved", async (cx) => {
     const upstream = await cx.upstream();
@@ -67,7 +106,7 @@ describe("manual approval", () => {
       {
         method: "POST",
         url: upstream.url("/v1/send"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         body: "{}",
       },
       HOLD_MS,
@@ -88,51 +127,6 @@ describe("manual approval", () => {
     await upstream.waitForRequests(1);
   });
 
-  scenario(
-    "a released-SDK org watcher still decides via legacy projectId + X-Project-Id",
-    async (cx) => {
-      const upstream = await cx.upstream();
-      upstream.respond({
-        status: 200,
-        body: JSON.stringify({ delivered: true }),
-      });
-      await cx.seed({ ...APPROVAL_WORLD, withOrgApiKey: true });
-      const gw = await cx.startGateway();
-
-      const held = await startHeldRequest(
-        gw.origin,
-        {
-          method: "POST",
-          url: upstream.url("/v1/send"),
-          token: cx.ids.agentToken,
-          body: "{}",
-        },
-        HOLD_MS,
-      );
-
-      // The released SDK's exact shape: poll the ORG feed with a bare org key,
-      // read `projectId` from the row, echo it as X-Project-Id on the decision.
-      // Both halves of the rename compat (dual-emit + header alias) must hold
-      // together, or every org approval auto-denies at the timeout.
-      const row = await waitForOrgApproval(gw, cx.ids.orgApiKey);
-      expect(row.projectId).toBe(cx.ids.workspace);
-      expect(row.workspaceId).toBe(cx.ids.workspace);
-
-      const decision = await decideApproval(
-        gw,
-        cx.ids.orgApiKey,
-        row.id,
-        "approve",
-        { "x-project-id": cx.ids.workspace },
-      );
-      const res = await held.response;
-
-      expect(decision.status).toBe(200);
-      expect(res.status).toBe(200);
-      await upstream.waitForRequests(1);
-    },
-  );
-
   scenario("forwards a body larger than the peek window intact", async (cx) => {
     const upstream = await cx.upstream();
     await cx.seed(APPROVAL_WORLD);
@@ -150,7 +144,7 @@ describe("manual approval", () => {
       {
         method: "POST",
         url: upstream.url("/v1/send"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         body,
       },
       HOLD_MS,
@@ -174,7 +168,7 @@ describe("manual approval", () => {
       {
         method: "POST",
         url: upstream.url("/v1/send"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         body: "{}",
       },
       HOLD_MS,
@@ -188,10 +182,59 @@ describe("manual approval", () => {
     expect(res.header("x-should-retry")).toBe("false");
     expect(res.json()).toMatchObject({
       error: "manual_approval_denied",
+      reason: "declined",
       approval_id: approval.id,
     });
     expect(upstream.requests()).toHaveLength(0);
   });
+
+  for (const revised of [false, true]) {
+    scenario(
+      `requires fresh approval after decline (${revised ? "revised" : "unchanged"} body)`,
+      async (cx) => {
+        const upstream = await cx.upstream();
+        await cx.seed(APPROVAL_WORLD);
+        const gw = await cx.startGateway();
+        const original = JSON.stringify({ text: "Hello, David!" });
+        const body = revised ? JSON.stringify({ text: "Hi David." }) : original;
+        const request = {
+          method: "POST",
+          url: upstream.url("/v1/send"),
+          token: cx.ids.sessionToken,
+          body: original,
+        };
+        const first = await startHeldRequest(gw.origin, request, HOLD_MS);
+        const declined = await waitForApproval(gw, cx.ids.apiKey);
+        await decideApproval(gw, cx.ids.apiKey, declined.id, "deny");
+        expect((await first.response).status).toBe(403);
+        expect(upstream.requests()).toHaveLength(0);
+
+        // Simulates a new user-directed send, not an automatic HTTP retry.
+        const second = await startHeldRequest(
+          gw.origin,
+          { ...request, body },
+          HOLD_MS,
+        );
+        const pending = await waitForApproval(gw, cx.ids.apiKey);
+        expect(pending.id).not.toBe(declined.id);
+        expect(upstream.requests()).toHaveLength(0);
+        const stale = await decideApproval(
+          gw,
+          cx.ids.apiKey,
+          declined.id,
+          "approve",
+        );
+        expect(stale.status).toBe(404);
+        expect(upstream.requests()).toHaveLength(0);
+
+        await decideApproval(gw, cx.ids.apiKey, pending.id, "approve");
+        expect((await second.response).status).toBe(200);
+        const seen = await upstream.waitForRequests(1);
+        expect(seen).toHaveLength(1);
+        expect(seen[0]?.body).toBe(body);
+      },
+    );
+  }
 
   scenario("rejects a decision on an unknown approval id", async (cx) => {
     await cx.seed({ withApiKey: true });
@@ -240,7 +283,7 @@ describe("manual approval", () => {
         {
           method: "POST",
           url: upstream.url("/v1/send"),
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           body: "{}",
         },
         HOLD_MS,

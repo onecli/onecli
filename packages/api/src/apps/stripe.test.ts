@@ -18,9 +18,9 @@ describe("stripe key-shape validation", () => {
   afterEach(() => vi.unstubAllGlobals());
 
   it("rejects a publishable key, which cannot do anything the catalog offers", async () => {
-    await expect(resolveMetadata({ apiKey: "pk_live_abc123" })).rejects.toThrow(
-      /publishable key/,
-    );
+    await expect(
+      resolveMetadata({ apiKey: "pk_live_fixture" }),
+    ).rejects.toThrow(/publishable key/);
   });
 
   it("rejects a value that isn't a Stripe key at all", async () => {
@@ -43,7 +43,7 @@ describe("stripe key-shape validation", () => {
   it("accepts an organization key without a trailing underscore", async () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
     await expect(
-      resolveMetadata({ apiKey: "sk_orgAbC123" }),
+      resolveMetadata({ apiKey: "sk_orgfixture" }),
     ).resolves.toBeTruthy();
   });
 });
@@ -137,7 +137,7 @@ describe("stripe resolveMetadata account lookup", () => {
   // would invite treating real money as a sandbox, so mode is simply absent.
   it("reports no mode for an organization key rather than guessing", async () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
-    const meta = await resolveMetadata({ apiKey: "sk_orgAbC123" });
+    const meta = await resolveMetadata({ apiKey: "sk_orgfixture" });
     expect(meta).toMatchObject({ tags: [] });
     expect(meta).not.toHaveProperty("livemode");
   });

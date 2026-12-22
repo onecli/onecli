@@ -3,7 +3,7 @@ import { BrandLogo } from "@/lib/components/brand-logo";
 
 export interface AuthScreenProps {
   title: string;
-  subtitle: ReactNode;
+  subtitle?: ReactNode;
   children: ReactNode;
 }
 
@@ -12,21 +12,23 @@ export interface AuthScreenProps {
  * heading, and the card the form sits in.
  *
  * Extracted because the same markup was already repeated verbatim across the
- * self-hosted login, the cloud login and the reviewer login, and sign-up would
- * have made a fourth copy.
+ * login screens, and sign-up would have made one more copy.
+ *
+ * The root is the page's `main` landmark: these screens render outside the
+ * dashboard chrome, so nothing else gives screen-reader users one.
  */
 export const AuthScreen = ({ title, subtitle, children }: AuthScreenProps) => (
-  <div className="bg-background flex min-h-svh flex-col items-center justify-center px-6 pb-24">
+  <main className="bg-background flex min-h-svh flex-col items-center justify-center px-6 pb-24">
     <BrandLogo />
 
-    <div className="mb-8 text-center">
-      <h1 className="font-[family-name:var(--font-serif)] text-4xl font-semibold tracking-tight sm:text-5xl">
-        {title}
-      </h1>
-      <div className="text-muted-foreground mt-3 text-lg">{subtitle}</div>
+    <div className="mb-12 text-center">
+      <h1 className="text-3xl font-semibold tracking-tight">{title}</h1>
+      {subtitle ? (
+        <div className="text-muted-foreground mt-3 text-lg">{subtitle}</div>
+      ) : null}
     </div>
 
-    <div className="border-border/50 bg-card w-full max-w-sm rounded-2xl border p-8">
+    <div className="bg-card w-full max-w-sm rounded-xl border p-8">
       {children}
 
       {/* Inside the card, on the card's own surface — where the cloud login
@@ -43,5 +45,5 @@ export const AuthScreen = ({ title, subtitle, children }: AuthScreenProps) => (
         .
       </p>
     </div>
-  </div>
+  </main>
 );

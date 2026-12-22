@@ -1,0 +1,207 @@
+# Default values for the OneCLI chart.
+#
+# The shortest working install needs exactly two things:
+#
+#   externalUrl: https://onecli.example.com     # the address people open
+#   secrets.existingSecret: onecli-secrets      # four generated secrets
+#
+# Everything else has a working default. Read the README for the install
+# walkthrough; every value below is documented in place (helm-docs style:
+# the `# --` line above a key is its description).
+
+# -- The one URL people open OneCLI at: `https://host`, no path. Every other
+# address derives from it: one origin, with your Ingress or Gateway API
+# route splitting `/v1`, `/v2` and `/auth` to the api and `/gw` to the
+# gateway (the chart's routes do exactly that). Required.
+externalUrl: ""
+
+# -- Allow an `http://` externalUrl. Only for a port-forward trial with no
+# edge: an http URL tells browsers the api lives on `host:10256`, which
+# nothing serves on Kubernetes, so the dashboard cannot sign in through it.
+allowInsecureExternalUrl: false
+
+# -- Extra browser origins the sign-in layer and the gateway should trust
+# (comma-separated), for an install reachable at more than one address.
+trustedOrigins: ""
+
+# -- Reverse proxies whose X-Forwarded-For the api believes (comma-separated
+# addresses or CIDR ranges): your ingress controller's pod range. Unset:
+# loopback only, which no ingress is, so the api counts each caller by its
+# connection, which behind an ingress is the ingress, one count for every
+# caller. The api logs a warning naming this setting when that happens.
+trustedProxies: ""
+
+agentProxy:
+  # -- How agent sessions (`oc_agent_` tokens) are told to reach the
+  # gateway: `http` or `https`. Set `https` when the gateway ends TLS for
+  # agents (its TLS pair is set, or a TLS load balancer sits in front): such
+  # a gateway refuses a session's token sent in plain.
+  scheme: http
+  # -- `host:port` agents are sent to when `scheme` is `https`. Empty: the
+  # gateway's plain address (a gateway with its own TLS pair serves both on
+  # one port). Setting it while `scheme` is `http` stops the api at start.
+  tlsAddress: ""
+
+# -- The format new stored values (secrets, connection credentials) are
+# written in: "" or "v2" (the default, bound to the row a value is stored
+# in), or "v1" (the format from before v2). Set "v1" only while a release
+# from before v2 still runs beside this one: it cannot read a v2 value.
+# Every format is always read. The api, web and gateway pods all get it.
+secretEncryptionFormat: ""
+
+image:
+  # -- Registry + repository prefix. Each service image is
+  # `<repository>-<service>:<tag>` (web, api, gateway, migrations), the
+  # names publish.yml pushes.
+  repository: ghcr.io/onecli/onecli
+  # -- Image tag. Empty = the chart's appVersion, so chart and images move
+  # together. Set it only to pin a different OneCLI version on purpose.
+  tag: ""
+  # -- Pull policy for every OneCLI image.
+  pullPolicy: IfNotPresent
+  # -- Names of imagePullSecrets in the release namespace (private mirrors).
+  pullSecrets: []
+
+secrets:
+  # -- Name of a Secret you created holding BETTER_AUTH_SECRET,
+  # SECRET_ENCRYPTION_KEY, GATEWAY_INTERNAL_SECRET and
+  # CREDENTIAL_PEPPER_SECRET. The README shows the one-liner. This is the
+  # supported path: the values live where your secret management already
+  # puts them.
+  existingSecret: ""
+  generate:
+    # -- Opt in to a Job that mints the application secrets into a Secret
+    # named `<release>-secrets` on first install, for trials and clusters
+    # with no secret manager. It never changes an existing value: on later
+    # upgrades it only adds keys a newer chart introduced.
+    # `secrets.existingSecret` wins when both are set. Runs on the api image
+    # (no extra image is pulled).
+    enabled: false
+
+gatewayCa:
+  # -- Name of a Secret holding the gateway's CA as `GATEWAY_CA_KEY` and
+  # `GATEWAY_CA_CERT` (PEM). Mint it with the gateway binary, never openssl
+  # (the README explains why). Empty = the chart mints it with a one-time
+  # Job into `<release>-gateway-ca`, the same never-overwrite rule as above.
+  existingSecret: ""
+
+database:
+  # -- A PostgreSQL in the cluster for evaluation only: one replica, a PVC,
+  # no backups, no HA. Production installs set `enabled: false` and bring
+  # their own (RDS, Cloud SQL, a Postgres operator) through `external`.
+  enabled: true
+  image: postgres:18-alpine
+  # -- Credentials of the bundled database. The password is read from the
+  # same Secret as the other secrets (`POSTGRES_PASSWORD`, optional: the
+  # generator mints it; with an existing Secret, add the key or leave it
+  # out and the chart uses `password` below).
+  user: onecli
+  name: onecli
+  password: onecli
+  persistence:
+    size: 10Gi
+    storageClass: ""
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 1Gi }
+  networkPolicy:
+    # -- Only this release's pods may connect to the bundled database. Any
+    # pod in the cluster can otherwise reach a ClusterIP. Needs a
+    # NetworkPolicy-enforcing CNI.
+    enabled: true
+  external:
+    # -- Name of a Secret with a `DATABASE_URL` key (a full
+    # `postgresql://user:pass@host:5432/db?sslmode=require` URL). The
+    # supported production path. Mutually exclusive with `url`.
+    existingSecret: ""
+    # -- The same URL inline, for clusters with no secret manager. Lands in
+    # a chart-managed Secret. Mutually exclusive with `existingSecret`.
+    url: ""
+
+web:
+  replicas: 1
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 1Gi }
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+api:
+  # -- Keep at 1. The self-hosted api runs its event bus in-process; a second
+  # replica would not see the first one's events.
+  replicas: 1
+  resources:
+    requests: { cpu: 250m, memory: 512Mi }
+    limits: { memory: 2Gi }
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  # -- Extra environment for the api container (name/value pairs).
+  extraEnv: []
+
+gateway:
+  # -- Keep at 1. Pending approvals and the config cache live in the
+  # gateway's memory, so a second replica would drop approval decisions and
+  # cache flushes. More than one needs shared stores (`SHARED_STORE_URL` in
+  # `extraEnv`, on a gateway build that has them): the chart refuses
+  # `replicas > 1` without `SHARED_STORE_URL`.
+  replicas: 1
+  resources:
+    requests: { cpu: 250m, memory: 256Mi }
+    limits: { memory: 1Gi }
+  # -- The gateway image runs as this uid:gid (`onecli`, alpine system
+  # account). Kubernetes needs the numbers; change only for a rebuilt image.
+  runAsUser: 100
+  runAsGroup: 101
+  # -- Internal destinations agents may reach THROUGH the gateway: CIDRs,
+  # IPs, hostnames or `*.suffix`, comma-separated. Private, loopback and
+  # link-local addresses are refused unless listed.
+  allowPrivateDestinations: ""
+  service:
+    # -- `ClusterIP` keeps the raw CONNECT proxy (:10255) in-cluster, which
+    # is enough for agents running in the cluster. `LoadBalancer` exposes it
+    # for agents on other machines (a VPN is the recommended transport instead).
+    type: ClusterIP
+    annotations: {}
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  extraEnv: []
+
+migrations:
+  # -- Run migrations as a plain Job (default): `helm install`/`upgrade`
+  # create it, the api waits for the schema to be current, and `kubectl
+  # logs` works like any other pod. `useHelmHooks: true` runs it as a
+  # pre-upgrade hook instead (blocks the release until done; some GitOps
+  # tools prefer that).
+  useHelmHooks: false
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 1Gi }
+
+ingress:
+  # -- Create a networking.k8s.io/v1 Ingress for externalUrl with the path
+  # split the services need. Independent of `httpRoute`.
+  enabled: false
+  className: ""
+  annotations: {}
+  tls:
+    # -- TLS secret for the host (cert-manager or your own).
+    secretName: ""
+
+httpRoute:
+  # -- Create a gateway.networking.k8s.io/v1 HTTPRoute for externalUrl with
+  # the same path split, attached to the parent Gateway below. Independent
+  # of `ingress`.
+  enabled: false
+  parentRefs: []
+  annotations: {}
+
+# -- Labels added to every object the chart creates.
+commonLabels: {}
+# -- Annotations added to every object the chart creates.
+commonAnnotations: {}

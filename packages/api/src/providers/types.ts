@@ -4,7 +4,8 @@ import type { ResolvedAppCredentials } from "../apps/resolve-credentials";
 
 export type OrgRole = "owner" | "admin" | "member";
 
-export const ROLE_HIERARCHY: Record<OrgRole, number> = {
+/** The order of standings in an organization, highest first. Shared by every build. */
+export const ROLE_ORDER: Record<OrgRole, number> = {
   owner: 3,
   admin: 2,
   member: 1,
@@ -17,6 +18,27 @@ export const ROLE_HIERARCHY: Record<OrgRole, number> = {
  */
 export type AuthScope = "workspace" | "organization" | "session";
 
+/**
+ * What a managing key may do. `manage`: every call that takes a key, except
+ * listing and answering approvals. `approve`: listing and answering
+ * approvals only. Neither includes the other. A session-only call
+ * (`keys: false`) refuses every key.
+ */
+export const KEY_PERMISSIONS = ["manage", "approve"] as const;
+export type KeyPermission = (typeof KEY_PERMISSIONS)[number];
+
+const KEY_PERMISSION_SET: ReadonlySet<string> = new Set(KEY_PERMISSIONS);
+
+/** Whether a stored value names a permission this build knows. */
+export const isKeyPermission = (p: string): p is KeyPermission =>
+  KEY_PERMISSION_SET.has(p);
+
+/** Whether a key with `held` may make a call that needs `needed`. */
+export const keyAllows = (
+  held: readonly KeyPermission[],
+  needed: KeyPermission,
+): boolean => held.includes(needed);
+
 export interface AuthContext {
   userId: string;
   userEmail: string;
@@ -24,6 +46,19 @@ export interface AuthContext {
   organizationId: string;
   role?: OrgRole;
   scope?: AuthScope;
+  /** The managing key's id, when the caller used one. Safe to log. */
+  keyId?: string;
+  /**
+   * The device the caller used, when a device key acted as its person:
+   * the device's identity id and its key's id. Safe to log. A session such
+   * a call starts is the device's.
+   */
+  device?: { identityId: string; keyId: string };
+  /**
+   * What the key may do, when the caller used a key. Unset for a signed-in
+   * session, which may do everything its person can.
+   */
+  permissions?: readonly KeyPermission[];
 }
 
 export interface SessionUser {
@@ -53,42 +88,10 @@ export interface SessionProvider {
   getSession(request: Request): Promise<SessionUser | null>;
 }
 
-export interface RoleResolver {
-  getUserRole(userId: string, organizationId: string): Promise<OrgRole | null>;
-}
-
-/** The (workspace, org) pair every workspace-access question is asked about. */
+/** A vault and its organization: what every "may this person use it" question names. */
 export interface WorkspaceRef {
   readonly id: string;
   readonly organizationId: string;
-}
-
-/**
- * The SSH certificate authority behind the front door (step 5): mints user
- * certificates and session grants. Both operations are async because the
- * cloud implementation signs inside KMS (the private key is non-extractable);
- * the onprem twin wraps a local PEM. `getPublicKey` returns the raw 32-byte
- * ed25519 key; `sign` returns the raw 64-byte signature over exactly the
- * given bytes.
- */
-export interface SshCaSigner {
-  getPublicKey(): Promise<Buffer>;
-  sign(data: Buffer): Promise<Buffer>;
-}
-
-/**
- * The licensed workspace-access + org-admin resolution behind the shared
- * predicates in `services/workspace-access-check.ts`. RBAC deployments (cloud,
- * licensed self-host) answer through the injected implementation — the
- * admin-or-binding rule with the suspension invariant; non-RBAC deployments
- * never consult this (the shared predicates short-circuit to allowed).
- */
-export interface WorkspaceAccessChecker {
-  canAccessWorkspaceAsUser(
-    userId: string,
-    workspace: WorkspaceRef,
-  ): Promise<boolean>;
-  userIsOrgAdmin(userId: string, organizationId: string): Promise<boolean>;
 }
 
 /** An explicit session rejection: the message shown to the user + a stable code. */
@@ -99,9 +102,9 @@ export interface SessionDenial {
 
 /**
  * Edition policy applied to every AUTHENTICATED session at resolution time
- * (e.g. enterprise "require SSO"). Runs after the user upsert/JIT membership;
- * returning a denial rejects the session with 401 + the denial body. Never
- * registered in OSS — sessions are always allowed there.
+ * (installed by the build, if any). Runs after the user upsert/JIT membership;
+ * returning a denial rejects the session with 401 + the denial body. The
+ * public build registers none: sessions are always allowed there.
  */
 export type SessionEnforcer = (
   session: SessionUser,
@@ -115,6 +118,59 @@ export type SessionEnforcer = (
  * never throttled here.
  */
 export type SessionThrottle = import("hono").MiddlewareHandler;
+
+/**
+ * Edition throttle in front of the `/v2/signups` calls that need no sign-in
+ * (start a sign-up, look one up by its link). A refusal (429) comes before
+ * the handler opens a transaction. The hosted build injects the per-address
+ * Redis limiter. With no hook there is none.
+ */
+export type SignupThrottle = import("hono").MiddlewareHandler;
+
+/**
+ * Edition limit on failed tries of an identity's key (`oc_auth_` or
+ * `oc_device_`), per client address.
+ * Only failures stay counted: a good key's try is held only while its
+ * lookup runs. Every try in flight counts against the limit too, so more
+ * than the limit's tries at once from one address (a build farm behind one
+ * NAT starting together) are refused, good keys included, with
+ * `Retry-After: 1`. No identity is ever locked: a stranger sending bad keys
+ * for it stops nobody but their own address.
+ * The hosted build injects the Redis counter. With no hook there is none.
+ */
+export interface AuthKeyFailureLimit {
+  /**
+   * Takes a try for this address before its key is looked up, in one step,
+   * so tries sent at the same instant cannot all pass a count read before
+   * any of them added to it. Refused when the address failed as often as
+   * the limit (wait for the rest of the window), or when its failures and
+   * the tries it has in flight reach the limit (wait a second).
+   */
+  reserve: (address: string) => Promise<AuthKeyTryReservation>;
+}
+
+/** Why a try of an identity's key was refused before its lookup. */
+export type AuthKeyRefusal = "failures" | "busy";
+
+/** The answer of {@link AuthKeyFailureLimit.reserve}. */
+export type AuthKeyTryReservation =
+  | {
+      is: "refused";
+      retryAfterSeconds: number;
+      /**
+       * `failures`: the address failed as often as the limit. `busy`: only
+       * its tries in flight are in the way, so a good key waits a second.
+       */
+      why: AuthKeyRefusal;
+    }
+  | {
+      is: "reserved";
+      /**
+       * Ends the try: `failed` counts it as a failure, anything else
+       * (a good key, or a lookup that threw) gives it back.
+       */
+      settle: (outcome: { failed: boolean }) => Promise<void>;
+    };
 
 export interface OAuthOrgHandlers {
   tryHandleOrgAuthorize: (
@@ -165,14 +221,13 @@ export interface OrgAppConfigProvider {
 }
 
 /**
- * App-availability reads backing the connect-picker filter (policy-engine
- * step 7). EE-only: the org allowlist (toggle + per-principal grants) lives in
- * the EE org surface, so OSS never registers a provider and every app is
- * available (the picker is unfiltered, unchanged). The TS mirror of the
+ * App-availability reads backing the connect-picker filter. Only a build
+ * with an org app allowlist (toggle + per-principal grants) installs one;
+ * without it every app is available (the picker is unfiltered). The TS mirror of the
  * gateway's availability read — the same enforcement the gateway
  * applies at runtime, surfaced to the UI.
  */
-export interface AppAvailabilityProvider {
+export interface AppFilter {
   /**
    * The app-provider ids available to a workspace, or `null` when availability is
    * unrestricted (the org is in "open" mode) — the caller then treats every app

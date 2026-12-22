@@ -16,20 +16,20 @@ import {
   loadRulesForSimulation,
   type SimRuleRow,
 } from "../policy-simulate/load-rules";
-import type { SessionPolicyInput } from "../../validations/policy";
-import { intersectPolicies } from "../../lib/resource-axis";
+import type { AccessLimitInput } from "../../validations/policy";
+import { getAccessLimits } from "../../providers/hooks/access-limits";
 import {
-  orgResourceBoundary,
-  workspaceResourceSelection,
-} from "./org-resource-boundary";
-import {
+  principalsForVault,
+  vaultProfileOf,
   resolvePrincipalSet,
+  vaultOnly,
   type PrincipalSet,
 } from "../policy-simulate/principal-set";
 import { loadConnectionProviders } from "../policy-simulate/connection-providers";
+import { EMPTY_VAULT_POOL, loadVaultPool } from "../policy-simulate/vault-pool";
 import { loadSecretHosts } from "../policy-simulate/secret-hosts";
 import { toSimRule, type SimRule } from "../policy-simulate/sim-rule";
-import { buildInjectionProbe } from "./injection";
+import { buildInjectionProbe, grantedSecretIdsOn } from "./injection";
 
 // The per-tool "effective permissions" reflection behind the App
 // Permissions panel (step 9.7b): what the ENFORCED (published) v2 rules decide
@@ -51,7 +51,9 @@ import { buildInjectionProbe } from "./injection";
 //   the tool's own kind (a minimal pure query / a minimal mutation), so the
 //   fail-closed classifier resolves the same way it will live and the panel's
 //   verdict matches the gateway. (Without a body, every GraphQL-tagged query
-//   tool would fail-close to "mutation" and misreport as blocked.)
+//   tool would fail-close to "mutation" and misreport as blocked.) An
+//   `lfsOps`-tagged tool gets a minimal Git LFS batch of its own operation,
+//   for the same reason.
 // - `hasInjections` is DERIVED per tool host from the agent's credential pools
 //   (the injection-probe approximation, hoisted once per request); the response
 //   discloses whether a credential is attached so a "Not managed" wall on an
@@ -120,37 +122,40 @@ export interface EffectiveToolGroupResult {
 export interface EffectiveAppPermissionsResult {
   provider: string;
   basis: {
-    /** null = the agent-less baseline (only any-identity rules match). */
-    agentId: string | null;
+    /** true: as an agent session on the vault is matched. false: the
+     * baseline (only any-identity rules match). */
+    asSession: boolean;
     /** Whether any of the provider's hosts has a credential attached for this
      * basis (derived — the injection-probe approximation). */
     credentialAttached: boolean;
     scope: "organization" | "workspace";
   };
   /** Identity-scoped rules relevant to this provider that the BASELINE view
-   * cannot show (they only match specific agents/groups) — scoped to the
+   * cannot show (they only match specific people, groups or vaults), scoped to the
    * viewer's visibility like `bodyConditionsSkipped`. */
   variesByIdentity: number;
   /** The ORG's resource boundary ("Resources") for this (agent, connection) —
    * how far the organization allows the credential to reach, which a workspace
    * selection narrows within but can never exceed. Only computed for an
-   * explicit `agentId` + `connectionId`; null = the org does not restrict (or
+   * explicit `asSession` + `connectionId`; null = the org does not restrict (or
    * no explicit basis). Discloses values only — see the redaction contract. */
-  orgResources: SessionPolicyInput | null;
+  orgResources: AccessLimitInput | null;
   /** What the credential actually reaches: the org boundary composed with the
    * workspace's selection. An empty list means the two do not overlap and the
    * credential reaches nothing (the gateway refuses every request). */
-  effectiveResources: SessionPolicyInput | null;
+  effectiveResources: AccessLimitInput | null;
   groups: EffectiveToolGroupResult[];
 }
 
 export interface EffectiveAppPermissionsInput {
   provider: string;
-  agentId?: string;
+  /** Reflect as an agent session on the vault is matched, with the vault's
+   * profile. Workspace scope only. */
+  asSession?: boolean;
   /** Reflect for ONE specific connection: synthesized requests carry it as the
    * winning injected connection, so per-account rules bind exactly as the
    * gateway would. Absent = the provider-level view (per-account differences
-   * fold to `mixed`). Workspace scope only, like `agentId`. */
+   * fold to `mixed`). Workspace scope only, like `asSession`. */
   connectionId?: string;
 }
 
@@ -190,15 +195,17 @@ export const synthesizeHost = (pattern: string): string =>
   pattern.replaceAll("*", TOKEN);
 
 /** Synthesize the representative request body for a tool: GraphQL-tagged
- * tools get a minimal document of their own kind (so the fail-closed
- * classifier resolves exactly as it will live - see the honesty note above);
- * everything else stays body-less. The documents are the smallest valid
+ * tools get a minimal document of their own kind and LFS-tagged tools a
+ * minimal batch of their own operation (so the fail-closed classifiers
+ * resolve exactly as they will live - see the honesty note above);
+ * everything else stays body-less. The bodies are the smallest valid
  * members of each class under both ports' classifiers. */
 export const synthesizeBody = (tool: AppTool): string | undefined => {
   if (tool.graphqlOps === "query")
     return JSON.stringify({ query: `query { ${TOKEN} }` });
   if (tool.graphqlOps === "mutation")
     return JSON.stringify({ query: `mutation { ${TOKEN} }` });
+  if (tool.lfsOps) return JSON.stringify({ operation: tool.lfsOps });
   return undefined;
 };
 
@@ -208,14 +215,14 @@ export const synthesizeBody = (tool: AppTool): string | undefined => {
  * `buildInjectionProbe`). The queries run ONCE per request. Org scope probes
  * the org-level pool only. */
 const loadInjectionPool = async (
-  agent: { id: string } | null,
+  asSession: boolean,
   ctx: EffectiveAppPermissionsCtx,
 ): Promise<{ secretHostPatterns: string[]; providers: string[] }> => {
   // An agent has no baseline pool: everything it can be handed comes from its
   // rules, which `buildInjectionProbe` folds in from the injection rule set.
   // (Reading the frozen per-agent grant tables here would both miss every
   // rule-made grant and keep counting revoked ones.)
-  if (agent !== null) {
+  if (asSession) {
     return { secretHostPatterns: [], providers: [] };
   }
   const poolWhere =
@@ -228,9 +235,12 @@ const loadInjectionPool = async (
         }
       : { organizationId: ctx.organizationId, scope: "organization" };
   const [secrets, connections] = await Promise.all([
-    db.secret.findMany({ where: poolWhere, select: { hostPattern: true } }),
+    db.secret.findMany({
+      where: { ...poolWhere, deletedAt: null },
+      select: { hostPattern: true },
+    }),
     db.appConnection.findMany({
-      where: { ...poolWhere, status: "connected" },
+      where: { ...poolWhere, status: "connected", deletedAt: null },
       select: { provider: true },
     }),
   ]);
@@ -477,23 +487,6 @@ const foldGroupRuns = (
   });
 };
 
-/** Effective ACCESS to a resource, folded from its per-tool verdicts — the one
- * definition shared by BOTH per-agent surfaces (the credential list and the
- * connection→agents dialog) so they can never disagree. All tools blocked →
- * blocked; all reachable (allow/unmanaged) → usable; anything else (a block, an
- * approval, or a "varies") → limited; no tools → unknown (a catalog-less app). */
-export type ToolRollupStatus = "usable" | "limited" | "blocked" | "unknown";
-
-export const rollupToolStatus = (
-  verdicts: EffectiveToolVerdict[],
-): ToolRollupStatus => {
-  if (verdicts.length === 0) return "unknown";
-  if (verdicts.every((v) => v === "block")) return "blocked";
-  if (verdicts.every((v) => v === "allow" || v === "unmanaged"))
-    return "usable";
-  return "limited";
-};
-
 /** The pure per-request core, shared with the connection reflection (endpoint
  * B computes it once per agent): per catalog tool → per variant → synthesize →
  * evaluate → aggregate, plus the credential-attached signal. */
@@ -501,19 +494,26 @@ export const computeEffectiveGroups = (input: {
   def: AppPermissionDefinition;
   simRules: SimRule[];
   engineRules: NewRule[];
-  /** "" = the agent-less baseline (never matches an explicit agent identity). */
-  agentId: string;
   principals: PrincipalSet;
   probe: (host: string) => boolean;
   viewerSeesOrgRules: boolean;
+  /** The agent's secrets that inject on a host, carried by the synthesized
+   * requests so service permissions on them decide as at the gateway. Absent =
+   * none. */
+  secretIdsOn?: (host: string) => string[];
   /** The winning injected connection the synthesized requests carry — absent =
    * no winner, so resolved connection targets never match (the gateway law). */
   winningConnectionId?: string;
-}): { groups: EffectiveToolGroupResult[]; credentialAttached: boolean } => {
+}): {
+  groups: EffectiveToolGroupResult[];
+  credentialAttached: boolean;
+} => {
   const baseRequest = {
-    agentId: input.agentId,
     userIds: input.principals.userIds,
     groupIds: input.principals.groupIds,
+    ...(input.principals.profileId !== undefined
+      ? { profileId: input.principals.profileId }
+      : {}),
   };
   let credentialAttached = false;
   const groups: EffectiveToolGroupResult[] = input.def.groups.map((group) => {
@@ -538,6 +538,7 @@ export const computeEffectiveGroups = (input: {
             hasInjections: input.probe(host),
             isLlmHost: isLlmHost(host),
             winningConnectionId: input.winningConnectionId,
+            injectedSecretIds: input.secretIdsOn?.(host) ?? [],
           },
           input.viewerSeesOrgRules,
         ),
@@ -565,27 +566,16 @@ export const effectiveAppPermissions = async (
     );
   }
   if (ctx.scope === "workspace" && !ctx.workspaceId) {
-    throw new ServiceError(
-      "BAD_REQUEST",
-      "Workspace scope requires a workspace.",
-    );
+    throw new ServiceError("BAD_REQUEST", "Vault scope requires a vault.");
   }
 
-  // The agent must belong to the caller's workspace — a foreign id is simply not
-  // found (existence is never revealed across the fence). Baseline when omitted.
-  let agent: { id: string } | null = null;
-  if (input.agentId !== undefined) {
-    if (ctx.scope !== "workspace") {
-      throw new ServiceError(
-        "BAD_REQUEST",
-        "Agent-scoped reflection is workspace-level.",
-      );
-    }
-    agent = await db.agent.findFirst({
-      where: { id: input.agentId, workspaceId: ctx.workspaceId },
-      select: { id: true },
-    });
-    if (!agent) throw new ServiceError("NOT_FOUND", "Agent not found.");
+  // Baseline when not asked for.
+  const asSession = input.asSession === true;
+  if (asSession && ctx.scope !== "workspace") {
+    throw new ServiceError(
+      "BAD_REQUEST",
+      "asSession reads one vault. Name the vault.",
+    );
   }
 
   // Same fence for an explicit connection: it must be THIS provider's and
@@ -596,11 +586,12 @@ export const effectiveAppPermissions = async (
     if (ctx.scope !== "workspace") {
       throw new ServiceError(
         "BAD_REQUEST",
-        "Connection-scoped reflection is workspace-level.",
+        "Connection-scoped reflection is vault-level.",
       );
     }
     connection = await db.appConnection.findFirst({
       where: {
+        deletedAt: null,
         id: input.connectionId,
         provider: input.provider,
         OR: [
@@ -633,6 +624,7 @@ export const effectiveAppPermissions = async (
     secretHosts,
     connectionProviders,
     pool,
+    vaultPool,
   ] = await Promise.all([
     loadRulesForSimulation(orgBase, "published"),
     workspaceBase
@@ -643,16 +635,23 @@ export const effectiveAppPermissions = async (
     workspaceBase
       ? loadInjectionRules(workspaceBase, "published")
       : Promise.resolve([]),
-    // The `agent &&` clause is load-bearing even though the set no longer
-    // depends on the agent: the agent-less BASELINE view must not inherit the
-    // workspace's users/groups, or identity-scoped verdicts would leak into it
-    // while `variesByIdentity` reports 0.
-    agent && ctx.workspaceId
-      ? resolvePrincipalSet(ctx.workspaceId, ctx.organizationId)
+    // The `asSession &&` clause is load-bearing: the BASELINE view must
+    // not inherit the workspace's users/groups, or identity-scoped verdicts
+    // would leak into it while `variesByIdentity` reports 0.
+    // The vault's profile rides with a session, as the gateway matches it.
+    // The baseline has none.
+    asSession && ctx.workspaceId
+      ? Promise.all([
+          resolvePrincipalSet(ctx.workspaceId, ctx.organizationId),
+          vaultProfileOf(ctx.workspaceId, ctx.organizationId),
+        ]).then(([set, profileId]) => principalsForVault(set, profileId))
       : Promise.resolve({ userIds: [], groupIds: [] }),
     loadSecretHosts(ctx.organizationId, ctx.workspaceId ?? ""),
     loadConnectionProviders(ctx.organizationId, ctx.workspaceId ?? ""),
-    loadInjectionPool(agent, ctx),
+    loadInjectionPool(asSession, ctx),
+    ctx.workspaceId
+      ? loadVaultPool(ctx.organizationId, ctx.workspaceId)
+      : Promise.resolve(EMPTY_VAULT_POOL),
   ]);
 
   const allRows = [...orgRows, ...workspaceRows];
@@ -667,13 +666,15 @@ export const effectiveAppPermissions = async (
   // decision set — otherwise a selective agent's credentials are invisible here
   // and its tools read "unmanaged" when the gateway would call them managed.
   const probe = buildInjectionProbe({
-    agent,
+    asSession,
     poolSecretHostPatterns: pool.secretHostPatterns,
     poolProviders: pool.providers,
     rules: injectRows,
     principals,
     secretHosts,
     connectionProviders,
+    // Never outside the vault, as the gateway.
+    vault: vaultOnly(principals) ? vaultPool : undefined,
   });
 
   const runCompute = (winningConnectionId?: string) =>
@@ -681,13 +682,18 @@ export const effectiveAppPermissions = async (
       def,
       simRules,
       engineRules,
-      // The baseline's empty-string agent id can never match an explicit agent
-      // identity (ids are never empty) — only any-identity rules apply, exactly
-      // "an agent with no specific grants".
-      agentId: agent?.id ?? "",
       principals,
       probe,
       viewerSeesOrgRules: ctx.viewerSeesOrgRules,
+      ...(asSession
+        ? {
+            secretIdsOn: grantedSecretIdsOn(
+              injectRows,
+              principals,
+              secretHosts,
+            ),
+          }
+        : {}),
       winningConnectionId,
     });
 
@@ -758,17 +764,16 @@ export const effectiveAppPermissions = async (
   return {
     provider: input.provider,
     basis: {
-      agentId: agent?.id ?? null,
+      asSession,
       credentialAttached,
       scope: ctx.scope,
     },
     variesByIdentity,
-    ...resourceScopes(
-      agent && connection
+    ...accessLimits(
+      asSession && connection
         ? {
             orgInjectRows,
             workspaceInjectRows,
-            agentId: agent.id,
             principals,
             connectionId: connection.id,
           }
@@ -780,33 +785,23 @@ export const effectiveAppPermissions = async (
 
 /** The org boundary and the effective (composed) scope for the basis, or nulls
  * when the reflection has no explicit (agent, connection) to reason about. */
-const resourceScopes = (
+const accessLimits = (
   basis: {
     orgInjectRows: SimRuleRow[];
     workspaceInjectRows: SimRuleRow[];
-    agentId: string;
     principals: PrincipalSet;
     connectionId: string;
   } | null,
 ): {
-  orgResources: SessionPolicyInput | null;
-  effectiveResources: SessionPolicyInput | null;
+  orgResources: AccessLimitInput | null;
+  effectiveResources: AccessLimitInput | null;
 } => {
   if (!basis) return { orgResources: null, effectiveResources: null };
-  const orgResources = orgResourceBoundary(
-    basis.orgInjectRows,
-    basis.agentId,
-    basis.principals,
-    basis.connectionId,
-  );
-  const workspaceResources = workspaceResourceSelection(
-    basis.workspaceInjectRows,
-    basis.agentId,
-    basis.principals,
-    basis.connectionId,
-  );
-  return {
-    orgResources,
-    effectiveResources: intersectPolicies(orgResources, workspaceResources),
-  };
+  const { org, effective } = getAccessLimits().reflect({
+    orgRows: basis.orgInjectRows,
+    workspaceRows: basis.workspaceInjectRows,
+    principals: basis.principals,
+    connectionId: basis.connectionId,
+  });
+  return { orgResources: org, effectiveResources: effective };
 };

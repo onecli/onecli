@@ -2,14 +2,13 @@ import { execFileSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 
 /**
- * The workspace URL scheme is `/w/<workspaceId>`; the old `/p/<projectId>`
- * prefix is retired and no route serves it. Nothing else can enforce that:
+ * The old `/p/<projectId>` prefix is retired and no route serves it. Nothing else can enforce that:
  * every internal link is a template literal, so a stale prefix typechecks,
  * lints, renders, and only fails when a user clicks it.
  *
  * The project→workspace rename shipped exactly that bug — a mis-filtered
  * codemod left eight dead links inside the renamed route tree (the workspace
- * index redirect, the agent Chat button, post-create navigation, four
+ * index redirect, an agent link, post-create navigation, four
  * deep-link redirects), invisible to `tsc` and to every component test. So the
  * source itself is the assertion. Grep, not import: the point is to see
  * strings no module graph reaches.

@@ -12,8 +12,10 @@ import type { ApiEnv } from "../types";
  * signature path under test is genuinely exercised rather than stubbed.
  */
 
-vi.hoisted(() => {
-  process.env.NEXT_PUBLIC_EDITION = "onprem";
+await vi.hoisted(async () => {
+  const { installTestCapabilities } =
+    await import("../testing/build-capabilities");
+  installTestCapabilities(false);
   process.env.SECRET_ENCRYPTION_KEY = "test-oauth-state-secret";
   process.env.OAUTH_STATE_SECRET = "test-oauth-state-secret";
 });
@@ -48,14 +50,14 @@ import { signOAuthState, generateNonce } from "../lib/oauth-state";
 const SIGNED_ORIGIN = "https://signed.example.com";
 const FORGED_HOST = "forged.example.com";
 
-// No workspaceId, so the handler stops at "Missing workspace in state" — the first
+// No workspaceId, so the handler stops at "Missing vault in state": the first
 // redirect *after* the origin is re-resolved from the verified state, which is
 // exactly the branch under test. Keeps the test off the database entirely.
 const stateWithout = (extra: Record<string, unknown> = {}) =>
   signOAuthState({ provider: "signedapp", nonce: generateNonce(), ...extra });
 
-const MISSING_WORKSPACE =
-  "/app-connect/signedapp?status=error&message=Missing%20workspace%20in%20state";
+const MISSING_VAULT =
+  "/app-connect/signedapp?status=error&message=Missing%20vault%20in%20state";
 
 describe("oauth callback origin comes from the signed state", () => {
   let app: Hono<ApiEnv>;
@@ -90,7 +92,7 @@ describe("oauth callback origin comes from the signed state", () => {
 
     expect(res.status).toBe(302);
     expect(res.headers.get("location")).toBe(
-      `${SIGNED_ORIGIN}${MISSING_WORKSPACE}`,
+      `${SIGNED_ORIGIN}${MISSING_VAULT}`,
     );
     expect(res.headers.get("location")).not.toContain(FORGED_HOST);
   });
@@ -104,7 +106,7 @@ describe("oauth callback origin comes from the signed state", () => {
 
     expect(res.status).toBe(302);
     expect(res.headers.get("location")).toBe(
-      `https://configured.example.com${MISSING_WORKSPACE}`,
+      `https://configured.example.com${MISSING_VAULT}`,
     );
   });
 
@@ -119,7 +121,7 @@ describe("oauth callback origin comes from the signed state", () => {
 
     expect(res.status).toBe(302);
     expect(res.headers.get("location")).toBe(
-      `https://proxy.example.com${MISSING_WORKSPACE}`,
+      `https://proxy.example.com${MISSING_VAULT}`,
     );
   });
 
@@ -135,7 +137,7 @@ describe("oauth callback origin comes from the signed state", () => {
 
     expect(res.status).toBe(302);
     expect(res.headers.get("location")).toBe(
-      `https://proxy.example.com${MISSING_WORKSPACE}`,
+      `https://proxy.example.com${MISSING_VAULT}`,
     );
   });
 

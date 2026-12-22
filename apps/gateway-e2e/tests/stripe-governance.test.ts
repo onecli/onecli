@@ -25,7 +25,7 @@ const STRIPE_FILES = "files.stripe.com";
 describe("stripe governance", () => {
   scenario("a whole-app rule governs the API host", async (cx) => {
     await cx.seed({
-      grantAll: true,
+      permitAll: true,
       appConnections: [{ provider: "stripe" }],
       rules: [
         {
@@ -39,7 +39,7 @@ describe("stripe governance", () => {
 
     const res = await throughProxy(gw.origin, {
       url: `http://${STRIPE_API}/v1/charges`,
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     expect(res.status).toBe(403);
@@ -56,7 +56,7 @@ describe("stripe governance", () => {
       // own, so this passes only while the app rule covers the provider's FULL
       // injection surface. A regression here is a silently ungoverned host.
       await cx.seed({
-        grantAll: true,
+        permitAll: true,
         appConnections: [{ provider: "stripe" }],
         rules: [
           {
@@ -70,7 +70,7 @@ describe("stripe governance", () => {
 
       const res = await throughProxy(gw.origin, {
         url: `http://${STRIPE_FILES}/v1/files`,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
 
       expect(res.status).toBe(403);
@@ -92,7 +92,7 @@ describe("stripe governance", () => {
       // rule_names is the proof the app rule's reach stops at the two API
       // hosts — asserted without leaving the machine.
       await cx.seed({
-        grantAll: true,
+        permitAll: true,
         appConnections: [{ provider: "stripe" }],
         rules: [
           {
@@ -111,7 +111,7 @@ describe("stripe governance", () => {
 
       const res = await throughProxy(gw.origin, {
         url: "http://dashboard.stripe.com/v1/charges",
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
 
       expect(res.status).toBe(403);

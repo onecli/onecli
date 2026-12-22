@@ -1,9 +1,9 @@
 import { Hono } from "hono";
-import { db } from "@onecli/db";
 import { getSelfUrl } from "../providers";
 import { appOrigin } from "../lib/public-origins";
 import { markOnboardingCompleteByApiKey } from "../services/onboarding-service";
-import { deviceAuthBlock } from "./shell-fragments";
+import { findOldKeyOwner } from "../services/old-key-owner";
+import { cliSignInBlock, deviceAuthBlock } from "./shell-fragments";
 
 const API_KEY_PATTERN = /^oc_[a-f0-9]{64}$/;
 const URL_PATTERN = /^https?:\/\/[a-zA-Z0-9._-]+(:\d+)?(\/[a-zA-Z0-9._/-]*)?$/;
@@ -25,11 +25,9 @@ export const migrateNanoclawRoutes = () => {
 
     let workspaceId: string | null = null;
     if (key) {
-      const record = await db.apiKey.findUnique({
-        where: { key },
-        select: { workspaceId: true },
-      });
-      workspaceId = record?.workspaceId ?? null;
+      // Hashed, or still in the plain table.
+      const owner = await findOldKeyOwner(key);
+      workspaceId = owner?.workspaceId ?? null;
 
       // Running the script = leaving onboarding. Mark it the instant the curl is
       // fetched (not when the agent later connects), so migrating exits
@@ -99,7 +97,8 @@ const buildScript = (
  *
  * Tolerant of every v1 schema by design: `findMany()` with no select (columns
  * like `valueSource` appeared mid-v1), filtering in JS. Skips instead of
- * failing on rows it cannot carry (1Password-sourced, platform-owned, empty).
+ * failing on rows it cannot carry (read from a secret manager,
+ * platform-owned, empty).
  * Idempotent: names already present in the destination workspace are skipped,
  * so re-running the script never duplicates. Exit 1 on any real failure so the
  * shell wrapper can abort the migration BEFORE any config is touched.
@@ -184,8 +183,12 @@ const main = async () => {
   const skipped = [];
   for (const r of rows) {
     if (r.isPlatform) continue; // platform-owned, never the user's to migrate
-    if (r.valueSource === "onepassword" || !r.encryptedValue) {
-      skipped.push(r.name + " (1Password-sourced; re-add after migrating)");
+    // A row older than the valueSource column holds a pasted value.
+    const fromSource = (r.valueSource ?? "inline") !== "inline";
+    if (fromSource || !r.encryptedValue) {
+      skipped.push(
+        r.name + " (read from a secret manager; re-add after migrating)",
+      );
       continue;
     }
     if (have.has(r.name)) {
@@ -263,7 +266,7 @@ const secretMigrationStep = (): string[] => [
   '  echo "  Found local OneCLI container: $V1_CONTAINER"',
   '  echo "  Migrating secrets to cloud..."',
   "",
-  "  # From inside the v1 container, localhost is the container itself — use",
+  "  # From inside the v1 container, localhost is the container itself: use",
   "  # Docker's host alias for a cloud URL that points at this machine.",
   '  MIGRATE_URL="$ONECLI_URL"',
   '  case "$MIGRATE_URL" in',
@@ -279,13 +282,13 @@ const secretMigrationStep = (): string[] => [
   '    echo "  Secret migration complete"',
   "  else",
   '    echo ""',
-  '    echo "  Secret migration failed — nothing has been changed."',
+  '    echo "  Secret migration failed. Nothing has been changed."',
   '    echo "  Your local OneCLI and NanoClaw are untouched and still working."',
   '    echo "  Fix the issue above and re-run this script."',
   "    exit 1",
   "  fi",
   "else",
-  '  echo "  No local OneCLI container found — skipping secret migration."',
+  '  echo "  No local OneCLI container found. Skipping secret migration."',
   "fi",
   "",
 ];
@@ -318,14 +321,22 @@ const migrationSteps = (): string[] => [
   'echo "  Updated ~/.onecli/config.json"',
   "",
   "# ── Store API key ──",
+  "# A sign-in that fails must not end the script here: the NanoClaw files",
+  "# below still have to be updated. It is said, and the script goes on.",
   "if command -v onecli >/dev/null 2>&1; then",
-  '  echo "$ONECLI_API_KEY" | onecli auth login >/dev/null 2>&1',
+  ...cliSignInBlock().map((line) => `  ${line}`),
+  '  if [ "$ONECLI_SIGNED_IN" = "1" ]; then',
+  '    echo "  API key stored"',
+  "  else",
+  '    echo "  Warning: the OneCLI CLI could not sign in with this key."',
+  '    echo "  After this script, sign in yourself: onecli login"',
+  "  fi",
   "else",
   '  mkdir -p "$CONFIG_DIR/credentials"',
   '  printf \'%s\' "$ONECLI_API_KEY" > "$CONFIG_DIR/credentials/api-key"',
   '  chmod 600 "$CONFIG_DIR/credentials/api-key"',
+  '  echo "  API key stored"',
   "fi",
-  'echo "  API key stored"',
   "",
   "# ── Find all NanoClaw instances ──",
   'NANOCLAW_DIRS=""',
@@ -451,12 +462,13 @@ const migrationSteps = (): string[] => [
   "# ── Verify ──",
   'echo ""',
   "if command -v onecli >/dev/null 2>&1; then",
-  "  STATUS=$(onecli auth status 2>&1)",
-  `  EMAIL=$(echo "$STATUS" | grep -o '"email":"[^"]*"' | head -1 | cut -d'"' -f4)`,
+  "  # `|| true`: under set -e a failing whoami must not end the script.",
+  "  STATUS=$(onecli whoami --fields email 2>/dev/null || true)",
+  `  EMAIL=$(echo "$STATUS" | grep -o '"email": *"[^"]*"' | head -1 | cut -d'"' -f4)`,
   '  if [ -n "$EMAIL" ]; then',
   '    echo "  Connected as: $EMAIL"',
   "  else",
-  '    echo "  Run \\"onecli auth status\\" to verify."',
+  '    echo "  The OneCLI CLI is not signed in. Run \\"onecli login\\", then \\"onecli whoami\\" to verify."',
   "  fi",
   "fi",
   "",
@@ -469,7 +481,7 @@ const migrationSteps = (): string[] => [
   "",
   'DASH_PREFIX=""',
   'if [ -n "$ONECLI_WORKSPACE_ID" ]; then',
-  '  DASH_PREFIX="/w/$ONECLI_WORKSPACE_ID"',
+  '  DASH_PREFIX="/v/$ONECLI_WORKSPACE_ID"',
   "fi",
   "",
   'echo ""',
@@ -477,14 +489,11 @@ const migrationSteps = (): string[] => [
   'echo "  ║    Migrated to OneCLI Cloud!         ║"',
   'echo "  ╚══════════════════════════════════════╝"',
   'echo ""',
-  'echo "  Dashboard: $DASHBOARD_URL$DASH_PREFIX"',
+  'echo "  Your vault: $DASHBOARD_URL$DASH_PREFIX"',
   'echo ""',
-  'echo "  Migrated LLM keys attach to your agents automatically."',
-  'echo "  Grant other migrated secrets to agents here:"',
-  'echo "  $DASHBOARD_URL$DASH_PREFIX/agents"',
-  'echo ""',
-  'echo "  Reconnect your app integrations:"',
-  'echo "  $DASHBOARD_URL$DASH_PREFIX/connections"',
+  'echo "  Your migrated keys are services in your vault now."',
+  'echo "  An agent session uses a key when it is started with it."',
+  'echo "  Connect your apps again on the same page, with Add service."',
   'echo ""',
   "",
   "# ── Notify OneCLI Cloud ──",

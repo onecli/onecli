@@ -40,9 +40,8 @@ pub(super) struct PolicyRequest {
     pub host: String,
     pub path: String,
     pub method: String,
-    pub agent_id: String,
-    /// The requesting agent's resolved principal set (step 6): the human users +
-    /// directory groups its workspace inherits via WorkspaceAccess. Resolved once at
+    /// The requesting agent's resolved principal set: the human users +
+    /// groups its workspace is granted, directly or through a group. Resolved once at
     /// connect (never per request); a `User`/`Group` rule identity matches iff it
     /// is in the matching set. Empty for pure-agent traffic (and always in OSS)
     /// → only `Agent`/"any" rules can match.
@@ -56,6 +55,14 @@ pub(super) struct PolicyRequest {
     /// connection serves it (uncredentialed, secret-served, vault, or the
     /// non-serving wipe). `Target::Connection` matches only against this id.
     pub winning_connection_id: Option<String>,
+    /// The profile of the session's vault. `None` only where no session
+    /// resolved. `Identity::Profile` matches only this id.
+    pub profile_id: Option<String>,
+    /// The secrets this request carries: the ids of the injection rules that
+    /// apply on its path, after secret disambiguation
+    /// (`inject::secret_ids_on_path`, the same set the forward path applies). A
+    /// service permission rule's secret target matches only these.
+    pub injected_secret_ids: Vec<String>,
 }
 
 impl PolicyRequest {
@@ -136,18 +143,91 @@ impl Decision {
 
 // ── Internal new-model shapes for the evaluator ──────────────────────────────
 
-/// A rule identity. `Agent` matches the requesting agent by id; the directory
-/// kinds (step 6) match against the connection's resolved principal set —
-/// `User`/`Group` ∈ the request's `user_ids`/`group_ids`. Empty `identities`
+/// A rule identity. The directory kinds match against the connection's
+/// resolved principal set: `User`/`Group` ∈ the request's
+/// `user_ids`/`group_ids`. Empty `identities`
 /// on a rule = "any". `Unresolved` is the fail-safe for a row with no
 /// principal (the DB `one_principal` CHECK makes this unreachable) — it never
 /// matches, so a malformed rule can't silently widen to "any".
 #[derive(Debug, Clone)]
 pub(super) enum Identity {
-    Agent(String),
     User(String),
     Group(String),
+    /// A vault's access profile: matches the agent sessions on it, which
+    /// is `request.profile_id`.
+    Profile(String),
     Unresolved,
+}
+
+/// A whole-app connection target's method narrowing, from the target row's
+/// `method` column: empty = `Any`; `GET,HEAD` = `Only` those; `!GET,HEAD` =
+/// `Except` those (every other method). Methods compare case-insensitively.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum MethodFilter {
+    Any,
+    Only(Vec<String>),
+    Except(Vec<String>),
+}
+
+impl MethodFilter {
+    pub(super) fn parse(raw: Option<&str>) -> Self {
+        let raw = raw.unwrap_or_default().trim();
+        let (except, list) = match raw.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, raw),
+        };
+        let methods: Vec<String> = list
+            .split(',')
+            .map(|m| m.trim().to_ascii_uppercase())
+            .filter(|m| !m.is_empty())
+            .collect();
+        match (except, methods.is_empty()) {
+            (_, true) => Self::Any,
+            (false, false) => Self::Only(methods),
+            (true, false) => Self::Except(methods),
+        }
+    }
+
+    pub(super) fn allows(&self, method: &str) -> bool {
+        let listed = |ms: &[String]| ms.iter().any(|m| m.eq_ignore_ascii_case(method));
+        match self {
+            Self::Any => true,
+            Self::Only(ms) => listed(ms),
+            Self::Except(ms) => !listed(ms),
+        }
+    }
+}
+
+#[cfg(test)]
+mod method_filter_tests {
+    use super::MethodFilter;
+
+    #[test]
+    fn parses_only_except_and_any() {
+        assert_eq!(MethodFilter::parse(None), MethodFilter::Any);
+        assert_eq!(MethodFilter::parse(Some(" ")), MethodFilter::Any);
+        assert_eq!(MethodFilter::parse(Some("!")), MethodFilter::Any);
+        assert_eq!(
+            MethodFilter::parse(Some("get, head")),
+            MethodFilter::Only(vec!["GET".into(), "HEAD".into()])
+        );
+        assert_eq!(
+            MethodFilter::parse(Some("!GET,HEAD")),
+            MethodFilter::Except(vec!["GET".into(), "HEAD".into()])
+        );
+    }
+
+    #[test]
+    fn only_and_except_partition_every_method() {
+        let only = MethodFilter::parse(Some("GET,HEAD"));
+        let except = MethodFilter::parse(Some("!GET,HEAD"));
+        for m in [
+            "GET", "get", "HEAD", "POST", "PATCH", "PUT", "DELETE", "OPTIONS",
+        ] {
+            assert_ne!(only.allows(m), except.allows(m), "{m}");
+            assert!(MethodFilter::Any.allows(m));
+        }
+    }
 }
 
 /// A rule target. `Network` matches host/path/method verbatim; `App` names a
@@ -155,7 +235,7 @@ pub(super) enum Identity {
 /// (§7.7) — or, with NO tools, the whole app: host-only against every catalog
 /// tool host of the provider; `Connection` binds one specific connection —
 /// winner-id equality plus the same catalog expansion; `Secret` gates its
-/// resolved host(s) (step 8). The translator (step-4 shadow / corpus) only
+/// resolved host(s). The translator (shadow mode and the corpus) only
 /// emits `Network`; the live v2 assembler emits all four.
 #[derive(Debug, Clone)]
 pub(super) enum Target {
@@ -180,10 +260,19 @@ pub(super) enum Target {
     /// host-only). A request with no winning connection (uncredentialed,
     /// secret-served, or the non-serving wipe) never matches — fail-closed for
     /// allow AND block.
+    ///
+    /// `methods` narrows a WHOLE-APP connection target (empty `tools`) by HTTP
+    /// method: a permission's split catch-all puts it on the STRICTER of "All
+    /// other reads" (`GET,HEAD`) and "All other writes" (`!GET,HEAD`: every
+    /// method but those), so a binary that predates it, matching the row
+    /// whole-app, only ever applies the stricter choice. `Any` = no narrowing
+    /// (every row written before it existed). Ignored on a tool-scoped
+    /// target, whose catalog tools carry their own methods.
     Connection {
         id: String,
         provider: String,
         tools: Vec<String>,
+        methods: MethodFilter,
     },
     /// A `secret` target resolved (at connect) to its credential's host
     /// pattern(s): a specific secret → its one host; a level scope → the union of
@@ -191,7 +280,15 @@ pub(super) enum Target {
     /// allow rule (and inject at connect), block on a block rule — symmetric with an
     /// `App` target. Empty = the secret couldn't be resolved (e.g. deleted) → never
     /// matches (fail-closed).
-    Secret { host_patterns: Vec<String> },
+    ///
+    /// `id` is the one secret a specific target names (`None` for a level
+    /// scope). On a service permission rule (`source = "permission"`) the
+    /// target governs that SERVICE, not its host: it matches only when this
+    /// request injects that secret (`PolicyRequest::injected_secret_ids`).
+    Secret {
+        id: Option<String>,
+        host_patterns: Vec<String>,
+    },
     /// A target the block/allow engine can't resolve: an unknown kind, a
     /// provider-less app row, or a `connection` target whose connection is absent
     /// from the fenced connect-time map (deleted in the cache window, or a
@@ -211,8 +308,16 @@ pub(super) struct NewRule {
     /// Generation-stable identity for the rate counter (see PolicyRuleV2Row).
     pub logical_id: String,
     pub name: String,
+    /// Rule origin (`permission` | `custom` | `default` | ...): a `permission`
+    /// row that holds for approval names, on its pending row, the tool the
+    /// request hit (`MatchedRule::always_allow_tool`).
+    pub source: String,
     pub scope: Scope,
-    pub priority: usize,
+    /// First-match order within a scope, lower first. Signed, the column's own
+    /// type: the loaders order by it as it is stored (`ORDER BY r.priority,
+    /// r.logical_id, r.id`) and so does the API's evaluator, so the sort here
+    /// must too.
+    pub priority: i32,
     pub is_default: bool,
     pub identities: Vec<Identity>,
     pub targets: Vec<Target>,

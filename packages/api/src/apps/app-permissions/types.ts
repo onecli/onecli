@@ -41,6 +41,17 @@ export interface AppTool {
    * never smuggle a mutation). Tools without this field are unaffected.
    */
   graphqlOps?: "query" | "mutation";
+  /**
+   * Git LFS batch discrimination, for the git tools. A Git LFS batch request
+   * (`POST …/info/lfs/objects/batch`) downloads or uploads, and only its body
+   * says which. When set, the tool matches an LFS batch request only if the
+   * body classifies to this kind, with the FAIL-CLOSED law shared by both
+   * ports (TS `classifyLfsBatchBody` / Rust `lfs.rs`): anything that is not
+   * provably a download is an upload. So the clone tool (`download`) never
+   * covers an upload, and the push tool (`upload`) covers every doubtful
+   * batch. On the tool's other paths the field does nothing.
+   */
+  lfsOps?: "download" | "upload";
 }
 
 export interface AppToolGroup {
@@ -54,7 +65,8 @@ export const allGroupTools = <T>(group: { tools: T[]; wildcard?: T }): T[] => [
   ...group.tools,
 ];
 
-const methodsOf = (tool: AppTool): string[] =>
+/** A tool's HTTP methods; empty = any method. */
+export const methodsOf = (tool: AppTool): string[] =>
   tool.methods ?? (tool.method ? [tool.method] : []);
 
 /**
@@ -67,6 +79,31 @@ export const hostPatternsOf = (tool: AppTool): string[] => [
   tool.hostPattern,
   ...(tool.hostAliasPatterns ?? []),
 ];
+
+/**
+ * A positional tool builder bound to one API's hosts. One method is stored as
+ * `method`, several as `methods`; `hostAliasPatterns` and `aliasPatterns` are
+ * set only when given.
+ */
+export const toolFactory =
+  (hostPattern: string, hostAliasPatterns?: string[]) =>
+  (
+    id: string,
+    name: string,
+    description: string,
+    pathPattern: string,
+    methods: string[],
+    aliasPatterns?: string[],
+  ): AppTool => ({
+    id,
+    name,
+    description,
+    hostPattern,
+    ...(hostAliasPatterns ? { hostAliasPatterns } : {}),
+    pathPattern,
+    ...(aliasPatterns ? { aliasPatterns } : {}),
+    ...(methods.length === 1 ? { method: methods[0] } : { methods }),
+  });
 
 // The gateway treats a pattern ending in "*" as a prefix match; tool patterns
 // reuse the wildcard's leading "*" segments verbatim, so comparing the literal
@@ -131,6 +168,32 @@ export const mapRuleActionToPermission = (
 export interface AppPermissionDefinition {
   provider: string;
   groups: AppToolGroup[];
+  /**
+   * Marks a catalog whose credential reaches far beyond the tools it lists
+   * (AWS injects across every `*.amazonaws.com` service). It is a mark and
+   * nothing more: no code refuses or changes a permission because of it.
+   * What a request outside the tools gets is the service's own level in the
+   * vault's permission rows, which starts at Always allow like every app's
+   * (`appDefaultWrite`) and which a person can set to any level. `/v1`
+   * serves the mark in the app summary.
+   */
+  unlisted?: "block";
+  /**
+   * Marks a catalog whose tools are every request the app can make (a
+   * database front door judges each statement as exactly one of them), so
+   * the service's own level never decides a request there. A mark only:
+   * nothing reads it to hide or refuse anything. `/v1` serves it.
+   */
+  exhaustive?: true;
+  /**
+   * Marks a catalog whose provider API was checked against its docs and has
+   * no GET, outside its read tools, that answers with a credential, runs
+   * code or changes state (Twilio's Account resource, Cloudflare's tunnel
+   * token and Salesforce's `executeAnonymous` are why the others are not
+   * marked). `catalog-unlisted-reads.test.ts` holds the evidence per app.
+   * A mark only: no default is read from it. `/v1` serves it.
+   */
+  unlistedReads?: "allow";
 }
 
 // The public projection of the catalog: tool identity only. The endpoint
@@ -156,6 +219,13 @@ export interface AppToolGroupSummary {
 export interface AppPermissionDefinitionSummary {
   provider: string;
   groups: AppToolGroupSummary[];
+  /** `AppPermissionDefinition.unlisted`: a mark, not endpoint mapping, so
+   * it is client-safe. */
+  unlisted?: "block";
+  /** `AppPermissionDefinition.exhaustive`: a mark, client-safe. */
+  exhaustive?: true;
+  /** `AppPermissionDefinition.unlistedReads`: a mark, client-safe. */
+  unlistedReads?: "allow";
 }
 
 const toToolSummary = ({ id, name, description }: AppTool): AppToolSummary => ({
@@ -178,4 +248,7 @@ export const toAppPermissionDefinitionSummary = (
         }
       : {}),
   })),
+  ...(def.unlisted ? { unlisted: def.unlisted } : {}),
+  ...(def.exhaustive ? { exhaustive: def.exhaustive } : {}),
+  ...(def.unlistedReads ? { unlistedReads: def.unlistedReads } : {}),
 });

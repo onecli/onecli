@@ -1,67 +1,68 @@
-import { setCookie } from "hono/cookie";
+import { generateCookie, setCookie } from "hono/cookie";
+import { parse as parseCookies } from "hono/utils/cookie";
 import type { Context } from "hono";
 import { resolveOrgAppCredentials } from "./resolve-org-credentials";
 import { saveAppConfigWithoutDisconnect } from "../services/app-config-service";
 import { getApp } from "./registry";
 import {
+  authorizeScopesFor,
+  redirectPathFor,
+  signedRedirectPath,
+} from "./oauth/groups";
+import { accessLevelFromState, resolveAccessLevel } from "./access-level";
+import {
   extractLabel,
+  findDuplicateConnection,
+} from "../lib/connection-display";
+import { setPartialGrantParams } from "./missing-permissions";
+import {
   createConnection,
   reconnectConnection,
   linkConnectionToAppConfig,
   listConnectionsByProvider,
 } from "../services/connection-service";
-import { NODE_ENV } from "../lib/env";
+import { connectGitHubInstallation } from "../services/github-installation-connect-service";
 import { getApiCallbackOrigin, getAppOrigin } from "../lib/request-origin";
-import { invalidateGatewayCacheForOrg } from "../lib/gateway-invalidate";
+import { flushGatewayCache } from "../lib/gateway-invalidate";
 import { initBlocklistDefaults } from "../services/app-blocklist-service";
 import {
   signOAuthState,
   generateNonce,
   verifyOAuthState,
+  OAUTH_STATE_COOKIE,
+  oauthStateCookieOptions,
 } from "../lib/oauth-state";
 import { logger } from "../lib/logger";
 import { db } from "@onecli/db";
-import { ROLE_HIERARCHY } from "../providers";
+import { roleAtLeast, roleOf } from "../providers/access-check";
 import type { AuthContext } from "../providers";
-import { CAPS } from "../lib/env";
+import type { ConnectResponse } from "./connect-credentials";
 
 /**
  * The org-door authorization shared by BOTH entry points: the canonical
  * /org/apps routes gate via `auth({ role: "admin" })`, but the legacy
  * interceptors ride the plain-auth workspace endpoints (`?_org=`,
  * `X-Organization-Id`), so the same threshold must hold here or the admin
- * gate is one header away from moot. Membership (non-suspended) is the fence
- * on every deployment; the admin threshold applies only where roles are
- * enforced (`CAPS.rbac`) — flat teams pass every active member, matching
- * `requireRole`.
+ * gate is one header away from moot. The access check answers both parts:
+ * no standing (not a member, or suspended) is refused first, then anyone
+ * below admin.
  */
 const requireOrgDoor = async (
   userId: string,
   organizationId: string,
 ): Promise<Response | null> => {
-  const membership = await db.organizationMember.findUnique({
-    where: {
-      organizationId_userId: { organizationId, userId },
-    },
-    select: { status: true, role: true },
-  });
-  if (!membership || membership.status === "suspended") {
+  const role = await roleOf(userId, organizationId);
+  if (!role) {
     return Response.json(
       { error: "Not a member of this organization" },
       { status: 403 },
     );
   }
-  if (CAPS.rbac) {
-    const role = membership.role as keyof typeof ROLE_HIERARCHY;
-    if (
-      !(role in ROLE_HIERARCHY) ||
-      ROLE_HIERARCHY[role] < ROLE_HIERARCHY.admin
-    ) {
-      return Response.json(
-        { error: "Insufficient permissions" },
-        { status: 403 },
-      );
-    }
+  if (!roleAtLeast(role, "admin")) {
+    return Response.json(
+      { error: "Insufficient permissions" },
+      { status: 403 },
+    );
   }
   return null;
 };
@@ -72,8 +73,10 @@ const requireOrgDoor = async (
  * interceptor on the workspace authorize endpoint (`tryHandleOrgAuthorize`) —
  * responses are byte-identical between the two entry points.
  *
- * The redirect URI stays the shared `/v1/apps/:provider/callback` (the single
- * registered callback per provider); the org scope rides the signed state.
+ * The redirect URI is the per-app `/v1/apps/:provider/callback`, or, when the
+ * org's credentials are a vendor-shared client (e.g. its Google client), the
+ * vendor's single `/v1/apps/oauth/:group/callback`. The org scope and the
+ * exact redirect path ride the signed state.
  */
 export const orgAuthorize = async (
   auth: AuthContext,
@@ -94,18 +97,13 @@ export const orgAuthorize = async (
 
   const connectionId = c.req.query("connectionId");
 
-  // Same reasoning as the workspace-scoped authorize in `routes/apps.ts`: decide
-  // the post-consent destination here, where the caller is authenticated, and
-  // sign it — the shared callback that reads it back is not.
-  const state = signOAuthState({
-    ...(auth.workspaceId ? { workspaceId: auth.workspaceId } : {}),
-    organizationId: orgId,
-    provider,
-    scope: "organization",
-    nonce: generateNonce(),
-    origin: getAppOrigin(c.req.raw),
-    ...(connectionId ? { connectionId } : {}),
-  });
+  const accessLevel = resolveAccessLevel(
+    app.connectionMethod,
+    c.req.query("access_level"),
+  );
+  if (!accessLevel.ok) {
+    return Response.json({ error: accessLevel.error }, { status: 400 });
+  }
 
   const resolved = await resolveOrgAppCredentials(orgId, app);
   if (!resolved) {
@@ -116,29 +114,48 @@ export const orgAuthorize = async (
   }
 
   const { values: creds } = resolved;
+  const redirectPath = redirectPathFor(provider, resolved.configKey);
+
+  // Same reasoning as the workspace-scoped authorize in `routes/apps.ts`: decide
+  // the post-consent destination here, where the caller is authenticated, and
+  // sign it — the shared callback that reads it back is not.
+  const state = signOAuthState({
+    ...(auth.workspaceId ? { workspaceId: auth.workspaceId } : {}),
+    organizationId: orgId,
+    provider,
+    scope: "organization",
+    nonce: generateNonce(),
+    origin: getAppOrigin(c.req.raw),
+    redirectPath,
+    ...(connectionId ? { connectionId } : {}),
+    ...(accessLevel.value ? { accessLevel: accessLevel.value } : {}),
+    // Who started it: the callback re-checks this user's org door and
+    // attributes the GitHub App connection to them.
+    ...(auth.userId ? { userId: auth.userId } : {}),
+  });
 
   // The API origin the provider must send the browser back to — same rule as
   // the workspace-scoped legs in routes/apps.ts: an explicitly configured
   // API_URL wins, else the origin this request arrived on. Never the DEFAULTED
   // selfUrl constant, which strands a remote self-host on localhost.
   const baseUrl = getApiCallbackOrigin(c.req.raw);
-  const redirectUri = `${baseUrl}/v1/apps/${provider}/callback`;
-  const scopes = app.connectionMethod.defaultScopes ?? [];
+  const redirectUri = `${baseUrl}${redirectPath}`;
+  const scopes = authorizeScopesFor(app, resolved.configKey);
 
   const authUrl = await app.connectionMethod.buildAuthUrl({
     appCredentials: creds,
     redirectUri,
     scopes,
     state,
+    ...(accessLevel.value ? { accessLevel: accessLevel.value } : {}),
   });
 
-  setCookie(c, "oauth_state", state, {
-    httpOnly: true,
-    secure: NODE_ENV === "production",
-    sameSite: "Lax",
-    path: `/v1/apps/${provider}/callback`,
-    maxAge: 600,
-  });
+  setCookie(
+    c,
+    OAUTH_STATE_COOKIE,
+    state,
+    oauthStateCookieOptions(redirectPath),
+  );
 
   return c.redirect(authUrl);
 };
@@ -154,12 +171,38 @@ export const tryHandleOrgAuthorize = async (
   return orgAuthorize(auth, c, provider, orgId);
 };
 
+/**
+ * The org state a callback carries. The query's `state` is the normal case.
+ * Only a callback its provider declares stateless (a GitHub App setup
+ * redirect after "Configure") may fall back to this browser's `oauth_state`
+ * cookie: anywhere else a missing state would let a code from someone
+ * else's sign-in complete against this browser's pending org flow.
+ */
+const readOrgCallbackState = (
+  url: URL,
+  cookieHeader: string,
+  provider: string,
+): string | undefined => {
+  const fromQuery = url.searchParams.get("state");
+  if (fromQuery) return fromQuery;
+  const app = getApp(provider);
+  const params = Object.fromEntries(url.searchParams.entries());
+  if (
+    app?.connectionMethod.type !== "oauth" ||
+    !app.connectionMethod.acceptsCookieOnlyState?.(params)
+  ) {
+    return undefined;
+  }
+  return parseCookies(cookieHeader, OAUTH_STATE_COOKIE)[OAUTH_STATE_COOKIE];
+};
+
 export const tryHandleOrgCallback = async (
   request: Request,
   provider: string,
 ): Promise<Response | null> => {
   const url = new URL(request.url);
-  const stateParam = url.searchParams.get("state");
+  const cookieHeader = request.headers.get("cookie") ?? "";
+  const stateParam = readOrgCallbackState(url, cookieHeader, provider);
   if (!stateParam) return null;
 
   const state = verifyOAuthState(stateParam);
@@ -177,9 +220,24 @@ export const tryHandleOrgCallback = async (
   // only to a configured APP_URL. No `let` dance here — unlike the workspace
   // callback, nothing redirects before the state is checked.
   const appOrigin = getAppOrigin(request, state.origin);
+  const redirectPath = signedRedirectPath(state, provider);
 
+  // Every outcome but a continuation ends this browser's flow: the state
+  // cookie goes with it (as on the vault's callback), so a later stateless
+  // GitHub redirect can't pick up a finished flow's state.
+  const finish = (location: string) =>
+    new Response(null, {
+      status: 302,
+      headers: {
+        location,
+        "set-cookie": generateCookie(OAUTH_STATE_COOKIE, "", {
+          ...oauthStateCookieOptions(redirectPath),
+          maxAge: 0,
+        }),
+      },
+    });
   const errorRedirect = (msg: string) =>
-    Response.redirect(
+    finish(
       `${appOrigin}/app-connect/${provider}?status=error&message=${encodeURIComponent(msg)}`,
     );
 
@@ -198,20 +256,66 @@ export const tryHandleOrgCallback = async (
     // fails — both call getApiCallbackOrigin, and the provider sends the
     // browser back to the same origin the authorize leg derived.
     const baseUrl = getApiCallbackOrigin(request);
-    const redirectUri = `${baseUrl}/v1/apps/${provider}/callback`;
+    const redirectUri = `${baseUrl}${redirectPath}`;
     const callbackParams = Object.fromEntries(url.searchParams.entries());
 
-    const result = await app.connectionMethod.exchangeCode({
+    const accessLevel = accessLevelFromState(
+      app.connectionMethod,
+      state.accessLevel,
+    );
+    const exchangeParams = {
       appCredentials: resolved.values,
       callbackParams,
       redirectUri,
-    });
+      ...(accessLevel ? { accessLevel } : {}),
+      state,
+      stateCookie: parseCookies(cookieHeader, OAUTH_STATE_COOKIE)[
+        OAUTH_STATE_COOKIE
+      ],
+    };
 
-    const { credentials, scopes, metadata } = result;
+    // One more provider round trip before anything is stored: the next leg
+    // returns to this same callback path, bound to this browser's cookie.
+    const continuation =
+      await app.connectionMethod.continueCallback?.(exchangeParams);
+    if (continuation) {
+      return new Response(null, {
+        status: 302,
+        headers: {
+          location: continuation.continueAt,
+          "set-cookie": generateCookie(
+            OAUTH_STATE_COOKIE,
+            continuation.state,
+            oauthStateCookieOptions(redirectPath),
+          ),
+        },
+      });
+    }
+
+    const { credentials, scopes, metadata } =
+      await app.connectionMethod.exchangeCode(exchangeParams);
+
+    const initiatingUserId =
+      typeof state.userId === "string" ? state.userId : null;
+    if (provider === "github-app") {
+      if (
+        !initiatingUserId ||
+        (await requireOrgDoor(initiatingUserId, organizationId))
+      ) {
+        return errorRedirect("Organization access denied");
+      }
+    }
+    const githubActor =
+      provider === "github-app" && initiatingUserId
+        ? await db.user.findUnique({
+            where: { id: initiatingUserId },
+            select: { email: true },
+          })
+        : null;
 
     let reconnectId = state.connectionId as string | undefined;
 
-    if (!reconnectId) {
+    if (!reconnectId && provider !== "github-app") {
       const identity = extractLabel(metadata)?.toLowerCase().trim();
       if (identity) {
         const existing = await listConnectionsByProvider(
@@ -224,32 +328,75 @@ export const tryHandleOrgCallback = async (
         if (duplicate) reconnectId = duplicate.id;
       }
     }
-
-    if (reconnectId) {
-      await reconnectConnection({ organizationId }, reconnectId, credentials, {
-        scopes,
-        metadata,
-        appConfigId: resolved.appConfigId,
-      });
-    } else {
-      await createConnection({ organizationId }, provider, credentials, {
-        scopes,
-        metadata,
-        appConfigId: resolved.appConfigId,
-      });
+    // GitHub installation identity, dedupe and promotion are resolved under
+    // one transaction. Labels never identify a GitHub installation.
+    const githubResult =
+      provider === "github-app"
+        ? await connectGitHubInstallation({
+            scope: { organizationId },
+            organizationId,
+            credentials,
+            options: { scopes, metadata, appConfigId: resolved.appConfigId },
+            reconnectId,
+            // The admin whose role was checked above. A vault's installation
+            // moves up only with one, and the service audits the move in
+            // its own transaction.
+            ...(initiatingUserId
+              ? {
+                  promotedBy: {
+                    userId: initiatingUserId,
+                    userEmail: githubActor?.email ?? "",
+                  },
+                }
+              : {}),
+          })
+        : null;
+    if (githubResult?.status === "updated") {
+      return finish(`${appOrigin}/app-connect/${provider}?status=updated`);
     }
+
+    // The connection this consent landed on, created or re-authenticated.
+    const connection = githubResult
+      ? githubResult.connection
+      : reconnectId
+        ? await reconnectConnection(
+            { organizationId },
+            reconnectId,
+            credentials,
+            { scopes, metadata, appConfigId: resolved.appConfigId },
+          )
+        : await createConnection({ organizationId }, provider, credentials, {
+            scopes,
+            metadata,
+            appConfigId: resolved.appConfigId,
+          });
+    // Only a brand-new connection rides the success redirect, as on the
+    // vault's callback: one that existed keeps everything it had.
+    const created = githubResult
+      ? githubResult.status === "created"
+      : !reconnectId;
 
     if (app.blocklist?.length) {
       await initBlocklistDefaults({ organizationId }, provider, app.blocklist);
     }
 
-    // An org connection serves every workspace in the org — flush them all, not
-    // just the workspace the dance started from.
-    invalidateGatewayCacheForOrg(organizationId);
+    // An organization's connection reaches every vault that has it, and that
+    // can be any of them: flush the whole organization, not just the vault
+    // the dance started from.
+    flushGatewayCache({ organizationId });
 
-    return Response.redirect(
-      `${appOrigin}/app-connect/${provider}?status=success`,
-    );
+    const successParams = new URLSearchParams({ status: "success" });
+    // `connected` (not `connectionId`, which asks the window to
+    // re-authenticate): the window tells the dashboard what was added.
+    if (created) successParams.set("connected", connection.id);
+    // The same partial-grant warning as the vault's callback: the connect
+    // page (a popup, or a tab of its own) offers to re-authenticate this
+    // organization's connection.
+    setPartialGrantParams(successParams, provider, scopes, {
+      connectionId: connection.id,
+      scope: { orgId: organizationId },
+    });
+    return finish(`${appOrigin}/app-connect/${provider}?${successParams}`);
   } catch (err) {
     logger.error({ err, provider }, "Org OAuth callback failed");
     const message =
@@ -288,6 +435,10 @@ export const orgConnect = async (
   // reconnecting (mirrors the workspace path in routes/apps.ts).
   const connectOpts = { ...options, appConfigId: undefined };
   let connection: { id: string };
+  // The freshly-CREATED connection (never a reconnect or a re-added
+  // account): the connect window hands it to the dashboard, which takes the
+  // new shared service on to its vaults.
+  let created: { id: string; label: string | null } | null = null;
 
   if (connectionId) {
     connection = await reconnectConnection(
@@ -303,13 +454,11 @@ export const orgConnect = async (
     );
     const effectiveLabel =
       options?.label || extractLabel(options?.metadata) || null;
-    const duplicate = effectiveLabel
-      ? existing.find(
-          (c) =>
-            c.label?.toLowerCase().trim() ===
-            effectiveLabel.toLowerCase().trim(),
-        )
-      : existing[0];
+    const duplicate = findDuplicateConnection(
+      existing,
+      effectiveLabel,
+      options?.metadata,
+    );
 
     if (duplicate) {
       connection = await reconnectConnection(
@@ -319,12 +468,14 @@ export const orgConnect = async (
         connectOpts,
       );
     } else {
-      connection = await createConnection(
+      const fresh = await createConnection(
         { organizationId },
         provider,
         credentials,
         connectOpts,
       );
+      connection = fresh;
+      created = { id: fresh.id, label: fresh.label };
     }
   }
 
@@ -339,8 +490,8 @@ export const orgConnect = async (
       fields.clientId,
       fields.clientSecret,
     );
-    // Imported alongside its own org config — record that provenance so config
-    // removal/refresh can find it (matches the workspace credentials-import path).
+    // Imported alongside its own organization config: record that so config
+    // removal and refresh can find it (as the vault's credentials import does).
     await linkConnectionToAppConfig(
       { organizationId },
       connection.id,
@@ -348,11 +499,16 @@ export const orgConnect = async (
     );
   }
 
-  // An org connection serves every workspace in the org — flush them all, not
-  // just the workspace the request was scoped to.
-  invalidateGatewayCacheForOrg(organizationId);
+  // An organization's connection reaches every vault that has it, and that
+  // can be any of them: flush the whole organization, not just the vault
+  // the request came from.
+  flushGatewayCache({ organizationId });
 
-  return Response.json({ success: true });
+  return Response.json({
+    success: true,
+    connectionId: connection.id,
+    ...(created ? { connection: created } : {}),
+  } satisfies ConnectResponse);
 };
 
 export const tryHandleOrgConnect = async (

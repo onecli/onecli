@@ -3,6 +3,7 @@ import {
   authErrorMessage,
   redirectErrorMessage,
   SIGNUP_BLOCKED_BY_UPGRADE,
+  SIGNUP_ONE_PERSON,
 } from "./auth-errors";
 
 /**
@@ -24,6 +25,11 @@ describe("authErrorMessage", () => {
   });
 
   it("explains the refusals a person can do something about", () => {
+    const onePerson =
+      "This OneCLI has its owner. Ask them to share access, or run OneCLI Cloud for a team.";
+    // The password path (JSON code) and the social path (`?error=`) alike.
+    expect(authErrorMessage({ code: SIGNUP_ONE_PERSON })).toBe(onePerson);
+    expect(redirectErrorMessage(SIGNUP_ONE_PERSON)).toBe(onePerson);
     expect(authErrorMessage({ code: SIGNUP_BLOCKED_BY_UPGRADE })).toMatch(
       /finishing an upgrade/i,
     );

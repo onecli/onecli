@@ -1,12 +1,33 @@
 "use client";
 
 import { useEffect } from "react";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useAuth } from "@/providers/auth-provider";
+import { parkReturn } from "@/lib/auth/post-auth-return";
+import { ConnectFrame } from "./_components/connect-frame";
+import { ApproveSkeleton } from "./approve/[vaultId]/[sessionId]/_components/approve-skeleton";
+import { ConnectCardSkeleton } from "./o/[orgId]/v/[vaultId]/connect/_components/connect-card-skeleton";
+
+const VAULT_CONNECT = /^\/o\/[^/]+\/v\/[^/]+\/connect\/?$/;
 
 /**
- * Minimal layout for the app-connect popup window.
- * Requires authentication but renders no sidebar, header, or navigation.
+ * The picture of the page at `pathname` while the sign-in is checked: the
+ * page's own skeleton (the one its `loading.tsx` draws), in the page's own
+ * frame, so a first load starts where the page will stand. Null for a
+ * page with none of its own.
+ */
+const pagePicture = (pathname: string): React.ReactNode =>
+  pathname.startsWith("/approve/") ? (
+    <ApproveSkeleton />
+  ) : VAULT_CONNECT.test(pathname) ? (
+    <ConnectCardSkeleton />
+  ) : null;
+
+/**
+ * Minimal layout for the pages a link opens (approve, an agent's connect
+ * link: `/v/<vault>`, `/o/<org>/v/<vault>/connect`) and the app-connect
+ * popup window. Requires authentication but renders no sidebar, header,
+ * or navigation.
  */
 export default function ConnectLayout({
   children,
@@ -15,14 +36,21 @@ export default function ConnectLayout({
 }) {
   const { isAuthenticated, isLoading } = useAuth();
   const router = useRouter();
+  const pathname = usePathname();
 
   useEffect(() => {
-    if (!isLoading && !isAuthenticated) {
-      router.replace("/auth/login");
-    }
-  }, [isLoading, isAuthenticated, router]);
+    if (isLoading || isAuthenticated) return;
+    // Back here after sign-in. An agent's connect link
+    // (`/v/<vault>?add=gmail`) keeps its query, rebuilt from known parts,
+    // so the connect opens and not the dashboard. Any other page parks its
+    // path only.
+    parkReturn(pathname, new URLSearchParams(window.location.search));
+    router.replace("/auth/login");
+  }, [isLoading, isAuthenticated, router, pathname]);
 
   if (isLoading || !isAuthenticated) {
+    const picture = pagePicture(pathname);
+    if (picture) return <ConnectFrame>{picture}</ConnectFrame>;
     return (
       <div className="flex h-svh items-center justify-center bg-background">
         <div className="size-6 animate-spin rounded-full border-2 border-muted-foreground/20 border-t-muted-foreground/60" />
@@ -30,9 +58,5 @@ export default function ConnectLayout({
     );
   }
 
-  return (
-    <div className="flex min-h-svh items-center justify-center bg-muted/20 p-6">
-      {children}
-    </div>
-  );
+  return <ConnectFrame>{children}</ConnectFrame>;
 }

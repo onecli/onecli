@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   Card,
   CardContent,
@@ -11,68 +11,43 @@ import {
 import { Button } from "@onecli/ui/components/button";
 import { Input } from "@onecli/ui/components/input";
 import { Label } from "@onecli/ui/components/label";
-import { Skeleton } from "@onecli/ui/components/skeleton";
 import { toast } from "sonner";
-import { getCurrentUser, updateProfile } from "@/lib/actions/user";
+import { useMe, useUpdateMe } from "@/hooks/use-me";
+import { ProfileFormSkeleton } from "./profile-form-skeleton";
+import { PROFILE_FORM_WORDS } from "./profile-form-words";
 
+/**
+ * Your name and email, from `GET /v2/me`. Saving sends `PATCH /v2/me`. The
+ * field keeps what you typed (`draft`) until you save, and shows the stored
+ * name otherwise.
+ */
 export const ProfileForm = () => {
-  const [name, setName] = useState("");
-  const [initialName, setInitialName] = useState("");
-  const [email, setEmail] = useState("");
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
+  const me = useMe();
+  const update = useUpdateMe();
+  const [draft, setDraft] = useState<string | null>(null);
 
-  useEffect(() => {
-    getCurrentUser().then((user) => {
-      if (user) {
-        setName(user.name ?? "");
-        setInitialName(user.name ?? "");
-        setEmail(user.email ?? "");
-      }
-      setLoading(false);
+  const storedName = me.data?.user.name ?? "";
+  const name = draft ?? storedName;
+
+  const handleSave = () => {
+    update.mutate(name, {
+      onSuccess: () => {
+        setDraft(null);
+        toast.success("Profile updated");
+      },
+      onError: () => toast.error("Failed to update profile"),
     });
-  }, []);
-
-  const handleSave = async () => {
-    setSaving(true);
-    try {
-      await updateProfile({ name });
-      setInitialName(name);
-      toast.success("Profile updated");
-    } catch {
-      toast.error("Failed to update profile");
-    } finally {
-      setSaving(false);
-    }
   };
 
-  if (loading) {
-    return (
-      <Card>
-        <CardHeader>
-          <Skeleton className="h-5 w-28" />
-          <Skeleton className="h-4 w-40" />
-        </CardHeader>
-        <CardContent className="flex flex-col gap-4">
-          <div className="grid gap-2">
-            <Skeleton className="h-4 w-12" />
-            <Skeleton className="h-9 w-full" />
-          </div>
-          <div className="grid gap-2">
-            <Skeleton className="h-4 w-12" />
-            <Skeleton className="h-9 w-full" />
-          </div>
-          <Skeleton className="h-9 w-24" />
-        </CardContent>
-      </Card>
-    );
-  }
+  if (me.isPending) return <ProfileFormSkeleton />;
+
+  const signsInWithEmail = me.data?.user.signsInWithEmail ?? false;
 
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Personal Info</CardTitle>
-        <CardDescription>Update your display name.</CardDescription>
+        <CardTitle>{PROFILE_FORM_WORDS.title}</CardTitle>
+        <CardDescription>{PROFILE_FORM_WORDS.description}</CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         <div className="grid gap-2">
@@ -80,24 +55,26 @@ export const ProfileForm = () => {
           <Input
             id="name"
             value={name}
-            onChange={(e) => setName(e.target.value)}
+            onChange={(e) => setDraft(e.target.value)}
             placeholder="Your name"
           />
         </div>
         <div className="grid gap-2">
           <Label htmlFor="email">Email</Label>
-          <Input id="email" value={email} disabled />
+          <Input id="email" value={me.data?.user.email ?? ""} disabled />
           <p className="text-muted-foreground text-xs">
-            Email is managed by your Google account.
+            {signsInWithEmail
+              ? "This is the email you sign in with."
+              : "Your sign-in provider manages this email."}
           </p>
         </div>
         <Button
           onClick={handleSave}
-          loading={saving}
-          disabled={name === initialName}
+          loading={update.isPending}
+          disabled={name === storedName || update.isPending}
           className="w-fit"
         >
-          {saving ? "Saving..." : "Save changes"}
+          {update.isPending ? "Saving..." : PROFILE_FORM_WORDS.save}
         </Button>
       </CardContent>
     </Card>

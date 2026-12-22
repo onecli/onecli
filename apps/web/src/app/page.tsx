@@ -1,30 +1,10 @@
-"use client";
+import type { Metadata } from "next";
+import { SITE_TITLE } from "@/lib/site-metadata";
+import { HomeRedirect } from "./_components/home-redirect";
 
-import { useEffect } from "react";
-import { useRouter } from "next/navigation";
-import { useAuth } from "@/providers/auth-provider";
-import { resolveHomeRedirect } from "@/lib/home-redirect";
+// The plain address, pasted into a chat: the card names the product.
+export const metadata: Metadata = { title: { absolute: SITE_TITLE } };
 
 export default function Home() {
-  const router = useRouter();
-  const { isAuthenticated, isLoading } = useAuth();
-
-  useEffect(() => {
-    if (isLoading) return;
-
-    if (!isAuthenticated) {
-      router.replace("/auth/login");
-      return;
-    }
-
-    resolveHomeRedirect()
-      .then((url) => router.replace(url))
-      .catch(() => router.replace("/auth/login"));
-  }, [isLoading, isAuthenticated, router]);
-
-  return (
-    <div className="flex min-h-svh items-center justify-center">
-      <div className="text-muted-foreground">Loading...</div>
-    </div>
-  );
+  return <HomeRedirect />;
 }

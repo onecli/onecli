@@ -6,127 +6,172 @@
 
 @custom-variant dark (&:is(.dark *));
 
-/*
- * Animations referenced through Tailwind variants (motion-safe:, etc.) MUST
- * be registered here as theme tokens. A hand-written `.animate-*` class in a
- * plain CSS file is invisible to Tailwind, so `motion-safe:animate-foo`
- * silently generates NOTHING — the exact bug that froze the chat activity
- * shimmer. Keyframes live inside @theme so they are tree-shaken with the
- * token when unused.
- *
- * The chat's live-activity caption (ActivityLine): a slow highlight
- * travelling across the glyphs, riding a 200%-wide background under
- * `bg-clip-text` — animates `background-position` only. 2.4s is deliberately
- * unhurried: it sits in a chat the user is reading, and a fast shimmer would
- * pull the eye away from the answer above it.
- */
-@theme {
-  --animate-shimmer: activity-shimmer 2.4s linear infinite;
-
-  @keyframes activity-shimmer {
-    from {
-      background-position: 200% 0;
-    }
-    to {
-      background-position: -200% 0;
-    }
-  }
-
-  /* An expanding-then-fading ring (onboarding's "waiting for the install"
-   * beacon). Tree-shaken while unused. */
-  --animate-pulse-ring: pulse-ring 2s ease-out infinite;
-
-  @keyframes pulse-ring {
-    0% {
-      transform: scale(0.4);
-      opacity: 0.8;
-    }
-    80%,
-    100% {
-      transform: scale(1);
-      opacity: 0;
-    }
-  }
-}
-
-/* Light mode (exists for completeness, dark is default) */
+/* Light mode, the default:
+ * near-white paper, white panels, dark green ink and brand. shadcn's role
+ * names are kept so its components pick the values up unchanged. The roles
+ * after them are new: amber "ask", gold "key", the command block, avatars. */
 :root {
-  --background: oklch(0.985 0 0);
-  --foreground: oklch(0.145 0 0);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.145 0 0);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.145 0 0);
-  --primary: oklch(0.205 0 0);
-  --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.97 0 0);
-  --secondary-foreground: oklch(0.205 0 0);
-  --muted: oklch(0.97 0 0);
-  --muted-foreground: oklch(0.556 0 0);
-  --accent: oklch(0.97 0 0);
-  --accent-foreground: oklch(0.205 0 0);
-  --destructive: oklch(0.577 0.245 27.325);
-  --destructive-foreground: oklch(0.577 0.245 27.325);
-  --border: oklch(0.922 0 0);
-  --input: oklch(0.922 0 0);
-  --ring: oklch(0.708 0 0);
-  --chart-1: oklch(0.646 0.222 41.116);
-  --chart-2: oklch(0.6 0.118 184.704);
-  --chart-3: oklch(0.398 0.07 227.392);
-  --chart-4: oklch(0.828 0.189 84.429);
-  --chart-5: oklch(0.769 0.188 70.08);
-  --radius: 0.625rem;
-  --sidebar: oklch(0.97 0 0);
-  --sidebar-foreground: oklch(0.145 0 0);
-  --sidebar-primary: oklch(0.205 0 0);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.93 0 0);
-  --sidebar-accent-foreground: oklch(0.205 0 0);
-  --sidebar-border: oklch(0.922 0 0);
-  --sidebar-ring: oklch(0.708 0 0);
-  /* OneCLI brand: green #14994c */
-  --brand: #14994c;
+  --canvas: #f3f2ed;
+  --background: #fcfcfa;
+  --foreground: #161d18;
+  --card: #ffffff;
+  --card-foreground: #161d18;
+  --popover: #ffffff;
+  --popover-foreground: #161d18;
+  --primary: #0b5530;
+  --primary-hover: #083f23;
+  --primary-foreground: #ffffff;
+  --secondary: #f3f2ed;
+  --secondary-foreground: #161d18;
+  --muted: #f3f2ed;
+  --muted-strong: #dcd9ce;
+  --muted-foreground: #525b53;
+  /* nudged to 4.5:1 (WCAG AA) from the mock's #a3a89f */
+  --faint-foreground: #72766f;
+  --accent: #f3f2ed;
+  --accent-foreground: #161d18;
+  /* nudged to 4.5:1 (WCAG AA) from the mock's #dc4a3d */
+  --destructive: #c34236;
+  --destructive-foreground: #b3261e;
+  /* the Delete button's fill: a shade darker than --destructive in light
+     mode, so white text keeps 4.5:1 (WCAG AA) on its /90 hover too */
+  --destructive-fill: #bb3f33;
+  --destructive-wash: #fbe5e1;
+  --border: #e7e5dd;
+  --border-soft: #f0eee8;
+  --border-strong: #d4d1c6;
+  /* nudged to 3:1 (WCAG 1.4.11) on the card and the page from #e7e5dd */
+  --input: #949186;
+  --ring: #0b5530;
+  /* The sidebar component's own names, each a token above: no colour of
+     its own. `--sidebar-accent` and `--sidebar-foreground` are the two the
+     mock draws apart from the page. */
+  --sidebar: var(--background);
+  --sidebar-accent: #f1f0ea;
+  /* The nav's words, as dark as the page's own text: the mock's rows read
+     as headings, not as a muted list. */
+  --sidebar-foreground: var(--foreground);
+  --sidebar-accent-foreground: var(--foreground);
+  --sidebar-border: var(--border);
+  --sidebar-ring: var(--ring);
+  --brand: #0b5530;
   --brand-foreground: #ffffff;
+  --brand-wash: #e2f4e7;
+  --brand-ink: #0b5530;
+  /* A vault's default tile takes one of these six, its letter in white.
+     No green: green is the profile picture's and the "allowed" result's.
+     White passes 4.5 to 1 on every value, and every value stands 3 to 1
+     off the card. */
+  --vault-navy: #23406b;
+  --vault-steel: #3b6d8a;
+  --vault-plum: #7a4f85;
+  --vault-wine: #6e3345;
+  --vault-clay: #8f4e36;
+  --vault-ink: #3f4556;
+  /* People on a vault card: muted tones in the brand's family */
+  --member-1: #2f7a57;
+  --member-2: #3b6d8a;
+  --member-3: #62764a;
+  --member-4: #7a6a3b;
+  /* nudged to 4.5:1 (WCAG AA) from the mock's #0f8a46 */
+  --allow: #0e7d3f;
+  --allow-wash: #e2f4e7;
+  --ask: #f5b21a;
+  --ask-foreground: #8a5200;
+  --ask-wash: #fcefcf;
+  --ask-border: #f1dca6;
+  /* nudged to 4.5:1 (WCAG AA) from the mock's #8f6400 */
+  --key: #8e6300;
+  --key-wash: #f7ecc6;
+  --code: #04261a;
+  --code-foreground: #ecf8f0;
+  --code-accent: #3fdc7e;
+  --overlay: rgb(27 42 32 / 0.38);
+  --chart-1: var(--allow);
+  --chart-2: var(--ask);
+  --chart-3: var(--destructive);
+  --chart-4: var(--key);
+  --chart-5: var(--muted-strong);
+  --avatar-1: #b4512f;
+  --avatar-2: #2f6fde;
+  --avatar-3: #7a4bc2;
+  --avatar-4: #0e8f8a;
+  --avatar-5: #1d4f7a;
+  --radius: 0px;
 }
 
-/* Dark mode — OneCLI terminal aesthetic */
+/* Dark mode, the same roles at night */
 .dark {
-  --background: #1f1e1d;
-  --foreground: oklch(0.985 0 0);
-  --card: #272625;
-  --card-foreground: oklch(0.985 0 0);
-  --popover: #272625;
-  --popover-foreground: oklch(0.985 0 0);
-  --primary: oklch(0.985 0 0);
-  --primary-foreground: oklch(0.1 0 0);
-  --secondary: oklch(0.22 0 0);
-  --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.22 0 0);
-  --muted-foreground: oklch(0.6 0 0);
-  --accent: oklch(0.22 0 0);
-  --accent-foreground: oklch(0.985 0 0);
-  --destructive: oklch(0.55 0.2 27.325);
-  --destructive-foreground: oklch(0.75 0.18 25.331);
-  --border: oklch(0.4 0 0);
-  --input: oklch(0.4 0 0);
-  --ring: oklch(0.4 0 0);
-  --chart-1: #14994c;
-  --chart-2: oklch(0.75 0.15 200);
-  --chart-3: #12944a;
-  --chart-4: oklch(0.7 0.12 200);
-  --chart-5: #0d6e37;
-  --sidebar: #1a1918;
-  --sidebar-foreground: oklch(0.985 0 0);
-  /* OneCLI brand green for sidebar active states */
-  --sidebar-primary: #14994c;
-  --sidebar-primary-foreground: #ffffff;
-  --sidebar-accent: oklch(0.269 0 0);
-  --sidebar-accent-foreground: oklch(0.985 0 0);
-  --sidebar-border: oklch(0.3 0 0);
-  --sidebar-ring: oklch(0.35 0 0);
-  /* OneCLI brand: green #14994c */
-  --brand: #14994c;
+  --canvas: #0d100e;
+  --background: #111412;
+  --foreground: #e9ede9;
+  --card: #181c19;
+  --card-foreground: #e9ede9;
+  --popover: #181c19;
+  --popover-foreground: #e9ede9;
+  --primary: #15803d;
+  --primary-hover: #1a9448;
+  --primary-foreground: #ffffff;
+  --secondary: #202521;
+  --secondary-foreground: #e9ede9;
+  --muted: #202521;
+  --muted-strong: #2c332d;
+  --muted-foreground: #98a398;
+  /* nudged to 4.5:1 (WCAG AA) from the mock's #5a645c */
+  --faint-foreground: #7d857e;
+  --accent: #202521;
+  --accent-foreground: #e9ede9;
+  --destructive: #f0675a;
+  --destructive-foreground: #ff8d80;
+  /* the Delete button's fill, darker than --destructive so white text reaches 4.5:1 (WCAG AA) */
+  --destructive-fill: #c34236;
+  --destructive-wash: #3a1a16;
+  --border: #283029;
+  --border-soft: #1f2520;
+  --border-strong: #3a443c;
+  /* nudged to 3:1 (WCAG 1.4.11) on the card and the page from #283029 */
+  --input: #5f6b60;
+  --ring: #56d18d;
+  --sidebar: var(--background);
+  --sidebar-accent: #1c211d;
+  /* The nav's words, as light as the page's own text: the mock's rows read
+     as headings, not as a muted list. */
+  --sidebar-foreground: var(--foreground);
+  --sidebar-accent-foreground: var(--foreground);
+  --sidebar-border: var(--border);
+  --sidebar-ring: var(--ring);
+  --brand: #15803d;
   --brand-foreground: #ffffff;
+  --brand-wash: #16301f;
+  --brand-ink: #56d18d;
+  /* Lifted to stand 3 to 1 off the dark card, white still 4.5 to 1 */
+  --vault-navy: #436eb0;
+  --vault-steel: #3c7393;
+  --vault-plum: #8e5a9c;
+  --vault-wine: #ae4e6a;
+  --vault-clay: #a4593e;
+  --vault-ink: #656d86;
+  --member-1: #2f7a57;
+  --member-2: #3b6d8a;
+  --member-3: #62764a;
+  --member-4: #7a6a3b;
+  --allow: #35c477;
+  --allow-wash: #16301f;
+  --ask: #f5b21a;
+  --ask-foreground: #f2c24f;
+  --ask-wash: #3a2d0c;
+  --ask-border: #5a4614;
+  --key: #e2b84a;
+  --key-wash: #3a300f;
+  --code: #0a1a12;
+  --code-foreground: #ecf8f0;
+  --code-accent: #3fdc7e;
+  --overlay: rgb(0 0 0 / 0.6);
+  --chart-1: var(--allow);
+  --chart-2: var(--ask);
+  --chart-3: var(--destructive);
+  --chart-4: var(--key);
+  --chart-5: var(--muted-strong);
 }
 
 @theme inline {
@@ -146,6 +191,7 @@
   --color-accent-foreground: var(--accent-foreground);
   --color-destructive: var(--destructive);
   --color-destructive-foreground: var(--destructive-foreground);
+  --color-destructive-fill: var(--destructive-fill);
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
@@ -154,20 +200,68 @@
   --color-chart-3: var(--chart-3);
   --color-chart-4: var(--chart-4);
   --color-chart-5: var(--chart-5);
-  --radius-sm: calc(var(--radius) - 4px);
-  --radius-md: calc(var(--radius) - 2px);
+  /* Square corners everywhere: every step of the scale is the one value.
+     Only what is round by nature (avatars, dots, switches, radios,
+     spinners) stays round, with rounded-full. */
+  --radius-xs: var(--radius);
+  --radius-sm: var(--radius);
+  --radius-md: var(--radius);
   --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) + 4px);
+  --radius-xl: var(--radius);
+  --radius-2xl: var(--radius);
+  --radius-3xl: var(--radius);
+  --radius-4xl: var(--radius);
+  --color-brand: var(--brand);
+  --color-brand-foreground: var(--brand-foreground);
+  --color-brand-wash: var(--brand-wash);
+  --color-brand-ink: var(--brand-ink);
+  --color-member-1: var(--member-1);
+  --color-member-2: var(--member-2);
+  --color-member-3: var(--member-3);
+  --color-member-4: var(--member-4);
+  --color-canvas: var(--canvas);
+  --color-primary-hover: var(--primary-hover);
+  --color-muted-strong: var(--muted-strong);
+  --color-faint-foreground: var(--faint-foreground);
+  --color-destructive-wash: var(--destructive-wash);
+  --color-border-soft: var(--border-soft);
+  --color-border-strong: var(--border-strong);
   --color-sidebar: var(--sidebar);
-  --color-sidebar-foreground: var(--sidebar-foreground);
-  --color-sidebar-primary: var(--sidebar-primary);
-  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
   --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-foreground: var(--sidebar-foreground);
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-ring: var(--sidebar-ring);
-  --color-brand: var(--brand);
-  --color-brand-foreground: var(--brand-foreground);
+  --color-allow: var(--allow);
+  --color-allow-wash: var(--allow-wash);
+  --color-ask: var(--ask);
+  --color-ask-foreground: var(--ask-foreground);
+  --color-ask-wash: var(--ask-wash);
+  --color-ask-border: var(--ask-border);
+  --color-key: var(--key);
+  --color-key-wash: var(--key-wash);
+  --color-code: var(--code);
+  --color-code-foreground: var(--code-foreground);
+  --color-code-accent: var(--code-accent);
+  --color-overlay: var(--overlay);
+  --color-avatar-1: var(--avatar-1);
+  --color-avatar-2: var(--avatar-2);
+  --color-avatar-3: var(--avatar-3);
+  --color-avatar-4: var(--avatar-4);
+  --color-avatar-5: var(--avatar-5);
+  --font-sans:
+    var(--font-inter), ui-sans-serif, system-ui, -apple-system, "Segoe UI",
+    sans-serif;
+  --font-mono:
+    var(--font-geist-mono), ui-monospace, "SF Mono", Menlo, monospace;
+  /* Low shadows tinted with the green ink (the mock's rgba(20,30,22)) */
+  --shadow-xs: 0 1px 2px rgb(20 30 22 / 0.05);
+  --shadow-sm:
+    0 1px 2px rgb(20 30 22 / 0.05), 0 2px 6px -2px rgb(20 30 22 / 0.08);
+  --shadow-md:
+    0 1px 2px rgb(20 30 22 / 0.06), 0 8px 24px -10px rgb(20 30 22 / 0.22);
+  --shadow-lg:
+    0 1px 2px rgb(20 30 22 / 0.06), 0 18px 40px -20px rgb(20 30 22 / 0.32);
 }
 
 @layer base {
@@ -175,12 +269,72 @@
     @apply border-border outline-ring/50;
   }
   body {
-    @apply bg-background text-foreground;
+    /* Body 14px: Tailwind's text-sm, its default sizes everywhere else */
+    @apply bg-background text-foreground text-sm antialiased;
+    font-feature-settings: "cv11", "ss01";
   }
 
   button:not([disabled]),
   [role="button"]:not([disabled]) {
     cursor: pointer;
+  }
+
+  /* Phones. No grey flash over a tapped control (the press state below
+     answers instead), and no text the browser enlarges on its own when the
+     phone is turned. */
+  html {
+    -webkit-tap-highlight-color: transparent;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
+
+  /* A tap is a tap: the browser does not wait for a second one (double-tap
+     zoom) before it answers. Pinch zoom stays. */
+  a,
+  button,
+  summary,
+  label,
+  [role="button"],
+  [role="tab"],
+  [role="menuitem"],
+  [role="option"] {
+    touch-action: manipulation;
+  }
+
+  /* Touch has no hover, so a control answers the finger the moment it
+     lands. Not a disabled one, which does nothing (Radix marks one
+     data-disabled="", cmdk "true", and cmdk marks every other "false"). */
+  @variant pointer-coarse {
+    :where(
+        a,
+        button,
+        summary,
+        [role="button"],
+        [role="tab"],
+        [role="menuitem"],
+        [role="option"]
+      ):not(
+        [disabled],
+        [aria-disabled="true"],
+        [data-disabled=""],
+        [data-disabled="true"]
+      ):active {
+      opacity: 0.6;
+    }
+  }
+
+  /* Asked for less motion: overlays, list changes and hover touches land
+     at once. Motion run from script (the nav icon loops, a tab bar's
+     sideways scroll) checks the same query before it plays. */
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    ::before,
+    ::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
   }
 
   /* Fix Radix ScrollArea viewport display:table breaking text truncation */
@@ -216,6 +370,26 @@
   scrollbar-gutter: stable;
 }
 
+/* A finger needs 44px. On a touch screen a control marked `touch-reach`
+   keeps the size it is drawn at and takes taps from a 44px box centred on
+   it: an unseen ::before, as much larger than the control as the control
+   is short of 44px. Only for a control with that room free around it,
+   such as the top bar's: a reach that lies over another control takes
+   that control's taps. Everywhere else the browser's own touch adjustment
+   sends a tap that misses to the nearest control, and never takes one
+   that lands on a control away from it. */
+@utility touch-reach {
+  @variant pointer-coarse {
+    position: relative;
+    &::before {
+      content: "";
+      position: absolute;
+      inset-block: min(0px, calc((100% - 2.75rem) / 2));
+      inset-inline: min(0px, calc((100% - 2.75rem) / 2));
+    }
+  }
+}
+
 /* Fade the last few lines at the viewport's bottom edge so clipped content
    reads as "more below", not as a hard cut. */
 @utility scroll-fade-b {
@@ -224,4 +398,105 @@
     black calc(100% - 2rem),
     transparent 100%
   );
+}
+
+/* A panel that has just been shown (a tab change, a row added): a short
+   rise and fade. Reduced motion makes it instant (the base rule above). */
+@keyframes panel-enter {
+  from {
+    opacity: 0;
+    translate: 0 4px;
+  }
+}
+
+@utility panel-enter {
+  animation: panel-enter 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* New agent session's picture of a call: a dot goes along the first wire
+   to OneCLI, then along the second to the app. Each runs on a track as
+   wide as its wire less the dot, so 100% lands it at the end, and only
+   `transform` and `opacity` move. Reduced motion ends both at once, on
+   their last frame: hidden (the base rule above). */
+@keyframes wire-in {
+  0% {
+    transform: translateX(0);
+    opacity: 0;
+  }
+  5% {
+    opacity: 1;
+  }
+  38% {
+    transform: translateX(100%);
+    opacity: 1;
+  }
+  42%,
+  100% {
+    transform: translateX(100%);
+    opacity: 0;
+  }
+}
+
+@keyframes wire-out {
+  0%,
+  50% {
+    transform: translateX(0);
+    opacity: 0;
+  }
+  54% {
+    opacity: 1;
+  }
+  88% {
+    transform: translateX(100%);
+    opacity: 1;
+  }
+  92%,
+  100% {
+    transform: translateX(100%);
+    opacity: 0;
+  }
+}
+
+@utility wire-in {
+  animation: wire-in 3.2s linear infinite;
+}
+
+@utility wire-out {
+  animation: wire-out 3.2s linear infinite;
+}
+
+/* The info hint's note: it fades in moving 4px out from its "?", and
+   fades out the way it came. The attribute twice, so it outranks the
+   tooltip's own enter and exit animations. Reduced motion needs nothing
+   here: the base rule above lands every animation at once. */
+@keyframes hint-in {
+  from {
+    opacity: 0;
+    transform: var(--hint-from);
+  }
+}
+@keyframes hint-out {
+  to {
+    opacity: 0;
+    transform: var(--hint-from);
+  }
+}
+@utility hint-motion {
+  --hint-from: translateX(-4px);
+  &[data-side="left"] {
+    --hint-from: translateX(4px);
+  }
+  &[data-side="bottom"] {
+    --hint-from: translateY(-4px);
+  }
+  &[data-side="top"] {
+    --hint-from: translateY(4px);
+  }
+  &[data-state][data-state="delayed-open"],
+  &[data-state][data-state="instant-open"] {
+    animation: hint-in 180ms cubic-bezier(0.23, 1, 0.32, 1);
+  }
+  &[data-state][data-state="closed"] {
+    animation: hint-out 150ms ease forwards;
+  }
 }

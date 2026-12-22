@@ -2,17 +2,15 @@
 
 import { useEffect, useState, useRef, useCallback } from "react";
 import { useRouter, usePathname } from "next/navigation";
-import { SidebarInset, SidebarProvider } from "@onecli/ui/components/sidebar";
-import { DashboardSidebar } from "@dashboard/dashboard-sidebar";
-import { DashboardHeader } from "@dashboard/dashboard-header";
-import { SettingsNav } from "@dashboard/settings-nav";
-import { SettingsMobileNav } from "@dashboard/settings-mobile-nav";
 import { useAuth } from "@/providers/auth-provider";
-import { checkDashboardRedirect } from "@/lib/user-plan";
+import { parkReturn } from "@/lib/auth/post-auth-return";
 import { getDashboardRedirect } from "@/lib/dashboard/session-redirect";
 import { apiFetch } from "@/lib/api-fetch";
-import { isAgentPagePath } from "@/lib/navigation";
-import { PlanGateProvider } from "@/lib/plan-gate";
+import { ScreensShell } from "@/lib/dashboard/screens-shell/screens-shell";
+import { PendingDashboard } from "@/lib/dashboard/shell/pending-dashboard";
+import { PendingLanding } from "@/lib/dashboard/shell/pending-landing";
+import { isRedirectOnlyPath } from "@/lib/dashboard/redirect-only-routes";
+import { routeSkeleton } from "@dashboard/route-skeleton";
 
 export default function DashboardLayout({
   children,
@@ -28,18 +26,14 @@ export default function DashboardLayout({
     signOutRef.current = signOut;
   }, [signOut]);
 
-  // Both settings areas render the same left sub-nav pane: the org's
-  // (`/org/<id>/settings`) and the workspace's (`/w/<id>/settings`, which now
-  // holds General + Install).
-  const isSettings =
-    /^\/org\/[^/]+\/settings(\/|$)/.test(pathname) ||
-    /^\/w\/[^/]+\/settings(\/|$)/.test(pathname);
-  // The agent page owns its full height (its Chat section needs the raw
-  // cell), so the chrome skips the scrolling `max-w-6xl` container for it.
-  const isAgentPage = isAgentPagePath(pathname);
-
   useEffect(() => {
     if (!isLoading && !isAuthenticated) {
+      // An agent's connect link: back to it after sign-in, so the app the
+      // agent asked for is still asked for.
+      parkReturn(
+        window.location.pathname,
+        new URLSearchParams(window.location.search),
+      );
       router.replace("/auth/login");
     }
   }, [isLoading, isAuthenticated, router]);
@@ -79,24 +73,12 @@ export default function DashboardLayout({
       }
     }
 
-    try {
-      if (sessionData) {
-        const sessionRedirect = getDashboardRedirect(sessionData, pathname);
-        if (sessionRedirect) {
-          router.replace(sessionRedirect);
-          return;
-        }
+    if (sessionData) {
+      const sessionRedirect = getDashboardRedirect(sessionData, pathname);
+      if (sessionRedirect) {
+        router.replace(sessionRedirect);
+        return;
       }
-
-      if (!pathname.startsWith("/account")) {
-        const redirectTo = await checkDashboardRedirect();
-        if (redirectTo) {
-          router.replace(redirectTo);
-          return;
-        }
-      }
-    } catch {
-      // redirect checks failed (server down during deploy) — render dashboard anyway
     }
 
     setReady(true);
@@ -108,48 +90,28 @@ export default function DashboardLayout({
     }
   }, [isAuthenticated, initSession]);
 
-  if (isLoading || (isAuthenticated && !ready)) {
-    return (
-      <div className="flex h-svh items-center justify-center">
-        <div className="text-brand h-8 w-8 animate-spin rounded-full border-2 border-current border-t-transparent" />
-      </div>
-    );
-  }
+  // Sign-in and the session check: the shell's skeleton around the page's
+  // own, so a first load starts on the page's picture.
+  if (isLoading || (isAuthenticated && !ready))
+    return <PendingDashboard page={routeSkeleton(pathname)} />;
 
   if (!isAuthenticated) {
     return null;
   }
 
-  return (
-    <PlanGateProvider>
-      <SidebarProvider
-        className="bg-background h-svh overflow-hidden"
-        style={{ "--sidebar-width-icon": "2rem" } as React.CSSProperties}
-      >
-        <DashboardSidebar />
-        <SidebarInset className="bg-background min-w-0 overflow-hidden rounded-none md:border md:rounded-xl md:peer-data-[variant=inset]:shadow-none md:peer-data-[variant=inset]:peer-data-[state=collapsed]:ml-1">
-          <header className="flex h-12 shrink-0 items-center border-b">
-            <DashboardHeader />
-          </header>
-          <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
-            {isSettings && (
-              <aside className="hidden w-56 shrink-0 overflow-y-auto border-r px-6 pt-6 md:block">
-                <SettingsNav />
-              </aside>
-            )}
-            {isAgentPage ? (
-              children
-            ) : (
-              <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden">
-                {isSettings && <SettingsMobileNav />}
-                <main className="mx-auto min-w-0 max-w-6xl p-4 sm:p-6">
-                  {children}
-                </main>
-              </div>
-            )}
-          </div>
-        </SidebarInset>
-      </SidebarProvider>
-    </PlanGateProvider>
-  );
+  // An old address only forwards: its page renders nothing and the server's
+  // answer lands once this layout has mounted. Until it does, the landing
+  // skeleton stays up (the same one as the wait above, so nothing moves),
+  // instead of drawing the old page's scope around an empty panel. The page
+  // mounts in the skeleton's panel, so its redirect goes through and an
+  // error shows where the page would be.
+  if (isRedirectOnlyPath(pathname)) {
+    return <PendingLanding>{children}</PendingLanding>;
+  }
+
+  // Every page that renders draws the new shell: the organization's screens
+  // (`/o/<orgId>/...`), the person's own profile (`/account`), and the few
+  // others (the design gallery). The old shell is gone. No plan gate around
+  // it: that reads the old API, and these screens call only `/v2`.
+  return <ScreensShell>{children}</ScreensShell>;
 }

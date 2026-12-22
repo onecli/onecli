@@ -1,0 +1,311 @@
+import { z } from "@hono/zod-openapi";
+import type { OpenAPIHono } from "@hono/zod-openapi";
+import type { ApiEnv } from "../../types";
+import { isKeyPermission, KEY_PERMISSIONS } from "../../providers/types";
+import { flushGatewayCache } from "../gateway-invalidate";
+import {
+  AUDIT_ACTIONS,
+  AUDIT_RESOURCES,
+  AUDIT_SOURCE,
+  viaKeyOf,
+  withAuditTx,
+} from "../../services/audit-service";
+import {
+  createManagingKey,
+  getManagingKey,
+  listManagingKeys,
+  revokeManagingKey,
+} from "../../services/managing-key-service";
+import {
+  withAuthKeyCount,
+  withAuthKeyCounts,
+} from "../../services/auth-key-service";
+import { MAX_KEY_EXPIRY_DAYS, keyExpiry } from "../key-rules";
+import type { ManagingKeyView } from "../../services/managing-key-service";
+import {
+  canHashCredentials,
+  CREDENTIAL_PEPPER_MISSING_MESSAGE,
+} from "../credentials";
+import { pageArgs, pageQuerySchema, pageSchema, toPage } from "./cursor";
+import { errorJson, errorResponse } from "./errors";
+import { v2Route } from "./route";
+
+/**
+ * `/v2/keys`: a person's own managing keys in one organization. Every
+ * answer is the caller's own keys only. The token is in the create answer
+ * only, and that call refuses `Idempotency-Key`, so no copy is stored.
+ */
+
+const KEY_AUTH = { requireWorkspace: false } as const;
+
+const permissionSchema = z.enum(KEY_PERMISSIONS).openapi({
+  description:
+    "manage: every call that takes a key, except reading and answering what waits on a person. approve: reading and answering held calls (approvals), and nothing else. Neither includes the other. A call that takes a signed-in session only refuses every key.",
+});
+
+export const keySchema = z
+  .object({
+    id: z.string(),
+    name: z.string(),
+    permissions: z.array(permissionSchema),
+    createdVia: z.enum(["dashboard", "api", "migrated"]),
+    createdAt: z.string().openapi({ description: "ISO 8601." }),
+    expiresAt: z
+      .string()
+      .nullable()
+      .openapi({ description: "ISO 8601. null: no expiry." }),
+    lastUsedAt: z.string().nullable().openapi({
+      description: "ISO 8601, to the minute. null: never used.",
+    }),
+    authKeyCount: z.number().int().openapi({
+      description:
+        "The live auth keys of machine identities this key made. Revoking the key leaves them working, unless revokeAuthKeys=true.",
+    }),
+  })
+  .openapi("Key");
+
+export const createdKeySchema = keySchema
+  .extend({
+    key: z.string().openapi({
+      description:
+        "The key itself (oc_key_...). Shown here once. Store it now: it cannot be read again.",
+      example: "oc_key_exampleexampl_example",
+    }),
+  })
+  .openapi("CreatedKey");
+
+export const createKeyBodySchema = z
+  .object({
+    name: z.string().trim().min(1).max(64),
+    permissions: z
+      .array(permissionSchema)
+      .min(1)
+      .default(["manage"])
+      .openapi({ description: "Default: manage only." }),
+    expiresInDays: z
+      .number()
+      .int()
+      .min(1)
+      .max(MAX_KEY_EXPIRY_DAYS)
+      .nullable()
+      .optional()
+      .openapi({
+        description: "1 to 365. Unset: 90 days. null: no expiry.",
+      }),
+  })
+  .openapi("CreateKey");
+
+const keyIdParams = z.object({
+  id: z
+    .string()
+    .min(1)
+    .max(64)
+    .openapi({ param: { name: "id", in: "path" } }),
+});
+
+const toWire = (
+  key: ManagingKeyView & { authKeyCount: number },
+): z.infer<typeof keySchema> => ({
+  id: key.id,
+  name: key.name,
+  permissions: key.permissions.filter(isKeyPermission),
+  createdVia:
+    key.createdVia === "api" || key.createdVia === "migrated"
+      ? key.createdVia
+      : "dashboard",
+  createdAt: key.createdAt.toISOString(),
+  expiresAt: key.expiresAt?.toISOString() ?? null,
+  lastUsedAt: key.lastUsedAt?.toISOString() ?? null,
+  authKeyCount: key.authKeyCount,
+});
+
+export const listKeysRoute = v2Route({
+  method: "get",
+  path: "/keys",
+  auth: "user",
+  authOptions: KEY_AUTH,
+  summary: "List your keys",
+  description:
+    "Your own live managing keys in this organization, newest first. Never the key itself.",
+  request: { query: pageQuerySchema },
+  responses: {
+    200: {
+      description: "One page of keys.",
+      content: { "application/json": { schema: pageSchema(keySchema) } },
+    },
+  },
+});
+
+export const createKeyRoute = v2Route({
+  method: "post",
+  path: "/keys",
+  auth: "user",
+  authOptions: { ...KEY_AUTH, keys: false },
+  idempotency: "refuse",
+  summary: "Make a key",
+  description:
+    "Makes a managing key and returns it once. Needs a signed-in session: a key can never make a key (403 session_required).",
+  request: {
+    body: {
+      required: true,
+      content: { "application/json": { schema: createKeyBodySchema } },
+    },
+  },
+  responses: {
+    201: {
+      description: "The new key, with the key itself shown once.",
+      content: { "application/json": { schema: createdKeySchema } },
+    },
+    409: errorJson("You already have a live key with this name."),
+    503: errorJson(
+      "This server cannot make keys: its CREDENTIAL_PEPPER_SECRET setting is missing or too short.",
+    ),
+  },
+});
+
+export const getKeyRoute = v2Route({
+  method: "get",
+  path: "/keys/{id}",
+  auth: "user",
+  authOptions: KEY_AUTH,
+  summary: "Read one of your keys",
+  description: "One of your own live keys. Never the key itself.",
+  request: { params: keyIdParams },
+  responses: {
+    200: {
+      description: "The key.",
+      content: { "application/json": { schema: keySchema } },
+    },
+    404: errorJson("No such key of yours."),
+  },
+});
+
+export const deleteKeyRoute = v2Route({
+  method: "delete",
+  path: "/keys/{id}",
+  auth: "user",
+  authOptions: KEY_AUTH,
+  summary: "Revoke one of your keys",
+  description:
+    "Turns one of your own keys off for good. It stops at once, and the agent sessions it started end. The auth keys it made keep working, unless revokeAuthKeys=true.",
+  request: {
+    params: keyIdParams,
+    query: z.object({
+      revokeAuthKeys: z.enum(["true", "false"]).optional().openapi({
+        description:
+          "true: also revoke the auth keys this key made. Left out: false.",
+      }),
+    }),
+  },
+  responses: {
+    204: { description: "Revoked." },
+    404: errorJson("No such key of yours."),
+  },
+});
+
+/**
+ * Tells the gateway the sessions on these vaults ended with their key, so
+ * their tokens stop at once. Never rejects.
+ */
+const flushEndedSessions = async (vaultIds: readonly string[]) => {
+  await Promise.all(
+    vaultIds.map((workspaceId) => flushGatewayCache({ workspaceId })),
+  );
+};
+
+/** Mounts the key routes on the `/v2` app. */
+export const registerKeyRoutes = (app: OpenAPIHono<ApiEnv>) => {
+  app.openapi(listKeysRoute, async (c) => {
+    const auth = c.get("auth");
+    const query = c.req.valid("query");
+    const scope = { list: "keys", organizationId: auth.organizationId };
+    const rows = await listManagingKeys(
+      auth.organizationId,
+      auth.userId,
+      pageArgs(query, scope),
+    );
+    const page = toPage(rows, query, scope);
+    const data = await withAuthKeyCounts(auth.organizationId, page.data);
+    return c.json({ data: data.map(toWire), nextCursor: page.nextCursor }, 200);
+  });
+
+  app.openapi(createKeyRoute, async (c) => {
+    // A key never gets here: `keys: false` refuses it in the auth step.
+    const auth = c.get("auth");
+    const body = c.req.valid("json");
+    if (!canHashCredentials()) {
+      return errorResponse(c, "unavailable", CREDENTIAL_PEPPER_MISSING_MESSAGE);
+    }
+    // Fail closed: the key and its audit row commit together.
+    const { key, token } = await withAuditTx(
+      (tx) =>
+        createManagingKey(
+          {
+            organizationId: auth.organizationId,
+            userId: auth.userId,
+            name: body.name,
+            permissions: body.permissions,
+            expiresAt: keyExpiry(body.expiresInDays),
+            createdVia: "dashboard",
+          },
+          tx,
+        ),
+      (made) => ({
+        organizationId: auth.organizationId,
+        userId: auth.userId,
+        userEmail: auth.userEmail,
+        action: AUDIT_ACTIONS.CREATE,
+        resource: AUDIT_RESOURCES.API_KEY,
+        source: AUDIT_SOURCE.API,
+        metadata: {
+          keyId: made.key.id,
+          name: made.key.name,
+          permissions: made.key.permissions,
+          expiresAt: made.key.expiresAt?.toISOString() ?? null,
+        },
+      }),
+    );
+    // A new key has made no auth key yet.
+    return c.json({ ...toWire({ ...key, authKeyCount: 0 }), key: token }, 201);
+  });
+
+  app.openapi(getKeyRoute, async (c) => {
+    const auth = c.get("auth");
+    const { id } = c.req.valid("param");
+    const key = await getManagingKey(auth.organizationId, auth.userId, id);
+    return c.json(
+      toWire(await withAuthKeyCount(auth.organizationId, key)),
+      200,
+    );
+  });
+
+  app.openapi(deleteKeyRoute, async (c) => {
+    const auth = c.get("auth");
+    const { id } = c.req.valid("param");
+    const revokeAuthKeys = c.req.valid("query").revokeAuthKeys === "true";
+    const revoked = await withAuditTx(
+      (tx) =>
+        revokeManagingKey(auth.organizationId, auth.userId, id, tx, {
+          revokeAuthKeys,
+        }),
+      (key) => ({
+        organizationId: auth.organizationId,
+        userId: auth.userId,
+        userEmail: auth.userEmail,
+        action: AUDIT_ACTIONS.DELETE,
+        resource: AUDIT_RESOURCES.API_KEY,
+        source: AUDIT_SOURCE.API,
+        metadata: {
+          keyId: key.id,
+          name: key.name,
+          ...viaKeyOf(auth),
+          endedSessionVaults: key.endedSessionVaultIds.length,
+          endedSessions: key.endedSessionCount,
+          revokedAuthKeys: key.revokedAuthKeyCount,
+        },
+      }),
+    );
+    await flushEndedSessions(revoked.endedSessionVaultIds);
+    return c.body(null, 204);
+  });
+};

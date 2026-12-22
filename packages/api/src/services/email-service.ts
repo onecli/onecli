@@ -31,16 +31,21 @@ interface SendEmailOptions {
   scheduledAt?: string;
   /** Skip the duplicate check (e.g. for forwarding replies that may repeat). */
   skipDuplicateCheck?: boolean;
+  /** Mail to the OneCLI team's own inbox. It carries no unsubscribe
+   *  headers (one click, or a scanner following it, would block the inbox
+   *  for good) and skips the bad-email check (one bounce must not stop it). */
+  internal?: boolean;
 }
 
 /**
  * Send an email via Resend with bad-email and duplicate checks.
  *
- * 1. Checks `resend_bad_emails` — skips bounced/complained addresses.
- * 2. Checks `resend_webhooks` — prevents duplicate sends for the same
+ * 1. Checks `email_suppressions` — skips bounced/complained addresses
+ *    (not for `internal` mail).
+ * 2. Checks `email_events` — prevents duplicate sends for the same
  *    recipient + subject combo.
  * 3. Sends via Resend API.
- * 4. Logs a synthetic "email.sent" row into `resend_webhooks` so future
+ * 4. Logs a synthetic "email.sent" row into `email_events` so future
  *    duplicate checks and the webhook table stay consistent.
  *
  * Returns the Resend message ID on success, or null if skipped/failed.
@@ -63,13 +68,16 @@ export const sendEmail = async (
     html,
     scheduledAt,
     skipDuplicateCheck,
+    internal = false,
   } = opts;
 
   // 1. Skip bad emails (bounced / complained)
-  const bad = await db.resendBadEmail.findFirst({
-    where: { email: to },
-    select: { id: true },
-  });
+  const bad = internal
+    ? null
+    : await db.resendBadEmail.findFirst({
+        where: { email: to },
+        select: { id: true },
+      });
   if (bad) {
     logger.info({ email: to, subject }, "skipping email — bad email");
     return null;
@@ -92,8 +100,9 @@ export const sendEmail = async (
 
   // 3. Send via Resend. Unsubscribe headers only when a token can be
   // minted — with no UNSUBSCRIBE_TOKEN_SECRET the URL would be forgeable,
-  // so the mail goes out without the one-click headers instead.
-  const unsubscribeUrl = buildUnsubscribeUrl(to);
+  // so the mail goes out without the one-click headers instead. Internal
+  // mail never carries them.
+  const unsubscribeUrl = internal ? null : buildUnsubscribeUrl(to);
   const payload: Record<string, unknown> = {
     from,
     to: [to],
@@ -162,7 +171,7 @@ export const buildUnsubscribeUrl = (email: string): string | null => {
 
 /**
  * Cancel any scheduled (not yet sent) emails for a recipient.
- * Looks up "email.scheduled" rows in resend_webhooks, extracts the
+ * Looks up "email.scheduled" rows in email_events, extracts the
  * Resend ID, and calls the Resend cancel API.
  */
 export const cancelScheduledEmails = async (

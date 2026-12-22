@@ -7,6 +7,7 @@ import {
 import { endpointMatches } from "../endpoint-match";
 import { hostMatches } from "../../../lib/path-match";
 import { classifyGraphqlBody } from "../graphql";
+import { classifyLfsBatchBody, isLfsBatchPath } from "../lfs";
 import type { OldCondition, PolicyRequest } from "../types";
 
 /** Look up a catalog tool by (provider, toolId) — mirrors resolvePermissionChanges. */
@@ -30,12 +31,9 @@ export interface RuleVariant {
 }
 
 /**
- * Port of `policy-rule-service.ts::allRuleVariants` — the paths×methods a tool
- * fans into. The gateway evaluates the stored rows; the new engine re-expands
- * via the catalog. The translator only emits an app-target when a group's stored
- * variants EXACTLY equal this expansion (translate/app-permission.ts), so the
- * re-expansion is always faithful; any drift falls back to verbatim network
- * rules. Also used by the corpus tests to generate catalog-consistent rows.
+ * The paths×methods a tool fans into: its path plus aliases, times its methods
+ * (`null` = any method). The gateway re-expands an app target the same way
+ * (`catalog.rs::app_target_matches`).
  */
 export const allRuleVariants = (tool: AppTool): RuleVariant[] => {
   const paths = [tool.pathPattern, ...(tool.aliasPatterns ?? [])];
@@ -48,8 +46,9 @@ export const allRuleVariants = (tool: AppTool): RuleVariant[] => {
 /**
  * Does `request` hit any tool in an app target? A tool matches when the request
  * host matches the tool's host and any of its path×method variants matches
- * (subject to the rule's conditions), and - for a `graphqlOps`-tagged tool -
- * when the fail-closed body classifier agrees with the tool's operation kind.
+ * (subject to the rule's conditions), and - for a `graphqlOps`-tagged tool, or
+ * an `lfsOps`-tagged tool on a Git LFS batch request - when the fail-closed
+ * body classifier agrees with the tool's operation kind.
  * An unknown toolId matches nothing.
  */
 export const appTargetMatches = (
@@ -72,6 +71,14 @@ export const appTargetMatches = (
         ? "mutation"
         : classifyGraphqlBody(request.body);
       if (classified !== tool.graphqlOps) return false;
+    }
+    if (tool.lfsOps && isLfsBatchPath(request.path)) {
+      // The same rule for a URL query string: it fails closed to "upload".
+      // Mirrors catalog.rs.
+      const classified = request.path.includes("?")
+        ? "upload"
+        : classifyLfsBatchBody(request.body);
+      if (classified !== tool.lfsOps) return false;
     }
     return allRuleVariants(tool).some((v) =>
       endpointMatches(request, {

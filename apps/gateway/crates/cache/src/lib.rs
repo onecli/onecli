@@ -2,13 +2,20 @@
 //!
 //! Two backends behind one trait, selected at startup by the composition
 //! root (`wiring`):
-//! Redis (`ConnectionManager`, ElastiCache with TLS + AUTH) when `REDIS_HOST`
-//! is set, else an in-memory `DashMap` for single-instance deployments.
+//! the build's shared store when one is configured (`SHARED_STORE_URL`),
+//! else an in-memory `DashMap` for single-instance deployments.
 //!
 //! All values are serialized to JSON — the `CacheStore` trait is
 //! type-agnostic. Consumers use namespaced keys to avoid collisions
-//! (e.g., `connect:{token}:{host}`, `cred:{user}:{host}`).
+//! (e.g., `connect:v2:{org}:{workspace}:{agent}:{host}`).
+//!
+//! A key is never logged whole. Keys are built from ids only, but a key is
+//! still the one place a caller's input reaches a log line from this layer,
+//! so both stores log [`loggable_key`]: the namespace and a short hash.
 
+pub mod flush;
+
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -16,6 +23,31 @@ use dashmap::DashMap;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tracing::warn;
+
+/// What a log line may say about a cache key: its namespace (the text before
+/// the first `:`) and the first 12 hex digits of a SHA-256 of the whole key.
+/// The hash tells two keys apart across log lines and says nothing about what
+/// is in them. Both stores log this, never the key.
+#[must_use]
+pub fn loggable_key(key: &str) -> String {
+    let namespace = key.split_once(':').map_or("", |(ns, _)| ns);
+    let digest = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
+    let short = hex::encode(&digest.as_ref()[..6]);
+    format!("{namespace}:#{short}")
+}
+
+/// The store could not do what was asked: a shared store that is down or
+/// refused the command. The store logs why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreUnavailable;
+
+impl std::fmt::Display for StoreUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the cache store could not be reached")
+    }
+}
+
+impl std::error::Error for StoreUnavailable {}
 
 /// Generic key-value cache with TTL.
 ///
@@ -29,15 +61,33 @@ pub trait CacheStore: Send + Sync {
     /// Get a value by key. Returns `None` on miss or expiry.
     async fn get_raw(&self, key: &str) -> Option<String>;
 
+    /// [`get_raw`](Self::get_raw), telling a miss (`Ok(None)`) from a store
+    /// that could not be read. A store that cannot fail keeps this default.
+    async fn try_get_raw(&self, key: &str) -> Result<Option<String>, StoreUnavailable> {
+        Ok(self.get_raw(key).await)
+    }
+
     /// Set a raw string value with a TTL in seconds.
     async fn set_raw(&self, key: &str, value: &str, ttl_secs: u64);
 
     /// Delete a key.
-    #[allow(dead_code)]
     async fn del(&self, key: &str);
+
+    /// [`del`](Self::del), saying when the store did not take it. A store
+    /// that cannot fail keeps this default.
+    async fn try_del(&self, key: &str) -> Result<(), StoreUnavailable> {
+        self.del(key).await;
+        Ok(())
+    }
 
     /// Delete all keys matching a prefix.
     async fn del_by_prefix(&self, prefix: &str);
+
+    /// Delete every key that starts with `head` and holds `part` anywhere
+    /// after it: a family of keys with a segment that varies between the
+    /// two, such as the connect cache's version before the ids it is fenced
+    /// by. One pass over the store, whatever the segment holds.
+    async fn del_by_parts(&self, head: &str, part: &str);
 
     /// Atomically increment a counter at `key`.
     /// Sets TTL only on first increment (new key / expired key).
@@ -49,39 +99,61 @@ pub trait CacheStore: Send + Sync {
     async fn incrby(&self, key: &str, amount: u64, ttl_secs: u64) -> Option<u64>;
 }
 
+/// A cached value as `T`. One that does not decode is a miss.
+fn decode<T: DeserializeOwned>(key: &str, raw: &str) -> Option<T> {
+    match serde_json::from_str(raw) {
+        Ok(val) => Some(val),
+        Err(e) => {
+            // Never the error's text: serde quotes the input it choked
+            // on, and the input is the cached value.
+            warn!(
+                key = %loggable_key(key),
+                error = ?e.classify(),
+                line = e.line(),
+                column = e.column(),
+                "cache deserialization failed, treating as miss"
+            );
+            None
+        }
+    }
+}
+
 /// Extension methods for typed get/set on any `CacheStore`.
 impl dyn CacheStore + '_ {
     /// Get a typed value by key.
     pub async fn get<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
-        let raw = self.get_raw(key).await?;
-        match serde_json::from_str(&raw) {
-            Ok(val) => Some(val),
-            Err(e) => {
-                warn!(key, error = %e, "cache deserialization failed, treating as miss");
-                None
-            }
-        }
+        decode(key, &self.get_raw(key).await?)
+    }
+
+    /// [`get`](Self::get), telling a miss (`Ok(None)`) from a store that
+    /// could not be read.
+    pub async fn try_get<T: DeserializeOwned>(
+        &self,
+        key: &str,
+    ) -> Result<Option<T>, StoreUnavailable> {
+        Ok(self
+            .try_get_raw(key)
+            .await?
+            .and_then(|raw| decode(key, &raw)))
     }
 
     /// Set a typed value with TTL.
     pub async fn set<T: Serialize>(&self, key: &str, value: &T, ttl_secs: u64) {
         match serde_json::to_string(value) {
             Ok(raw) => self.set_raw(key, &raw, ttl_secs).await,
-            Err(e) => warn!(key, error = %e, "cache serialization failed, value not cached"),
+            Err(e) => warn!(
+                key = %loggable_key(key),
+                error = ?e.classify(),
+                "cache serialization failed, value not cached"
+            ),
         }
     }
 }
 
-/// Whether a non-blank REDIS_HOST is configured (shared by both stores).
-pub fn redis_host_configured() -> bool {
-    std::env::var("REDIS_HOST").is_ok_and(|v| !v.trim().is_empty())
-}
-
 /// The in-memory cache store (single-instance deployments, unit tests).
 ///
-/// Backend selection lives in the composition root (`wiring`): Redis when
-/// `REDIS_HOST` is set (the licensed multi-instance backend in `ee::ha`),
-/// else this store. This module never reaches into the licensed code.
+/// Backend selection lives in the composition root (`wiring`): the build's
+/// shared stores hook when it has one, else this store.
 pub fn in_memory() -> std::sync::Arc<dyn CacheStore> {
     std::sync::Arc::new(InMemoryCacheStore::new())
 }
@@ -93,21 +165,43 @@ struct CachedEntry {
     expires_at: Instant,
 }
 
-/// In-memory cache backed by `DashMap`. Used when `REDIS_HOST` is not set
-/// (single-instance deployments).
+/// In-memory cache backed by `DashMap`. Used when no shared store is
+/// configured (single-instance deployments).
 ///
-/// Expired entries are evicted lazily on read — no background reaper.
-/// Acceptable for the gateway's bounded key space (one entry per
-/// agent×host pair), but not suitable for unbounded key sets.
+/// An expired entry goes when it is read, and every write sweeps the rest
+/// at most once per [`SWEEP_EVERY`]. The sweep matters because the keys hold
+/// session ids: an agent session that has ended is never read again, so
+/// without it each one would leave its entries here for the life of the
+/// process.
 struct InMemoryCacheStore {
     map: DashMap<String, CachedEntry>,
+    last_sweep: Mutex<Instant>,
 }
+
+/// How often a write sweeps expired entries.
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
 
 impl InMemoryCacheStore {
     pub fn new() -> Self {
         Self {
             map: DashMap::new(),
+            last_sweep: Mutex::new(Instant::now()),
         }
+    }
+
+    /// Drop every expired entry, at most once per [`SWEEP_EVERY`].
+    fn sweep_if_due(&self, now: Instant) {
+        {
+            let mut last = self
+                .last_sweep
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if now.saturating_duration_since(*last) < SWEEP_EVERY {
+                return;
+            }
+            *last = now;
+        }
+        self.map.retain(|_, entry| entry.expires_at > now);
     }
 }
 
@@ -126,6 +220,7 @@ impl CacheStore for InMemoryCacheStore {
 
     async fn set_raw(&self, key: &str, value: &str, ttl_secs: u64) {
         let now = Instant::now();
+        self.sweep_if_due(now);
         let expires_at = now
             .checked_add(Duration::from_secs(ttl_secs))
             .unwrap_or(now + Duration::from_secs(86_400 * 365));
@@ -147,12 +242,20 @@ impl CacheStore for InMemoryCacheStore {
         self.map.retain(|key, _| !key.starts_with(prefix));
     }
 
+    async fn del_by_parts(&self, head: &str, part: &str) {
+        self.map.retain(|key, _| {
+            key.strip_prefix(head)
+                .is_none_or(|rest| !rest.contains(part))
+        });
+    }
+
     async fn incr(&self, key: &str, ttl_secs: u64) -> Option<u64> {
         self.incrby(key, 1, ttl_secs).await
     }
 
     async fn incrby(&self, key: &str, amount: u64, ttl_secs: u64) -> Option<u64> {
         let now = Instant::now();
+        self.sweep_if_due(now);
         let ttl = Duration::from_secs(ttl_secs);
 
         let mut entry = self.map.entry(key.to_string()).or_insert(CachedEntry {
@@ -177,6 +280,23 @@ impl CacheStore for InMemoryCacheStore {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// A loggable key keeps the namespace, hides the rest, and tells keys
+    /// apart.
+    #[test]
+    fn loggable_key_hides_all_but_the_namespace() {
+        let a = loggable_key("connect:v2:org_1:ws_1:session_1:api.example.com");
+        let b = loggable_key("connect:v2:org_1:ws_1:session_2:api.example.com");
+        assert!(a.starts_with("connect:#"), "{a}");
+        assert_eq!(a.len(), "connect:#".len() + 12);
+        assert!(!a.contains("session_1") && !a.contains("org_1"), "{a}");
+        assert_ne!(a, b);
+        assert_eq!(
+            a,
+            loggable_key("connect:v2:org_1:ws_1:session_1:api.example.com")
+        );
+        assert!(loggable_key("no_namespace").starts_with(":#"));
+    }
 
     /// Helper: create a store as `Arc<dyn CacheStore>` to test the dyn path.
     fn new_store() -> Arc<dyn CacheStore> {
@@ -207,6 +327,21 @@ mod tests {
         assert!(result.is_none());
     }
 
+    /// An entry nobody reads again (an ended session's) does not stay.
+    #[tokio::test]
+    async fn a_write_sweeps_expired_entries_nobody_reads() {
+        let store = InMemoryCacheStore::new();
+        store.set_raw("ended", "v", 0).await;
+        store.set_raw("live", "v", 600).await;
+        assert_eq!(store.map.len(), 2);
+        // Not due yet: nothing is swept.
+        store.sweep_if_due(Instant::now());
+        assert_eq!(store.map.len(), 2);
+        store.sweep_if_due(Instant::now() + SWEEP_EVERY);
+        assert_eq!(store.map.len(), 1);
+        assert!(store.map.contains_key("live"));
+    }
+
     #[tokio::test]
     async fn del_removes_entry() {
         let store = new_store();
@@ -217,26 +352,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn del_by_parts_removes_the_keys_holding_the_part_after_the_head() {
+        let store = new_store();
+        let keys = [
+            "connect:v2:acc1:ws1:s:host",
+            "connect:v1:acc1:ws1:s:host",
+            "connect:v2:acc1:ws2:s:host",
+            "connect:v2:acc2:ws1:s:host",
+            "rate:acc1:ws1:",
+        ];
+        for key in keys {
+            store.set(key, &"v", 60).await;
+        }
+
+        store.del_by_parts("connect:", ":acc1:ws1:").await;
+
+        let mut left = Vec::new();
+        for key in keys {
+            if store.get::<String>(key).await.is_some() {
+                left.push(key);
+            }
+        }
+        assert_eq!(left, &keys[2..]);
+    }
+
+    #[tokio::test]
     async fn del_by_prefix_removes_matching_entries() {
         let store = new_store();
-        store.set("connect:acc1:tok1:host1", &"v1", 60).await;
-        store.set("connect:acc1:tok2:host2", &"v2", 60).await;
-        store.set("connect:acc2:tok3:host3", &"v3", 60).await;
+        store.set("connect:acc1:session1:host1", &"v1", 60).await;
+        store.set("connect:acc1:session2:host2", &"v2", 60).await;
+        store.set("connect:acc2:session3:host3", &"v3", 60).await;
         store.set("rate:rule1:tok1:123", &"1", 60).await;
 
         store.del_by_prefix("connect:acc1:").await;
 
         assert!(store
-            .get::<String>("connect:acc1:tok1:host1")
+            .get::<String>("connect:acc1:session1:host1")
             .await
             .is_none());
         assert!(store
-            .get::<String>("connect:acc1:tok2:host2")
+            .get::<String>("connect:acc1:session2:host2")
             .await
             .is_none());
         assert_eq!(
             store
-                .get::<String>("connect:acc2:tok3:host3")
+                .get::<String>("connect:acc2:session3:host3")
                 .await
                 .as_deref(),
             Some("v3")
