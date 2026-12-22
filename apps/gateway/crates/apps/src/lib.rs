@@ -62,6 +62,12 @@ pub enum HostPattern {
     /// Match any hostname ending with the suffix, strictly longer than the suffix
     /// (e.g., `"-aiplatform.googleapis.com"` matches `"us-central1-aiplatform.googleapis.com"`).
     Suffix(&'static str),
+    /// The hosts the connection itself declares, under
+    /// [`DECLARED_HOSTS_KEY`] in its credentials and metadata (a custom OAuth
+    /// app). Matches no hostname statically: the gateway selects such a
+    /// connection only for a host it declares ([`declares_host`]), so the rule
+    /// is invisible to every host-only lookup (guidance, policy, finalizers).
+    Declared,
 }
 
 /// A host pattern and its injection strategy for an app provider.
@@ -88,6 +94,7 @@ impl HostPattern {
         match self {
             Self::Exact(host) => *host == hostname,
             Self::Suffix(suffix) => hostname.ends_with(suffix) && hostname.len() > suffix.len(),
+            Self::Declared => false,
         }
     }
 }
@@ -149,8 +156,9 @@ impl TenantTokenUrl {
     }
 }
 
-/// A refresh destination controlled by the provider, never an arbitrary URL
-/// read from a connection. Tenant endpoints have no fixed fallback.
+/// A refresh destination controlled by the provider, or, for a custom OAuth
+/// app, by the admin who configured it: never an arbitrary URL a request or
+/// an agent can choose. Tenant and declared endpoints have no fixed fallback.
 #[derive(Debug, Clone, Copy)]
 pub enum TokenEndpoint {
     Fixed {
@@ -160,6 +168,45 @@ pub enum TokenEndpoint {
         alternates: &'static [&'static str],
     },
     Tenant(TenantTokenUrl),
+    /// The token URL of an admin-configured custom OAuth app, which the API
+    /// validated and wrote into the connection's encrypted credentials under
+    /// `url_field` at connect time. Used only as a public `https` URL with no
+    /// credentials, port or fragment ([`declared_token_url`]).
+    Declared { url_field: &'static str },
+}
+
+impl TokenEndpoint {
+    /// Whether the endpoint is per connection (tenant or declared) rather
+    /// than the provider's own: such a request never follows a redirect, and
+    /// its errors never echo the transport's text, which names the host.
+    fn per_connection(&self) -> bool {
+        matches!(self, Self::Tenant(_) | Self::Declared { .. })
+    }
+}
+
+/// A declared token URL as sent: `https`, a public DNS name (at least two
+/// labels, an alphabetic top label, never an IP literal or `localhost`), no
+/// userinfo, port or fragment. `None` for anything else.
+#[must_use]
+pub fn declared_token_url(raw: &str) -> Option<String> {
+    let url = reqwest::Url::parse(raw.trim()).ok()?;
+    let host = url.host_str()?;
+    let valid = url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.fragment().is_none()
+        && is_public_hostname(host);
+    valid.then(|| url.to_string())
+}
+
+/// A bare hostname with at least two labels whose last label starts with a
+/// letter: never an IP literal, `localhost` or another single-label name.
+fn is_public_hostname(host: &str) -> bool {
+    is_bare_hostname(host)
+        && host
+            .rsplit_once('.')
+            .is_some_and(|(_, tld)| tld.starts_with(|c: char| c.is_ascii_alphabetic()))
 }
 
 /// Lifetimes requested on every renewal, in seconds. Some older OAuth clients
@@ -201,15 +248,19 @@ pub struct RefreshConfig {
 }
 
 impl RefreshConfig {
-    /// Resolve a statically allowlisted endpoint or build a tenant endpoint
-    /// from a validated stored host. An invalid tenant host returns `None`,
-    /// never a fallback that would receive another account's credentials.
+    /// Resolve a statically allowlisted endpoint, build a tenant endpoint
+    /// from a validated stored host, or read a validated declared URL. An
+    /// invalid tenant host or declared URL returns `None`, never a fallback
+    /// that would receive another account's credentials.
     #[must_use]
     pub fn endpoint_for_connection(&self, creds: &serde_json::Value) -> Option<String> {
         match self.endpoint {
             TokenEndpoint::Tenant(tenant) => {
                 let host = creds.get(tenant.host_field).and_then(|v| v.as_str())?;
                 tenant.url_for(host)
+            }
+            TokenEndpoint::Declared { url_field } => {
+                declared_token_url(creds.get(url_field).and_then(|v| v.as_str())?)
             }
             TokenEndpoint::Fixed { url, alternates } => Some(
                 creds
@@ -256,6 +307,24 @@ impl RefreshConfig {
         }
     }
 }
+
+/// Refresh config for a custom OAuth app: the standard RFC 6749 refresh at
+/// the token URL the connection was issued by, client pair in a form body.
+/// BYO OAuth app only, so the env vars exist purely for the shared signature.
+/// A rotated refresh token (Box issues single-use ones) replaces the stored
+/// one; `invalid_grant` asks the user to reconnect.
+static CUSTOM_OAUTH_REFRESH: RefreshConfig = RefreshConfig {
+    endpoint: TokenEndpoint::Declared {
+        url_field: "token_url",
+    },
+    requested_lifetimes: None,
+    client_id_env: "CUSTOM_OAUTH_CLIENT_ID",
+    client_secret_env: "CUSTOM_OAUTH_CLIENT_SECRET",
+    body_format: TokenBodyFormat::Form,
+    client_auth: ClientCredentialMethod::Body,
+    max_lifetime_secs: None,
+    stale_token_error_codes: &[],
+};
 
 /// Salesforce's lifetime cap for a refreshed token. Matches the API's
 /// `ASSUMED_TOKEN_LIFETIME_SECONDS` for a freshly connected one (10 minutes,
@@ -2894,6 +2963,27 @@ static APP_PROVIDERS: &[AppProvider] = &[
         finalizer: None,
         body_transform: None,
     },
+    AppProvider {
+        provider: CUSTOM_OAUTH_PROVIDER,
+        display_name: "Custom OAuth app",
+        // Any API with standard OAuth 2.0 sign-in, through an app the admin
+        // registered with it. `Authorization: Bearer` on every path of the
+        // hosts the connection declares, and nowhere else.
+        host_rules: &[HostRule {
+            pattern: HostPattern::Declared,
+            path_prefix: None,
+            strategy: AuthStrategy::Bearer,
+            intercept: false,
+            credential_host_field: None,
+        }],
+        refresh: Some(&CUSTOM_OAUTH_REFRESH),
+        metadata_headers: &[],
+        credential_headers: &[],
+        credential_params: &[],
+        host_rewrite: None,
+        finalizer: None,
+        body_transform: None,
+    },
 ];
 
 // ── Public API ─────────────────────────────────────────────────────────
@@ -3227,6 +3317,45 @@ pub fn is_bare_hostname(host: &str) -> bool {
         })
 }
 
+/// The provider id of a custom OAuth app (`packages/api/src/apps/custom-oauth.ts`).
+pub const CUSTOM_OAUTH_PROVIDER: &str = "custom-oauth";
+
+/// The credentials and metadata key holding the hosts a declared-host
+/// connection injects on: a JSON array of bare hostnames.
+pub const DECLARED_HOSTS_KEY: &str = "api_hosts";
+
+/// Whether `provider` injects on the hosts each connection declares
+/// ([`HostPattern::Declared`]) rather than on fixed hosts.
+#[must_use]
+pub fn declares_hosts(provider: &str) -> bool {
+    provider_by_id(provider).is_some_and(|app| {
+        app.host_rules
+            .iter()
+            .any(|r| matches!(r.pattern, HostPattern::Declared))
+    })
+}
+
+/// Whether a declared-host connection's `stored` credentials or metadata
+/// (an object with a [`DECLARED_HOSTS_KEY`] array) declare `hostname`.
+/// Compares full normalized hosts, and only public hostnames count, so a
+/// missing, malformed or URL-shaped entry declares nothing (fail-closed).
+#[must_use]
+pub fn declares_host(provider: &str, stored: Option<&serde_json::Value>, hostname: &str) -> bool {
+    if !declares_hosts(provider) {
+        return false;
+    }
+    let hostname = normalize_host(hostname);
+    stored
+        .and_then(|v| v.get(DECLARED_HOSTS_KEY))
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|hosts| {
+            hosts.iter().filter_map(serde_json::Value::as_str).any(|h| {
+                let h = h.trim().to_ascii_lowercase();
+                is_public_hostname(&h) && h == hostname
+            })
+        })
+}
+
 /// Return the path pattern for the first matching host rule of a provider.
 /// For providers with multiple rules on the same host, use `build_app_injection_rules` instead.
 #[cfg(test)]
@@ -3306,9 +3435,12 @@ pub fn build_app_injection_rules(
         return vec![];
     };
 
+    // A declared-host rule is built for whatever host it is asked about: the
+    // caller selected the connection for this host and its host gate
+    // (`declares_host`) already refused every host it does not declare.
     app.host_rules
         .iter()
-        .filter(|r| host_rule_matches(r, hostname))
+        .filter(|r| host_rule_matches(r, hostname) || matches!(r.pattern, HostPattern::Declared))
         .map(|rule| {
             let pattern = rule
                 .path_prefix
@@ -3399,6 +3531,8 @@ pub fn injection_surface_samples() -> Vec<(&'static str, String, String)> {
             let host = match r.pattern {
                 HostPattern::Exact(h) => h.to_string(),
                 HostPattern::Suffix(s) => format!("probe{s}"),
+                // No static host: a policy names the host itself.
+                HostPattern::Declared => continue,
             };
             let path = r
                 .path_prefix
@@ -3655,12 +3789,13 @@ async fn token_endpoint_body(resp: reqwest::Response) -> serde_json::Value {
 ///
 /// `creds` is the connection's stored credentials: the endpoint is the
 /// provider's own, an allowlisted `token_endpoint`, or,
-/// for a per-account provider, built from the connection's validated host
+/// for a per-account provider, built from the connection's validated host,
+/// or, for a custom OAuth app, its validated declared token URL
 /// (see [`RefreshConfig::endpoint_for_connection`]).
 ///
 /// Bounded by [`REFRESH_REQUEST_TIMEOUT`]: callers hold a cross-instance lock
 /// for the duration, so a provider that never answers must not hold it forever.
-/// Tenant endpoints never follow redirects. Providers with requested lifetimes
+/// Tenant and declared endpoints never follow redirects. Providers with requested lifetimes
 /// require a successful response, nonempty access and rotated refresh tokens,
 /// and a positive integer expiry (defaulting to, and capped at, the requested
 /// access lifetime). An optional token type must be Bearer. Tokens may not
@@ -3688,7 +3823,7 @@ pub async fn refresh_access_token(
     };
 
     let mut client = reqwest::Client::builder();
-    if matches!(config.endpoint, TokenEndpoint::Tenant(_)) {
+    if config.endpoint.per_connection() {
         client = client.redirect(reqwest::redirect::Policy::none());
     }
     let mut req = client
@@ -3736,8 +3871,7 @@ pub async fn refresh_access_token(
         }
     };
     let resp = req.send().await.map_err(|error| {
-        if matches!(config.endpoint, TokenEndpoint::Tenant(_))
-            || config.requested_lifetimes.is_some()
+        if config.endpoint.per_connection() || config.requested_lifetimes.is_some()
         {
             anyhow::anyhow!("refresh request failed")
         } else {
@@ -5548,6 +5682,7 @@ mod tests {
                 let host = match rule.pattern {
                     HostPattern::Exact(h) => h,
                     HostPattern::Suffix(_) => continue, // suffix rules don't share hosts
+                    HostPattern::Declared => continue,  // no static host
                 };
                 let entry = hosts.entry(host).or_default();
                 if rule.path_prefix.is_some() {
@@ -8551,6 +8686,163 @@ Some("https://test.salesforce.com/services/oauth2/token")
             assert_eq!(error.is::<CredentialRevoked>(), revoked, "{status}: {body}");
             assert!(!format!("{error:#}").contains("secret"));
         }
+    }
+
+    /// A custom OAuth app refreshes with the standard form body and keeps the
+    /// rotated refresh token (Box's are single-use), and a refused refresh
+    /// token asks for a reconnect without echoing the provider's text.
+    #[tokio::test]
+    async fn custom_oauth_refresh_rotates_and_classifies_refusals() {
+        async fn refresh(
+            status: u16,
+            body: &'static str,
+        ) -> (
+            anyhow::Result<(String, i64, Option<String>)>,
+            std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        ) {
+            let (url, seen) = stub_endpoint(status, body).await;
+            let config = RefreshConfig {
+                endpoint: TokenEndpoint::Fixed {
+                    url: Box::leak(url.into_boxed_str()),
+                    alternates: &[],
+                },
+                ..CUSTOM_OAUTH_REFRESH
+            };
+            let creds = serde_json::json!({});
+            let result =
+                refresh_access_token(&config, "old-refresh", Some("client"), Some("secret"), &creds)
+                    .await;
+            (result, seen)
+        }
+
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let (result, seen) = refresh(
+            200,
+            r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600,"token_type":"bearer"}"#,
+        )
+        .await;
+        let (access, expires, rotated) = result.expect("refreshed");
+        assert_eq!(access, "new-access");
+        assert_eq!(rotated.as_deref(), Some("new-refresh"));
+        assert!((before + 3600..=before + 3605).contains(&expires));
+        let sent: std::collections::HashMap<String, String> =
+            form_pairs(&seen.lock().unwrap()[0]);
+        assert_eq!(
+            sent,
+            [
+                ("client_id", "client"),
+                ("client_secret", "secret"),
+                ("grant_type", "refresh_token"),
+                ("refresh_token", "old-refresh"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+        );
+
+        let (result, _) = refresh(
+            400,
+            r#"{"error":"invalid_grant","error_description":"secret-refresh expired"}"#,
+        )
+        .await;
+        let error = result.expect_err("refused");
+        assert!(error.is::<CredentialRevoked>());
+        assert!(!format!("{error:#}").contains("secret"));
+    }
+
+    /// `a=1&b=2` as a map, for asserting a form body without its order.
+    fn form_pairs(body: &str) -> std::collections::HashMap<String, String> {
+        reqwest::Url::parse(&format!("http://x/?{body}"))
+            .expect("form body")
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn custom_oauth_refreshes_only_at_a_valid_declared_token_url() {
+        let config = refresh_config(CUSTOM_OAUTH_PROVIDER).expect("custom OAuth refreshes");
+        assert!(config.endpoint.per_connection(), "no redirects, quiet errors");
+        let endpoint =
+            |url: serde_json::Value| config.endpoint_for_connection(&serde_json::json!({ "token_url": url }));
+        assert_eq!(
+            endpoint("https://api.box.com/oauth2/token".into()).as_deref(),
+            Some("https://api.box.com/oauth2/token")
+        );
+        assert_eq!(
+            endpoint("https://auth.example.com/token?tenant=a".into()).as_deref(),
+            Some("https://auth.example.com/token?tenant=a")
+        );
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!(7),
+            serde_json::json!(""),
+            serde_json::json!("api.box.com/oauth2/token"),
+            serde_json::json!("http://api.box.com/oauth2/token"),
+            serde_json::json!("https://user:pw@api.example.com/oauth2/token"),
+            serde_json::json!("https://api.box.com:8443/oauth2/token"),
+            serde_json::json!("https://api.box.com/oauth2/token#x"),
+            serde_json::json!("https://localhost/token"),
+            serde_json::json!("https://127.0.0.1/token"),
+            serde_json::json!("https://[::1]/token"),
+            serde_json::json!("https://metadata/token"),
+        ] {
+            assert_eq!(endpoint(bad.clone()), None, "{bad}");
+        }
+        assert_eq!(config.endpoint_for_connection(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn custom_oauth_injects_bearer_only_through_its_declared_hosts() {
+        let stored = serde_json::json!({ "api_hosts": ["api.box.com", "upload.box.com"] });
+        assert!(declares_hosts(CUSTOM_OAUTH_PROVIDER));
+        assert!(!declares_hosts("zendesk"));
+        assert!(declares_host(CUSTOM_OAUTH_PROVIDER, Some(&stored), "api.box.com"));
+        assert!(declares_host(CUSTOM_OAUTH_PROVIDER, Some(&stored), "Upload.Box.com:443"));
+        for host in ["box.com", "evil.api.box.com", "api.box.com.evil.com", "account.box.com"] {
+            assert!(!declares_host(CUSTOM_OAUTH_PROVIDER, Some(&stored), host), "{host}");
+        }
+        // Another provider never borrows the declaration.
+        assert!(!declares_host("zendesk", Some(&stored), "api.box.com"));
+        // Missing or malformed declarations declare nothing.
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({ "api_hosts": "api.box.com" }),
+            serde_json::json!({ "api_hosts": ["https://api.box.com"] }),
+            serde_json::json!({ "api_hosts": ["localhost"] }),
+            serde_json::json!({ "api_hosts": ["10.0.0.1"] }),
+            serde_json::json!({ "api_hosts": [null, 7] }),
+        ] {
+            let host = bad["api_hosts"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .map_or("api.box.com", |h| h.trim_start_matches("https://"));
+            assert!(!declares_host(CUSTOM_OAUTH_PROVIDER, Some(&bad), host), "{bad}");
+        }
+        assert!(!declares_host(CUSTOM_OAUTH_PROVIDER, None, "api.box.com"));
+
+        // Statically the provider matches no host, so it never claims one
+        // from the built-in apps (guidance, policy, finalizers).
+        assert!(!providers_for_host("api.box.com").contains(&CUSTOM_OAUTH_PROVIDER));
+        assert!(!provider_matches_host_and_path(CUSTOM_OAUTH_PROVIDER, "api.box.com", "/2.0/files"));
+        assert!(credential_host_field(CUSTOM_OAUTH_PROVIDER, "api.box.com").is_none());
+        assert!(needs_access_token(CUSTOM_OAUTH_PROVIDER));
+        assert!(!injection_surface_samples()
+            .iter()
+            .any(|(provider, _, _)| *provider == CUSTOM_OAUTH_PROVIDER));
+
+        let rules = build_app_injection_rules(CUSTOM_OAUTH_PROVIDER, "api.box.com", "tok");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].0, "*");
+        assert!(matches!(
+            rules[0].1.as_slice(),
+            [Injection::SetHeader { name, value }]
+                if name == "authorization" && value.expose() == "Bearer tok"
+        ));
     }
 
     #[tokio::test]
