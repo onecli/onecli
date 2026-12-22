@@ -4632,6 +4632,17 @@
     }
   },
   "google-chat": {
+    "create_event_subscription": {
+      "hosts": [
+        "workspaceevents.googleapis.com"
+      ],
+      "paths": [
+        "/v1/subscriptions"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
     "create_member": {
       "hosts": [
         "chat.googleapis.com"
@@ -4663,6 +4674,17 @@
       ],
       "methods": [
         "POST"
+      ]
+    },
+    "delete_event_subscription": {
+      "hosts": [
+        "workspaceevents.googleapis.com"
+      ],
+      "paths": [
+        "/v1/subscriptions/*/"
+      ],
+      "methods": [
+        "DELETE"
       ]
     },
     "delete_member": {
@@ -4698,6 +4720,28 @@
         "DELETE"
       ]
     },
+    "get_event_operation": {
+      "hosts": [
+        "workspaceevents.googleapis.com"
+      ],
+      "paths": [
+        "/v1/operations/*"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "get_event_subscription": {
+      "hosts": [
+        "workspaceevents.googleapis.com"
+      ],
+      "paths": [
+        "/v1/subscriptions/*/"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
     "get_member": {
       "hosts": [
         "chat.googleapis.com"
@@ -4726,6 +4770,17 @@
       ],
       "paths": [
         "/v1/spaces/*"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_event_subscriptions": {
+      "hosts": [
+        "workspaceevents.googleapis.com"
+      ],
+      "paths": [
+        "/v1/subscriptions"
       ],
       "methods": [
         "GET"
@@ -4762,6 +4817,28 @@
       ],
       "methods": [
         "GET"
+      ]
+    },
+    "reactivate_event_subscription": {
+      "hosts": [
+        "workspaceevents.googleapis.com"
+      ],
+      "paths": [
+        "/v1/subscriptions/*:reactivate"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "update_event_subscription": {
+      "hosts": [
+        "workspaceevents.googleapis.com"
+      ],
+      "paths": [
+        "/v1/subscriptions/*/"
+      ],
+      "methods": [
+        "PATCH"
       ]
     },
     "update_message": {
