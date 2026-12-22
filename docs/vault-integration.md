@@ -1,13 +1,14 @@
 # Secret managers
 
-A vault can connect a **secret manager** (1Password or Bitwarden). A key of that vault can then read its value from one item there, by a **reference**, instead of holding a pasted value. The gateway reads the value when a request needs it and sends it only where the key's host and injection rule say. OneCLI never stores it and the API never shows it. The API calls a connected secret manager a **source** (`/v2/sources`).
+A vault can connect a **secret manager** (1Password, Bitwarden or Keeper Security). A key of that vault can then read its value from one item there, by a **reference**, instead of holding a pasted value. The gateway reads the value when a request needs it and sends it only where the key's host and injection rule say. OneCLI never stores it and the API never shows it. The API calls a connected secret manager a **source** (`/v2/sources`).
 
-Two providers are supported:
+Three providers are supported:
 
-| Provider                           | Connects with                                                                                                   | Reference                                                                 | Finding an item                        |
-| ---------------------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | -------------------------------------- |
-| [1Password](https://1password.com) | a [Service Account](https://developer.1password.com/docs/service-accounts/) token                               | `op://vault/item/field` or `op://vault/item/section/field`, by name or id | browse vaults, items and fields        |
-| [Bitwarden](https://bitwarden.com) | a pairing code from the [Agent Access](https://github.com/bitwarden/agent-access) listener (`aac listen --psk`) | `bw://<item id>/password` or `bw://<item id>/username`                    | search by website, or paste an item id |
+| Provider                                          | Connects with                                                                                                                                                 | Reference                                                                                                                                                                            | Finding an item                        |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------- |
+| [1Password](https://1password.com)                | a [Service Account](https://developer.1password.com/docs/service-accounts/) token                                                                             | `op://vault/item/field` or `op://vault/item/section/field`, by name or id                                                                                                            | browse vaults, items and fields        |
+| [Bitwarden](https://bitwarden.com)                | a pairing code from the [Agent Access](https://github.com/bitwarden/agent-access) listener (`aac listen --psk`)                                               | `bw://<item id>/password` or `bw://<item id>/username`                                                                                                                               | search by website, or paste an item id |
+| [Keeper Security](https://www.keepersecurity.com) | a [Secrets Manager](https://docs.keeper.io/keeperpam/secrets-manager/overview) application: its one-time access token, or its configuration as base64 or JSON | `keeper://<record uid>/field/<field>` or `keeper://<record uid>/custom_field/<label>` ([Keeper notation](https://docs.keeper.io/en/keeperpam/secrets-manager/about/keeper-notation)) | browse records and fields              |
 
 ## The model
 
@@ -67,11 +68,11 @@ When the listener stops, keys that read from Bitwarden send nothing until it run
 
 1Password is reached through a Service Account token, through the API's 1Password SDK service. The token is sealed at rest. Grant the service account read access to the vaults the keys need, and nothing more.
 
-## [Keeper Security](https://docs.keeper.io/keeperpam/secrets-manager/integrations/onecli-external-source)
+## Keeper Security
 
-Keeper Security connects with a [Secrets Manager](https://docs.keeper.io/keeperpam/secrets-manager/overview) application instead of app pairing, and it is not a hostname-matched fallback: it supplies values for keys you explicitly point at it. A key with a `keeper://<record-uid>/field/<name>` reference ([Keeper notation](https://docs.keeper.io/en/keeperpam/secrets-manager/about/keeper-notation)) is resolved through the Keeper Secrets Manager SDK at request time, so the value never sits in the OneCLI database. Only the connection's configuration is stored, encrypted, per vault.
+Keeper Security is reached through a [Secrets Manager](https://docs.keeper.io/keeperpam/secrets-manager/overview) application, through the API's Keeper Secrets Manager SDK service. Share with the application only the records the keys need. Connect it with one of three methods, picked in the connect form (or `method` in the connect body): `one_time_token`, `base64` or `json`.
 
-Setup: share the records to use with a Secrets Manager application in Keeper. Then, on the vault's **Services** page, open the **...** menu, choose **External sources** and click **Connect** on **Keeper Security**. Pick the **Configuration method** (one-time access token, base64 configuration or JSON configuration) and paste the application's token or configuration. A one-time token is single-use: OneCLI binds it to a reusable configuration, stores only that, and discards the token. Keys that reference Keeper records are created through the API: `POST /v1/secrets` with `valueSource: "keepersecurity"` and a `keepersecurityRef`, for the vault named in `X-Workspace-Id`. The gateway lists the application's records and their fields at `GET /v1/vault/keepersecurity/{records,records/{recordUid}/fields}`.
+A one-time access token works once: the gateway binds it to the application's configuration, stores only that (sealed at rest), and the token is spent. A pasted configuration is checked with Keeper before it is stored. When Keeper refuses the application later (its access expired, it was revoked or its client was removed), the source reads **Rejected** until it is connected again. The picker lists the records shared with the application, then a record's fields. A reference names a record by its uid, so renaming the record in Keeper does not break the key. See the [Keeper guide](https://docs.keeper.io/keeperpam/secrets-manager/integrations/onecli-external-source).
 
 ## Architecture
 
@@ -96,6 +97,8 @@ Agent ──► Gateway CONNECT host:443
 | `apps/gateway/crates/external-source/src/value_cache.rs`          | The value cache, negative cache and error rest                          |
 | `apps/gateway/crates/external-source/src/onepassword.rs`          | The 1Password provider                                                  |
 | `apps/gateway/crates/external-source/src/bitwarden.rs`            | The Bitwarden provider                                                  |
+| `apps/gateway/crates/external-source/src/keepersecurity.rs`       | The Keeper Security provider                                            |
+| `packages/api/src/services/keepersecurity-service.ts`             | The Keeper Secrets Manager SDK service the gateway calls                |
 | `apps/gateway/crates/server/src/internal_sources.rs`              | The internal door the API calls                                         |
 | `apps/gateway/crates/proxy/src/source_refresh.rs`                 | Dropping a refused value                                                |
 | `packages/api/src/validations/source-ref.ts`                      | The reference grammar, as the API checks it                             |

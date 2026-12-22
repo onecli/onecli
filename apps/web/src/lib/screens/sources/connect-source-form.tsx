@@ -1,17 +1,10 @@
 "use client";
 
-import { useId, useRef, useState } from "react";
+import { useId, useRef, useState, type ReactNode } from "react";
 import { ExternalLink, TriangleAlert } from "lucide-react";
 import { Button } from "@onecli/ui/components/button";
 import { DialogFooter } from "@onecli/ui/components/dialog";
 import { Label } from "@onecli/ui/components/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@onecli/ui/components/select";
 import { SecretInput } from "@/components/secret-input";
 import { useConnectSource } from "@/hooks/use-sources";
 import type { SourceConnectInput, VaultSource } from "@/lib/api/v2-sources";
@@ -39,13 +32,23 @@ export interface ConnectSourceFormProps<
   provider: P;
   /** The body the API takes for what was typed. */
   inputOf: (typed: string) => Extract<SourceConnectInput, { provider: P }>;
+  /** A choice shown above the field (Keeper: how the application is
+   *  given). Unset: the field alone. */
+  before?: ReactNode;
+  /** The field's words when the choice above changes them. Unset: the
+   *  provider's own (`CONNECT_FIELDS`). */
+  field?: { label: string; placeholder: string };
+  /** Changes when what the field asks for changes: what was typed for the
+   *  last one is dropped. */
+  fieldKey?: string;
 }
 
 /**
  * The one field a secret manager is connected with, the scope warning and
  * the dialog's buttons (`ConnectSourceDialog`). Each provider's own form
- * (`connect-onepassword-form`, `connect-bitwarden-form`) says only how its
- * field becomes a body. What is typed is hidden as it is typed, lives in
+ * (`connect-onepassword-form`, `connect-bitwarden-form`,
+ * `connect-keepersecurity-form`) says only how its field becomes a body,
+ * and Keeper's adds the choice of what the field holds. What is typed is hidden as it is typed, lives in
  * this form alone and is cleared once the API takes it. On a failure it
  * stays, under one fixed sentence that says what to do.
  */
@@ -53,17 +56,26 @@ export const ConnectSourceForm = <P extends SourceProviderId>({
   vaultId,
   provider,
   inputOf,
+  before,
+  field: fieldWords,
+  fieldKey,
   onPendingChange,
   onConnected,
   onCancel,
 }: ConnectSourceFormProps<P>) => {
   const id = useId();
   const [typed, setTyped] = useState("");
+  // What was typed for one kind of field is not sent as another.
+  const [typedFor, setTypedFor] = useState(fieldKey);
+  if (typedFor !== fieldKey) {
+    setTypedFor(fieldKey);
+    setTyped("");
+  }
   // On the press itself, not on the next render (`isPending` waits for
   // one): a second press, or an Escape, in the same instant finds it.
   const sending = useRef(false);
   const connect = useConnectSource(vaultId);
-  const field = CONNECT_FIELDS[provider];
+  const field = { ...CONNECT_FIELDS[provider], ...fieldWords };
   const { guide } = SOURCE_PROVIDER_INFO[provider];
   const problem = connect.isError
     ? connectProblem(provider, connect.error)
@@ -100,34 +112,7 @@ export const ConnectSourceForm = <P extends SourceProviderId>({
         submit();
       }}
     >
-      {isKeeper ? (
-        <div className="grid gap-2">
-          <Label htmlFor={`${id}-method`}>Configuration method</Label>
-          <Select
-            value={method}
-            onValueChange={(next) => {
-              // Only the methods listed below can be picked; anything else is ignored.
-              if (!isKeeperMethod(next)) return;
-              setMethod(next);
-              // A token is not a config: what was typed for one is dropped.
-              setTyped("");
-              pair.reset();
-            }}
-            disabled={pair.isPending}
-          >
-            <SelectTrigger id={`${id}-method`} className="w-full">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {KEEPER_METHODS.map((m) => (
-                <SelectItem key={m} value={m}>
-                  {KEEPER_METHOD_WORDS[m].option}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
-      ) : null}
+      {before}
       <div className="grid gap-2">
         <Label htmlFor={`${id}-field`}>{field.label}</Label>
         <SecretInput

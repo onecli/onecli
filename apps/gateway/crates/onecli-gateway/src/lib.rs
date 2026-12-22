@@ -284,6 +284,10 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
             )
             .with_store(Arc::clone(&cache)),
         ),
+        Arc::new(KeeperSecuritySourceProvider::new(
+            pool.clone(),
+            Arc::clone(&crypto),
+        )),
     ];
     // A value a destination refused is dropped on every process, through
     // the flush signal.

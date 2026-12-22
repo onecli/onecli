@@ -278,8 +278,6 @@ pub struct SecretRow {
     /// Read as `COALESCE(source_ref, onepassword_ref)`: older rows carry it
     /// in the second column only.
     pub source_ref: Option<String>,
-    /// `keeper://<record-uid>/field/<name>` reference, set for Keeper-Security-sourced secrets.
-    pub keepersecurity_ref: Option<String>,
     pub host_pattern: String,
     pub path_pattern: Option<String>,
     pub injection_config: Option<serde_json::Value>,
@@ -861,7 +859,7 @@ pub async fn find_secrets_by_workspace(
     workspace_id: &str,
 ) -> Result<Vec<SecretRow>> {
     sqlx::query_as::<_, SecretRow>(
-        r#"SELECT id, name, scope, type, value_source, encrypted_value, COALESCE(source_ref, onepassword_ref, keepersecurity_ref) AS source_ref, host_pattern, path_pattern, injection_config, metadata, vault_id, allow_plain_http, current_version FROM secrets WHERE vault_id = $1 AND enabled AND deleted_at IS NULL"#,
+        r#"SELECT id, name, scope, type, value_source, encrypted_value, COALESCE(source_ref, onepassword_ref) AS source_ref, host_pattern, path_pattern, injection_config, metadata, vault_id, allow_plain_http, current_version FROM secrets WHERE vault_id = $1 AND enabled AND deleted_at IS NULL"#,
     )
     .bind(workspace_id)
     .fetch_all(pool)
@@ -881,7 +879,7 @@ pub async fn find_org_secrets_by_ids(
         return Ok(Vec::new());
     }
     sqlx::query_as::<_, SecretRow>(
-        r#"SELECT id, name, scope, type, value_source, encrypted_value, COALESCE(source_ref, onepassword_ref, keepersecurity_ref) AS source_ref, host_pattern, path_pattern, injection_config, metadata, vault_id, allow_plain_http, current_version
+        r#"SELECT id, name, scope, type, value_source, encrypted_value, COALESCE(source_ref, onepassword_ref) AS source_ref, host_pattern, path_pattern, injection_config, metadata, vault_id, allow_plain_http, current_version
            FROM secrets
            WHERE organization_id = $1 AND scope = 'organization' AND vault_id IS NULL
              AND enabled AND deleted_at IS NULL AND id = ANY($2)"#,

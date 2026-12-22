@@ -6,6 +6,7 @@ import type {
   SourceProblem,
 } from "@/lib/api/v2-sources";
 import { dayOf } from "@/lib/screens/services/service-words";
+import type { KeeperConnectMethod } from "@onecli/api/services/external-source-service";
 import { sourceName, type SourceProviderId } from "./source-providers";
 
 /** Every sentence about secret managers, in one place. */
@@ -36,35 +37,30 @@ export const CONNECT_FIELDS: Record<
   },
   keepersecurity: {
     label: "One-time access token",
-    placeholder: "US:...",
-    help: "Create a Secrets Manager application in Keeper and share the folders to use with it.",
-    guide:
-      "https://docs.keeper.io/keeperpam/secrets-manager/integrations/onecli-external-source",
+    placeholder: "US:…",
+    help: ["Share with the application only the records agents need."],
   },
 };
 
-/** Keeper's connection methods: the choice, then its field. */
+/** How a Keeper Secrets Manager application is given, as Keeper names it. */
 export const KEEPER_METHOD_WORDS: Record<
-  KeeperMethod,
-  { option: string; label: string; placeholder: string; help: string }
+  KeeperConnectMethod,
+  { option: string; label: string; placeholder: string }
 > = {
   one_time_token: {
     option: "One-time access token",
     label: "One-time access token",
-    placeholder: "US:...",
-    help: "Paste the token Keeper shows when you add a device to the Secrets Manager application. It works once: OneCLI exchanges it for a configuration.",
+    placeholder: "US:…",
   },
   base64: {
     option: "Base64 configuration",
     label: "Base64 configuration",
-    placeholder: "ewogICJob3N0bmFtZSI6...",
-    help: "Paste the configuration Keeper gives as base64 when you add a device to the Secrets Manager application.",
+    placeholder: "eyJob3N0bmFtZSI6…",
   },
   json: {
     option: "JSON configuration",
     label: "JSON configuration",
-    placeholder: '{ "hostname": "...", "clientId": "..." }',
-    help: "Paste the configuration Keeper gives as JSON when you add a device to the Secrets Manager application.",
+    placeholder: '{"hostname": "keepersecurity.com", …}',
   },
 };
 
@@ -135,11 +131,19 @@ export const problemHint = (
             ` is running. ${CLEARS_ON_ANSWER}`,
           ];
     case "rejected":
-      return provider === "bitwarden"
-        ? [`The pairing ended. ${reconnect("Reconnect with a new code.")}`]
-        : [
-            `The token no longer works. ${reconnect("Reconnect with a new one.")}`,
-          ];
+      if (provider === "bitwarden") {
+        return [
+          `The pairing ended. ${reconnect("Reconnect with a new code.")}`,
+        ];
+      }
+      if (provider === "keepersecurity") {
+        return [
+          `Keeper refused the application. Its access may have expired or been revoked. ${reconnect("Reconnect with a new one-time access token.")}`,
+        ];
+      }
+      return [
+        `The token no longer works. ${reconnect("Reconnect with a new one.")}`,
+      ];
     default:
       return null;
   }
@@ -164,18 +168,22 @@ export const connectProblem = (
 ): string => {
   const name = sourceName(provider);
   if (issueOf(error) === "connection_rejected") {
-    return provider === "bitwarden"
-      ? "Bitwarden did not accept this code."
-      : `${name} did not accept this token.`;
+    if (provider === "bitwarden") return "Bitwarden did not accept this code.";
+    if (provider === "keepersecurity") {
+      return "Keeper did not accept this. A one-time access token works once and expires.";
+    }
+    return `${name} did not accept this token.`;
   }
   switch (statusOf(error)) {
     case 403:
     case 404:
       return NOT_YOURS;
     case 422:
-      return provider === "bitwarden"
-        ? "That is not a pairing code."
-        : "That is not a service account token.";
+      if (provider === "bitwarden") return "That is not a pairing code.";
+      if (provider === "keepersecurity") {
+        return "That is not a one-time access token or a configuration.";
+      }
+      return "That is not a service account token.";
     case 429:
       return TOO_MANY;
     case 503:

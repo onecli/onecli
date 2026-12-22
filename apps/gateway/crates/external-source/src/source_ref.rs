@@ -2,7 +2,7 @@
 //! rules before anything reads it.
 //!
 //! Each provider owns its grammar (`onepassword::parse_ref`,
-//! `bitwarden::parse_ref`). This module holds what they share: the type, the
+//! `bitwarden::parse_ref`, `keepersecurity::parse_ref`). This module holds what they share: the type, the
 //! scheme split and the segment checks. The cases every parser must accept
 //! and refuse live in `source_ref_vectors.json`, read by these tests and by
 //! the API's schema tests, so both sides agree on one list.
@@ -71,6 +71,7 @@ mod tests {
         match provider {
             crate::onepassword::PROVIDER => crate::onepassword::parse_ref(raw),
             crate::bitwarden::PROVIDER => crate::bitwarden::parse_ref(raw),
+            crate::keepersecurity::PROVIDER => crate::keepersecurity::parse_ref(raw),
             other => panic!("a vector names an unknown provider: {other}"),
         }
     }

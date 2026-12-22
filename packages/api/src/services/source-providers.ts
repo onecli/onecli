@@ -12,7 +12,7 @@ import {
  * to the gateway's own list).
  *
  * `browse`: its entries can be listed level by level (1Password: vaults,
- * items, fields). `search`: an item is found by a word, here a website
+ * items, fields; Keeper: records, fields). `search`: an item is found by a word, here a website
  * (Bitwarden). Either way the answer carries names, never a value.
  */
 export interface SourceProviderSpec {
@@ -25,6 +25,9 @@ export const SOURCE_PROVIDERS: Record<SourceProvider, SourceProviderSpec> = {
   },
   bitwarden: {
     capabilities: { browse: false, search: true },
+  },
+  keepersecurity: {
+    capabilities: { browse: true, search: false },
   },
 };
 

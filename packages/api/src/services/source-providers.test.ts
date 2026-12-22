@@ -46,6 +46,13 @@ describe("the source providers table", () => {
     });
   });
 
+  it("Keeper is browsed, records then fields", () => {
+    expect(sourceCapabilities("keepersecurity")).toEqual({
+      browse: true,
+      search: false,
+    });
+  });
+
   it("a provider the table does not know can do nothing", () => {
     const none = { browse: false, search: false };
     expect(sourceCapabilities("another-manager")).toEqual(none);

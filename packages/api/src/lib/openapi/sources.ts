@@ -4,6 +4,7 @@ import type { ApiEnv } from "../../types";
 import {
   checkVaultSourceRef,
   getVaultSource,
+  KEEPER_CONNECT_METHODS,
   listSourceEntries,
   listVaultSources,
   manageableSource,
@@ -157,6 +158,19 @@ export const connectSourceBodySchema = z
             description:
               "The code `aac listen --psk` prints on the machine that runs the Bitwarden listener.",
           }),
+      })
+      .strict(),
+    z
+      .object({
+        provider: z.literal("keepersecurity"),
+        method: z.enum(KEEPER_CONNECT_METHODS).openapi({
+          description:
+            "How the Keeper Secrets Manager application is given: one_time_token (spent by this call), or its config as base64 or as JSON.",
+        }),
+        value: trimmed(1, 16384).openapi({
+          description:
+            "The one-time access token or the config, as `method` says. Never shown again.",
+        }),
       })
       .strict(),
   ])

@@ -141,12 +141,35 @@ export type SourceConnectInput =
       provider: Extract<SourceProvider, "onepassword">;
       serviceAccountToken: string;
     }
-  | { provider: Extract<SourceProvider, "bitwarden">; pairingCode: string };
+  | { provider: Extract<SourceProvider, "bitwarden">; pairingCode: string }
+  | {
+      provider: Extract<SourceProvider, "keepersecurity">;
+      method: KeeperConnectMethod;
+      value: string;
+    };
 
-const connectParams = (input: SourceConnectInput): Record<string, string> =>
-  input.provider === "onepassword"
-    ? { serviceAccountToken: input.serviceAccountToken }
-    : { pairingCode: input.pairingCode };
+/**
+ * How a Keeper Secrets Manager application is given: its one-time access
+ * token, or its config as Keeper exports it (base64) or as JSON.
+ */
+export const KEEPER_CONNECT_METHODS = [
+  "one_time_token",
+  "base64",
+  "json",
+] as const;
+
+export type KeeperConnectMethod = (typeof KEEPER_CONNECT_METHODS)[number];
+
+const connectParams = (input: SourceConnectInput): Record<string, string> => {
+  switch (input.provider) {
+    case "onepassword":
+      return { serviceAccountToken: input.serviceAccountToken };
+    case "bitwarden":
+      return { pairingCode: input.pairingCode };
+    case "keepersecurity":
+      return { method: input.method, value: input.value };
+  }
+};
 
 /**
  * Who may connect `provider` to a vault, settled before anything is

@@ -1,9 +1,9 @@
-//! Internal HTTP client for the Node "Keeper KSM SDK service".
+//! Internal HTTP client for the Node "Keeper Secrets Manager SDK service".
 //!
-//! The gateway holds the (decrypted) Keeper KSM config and delegates the actual
-//! SDK work — validating a config, resolving a `keeper://` reference, and
-//! listing records/fields for the dashboard picker — to the Node API over an
-//! authenticated, internal channel.
+//! The gateway holds the decrypted KSM config and hands the SDK work
+//! (binding a one-time token, checking a config, resolving a `keeper://`
+//! reference, listing records and fields by name) to the API over an
+//! authenticated internal channel.
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -12,51 +12,40 @@ use serde::Deserialize;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Binding a one-time token registers a new client with Keeper, which can be
-/// slow; Keeper's own SDK allows 30s per request, so allow more than that.
+/// slow: the API allows itself 20s for it.
 const BIND_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// A failed internal-API call, classified so the provider can tell a stale
-/// reference (skip the secret) from a transient outage (back off + retry).
-#[derive(Debug)]
-pub enum KeeperSecurityError {
-    /// The reference resolved to nothing — the record was deleted or the field renamed.
-    NotFound(String),
-    /// The request was rejected as invalid (bad reference or bad config).
-    BadRequest(String),
-    /// Keeper refused the application itself (`access_denied`): it was revoked
-    /// or its client removed. Nothing resolves until the workspace re-pairs.
-    AccessDenied(String),
-    /// Network failure, timeout, or server error — retry after a cooldown.
-    Transient(String),
+/// A failed internal-API call, by what the caller should do about it. The
+/// API's own words are never read: they may carry Keeper's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeeperError {
+    /// The API refused the call (400, 401, 404): a token or config Keeper
+    /// does not accept, or a reference or record it cannot read.
+    Refused,
+    /// Keeper refused the application itself (403, `access_denied`): its
+    /// access was revoked or its client removed. Nothing reads until the
+    /// vault connects again.
+    AccessDenied,
+    /// The API is limiting the rate (429).
+    RateLimited,
+    /// The API or Keeper is unreachable, timed out or failed.
+    Unavailable,
 }
 
-impl std::fmt::Display for KeeperSecurityError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+/// How a pasted KSM config is encoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigFormat {
+    Json,
+    Base64,
+}
+
+impl ConfigFormat {
+    fn name(self) -> &'static str {
         match self {
-            Self::NotFound(m)
-            | Self::BadRequest(m)
-            | Self::AccessDenied(m)
-            | Self::Transient(m) => {
-                write!(f, "{m}")
-            }
+            Self::Json => "json",
+            Self::Base64 => "base64",
         }
     }
-}
-
-/// What a successful connectivity check learned about the application's
-/// access. The internal API always sends the record count; an expiry and
-/// warnings only when Keeper set them.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct KeeperSecurityHealth {
-    /// Distinct records shared with the application.
-    pub record_count: u64,
-    /// When the application's access expires (ISO 8601), if Keeper set a limit.
-    #[serde(default)]
-    pub expires_on: Option<String>,
-    /// Warnings Keeper attached to the response, verbatim.
-    #[serde(default)]
-    pub warnings: Vec<String>,
 }
 
 /// Where the api-server answers when nothing overrides it — the bare-metal /
@@ -96,47 +85,38 @@ fn http() -> &'static reqwest::Client {
     CLIENT.get_or_init(reqwest::Client::new)
 }
 
-/// POST `body` to `/v1/internal/<provider>/<op>`, authenticated as the gateway.
-async fn internal_post(
-    provider: &str,
-    op: &str,
-    body: &serde_json::Value,
-    timeout: Duration,
-) -> Result<reqwest::Response, reqwest::Error> {
-    http()
-        .post(format!(
-            "{}/v1/internal/{provider}/{op}",
-            internal_api_url()
-        ))
-        .header("X-Gateway-Secret", internal_secret())
-        .timeout(timeout)
-        .json(body)
-        .send()
-        .await
+/// The API's routes. Fixed paths: a reference, record uid or config travels
+/// in the JSON body only, so nothing from a key or a person can reach a URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Bind,
+    Validate,
+    Resolve,
+    ListRecords,
+    ListFields,
 }
 
-/// The Node API formats errors as `{ "error": { "message": ..., "type": ... } }`.
-#[derive(Deserialize)]
-struct ErrorBody {
-    error: Option<ErrorDetail>,
-}
+impl Op {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Bind => "bind",
+            Self::Validate => "validate",
+            Self::Resolve => "resolve",
+            Self::ListRecords => "list-records",
+            Self::ListFields => "list-fields",
+        }
+    }
 
-#[derive(Deserialize)]
-struct ErrorDetail {
-    message: Option<String>,
-}
+    fn url(self, base: &str) -> String {
+        format!("{base}/v1/internal/keepersecurity/{}", self.name())
+    }
 
-/// A failed response's status and the API's message, or, when it sent none,
-/// `internal <label> API returned <status>`.
-async fn internal_failure(resp: reqwest::Response, label: &str) -> (u16, String) {
-    let status = resp.status();
-    let msg = match resp.json::<ErrorBody>().await {
-        Ok(ErrorBody {
-            error: Some(ErrorDetail { message: Some(m) }),
-        }) => m,
-        _ => format!("internal {label} API returned {status}"),
-    };
-    (status.as_u16(), msg)
+    fn timeout(self) -> Duration {
+        match self {
+            Self::Bind => BIND_TIMEOUT,
+            _ => REQUEST_TIMEOUT,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -144,210 +124,204 @@ struct ResolveResponse {
     value: String,
 }
 
-/// Bind a single-use one-time token to a reusable KSM config. The token is
-/// consumed by this call, so the caller must persist the returned config.
-pub async fn bind(token: &str) -> Result<String, KeeperSecurityError> {
-    let resp =
-        send_with_timeout("bind", &serde_json::json!({ "token": token }), BIND_TIMEOUT).await?;
-    if !resp.status().is_success() {
-        return Err(classify(resp).await);
-    }
-    #[derive(Deserialize)]
-    struct BindResponse {
-        config: String,
-    }
-    let body: BindResponse = resp
-        .json()
-        .await
-        .map_err(|e| KeeperSecurityError::Transient(format!("invalid bind response: {e}")))?;
-    Ok(body.config)
+#[derive(Deserialize)]
+struct ConfigResponse {
+    config: String,
 }
 
-/// Validate a KSM config (used at pair time and for `status`), returning what
-/// Keeper reported about the application's access.
-pub async fn validate(config: &str) -> Result<KeeperSecurityHealth, KeeperSecurityError> {
-    let resp = send("validate", &serde_json::json!({ "config": config })).await?;
-    if !resp.status().is_success() {
-        return Err(classify(resp).await);
-    }
-    resp.json()
-        .await
-        .map_err(|e| KeeperSecurityError::Transient(format!("invalid validate response: {e}")))
+/// A record shared with the application, by name.
+#[derive(Deserialize)]
+pub struct KeeperRecord {
+    pub uid: String,
+    pub title: String,
+    #[serde(rename = "type")]
+    pub record_type: String,
+    /// The shared folder it sits in (`Shared / Team`), when it has one.
+    pub folder: Option<String>,
 }
 
-/// Validate a config pasted at pair time, decoded in the format the user chose
-/// (`"json"` or `"base64"`), and return it in the form the gateway stores (the
-/// JSON every later call sends).
-pub async fn validate_pasted(config: &str, format: &str) -> Result<String, KeeperSecurityError> {
+/// A field of a record, by name, with the reference that reads it. Never
+/// its value.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeeperField {
+    #[serde(rename = "ref")]
+    pub source_ref: String,
+    pub label: String,
+    pub field_type: String,
+}
+
+#[derive(Deserialize)]
+struct Records {
+    records: Vec<KeeperRecord>,
+}
+
+#[derive(Deserialize)]
+struct Fields {
+    fields: Vec<KeeperField>,
+}
+
+/// Bind a single-use one-time token to a reusable KSM config (JSON). The
+/// token is spent by this call, so the caller stores the config it answers.
+pub async fn bind(token: &str) -> Result<crypto::Secret, KeeperError> {
+    let resp = send(Op::Bind, &serde_json::json!({ "token": token })).await?;
+    let body: ConfigResponse = read(resp).await?;
+    Ok(crypto::Secret::new(body.config))
+}
+
+/// Check a stored KSM config (for `status`).
+pub async fn validate(config: &str) -> Result<(), KeeperError> {
+    send(Op::Validate, &serde_json::json!({ "config": config }))
+        .await
+        .map(drop)
+}
+
+/// Check a pasted KSM config in `format`, answering it as stored (JSON).
+pub async fn validate_pasted(
+    config: &str,
+    format: ConfigFormat,
+) -> Result<crypto::Secret, KeeperError> {
     let resp = send(
-        "validate",
-        &serde_json::json!({ "config": config, "format": format }),
+        Op::Validate,
+        &serde_json::json!({ "config": config, "format": format.name() }),
     )
     .await?;
-    if !resp.status().is_success() {
-        return Err(classify(resp).await);
-    }
-    #[derive(Deserialize)]
-    struct PastedResponse {
-        config: String,
-    }
-    let body: PastedResponse = resp
-        .json()
-        .await
-        .map_err(|e| KeeperSecurityError::Transient(format!("invalid validate response: {e}")))?;
-    Ok(body.config)
+    let body: ConfigResponse = read(resp).await?;
+    Ok(crypto::Secret::new(body.config))
 }
 
-/// Resolve a `keeper://` reference to its plaintext secret value.
-pub async fn resolve(
-    config: &str,
-    keepersecurity_ref: &str,
-) -> Result<String, KeeperSecurityError> {
+/// The plain value a `keeper://` reference names.
+pub async fn resolve(config: &str, source_ref: &str) -> Result<crypto::Secret, KeeperError> {
     let resp = send(
-        "resolve",
-        &serde_json::json!({ "config": config, "keepersecurity_ref": keepersecurity_ref }),
+        Op::Resolve,
+        &serde_json::json!({ "config": config, "keepersecurity_ref": source_ref }),
     )
     .await?;
-    if !resp.status().is_success() {
-        return Err(classify(resp).await);
-    }
-    let body: ResolveResponse = resp
-        .json()
-        .await
-        .map_err(|e| KeeperSecurityError::Transient(format!("invalid resolve response: {e}")))?;
-    Ok(body.value)
+    let body: ResolveResponse = read(resp).await?;
+    Ok(crypto::Secret::new(body.value))
 }
 
-/// List the records shared with the KSM application.
-pub async fn list_records(config: &str) -> Result<serde_json::Value, KeeperSecurityError> {
-    list("list-records", &serde_json::json!({ "config": config })).await
+/// The records shared with the application.
+pub async fn list_records(config: &str) -> Result<Vec<KeeperRecord>, KeeperError> {
+    let resp = send(Op::ListRecords, &serde_json::json!({ "config": config })).await?;
+    read::<Records>(resp).await.map(|r| r.records)
 }
 
-/// List a record's referenceable fields — labels and refs, never values.
-pub async fn list_fields(
-    config: &str,
-    record_uid: &str,
-) -> Result<serde_json::Value, KeeperSecurityError> {
-    list(
-        "list-fields",
+/// A record's fields a key can read, names and references only.
+pub async fn list_fields(config: &str, record_uid: &str) -> Result<Vec<KeeperField>, KeeperError> {
+    let resp = send(
+        Op::ListFields,
         &serde_json::json!({ "config": config, "recordUid": record_uid }),
     )
-    .await
+    .await?;
+    read::<Fields>(resp).await.map(|f| f.fields)
 }
 
-/// Shared body for the picker passthroughs: POST and return the raw JSON the
-/// Node service produced (labels/refs only), or a classified error.
-async fn list(
-    op: &str,
-    body: &serde_json::Value,
-) -> Result<serde_json::Value, KeeperSecurityError> {
-    let resp = send(op, body).await?;
-    if !resp.status().is_success() {
-        return Err(classify(resp).await);
-    }
-    resp.json()
-        .await
-        .map_err(|e| KeeperSecurityError::Transient(format!("invalid {op} response: {e}")))
+async fn read<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> Result<T, KeeperError> {
+    resp.json().await.map_err(|e| {
+        tracing::warn!(error = %e, "internal Keeper API: unreadable answer");
+        KeeperError::Unavailable
+    })
 }
 
-async fn send(
-    op: &str,
-    body: &serde_json::Value,
-) -> Result<reqwest::Response, KeeperSecurityError> {
-    send_with_timeout(op, body, REQUEST_TIMEOUT).await
-}
-
-async fn send_with_timeout(
-    op: &str,
-    body: &serde_json::Value,
-    timeout: Duration,
-) -> Result<reqwest::Response, KeeperSecurityError> {
-    internal_post("keepersecurity", op, body, timeout)
+/// POST one call; a non-success status becomes its [`KeeperError`].
+async fn send(op: Op, body: &serde_json::Value) -> Result<reqwest::Response, KeeperError> {
+    let resp = http()
+        .post(op.url(internal_api_url()))
+        .header("X-Gateway-Secret", internal_secret())
+        .timeout(op.timeout())
+        .json(body)
+        .send()
         .await
         .map_err(|e| {
-            KeeperSecurityError::Transient(format!("internal keepersecurity API unreachable: {e}"))
-        })
-}
-
-async fn classify(resp: reqwest::Response) -> KeeperSecurityError {
-    let (status, msg) = internal_failure(resp, "keepersecurity").await;
-    classify_status(status, msg)
-}
-
-/// Map the internal API's status to an error kind. Only 403 means Keeper
-/// refused the application: the internal API's own auth failure is a 401
-/// (a gateway misconfiguration, so transient from Keeper's point of view).
-fn classify_status(status: u16, msg: String) -> KeeperSecurityError {
-    match status {
-        404 => KeeperSecurityError::NotFound(msg),
-        400 => KeeperSecurityError::BadRequest(msg),
-        403 => KeeperSecurityError::AccessDenied(msg),
-        _ => KeeperSecurityError::Transient(msg),
+            tracing::warn!(op = op.name(), error = %e, "internal Keeper API unreachable");
+            KeeperError::Unavailable
+        })?;
+    match classify(resp.status()) {
+        None => Ok(resp),
+        Some(error) => {
+            tracing::warn!(op = op.name(), status = %resp.status(), "internal Keeper API refused");
+            Err(error)
+        }
     }
 }
 
-// `keeper://` reference shape is validated Node-side (`keepersecurityRefSchema`) at secret
-// write time; the gateway trusts the refs it reads back from validated rows.
+fn classify(status: reqwest::StatusCode) -> Option<KeeperError> {
+    match status.as_u16() {
+        200..=299 => None,
+        400 | 401 | 404 => Some(KeeperError::Refused),
+        403 => Some(KeeperError::AccessDenied),
+        429 => Some(KeeperError::RateLimited),
+        _ => Some(KeeperError::Unavailable),
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn a_403_means_keeper_refused_the_application() {
-        assert!(matches!(
-            classify_status(403, "denied".into()),
-            KeeperSecurityError::AccessDenied(m) if m == "denied"
-        ));
-    }
-
-    // 401 is the internal API rejecting the gateway's shared secret, not
-    // Keeper rejecting the application: re-pairing would not fix it.
-    #[test]
-    fn other_statuses_keep_their_meaning() {
-        assert!(matches!(
-            classify_status(404, String::new()),
-            KeeperSecurityError::NotFound(_)
-        ));
-        assert!(matches!(
-            classify_status(400, String::new()),
-            KeeperSecurityError::BadRequest(_)
-        ));
-        for status in [401, 429, 500, 502] {
-            assert!(matches!(
-                classify_status(status, String::new()),
-                KeeperSecurityError::Transient(_)
-            ));
+    fn every_route_is_a_fixed_path() {
+        for (op, path) in [
+            (Op::Bind, "bind"),
+            (Op::Validate, "validate"),
+            (Op::Resolve, "resolve"),
+            (Op::ListRecords, "list-records"),
+            (Op::ListFields, "list-fields"),
+        ] {
+            assert_eq!(
+                op.url("http://api:10256"),
+                format!("http://api:10256/v1/internal/keepersecurity/{path}")
+            );
         }
     }
 
     #[test]
-    fn health_reads_the_full_validate_response() {
-        let health: KeeperSecurityHealth = serde_json::from_value(serde_json::json!({
-            "valid": true,
-            "recordCount": 3,
-            "expiresOn": "2026-12-01T00:00:00.000Z",
-            "warnings": ["w"],
-        }))
-        .unwrap();
-        assert_eq!(
-            health,
-            KeeperSecurityHealth {
-                record_count: 3,
-                expires_on: Some("2026-12-01T00:00:00.000Z".into()),
-                warnings: vec!["w".into()],
-            }
-        );
+    fn binding_waits_longer_than_any_other_call() {
+        assert_eq!(Op::Bind.timeout(), BIND_TIMEOUT);
+        for op in [Op::Validate, Op::Resolve, Op::ListRecords, Op::ListFields] {
+            assert_eq!(op.timeout(), REQUEST_TIMEOUT);
+        }
     }
 
-    // The count is what tells "connected" from "connected, can read nothing":
-    // a response without it is not a health report.
     #[test]
-    fn health_requires_the_record_count() {
-        assert!(serde_json::from_value::<KeeperSecurityHealth>(
-            serde_json::json!({ "valid": true })
-        )
-        .is_err());
+    fn statuses_classify_by_what_the_caller_does_next() {
+        use reqwest::StatusCode;
+        assert_eq!(classify(StatusCode::OK), None);
+        for refused in [400, 401, 404] {
+            assert_eq!(
+                classify(StatusCode::from_u16(refused).unwrap()),
+                Some(KeeperError::Refused)
+            );
+        }
+        assert_eq!(
+            classify(StatusCode::FORBIDDEN),
+            Some(KeeperError::AccessDenied)
+        );
+        assert_eq!(
+            classify(StatusCode::TOO_MANY_REQUESTS),
+            Some(KeeperError::RateLimited)
+        );
+        for down in [500, 502, 503] {
+            assert_eq!(
+                classify(StatusCode::from_u16(down).unwrap()),
+                Some(KeeperError::Unavailable)
+            );
+        }
+    }
+
+    #[test]
+    fn listings_read_names_and_references_only() {
+        let records: Records = serde_json::from_value(serde_json::json!({
+            "records": [{ "uid": "u1", "title": "GitHub", "type": "login", "folder": "Shared" }]
+        }))
+        .unwrap();
+        assert_eq!(records.records[0].record_type, "login");
+        let fields: Fields = serde_json::from_value(serde_json::json!({
+            "fields": [{ "ref": "keeper://u1/field/password", "label": "Password", "fieldType": "password" }]
+        }))
+        .unwrap();
+        assert_eq!(fields.fields[0].source_ref, "keeper://u1/field/password");
     }
 
     #[test]
@@ -362,11 +336,6 @@ mod tests {
     // URL — which, now that APP_URL can name a real external host, would send
     // in-container vault calls out over the internet. Loopback is the only
     // correct answer when nothing explicit is set.
-    //
-    // Asserted through the parameter rather than by setting APP_URL in the
-    // environment: the resolver takes its only input as an argument, so there is
-    // nothing for an env var to reach, and mutating process-wide env here would
-    // race the sibling suites that read APP_URL through a cached `OnceLock`.
     #[test]
     fn falls_back_to_loopback_never_to_a_public_url() {
         assert_eq!(resolve_internal_api_url(None), INTERNAL_API_URL_DEFAULT);

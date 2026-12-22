@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 const PINNED: &[(&str, usize)] = &[
     ("apps", 2),
     ("dbproxy", 1),
-    ("external-source", 6),
+    // Keeper adds 3, as 1Password has: its session's config, the connect
+    // value, and the config as it is sealed.
+    ("external-source", 9),
     ("inject", 5),
     ("proxy", 15),
     ("secret", 1),

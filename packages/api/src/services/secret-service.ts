@@ -124,21 +124,6 @@ const assertSourceInVault = (scope: { workspaceId?: string | null }) => {
   }
 };
 
-// Keeper's metadata: its display labels, when given, and API-key mode for an
-// LLM key, as with 1Password.
-const buildKeeperSecurityMetadata = (
-  type: string,
-  display: CreateSecretInput["keepersecurityDisplay"],
-): Prisma.InputJsonValue | typeof Prisma.JsonNull => {
-  const meta: Record<string, unknown> = {};
-  // LLM keys resolved from Keeper are always API-key mode, as with 1Password.
-  if (type === "anthropic" || type === "openai") meta.authMode = "api-key";
-  if (display) meta.keepersecurityDisplay = display;
-  return Object.keys(meta).length > 0
-    ? (meta as Prisma.InputJsonValue)
-    : Prisma.JsonNull;
-};
-
 export type { CreateSecretInput, UpdateSecretInput };
 
 /** How far back the key-health signal looks — old failures age out, and the
@@ -181,7 +166,6 @@ export const listSecrets = async (scope: TenantScope) => {
       type: true,
       valueSource: true,
       opRef: true,
-      keepersecurityRef: true,
       hostPattern: true,
       pathPattern: true,
       injectionConfig: true,
@@ -383,41 +367,6 @@ export const buildSecretCreate = async (
     };
   }
 
-  // ── Value resolved from Keeper Secrets Manager at request time ──
-  if (valueSource === "keepersecurity") {
-    if (!scope.workspaceId) {
-      throw new ServiceError(
-        "BAD_REQUEST",
-        "Keeper Security is only available for secrets in a vault",
-      );
-    }
-    if (!input.keepersecurityRef) {
-      throw new ServiceError("BAD_REQUEST", "Enter a keepersecurity reference");
-    }
-    if (input.type === "anthropic") hostPattern = "api.anthropic.com";
-    if (input.type === "openai") hostPattern = "api.openai.com";
-
-    return {
-      data: {
-        name,
-        type: input.type,
-        valueSource: "keepersecurity",
-        encryptedValue: null,
-        keepersecurityRef: input.keepersecurityRef,
-        hostPattern,
-        pathPattern,
-        injectionConfig,
-        metadata: buildKeeperSecurityMetadata(
-          input.type,
-          input.keepersecurityDisplay,
-        ),
-        ...scopeCreate(scope),
-      },
-      preview: null,
-      plaintext: null,
-    };
-  }
-
   // ── Inline value (encrypted at rest) ──
   let value = (input.value ?? "").trim();
   if (!value) throw new ServiceError("BAD_REQUEST", "Secret value is required");
@@ -458,7 +407,6 @@ const createdSecretSelect = {
   type: true,
   valueSource: true,
   opRef: true,
-  keepersecurityRef: true,
   hostPattern: true,
   pathPattern: true,
   createdAt: true,

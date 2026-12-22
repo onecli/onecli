@@ -16,6 +16,7 @@ import {
   disconnectProblem,
   keyCount,
   pickTooltip,
+  KEEPER_METHOD_WORDS,
   problemHint,
   sourceFact,
   standingOf,
@@ -212,26 +213,35 @@ describe("a Bitwarden reference", () => {
   });
 });
 
-describe("statusNotes", () => {
-  const ok = { paired: true, reachable: true };
-
-  it("says nothing without detail, or before the gateway answers", () => {
-    expect(statusNotes("keepersecurity", ok)).toEqual([]);
-    expect(statusNotes("keepersecurity", undefined)).toEqual([]);
+describe("Keeper Security's words", () => {
+  it("offers each way to give the application", () => {
+    expect(Object.keys(KEEPER_METHOD_WORDS)).toEqual([
+      "one_time_token",
+      "base64",
+      "json",
+    ]);
   });
 
-  it("says a connected source shares no records", () => {
+  it("words a connect failure in fixed sentences only", () => {
     expect(
-      statusNotes("keepersecurity", { ...ok, reason: "no_records" })[0],
-    ).toContain("shares no records");
+      connectProblem("keepersecurity", refusal(422, "connection_rejected")),
+    ).toBe(
+      "Keeper did not accept this. A one-time access token works once and expires.",
+    );
+    expect(connectProblem("keepersecurity", refusal(422))).toBe(
+      "That is not a one-time access token or a configuration.",
+    );
+    expect(connectProblem("keepersecurity", refusal(503))).toBe(
+      "Keeper Security did not answer. Try again.",
+    );
   });
 
-  it("names the reference an agent could not read, and why", () => {
-    const [note] = statusNotes("keepersecurity", {
-      ...ok,
-      resolveError: { ref: "keeper://U/field/f", message: "no such field" },
-    });
-    expect(note).toContain("keeper://U/field/f");
-    expect(note).toContain("no such field");
+  it("says what to do when Keeper refuses the application", () => {
+    expect(problemHint("keepersecurity", "rejected", true)).toEqual([
+      "Keeper refused the application. Its access may have expired or been revoked. Reconnect with a new one-time access token.",
+    ]);
+    expect(problemHint("keepersecurity", "rejected", false)).toEqual([
+      "Keeper refused the application. Its access may have expired or been revoked. Ask someone who manages this vault to reconnect.",
+    ]);
   });
 });

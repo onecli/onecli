@@ -637,8 +637,6 @@ model Secret {
   // sourceRef for 1Password keys while gateways that read only this column
   // may still run. Read as the fallback of sourceRef.
   opRef             String?       @map("onepassword_ref")
-  // Keeper KSM notation keeper://<record-uid>/field/<name> (valueSource = "keepersecurity")
-  keepersecurityRef String?       @map("keepersecurity_ref")
   hostPattern       String        @map("host_pattern") // "api.anthropic.com" or "*.example.com"
   pathPattern       String?       @map("path_pattern") // "/v1/*", null = all paths
   injectionConfig   Json?         @map("injection_config") // type-specific config (generic: { headerName, valueFormat })
