@@ -2426,23 +2426,11 @@ static APP_PROVIDERS: &[AppProvider] = &[
         provider: "linear",
         display_name: "Linear",
         host_rules: &[
-            HostRule {
-                pattern: HostPattern::Exact("api.linear.app"),
-                path_prefix: None,
-                strategy: AuthStrategy::Bearer,
-                intercept: false,
-                credential_host_field: None,
-            },
+            bearer_host("api.linear.app"),
             // Files uploaded to Linear (images and attachments in issues and
             // comments) are served from this host and need the same token.
             // https://linear.app/developers/file-storage-authentication
-            HostRule {
-                pattern: HostPattern::Exact("uploads.linear.app"),
-                path_prefix: None,
-                strategy: AuthStrategy::Bearer,
-                intercept: false,
-                credential_host_field: None,
-            },
+            bearer_host("uploads.linear.app"),
         ],
         refresh: Some(&LINEAR_REFRESH),
         metadata_headers: &[],
