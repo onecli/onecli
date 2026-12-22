@@ -127,6 +127,24 @@ test("keep-existing on re-run: neither the URL nor the bind is rewritten", () =>
   rmSync(r.home, { recursive: true, force: true });
 });
 
+test("a .env with no trailing newline keeps its last line", () => {
+  for (const last of [
+    "SECRET_ENCRYPTION_KEY=kept",
+    "ONECLI_BIND_HOST=10.0.0.5",
+  ]) {
+    const home = mkdtempSync(join(tmpdir(), "onecli-install-test-"));
+    const envPath = join(home, ".onecli", ".env");
+    mkdirSync(join(home, ".onecli"), { recursive: true });
+    writeFileSync(envPath, last);
+    execFileSync("sh", [SCRIPT, "--provision-url-env"], {
+      env: { PATH: process.env.PATH, HOME: home, ONECLI_BIND_HOST: "10.0.0.5" },
+      encoding: "utf8",
+    });
+    assert.equal(readFileSync(envPath, "utf8").split("\n")[0], last);
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("an existing APP_URL alias suppresses the freeze (operator already chose)", () => {
   const home = mkdtempSync(join(tmpdir(), "onecli-install-test-"));
   mkdirSync(join(home, ".onecli"), { recursive: true });

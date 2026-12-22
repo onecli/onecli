@@ -393,6 +393,9 @@ else
   PROFILE="$HOME/.profile"
 fi
 if ! grep -qsF "$LINE" "$PROFILE"; then
+  if [ -n "$(tail -c 1 "$PROFILE" 2>/dev/null)" ]; then
+    say "" >>"$PROFILE"
+  fi
   ( umask 022; say "$LINE" >>"$PROFILE" )
 fi
 
