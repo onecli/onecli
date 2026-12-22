@@ -535,3 +535,74 @@ describe.skipIf(!PROOF_URL)("withAuditTx (real PostgreSQL)", () => {
     expect(await levelOf()).toBeNull();
   });
 });
+
+describe.skipIf(!PROOF_URL)(
+  "withAuditFirst for a change another service makes (real PostgreSQL)",
+  () => {
+    // The gateway pairing a secret manager, stood in for by a list: its
+    // row is committed before it, so no change ever stands without one.
+    const sourceAudit = (changedNothing: boolean) => ({
+      failClosed: true,
+      changedNothing: () => changedNothing,
+    });
+    const statuses = async () =>
+      (await auditRows())
+        .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
+        .map((row) => row.status);
+
+    it("commits the row before the change starts, then flushes", async () => {
+      let rowsDuring = -1;
+      await audit.withAuditFirst(
+        owned,
+        async () => {
+          rowsDuring = (await auditRows()).length;
+        },
+        sourceAudit(true),
+      );
+      expect(rowsDuring).toBe(1);
+      expect(await statuses()).toEqual(["success"]);
+      expect(fetchSpy).toHaveBeenCalled();
+    });
+
+    it("a refused row stops the change before it starts", async () => {
+      const made: string[] = [];
+      await expectRefused(() =>
+        audit.withAuditFirst(
+          refused,
+          async () => {
+            made.push("source");
+          },
+          sourceAudit(true),
+        ),
+      );
+      expect(made).toEqual([]);
+    });
+
+    it("a change the other service refused is followed by a failure row", async () => {
+      await expect(
+        audit.withAuditFirst(
+          owned,
+          async () => {
+            throw new Error("the pairing code was refused");
+          },
+          sourceAudit(true),
+        ),
+      ).rejects.toThrow("the pairing code was refused");
+      expect(await statuses()).toEqual(["success", "failure"]);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it("a change whose outcome is unknown keeps its row alone", async () => {
+      await expect(
+        audit.withAuditFirst(
+          owned,
+          async () => {
+            throw new Error("the call timed out");
+          },
+          sourceAudit(false),
+        ),
+      ).rejects.toThrow("the call timed out");
+      expect(await statuses()).toEqual(["success"]);
+    });
+  },
+);

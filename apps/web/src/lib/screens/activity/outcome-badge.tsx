@@ -1,15 +1,16 @@
 import { Badge } from "@onecli/ui/components/badge";
-import { RESULT_WORDS, type SteppedInResult } from "./activity-words";
-
-/** Each outcome's badge colour. */
-const OUTCOME_VARIANT = {
-  blocked: "never",
-  approval: "ask",
-  rate_limited: "ask",
-} as const satisfies Record<SteppedInResult, "never" | "ask">;
+import {
+  outcomeVariant,
+  outcomeWords,
+  type SteppedInOutcome,
+} from "./activity-words";
 
 /** What the gateway did with a request it did not simply pass: blocked
- *  by a rule, held for approval, or rate limited. */
-export const OutcomeBadge = ({ result }: { result: SteppedInResult }) => (
-  <Badge variant={OUTCOME_VARIANT[result]}>{RESULT_WORDS[result]}</Badge>
+ *  by a rule, rate limited, or held for a person, with how that ended
+ *  (approved, denied, ran out). The words and the colour are
+ *  `outcomeWords` and `outcomeVariant`. */
+export const OutcomeBadge = ({ result, approval }: SteppedInOutcome) => (
+  <Badge variant={outcomeVariant({ result, approval })}>
+    {outcomeWords({ result, approval })}
+  </Badge>
 );

@@ -45,8 +45,9 @@ const HOP_BY_HOP_HEADERS: &[&str] = &[
 /// Returns true if a request header should be forwarded to the upstream server.
 ///
 /// Strips hop-by-hop headers plus `host` (set by the upstream URL) and
-/// `content-length` (recalculated by reqwest from the body).
-fn is_forwarded_request_header(name: &HeaderName) -> bool {
+/// `content-length` (recalculated by reqwest from the body). The WebSocket
+/// lane passes on what this passes plus its handshake headers.
+pub(crate) fn is_forwarded_request_header(name: &HeaderName) -> bool {
     let s = name.as_str();
     if s == "host" || s == "content-length" || s == crate::connect::SERVICE_ID_HEADER {
         return false;
@@ -69,11 +70,21 @@ fn is_forwarded_request_header(name: &HeaderName) -> bool {
 /// `credential_headers` for `aws` and `aws-role`).
 const INTERNAL_AWS_HEADER_PREFIX: &str = "x-onecli-aws-";
 
+/// Whether `headers` hold one of the gateway's own AWS headers. Injection
+/// puts a stored AWS credential's fields there, its secret key included, and
+/// only the signing step takes them off. A request that still holds one is
+/// never sent: it would carry the credential itself, not a signature.
+pub(crate) fn holds_internal_aws_header(headers: &hyper::HeaderMap) -> bool {
+    headers
+        .keys()
+        .any(|name| name.as_str().starts_with(INTERNAL_AWS_HEADER_PREFIX))
+}
+
 /// Returns true if a response header should be forwarded back to the client.
 ///
 /// Strips hop-by-hop headers, and the gateway's own decision header: only an
 /// answer the gateway made may carry it (agents trust it, and act on the
-/// `connect_url` of a `no_service` answer), so the API called can never
+/// `url` of a `no_service` answer), so the API called can never
 /// pass one off as the gateway's. `content-length` is preserved: it is
 /// required for HEAD responses and correct HTTP/1.1 framing.
 fn is_forwarded_response_header(name: &HeaderName) -> bool {
@@ -478,7 +489,7 @@ pub async fn materialize_injections<'a>(
                     path = %super::log_redact::redact_for_log(path),
                     "could not resolve the connection's credential after the request was allowed"
                 );
-                return Err(Box::new(response::json(
+                return Err(Box::new(response::json_error(
                     StatusCode::BAD_GATEWAY,
                     serde_json::json!({
                         "error": response::ERROR_CREDENTIAL_UNAVAILABLE,
@@ -690,11 +701,21 @@ async fn forward_request_metered(
     // matched default interception. `needs_body_buffer` is host-narrowed:
     // only requests a body-needing rule could actually match get buffered, so
     // unrelated large-bodied traffic (LLM calls, telemetry, uploads) skips the
-    // buffer entirely. In OSS, both predicates return false → zero overhead
-    // unless a default interception matched.
+    // buffer entirely. A Git LFS batch (small JSON) is read too: its body says
+    // whether it is part of an approved clone (`git_ops`). In OSS, the
+    // predicates return false → zero overhead unless a default interception
+    // or an LFS batch matched.
     let (condition_buffer, req) =
         if policy_engine::needs_body_buffer(&rules.policy_rules_v2, policy_host, &path)
             || hooks::needs_request_body(rules, host, method.as_str(), &path)
+            || super::git_ops::reads_body(
+                method.as_str(),
+                &path,
+                req.headers()
+                    .get(hyper::header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse().ok()),
+            )
         {
             let (parts, incoming) = req.into_parts();
             let (buf, fwd_body) =
@@ -844,13 +865,61 @@ async fn forward_request_metered(
         _ => {}
     }
 
+    // ── git: one approval for a clone, a fetch or a push ───────────
+    // A request a rule would hold goes without a hold when it is a push's
+    // ref discovery that a clone would read without asking, or part of a
+    // clone or fetch a person just approved (see `git_ops`). Everything
+    // above (a block, a rate limit) still stands.
+    let whole_body = condition_buffer
+        .as_ref()
+        .filter(|b| !b.truncated)
+        .map(|b| b.bytes.as_slice());
+    let git_pass = match &decision {
+        PolicyDecision::ManualApproval { .. } => {
+            super::git_ops::pass(
+                cache,
+                proxy_ctx,
+                &super::git_answer::remote_url(scheme, host),
+                // A grant covers only the service its approval was for.
+                &super::git_ops::service_of(
+                    rules.winning_connection_id.as_deref(),
+                    &injected_secret_ids,
+                ),
+                method.as_str(),
+                &path,
+                whole_body,
+                |read_path| {
+                    policy_engine::preview(
+                        proxy_ctx,
+                        policy_host,
+                        "GET",
+                        read_path,
+                        has_injections,
+                        policy::is_llm_host(host),
+                        rules.winning_connection_id.as_deref(),
+                        &inject::secret_ids_on_path(&rules.injection_rules, read_path),
+                        &rules.policy_rules_v2,
+                    )
+                },
+            )
+            .await
+        }
+        _ => None,
+    };
+    let (decision, matched_rule, read_grant) = match git_pass {
+        Some(super::git_ops::Pass::RefDiscovery { rule }) => (PolicyDecision::Allow, rule, None),
+        Some(super::git_ops::Pass::PushProbe) => (PolicyDecision::Allow, matched_rule, None),
+        Some(super::git_ops::Pass::Granted(grant)) => {
+            info!(method = %method, url = %url, approval_id = %grant.approval_id, "git read already approved");
+            (PolicyDecision::Allow, matched_rule, Some(grant))
+        }
+        None => (decision, matched_rule, None),
+    };
+
     // ── Consume request (both ManualApproval and Allow) ────────────
     let (parts, body) = req.into_parts();
 
-    let mut headers = hyper::HeaderMap::new();
-    for (name, value) in forwarded_headers(&parts.headers, is_forwarded_request_header) {
-        headers.append(name.clone(), value.clone());
-    }
+    let mut headers = agent_headers(&parts.headers);
 
     // Sanitize headers for approval metadata (BEFORE injection, so the
     // approver never sees real credentials). Only built for ManualApproval.
@@ -876,6 +945,22 @@ async fn forward_request_metered(
         inject::apply_injections_tracked(&mut headers, &mut upstream_path, &injection_rules);
     let upstream_url = format!("{scheme}://{host}{upstream_path}");
 
+    // An unclaimed account sends only what carries its own credential, and
+    // a counted number of those. Decided here, where what was added is
+    // known, and before anything can hold, meter or send the request.
+    if let Some(resp) = super::unclaimed::refuse(
+        proxy_ctx,
+        host,
+        method.as_str(),
+        &path,
+        injection_count,
+        cache,
+    )
+    .await
+    {
+        return Ok(resp);
+    }
+
     if let Some(resp) = hooks::pre_forward(
         rules,
         proxy_ctx,
@@ -896,7 +981,9 @@ async fn forward_request_metered(
 
     // The deciding user (for the approved-path telemetry below) is captured
     // here because the approve arm returns the body tuple, not the identity.
-    let mut approval_approved_by: Option<String> = None;
+    // A git read already approved carries its approval's person.
+    let mut approval_approved_by: Option<String> =
+        read_grant.as_ref().and_then(|g| g.approved_by.clone());
     // What the approved request's result is read with (see
     // `ApprovedResultTarget`): the app the request matched and its card
     // title, both already resolved for the card.
@@ -1092,6 +1179,11 @@ async fn forward_request_metered(
                 created_at: now,
                 expires_at: now + APPROVAL_TIMEOUT_SECS,
             };
+            // A refused push is told why in git's own protocol, which needs
+            // the refs it pushes and how it asked to be answered.
+            let held_push = super::git_answer::HeldPush::of(method.as_str(), &path, &summary_bytes);
+            let refused =
+                |body, resp| super::git_answer::refuse_held(held_push.as_ref(), body, resp);
             // The card's copy of the body (up to `FILE_UPLOAD_BODY_PEEK`) is
             // done with: free it before the wait, which can last minutes.
             drop(summary_bytes);
@@ -1176,6 +1268,9 @@ async fn forward_request_metered(
                                 policy_host,
                                 method: method.as_str(),
                                 path: &path,
+                                body: policy::ConditionBody::from_buffered(
+                                    condition_buffer.as_ref(),
+                                ),
                                 has_injections,
                                 is_llm_host: policy::is_llm_host(host),
                                 winning_connection_id: rules.winning_connection_id.as_deref(),
@@ -1188,25 +1283,53 @@ async fn forward_request_metered(
                         crate::connect::Release::SessionOver => {
                             warn!(url = %url, approval_id = %approval_id, "approved after its session was over; request not forwarded");
                             emit_denied(401, "session_over", approved_by);
-                            return Ok(response::session_over());
+                            return Ok(refused(fwd_body, response::session_over()).await);
                         }
                         crate::connect::Release::SessionPaused => {
                             warn!(url = %url, approval_id = %approval_id, "approved while its session is paused; request not forwarded");
                             emit_denied(401, "session_paused", approved_by);
-                            return Ok(response::session_paused());
+                            return Ok(refused(fwd_body, response::session_paused()).await);
                         }
                         crate::connect::Release::NoLongerAllowed => {
                             warn!(url = %url, approval_id = %approval_id, "approved after its service or permission was taken away; request not forwarded");
                             emit_denied(403, "no_longer_allowed", approved_by);
-                            return Ok(response::approval_no_longer_valid(&approval_id));
+                            return Ok(refused(
+                                fwd_body,
+                                response::approval_no_longer_valid(&approval_id),
+                            )
+                            .await);
                         }
                         crate::connect::Release::Unavailable => {
                             warn!(url = %url, approval_id = %approval_id, "approved, but the session could not be checked; request not forwarded");
                             emit_denied(502, "release_check_unavailable", approved_by);
-                            return Ok(response::approval_wait_unavailable(&approval_id));
+                            return Ok(refused(
+                                fwd_body,
+                                response::approval_wait_unavailable(&approval_id),
+                            )
+                            .await);
                         }
                     }
                     info!(url = %url, approval_id = %approval_id, "APPROVED — forwarding request");
+                    // The rest of an approved clone or fetch goes without
+                    // asking again.
+                    super::git_ops::grant_read(
+                        cache,
+                        proxy_ctx,
+                        &super::git_answer::remote_url(scheme, host),
+                        &super::git_ops::service_of(
+                            rules.winning_connection_id.as_deref(),
+                            &injected_secret_ids,
+                        ),
+                        method.as_str(),
+                        &path,
+                        whole_body,
+                        &super::git_ops::ReadGrant {
+                            approval_id: approval_id.clone(),
+                            triggered_at: triggered_at.clone(),
+                            approved_by: approved_by.clone(),
+                        },
+                    )
+                    .await;
                     approval_approved_by = approved_by;
                     (
                         fwd_body,
@@ -1222,7 +1345,11 @@ async fn forward_request_metered(
                     let reason = rejection.telemetry_reason();
                     warn!(url = %url, approval_id = %approval_id, reason, "MANUAL APPROVAL rejected");
                     emit_denied(403, reason, decided_by);
-                    return Ok(response::manual_approval_denied(&approval_id, rejection));
+                    return Ok(refused(
+                        fwd_body,
+                        response::manual_approval_denied(&approval_id, rejection),
+                    )
+                    .await);
                 }
                 HoldOutcome::Withdrawn => {
                     let why = stopped
@@ -1235,15 +1362,19 @@ async fn forward_request_metered(
                     };
                     warn!(url = %url, approval_id = %approval_id, reason, "session stopped while held; request let go");
                     emit_denied(401, reason, None);
-                    return Ok(response::session_stopped(why));
+                    return Ok(refused(fwd_body, response::session_stopped(why)).await);
                 }
                 HoldOutcome::StoreUnavailable => {
-                    return Ok(response::approval_store_unavailable());
+                    return Ok(refused(fwd_body, response::approval_store_unavailable()).await);
                 }
                 HoldOutcome::WaitFailed(error) => {
                     warn!(approval_id = %approval_id, %error, "approval wait failed; request not forwarded");
                     emit_denied(502, "approval_store_unavailable", None);
-                    return Ok(response::approval_wait_unavailable(&approval_id));
+                    return Ok(refused(
+                        fwd_body,
+                        response::approval_wait_unavailable(&approval_id),
+                    )
+                    .await);
                 }
                 HoldOutcome::ShuttingDown => {
                     warn!(
@@ -1252,24 +1383,30 @@ async fn forward_request_metered(
                         "shutting down — releasing held request for retry"
                     );
                     emit_denied(503, "gateway_restarting", None);
-                    return Ok(response::gateway_restarting(&approval_id));
+                    return Ok(refused(fwd_body, response::gateway_restarting(&approval_id)).await);
                 }
             }
+        } else if let Some(grant) = read_grant {
+            // Recorded as approved by the approval that granted the read:
+            // a row of its own, since it was never held.
+            (
+                body,
+                None,
+                Some(grant.approval_id),
+                Some(grant.triggered_at),
+            )
         } else {
             (body, None, None, None)
         };
 
     // The request's manual-approval outcome, as the telemetry row records it
     // (`None` when no approval was involved): the card it waited on (its
-    // pending row is updated in place). Built once per emission: the
+    // pending row is updated in place), or the approval a git read was
+    // already granted by (a row of its own). Built once per emission: the
     // meter's refusal, the guidance answers and the normal path all carry it.
-    let approval_decision = || match (
-        &approval_log_id,
-        &approval_id_for_telemetry,
-        &approval_triggered_at,
-    ) {
-        (Some(log_id), Some(approval_id), Some(triggered_at)) => Some((
-            Some(log_id.clone()),
+    let approval_decision = || match (&approval_id_for_telemetry, &approval_triggered_at) {
+        (Some(approval_id), Some(triggered_at)) => Some((
+            approval_log_id.clone(),
             telemetry::core::RequestDecision::ApprovalApproved {
                 approval_id: approval_id.clone(),
                 triggered_at: triggered_at.clone(),
@@ -1389,6 +1526,15 @@ async fn forward_request_metered(
         }
         None => forward_body,
     };
+    // A signer takes off the headers it signed with. Any left (a credential
+    // it could not read whole, or one no signer serves) would go out as they
+    // are, so the request is refused here instead, before anything is dialed.
+    if holds_internal_aws_header(&headers) {
+        warn!(method = %method, url = %url, "an internal AWS header was left after request signing, so the request was not sent");
+        let resp = response::resolution_failed();
+        close_approval(&resp);
+        return Ok(resp);
+    }
 
     // ── Forward to upstream ──────────────────────────────────────────
     // Every guidance answer below replaces the upstream response and returns
@@ -1451,50 +1597,56 @@ async fn forward_request_metered(
         }
     };
 
-    let mut upstream = http_client.request(method.clone(), &upstream_url);
-    for (name, value) in headers.iter() {
-        upstream = upstream.header(name.clone(), value.clone());
-    }
-    upstream = upstream.body(forward_body);
-
-    // Bounded around `send()` alone. `send()` resolves once the response head
-    // has been read, so this caps the wait for response headers (and the
-    // connect + request-write that precede them) and nothing else: the body is
-    // streamed from the `Response` afterwards, outside this deadline, leaving
-    // SSE and long downloads unbounded as before. `reqwest`'s own
-    // `ClientBuilder::timeout` / `RequestBuilder::timeout` could not be used
-    // for this — both are total deadlines still enforced while the body
-    // streams, and `read_timeout` fires on idle-but-healthy streams.
-    //
-    // Without this bound, an upstream that accepts the request and then never
-    // answers leaves the forwarding future pending forever while the client
-    // sees only its own eventual timeout.
-    let upstream_resp = match tokio::time::timeout(upstream_header_timeout(), upstream.send()).await
-    {
-        Ok(Ok(resp)) => resp,
-        Ok(Err(e)) => {
-            // The resolver refused every address this name resolved to, or
-            // got no answer in time; nothing was dialed. Same answer and
-            // same activity row as the pre-send half.
-            if let Some(refusal) = super::egress::find_guard_refusal(&e) {
-                return Ok(refuse_destination(&refusal));
-            }
-            return Ok(undelivered(e));
-        }
-        // Deliberately NOT replayed. Once the request has gone upstream its
-        // outcome is unknown, and re-sending could double a non-idempotent
-        // operation the upstream already performed. Report and stop; the
-        // pooled connection the stall happened on is abandoned when the
-        // request future drops, so it is not handed to a later request.
-        Err(_elapsed) => {
+    // What the agent is told when a send gets no answer: a send that never
+    // reached the upstream (`undelivered`), one the destination guard
+    // refused at resolution (the same answer and activity row as the
+    // pre-send half), or one whose answer did not come in time. A request
+    // that got no answer in time is deliberately NOT sent again: once it
+    // has gone upstream its outcome is unknown, and a second send could
+    // double an operation the upstream already performed. The pooled
+    // connection the stall happened on is abandoned when the request
+    // future drops, so it is not handed to a later request.
+    let unanswered = |failure: Unanswered| match failure {
+        Unanswered::Failed(e) => match super::egress::find_guard_refusal(&e) {
+            Some(refusal) => refuse_destination(&refusal),
+            None => undelivered(e),
+        },
+        Unanswered::TimedOut => {
             warn!(
                 method = %method,
                 url = %url,
                 timeout_secs = upstream_header_timeout().as_secs(),
                 "upstream did not send response headers before the deadline — failing without retry",
             );
-            return Ok(response::upstream_timeout());
+            response::upstream_timeout()
         }
+    };
+
+    // A model call that goes with a key of a provider whose keys chain is
+    // judged on its answer (`llm_chain`): a key refused for a reason of its
+    // own rests, whether or not the request can move. The call keeps its
+    // body to be sent again with the next key, when it has one to move to:
+    // never a signed or transformed one, whose bytes are bound to the first
+    // send, nor one too long or too slow to keep.
+    let judged = super::llm_chain::sent_key(&injection_rules, &path)
+        .filter(|_| super::llm_chain::is_model_call(&method, &path))
+        .cloned();
+    let (forward_body, kept_body) = match judged {
+        Some(_)
+            if !rules.llm_fallbacks.is_empty()
+                && finalizer.is_none()
+                && rules.body_transform.is_none() =>
+        {
+            super::llm_chain::keep_body(forward_body, &parts.headers).await?
+        }
+        _ => (forward_body, None),
+    };
+
+    let upstream =
+        request_upstream(&http_client, &method, &upstream_url, &headers).body(forward_body);
+    let upstream_resp = match send_upstream(upstream).await {
+        Ok(resp) => resp,
+        Err(failure) => return Ok(unanswered(failure)),
     };
 
     // The upstream answered, with whatever status: the credential was used,
@@ -1577,47 +1729,292 @@ async fn forward_request_metered(
                         hyper::header::HeaderValue::from_str(&format!("Bearer {access_token}"))
                             .context("refreshed token is not a valid header value")?;
                     headers.insert(hyper::header::AUTHORIZATION, value);
-                    let mut retry = http_client.request(method.clone(), &upstream_url);
-                    for (name, value) in headers.iter() {
-                        retry = retry.header(name.clone(), value.clone());
-                    }
+                    let retry = request_upstream(&http_client, &method, &upstream_url, &headers);
                     info!(method = %method, url = %url, "resending with the refreshed token");
-                    match tokio::time::timeout(upstream_header_timeout(), retry.send()).await {
-                        Ok(Ok(resp)) => resp,
-                        Ok(Err(e)) => {
-                            if let Some(refusal) = super::egress::find_guard_refusal(&e) {
-                                return Ok(refuse_destination(&refusal));
-                            }
-                            return Ok(undelivered(e));
-                        }
-                        Err(_elapsed) => {
-                            warn!(
-                                method = %method,
-                                url = %url,
-                                timeout_secs = upstream_header_timeout().as_secs(),
-                                "upstream did not send response headers to the resend before the deadline",
-                            );
-                            return Ok(response::upstream_timeout());
-                        }
+                    match send_upstream(retry).await {
+                        Ok(resp) => resp,
+                        Err(failure) => return Ok(unanswered(failure)),
                     }
                 }
                 // Forward the provider's 401 byte for byte: the head read
                 // above, then whatever was not read.
-                None => {
-                    let replayed = super::body::with_head(head.bytes, stream);
-                    let mut rebuilt = hyper::Response::new(reqwest::Body::wrap_stream(replayed));
-                    *rebuilt.status_mut() = first_status;
-                    *rebuilt.version_mut() = first_version;
-                    *rebuilt.headers_mut() = first_headers;
-                    reqwest::Response::from(rebuilt)
-                }
+                None => super::body::response_with_head(
+                    first_status,
+                    first_version,
+                    first_headers,
+                    head.bytes,
+                    stream,
+                ),
             }
         }
         _ => upstream_resp,
     };
 
+    // The provider refused the request's LLM key for a reason of the key's
+    // own: the request is sent again with the next key of its vault's chain,
+    // before a byte of the answer reaches the agent (`llm_chain`). The key
+    // that was refused rests. Each refused try is a row of its own; the call
+    // was metered once, above.
+    let mut upstream_resp = upstream_resp;
+    let mut injection_rules = injection_rules;
+    let (mut injection_count, mut service_refs) = (injection_count, service_refs);
+    let mut fallbacks = rules.llm_fallbacks.iter();
+    // The keys that refused this request for a reason of its own: they rest
+    // nothing, and a move a person must approve passes them over.
+    let mut passed = Vec::new();
+    let mut sent = judged;
+    let mut tried_at = start;
+    while let Some(sent_rule) = sent.take() {
+        let Some(key) = sent_rule.llm.as_ref() else {
+            break;
+        };
+        let (verdict, resp) =
+            super::llm_chain::judge_answer(key, upstream_resp, std::time::SystemTime::now())
+                .await?;
+        upstream_resp = resp;
+        let super::llm_chain::Verdict::MovesOn(refusal) = verdict else {
+            break;
+        };
+        let reason = refusal.as_str();
+        match (refusal, proxy_ctx.organization_id.as_deref()) {
+            (super::llm_chain::Refusal::Rests(rest, why), Some(organization_id)) => {
+                super::llm_chain::rest(
+                    cache,
+                    organization_id,
+                    &sent_rule,
+                    rest,
+                    why,
+                    std::time::SystemTime::now(),
+                )
+                .await;
+            }
+            (super::llm_chain::Refusal::Rests(..), None) => {}
+            _ => passed.push(key.id.clone()),
+        }
+        let (Some(body), Some(next)) = (
+            kept_body.as_ref(),
+            fallbacks.next().and_then(|rule| rule.llm.as_ref()),
+        ) else {
+            info!(method = %method, url = %url, key_id = %key.id, reason, "LLM key refused, and the request does not move");
+            break;
+        };
+        // Read again: a person may have changed the session while the first
+        // key answered.
+        let Some((next, now)) =
+            super::llm_chain::held_now(engine, cache, proxy_ctx, policy_host, next, &path).await
+        else {
+            info!(method = %method, url = %url, key_id = %key.id, reason, "LLM key refused, and the session no longer holds the next one");
+            break;
+        };
+        let next_rules = super::llm_chain::swap_key(&injection_rules, &sent_rule, &next);
+        let next_secret_ids = inject::secret_ids_on_path(&next_rules, &path);
+        // The rest of what it carries goes again only while the session
+        // still holds it: a custom key or an app taken out while the first
+        // key answered stops the move, as it stops an approved call at its
+        // release.
+        if !super::connect::still_carried(
+            &now,
+            &path,
+            &next_secret_ids,
+            rules.winning_connection_id.as_deref(),
+        ) {
+            info!(method = %method, url = %url, key_id = %key.id, reason, "LLM key refused, and the session no longer holds a service the request carries");
+            break;
+        }
+        if scheme == "http" && !inject::cleartext_allowed(&next_rules, [], false) {
+            info!(method = %method, url = %url, key_id = %key.id, reason, "LLM key refused, and the next one is not allowed over plain http");
+            break;
+        }
+        // The next key goes on only where the rules as they are now let the
+        // request out, read without counting: the first send took its count
+        // of a rate limit, and this is the same call. A block saved while
+        // the first key answered stops the move. So does a rule that asks a
+        // person, unless a person already approved this call: the request
+        // is held as a new one when the agent sends it again. Both checks
+        // read the whole body kept for the retry: a rule saved meanwhile
+        // may read a body the first send had no rule to buffer.
+        let whole = policy::ConditionBody::Full(body);
+        let ask = match policy_engine::preview_with_body(
+            proxy_ctx,
+            policy_host,
+            method.as_str(),
+            &path,
+            whole,
+            true,
+            policy::is_llm_host(host),
+            rules.winning_connection_id.as_deref(),
+            &next_secret_ids,
+            &now.policy_rules_v2,
+        )
+        .0
+        {
+            policy_engine::PreviewDecision::Blocked { .. }
+            | policy_engine::PreviewDecision::BlockedByDefault => {
+                info!(method = %method, url = %url, key_id = %key.id, reason, "LLM key refused, and the rules refuse the request now");
+                break;
+            }
+            policy_engine::PreviewDecision::NeedsApproval { .. } => {
+                approval_id_for_telemetry.is_none()
+            }
+            policy_engine::PreviewDecision::Allow
+            | policy_engine::PreviewDecision::AllowWithinLimit { .. } => false,
+        };
+        // The next key's own permission decides too, whatever a person
+        // approved: they approved the call with the key it went with. A key
+        // a person approves calls for stops the move: the agent gets the
+        // refusal, and its retry starts at that key, held as any request.
+        let permission = match policy_engine::carried_services_permission(
+            proxy_ctx,
+            policy_host,
+            method.as_str(),
+            &path,
+            policy::is_llm_host(host),
+            rules.winning_connection_id.as_deref(),
+            &next_secret_ids,
+            &now.policy_rules_v2,
+            whole,
+        ) {
+            policy_engine::CarriedPermission::Allow if ask => policy_engine::CarriedPermission::Ask,
+            permission => permission,
+        };
+        match permission {
+            policy_engine::CarriedPermission::Allow => {}
+            policy_engine::CarriedPermission::Ask => {
+                if let (Some(organization_id), Some(session_id)) = (
+                    proxy_ctx.organization_id.as_deref(),
+                    proxy_ctx.session_id.as_deref(),
+                ) {
+                    if !passed.is_empty() {
+                        super::llm_chain::pass_over(
+                            cache,
+                            organization_id,
+                            session_id,
+                            std::mem::take(&mut passed),
+                            std::time::SystemTime::now(),
+                        )
+                        .await;
+                    }
+                }
+                info!(method = %method, url = %url, key_id = %key.id, reason, "LLM key refused, and the next one asks a person");
+                break;
+            }
+            policy_engine::CarriedPermission::Refuse => {
+                info!(method = %method, url = %url, key_id = %key.id, reason, "LLM key refused, and the next one is not allowed");
+                break;
+            }
+        }
+        info!(method = %method, url = %url, key_id = %key.id, reason, "LLM key refused; moving to the next");
+
+        // The refused try: what its refusal drops, and a row of its own.
+        let status = upstream_resp.status();
+        let tried_refs = std::mem::take(&mut service_refs);
+        super::source_refresh::after_response(
+            status,
+            &rules.source_values,
+            &tried_refs,
+            engine,
+            cache,
+            proxy_ctx,
+            policy_host,
+        )
+        .await;
+        if let Some(mut meta) = hooks::request_meta(
+            proxy_ctx,
+            host,
+            method.as_str(),
+            &path,
+            status.as_u16(),
+            tried_at.elapsed().as_millis() as u32,
+        ) {
+            meta.injection_count = injection_count as u16;
+            meta.injected = injection_count > 0;
+            meta.service_refs = tried_refs;
+            hooks::attribute_to_connection(&mut meta, rules, injection_count);
+            meta.matched_rule = matched_rule.clone();
+            telemetry::on_request(meta.into_event());
+        }
+
+        // Sent again from the agent's own headers, with the next key on.
+        let mut next_headers = agent_headers(&parts.headers);
+        let mut next_path = path.clone();
+        (injection_count, service_refs) =
+            inject::apply_injections_tracked(&mut next_headers, &mut next_path, &next_rules);
+        // Each send of an unclaimed account counts, the next try included.
+        if let Some(resp) = super::unclaimed::refuse(
+            proxy_ctx,
+            host,
+            method.as_str(),
+            &path,
+            injection_count,
+            cache,
+        )
+        .await
+        {
+            return Ok(resp);
+        }
+        let retry = request_upstream(
+            &http_client,
+            &method,
+            &format!("{scheme}://{host}{next_path}"),
+            &next_headers,
+        )
+        .body(body.clone());
+        tried_at = std::time::Instant::now();
+        upstream_resp = match send_upstream(retry).await {
+            Ok(resp) => resp,
+            Err(failure) => return Ok(unanswered(failure)),
+        };
+        sent = Some(next);
+        injection_rules = Cow::Owned(next_rules);
+    }
+
     let status = upstream_resp.status();
     let resp_headers = upstream_resp.headers().clone();
+    super::source_refresh::after_response(
+        status,
+        &rules.source_values,
+        &service_refs,
+        engine,
+        cache,
+        proxy_ctx,
+        policy_host,
+    )
+    .await;
+
+    // git asks for a password when it is answered 401, and an agent has
+    // none to give. When the server refused the credential the gateway put
+    // on a git request, say which service needs reconnecting, or which
+    // custom key needs a new value, instead (`refused_credential`).
+    if status == StatusCode::UNAUTHORIZED
+        && injection_count > 0
+        && common::git::smart_http(method.as_str(), &path).is_some()
+    {
+        match refused_credential(&service_refs, &injection_rules, rules) {
+            Some(Refused::Connection { id, provider }) => {
+                let connection = super::connect::ServiceChoice::for_connection(
+                    id,
+                    provider,
+                    rules.connection_label.clone(),
+                );
+                info!(method = %method, url = %url, connection_id = %id, "git credential refused upstream; answering service_needs_reconnect");
+                return guidance(
+                    response::ERROR_SERVICE_NEEDS_RECONNECT,
+                    response::service_needs_reconnect(
+                        &connection,
+                        proxy_ctx.workspace_id.as_deref(),
+                    ),
+                );
+            }
+            Some(Refused::Key(key)) => {
+                info!(method = %method, url = %url, secret_id = %key.id, "git key refused upstream; answering service_needs_reconnect");
+                return guidance(
+                    response::ERROR_SERVICE_NEEDS_RECONNECT,
+                    response::key_needs_replacing(key, proxy_ctx.workspace_id.as_deref()),
+                );
+            }
+            None => {}
+        }
+    }
 
     // Response hints: intercept known-deprecated host error responses.
     {
@@ -1898,6 +2295,54 @@ async fn forward_request_metered(
 /// The upstream body as a stream, so a peeked head can be replayed in front of
 /// what was not read.
 type UpstreamStream = futures_util::stream::BoxStream<'static, Result<Bytes, reqwest::Error>>;
+
+/// The agent's request headers that go upstream: every one but the hop's
+/// own and OneCLI's ([`is_forwarded_request_header`]). A credential goes on
+/// after.
+fn agent_headers(from: &hyper::HeaderMap) -> hyper::HeaderMap {
+    let mut headers = hyper::HeaderMap::new();
+    for (name, value) in forwarded_headers(from, is_forwarded_request_header) {
+        headers.append(name.clone(), value.clone());
+    }
+    headers
+}
+
+/// `method` to `url` with `headers`, ready for a body and [`send_upstream`].
+fn request_upstream(
+    http_client: &reqwest::Client,
+    method: &hyper::Method,
+    url: &str,
+    headers: &hyper::HeaderMap,
+) -> reqwest::RequestBuilder {
+    http_client
+        .request(method.clone(), url)
+        .headers(headers.clone())
+}
+
+/// Why a send got no answer ([`send_upstream`]).
+enum Unanswered {
+    /// The send failed: nothing was dialed, or the connection broke.
+    Failed(reqwest::Error),
+    /// The answer's head did not come within [`upstream_header_timeout`].
+    TimedOut,
+}
+
+/// Send `request` and wait for its answer's head, no longer than
+/// [`upstream_header_timeout`]. The bound is around `send()` alone, which
+/// resolves once the response head has been read: the body streams from
+/// the `Response` afterwards, outside the deadline, so SSE and long
+/// downloads stay unbounded. `reqwest`'s own `timeout`s could not be used:
+/// both are total deadlines still enforced while the body streams, and
+/// `read_timeout` fires on idle but healthy streams. Without the bound, an
+/// upstream that accepts the request and never answers leaves it pending
+/// for ever while the client sees only its own eventual timeout.
+async fn send_upstream(request: reqwest::RequestBuilder) -> Result<reqwest::Response, Unanswered> {
+    match tokio::time::timeout(upstream_header_timeout(), request.send()).await {
+        Ok(Ok(resp)) => Ok(resp),
+        Ok(Err(e)) => Err(Unanswered::Failed(e)),
+        Err(_elapsed) => Err(Unanswered::TimedOut),
+    }
+}
 
 /// The outcome of [`github_org_access_check`].
 enum GitHubOrgAccess {
@@ -2208,6 +2653,41 @@ fn wrong_host_not_found(hostname: &str, path: &str, mismatched_provider: Option<
     }
 }
 
+/// Whose credential a server refused, for a git request it answered 401.
+#[derive(Debug, PartialEq)]
+enum Refused<'a> {
+    /// The app connection the request went out with.
+    Connection { id: &'a str, provider: &'a str },
+    /// A custom key of the vault or the organization.
+    Key(&'a inject::secret_choice::SecretRef),
+}
+
+/// The one service whose credential went out on the request, if exactly one
+/// did. `carried` is what `apply_injections_tracked` applied and `applied`
+/// the rules it was given. With two, either may be the one the server
+/// refused, so none is named and the server's own answer goes to git.
+fn refused_credential<'a>(
+    carried: &[common::service_ref::ServiceRef],
+    applied: &'a [inject::InjectionRule],
+    rules: &'a ResolvedRules,
+) -> Option<Refused<'a>> {
+    let [only] = carried else { return None };
+    match only.kind {
+        common::service_ref::ServiceKind::AppConnection => Some(Refused::Connection {
+            id: rules
+                .winning_connection_id
+                .as_deref()
+                .filter(|id| *id == only.id)?,
+            provider: rules.winning_provider.as_deref()?,
+        }),
+        common::service_ref::ServiceKind::Secret => applied
+            .iter()
+            .filter(|rule| rule.service.as_ref() == Some(only))
+            .find_map(|rule| rule.secret.as_ref())
+            .map(Refused::Key),
+    }
+}
+
 /// A request-log event for one step of a manual approval: the pending row
 /// (pre-assigned `log_id`, so the resolution can find it) or its resolution
 /// (`existing_log_id`, updating that row in place). `meta` is `None` for an
@@ -2325,6 +2805,62 @@ pub(crate) fn undelivered_response<S>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    // ── Whose credential a git 401 is laid on ─────────────────────────────
+
+    #[test]
+    fn a_git_401_is_laid_on_the_one_service_whose_credential_went_out() {
+        use common::service_ref::ServiceRef;
+        let rule = |service: ServiceRef, key: Option<&str>| inject::InjectionRule {
+            path_pattern: "*".to_string(),
+            injections: Vec::new(),
+            secret: key.map(|name| inject::secret_choice::SecretRef {
+                id: service.id.clone(),
+                name: name.to_string(),
+                scope: "workspace".to_string(),
+            }),
+            llm: None,
+            service: Some(service),
+            allow_plain_http: false,
+        };
+        let applied = [
+            rule(ServiceRef::secret("k1"), Some("ci key")),
+            rule(ServiceRef::secret("k2"), Some("other key")),
+            rule(ServiceRef::secret("plain"), None),
+            rule(ServiceRef::app_connection("c1"), None),
+        ];
+        let rules = ResolvedRules {
+            winning_connection_id: Some("c1".to_string()),
+            winning_provider: Some("github".to_string()),
+            ..permissive_rules()
+        };
+        let refused = |carried: &[ServiceRef]| refused_credential(carried, &applied, &rules);
+
+        assert!(matches!(
+            refused(&[ServiceRef::secret("k2")]),
+            Some(Refused::Key(key)) if key.name == "other key"
+        ));
+        assert_eq!(
+            refused(&[ServiceRef::app_connection("c1")]),
+            Some(Refused::Connection {
+                id: "c1",
+                provider: "github"
+            })
+        );
+        // Two went out: either may be the one refused.
+        assert_eq!(
+            refused(&[ServiceRef::secret("k1"), ServiceRef::secret("k2")]),
+            None
+        );
+        assert_eq!(
+            refused(&[ServiceRef::app_connection("c1"), ServiceRef::secret("k1")]),
+            None
+        );
+        // Not a custom key, not the request's connection, or nothing at all.
+        assert_eq!(refused(&[ServiceRef::secret("plain")]), None);
+        assert_eq!(refused(&[ServiceRef::app_connection("c2")]), None);
+        assert_eq!(refused(&[]), None);
+    }
 
     // ── Connection-listed headers and the approval card ──────────────────
 
@@ -2459,7 +2995,7 @@ pub(crate) mod tests {
     }
 
     // An API cannot pass its answer off as the gateway's: agents open the
-    // `connect_url` of a `no_service` answer in the person's browser.
+    // `url` of a `no_service` answer in the person's browser.
     #[test]
     fn response_header_never_passes_on_an_upstream_decision() {
         let mut h = hyper::HeaderMap::new();
@@ -2955,7 +3491,9 @@ pub(crate) mod tests {
     pub(crate) fn permissive_rules() -> ResolvedRules {
         ResolvedRules {
             injection_rules: Vec::new(),
+            llm_fallbacks: Vec::new(),
             pending_injections: Vec::new(),
+            source_values: Vec::new(),
             policy_rules_v2: db::PolicyV2Rules::default(),
             reachable_apps: db::ReachableApps::default(),
             not_in_session: None,
@@ -3041,6 +3579,7 @@ pub(crate) mod tests {
                         session_id: Some("session".into()),
                         session_name: None,
                         session_token: "test-token".to_string(),
+                        unclaimed_until_ms: None,
                     };
 
                     forward_request(
@@ -3078,6 +3617,7 @@ pub(crate) mod tests {
             session_id: Some("session".into()),
             session_name: None,
             session_token: "test-token".to_string(),
+            unclaimed_until_ms: None,
         };
         let row = || {
             hooks::request_meta(&ctx, "api.github.com:443", "GET", "/repos/o/r", 200, 1)
@@ -3203,6 +3743,7 @@ pub(crate) mod tests {
             session_id: Some("sess".into()),
             session_name: Some("Bot".into()),
             session_token: "test-token".to_string(),
+            unclaimed_until_ms: None,
         };
         let (error, resp) =
             auth_failure_guidance(StatusCode::UNAUTHORIZED, host, path, rules, &ctx, true)
@@ -3349,6 +3890,7 @@ pub(crate) mod tests {
             session_id: None,
             session_name: None,
             session_token: "test-token".to_string(),
+            unclaimed_until_ms: None,
         };
         let rules = permissive_rules();
         assert!(auth_failure_guidance(
@@ -3602,6 +4144,77 @@ pub(crate) mod tests {
         );
     }
 
+    /// What a test's stored AWS credential holds in every field.
+    pub(crate) const AWS_CANARY: &str = "AWS-CANARY-SECRET";
+
+    /// Rules that inject every field of a stored `provider` credential (`aws`
+    /// or `aws-role`) as its service does, with `finalizer` as the signer the
+    /// request resolved to. Shared with the WebSocket lane's tests.
+    pub(crate) fn aws_credential_rules(
+        provider: &str,
+        finalizer: Option<apps::RequestFinalizer>,
+    ) -> ResolvedRules {
+        ResolvedRules {
+            injection_rules: vec![inject::InjectionRule {
+                path_pattern: "*".to_string(),
+                injections: apps::credential_headers(provider)
+                    .iter()
+                    .map(|header| inject::Injection::SetHeader {
+                        name: header.header_name.to_string(),
+                        value: AWS_CANARY.to_string().into(),
+                    })
+                    .collect(),
+                secret: None,
+                llm: None,
+                service: None,
+                allow_plain_http: false,
+            }],
+            finalizer,
+            ..permissive_rules()
+        }
+    }
+
+    /// A stored AWS credential whose headers outlive signing is never sent:
+    /// one the signer cannot read whole (no key id, so it signs nothing), and
+    /// one on a request no signer serves. Either would hand the upstream the
+    /// secret key in the gateway's own header. The gateway answers it
+    /// `resolution_failed` itself, and nothing is dialed.
+    #[tokio::test]
+    async fn an_aws_credential_left_unsigned_is_never_sent() {
+        pin_test_header_timeout();
+        let cases: [fn() -> ResolvedRules; 2] = [
+            || {
+                let mut rules = aws_credential_rules("aws", Some(apps::RequestFinalizer::AwsSigV4));
+                rules.injection_rules[0].injections.retain(|injection| {
+                    !matches!(injection, inject::Injection::SetHeader { name, .. }
+                        if name == "x-onecli-aws-access-key-id")
+                });
+                rules
+            },
+            || aws_credential_rules("aws", None),
+        ];
+        for rules in cases {
+            let (upstream_addr, accepts) = silent_upstream();
+            let gateway_addr = gateway_serving_one_request_with(upstream_addr, rules).await;
+
+            let response = reqwest::Client::new()
+                .get(format!("http://{gateway_addr}/"))
+                .send()
+                .await
+                .expect("the gateway answered");
+
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            let body = response.text().await.expect("body");
+            assert!(body.contains("\"resolution_failed\""), "{body}");
+            assert!(!body.contains(AWS_CANARY), "{body}");
+            assert_eq!(
+                accepts.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "the upstream was dialed"
+            );
+        }
+    }
+
     /// A failed send is logged by mitm.rs as `error = ?e`. reqwest's own
     /// message ends with the upstream URL, which carries any injected query
     /// credential, so neither the raw query nor the URL may be in it.
@@ -3770,6 +4383,7 @@ pub(crate) mod tests {
                     session_id: Some("session".into()),
                     session_name: Some("bot".into()),
                     session_token: "test-token".to_string(),
+                    unclaimed_until_ms: None,
                 };
                 let host = format!("api.github.com:{}", upstream.port());
                 forward_request(
@@ -3933,6 +4547,7 @@ pub(crate) mod tests {
                     session_id: Some("session".into()),
                     session_name: None,
                     session_token: "test-token".to_string(),
+                    unclaimed_until_ms: None,
                 };
                 forward_request(
                     req,
@@ -4062,6 +4677,7 @@ pub(crate) mod tests {
             session_id: Some("session".into()),
             session_name: None,
             session_token: "test-token".to_string(),
+            unclaimed_until_ms: None,
         };
         let host = "your-domain.my.salesforce.com";
         let timed_out =
@@ -4137,6 +4753,7 @@ pub(crate) mod tests {
                     value: "Bearer test-token".to_string().into(),
                 }],
                 secret: None,
+                llm: None,
                 service: None,
                 allow_plain_http: false,
             }],
@@ -4177,6 +4794,7 @@ pub(crate) mod tests {
                     session_id: Some("session_1".into()),
                     session_name: None,
                     session_token: "test-token".to_string(),
+                    unclaimed_until_ms: None,
                 };
                 let host = format!("api.github.com:{}", upstream.port());
                 forward_request(
@@ -4230,7 +4848,7 @@ pub(crate) mod tests {
         assert_eq!(json["error"], "github_org_access_required");
         assert_eq!(json["org"], "acme");
         assert_eq!(json["reason"], "sso_required");
-        let url = json["connect_url"].as_str().expect("connect_url");
+        let url = json["url"].as_str().expect("url");
         assert!(url.ends_with("/v/ws_1?add=github&org_access=acme"), "{url}");
         // GitHub's own (per-call) SSO link never reaches the agent.
         assert!(!json.to_string().contains("authorization_request"));
@@ -4408,6 +5026,8 @@ pub(crate) mod tests {
 
     /// The session of a metered test request.
     const SESSION: &str = "session_1";
+    /// Its token, in the shape the connect cache binds an answer to.
+    const SESSION_TOKEN: &str = "oc_agent_aaaaaaaaaaaa_0000000000000000000000000000000000000000000";
 
     /// These tests have no database behind them: an approved request is
     /// released. What the real check decides is tested beside it, in
@@ -4442,6 +5062,20 @@ pub(crate) mod tests {
         meter: Arc<TestMeter>,
         approvals: Arc<dyn ApprovalStore>,
     ) -> std::net::SocketAddr {
+        changed_gateway(upstream, rules, rules, meter, approvals).await
+    }
+
+    /// [`metered_gateway_with_approvals`] whose session reads as `now` when
+    /// it is read again, as a move to the next LLM key does
+    /// (`llm_chain::held_now`): what a person changed while the first key
+    /// answered. The request itself goes with `rules`.
+    async fn changed_gateway(
+        upstream: std::net::SocketAddr,
+        rules: fn() -> ResolvedRules,
+        now: fn() -> ResolvedRules,
+        meter: Arc<TestMeter>,
+        approvals: Arc<dyn ApprovalStore>,
+    ) -> std::net::SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind gateway");
@@ -4460,9 +5094,31 @@ pub(crate) mod tests {
                         organization_id: Some("org_1".into()),
                         session_id: Some(SESSION.into()),
                         session_name: None,
-                        session_token: "test-token".to_string(),
+                        session_token: SESSION_TOKEN.to_string(),
+                        unclaimed_until_ms: None,
                     };
                     let host = format!("api.github.com:{}", upstream.port());
+                    // The session as it resolves when it is read again,
+                    // where a move to the next LLM key reads it
+                    // (`llm_chain::held_now`).
+                    let resolved = now();
+                    crate::connect::seed_connect_cache(
+                        &*cache,
+                        "org_1",
+                        &crate::connect::connect_cache_key("org_1", "ws_1", SESSION, &host),
+                        SESSION_TOKEN,
+                        &crate::connect::ConnectResponse {
+                            injection_rules: resolved
+                                .injection_rules
+                                .iter()
+                                .chain(&resolved.llm_fallbacks)
+                                .cloned()
+                                .collect(),
+                            policy_rules_v2: resolved.policy_rules_v2,
+                            ..Default::default()
+                        },
+                    )
+                    .await;
                     forward_request_metered(
                         req,
                         &host,
@@ -4800,5 +5456,362 @@ pub(crate) mod tests {
         let seen = meter.seen();
         assert_eq!(seen.len(), 1, "{seen:?}");
         assert!(matches!(seen[0], Metered::Admit { .. }), "{seen:?}");
+    }
+
+    /// One try a keyed upstream saw: the key it carried, and its body.
+    type Try = (String, Vec<u8>);
+
+    /// An upstream that answers by the `x-api-key` a request carries
+    /// (`answer` gives its status line, extra header lines and body), and
+    /// writes down each try.
+    fn keyed_upstream(
+        answer: fn(&str) -> (u16, &'static str, &'static str),
+    ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<Try>>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let tries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind keyed upstream");
+        let addr = listener.local_addr().expect("local addr");
+        let seen = Arc::clone(&tries);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let (mut key, mut length) = (String::new(), 0usize);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap_or(("", ""));
+                    match name.to_ascii_lowercase().as_str() {
+                        "x-api-key" => key = value.trim().to_string(),
+                        "content-length" => length = value.trim().parse().unwrap_or(0),
+                        _ => {}
+                    }
+                }
+                let mut body = vec![0u8; length];
+                let _ = reader.read_exact(&mut body);
+                let (status, extra_headers, reply) = answer(&key);
+                seen.lock().expect("tries").push((key, body));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{extra_headers}content-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = stream.flush();
+            }
+        });
+        (addr, tries)
+    }
+
+    /// An Anthropic key of a chain, put on as `x-api-key: <id>`. Allowed over
+    /// plain http: the test upstream is plain http.
+    fn chained_key(id: &str, rank: u16) -> inject::InjectionRule {
+        inject::InjectionRule {
+            path_pattern: "*".to_string(),
+            injections: vec![inject::Injection::SetHeader {
+                name: "x-api-key".to_string(),
+                value: id.to_string().into(),
+            }],
+            secret: None,
+            llm: Some(inject::llm_choice::LlmKey {
+                id: id.to_string(),
+                name: id.to_string(),
+                provider: "anthropic".to_string(),
+                rank,
+                subscription: true,
+                unavailable: false,
+                version: 0,
+                deferred: false,
+            }),
+            service: Some(common::service_ref::ServiceRef::secret(id)),
+            allow_plain_http: true,
+        }
+    }
+
+    /// A request that names no key: `sub-a` goes on, `sub-b` may follow.
+    fn chain_rules() -> ResolvedRules {
+        ResolvedRules {
+            injection_rules: vec![chained_key("sub-a", 0)],
+            llm_fallbacks: vec![chained_key("sub-b", 1)],
+            ..permissive_rules()
+        }
+    }
+
+    /// Send one request with a body through the chain, and return what the
+    /// agent got, the tries the upstream saw, and what the meter saw.
+    async fn through_the_chain(
+        answer: fn(&str) -> (u16, &'static str, &'static str),
+    ) -> (u16, String, Vec<Try>, Vec<Metered>) {
+        through_a_changed_chain(chain_rules, chain_rules, answer).await
+    }
+
+    /// [`through_the_chain`] for a request that goes with `rules`, in a
+    /// session that reads as `now` when it is read again.
+    async fn through_a_changed_chain(
+        rules: fn() -> ResolvedRules,
+        now: fn() -> ResolvedRules,
+        answer: fn(&str) -> (u16, &'static str, &'static str),
+    ) -> (u16, String, Vec<Try>, Vec<Metered>) {
+        pin_test_header_timeout();
+        let (upstream, tries) = keyed_upstream(answer);
+        let meter = Arc::new(TestMeter::default());
+        let gateway = changed_gateway(
+            upstream,
+            rules,
+            now,
+            Arc::clone(&meter),
+            approval::in_memory(),
+        )
+        .await;
+        let response = reqwest::Client::new()
+            .post(format!("http://{gateway}/v1/messages"))
+            .body("the conversation")
+            .send()
+            .await
+            .expect("gateway responded");
+        let status = response.status().as_u16();
+        let body = response.text().await.expect("body");
+        let tries = tries.lock().expect("tries").clone();
+        (status, body, tries, meter.seen())
+    }
+
+    fn tried(keys: &[&str]) -> Vec<Try> {
+        keys.iter()
+            .map(|key| (key.to_string(), b"the conversation".to_vec()))
+            .collect()
+    }
+
+    /// A used-up window moves the request to the next key, body and all,
+    /// before the agent sees anything. One call is metered.
+    #[tokio::test]
+    async fn a_refused_key_moves_the_request_to_the_next() {
+        let (status, body, tries, seen) = through_the_chain(|key| match key {
+            "sub-a" => (
+                429,
+                "anthropic-ratelimit-unified-status: rejected\r\n",
+                r#"{"type":"error"}"#,
+            ),
+            _ => (200, "", r#"{"served":"b"}"#),
+        })
+        .await;
+        assert_eq!((status, body.as_str()), (200, r#"{"served":"b"}"#));
+        assert_eq!(tries, tried(&["sub-a", "sub-b"]));
+        let records = seen
+            .iter()
+            .filter(|m| matches!(m, Metered::Record(_)))
+            .count();
+        assert_eq!(records, 1, "{seen:?}");
+    }
+
+    /// What another key would not change goes to the agent as it is.
+    #[tokio::test]
+    async fn an_overloaded_provider_is_not_moved_from() {
+        let (status, _, tries, _) =
+            through_the_chain(|_| (529, "", r#"{"type":"overloaded_error"}"#)).await;
+        assert_eq!(status, 529);
+        assert_eq!(tries, tried(&["sub-a"]));
+    }
+
+    /// Every key refused: the agent gets the last answer, whole.
+    #[tokio::test]
+    async fn the_last_refusal_reaches_the_agent() {
+        let (status, body, tries, _) = through_the_chain(|key| match key {
+            "sub-a" => (401, "", r#"{"refused":"a"}"#),
+            _ => (
+                403,
+                "",
+                r#"{"type":"error","error":{"type":"permission_error"}}"#,
+            ),
+        })
+        .await;
+        assert_eq!(
+            (status, body.as_str()),
+            (
+                403,
+                r#"{"type":"error","error":{"type":"permission_error"}}"#
+            )
+        );
+        assert_eq!(tries, tried(&["sub-a", "sub-b"]));
+    }
+
+    /// `sub-a`'s plan is used up, and `sub-b` serves.
+    fn sub_a_used_up(key: &str) -> (u16, &'static str, &'static str) {
+        match key {
+            "sub-a" => (
+                429,
+                "anthropic-ratelimit-unified-status: rejected\r\n",
+                r#"{"type":"error"}"#,
+            ),
+            _ => (200, "", r#"{"served":"b"}"#),
+        }
+    }
+
+    /// A custom key the request carries beside its LLM key, put on as
+    /// `x-custom`.
+    fn custom_key(id: &str) -> inject::InjectionRule {
+        inject::InjectionRule {
+            path_pattern: "*".to_string(),
+            injections: vec![inject::Injection::SetHeader {
+                name: "x-custom".to_string(),
+                value: id.to_string().into(),
+            }],
+            secret: None,
+            llm: None,
+            service: Some(common::service_ref::ServiceRef::secret(id)),
+            allow_plain_http: true,
+        }
+    }
+
+    /// [`chain_rules`] with the custom key `c1` on the request too.
+    fn chain_rules_with_a_custom_key() -> ResolvedRules {
+        let mut rules = chain_rules();
+        rules.injection_rules.push(custom_key("c1"));
+        rules
+    }
+
+    /// A custom rule of the vault on every call to the test host.
+    fn host_rule(name: &str, action: &str, require_approval: bool) -> db::PolicyRuleV2Row {
+        db::PolicyRuleV2Row {
+            id: name.to_string(),
+            logical_id: name.to_string(),
+            name: name.to_string(),
+            source: "custom".to_string(),
+            priority: 1,
+            is_default: false,
+            action: action.to_string(),
+            rate_limit: None,
+            rate_limit_window: None,
+            require_approval,
+            conditions: None,
+            identities: sqlx::types::Json(Vec::new()),
+            targets: sqlx::types::Json(vec![db::PolicyTargetRow {
+                kind: "network".to_string(),
+                app_provider: None,
+                app_tools: Vec::new(),
+                app_connection_scope: None,
+                app_connection_id: None,
+                secret_id: None,
+                secret_scope: None,
+                host_pattern: Some("api.github.com".to_string()),
+                path_pattern: None,
+                method: None,
+            }]),
+        }
+    }
+
+    /// [`chain_rules`] under a block saved while the first key answered.
+    fn chain_rules_blocked() -> ResolvedRules {
+        let mut rules = chain_rules();
+        rules.policy_rules_v2.workspace = vec![host_rule("blocked", "block", false)];
+        rules
+    }
+
+    /// [`chain_rules`] under a rule that asks a person.
+    fn chain_rules_asking() -> ResolvedRules {
+        let mut rules = chain_rules();
+        rules.policy_rules_v2.workspace = vec![host_rule("ask first", "allow", true)];
+        rules
+    }
+
+    /// A custom key taken out of the session while the first key answered
+    /// is not sent again with the next: the request does not move, and the
+    /// agent gets the first key's refusal.
+    #[tokio::test]
+    async fn a_key_taken_out_while_the_first_key_answers_stops_the_move() {
+        let (status, _, tries, _) =
+            through_a_changed_chain(chain_rules_with_a_custom_key, chain_rules, sub_a_used_up)
+                .await;
+        assert_eq!(status, 429);
+        assert_eq!(tries, tried(&["sub-a"]));
+    }
+
+    /// A custom key the session still holds goes on with the next key.
+    #[tokio::test]
+    async fn a_key_still_held_moves_with_the_request() {
+        let (status, _, tries, _) = through_a_changed_chain(
+            chain_rules_with_a_custom_key,
+            chain_rules_with_a_custom_key,
+            sub_a_used_up,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(tries, tried(&["sub-a", "sub-b"]));
+    }
+
+    /// A block saved while the first key answered stops the move, though it
+    /// names no key.
+    #[tokio::test]
+    async fn a_block_saved_while_the_first_key_answers_stops_the_move() {
+        let (status, _, tries, _) =
+            through_a_changed_chain(chain_rules, chain_rules_blocked, sub_a_used_up).await;
+        assert_eq!(status, 429);
+        assert_eq!(tries, tried(&["sub-a"]));
+    }
+
+    /// [`chain_rules`] under a block of the calls whose body says
+    /// "conversation": a rule the first send had none like, so it buffered
+    /// no body to read.
+    fn chain_rules_blocked_by_body() -> ResolvedRules {
+        let mut rules = chain_rules();
+        let mut block = host_rule("no conversations", "block", false);
+        block.conditions = Some(serde_json::json!([
+            {"target": "body", "operator": "contains", "value": "conversation"}
+        ]));
+        rules.policy_rules_v2.workspace = vec![block];
+        rules
+    }
+
+    /// A block that reads the body, saved while the first key answered,
+    /// stops the move: the retry is checked on the whole body it keeps.
+    #[tokio::test]
+    async fn a_body_block_saved_while_the_first_key_answers_stops_the_move() {
+        let (status, _, tries, _) =
+            through_a_changed_chain(chain_rules, chain_rules_blocked_by_body, sub_a_used_up).await;
+        assert_eq!(status, 429);
+        assert_eq!(tries, tried(&["sub-a"]));
+    }
+
+    /// A rule that asks a person, saved while the first key answered, stops
+    /// the move: the agent's next try is held for that person.
+    #[tokio::test]
+    async fn a_question_saved_while_the_first_key_answers_stops_the_move() {
+        let (status, _, tries, _) =
+            through_a_changed_chain(chain_rules, chain_rules_asking, sub_a_used_up).await;
+        assert_eq!(status, 429);
+        assert_eq!(tries, tried(&["sub-a"]));
+    }
+
+    /// A call a person approved moves to the next key under the rule it was
+    /// approved under: the person answered for the call, not for its key.
+    #[tokio::test]
+    async fn an_approved_call_moves_under_the_rule_it_was_approved_under() {
+        pin_test_header_timeout();
+        let (upstream, tries) = keyed_upstream(sub_a_used_up);
+        let approvals = approval::in_memory();
+        let gateway = changed_gateway(
+            upstream,
+            chain_rules_asking,
+            chain_rules_asking,
+            Arc::new(TestMeter::default()),
+            Arc::clone(&approvals),
+        )
+        .await;
+        let call = tokio::spawn(
+            reqwest::Client::new()
+                .post(format!("http://{gateway}/v1/messages"))
+                .body("the conversation")
+                .send(),
+        );
+        let id = held_approval_id(&approvals).await;
+        approve(&approvals, &id).await;
+        let response = tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .expect("the approved call was answered")
+            .expect("client task")
+            .expect("gateway responded");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(*tries.lock().expect("tries"), tried(&["sub-a", "sub-b"]));
     }
 }

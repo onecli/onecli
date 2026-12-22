@@ -97,7 +97,8 @@ const buildScript = (
  *
  * Tolerant of every v1 schema by design: `findMany()` with no select (columns
  * like `valueSource` appeared mid-v1), filtering in JS. Skips instead of
- * failing on rows it cannot carry (1Password-sourced, platform-owned, empty).
+ * failing on rows it cannot carry (read from a secret manager,
+ * platform-owned, empty).
  * Idempotent: names already present in the destination workspace are skipped,
  * so re-running the script never duplicates. Exit 1 on any real failure so the
  * shell wrapper can abort the migration BEFORE any config is touched.
@@ -182,13 +183,12 @@ const main = async () => {
   const skipped = [];
   for (const r of rows) {
     if (r.isPlatform) continue; // platform-owned, never the user's to migrate
-    if (
-      r.valueSource === "onepassword" ||
-      r.valueSource === "keepersecurity" ||
-      !r.encryptedValue
-    ) {
-      const from = r.valueSource === "keepersecurity" ? "Keeper" : "1Password";
-      skipped.push(r.name + " (" + from + "-sourced; re-add after migrating)");
+    // A row older than the valueSource column holds a pasted value.
+    const fromSource = (r.valueSource ?? "inline") !== "inline";
+    if (fromSource || !r.encryptedValue) {
+      skipped.push(
+        r.name + " (read from a secret manager; re-add after migrating)",
+      );
       continue;
     }
     if (have.has(r.name)) {
@@ -266,7 +266,7 @@ const secretMigrationStep = (): string[] => [
   '  echo "  Found local OneCLI container: $V1_CONTAINER"',
   '  echo "  Migrating secrets to cloud..."',
   "",
-  "  # From inside the v1 container, localhost is the container itself — use",
+  "  # From inside the v1 container, localhost is the container itself: use",
   "  # Docker's host alias for a cloud URL that points at this machine.",
   '  MIGRATE_URL="$ONECLI_URL"',
   '  case "$MIGRATE_URL" in',
@@ -282,13 +282,13 @@ const secretMigrationStep = (): string[] => [
   '    echo "  Secret migration complete"',
   "  else",
   '    echo ""',
-  '    echo "  Secret migration failed — nothing has been changed."',
+  '    echo "  Secret migration failed. Nothing has been changed."',
   '    echo "  Your local OneCLI and NanoClaw are untouched and still working."',
   '    echo "  Fix the issue above and re-run this script."',
   "    exit 1",
   "  fi",
   "else",
-  '  echo "  No local OneCLI container found — skipping secret migration."',
+  '  echo "  No local OneCLI container found. Skipping secret migration."',
   "fi",
   "",
 ];

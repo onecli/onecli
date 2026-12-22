@@ -1,4 +1,5 @@
 import { cn } from "@onecli/ui/lib/utils";
+import { SkeletonScope } from "./skeleton-scope";
 
 export interface ScreenSkeletonProps extends React.ComponentProps<"div"> {
   /** What a screen reader hears while the page loads, e.g. "Loading vault". */
@@ -9,7 +10,9 @@ export interface ScreenSkeletonProps extends React.ComponentProps<"div"> {
  * The frame every page skeleton draws in: the page column's own gap, busy
  * for assistive tech, with one spoken line saying what is on its way. The
  * shapes inside are the page's (`TrailSkeleton`,
- * `TableSkeleton`, real titles), so the page lands without a jump.
+ * `TableSkeleton`, real titles), so the page lands without a jump. What
+ * it holds knows it is a skeleton (`useInSkeleton`): a real title's "?"
+ * waits for the page to open its note by itself.
  */
 export const ScreenSkeleton = ({
   label,
@@ -23,6 +26,6 @@ export const ScreenSkeleton = ({
     {...props}
   >
     <span className="sr-only">{label}</span>
-    {children}
+    <SkeletonScope>{children}</SkeletonScope>
   </div>
 );

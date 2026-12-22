@@ -16,7 +16,8 @@ import {
   type V2Page,
 } from "./v2-client";
 
-/** `/v2/vaults`: the vaults a person can use in an organization. */
+/** `/v2/vaults`: the vaults a person can use in an organization.
+ *  `createdByYou`: the caller made it. */
 export type Vault = z.infer<typeof vaultSchema>;
 
 /** One person with access to a vault, as the list shows them. */

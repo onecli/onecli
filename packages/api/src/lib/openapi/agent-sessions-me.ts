@@ -1,7 +1,8 @@
 import { z } from "@hono/zod-openapi";
 import type { OpenAPIHono } from "@hono/zod-openapi";
 import type { ApiEnv } from "../../types";
-import { SERVICE_KINDS } from "../../services/service-service";
+import { SERVICE_KINDS, appCheckCall } from "../../services/service-service";
+import { askedServiceOf } from "../../services/agent-signup-service";
 import { TOOL_CLASSES } from "../../services/permission-service";
 import {
   endOwnAgentSession,
@@ -9,6 +10,9 @@ import {
   listAgentSessionServices,
 } from "../../services/agent-session-self-service";
 import type { SessionOwnService } from "../../services/agent-session-self-service";
+import { listAgentSessionHeldCalls } from "../../services/agent-session-held-calls";
+import { GatewayUnavailableError } from "../../services/vault-approvals-service";
+import { approvePageUrl } from "../dashboard-url";
 import { CHECK_DECISIONS, checkWithGateway } from "../gateway-check";
 import { decodeCursor, pageQuerySchema, pageSchema, toPage } from "./cursor";
 import { errorJson, errorResponse } from "./errors";
@@ -18,8 +22,15 @@ import { sessionGatewaySchema } from "./agent-sessions";
 /**
  * `/v2/agent-sessions/me`: what an agent session reads about itself, with
  * its own token. Who it is, the services it may use with what each allows,
- * what would happen to one call, and ending itself. No call takes a vault
+ * what would happen to one call, which of its calls wait for a person, and
+ * ending itself. No call takes a vault
  * or a session from the request: both come from the token. Never a value.
+ *
+ * `approveUrl` is the page where a person answers the calls the gateway
+ * holds for the session: a page of its own, with no dashboard around it.
+ * It is built from the token's vault and session on the dashboard's own
+ * address, holds no credential, and answers nothing about what waits: only
+ * a signed-in person who can use the vault sees that page.
  */
 
 /** How a service stands for the session that reads it. */
@@ -40,6 +51,10 @@ export const agentSessionSelfSchema = z
         "ISO 8601. When this session stops by itself. null: it runs until someone ends it.",
     }),
     gateway: sessionGatewaySchema,
+    approveUrl: z.string().openapi({
+      description:
+        "The page where a person approves or denies a call of yours that the gateway holds. Show it to your person unchanged. It holds no credential and opens only for a signed-in person who can use the vault.",
+    }),
   })
   .openapi("AgentSessionSelf");
 
@@ -95,7 +110,7 @@ export const listAgentSessionServicesRoute = v2Route({
   auth: "agentSession",
   summary: "List what you can use, as an agent session",
   description:
-    "The services the calling session was given, newest first, with what each allows. A service of the vault that the session was not given is not listed: only a person can add it to the session. A paired password manager the session was given is not a service and is not listed here. Never a value, and nothing derived from one.",
+    "The services the calling session was given, newest first, with what each allows. A service of the vault that the session was not given is not listed: the session cannot add it, whoever can manage the session can. A paired secret manager the session was given is not a service and is not listed here. Never a value, and nothing derived from one.",
   request: { query: pageQuerySchema },
   responses: {
     200: {
@@ -109,7 +124,7 @@ export const listAgentSessionServicesRoute = v2Route({
   },
 });
 
-export const agentSessionCheckBodySchema = z
+const agentSessionCheckCallSchema = z
   .object({
     method: z
       .string()
@@ -125,8 +140,31 @@ export const agentSessionCheckBodySchema = z
         "Use a full http or https address.",
       )
       .openapi({ description: "The full address of the call you plan." }),
+    serviceId: z.string().min(1).max(64).optional().openapi({
+      description:
+        "The service the call would name with its x-onecli-service-id header. Where more than one of your services could serve the call, the check uses this one. Leave it out for a call that names none.",
+    }),
   })
-  .openapi("AgentSessionCheckRequest");
+  .openapi("AgentSessionCheckCall");
+
+const agentSessionCheckServiceSchema = z
+  .object({
+    // The shape of a name a sign-up asks for (`signups.ts`).
+    service: z.string().trim().toLowerCase().min(1).max(253).openapi({
+      description:
+        "An app id of the catalogue (gmail) or a host (api.stripe.com), instead of a call. The check asks about a call of that app's own, or about https://<host>/. Never a display name.",
+      example: "gmail",
+    }),
+  })
+  .strict()
+  .openapi("AgentSessionCheckService");
+
+export const agentSessionCheckBodySchema = z
+  .union([agentSessionCheckCallSchema, agentSessionCheckServiceSchema])
+  .openapi("AgentSessionCheckRequest", {
+    description:
+      "A call you plan ({ method, url, serviceId? }), or a service you need ({ service }).",
+  });
 
 export const agentSessionCheckSchema = z
   .object({
@@ -156,7 +194,18 @@ export const agentSessionCheckSchema = z
     }),
     code: z.string().nullable().openapi({
       description:
-        "The error code the call itself would be answered with, when there is one. Three come with no_service, and service names the one they are about. not_in_session: the vault has the service and this session was not given it. Only a person can add it to the session, and then the same call works. permission_not_set: this session has the service, but what agents may do with it is not set on the vault. permission_never: this session has the service, and the vault is set to never give it to agents. For those two, only a person can change the permission, and then the same call works. A blocked call may carry a usage limit's code. null: none.",
+        "The error code the call itself would be answered with, when there is one. Three come with no_service, and service names the one they are about. not_in_session: the vault has the service and this session was not given it. Only a person can add it to the session, and then the same call works. permission_not_set: this session has the service, but what agents may do with it is not set on the vault. permission_never: this session has the service, and the vault is set to never give it to agents. For those two, only a person can change the permission, and then the same call works. A blocked call may carry a usage limit's code, or service_not_found when serviceId names none of your services for the call. null: none.",
+    }),
+    url: z.string().nullable().openapi({
+      description:
+        "The link a person opens to fix it: add the app or a key to the vault, add the service to this session, set its permission, or review the rule that blocks. The same link the call's own error carries. Show it to your person as it is. null: nothing is for a person to fix. With needs_approval, approveUrl is where a person answers.",
+    }),
+    app: z.object({ id: z.string(), name: z.string() }).nullable().openapi({
+      description: "The app the call is for. null: no app is known for it.",
+    }),
+    approveUrl: z.string().nullable().openapi({
+      description:
+        "With needs_approval: the page where a person approves or denies the call once you make it, the same address as approveUrl on GET /v2/agent-sessions/me. null for every other decision.",
     }),
   })
   .openapi("AgentSessionCheck");
@@ -198,6 +247,62 @@ export const checkAgentSessionCallRoute = v2Route({
   },
 });
 
+const agentSessionHeldCallSchema = z
+  .object({
+    id: z.string(),
+    method: z.string(),
+    host: z.string(),
+    path: z.string().openapi({
+      description: "The path you asked for, as you sent it.",
+    }),
+    createdAt: z.string().nullable().openapi({
+      description: "ISO 8601. When the gateway held the call.",
+    }),
+    expiresAt: z.string().nullable().openapi({
+      description: "ISO 8601. After this the call is refused unanswered.",
+    }),
+  })
+  .openapi("AgentSessionHeldCall");
+
+const agentSessionHeldCallListSchema = z
+  .object({
+    data: z.array(agentSessionHeldCallSchema),
+    nextCursor: z.null().openapi({
+      description: "Always null: the waiting calls come in one page.",
+    }),
+    approveUrl: z.string().openapi({
+      description:
+        "The page where a person approves or denies these calls, the same address as approveUrl on GET /v2/agent-sessions/me. Always there, also when nothing waits.",
+    }),
+  })
+  .openapi("AgentSessionHeldCallList");
+
+export const listAgentSessionHeldCallsRoute = v2Route({
+  method: "get",
+  path: "/agent-sessions/me/approvals",
+  auth: "agentSession",
+  summary: "List your calls that wait for approval, as an agent session",
+  description:
+    "The calls of the calling session that the gateway holds right now for a person's answer, newest first. Only your own calls, and of each only its method, host and path and when it was held and runs out. A call nobody can answer any more is not listed. It answers nothing: a person approves or denies on the page at approveUrl.",
+  responses: {
+    200: {
+      description: "Your waiting calls.",
+      content: {
+        "application/json": { schema: agentSessionHeldCallListSchema },
+      },
+    },
+    404: errorJson(
+      "The session stopped between the check of its token and this read. It is over: do not ask again.",
+    ),
+    409: errorJson(
+      "A machine started this agent session. The gateway is asked in a person's name, and here there is none.",
+    ),
+    503: errorJson(
+      "The gateway did not answer. Try again. Never read this as nothing waiting.",
+    ),
+  },
+});
+
 export const endAgentSessionSelfRoute = v2Route({
   method: "delete",
   path: "/agent-sessions/me",
@@ -209,6 +314,23 @@ export const endAgentSessionSelfRoute = v2Route({
     204: { description: "Ended." },
   },
 });
+
+/**
+ * The call a check by service asks about: a call of the app's own catalogue
+ * (`appCheckCall`), so the gateway decides it as a real call to the app, or
+ * `https://<host>/` for a host. Null for a name that is neither, or an app
+ * with no catalogue.
+ */
+const callForService = (
+  name: string,
+): { method: string; url: string; serviceId?: undefined } | null => {
+  const asked = askedServiceOf(name);
+  if (!asked) return null;
+  if (asked.kind === "host") {
+    return { method: "GET", url: `https://${asked.name}/` };
+  }
+  return appCheckCall(asked.name);
+};
 
 const toWire = (service: SessionOwnService) => ({
   id: service.id,
@@ -240,6 +362,7 @@ export const registerAgentSessionSelfRoutes = (app: OpenAPIHono<ApiEnv>) => {
           address: self.gateway.address,
           scheme: self.gateway.scheme,
         },
+        approveUrl: approvePageUrl(self.vault.id, self.id),
       },
       200,
     );
@@ -272,11 +395,27 @@ export const registerAgentSessionSelfRoutes = (app: OpenAPIHono<ApiEnv>) => {
     // and nothing else.
     const session = c.get("agentSession");
     const body = c.req.valid("json");
+    const call = "service" in body ? callForService(body.service) : body;
+    if (!call) {
+      return errorResponse(
+        c,
+        "validation_failed",
+        "The request is not valid.",
+        [
+          {
+            field: "service",
+            issue: "invalid",
+            message: `"${"service" in body ? body.service : ""}" is no app of the catalogue and no host. Use an app id (gmail) or a host (api.stripe.com).`,
+          },
+        ],
+      );
+    }
     const result = await checkWithGateway({
       organizationId: session.organizationId,
       sessionId: session.sessionId,
-      method: body.method.toUpperCase(),
-      url: body.url,
+      method: call.method.toUpperCase(),
+      url: call.url,
+      serviceId: call.serviceId,
     });
     if (result.kind === "invalid") {
       return errorResponse(
@@ -312,9 +451,36 @@ export const registerAgentSessionSelfRoutes = (app: OpenAPIHono<ApiEnv>) => {
         rule: result.rule,
         reason: result.reason,
         code: result.code,
+        url: result.url,
+        app: result.app,
+        // Only when the call would need a person's approval. The link is the
+        // session's own, from the token: the call's address is not in it.
+        approveUrl:
+          result.decision === "needs_approval"
+            ? approvePageUrl(session.vaultId, session.sessionId)
+            : null,
       },
       200,
     );
+  });
+
+  app.openapi(listAgentSessionHeldCallsRoute, async (c) => {
+    // The vault and the session come from the token alone.
+    const session = c.get("agentSession");
+    try {
+      return c.json(
+        {
+          // The service answers exactly the schema's fields, nothing more.
+          data: await listAgentSessionHeldCalls(session),
+          nextCursor: null,
+          approveUrl: approvePageUrl(session.vaultId, session.sessionId),
+        },
+        200,
+      );
+    } catch (err) {
+      if (!(err instanceof GatewayUnavailableError)) throw err;
+      return errorResponse(c, "unavailable", err.message);
+    }
   });
 
   app.openapi(endAgentSessionSelfRoute, async (c) => {

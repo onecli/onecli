@@ -23,7 +23,7 @@ import {
  * for one.
  */
 
-/** A session as the list shows it: how many services, not which. */
+/** A session as the list shows it: the same as one read of it. */
 export type AgentSessionSummary = z.infer<typeof agentSessionSummarySchema>;
 /** A session with the services it may use, by name. */
 export type AgentSession = z.infer<typeof agentSessionSchema>;

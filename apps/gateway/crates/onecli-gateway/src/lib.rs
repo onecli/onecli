@@ -26,7 +26,7 @@ use context::{PolicyEngine, RefreshGate};
 use external_source::bitwarden::{BitwardenConfig, BitwardenSourceProvider};
 use external_source::keepersecurity::KeeperSecuritySourceProvider;
 use external_source::onepassword::OnePasswordSourceProvider;
-use external_source::{ExternalSourceProvider, ExternalSourceService};
+use external_source::{ExternalSourceService, SourceProvider};
 use server::{Entrypoint, GatewayServer};
 
 #[derive(Parser)]
@@ -259,19 +259,38 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
     );
     info!("crypto service initialized");
 
-    // Build the 1Password provider once and share the Arc: the PolicyEngine
-    // resolves `op://` secret values through it, and the ExternalSourceService registers
-    // it as a provider (connection holder for pair/status/picker).
-    let onepassword = Arc::new(OnePasswordSourceProvider::new(
-        pool.clone(),
-        Arc::clone(&crypto),
-    ));
-    // Keeper is shared the same way: `keeper://` values resolve through the
-    // PolicyEngine's copy, pair/status/picker through the service's.
-    let keepersecurity = Arc::new(KeeperSecuritySourceProvider::new(
-        pool.clone(),
-        Arc::clone(&crypto),
-    ));
+    // The build's shared stores when a shared store is configured, else
+    // in-memory.
+    let (cache, approval_store, flush_signal) =
+        hooks.create_stores(shared_store.as_deref()).await?;
+    // Received flush signals drop this process's opened rules.
+    flush_signal.subscribe(proxy::connect::flush_signal::handler());
+    info!("cache and approval stores created");
+
+    // The vaults' sources, one provider each. Adding a provider is one line
+    // here and its module in `external_source`.
+    let proxy_url = std::env::var("BITWARDEN_PROXY_URL")
+        .unwrap_or_else(|_| "wss://ap.lesspassword.dev".to_string());
+    let providers: Vec<Arc<dyn SourceProvider>> = vec![
+        Arc::new(OnePasswordSourceProvider::new(
+            pool.clone(),
+            Arc::clone(&crypto),
+        )),
+        Arc::new(
+            BitwardenSourceProvider::new(
+                BitwardenConfig { proxy_url },
+                pool.clone(),
+                Arc::clone(&crypto),
+            )
+            .with_store(Arc::clone(&cache)),
+        ),
+    ];
+    // A value a destination refused is dropped on every process, through
+    // the flush signal.
+    let sources = Arc::new(
+        ExternalSourceService::new(providers, pool.clone()).with_signal(Arc::clone(&flush_signal)),
+    );
+    flush_signal.subscribe(sources.flush_handler());
 
     // OAuth refreshes run on their own small, lazily-opened pool so one slow
     // provider can never park the shared pool's connections (see RefreshGate).
@@ -281,37 +300,13 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
     let policy_engine = Arc::new(PolicyEngine {
         pool,
         crypto: Arc::clone(&crypto),
-        onepassword: Arc::clone(&onepassword),
-        keepersecurity: Arc::clone(&keepersecurity),
+        sources,
         refresh_gate,
         credentials: Arc::new(credential_hasher()),
     });
     // The door for the api stays shut on a secret that is too short. Say so
     // once, here, so the operator can see why.
     context::auth::warn_if_internal_secret_too_short();
-
-    let proxy_url = std::env::var("BITWARDEN_PROXY_URL")
-        .unwrap_or_else(|_| "wss://ap.lesspassword.dev".to_string());
-    let bitwarden = BitwardenSourceProvider::new(
-        BitwardenConfig { proxy_url },
-        policy_engine.pool.clone(),
-        Arc::clone(&crypto),
-    );
-    let providers: Vec<Arc<dyn ExternalSourceProvider>> =
-        vec![Arc::new(bitwarden), onepassword, keepersecurity];
-    let external_source_service = Arc::new(ExternalSourceService::new(
-        providers,
-        policy_engine.pool.clone(),
-    ));
-    info!("vault service initialized");
-
-    // The build's shared stores when a shared store is configured, else
-    // in-memory.
-    let (cache, approval_store, flush_signal) =
-        hooks.create_stores(shared_store.as_deref()).await?;
-    // Received flush signals drop this process's opened rules.
-    flush_signal.subscribe(proxy::connect::flush_signal::handler());
-    info!("cache and approval stores created");
 
     context::hooks::usage_meter().attach_pool(telemetry_pool.clone());
     telemetry::init(
@@ -392,7 +387,6 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
         ca,
         cli.port,
         policy_engine,
-        external_source_service,
         server::Stores {
             cache,
             approvals: approval_store,

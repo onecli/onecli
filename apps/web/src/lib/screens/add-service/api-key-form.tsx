@@ -7,6 +7,8 @@ import { Label } from "@onecli/ui/components/label";
 import { RadioGroup, RadioGroupItem } from "@onecli/ui/components/radio-group";
 import { cn } from "@onecli/ui/lib/utils";
 import type { NewKey } from "@/lib/api/v2-services";
+import { KeySourceField } from "@/lib/screens/sources/key-source-field";
+import { useKeySource } from "@/lib/screens/sources/use-key-source";
 import { AddServiceFooter } from "./add-service-footer";
 import {
   API_KEY_EXAMPLES,
@@ -24,6 +26,9 @@ import { KeyChip } from "./key-chip";
 import { TextField } from "./text-field";
 
 export interface ApiKeyFormProps {
+  /** The vault the key goes into, to pick its value from a password
+   *  manager connected to it. Left out: the value can only be pasted. */
+  vaultId?: string;
   pending: boolean;
   problem: AddServiceProblem | null;
   /** Called with the body to send, only when every field passes. */
@@ -31,7 +36,8 @@ export interface ApiKeyFormProps {
   /** A field changed: the last refusal no longer applies. */
   onEdit: () => void;
   onCancel: () => void;
-  /** The host the form starts with (a link named it). */
+  /** The host the form starts with (a link named it). The examples are
+   *  left out: they would replace it. */
   initialHost?: string;
 }
 
@@ -98,6 +104,7 @@ const LINK_BUTTON =
  * stays in this form until it is sent, and is gone with the form.
  */
 export const ApiKeyForm = ({
+  vaultId,
   pending,
   problem,
   onSubmit,
@@ -111,10 +118,11 @@ export const ApiKeyForm = ({
   });
   // Problems are shown once the person has tried to add, then as they type.
   const [tried, setTried] = useState(false);
+  const [source, setSource] = useKeySource(vaultId);
   const [pathOpen, setPathOpen] = useState(false);
   /** The field to put the keyboard in once the form has drawn it. */
   const [focusOn, setFocusOn] = useState<Field | null>(null);
-  const problems = tried ? apiKeyProblems(fields) : {};
+  const problems = tried ? apiKeyProblems(fields, source !== null) : {};
   const ids = {
     sentAs: useId(),
     host: useId(),
@@ -176,15 +184,28 @@ export const ApiKeyForm = ({
   );
 
   const keyField = (
-    <CompactKeyValueField
-      inputRef={ref("value")}
-      value={fields.value}
-      onValueChange={set("value")}
-      invalid={Boolean(problems.value)}
-      describedBy={described("value")}
+    <KeySourceField
+      vaultId={vaultId}
+      host={fields.host.trim()}
+      picked={source}
+      onPickedChange={(next) => {
+        setSource(next);
+        onEdit();
+        if (!next) setFocusOn("value");
+      }}
       disabled={pending}
-      className="min-w-0 flex-[1_1_150px]"
-    />
+      className="flex-[1_1_150px]"
+    >
+      <CompactKeyValueField
+        inputRef={ref("value")}
+        value={fields.value}
+        onValueChange={set("value")}
+        invalid={Boolean(problems.value)}
+        describedBy={described("value")}
+        disabled={pending}
+        className="block"
+      />
+    </KeySourceField>
   );
 
   /** The picked row's example, made of the real fields. */
@@ -245,40 +266,42 @@ export const ApiKeyForm = ({
         event.preventDefault();
         if (pending) return;
         setTried(true);
-        const found = apiKeyProblems(fields);
+        const found = apiKeyProblems(fields, source !== null);
         const first = READING_ORDER.find((field) => found[field]);
         if (!first) {
-          onSubmit(apiKeyBody(fields));
+          onSubmit(apiKeyBody(fields, source));
           return;
         }
         if (first === "path") setPathOpen(true);
         setFocusOn(first);
       }}
     >
-      <div className="text-muted-foreground flex flex-wrap items-center gap-2 text-sm">
-        <span>Start from an example</span>
-        {API_KEY_EXAMPLES.map((example) => (
-          <Button
-            key={example.name}
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={pending}
-            onClick={() => {
-              change({
-                ...EMPTY_API_KEY,
-                ...example.fields,
-                value: fields.value,
-              });
-              setTried(false);
-              setPathOpen(false);
-              setFocusOn("value");
-            }}
-          >
-            {example.name}
-          </Button>
-        ))}
-      </div>
+      {initialHost ? null : (
+        <div className="text-muted-foreground flex flex-wrap items-center gap-2 text-sm">
+          <span>Start from an example</span>
+          {API_KEY_EXAMPLES.map((example) => (
+            <Button
+              key={example.name}
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={pending}
+              onClick={() => {
+                change({
+                  ...EMPTY_API_KEY,
+                  ...example.fields,
+                  value: fields.value,
+                });
+                setTried(false);
+                setPathOpen(false);
+                setFocusOn("value");
+              }}
+            >
+              {example.name}
+            </Button>
+          ))}
+        </div>
+      )}
 
       <TextField
         ref={ref("name")}

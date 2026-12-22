@@ -5,6 +5,7 @@ import { Loader2, RotateCcw, Trash2 } from "lucide-react";
 import { Button } from "@onecli/ui/components/button";
 import { useRestoreService } from "@/hooks/use-services";
 import type { Service } from "@/lib/api/v2-services";
+import { giveFocusBack } from "@/lib/focus-back";
 import { serviceWriteProblem } from "@/lib/screens/services/service-writes";
 import { DestroyServiceDialog } from "./destroy-service-dialog";
 
@@ -77,12 +78,8 @@ export const DeletedServiceActions = ({
         service={service}
         open={destroyOpen}
         onOpenChange={setDestroyOpen}
-        onCloseAutoFocus={(event) => {
-          // The row is gone after a destroy: then focus goes where it may.
-          if (!opener.current?.isConnected) return;
-          event.preventDefault();
-          opener.current.focus();
-        }}
+        // The row is gone after a destroy: then focus goes where it may.
+        onCloseAutoFocus={(event) => giveFocusBack(event, opener.current)}
       />
     </div>
   );

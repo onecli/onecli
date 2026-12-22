@@ -5,14 +5,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 /**
  * The connect pages need a signed-in person. A signed-out one goes to sign
  * in, and the page they were on is parked so they come back to it: the path
- * only, so whatever the address held after it never reaches storage.
+ * only, so whatever the address held after it never reaches storage, but
+ * for an agent's connect link, whose query is rebuilt from known parts.
  */
 
 const auth = { isAuthenticated: false, isLoading: false };
 vi.mock("@/providers/auth-provider", () => ({ useAuth: () => auth }));
 
 const replace = vi.fn();
-const nav = { pathname: "/start-session" };
+const nav = { pathname: "/app-connect" };
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ replace }),
   usePathname: () => nav.pathname,
@@ -25,35 +26,40 @@ beforeEach(() => {
   localStorage.clear();
   auth.isAuthenticated = false;
   auth.isLoading = false;
-  nav.pathname = "/start-session";
+  nav.pathname = "/app-connect";
 });
 
 afterEach(() => {
   cleanup();
+  window.history.replaceState(null, "", "/");
 });
 
 describe("the connect layout", () => {
-  it("parks the page's path and sends a signed-out person to sign in", () => {
+  it("sends a signed-out person to sign in", () => {
     render(<ConnectLayout>page</ConnectLayout>);
     expect(replace).toHaveBeenCalledWith("/auth/login");
-    expect(localStorage.getItem("postAuthCallbackUrl")).toBe("/start-session");
   });
 
-  it("never parks a query, even when the address had one", () => {
-    // usePathname has no query by contract. The address is set too, to
-    // show a code in it is not what gets parked.
-    window.history.replaceState(null, "", "/start-session?code=KTRM-DQWX");
+  it("parks an agent's connect link, so sign-in comes back to it", () => {
+    nav.pathname = "/v/v1";
+    window.history.replaceState(null, "", "/v/v1?add=gmail&x=1");
     render(<ConnectLayout>page</ConnectLayout>);
-    expect(localStorage.getItem("postAuthCallbackUrl")).toBe("/start-session");
-    expect(JSON.stringify({ ...localStorage })).not.toContain("KTRM");
-    window.history.replaceState(null, "", "/");
+    expect(localStorage.getItem("postAuthCallbackUrl")).toBe("/v/v1?add=gmail");
   });
 
   it("parks nothing for a page that is not a return page", () => {
-    nav.pathname = "/app-connect";
     render(<ConnectLayout>page</ConnectLayout>);
     expect(replace).toHaveBeenCalledWith("/auth/login");
     expect(localStorage.getItem("postAuthCallbackUrl")).toBeNull();
+  });
+
+  it("parks the approve page with both its ids, so the person comes back to the request", () => {
+    nav.pathname = "/approve/copcsrsijyrrnlim/cmfx3k2a90001abcd";
+    render(<ConnectLayout>page</ConnectLayout>);
+    expect(replace).toHaveBeenCalledWith("/auth/login");
+    expect(localStorage.getItem("postAuthCallbackUrl")).toBe(
+      "/approve/copcsrsijyrrnlim/cmfx3k2a90001abcd",
+    );
   });
 
   it("parks nothing and stays for a signed-in person", () => {
@@ -61,5 +67,21 @@ describe("the connect layout", () => {
     render(<ConnectLayout>page</ConnectLayout>);
     expect(replace).not.toHaveBeenCalled();
     expect(localStorage.getItem("postAuthCallbackUrl")).toBeNull();
+  });
+
+  it("while the sign-in is checked, draws the approve page's own skeleton, not a spinner", () => {
+    nav.pathname = "/approve/copcsrsijyrrnlim/cmfx3k2a90001abcd";
+    auth.isLoading = true;
+    const { container } = render(<ConnectLayout>page</ConnectLayout>);
+    expect(container.querySelector("main[aria-busy='true']")).not.toBeNull();
+    expect(container.querySelector(".animate-spin")).toBeNull();
+    expect(container.textContent).not.toContain("page");
+  });
+
+  it("draws a spinner for a page with no skeleton of its own", () => {
+    auth.isLoading = true;
+    const { container } = render(<ConnectLayout>page</ConnectLayout>);
+    expect(container.querySelector(".animate-spin")).not.toBeNull();
+    expect(container.querySelector("main")).toBeNull();
   });
 });

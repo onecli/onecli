@@ -43,10 +43,10 @@ export const AUDIT_RESOURCES = {
   // An agent session: started, changed, ended, a service added or removed.
   // Ids and names only: never its token.
   AGENT_SESSION: "agent-session",
-  // An agent with no token asked a person to start a session: approved or
-  // denied. Ids only: never the code, the poll token or the session's token.
-  AGENT_SESSION_REQUEST: "agent-session-request",
   SECRET: "secret",
+  // A secret manager connected to a vault: connected, replaced,
+  // disconnected. Ids and the provider only: never its token or pairing code.
+  SOURCE: "source",
   // The priority-ordered rule model (policy_rules). Old rows with the
   // retired `rule` resource still render: the log table maps the raw string.
   POLICY: "policy",
@@ -63,6 +63,10 @@ export const AUDIT_RESOURCES = {
   // A device's key: made at sign-in, replaced, revoked at sign-out. Ids
   // and names: never the key.
   DEVICE_KEY: "device-key",
+  // An agent's sign-up: made (a system row in its unclaimed organization),
+  // claimed by a person (in theirs), its asked services cleared from a
+  // vault. Ids and names only: never its key, its link or its code.
+  SIGNUP: "signup",
   APP_CONNECTION: "app-connection",
   APP_CONFIG: "app-config",
   WORKSPACE: "workspace",
@@ -567,28 +571,48 @@ export const inTx = <T>(
 ): Promise<T> => (tx ? work(tx) : db.$transaction(work));
 
 /**
- * Like `withAudit`, but the row is written BEFORE the action. For the few
- * actions that end the actor's own membership (leaving an organization,
- * removing yourself): written after, the ownership check would refuse it,
- * because the actor is no longer a member. If the action then fails, the
- * row stays and still says success (there is no "attempt" status); its
- * metadata says what was tried, and the caller's log is the source of
- * truth for the outcome.
+ * Like `withAudit`, but the row is written BEFORE the action, for an
+ * action that cannot be rolled back. One that ends the actor's own
+ * membership (leaving an organization, removing yourself): written after,
+ * the ownership check would refuse it, because the actor is no longer a
+ * member. Or a change another service makes and writes (the gateway pairs
+ * or drops a secret manager), which cannot share our transaction. If
+ * the action then fails, the row stays and still says success (there is
+ * no "attempt" status); its metadata says what was tried, and the
+ * caller's log is the source of truth for the outcome.
  *
  * `failClosed`: a refused or failed row throws, so the action never runs
  * without its record. Used for member removal, which spans several
- * transactions and a sign-out call, so it cannot sit inside `withAuditTx`.
+ * transactions and a sign-out call, so it cannot sit inside `withAuditTx`,
+ * and for source changes.
+ *
+ * `changedNothing`: tells an error known to have changed nothing (the
+ * other service answered no) from one that may have (it timed out). For
+ * the first, a failure row follows, so the trail says the attempt failed.
+ * Any other error leaves the success row alone: the change may stand.
  */
 export const withAuditFirst = async <T>(
   params: AuditParams,
   action: () => Promise<T>,
-  options: { failClosed?: boolean } = {},
+  options: {
+    failClosed?: boolean;
+    changedNothing?: (err: unknown) => boolean;
+  } = {},
 ): Promise<T> => {
   await logAuditEvent(
     { status: AUDIT_STATUS.SUCCESS, ...params },
     options.failClosed,
   );
-  const result = await action();
+  let result: T;
+  try {
+    result = await action();
+  } catch (err) {
+    // Best effort: the caller gets the action's own error either way.
+    if (options.changedNothing?.(err)) {
+      await logAuditEvent({ ...params, status: AUDIT_STATUS.FAILURE });
+    }
+    throw err;
+  }
   await flushAfterCommit(params);
   return result;
 };

@@ -52,7 +52,6 @@ pub async fn mitm(
     // Upstream TLS for the WebSocket leg, already resolved against the
     // operator's skip-verify configuration at CONNECT time.
     ws_connector: TlsConnector,
-    external_source_injection_rules: Option<SourceRules>,
     // The service the CONNECT's proxy username names for every request of this
     // tunnel (`inject::ProxyCredential::service_id`).
     proxy_user_pin: Option<Arc<str>>,
@@ -77,7 +76,6 @@ pub async fn mitm(
     debug!(host = %hostname, "TLS handshake with client succeeded");
 
     let host_owned = host.to_string();
-    let external_source_injection_rules = Arc::new(external_source_injection_rules);
     let io = TokioIo::new(tls_stream);
 
     let conn = http1::Builder::new()
@@ -93,7 +91,6 @@ pub async fn mitm(
                 let ctx = Arc::clone(&proxy_ctx);
                 let approvals = Arc::clone(&approval_store);
                 let engine = Arc::clone(&policy_engine);
-                let external_source_rules = Arc::clone(&external_source_injection_rules);
                 let proxy_user_pin = proxy_user_pin.clone();
                 async move {
                     let is_ws = super::websocket::is_websocket_upgrade(&req);
@@ -110,12 +107,11 @@ pub async fn mitm(
                     // Re-resolve rules from cache on each request so that
                     // secret/rule changes take effect without a reconnect.
                     let hostname = common::util::strip_port(&host);
-                    match resolve_rules(
+                    let answer = match resolve_rules(
                         &ctx,
                         hostname,
                         &engine,
                         &*cache,
-                        external_source_rules.as_ref().as_ref(),
                         connect::ServicePins {
                             header: service_id.as_deref(),
                             proxy_user: proxy_user_pin.as_deref(),
@@ -242,6 +238,18 @@ pub async fn mitm(
                             warn!(host = %host, error = ?e, "rule resolution failed mid-session");
                             Ok(response::resolution_failed())
                         }
+                    };
+                    // git shows only a text refusal: the gateway's own answer
+                    // to a clone, fetch or push is put in its words.
+                    match answer {
+                        Ok(resp) => Ok(crate::git_answer::readable(
+                            failed.method.as_str(),
+                            &failed.path,
+                            || crate::git_answer::remote_url("https", &host),
+                            resp,
+                        )
+                        .await),
+                        Err(e) => Err(e),
                     }
                 }
             }),
@@ -335,11 +343,19 @@ fn undelivered(error: &anyhow::Error) -> Option<bool> {
 #[derive(Debug)]
 pub struct ResolvedRules {
     pub injection_rules: Vec<InjectionRule>,
+    /// The LLM keys this request may move to, in order, when the provider
+    /// refuses the one in `injection_rules` for a reason of the key's own
+    /// (`crate::llm_chain`). Empty for a request that named a key, or whose
+    /// provider has one key here.
+    pub llm_fallbacks: Vec<InjectionRule>,
     /// Connections whose credential is minted only after the request is
     /// allowed (`connect::PendingInjection`). Their rules are NOT yet in
     /// `injection_rules`, so use [`Self::injects`] — never
     /// `injection_rules.is_empty()` — to ask whether a credential is in play.
     pub pending_injections: Vec<crate::connect::PendingInjection>,
+    /// The source values among the injected credentials
+    /// (`ConnectResponse::source_values`): what an upstream refusal drops.
+    pub source_values: Vec<crate::connect::SourceValue>,
     /// What the vault holds for this host that the session cannot use
     /// (`ConnectResponse::not_in_session`).
     pub not_in_session: Option<crate::connect::OutOfSession>,
@@ -446,33 +462,14 @@ enum ResolveResult {
     NeedsReconnect(ServiceChoice),
 }
 
-/// A password manager's credential for this tunnel's host, read once at
-/// CONNECT (asking the manager is a network call) and kept for the tunnel.
-pub struct SourceRules {
-    /// The manager that gave it (`ExternalSourceProvider::provider_name`).
-    pub provider: &'static str,
-    pub rules: Vec<InjectionRule>,
-}
-
-impl SourceRules {
-    /// Whether a new connection would get this credential now: the session
-    /// still lists the manager, and a password manager may still fill in
-    /// for the host (`ConnectResponse::source_may_fill_in`).
-    fn stands(&self, now: &connect::ConnectResponse) -> bool {
-        now.sources.iter().any(|listed| listed == self.provider) && now.source_may_fill_in()
-    }
-}
-
 /// Resolve injection + policy rules from cache, with per-request app connection
 /// disambiguation. Secret and app-connection rules are both path-scoped and are
-/// merged per request (`inject::merge_injection_rules`); vault rules fill in
-/// only when neither source yields any.
+/// merged per request (`inject::merge_injection_rules`).
 async fn resolve_rules(
     ctx: &ProxyContext,
     hostname: &str,
     engine: &PolicyEngine,
     cache: &dyn CacheStore,
-    external_source: Option<&SourceRules>,
     pins: connect::ServicePins<'_>,
     request_path: Option<&str>,
 ) -> Result<ResolveResult, crate::connect::ConnectError> {
@@ -487,7 +484,12 @@ async fn resolve_rules(
     let session_id = ctx.session_id.as_deref().ok_or_else(|| {
         crate::connect::ConnectError::Internal(anyhow::anyhow!("MITM session missing session_id"))
     })?;
-    let resp = connect::resolve_from_cache(
+    // The key the request names is read, even one the cached answer left
+    // unread because no request had named it. Only the pin that stands
+    // (`ServicePins::named`): a proxy username the header overrides names
+    // a key this request does not go with, so it is never waited on.
+    let named: Vec<&str> = pins.named().into_iter().collect();
+    let resp = connect::resolve_from_cache_naming(
         connect::CachedSession {
             organization_id,
             workspace_id,
@@ -497,15 +499,9 @@ async fn resolve_rules(
         hostname,
         engine,
         cache,
+        &named,
     )
     .await?;
-
-    // The credential kept from CONNECT is usable on this request only while
-    // the answer of now would still ask for it.
-    let external_source_rules: &[InjectionRule] = match external_source {
-        Some(kept) if kept.stands(&resp) => &kept.rules,
-        _ => &[],
-    };
 
     let service_id = pins.choose(&resp.injection_rules, &resp.app_connections);
     // A pin that names nothing here is refused before anything is chosen,
@@ -525,18 +521,30 @@ async fn resolve_rules(
     // Custom secrets that fill the same slot are disambiguated first, so a
     // pin naming one never reaches the app resolver as an unknown id, and
     // `secrets_serve` below reflects only the secret that will inject.
-    let (secret_rules, app_pin, secret_choices) = match connect::select_secret_rules(
+    let rests = crate::llm_chain::rests(
+        cache,
+        organization_id,
+        Some(session_id),
+        &resp.injection_rules,
+        std::time::SystemTime::now(),
+    )
+    .await;
+    let selection = connect::select_secret_rules(
         resp.injection_rules,
         &resp.app_connections,
         hostname,
         request_path,
         service_id,
-    ) {
+        &rests,
+    );
+    let (secret_rules, app_pin, secret_choices, llm_key_unread, llm_fallbacks) = match selection {
         connect::SecretSelection::Rules {
             rules,
             app_pin,
             advertised,
-        } => (rules, app_pin, advertised),
+            unavailable,
+            llm_fallbacks,
+        } => (rules, app_pin, advertised, unavailable, llm_fallbacks),
         connect::SecretSelection::Ambiguous(connections) => {
             return Ok(ResolveResult::Ambiguous(connections));
         }
@@ -689,7 +697,7 @@ async fn resolve_rules(
         None
     };
 
-    let mut injection_rules = inject::merge_injection_rules(app_rules, secret_rules);
+    let injection_rules = inject::merge_injection_rules(app_rules, secret_rules);
 
     // A non-injecting alias host (login.salesforce.com): nothing can inject,
     // but the session's connection of the owning provider tells it where it
@@ -697,27 +705,23 @@ async fn resolve_rules(
     let host_mismatch =
         host_mismatch.or_else(|| connect::alias_host_choices(&resp.alias_connections));
 
-    // Vault fallback — only when neither secrets nor apps yielded any rules. A
-    // connection awaiting its credential counts as "apps yielded rules": it
-    // will inject once allowed, and adopting a vault credential alongside it
-    // would apply two credentials to the same host.
-    if injection_rules.is_empty()
-        && pending_injections.is_empty()
-        && !external_source_rules.is_empty()
-    {
-        injection_rules = external_source_rules.to_vec();
-    }
-
+    let (credential_unavailable, credential_skipped) = connect::unread_for_request(
+        resp.credential_unavailable,
+        resp.credential_skipped,
+        llm_key_unread,
+    );
     Ok(ResolveResult::Resolved {
         rules: Box::new(ResolvedRules {
             injection_rules,
+            llm_fallbacks,
             pending_injections,
+            source_values: resp.source_values,
             policy_rules_v2: resp.policy_rules_v2,
             reachable_apps: resp.reachable_apps,
             not_in_session: resp.not_in_session,
             withheld: resp.withheld,
-            credential_unavailable: resp.credential_unavailable,
-            credential_skipped: resp.credential_skipped,
+            credential_unavailable,
+            credential_skipped,
             intercept_token,
             plan: resp.plan,
             rewrite_host,
@@ -758,6 +762,7 @@ mod tests {
             session_id: Some(SESSION.to_string()),
             session_name: None,
             session_token: TOKEN.to_string(),
+            unclaimed_until_ms: None,
         }
     }
 
@@ -783,6 +788,7 @@ mod tests {
                 value: value.to_string().into(),
             }],
             secret: None,
+            llm: None,
             service: None,
             allow_plain_http: false,
         }
@@ -796,6 +802,7 @@ mod tests {
                 value: value.to_string().into(),
             }],
             secret: None,
+            llm: None,
             service: None,
             allow_plain_http: false,
         }
@@ -875,7 +882,7 @@ mod tests {
         path: &str,
     ) -> ResolveResult {
         let engine = PolicyEngine::test_stub();
-        resolve_rules(&ctx(), HOST, &engine, &**store, None, pins, Some(path))
+        resolve_rules(&ctx(), HOST, &engine, &**store, pins, Some(path))
             .await
             .unwrap()
     }
@@ -1206,7 +1213,6 @@ mod tests {
             HOST,
             &engine,
             &*store,
-            None,
             connect::ServicePins::default(),
             Some("/calendar/v3/users/me/calendarList"),
         )
@@ -1232,7 +1238,6 @@ mod tests {
             HOST,
             &engine,
             &*store,
-            None,
             connect::ServicePins::default(),
             Some("/youtube/v3/search"),
         )
@@ -1269,7 +1274,6 @@ mod tests {
             HOST,
             &engine,
             &*store,
-            None,
             connect::ServicePins::default(),
             Some("/gmail/v1/users/me"),
         )
@@ -1294,7 +1298,6 @@ mod tests {
             HOST,
             &engine,
             &*store,
-            None,
             connect::ServicePins::default(),
             Some("/gmail/v1/users/me"),
         )
@@ -1322,7 +1325,6 @@ mod tests {
             HOST,
             &engine,
             &*store,
-            None,
             connect::ServicePins {
                 header: Some("gone"),
                 proxy_user: None,
@@ -1353,7 +1355,6 @@ mod tests {
             HOST,
             &engine,
             &*store,
-            None,
             connect::ServicePins {
                 header: Some("gone"),
                 proxy_user: None,
@@ -1394,7 +1395,6 @@ mod tests {
             host,
             &engine,
             &*store,
-            None,
             connect::ServicePins::default(),
             Some("/token"),
         )
@@ -1434,7 +1434,6 @@ mod tests {
             HOST,
             &engine,
             &*store,
-            None,
             connect::ServicePins::default(),
             Some("/calendar/v3/events"),
         )
@@ -1470,7 +1469,6 @@ mod tests {
             HOST,
             &engine,
             &*store,
-            None,
             connect::ServicePins::default(),
             Some("/v1/x"),
         )
@@ -1484,132 +1482,6 @@ mod tests {
         // A secret is not an app connection: nothing relabels its rows.
         assert!(rules.winning_connection_id.is_none());
         assert!(rules.winning_provider.is_none());
-    }
-
-    #[tokio::test]
-    async fn external_source_fallback_when_no_secret_or_app_rules() {
-        let engine = PolicyEngine::test_stub();
-        let store = cache::in_memory();
-        seed_answer(&store, listing_bitwarden()).await;
-
-        let rules = resolved_with_kept(&engine, &store).await;
-        let (auth, _) = applied_auth("/anything", &rules.injection_rules);
-        assert_eq!(auth.as_deref(), Some("Basic vault-cred"));
-    }
-
-    /// The answer a session that lists Bitwarden gets for a host the vault
-    /// holds nothing for.
-    fn listing_bitwarden() -> ConnectResponse {
-        ConnectResponse {
-            workspace_id: Some("p1".to_string()),
-            organization_id: Some("o1".to_string()),
-            sources: vec!["bitwarden".to_string()],
-            ..Default::default()
-        }
-    }
-
-    async fn seed_answer(store: &Arc<dyn CacheStore>, resp: ConnectResponse) {
-        let key = crate::connect::connect_cache_key("o1", "p1", SESSION, HOST);
-        crate::connect::seed_connect_cache(store.as_ref(), "o1", &key, TOKEN, &resp).await;
-    }
-
-    /// One request in a tunnel that kept a Bitwarden credential at CONNECT.
-    async fn resolved_with_kept(
-        engine: &PolicyEngine,
-        store: &Arc<dyn CacheStore>,
-    ) -> Box<ResolvedRules> {
-        let kept = SourceRules {
-            provider: "bitwarden",
-            rules: vec![header_rule("*", "Basic vault-cred")],
-        };
-        let res = resolve_rules(
-            &ctx(),
-            HOST,
-            engine,
-            &**store,
-            Some(&kept),
-            connect::ServicePins::default(),
-            Some("/anything"),
-        )
-        .await
-        .unwrap();
-        let ResolveResult::Resolved { rules, .. } = res else {
-            panic!("expected Resolved");
-        };
-        rules
-    }
-
-    #[tokio::test]
-    async fn a_kept_credential_is_dropped_when_the_session_stops_listing_its_source() {
-        let engine = PolicyEngine::test_stub();
-        let store = cache::in_memory();
-        // The tunnel opened while the session listed Bitwarden. It no longer
-        // lists any password manager.
-        seed_answer(
-            &store,
-            ConnectResponse {
-                sources: vec![],
-                ..listing_bitwarden()
-            },
-        )
-        .await;
-        assert!(resolved_with_kept(&engine, &store)
-            .await
-            .injection_rules
-            .is_empty());
-
-        // Listing another manager is not listing this one.
-        seed_answer(
-            &store,
-            ConnectResponse {
-                sources: vec!["onepassword".to_string()],
-                ..listing_bitwarden()
-            },
-        )
-        .await;
-        assert!(resolved_with_kept(&engine, &store)
-            .await
-            .injection_rules
-            .is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_kept_credential_is_dropped_when_the_vault_now_holds_a_service_the_session_may_not_use(
-    ) {
-        let engine = PolicyEngine::test_stub();
-        let store = cache::in_memory();
-        // A person added a key for this host after the tunnel opened and
-        // set it to never.
-        seed_answer(
-            &store,
-            ConnectResponse {
-                withheld: vec![connect::Withheld {
-                    service_id: "sec-1".to_string(),
-                    provider: None,
-                    why: connect::Withholding::Never,
-                }],
-                ..listing_bitwarden()
-            },
-        )
-        .await;
-        assert!(resolved_with_kept(&engine, &store)
-            .await
-            .injection_rules
-            .is_empty());
-
-        // Or added one and left it off this session's list.
-        seed_answer(
-            &store,
-            ConnectResponse {
-                not_in_session: Some(connect::OutOfSession::Secret("sec-1".to_string())),
-                ..listing_bitwarden()
-            },
-        )
-        .await;
-        assert!(resolved_with_kept(&engine, &store)
-            .await
-            .injection_rules
-            .is_empty());
     }
 
     // ── host mismatch ─────────────────────────────────────────────────────
@@ -1660,7 +1532,6 @@ mod tests {
             host,
             &engine,
             &*store,
-            None,
             connect::ServicePins::default(),
             Some("/services/data/v60.0/sobjects/Opportunity"),
         )
@@ -1709,7 +1580,6 @@ mod tests {
             HOST,
             &engine,
             &*store,
-            None,
             connect::ServicePins::default(),
             Some("/x"),
         )
@@ -1799,7 +1669,6 @@ mod tests {
             host,
             &engine,
             &*store,
-            None,
             connect::ServicePins::default(),
             Some("/services/oauth2/userinfo"),
         )

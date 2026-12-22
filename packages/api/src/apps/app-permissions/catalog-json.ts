@@ -30,6 +30,10 @@ export interface CatalogTool {
    * only on tools sharing a `POST /graphql` endpoint. The gateway classifies
    * the buffered body fail-closed and matches the tool only on its kind. */
   graphqlOps?: "query" | "mutation";
+  /** Git LFS batch discrimination (see `AppTool.lfsOps`): present only on
+   * the git tools. On an LFS batch request the gateway classifies the
+   * buffered body fail-closed and matches the tool only on its kind. */
+  lfsOps?: "download" | "upload";
 }
 
 /** provider → tool id → endpoints. */
@@ -56,6 +60,7 @@ export const buildCatalogJson = (
           // list, or omit both `method`/`methods` for genuine any-method tools.
           methods: tool.methods ?? (tool.method ? [tool.method] : []),
           ...(tool.graphqlOps ? { graphqlOps: tool.graphqlOps } : {}),
+          ...(tool.lfsOps ? { lfsOps: tool.lfsOps } : {}),
         };
       }
     }

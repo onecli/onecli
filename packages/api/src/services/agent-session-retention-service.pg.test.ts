@@ -35,7 +35,6 @@ const clean = async () => {
   await db.organizationMember.deleteMany({
     where: { organizationId: { in: [ORG, OTHER_ORG] } },
   });
-  await db.demoSandbox.deleteMany({ where: { id: { startsWith: P } } });
   await db.agentSession.deleteMany({ where: { id: { startsWith: P } } });
   await db.secret.deleteMany({ where: { id: { startsWith: P } } });
   await db.workspace.deleteMany({ where: { id: { in: [V, OV] } } });
@@ -181,19 +180,6 @@ describe.skipIf(!url)(
           },
         });
       }
-      await db.demoSandbox.create({
-        data: {
-          id: `${P}box`,
-          organizationId: ORG,
-          userId: USER,
-          vaultId: V,
-          agentSessionId: `${P}gone`,
-          agentSessionName: "box",
-          state: "ended",
-          endsAt: ago(31),
-        },
-      });
-
       await retention.runAgentSessionRetention(NOW);
 
       expect(await sessionIds()).toEqual(["stays"]);
@@ -207,10 +193,6 @@ describe.skipIf(!url)(
       ).toEqual([`${P}stays`]);
       // The key the session could use is not the session's: it stays.
       expect(await db.secret.count({ where: { id: secret.id } })).toBe(1);
-      // The sandbox row stays as a record, with no session to name.
-      expect(
-        await db.demoSandbox.findUnique({ where: { id: `${P}box` } }),
-      ).toMatchObject({ agentSessionId: null });
     });
 
     it("works through more rows than one batch holds", async () => {

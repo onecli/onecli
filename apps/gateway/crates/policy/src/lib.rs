@@ -108,29 +108,50 @@ pub async fn check_rate_limit(
     window_secs: u64,
     cache: &dyn CacheStore,
 ) -> Option<PolicyDecision> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let window_id = now / window_secs.max(1);
-    let key = format!("rate:{org_id}:{workspace_id}:{rule_id}:{window_id}");
-
-    match cache.incr(&key, window_secs).await {
-        Some(count) if count > max_requests => {
-            let window_end = (window_id + 1) * window_secs;
-            Some(PolicyDecision::RateLimited {
-                rule_name: rule_name.to_string(),
-                limit: max_requests,
-                window: rate_window_name(window_secs),
-                retry_after_secs: window_end.saturating_sub(now),
-            })
-        }
+    match count_in_window(org_id, workspace_id, rule_id, window_secs, cache).await {
+        Some(counted) if counted.count > max_requests => Some(PolicyDecision::RateLimited {
+            rule_name: rule_name.to_string(),
+            limit: max_requests,
+            window: rate_window_name(window_secs),
+            retry_after_secs: counted.window_ends_in_secs,
+        }),
         Some(_) => None,
         None => {
             warn!(rule = %rule_name, "policy: rate limit cache unavailable, allowing through");
             None
         }
     }
+}
+
+/// A rule's counter after one more call, and how long its window still runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowCount {
+    pub count: u64,
+    pub window_ends_in_secs: u64,
+}
+
+/// Count one more call in a rule's current window. `None`: the store could
+/// not count it. What that means is the caller's to say: a person's rule
+/// lets the call through (`check_rate_limit`), and a cap on an account
+/// nobody answers for does not (`proxy::unclaimed`).
+pub async fn count_in_window(
+    org_id: &str,
+    workspace_id: &str,
+    rule_id: &str,
+    window_secs: u64,
+    cache: &dyn CacheStore,
+) -> Option<WindowCount> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let window_id = now / window_secs.max(1);
+    let key = format!("rate:{org_id}:{workspace_id}:{rule_id}:{window_id}");
+    let count = cache.incr(&key, window_secs).await?;
+    Some(WindowCount {
+        count,
+        window_ends_in_secs: ((window_id + 1) * window_secs).saturating_sub(now),
+    })
 }
 
 fn rate_window_name(window_secs: u64) -> &'static str {

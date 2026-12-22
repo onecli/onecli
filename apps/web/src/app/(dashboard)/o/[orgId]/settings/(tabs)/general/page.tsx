@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import { OrgGeneralPageBody } from "./_components/org-general-page-body";
 
-export const metadata: Metadata = { title: "General" };
+export const metadata: Metadata = { title: "Organization settings" };
 
 interface Props {
   params: Promise<{ orgId: string }>;

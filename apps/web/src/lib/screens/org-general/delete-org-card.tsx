@@ -1,10 +1,9 @@
 "use client";
 
 import { useId, useState } from "react";
-import { useRouter } from "next/navigation";
+import { toast } from "sonner";
 import {
   AlertDialog,
-  AlertDialogAction,
   AlertDialogCancel,
   AlertDialogContent,
   AlertDialogDescription,
@@ -16,6 +15,7 @@ import { Button } from "@onecli/ui/components/button";
 import { Input } from "@onecli/ui/components/input";
 import { Label } from "@onecli/ui/components/label";
 import { useDeleteOrg } from "@/hooks/use-org-general";
+import { SettingsActionCard } from "@/lib/screens/settings/settings-action-card";
 
 export interface DeleteOrgCardProps {
   orgId: string;
@@ -25,19 +25,19 @@ export interface DeleteOrgCardProps {
 /**
  * The danger card: delete the organization, its vaults and everything in
  * them. The person types the name to confirm, and the dialog stays open
- * until the server answers, so a refusal shows where they are looking.
+ * until the server answers, so a refusal shows where they are looking. Once
+ * it is deleted, the dialog stays until the next page shows.
  */
 export const DeleteOrgCard = ({ orgId, name }: DeleteOrgCardProps) => {
-  const router = useRouter();
   const [open, setOpen] = useState(false);
   const [typed, setTyped] = useState("");
   const remove = useDeleteOrg(orgId);
   const fieldId = useId();
-  const titleId = useId();
   const confirmed = typed.trim() === name;
+  const busy = remove.isPending || remove.isSuccess;
 
   const close = (next: boolean) => {
-    if (remove.isPending) return;
+    if (busy) return;
     if (!next) {
       setTyped("");
       remove.reset();
@@ -46,26 +46,12 @@ export const DeleteOrgCard = ({ orgId, name }: DeleteOrgCardProps) => {
   };
 
   return (
-    <section
-      aria-labelledby={titleId}
-      className="bg-card border-destructive/40 flex flex-col gap-4 rounded-lg border p-5 sm:flex-row sm:items-center sm:justify-between"
+    <SettingsActionCard
+      danger
+      title="Delete organization"
+      description={`Deletes ${name}, its vaults and every service in them. Its agent sessions end. This cannot be undone.`}
+      action={{ label: "Delete organization", onClick: () => setOpen(true) }}
     >
-      <div className="flex flex-col gap-1">
-        <h2 id={titleId} className="text-sm font-medium">
-          Delete organization
-        </h2>
-        <p className="text-muted-foreground text-sm">
-          Deletes {name}, its vaults and every service in them. Its agent
-          sessions end. This cannot be undone.
-        </p>
-      </div>
-      <Button
-        variant="destructive"
-        className="shrink-0"
-        onClick={() => setOpen(true)}
-      >
-        Delete organization
-      </Button>
       <AlertDialog open={open} onOpenChange={close}>
         <AlertDialogContent>
           <AlertDialogHeader>
@@ -81,7 +67,9 @@ export const DeleteOrgCard = ({ orgId, name }: DeleteOrgCardProps) => {
               id={fieldId}
               value={typed}
               autoComplete="off"
+              spellCheck={false}
               placeholder={name}
+              disabled={busy}
               onChange={(event) => setTyped(event.target.value)}
             />
           </div>
@@ -91,27 +79,24 @@ export const DeleteOrgCard = ({ orgId, name }: DeleteOrgCardProps) => {
             </p>
           ) : null}
           <AlertDialogFooter>
-            <AlertDialogCancel disabled={remove.isPending}>
-              Cancel
-            </AlertDialogCancel>
-            <AlertDialogAction
+            <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
+            {/* A plain button, not the dialog's own action: that one would
+                close the dialog, and a refusal shows here. */}
+            <Button
               variant="destructive"
-              disabled={!confirmed || remove.isPending}
-              onClick={(event) => {
-                // Stay open until the server answers: a refusal shows here.
-                event.preventDefault();
-                if (!confirmed || remove.isPending) return;
-                remove
-                  .mutateAsync()
-                  .then(({ redirectTo }) => router.push(redirectTo))
-                  .catch(() => undefined);
-              }}
+              loading={busy}
+              disabled={!confirmed}
+              onClick={() =>
+                remove.mutate(undefined, {
+                  onSuccess: () => toast.success(`${name} deleted`),
+                })
+              }
             >
-              {remove.isPending ? "Deleting…" : "Delete organization"}
-            </AlertDialogAction>
+              {busy ? "Deleting…" : "Delete organization"}
+            </Button>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-    </section>
+    </SettingsActionCard>
   );
 };

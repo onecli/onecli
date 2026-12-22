@@ -289,16 +289,15 @@ describe.skipIf(!PROOF_URL)("onecli login hand-off (real PostgreSQL)", () => {
       createdByUserId: USER,
       revokedAt: null,
     });
-    expect(key.expiresAt.getTime() - key.createdAt.getTime()).toBeCloseTo(
-      90 * DAY_MS,
-      -2,
-    );
+    expect(
+      (key.expiresAt?.getTime() ?? 0) - key.createdAt.getTime(),
+    ).toBeCloseTo(90 * DAY_MS, -2);
 
     // The one ok answer: these fields and no other.
     expect(first).toEqual({
       status: "ok",
       device_key: first.device_key,
-      device_key_expires_at: key.expiresAt.toISOString(),
+      device_key_expires_at: key.expiresAt?.toISOString(),
       device: { id: device.id, name: "Device" },
       manages: true,
       workspace_id: WS,
@@ -365,7 +364,7 @@ describe.skipIf(!PROOF_URL)("onecli login hand-off (real PostgreSQL)", () => {
             deviceId: device.id,
             deviceName: "Device",
             manages: true,
-            expiresAt: key.expiresAt.toISOString(),
+            expiresAt: key.expiresAt?.toISOString(),
           },
         },
       ],

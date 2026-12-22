@@ -620,7 +620,7 @@ fn push_schedule(s: &mut ApprovalSummary, schedule: &Value) {
         let zone = text("timeZoneId")
             .map(|z| format!(" {z}"))
             .unwrap_or_default();
-        s.push("Hours", format!("{start}–{end}{zone}"));
+        s.push("Hours", format!("{start} to {end}{zone}"));
     }
     const DAYS: [(&str, &str); 7] = [
         ("enabledMonday", "Mon"),
@@ -1605,7 +1605,7 @@ mod tests {
         assert_eq!(row(&s, "Lead list"), Some("123456"));
         assert_eq!(row(&s, "Senders"), Some("11111, 22222"));
         assert_eq!(row(&s, "Skips"), Some("leads in other campaigns"));
-        assert_eq!(row(&s, "Hours"), Some("09:00–17:00 Europe/London"));
+        assert_eq!(row(&s, "Hours"), Some("09:00 to 17:00 Europe/London"));
         assert_eq!(row(&s, "Days"), Some("Mon, Tue, Wed, Thu, Fri"));
         assert!(!s.render_text().contains("nodeType"));
     }
@@ -1710,7 +1710,7 @@ mod tests {
     fn a_schedule_change_reads_as_hours_and_days() {
         let body = r#"{"campaignId":12345,"schedule":{"dailyStartTime":"08:30:00","dailyEndTime":"16:00:00","timeZoneId":"Etc/GMT","enabledSaturday":true,"startDate":"2026-11-01"}}"#;
         let s = card("POST", &format!("{P}/campaign/UpdateSchedule"), body);
-        assert_eq!(row(&s, "Hours"), Some("08:30–16:00 Etc/GMT"));
+        assert_eq!(row(&s, "Hours"), Some("08:30 to 16:00 Etc/GMT"));
         assert_eq!(row(&s, "Days"), Some("Sat"));
         assert_eq!(row(&s, "Starts"), Some("2026-11-01"));
     }

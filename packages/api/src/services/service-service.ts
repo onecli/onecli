@@ -15,9 +15,12 @@ import {
   servicePermissionsFrom,
   loadVaultPermissionRules,
   summarize,
+  VAULT_POLICY_TX_OPTIONS,
   withVaultPolicyTx,
   writeServicePermissionsInTx,
 } from "./permission-service";
+import { withAuditTx } from "./audit-service";
+import type { AuditParams } from "./audit-service";
 import type {
   ServicePermissions,
   PermissionService,
@@ -31,6 +34,7 @@ import {
   listVersions,
   restoreVersionInTx,
   versionConfigOf,
+  versionSourceOf,
   writeVersionInTx,
 } from "./service-version-service";
 import type { VersionView } from "./service-version-service";
@@ -39,9 +43,19 @@ import { getConnectionHooks, getResourceHooks } from "../providers";
 import { destroyDeletedService } from "./service-retention-service";
 import { assertLlmKeyWorks } from "./llm-key-check";
 import type { DeletedServiceRef } from "./service-retention-service";
-import type { CreateSecretInput } from "../validations/secret";
+import type { CreateSecretInput, SecretCreate } from "../validations/secret";
+import type { SourceInput } from "../validations/source-ref";
+import {
+  assertMaySetSource,
+  keySourceOf,
+  sourceKeyNotMovable,
+  type KeySourceView,
+} from "./key-source-service";
+import type { ManagementCaller } from "./workspace-management-guard";
 import { assertVaultAccess } from "./vault-service";
 import { firstFreeName, llmKeyName } from "./free-name";
+import { llmKeyLabel } from "./llm-key-label";
+import { wakeAfterNewValue } from "./llm-key-rest-service";
 import type { VaultCaller, VaultReader } from "./vault-service";
 
 /**
@@ -50,9 +64,11 @@ import type { VaultCaller, VaultReader } from "./vault-service";
  * uuid, and a lookup tries both tables inside the organization fence.
  *
  * Zero credentials: the selects below are the only columns these reads
- * ever load. They never name `encryptedValue`, `credentials`, `opRef`,
- * `injectionConfig` or `metadata`, so no value, ciphertext or reference to
- * one can reach an answer, whatever a caller does with the view.
+ * ever load. They never name `encryptedValue`, `credentials`,
+ * `refreshCiphertext` or `injectionConfig`, so no value or ciphertext can
+ * reach an answer, whatever a caller does with the view. A key read from a
+ * secret manager shows where (`source`): the reference and the names it
+ * was picked by. Only the gateway reads the value.
  *
  * Only rows of a vault are services. An organization credential (`scope =
  * 'organization'`, no vault) is in no vault, so the reads for a person do
@@ -93,9 +109,11 @@ export interface ServiceView {
   version: number;
   /** When it was deleted. Null for a live service. */
   deletedAt: Date | null;
+  /** Where a key reads its value. Null: a pasted value, or an app. */
+  source: KeySourceView | null;
 }
 
-const secretSelect = {
+export const secretSelect = {
   id: true,
   workspaceId: true,
   name: true,
@@ -108,9 +126,14 @@ const secretSelect = {
   enabled: true,
   currentVersion: true,
   deletedAt: true,
+  valueSource: true,
+  sourceRef: true,
+  opRef: true,
+  // For `metadata.sourceLabel`, the names a source's item was picked by.
+  metadata: true,
 } satisfies Prisma.SecretSelect;
 
-const connectionSelect = {
+export const connectionSelect = {
   id: true,
   workspaceId: true,
   provider: true,
@@ -145,6 +168,39 @@ export const appHosts = (provider: string): string[] => {
     }
   }
   return [...hosts].sort();
+};
+
+/** A host or path pattern with each `*` filled, so it names one real place. */
+const filled = (pattern: string): string => pattern.replaceAll("*", "x");
+
+/**
+ * A call that stands for the app `provider` in a check: a tool of its own
+ * catalogue, with each `*` of its host and path filled. A plain host (no
+ * `*`) comes first, then a read tool. An app whose every host has one
+ * (Sentry's `*.sentry.io`, a region or a tenant) gets a host its own
+ * pattern matches. The gateway maps the call back to the same app, so a
+ * check by app is decided as a real call to it would be. Null for an app
+ * with no catalogue.
+ */
+export const appCheckCall = (
+  provider: string,
+): { method: string; url: string } | null => {
+  const tools = (getAppPermissionDefinition(provider)?.groups ?? []).flatMap(
+    (group) =>
+      group.tools.map((tool) => ({
+        tool,
+        rank:
+          (tool.hostPattern.includes("*") ? 2 : 0) +
+          (group.category === "read" ? 0 : 1),
+      })),
+  );
+  const tool = tools.sort((a, b) => a.rank - b.rank)[0]?.tool;
+  if (!tool) return null;
+  const path = filled(tool.pathPattern);
+  return {
+    method: tool.method ?? tool.methods?.[0] ?? "GET",
+    url: `https://${filled(tool.hostPattern)}${path.startsWith("/") ? path : `/${path}`}`,
+  };
 };
 
 /** A connection that must sign in again, or that was turned off, is not ready. */
@@ -191,6 +247,7 @@ export const secretToService = (
   enabled: row.enabled,
   version: row.currentVersion,
   deletedAt: row.deletedAt,
+  source: keySourceOf(row),
 });
 
 export const connectionToService = (
@@ -214,6 +271,7 @@ export const connectionToService = (
   enabled: row.enabled,
   version: 0,
   deletedAt: row.deletedAt,
+  source: null,
 });
 
 /** Where a page starts, decoded from the cursor by the route. */
@@ -258,13 +316,24 @@ interface SharedIds {
   connectionIds: string[];
 }
 
+/**
+ * Which services a list keeps, decided in the query so a page is full of
+ * them.
+ */
+export interface ServiceFilter {
+  /** One kind alone. */
+  kind?: ServiceKind | null;
+  /** Only keys that read their value from this provider. */
+  source?: string | null;
+}
+
 const readServices = async (
   organizationId: string,
   vaultId: string,
   page: { after: ServicePosition | null; take: number },
   shared: SharedIds | null,
   only: SharedIds | null = null,
-  kind: ServiceKind | null = null,
+  { kind = null, source = null }: ServiceFilter = {},
 ): Promise<ServiceWithPermissions[]> => {
   const own = {
     workspaceId: vaultId,
@@ -304,9 +373,9 @@ const readServices = async (
   const connectionWhere: Prisma.AppConnectionWhereInput = only
     ? { AND: [connectionFence, { id: { in: only.connectionIds } }] }
     : connectionFence;
-  // `kind`: one kind alone, decided in the query so a page is full of it.
-  // An app is a connection. A key's kind is its type, as `secretKind` says:
-  // an LLM provider's is an `llm_key`, every other an `api_key`.
+  // `kind`: an app is a connection. A key's kind is its type, as
+  // `secretKind` says: an LLM provider's is an `llm_key`, every other an
+  // `api_key`. `source`: keys only, an app reads from none.
   const llmTypes: string[] = [...LLM_PROVIDER_IDS];
   const secretOfKind: Prisma.SecretWhereInput =
     kind === "llm_key"
@@ -314,18 +383,22 @@ const readServices = async (
       : kind === "api_key"
         ? { AND: [secretWhere, { type: { notIn: llmTypes } }] }
         : secretWhere;
+  const secretOfFilter: Prisma.SecretWhereInput = source
+    ? { AND: [secretOfKind, { valueSource: source }] }
+    : secretOfKind;
+  const withApps = (kind === null || kind === "app") && source === null;
   const [secrets, connections, rules] = await Promise.all([
     kind === "app"
       ? []
       : db.secret.findMany({
           where: page.after
-            ? { AND: [secretOfKind, secretAfter(page.after)] }
-            : secretOfKind,
+            ? { AND: [secretOfFilter, secretAfter(page.after)] }
+            : secretOfFilter,
           orderBy: [{ createdAt: "desc" }, { id: "desc" }],
           take: page.take,
           select: secretSelect,
         }),
-    kind === null || kind === "app"
+    withApps
       ? db.appConnection.findMany({
           where: page.after
             ? { AND: [connectionWhere, connectionAfter(page.after)] }
@@ -363,15 +436,15 @@ const readServices = async (
  * most. Both tables are read from the same position and merged, so the
  * order is total across them. Fenced by the organization in each query. It
  * checks no caller: whoever calls it has already shown the vault is theirs
- * to read. `kind`: services of that kind alone.
+ * to read. `filter`: see `ServiceFilter`.
  */
 export const readVaultServices = (
   organizationId: string,
   vaultId: string,
   page: { after: ServicePosition | null; take: number },
-  kind: ServiceKind | null = null,
+  filter: ServiceFilter = {},
 ): Promise<ServiceWithPermissions[]> =>
-  readServices(organizationId, vaultId, page, null, null, kind);
+  readServices(organizationId, vaultId, page, null, null, filter);
 
 /**
  * Everything a vault's agent sessions may use: the vault's own services, and the
@@ -499,14 +572,14 @@ export const listVaultServices = async (
   caller: VaultReader,
   vaultId: string,
   page: { after: ServicePosition | null; take: number },
-  kind: ServiceKind | null = null,
+  filter: ServiceFilter = {},
 ): Promise<ServiceView[]> => {
   await assertVaultAccess(caller, vaultId);
   const services = await readVaultServices(
     caller.organizationId,
     vaultId,
     page,
-    kind,
+    filter,
   );
   return services.map((service) => service.view);
 };
@@ -656,12 +729,19 @@ export const getServicePermissions = async (
 // does runs under the vault's policy lock and republishes it
 // (`withVaultPolicyTx`). The caller flushes the gateway (`withAudit`).
 
+/**
+ * A key's value as a write gives it: pasted, or read at request time from
+ * an item in a secret manager connected to the key's vault.
+ */
+export type KeyValueInput =
+  | { value: string; source?: undefined }
+  | { source: SourceInput; value?: undefined };
+
 /** The keys `/v2` can make: an API key, or an LLM provider's key. */
-export type KeyServiceInput =
+export type KeyServiceInput = (
   | {
       kind: "api_key";
       name: string;
-      value: string;
       hostPattern: string;
       pathPattern?: string;
       injectionConfig?: CreateSecretInput["injectionConfig"];
@@ -670,46 +750,68 @@ export type KeyServiceInput =
       kind: "llm_key";
       /** Left out, the API names it (`keyNameToPick`). */
       name?: string;
-      value: string;
       provider: "anthropic" | "openai";
-    };
+    }
+) &
+  KeyValueInput;
 
 /**
- * The name to start from when the API names a key itself: an LLM key sent
- * without a name goes by its kind (`llmKeyName`: "Anthropic API key", then
- * "Anthropic API key 2"...; "Claude account" for a sign-in). Null: the
- * caller named it, and that name is the one checked.
+ * Who writes a key: someone who may use its vault, and for a source,
+ * manage it too (`assertMaySetSource`).
  */
-export const keyNameToPick = (input: KeyServiceInput): string | null =>
-  input.kind === "llm_key" && input.name === undefined
-    ? llmKeyName(input.provider, input.value)
-    : null;
+type KeyWriter = VaultCaller & ManagementCaller;
+
+/**
+ * The name the API gives a key sent without one, to start from: an LLM key
+ * goes by its kind and what its provider says of it (`llmKeyName`,
+ * `llmKeyLabel`): "Claude account (ada@example.com)", then "Claude account
+ * (ada@example.com) 2"..., or "Claude account" when the provider says
+ * nothing. Null: the caller named it, and that name is the one checked. A
+ * key read from a source is named as an API key: there is no value to tell
+ * a sign-in by, or to ask about.
+ */
+export const keyNameToPick = async (
+  input: KeyServiceInput,
+): Promise<string | null> => {
+  if (input.kind !== "llm_key" || input.name !== undefined) return null;
+  const label =
+    input.value === undefined
+      ? null
+      : await llmKeyLabel(input.provider, input.value);
+  return llmKeyName(input.provider, input.value ?? "", label);
+};
 
 const LLM_HOSTS = {
   anthropic: "api.anthropic.com",
   openai: "api.openai.com",
 } as const;
 
-/** The stored form of a `/v2` key: the same for a vault's key and a shared key. */
-export const toSecretInput = (input: KeyServiceInput): CreateSecretInput =>
-  input.kind === "api_key"
+/**
+ * The stored form of a `/v2` key: the same for a vault's key and a shared
+ * key. An LLM key sent without a name is named by its kind here, and the
+ * create puts the name it picks (`keyNameToPick`) in its place.
+ */
+export const toSecretInput = (input: KeyServiceInput): SecretCreate => {
+  const given = input.source
+    ? { source: input.source }
+    : { value: input.value };
+  return input.kind === "api_key"
     ? {
         name: input.name,
         type: "generic",
-        valueSource: "inline",
-        value: input.value,
+        ...given,
         hostPattern: input.hostPattern,
         pathPattern: input.pathPattern,
         injectionConfig: input.injectionConfig,
       }
     : {
-        name: input.name ?? llmKeyName(input.provider, input.value),
+        name: input.name ?? llmKeyName(input.provider, input.value ?? ""),
         type: input.provider,
-        valueSource: "inline",
-        value: input.value,
+        ...given,
         hostPattern: LLM_HOSTS[input.provider],
         injectionConfig: null,
       };
+};
 
 /** Another service of this name in the vault (a key's name, an app's label). */
 const assertNameFree = async (
@@ -764,6 +866,12 @@ const vaultNamesFrom = async (
 };
 
 /**
+ * The audit row of a key write. Given, the row is written in the write's
+ * own transaction (`withAuditTx`): no row, no write.
+ */
+export type AuditOf<T> = (result: T) => AuditParams;
+
+/**
  * What a sign-in adds to a new key's row, next to what the value gives
  * it: its OAuth metadata and the sealed refresh token. Computed from the
  * row's id (known before the insert, so a cell can be sealed for it) and
@@ -778,9 +886,10 @@ export type KeyServiceExtras = (
 /**
  * Writes a built key into a vault with its default permission (always
  * allow) and its first version. The caller holds the vault's policy lock
- * (`withVaultPolicyTx`) and has checked the vault. Returns the service's id.
- * With `pickName`, the key's name is where the API starts (`keyNameToPick`)
- * and the first free one is taken; without, its name must be free.
+ * (`withVaultPolicyTx`) and has checked the vault. Returns the service's id
+ * and the name it kept. With `pickName`, the key's name is where the API
+ * starts (`keyNameToPick`) and the first free one is taken; without, its
+ * name must be free.
  */
 export const insertKeyServiceInTx = async (
   tx: Prisma.TransactionClient,
@@ -788,7 +897,7 @@ export const insertKeyServiceInTx = async (
   key: Awaited<ReturnType<typeof buildSecretCreate>>,
   userId: string,
   { pickName = false }: { pickName?: boolean } = {},
-): Promise<string> => {
+): Promise<{ id: string; name: string }> => {
   const { organizationId, vaultId } = vault;
   const asked = String(key.data.name);
   const name = pickName
@@ -815,21 +924,27 @@ export const insertKeyServiceInTx = async (
     versionConfigOf(key.data),
     userId,
   );
-  return row.id;
+  return { id: row.id, name };
 };
 
 /**
  * Makes a key in a vault the caller can use, and its default permission
- * (always allow), in one transaction. The answer is the service,
- * never the value.
+ * (always allow), in one transaction. A key read from a source is for who
+ * manages the vault, from a source it has connected. The answer is the
+ * service, never the value.
  */
 export const createKeyService = async (
-  caller: VaultCaller,
+  caller: KeyWriter,
   vaultId: string,
   input: KeyServiceInput,
   extras?: KeyServiceExtras,
+  audit?: AuditOf<{ id: string; name: string }>,
 ): Promise<ServiceView> => {
   await assertVaultAccess(caller, vaultId);
+  // Pointing a key at an item is reading that item through the gateway.
+  if (input.source) {
+    await assertMaySetSource(caller, vaultId, input.source.provider);
+  }
   // The create hook `/v1` and a restore ask, so a limit put there holds on
   // every way to add a key. After the vault check: a caller who cannot use
   // the vault learns nothing of the plan.
@@ -840,27 +955,46 @@ export const createKeyService = async (
     { workspaceId: vaultId },
     toSecretInput(input),
   );
-  // A pasted LLM key is asked of its provider before it is kept; a
-  // sign-in's token (`extras`) came from the provider just now.
-  if (input.kind === "llm_key" && !extras) {
-    await assertLlmKeyWorks(input.provider, input.value.trim());
-  }
-  const key = extras
-    ? {
-        ...built,
-        data: { ...built.data, ...(await extras(String(built.data.id))) },
-      }
-    : built;
-  const id = await withVaultPolicyTx(vaultId, caller.userId, (tx) =>
-    insertKeyServiceInTx(
-      tx,
-      { organizationId: caller.organizationId, vaultId },
-      key,
+  // Asked of the provider at once: whether a pasted LLM key works, and
+  // what to call it when it came without a name. A sign-in's token
+  // (`extras`) came from the provider just now, so it is not checked. A
+  // source's value is read only by the gateway.
+  const [picked] = await Promise.all([
+    keyNameToPick(input),
+    input.kind === "llm_key" && input.value !== undefined && !extras
+      ? assertLlmKeyWorks(input.provider, input.value.trim())
+      : undefined,
+  ]);
+  const key = {
+    ...built,
+    data: {
+      ...built.data,
+      ...(picked === null ? {} : { name: picked }),
+      ...(extras ? await extras(String(built.data.id)) : {}),
+    },
+  };
+  const insert = (tx: Prisma.TransactionClient) =>
+    withVaultPolicyTx(
+      vaultId,
       caller.userId,
-      { pickName: keyNameToPick(input) !== null },
-    ),
-  );
-  return getService(caller, id);
+      // The id and the name kept (a picked name may differ), for the audit.
+      (inner) =>
+        insertKeyServiceInTx(
+          inner,
+          { organizationId: caller.organizationId, vaultId },
+          key,
+          caller.userId,
+          { pickName: picked !== null },
+        ),
+      [],
+      tx,
+    );
+  // The insert publishes the vault's draft, so it keeps the vault policy
+  // transaction's limits, with or without its audit row.
+  const made = audit
+    ? await withAuditTx(insert, audit, VAULT_POLICY_TX_OPTIONS)
+    : await db.$transaction(insert, VAULT_POLICY_TX_OPTIONS);
+  return getService(caller, made.id);
 };
 
 /**
@@ -1014,6 +1148,8 @@ export const moveService = async (
       "Apps cannot be moved. Connect the app again in the other vault.",
     );
   }
+  // Its source is connected to this vault only.
+  if (found.row.valueSource !== "inline") throw sourceKeyNotMovable();
   // The target is checked like any vault: 404 outside the organization,
   // 403 when the caller cannot use it.
   await assertVaultAccess(caller, toVaultId);
@@ -1056,11 +1192,26 @@ export const moveService = async (
           workspaceId: fromVaultId,
           scope: "workspace",
           workspace: { organizationId: caller.organizationId },
+          // Checked again in the write itself: a value replaced meanwhile
+          // may have made it a source key.
+          valueSource: "inline",
           ...atVersion(ifVersion),
         },
         data: { workspaceId: toVaultId },
       });
-      if (count === 0) throw await staleOrGone(caller, serviceId, ifVersion);
+      if (count === 0) {
+        const now = await tx.secret.findFirst({
+          where: {
+            id: serviceId,
+            workspaceId: fromVaultId,
+            workspace: { organizationId: caller.organizationId },
+            deletedAt: null,
+          },
+          select: { valueSource: true },
+        });
+        if (now && now.valueSource !== "inline") throw sourceKeyNotMovable();
+        throw await staleOrGone(caller, serviceId, ifVersion);
+      }
       // A session lists services of its own vault only. The key left that
       // vault, so it leaves the lists of the sessions there, in this write.
       // On the new vault no session has it until someone adds it.
@@ -1319,13 +1470,15 @@ export const listServiceVersions = async (
 
 /**
  * Puts a key's version `n` back as a new version. The same rights as an
- * edit: anyone who may use the vault. A 1Password version restores its
- * reference, never a value read from 1Password.
+ * edit: anyone who may use the vault. A version read from a source puts
+ * its reference back, never a value: as setting a source, that is for who
+ * manages the vault, while the vault has that source connected.
  */
 export const restoreServiceVersion = async (
-  caller: VaultCaller,
+  caller: KeyWriter,
   serviceId: string,
   n: number,
+  audit?: AuditOf<{ vaultId: string; fromVersion: number; version: number }>,
 ): Promise<{
   service: ServiceView;
   fromVersion: number;
@@ -1333,17 +1486,29 @@ export const restoreServiceVersion = async (
   restoredCreatedAt: Date;
 }> => {
   const found = await findKey(caller, serviceId);
-  const restored = await db.$transaction((tx) =>
+  const source = await versionSourceOf(caller.organizationId, serviceId, n);
+  if (source) await assertMaySetSource(caller, found.vaultId, source.provider);
+  const restore = (tx: Prisma.TransactionClient) =>
     restoreVersionInTx(
       tx,
       {
         secretId: serviceId,
         organizationId: caller.organizationId,
         scope: { workspaceId: found.vaultId },
+        type: found.row.type,
       },
       n,
       caller.userId,
-    ),
+    );
+  const restored = await (audit
+    ? withAuditTx(restore, (r) =>
+        audit({ vaultId: found.vaultId, fromVersion: n, version: r.version }),
+      )
+    : db.$transaction(restore));
+  await wakeAfterNewValue(
+    { organizationId: caller.organizationId },
+    serviceId,
+    found.row.type,
   );
   return {
     service: await getService(caller, serviceId),
@@ -1356,53 +1521,56 @@ export const restoreServiceVersion = async (
 /**
  * Sets a key's value: a new version, sealed for the key's own row and for
  * the version row, and `rotatedAt` now. The same rights as an edit: anyone
- * who may use the vault. `expected` is the version the caller read; a newer
- * one answers 409 and nothing is written. Never logs or returns the value.
+ * who may use the vault. Pointing it at an item in a source instead is for
+ * who manages the vault (`assertMaySetSource`). `expected` is the version
+ * the caller read; a newer one answers 409 and nothing is written. Never
+ * logs or returns the value.
  */
 export const replaceServiceValue = async (
-  caller: VaultCaller,
+  caller: KeyWriter,
   serviceId: string,
-  value: string,
+  input: KeyValueInput,
   expected: number,
+  audit?: AuditOf<{ vaultId: string; fromVersion: number; version: number }>,
 ): Promise<{ vaultId: string; fromVersion: number; version: number }> => {
   // Fences the organization, vault-scoped keys only, and the caller's
   // vault: everything after this runs only for a key they may use.
   const found = await findKey(caller, serviceId);
   const owner = await db.secret.findFirst({
     where: { id: serviceId, workspaceId: found.vaultId, deletedAt: null },
-    select: { valueSource: true, injectionConfig: true, workspaceId: true },
+    select: { injectionConfig: true, workspaceId: true },
   });
   if (!owner?.workspaceId) throw serviceNotFound();
-  if (owner.valueSource === "onepassword") {
-    throw new ServiceError(
-      "UNPROCESSABLE",
-      "This key reads its value from 1Password. Change it there.",
-    );
-  }
-  if (owner.valueSource === "keepersecurity") {
-    throw new ServiceError(
-      "UNPROCESSABLE",
-      "This key reads its value from Keeper. Change it there.",
-    );
-  }
-  // updateSecret checks a path value only beside a new injection config.
-  // Fixed words: the value is never quoted back.
-  if (
+  if (input.source) {
+    await assertMaySetSource(caller, owner.workspaceId, input.source.provider);
+  } else if (
+    // updateSecret checks a path value only beside a new injection config.
+    // Fixed words: the value is never quoted back. A source's value is
+    // checked by the gateway, which sends none that a path cannot carry.
     isPathInjection(owner.injectionConfig) &&
-    !isPathSafeValue(value.trim())
+    !isPathSafeValue(input.value.trim())
   ) {
     throw new ServiceError(
       "UNPROCESSABLE",
       "This key is sent in the URL path, so its value cannot hold / ? # % spaces or control characters.",
     );
   }
+  const done = {
+    vaultId: found.vaultId,
+    fromVersion: expected,
+    version: expected + 1,
+  };
   try {
     await updateSecret(
       // The key's own owner, from its row, never a vault id from the URL.
       { workspaceId: owner.workspaceId },
       serviceId,
-      { value },
-      { userId: caller.userId, ifVersion: expected },
+      input,
+      {
+        userId: caller.userId,
+        ifVersion: expected,
+        audit: audit && (() => audit(done)),
+      },
     );
   } catch (error) {
     if (error instanceof ServiceError && error.code === "BAD_REQUEST") {
@@ -1413,11 +1581,7 @@ export const replaceServiceValue = async (
     }
     throw error;
   }
-  return {
-    vaultId: found.vaultId,
-    fromVersion: expected,
-    version: expected + 1,
-  };
+  return done;
 };
 
 /**

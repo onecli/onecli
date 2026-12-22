@@ -7,11 +7,15 @@
 //! database nothing. A good credential does not reset the count: a caller
 //! that holds one good token cannot use it to hide guesses.
 //!
-//! What counts is a guess: no credential, a credential of another family, a
-//! session token whose id or secret is wrong. The right token of a session
-//! that has stopped does not count ([`Refusal::Stopped`]). Sessions are
-//! short, and an agent that calls on after its own ended is the ordinary
-//! case, not an attack.
+//! What counts is a guess: a credential of another family, a session token
+//! whose id or secret is wrong. No credential at all does not count
+//! ([`Refusal::Missing`]): it is how a proxy client asks which credential
+//! the proxy wants, and it is refused before any lookup. git asks so on
+//! every connection, so counting it blocked an agent that ran twenty git
+//! commands in a minute. The right token of a session that has stopped
+//! does not count either ([`Refusal::Stopped`]). Sessions are short, and an
+//! agent that calls on after its own ended is the ordinary case, not an
+//! attack.
 //!
 //! The count is per gateway process, in memory. The map holds a bounded
 //! number of addresses. When it is full, stale entries go first, then the
@@ -39,7 +43,9 @@ pub const MAX_ADDRESSES: usize = 100_000;
 /// the answer: every kind gets the same 407.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
-    /// No credential at all.
+    /// No credential at all. Counted for the log, and never toward the
+    /// block: a client that asks first and then sends its token (git does,
+    /// through libcurl) is not guessing.
     Missing,
     /// A credential of a family that is never an agent's: a managing key,
     /// an auth key, an old workspace or organization key, anything else.
@@ -146,7 +152,10 @@ impl Throttle {
     /// blocks the address once it reaches the limit inside the window.
     pub fn refused(&self, ip: IpAddr, kind: Refusal, now: Instant) {
         self.count(kind);
-        if matches!(kind, Refusal::Throttled | Refusal::Stopped) {
+        if matches!(
+            kind,
+            Refusal::Throttled | Refusal::Stopped | Refusal::Missing
+        ) {
             return;
         }
         if !self.entries.contains_key(&ip) && self.entries.len() >= self.max_addresses {
@@ -255,6 +264,26 @@ mod tests {
         );
     }
 
+    /// A request with no credential, as git's first one on each connection,
+    /// is counted for the log and never blocks the address. Guesses still
+    /// do, and asking first does not hide them.
+    #[test]
+    fn no_credential_never_blocks_the_address() {
+        let t = Throttle::new(10);
+        let now = Instant::now();
+        for _ in 0..LIMIT * 5 {
+            t.refused(ip(1), Refusal::Missing, now);
+        }
+        assert_eq!(t.blocked(ip(1), now), None);
+        assert_eq!(t.refused_count(Refusal::Missing), u64::from(LIMIT * 5));
+        assert!(t.is_empty());
+        for _ in 0..LIMIT {
+            t.refused(ip(1), Refusal::Missing, now);
+            t.refused(ip(1), Refusal::WrongKind, now);
+        }
+        assert!(t.blocked(ip(1), now).is_some());
+    }
+
     fn ip(last: u8) -> IpAddr {
         IpAddr::from([10, 0, 0, last])
     }
@@ -275,7 +304,7 @@ mod tests {
             );
         }
         let at = start + Duration::from_secs(30);
-        t.refused(ip(1), Refusal::Missing, at);
+        t.refused(ip(1), Refusal::WrongKind, at);
         assert_eq!(t.blocked(ip(1), at), Some(BLOCK.as_secs()));
         // Another address is not blocked.
         assert_eq!(t.blocked(ip(2), at), None);

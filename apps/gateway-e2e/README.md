@@ -97,7 +97,7 @@ can mutate the source of truth. Each test clones it with `CREATE DATABASE … TE
 
 **Per-test unique ids** isolate Redis, which per-test databases do _not_. Redis is a single
 shared instance and is never flushed between tests. The gateway keys its connect cache as
-`connect:v11:{org}:{vault}:{session}:{host}` with a 60-second TTL, and its rate-limit counters as
+`connect:v15:{org}:{vault}:{session}:{host}` with a 60-second TTL, and its rate-limit counters as
 `rate:{org}:{vault}:{rule}:{window}`, so distinct org/vault/session ids are the
 only thing separating one test's cached state from another's. Every id derives from a
 per-test nonce, and the fixture builder deliberately exposes no way to pin one. A fresh nonce

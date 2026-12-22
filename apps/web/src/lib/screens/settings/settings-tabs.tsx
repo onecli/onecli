@@ -3,10 +3,11 @@
 import { usePathname } from "next/navigation";
 import { Lock } from "lucide-react";
 import { settingsPageFeatures } from "@private/plans";
+import { useMe } from "@/hooks/use-me";
 import { SlidingNav } from "@/lib/components/sliding-tabs-list";
 import { useFeatureGate } from "@/lib/feature-gate";
 import { screenPath, type ScreenPage } from "@/lib/navigation";
-import { SETTINGS_PAGES } from "./settings-pages";
+import { SETTINGS_PAGES, settingsPagesFor } from "./settings-pages";
 
 export interface SettingsTabsProps {
   orgId: string;
@@ -40,12 +41,16 @@ const PlanLock = ({ words }: { words: string }) => (
  * The bar under "Settings": one link a page, in `SETTINGS_PAGES` order.
  * Each is its own address, so links, not tabs (no tab panel to point at):
  * the open one is read from the pathname and marked as the current page. A
- * tab carries a lock when the plan has none of its page's features; the link
- * still opens the page, where the plan card says what it needs.
+ * member gets only the pages a member can use (and so does a viewer
+ * `/v2/me` has not named yet). A tab carries a lock when the plan has none
+ * of its page's features; the link still opens the page, where the plan
+ * card says what it needs.
  */
 export const SettingsTabs = ({ orgId }: SettingsTabsProps) => {
   const pathname = usePathname();
   const { isLocked, words } = useFeatureGate();
+  const role = useMe().data?.organizations.find((o) => o.id === orgId)?.role;
+  const isAdmin = role === "owner" || role === "admin";
   const locked = (page: ScreenPage) => {
     const features = settingsPageFeatures[page] ?? [];
     return features.length > 0 && features.every(isLocked);
@@ -56,7 +61,7 @@ export const SettingsTabs = ({ orgId }: SettingsTabsProps) => {
     <SlidingNav
       label="Settings pages"
       current={settingsTabFrom(orgId, pathname)}
-      links={SETTINGS_PAGES.map((entry) => ({
+      links={settingsPagesFor(isAdmin).map((entry) => ({
         key: entry.page,
         label: entry.title,
         href: screenPath(orgId, entry.page),

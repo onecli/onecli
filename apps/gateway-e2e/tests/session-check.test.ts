@@ -3,6 +3,7 @@ import { describe, expect } from "vitest";
 import { DOOR_ENV, DOOR_SECRET, askCheck } from "../src/api.js";
 import { decideApproval, waitForApproval } from "../src/control.js";
 import type { WorldSpec } from "../src/fixtures.js";
+import { GATEWAY_APP_URL } from "../src/gateway.js";
 import type { GatewayHandle } from "../src/gateway.js";
 import { startHeldRequest, throughProxy } from "../src/proxy.js";
 import { scenario, type Cx } from "../src/scenario.js";
@@ -320,6 +321,8 @@ describe("the gateway's check for the api", () => {
           name: "no-admin",
         },
         service,
+        // The session's page, the link the real refusal carries.
+        url: `${GATEWAY_APP_URL}/v/${cx.ids.vault}?session=${cx.ids.session}`,
       },
     ];
     const answers = [

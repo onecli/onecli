@@ -11,10 +11,9 @@ export interface ScreensWaitingApprovalProps {
 }
 
 /**
- * One held call in the bell's list. The bell lists every vault's, and a
- * session's name is its own only within a vault, so the row says which
- * vault: read from a list already cached when one holds it, else by its
- * id.
+ * One held call in the bell's list. The bell lists every vault's, so the
+ * row says which vault: read from a list already cached when one holds
+ * it, else by its id.
  */
 export const ScreensWaitingApproval = ({
   approval,

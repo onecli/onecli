@@ -15,12 +15,9 @@ use std::path::{Path, PathBuf};
 const PINNED: &[(&str, usize)] = &[
     ("apps", 2),
     ("dbproxy", 1),
-    // Bitwarden 1, 1Password 6, Keeper 5: each hands the decrypted pairing to
-    // its internal API call (resolve, list, validate), plus one test read each
-    // for 1Password and Keeper.
-    ("external-source", 12),
-    ("inject", 6),
-    ("proxy", 14),
+    ("external-source", 6),
+    ("inject", 5),
+    ("proxy", 15),
     ("secret", 1),
     ("server", 1),
 ];

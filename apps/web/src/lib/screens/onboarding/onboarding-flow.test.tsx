@@ -65,6 +65,12 @@ const show = (vaultId = "v1", fromTerminal = false) => {
 const progress = () =>
   within(screen.getByRole("region", { name: "Connection progress" }));
 
+/** The line that asks for the approval, read whole: its command is in
+ *  code font, a child of its own. */
+const approveLine = (_: string, el: Element | null) =>
+  el?.tagName === "P" &&
+  el.textContent === "Approve the link onecli login shows.";
+
 /** Moves the faked clock to the check's next poll, with no real wait. */
 const nextPoll = () =>
   act(async () => {
@@ -96,17 +102,30 @@ afterEach(() => {
     mock.mockReset();
 });
 
-describe("agent-first onboarding", () => {
-  it("shows the secret-free prompt and one waiting line, with no way around the agent", async () => {
+describe("the first-run page", () => {
+  it("shows the two CLI lines, the agent's prompt under them, and one waiting line", async () => {
     show();
-    expect(screen.getByLabelText("Prompt")).toHaveTextContent(
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Set up the CLI" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("textbox", { name: "Install the CLI" }),
+    ).toHaveValue("curl -fsSL https://onecli.sh/cli/install | sh");
+    // A self-host's sign-in names the API the browser reaches.
+    expect(screen.getByRole("textbox", { name: "Sign in" })).toHaveValue(
+      "ONECLI_API_HOST=https://api.example.test onecli login",
+    );
+    const agentWay = within(
+      screen.getByRole("region", { name: "Or let your coding agent do it" }),
+    );
+    expect(agentWay.getByLabelText("Prompt")).toHaveTextContent(
       "https://onecli.sh/docs/quickstart.md",
     );
     await waitFor(() => expect(devices.listDevices).toHaveBeenCalled());
     // The sign-in alone: a service and a session are Get started's.
     expect(progress().queryByRole("list")).toBeNull();
     expect(
-      progress().getByText("Waiting for your agent to sign in"),
+      progress().getByText("Waiting for the CLI to sign in"),
     ).toBeVisible();
     expect(screen.queryByText("Agent session started")).toBeNull();
     expect(screen.queryByText("First call made")).toBeNull();
@@ -115,8 +134,7 @@ describe("agent-first onboarding", () => {
       "href",
       "/o/o1/v/v1",
     );
-    // Nothing in the step leaves the page, and the agent signs in itself:
-    // there is no by-hand connect.
+    // Nothing in the waiting line leaves the page or asks for a click.
     expect(progress().queryAllByRole("link")).toHaveLength(0);
     expect(progress().queryAllByRole("button")).toHaveLength(0);
     expect(screen.queryByText(/by hand/i)).toBeNull();
@@ -173,11 +191,9 @@ describe("agent-first onboarding", () => {
     await waitFor(() => expect(devices.listDevices).toHaveBeenCalled());
     await nextPoll();
     // The step asks for the approval once a check found none.
+    expect(await progress().findByText(approveLine)).toBeVisible();
     expect(
-      await progress().findByText("Approve the link your agent shows you."),
-    ).toBeVisible();
-    expect(
-      screen.getByText("Paste this into your agent, then approve its sign-in."),
+      screen.getByText("Run these in your terminal, then approve the sign-in."),
     ).toBeVisible();
     expect(replace).not.toHaveBeenCalled();
     devices.listDevices.mockResolvedValue({
@@ -211,7 +227,7 @@ describe("agent-first onboarding", () => {
     show();
     await waitFor(() => expect(devices.listDevices).toHaveBeenCalled());
     expect(
-      progress().getByText("Waiting for your agent to sign in"),
+      progress().getByText("Waiting for the CLI to sign in"),
     ).toBeVisible();
     expect(progress().queryByText(/approve/i)).toBeNull();
     answer({ data: [DEVICE], nextCursor: null });
@@ -236,11 +252,9 @@ describe("agent-first onboarding", () => {
   });
   it("goes by the check over the address: a sign-in that is not there is asked for", async () => {
     show("v1", true);
+    expect(await progress().findByText(approveLine)).toBeVisible();
     expect(
-      await progress().findByText("Approve the link your agent shows you."),
-    ).toBeVisible();
-    expect(
-      screen.getByRole("heading", { name: "Connect your manager agent" }),
+      screen.getByRole("heading", { name: "Set up the CLI" }),
     ).toBeVisible();
     expect(replace).not.toHaveBeenCalled();
   });
@@ -270,9 +284,7 @@ describe("agent-first onboarding", () => {
     });
     const resumed = count();
     expect(resumed).toBeGreaterThan(stopped);
-    expect(
-      progress().getByText("Approve the link your agent shows you."),
-    ).toBeVisible();
+    expect(progress().getByText(approveLine)).toBeVisible();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5_000);
     });

@@ -2,7 +2,6 @@ import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { activitySchema } from "@onecli/api/lib/openapi/activity";
-import { sessionRequestSchema } from "@onecli/api/lib/openapi/agent-session-requests";
 import {
   agentSessionSchema,
   agentSessionSummarySchema,
@@ -21,6 +20,11 @@ import {
 } from "@onecli/api/lib/openapi/machines";
 import { deviceSchema } from "@onecli/api/lib/openapi/devices";
 import { createdKeySchema, keySchema } from "@onecli/api/lib/openapi/keys";
+import {
+  llmKeyOrderSchema,
+  llmKeyOrderServiceSchema,
+} from "@onecli/api/lib/openapi/llm-key-order";
+import { llmKeyRestSchema } from "@onecli/api/lib/openapi/llm-key-rests";
 import { meSchema } from "@onecli/api/lib/openapi/me";
 import { createdOrgSchema, orgSchema } from "@onecli/api/lib/openapi/org";
 import {
@@ -30,14 +34,27 @@ import {
 import { orgLogoSchema } from "@onecli/api/lib/openapi/org-logo";
 import { orgRuleSchema } from "@onecli/api/lib/openapi/org-rules";
 import {
+  keySourceSchema,
   permissionsSchema,
   serviceDetailsSchema,
   serviceSchema,
 } from "@onecli/api/lib/openapi/services";
-import { sourceSchema } from "@onecli/api/lib/openapi/sources";
+import {
+  claimedSignupSchema,
+  signupClaimSchema,
+} from "@onecli/api/lib/openapi/signups";
+import {
+  sourceDetailsSchema,
+  sourceEntrySchema,
+  sourceSchema,
+} from "@onecli/api/lib/openapi/sources";
 import { usageSchema } from "@onecli/api/lib/openapi/usage";
 import { vaultLogoSchema } from "@onecli/api/lib/openapi/vault-logo";
-import { vaultMemberSchema, vaultSchema } from "@onecli/api/lib/openapi/vaults";
+import {
+  vaultMemberSchema,
+  vaultRequestedServicesSchema,
+  vaultSchema,
+} from "@onecli/api/lib/openapi/vaults";
 
 /**
  * No screen may draw a secret. This walks every `/v2` answer the web reads
@@ -66,29 +83,39 @@ const READ: Record<string, z.ZodType> = {
   deviceSchema,
   machineSchema,
   keySchema,
+  llmKeyOrderSchema,
+  llmKeyOrderServiceSchema,
+  llmKeyRestSchema,
   orgAppSchema,
   orgAppSummarySchema,
   orgRuleSchema,
+  keySourceSchema,
   permissionsSchema,
   serviceDetailsSchema,
   serviceSchema,
+  sourceDetailsSchema,
+  sourceEntrySchema,
   sourceSchema,
   usageSchema,
   vaultMemberSchema,
+  vaultRequestedServicesSchema,
   vaultSchema,
-  // Imported as a type the API's file names itself.
-  AgentSessionRequest: sessionRequestSchema,
+  // What the claim page reads of a sign-up, and what a claim answers:
+  // neither holds the link's token or the agent's key.
+  ClaimedSignup: claimedSignupSchema,
   CreatedOrganization: createdOrgSchema,
   Me: meSchema,
   Organization: orgSchema,
   OrganizationLogo: orgLogoSchema,
+  SignupClaim: signupClaimSchema,
   VaultLogo: vaultLogoSchema,
 };
 
 /** The answer, the field, and the one place it is drawn. */
 const SHOWN_ONCE: Record<string, { schema: z.ZodType; fields: string[] }> = {
-  // The New agent session dialog's last step (`started-session.tsx`). It
-  // holds the token in its own state and drops it on close.
+  // The New agent session dialog's token step
+  // (`sessions/new-session/session-token-step.tsx`). The dialog holds the
+  // token in its own state and drops it on close.
   startedAgentSessionSchema: {
     schema: startedAgentSessionSchema,
     fields: ["token"],
@@ -98,8 +125,9 @@ const SHOWN_ONCE: Record<string, { schema: z.ZodType; fields: string[] }> = {
   // pattern can hold (a `keyName` is no secret), so it is named here.
   createdKeySchema: { schema: createdKeySchema, fields: ["key"] },
   // The last step of New machine and of New auth key
-  // (`screens/machines/created-auth-key.tsx`): the auth key is in its
-  // dialog's own state and gone on Done.
+  // (`screens/machines/created-auth-key.tsx`), and a sandbox's step of New
+  // agent session (`sessions/new-session/sandbox-auth-key.tsx`): the auth
+  // key is in its dialog's own state and gone on Done.
   createdAuthKeySchema: { schema: createdAuthKeySchema, fields: ["key"] },
 };
 

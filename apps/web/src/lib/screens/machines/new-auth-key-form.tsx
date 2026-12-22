@@ -5,13 +5,11 @@ import { DialogFooter } from "@onecli/ui/components/dialog";
 import { NameField } from "@/lib/components/name-field";
 import { RequestIdLine } from "@/lib/components/request-id-line";
 import type { KeyProblem } from "@/lib/screens/keys/key-words";
-import { AuthKeyExpiryField } from "./auth-key-expiry-field";
-import { AUTH_KEY_NAME_MAX, type AuthKeyExpiryChoice } from "./machine-words";
+import { AUTH_KEY_NAME_MAX, IDLE_END_WORDS } from "./machine-words";
 
-/** What the person has typed and picked in "New auth key". */
+/** What the person has typed in "New auth key". */
 export interface NewAuthKeyDraft {
   name: string;
-  expiry: AuthKeyExpiryChoice;
 }
 
 export interface NewAuthKeyFormProps {
@@ -54,11 +52,7 @@ export const NewAuthKeyForm = ({
         problem={nameProblem}
       />
 
-      <AuthKeyExpiryField
-        label="Expires"
-        value={draft.expiry}
-        onChange={(expiry) => onChange({ ...draft, expiry })}
-      />
+      <p className="text-muted-foreground text-sm">{IDLE_END_WORDS}.</p>
 
       {formProblem ? (
         <p role="alert" className="text-destructive text-sm">

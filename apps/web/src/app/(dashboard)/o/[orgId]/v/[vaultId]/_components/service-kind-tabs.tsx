@@ -12,6 +12,8 @@ export interface ServiceKindTabsProps {
   orgId: string;
   vaultId: string;
   kind: ServiceKindFilter;
+  /** `?source=`: kept as the kind changes. */
+  source?: string | null;
 }
 
 /**
@@ -24,6 +26,7 @@ export const ServiceKindTabs = ({
   orgId,
   vaultId,
   kind,
+  source = null,
 }: ServiceKindTabsProps) => (
   <SlidingNav
     label="Kinds of service"
@@ -33,7 +36,7 @@ export const ServiceKindTabs = ({
     links={SERVICE_KIND_TABS.map((tab) => ({
       key: tab.key,
       label: tab.label,
-      href: vaultPath(orgId, vaultId, "services", { kind: tab.kind }),
+      href: vaultPath(orgId, vaultId, "services", { kind: tab.kind, source }),
     }))}
   />
 );

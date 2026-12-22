@@ -17,8 +17,8 @@ import type { VaultCaller } from "./vault-service";
  * as `service-service.ts` keeps them.
  *
  * Zero credentials: the one select below reads `injectionConfig` and the
- * `authMode` word of `metadata`. Never `encryptedValue`, `opRef` or
- * `credentials`. From the config only a header or parameter name and a
+ * `authMode` word of `metadata`. Never `encryptedValue`, the source columns
+ * or `credentials`. From the config only a header or parameter name and a
  * scheme word reach the answer, the value as dots, so neither a value nor
  * a key a person typed into a format can.
  */

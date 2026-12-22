@@ -393,6 +393,7 @@ mod tests {
             session_id: Some("session".into()),
             session_name: None,
             session_token: "not-a-onecli-token".into(),
+            unclaimed_until_ms: None,
         };
         let store = cache::in_memory();
         let meter = usage_meter();

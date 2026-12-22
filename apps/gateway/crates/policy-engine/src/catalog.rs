@@ -21,6 +21,7 @@ use common::util::host_matches;
 use policy::{matches_request, ConditionBody, PolicyAction, PolicyRule};
 
 use super::graphql::classify_graphql_body;
+use super::lfs::{classify_lfs_batch_body, is_lfs_batch_path};
 
 /// One tool's endpoint fan-out, mirroring `CatalogTool` in `catalog-json.ts`.
 /// `methods` empty = any method (the `[tool.method ?? null]` fallback in
@@ -40,6 +41,21 @@ struct CatalogTool {
     /// agrees - `"query"` requires a provably pure query document; every
     /// doubtful body classifies as `"mutation"`.
     graphql_ops: Option<String>,
+    /// Git LFS batch discrimination (`AppTool.lfsOps`): present only on the
+    /// git tools. On a Git LFS batch request the tool matches only when the
+    /// FAIL-CLOSED body classifier (`lfs.rs`) agrees - `"download"` requires
+    /// a body that provably asks to download; every doubtful body
+    /// classifies as `"upload"`. On the tool's other paths it does nothing.
+    lfs_ops: Option<String>,
+}
+
+impl CatalogTool {
+    /// Whether this request's body decides if the tool matches it: a
+    /// GraphQL-discriminated tool always, an LFS-discriminated one on a Git
+    /// LFS batch request.
+    fn reads_body(&self, request_path: &str) -> bool {
+        self.graphql_ops.is_some() || (self.lfs_ops.is_some() && is_lfs_batch_path(request_path))
+    }
 }
 
 type Catalog = HashMap<String, HashMap<String, CatalogTool>>;
@@ -134,13 +150,15 @@ pub(super) fn app_target_could_match_host(
         })
 }
 
-/// Does an app target name a `graphqlOps`-discriminated tool that could match
-/// this request's host? Drives the body-buffer decision: without the buffered
-/// body the classifier fail-closes every request to "mutation", which would
-/// break allowed queries — but only requests the tool's host surface can
-/// reach need the body at all (#999). A whole-app target (empty tools)
-/// matches host-only and never consults the classifier, so it needs no body.
-pub(super) fn any_graphql_discriminated_for_host(
+/// Does an app target name a body-discriminated tool (`graphqlOps`, or
+/// `lfsOps` on a Git LFS batch request) that could match this request's
+/// host? Drives the body-buffer decision: without the buffered body the
+/// classifiers fail-close every request (to "mutation", to "upload"), which
+/// would break allowed queries and downloads — but only requests the tool's
+/// host surface can reach need the body at all (#999). A whole-app target
+/// (empty tools) matches host-only and never consults a classifier, so it
+/// needs no body.
+pub(super) fn any_body_discriminated_for_host(
     provider: &str,
     tools: &[String],
     request_host: &str,
@@ -149,12 +167,12 @@ pub(super) fn any_graphql_discriminated_for_host(
     let Some(provider_tools) = catalog().get(provider) else {
         return false;
     };
-    let any_graphql = tools.iter().any(|tool_id| {
+    let any_discriminated = tools.iter().any(|tool_id| {
         provider_tools
             .get(tool_id)
-            .is_some_and(|tool| tool.graphql_ops.is_some())
+            .is_some_and(|tool| tool.reads_body(request_path))
     });
-    any_graphql && app_target_could_match_host(provider, tools, request_host, request_path)
+    any_discriminated && app_target_could_match_host(provider, tools, request_host, request_path)
 }
 
 /// Does the request hit the app target? Mirrors `appTargetMatches` (byte-lockstep
@@ -218,8 +236,9 @@ pub(super) fn app_target_matches(
 /// tools sharing a GraphQL endpoint. An "Always allow" click flips one tool
 /// for every future request it covers, so the tool must be the request's
 /// alone: when two tools describe it, or the operation lives in a body the
-/// card does not show (every Linear mutation is `POST /graphql`), flipping
-/// the listed one could allow more than the reviewer saw.
+/// card does not show (every Linear mutation is `POST /graphql`, every Git
+/// LFS transfer `POST …/objects/batch`), flipping the listed one could allow
+/// more than the reviewer saw.
 pub(super) fn is_sole_tool(
     provider: &str,
     tool_id: &str,
@@ -232,7 +251,7 @@ pub(super) fn is_sole_tool(
     };
     if provider_tools
         .get(tool_id)
-        .is_none_or(|tool| tool.graphql_ops.is_some())
+        .is_none_or(|tool| tool.reads_body(request_path))
     {
         return false;
     }
@@ -309,6 +328,23 @@ pub(super) fn matched_tool<'t>(
                 super::graphql::GraphqlOpKind::Mutation
             } else {
                 classify_graphql_body(body.bytes())
+            };
+            if classified.as_catalog_str() != ops {
+                return false;
+            }
+        }
+        // LFS-discriminated tool on a Git LFS batch request: the same rule,
+        // failing closed to "upload" (a query string or a truncated body
+        // included).
+        if let Some(ops) = tool
+            .lfs_ops
+            .as_deref()
+            .filter(|_| is_lfs_batch_path(request_path))
+        {
+            let classified = if request_path.contains('?') || body.is_truncated() {
+                super::lfs::LfsOpKind::Upload
+            } else {
+                classify_lfs_batch_body(body.bytes())
             };
             if classified.as_catalog_str() != ops {
                 return false;
@@ -556,6 +592,7 @@ mod tests {
             paths: vec!["/*".to_string()],
             methods: vec![],
             graphql_ops: None,
+            lfs_ops: None,
         };
         let map = |pairs: &[(&str, CatalogTool)]| -> HashMap<String, CatalogTool> {
             pairs
@@ -568,6 +605,7 @@ mod tests {
                             paths: v.paths.clone(),
                             methods: v.methods.clone(),
                             graphql_ops: v.graphql_ops.clone(),
+                            lfs_ops: v.lfs_ops.clone(),
                         },
                     )
                 })
@@ -2087,11 +2125,15 @@ mod tests {
                         let method = tool.methods.first().map(String::as_str).unwrap_or("POST");
                         // Skip graphql-discriminated tools' body coupling by
                         // matching with the kind their ops demand.
-                        let body: Vec<u8> = match tool.graphql_ops.as_deref() {
-                            Some("query") => br#"{"query": "query { x }"}"#.to_vec(),
-                            Some(_) => br#"{"query": "mutation { x }"}"#.to_vec(),
-                            None => Vec::new(),
-                        };
+                        let body: Vec<u8> =
+                            match (tool.graphql_ops.as_deref(), tool.lfs_ops.as_deref()) {
+                                (Some("query"), _) => br#"{"query": "query { x }"}"#.to_vec(),
+                                (Some(_), _) => br#"{"query": "mutation { x }"}"#.to_vec(),
+                                (None, Some(op)) => {
+                                    format!(r#"{{"operation":"{op}"}}"#).into_bytes()
+                                }
+                                (None, None) => Vec::new(),
+                            };
                         let matched = app_target_matches(
                             provider,
                             &tool_vec,

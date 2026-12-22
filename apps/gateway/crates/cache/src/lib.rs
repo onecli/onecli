@@ -36,6 +36,19 @@ pub fn loggable_key(key: &str) -> String {
     format!("{namespace}:#{short}")
 }
 
+/// The store could not do what was asked: a shared store that is down or
+/// refused the command. The store logs why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreUnavailable;
+
+impl std::fmt::Display for StoreUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the cache store could not be reached")
+    }
+}
+
+impl std::error::Error for StoreUnavailable {}
+
 /// Generic key-value cache with TTL.
 ///
 /// Implementations must be `Send + Sync` for use in async contexts.
@@ -48,15 +61,33 @@ pub trait CacheStore: Send + Sync {
     /// Get a value by key. Returns `None` on miss or expiry.
     async fn get_raw(&self, key: &str) -> Option<String>;
 
+    /// [`get_raw`](Self::get_raw), telling a miss (`Ok(None)`) from a store
+    /// that could not be read. A store that cannot fail keeps this default.
+    async fn try_get_raw(&self, key: &str) -> Result<Option<String>, StoreUnavailable> {
+        Ok(self.get_raw(key).await)
+    }
+
     /// Set a raw string value with a TTL in seconds.
     async fn set_raw(&self, key: &str, value: &str, ttl_secs: u64);
 
     /// Delete a key.
-    #[allow(dead_code)]
     async fn del(&self, key: &str);
+
+    /// [`del`](Self::del), saying when the store did not take it. A store
+    /// that cannot fail keeps this default.
+    async fn try_del(&self, key: &str) -> Result<(), StoreUnavailable> {
+        self.del(key).await;
+        Ok(())
+    }
 
     /// Delete all keys matching a prefix.
     async fn del_by_prefix(&self, prefix: &str);
+
+    /// Delete every key that starts with `head` and holds `part` anywhere
+    /// after it: a family of keys with a segment that varies between the
+    /// two, such as the connect cache's version before the ids it is fenced
+    /// by. One pass over the store, whatever the segment holds.
+    async fn del_by_parts(&self, head: &str, part: &str);
 
     /// Atomically increment a counter at `key`.
     /// Sets TTL only on first increment (new key / expired key).
@@ -68,26 +99,42 @@ pub trait CacheStore: Send + Sync {
     async fn incrby(&self, key: &str, amount: u64, ttl_secs: u64) -> Option<u64>;
 }
 
+/// A cached value as `T`. One that does not decode is a miss.
+fn decode<T: DeserializeOwned>(key: &str, raw: &str) -> Option<T> {
+    match serde_json::from_str(raw) {
+        Ok(val) => Some(val),
+        Err(e) => {
+            // Never the error's text: serde quotes the input it choked
+            // on, and the input is the cached value.
+            warn!(
+                key = %loggable_key(key),
+                error = ?e.classify(),
+                line = e.line(),
+                column = e.column(),
+                "cache deserialization failed, treating as miss"
+            );
+            None
+        }
+    }
+}
+
 /// Extension methods for typed get/set on any `CacheStore`.
 impl dyn CacheStore + '_ {
     /// Get a typed value by key.
     pub async fn get<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
-        let raw = self.get_raw(key).await?;
-        match serde_json::from_str(&raw) {
-            Ok(val) => Some(val),
-            Err(e) => {
-                // Never the error's text: serde quotes the input it choked
-                // on, and the input is the cached value.
-                warn!(
-                    key = %loggable_key(key),
-                    error = ?e.classify(),
-                    line = e.line(),
-                    column = e.column(),
-                    "cache deserialization failed, treating as miss"
-                );
-                None
-            }
-        }
+        decode(key, &self.get_raw(key).await?)
+    }
+
+    /// [`get`](Self::get), telling a miss (`Ok(None)`) from a store that
+    /// could not be read.
+    pub async fn try_get<T: DeserializeOwned>(
+        &self,
+        key: &str,
+    ) -> Result<Option<T>, StoreUnavailable> {
+        Ok(self
+            .try_get_raw(key)
+            .await?
+            .and_then(|raw| decode(key, &raw)))
     }
 
     /// Set a typed value with TTL.
@@ -195,6 +242,13 @@ impl CacheStore for InMemoryCacheStore {
         self.map.retain(|key, _| !key.starts_with(prefix));
     }
 
+    async fn del_by_parts(&self, head: &str, part: &str) {
+        self.map.retain(|key, _| {
+            key.strip_prefix(head)
+                .is_none_or(|rest| !rest.contains(part))
+        });
+    }
+
     async fn incr(&self, key: &str, ttl_secs: u64) -> Option<u64> {
         self.incrby(key, 1, ttl_secs).await
     }
@@ -295,6 +349,31 @@ mod tests {
         store.del("key1").await;
         let result: Option<String> = store.get("key1").await;
         assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn del_by_parts_removes_the_keys_holding_the_part_after_the_head() {
+        let store = new_store();
+        let keys = [
+            "connect:v2:acc1:ws1:s:host",
+            "connect:v1:acc1:ws1:s:host",
+            "connect:v2:acc1:ws2:s:host",
+            "connect:v2:acc2:ws1:s:host",
+            "rate:acc1:ws1:",
+        ];
+        for key in keys {
+            store.set(key, &"v", 60).await;
+        }
+
+        store.del_by_parts("connect:", ":acc1:ws1:").await;
+
+        let mut left = Vec::new();
+        for key in keys {
+            if store.get::<String>(key).await.is_some() {
+                left.push(key);
+            }
+        }
+        assert_eq!(left, &keys[2..]);
     }
 
     #[tokio::test]

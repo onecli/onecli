@@ -238,8 +238,14 @@ describe.skipIf(!PROOF_URL)(
       expect(second.status).toBe(201);
       const firstToken = field(first.json, "token");
       const secondToken = field(second.json, "token");
-      // Failures print too: a taken name, and a token that no longer works.
-      expect((await start("first")).status).toBe(409);
+      // Failures print too: a service the vault has not, and a token that no
+      // longer works.
+      const refused = await send("POST", "/v2/agent-sessions", key, {
+        vaultId: VAULT,
+        services: ["no-such-service"],
+        name: "third",
+      });
+      expect(refused.status).toBe(404);
       // The session's own calls carry its token as the bearer.
       const own = await send("GET", "/v2/agent-sessions/me", firstToken);
       expect(own.status).toBe(200);
@@ -260,7 +266,7 @@ describe.skipIf(!PROOF_URL)(
       );
       expect(seen("POST", servicesPath, 201)).toBe(1);
       expect(seen("POST", "/v2/agent-sessions", 201)).toBe(2);
-      expect(seen("POST", "/v2/agent-sessions", 409)).toBe(1);
+      expect(seen("POST", "/v2/agent-sessions", 404)).toBe(1);
       expect(seen("GET", "/v2/agent-sessions/me", 200)).toBe(1);
       expect(seen("DELETE", "/v2/agent-sessions/me", 204)).toBe(1);
 

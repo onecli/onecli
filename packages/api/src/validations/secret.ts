@@ -1,5 +1,6 @@
 import { parse } from "tldts";
 import { z } from "zod";
+import { isValidSourceRef, type SourceInput } from "./source-ref";
 
 // Best-effort write-time check that a path-injection regex is syntactically
 // valid. The gateway's Rust `regex` crate is the authoritative validator (its
@@ -248,22 +249,17 @@ export const hostPatternSchema = z
       "A wildcard can't cover a public suffix like *.com; use a specific domain, e.g. *.example.com",
   });
 
-export const valueSources = [
-  "inline",
-  "onepassword",
-  "keepersecurity",
-] as const;
+// `/v1` takes 1Password alone. Other secret managers are `/v2` only.
+const valueSources = ["inline", "onepassword"] as const;
 
-// 1Password secret reference, op://vault/item/field (>= 3 path segments).
+// 1Password secret reference, op://vault/item/field or
+// op://vault/item/section/field, by the rules the gateway reads it with.
 const opRefSchema = z
   .string()
   .min(1)
-  .refine(
-    (v) =>
-      v.startsWith("op://") &&
-      v.slice(5).split("/").filter(Boolean).length >= 3,
-    { message: "Must be a 1Password reference (op://vault/item/field)" },
-  );
+  .refine((v) => isValidSourceRef("onepassword", v), {
+    message: "Must be a 1Password reference (op://vault/item/field)",
+  });
 
 // Keeper Secrets Manager notation, keeper://<record-uid>/<selector>/<name>
 // (e.g. keeper://qnXEdB.../field/password): record UID + at least a selector and name.
@@ -292,7 +288,11 @@ const keepersecurityDisplaySchema = z
 
 // Human-readable labels of the picked vault/item/field, for display only.
 const opDisplaySchema = z
-  .object({ vault: z.string(), item: z.string(), field: z.string() })
+  .object({
+    vault: z.string().max(200),
+    item: z.string().max(200),
+    field: z.string().max(200),
+  })
   .optional();
 
 export const createSecretSchema = z
@@ -383,6 +383,43 @@ export const updateSecretSchema = z
   });
 
 export type UpdateSecretInput = z.infer<typeof updateSecretSchema>;
+
+/** The `/v1` fields that say a value comes from 1Password. */
+type V1SourceFields = "valueSource" | "opRef" | "opDisplay";
+
+/** A key as the services write it: a value, or a source. */
+export type SecretCreate = Omit<CreateSecretInput, V1SourceFields> & {
+  source?: SourceInput;
+};
+
+/** A change to a key as the services write it. */
+export type SecretUpdate = Omit<UpdateSecretInput, V1SourceFields> & {
+  source?: SourceInput;
+};
+
+/**
+ * A `/v1` body as the services take it: its 1Password fields read as a
+ * source, the names it was picked by as the source's label.
+ */
+export const fromV1Secret = <T extends CreateSecretInput | UpdateSecretInput>(
+  input: T,
+): Omit<T, V1SourceFields> & { source?: SourceInput } => {
+  const { valueSource, opRef, opDisplay, ...rest } = input;
+  if (valueSource !== "onepassword" || !opRef) return rest;
+  const label = opDisplay
+    ? [opDisplay.vault, opDisplay.item, opDisplay.field]
+        .map((part) => part.trim())
+        .filter((part) => part.length > 0)
+    : [];
+  return {
+    ...rest,
+    source: {
+      provider: "onepassword",
+      ref: opRef,
+      ...(label.length > 0 && { label }),
+    },
+  };
+};
 
 export const ANTHROPIC_KEY_MIN_LENGTH = 40;
 

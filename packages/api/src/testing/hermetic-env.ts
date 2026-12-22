@@ -211,17 +211,13 @@ export const AMBIENT_HAZARD_VARS: readonly string[] = [
  * notices to (`DISCORD_`), which an ambient value would aim at a live channel,
  * and the payment provider and cloud marketplace listing (`STRIPE_`,
  * `AWS_MARKETPLACE_`, private code only), whose keys and ids would aim tests
- * at live accounts, and the demo sandbox's provider key and limits (`BOAT_`,
- * `DEMO_SANDBOX_`, private code only): an ambient key would make real
- * sandboxes on the live Boat account.
+ * at live accounts.
  */
 export const AMBIENT_HAZARD_PREFIXES: readonly string[] = [
   "KMS_",
   "DISCORD_",
   "STRIPE_",
   "AWS_MARKETPLACE_",
-  "BOAT_",
-  "DEMO_SANDBOX_",
 ];
 
 /** The prefixes above that only private code reads: a build without the
@@ -231,8 +227,6 @@ export const PRIVATE_ONLY_PREFIXES: readonly string[] = [
   "DISCORD_",
   "STRIPE_",
   "AWS_MARKETPLACE_",
-  "BOAT_",
-  "DEMO_SANDBOX_",
 ];
 
 /** Whether a name is a hazard: listed, or under a listed prefix. */

@@ -1,39 +1,52 @@
-/**
- * The one door to what a source's provider means for a session.
- *
- * The password managers the gateway pairs, by the name it writes in
- * `external_sources.provider`, and how each reaches an agent session.
- *
- * `sessionsCanList` true: the gateway asks this source for a credential
- * only for a session that lists it. false: the source is read through keys
- * that point at it, by every session that has the key, and listing it on a
- * session does nothing, so no write may give it to one.
- *
- * `source-providers.test.ts` reads the gateway's own provider
- * names and fails when one is missing here.
- */
-export const SOURCE_PROVIDERS = {
-  bitwarden: { name: "Bitwarden", sessionsCanList: true },
-  onepassword: { name: "1Password", sessionsCanList: false },
-  keepersecurity: { name: "Keeper Security", sessionsCanList: false },
-} as const satisfies Record<string, { name: string; sessionsCanList: boolean }>;
+import {
+  SOURCE_PROVIDER_IDS,
+  isSourceProvider,
+  type SourceProvider,
+} from "../validations/source-ref";
 
-const knownProvider = (
+/**
+ * The secret managers a vault can connect as a source, as the API speaks
+ * of them. A new provider is one row here, its reference rules in
+ * `validations/source-ref.ts`, its connect body in `lib/openapi/sources.ts`,
+ * and its module in the gateway (`source-providers.test.ts` holds the rows
+ * to the gateway's own list).
+ *
+ * `browse`: its entries can be listed level by level (1Password: vaults,
+ * items, fields). `search`: an item is found by a word, here a website
+ * (Bitwarden). Either way the answer carries names, never a value.
+ */
+export interface SourceProviderSpec {
+  capabilities: { browse: boolean; search: boolean };
+}
+
+export const SOURCE_PROVIDERS: Record<SourceProvider, SourceProviderSpec> = {
+  onepassword: {
+    capabilities: { browse: true, search: false },
+  },
+  bitwarden: {
+    capabilities: { browse: false, search: true },
+  },
+};
+
+export { SOURCE_PROVIDER_IDS, isSourceProvider, type SourceProvider };
+
+/**
+ * What a provider the build does not know can do: nothing. A row the
+ * gateway wrote for a provider this build lost is listed, and offers no
+ * picker.
+ */
+const NO_CAPABILITIES = { browse: false, search: false } as const;
+
+export const sourceCapabilities = (
   provider: string,
-): provider is keyof typeof SOURCE_PROVIDERS =>
-  Object.hasOwn(SOURCE_PROVIDERS, provider);
+): SourceProviderSpec["capabilities"] =>
+  isSourceProvider(provider)
+    ? SOURCE_PROVIDERS[provider].capabilities
+    : NO_CAPABILITIES;
 
 /**
- * Whether an agent session can list a source of this provider. A provider
- * this build does not know cannot be listed: nothing says the gateway
- * would read it for a session.
+ * The issue of a session write that still names a secret manager. Agent
+ * sessions no longer take sources: a key that points at an item in one is
+ * given to a session like any other key.
  */
-export const sessionsCanListSource = (provider: string): boolean =>
-  knownProvider(provider) && SOURCE_PROVIDERS[provider].sessionsCanList;
-
-/** The provider as a person reads it. One the build does not know: as stored. */
-export const sourceProviderName = (provider: string): string =>
-  knownProvider(provider) ? SOURCE_PROVIDERS[provider].name : provider;
-
-/** The issue of a write that gives a session a source it cannot list. */
 export const SOURCE_NOT_LISTABLE = "source_not_listable";

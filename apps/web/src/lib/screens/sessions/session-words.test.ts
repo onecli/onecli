@@ -11,7 +11,6 @@ import {
   sessionEndedAt,
   sessionKind,
   sessionLine,
-  startedByLabel,
   starterLabel,
   starterMachineId,
   pausedSentence,
@@ -51,35 +50,28 @@ describe("what a session's agent says of itself", () => {
       "my-bot",
     );
     expect(sessionLine({ kind: null, provider: "boat", runtime: null })).toBe(
-      "Runs on Boat",
+      "Runs on boat",
     );
+    expect(
+      sessionLine({ kind: null, provider: "aws-ec2", runtime: null }),
+    ).toBe("Runs on AWS EC2");
     expect(sessionLine({ kind: null, provider: null, runtime: null })).toBe("");
   });
 });
 
 describe("who started a session", () => {
-  it("says the person and how", () => {
-    expect(startedByLabel(by({}))).toBe("Ada Lovelace, in the dashboard");
-    expect(startedByLabel(by({ via: "key", keyName: "ci-deploy" }))).toBe(
-      "Ada Lovelace, with the key ci-deploy",
+  it("names the person alone: how they started it is not said", () => {
+    expect(starterLabel(by({}))).toBe("Ada Lovelace");
+    expect(starterLabel(by({ via: "key", keyName: "ci-deploy" }))).toBe(
+      "Ada Lovelace",
     );
-    expect(startedByLabel(by({ via: "key" }))).toBe(
-      "Ada Lovelace, with an API key",
-    );
-    expect(startedByLabel(by({ via: "request" }))).toBe(
-      "Ada Lovelace approved its request",
-    );
+    expect(starterLabel(by({ via: "request" }))).toBe("Ada Lovelace");
   });
 
   it("says a removed account when the person is gone", () => {
-    expect(startedByLabel(by({ person: null }))).toBe(
-      "A removed account, in the dashboard",
-    );
-    expect(startedByLabel(by({ via: "key", person: null }))).toBe(
-      "A removed account, with an API key",
-    );
-    expect(startedByLabel(by({ via: "request", person: null }))).toBe(
-      "A removed account approved its request",
+    expect(starterLabel(by({ person: null }))).toBe("A removed account");
+    expect(starterLabel(by({ via: "request", person: null }))).toBe(
+      "A removed account",
     );
   });
 });
@@ -100,6 +92,26 @@ describe("when a session was used and when it ends", () => {
     );
   });
 
+  // Days are the viewer's calendar days, so these are built in local time.
+  it("counts days on the calendar: tomorrow is the next day, whatever the hour", () => {
+    const at = (day: number, hour: number) =>
+      new Date(2026, 11, day, hour).toISOString();
+    const live = { status: "live", endedAt: null } as const;
+    const lateEvening = new Date(2026, 11, 7, 22).getTime();
+    const smallHours = new Date(2026, 11, 7, 1).getTime();
+    // 25 hours ahead, across one midnight: tomorrow.
+    expect(endsLabel({ ...live, expiresAt: at(8, 23) }, lateEvening)).toBe(
+      "tomorrow",
+    );
+    // 47 hours ahead lands on the day after: never "tomorrow".
+    expect(endsLabel({ ...live, expiresAt: at(9, 0) }, smallHours)).toBe(
+      "in 2 days",
+    );
+    // The same going back.
+    expect(agoOf(at(6, 21), lateEvening)).toBe("yesterday");
+    expect(agoOf(at(5, 23), smallHours)).toBe("2 days ago");
+  });
+
   it("a live session ends in words, or until ended", () => {
     const live = { status: "live", endedAt: null } as const;
     expect(
@@ -110,7 +122,7 @@ describe("when a session was used and when it ends", () => {
     ).toBe("in 5 hours");
     expect(
       endsLabel({ ...live, expiresAt: "2026-12-14T12:00:00.000Z" }, NOW),
-    ).toMatch(/14.*2026|2026.*14/);
+    ).toBe("in 7 days");
     expect(endsLabel({ ...live, expiresAt: null }, NOW)).toBe("Until ended");
     // The list is a little behind the server: never a time in the past.
     expect(
@@ -142,23 +154,21 @@ describe("when a session was used and when it ends", () => {
     );
   });
 
-  it("a session that is over shows the day it stopped", () => {
+  it("a session that is over shows how long ago it stopped", () => {
     const ended = {
       status: "ended",
       endedAt: "2026-12-03T09:12:00.000Z",
       expiresAt: "2026-12-10T09:12:00.000Z",
     } as const;
     expect(sessionEndedAt(ended)).toBe("2026-12-03T09:12:00.000Z");
-    expect(endsLabel(ended, NOW)).toMatch(/^Ended .*3.*2026|^Ended .*2026.*3/);
+    expect(endsLabel(ended, NOW)).toBe("4 days ago");
     const expired = {
       status: "expired",
       endedAt: null,
       expiresAt: "2026-12-05T09:12:00.000Z",
     } as const;
     expect(sessionEndedAt(expired)).toBe("2026-12-05T09:12:00.000Z");
-    expect(endsLabel(expired, NOW)).toMatch(
-      /^Expired .*5.*2026|^Expired .*2026.*5/,
-    );
+    expect(endsLabel(expired, NOW)).toBe("2 days ago");
     expect(
       sessionEndedAt({ status: "live", endedAt: null, expiresAt: null }),
     ).toBeNull();
@@ -260,43 +270,20 @@ describe("a session an identity started", () => {
   const device = { kind: "device" as const, name: "ada-mbp" };
 
   it("names a vault's machine by its name alone", () => {
-    expect(startedByLabel(byIdentity())).toBe("ci-runner");
+    expect(starterLabel(byIdentity())).toBe("ci-runner");
   });
 
   it("names a device with its person", () => {
-    expect(startedByLabel(byIdentity(device, "Ada Lovelace"))).toBe(
-      "ada-mbp, Ada Lovelace's device",
-    );
-    // The person's account is gone: the device's name alone.
-    expect(startedByLabel(byIdentity(device))).toBe("ada-mbp");
-  });
-
-  it("keeps the name of a deleted machine, and says it is deleted", () => {
-    expect(startedByLabel(byIdentity({ deleted: true }))).toBe(
-      "ci-runner, deleted",
-    );
-  });
-
-  it("says a machine or device when the answer names none", () => {
-    expect(startedByLabel(by({ via: "identity", person: null }))).toBe(
-      "A machine or device",
-    );
-  });
-
-  it("names the starter as the Started by fact does: the identity, else the person alone", () => {
-    expect(starterLabel(byIdentity())).toBe("ci-runner");
-    expect(starterLabel(byIdentity({ deleted: true }))).toBe(
-      "ci-runner, deleted",
-    );
     expect(starterLabel(byIdentity(device, "Ada Lovelace"))).toBe(
       "ada-mbp, Ada Lovelace's device",
     );
-    expect(starterLabel(by({}))).toBe("Ada Lovelace");
-    expect(starterLabel(by({ via: "key", keyName: "ci-deploy" }))).toBe(
-      "Ada Lovelace",
-    );
-    expect(starterLabel(by({ via: "request", person: null }))).toBe(
-      "A removed account",
+    // The person's account is gone: the device's name alone.
+    expect(starterLabel(byIdentity(device))).toBe("ada-mbp");
+  });
+
+  it("keeps the name of a deleted machine, and says it is deleted", () => {
+    expect(starterLabel(byIdentity({ deleted: true }))).toBe(
+      "ci-runner, deleted",
     );
   });
 

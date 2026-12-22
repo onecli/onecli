@@ -499,7 +499,7 @@ pub fn last_segment(path: &str) -> Option<&str> {
     path.rsplit('/').find(|s| !s.is_empty())
 }
 
-/// A byte count as a card shows it: "512 B", "12 KB", "3.4 MB".
+/// A byte count as a card shows it: "512 B", "12 KB", "3.4 MB", "2.1 GB".
 fn human_size(bytes: usize) -> String {
     const KB: f64 = 1024.0;
     let b = bytes as f64;
@@ -507,8 +507,10 @@ fn human_size(bytes: usize) -> String {
         format!("{bytes} B")
     } else if b < KB * KB {
         format!("{:.0} KB", b / KB)
-    } else {
+    } else if b < KB * KB * KB {
         format!("{:.1} MB", b / KB / KB)
+    } else {
+        format!("{:.1} GB", b / KB / KB / KB)
     }
 }
 

@@ -399,7 +399,7 @@ describe("useCreateAuthKey", () => {
     const stale = await staleAfter(client, k, async () => {
       answer = await result.current.mutateAsync({
         machineId: "mch1",
-        authKey: { name: "First key", expiresInDays: 90 },
+        authKey: { name: "First key" },
         reveal,
       });
     });
@@ -407,7 +407,7 @@ describe("useCreateAuthKey", () => {
     expect(answer).toEqual(anAuthKey());
     expect(stale).toEqual(MACHINE_READS);
     expect(api.createAuthKey.mock.calls).toEqual([
-      ["mch1", { name: "First key", expiresInDays: 90 }],
+      ["mch1", { name: "First key" }],
     ]);
   });
 
@@ -419,7 +419,7 @@ describe("useCreateAuthKey", () => {
     await expect(
       result.current.mutateAsync({
         machineId: "mch1",
-        authKey: { name: "First key", expiresInDays: 90 },
+        authKey: { name: "First key" },
         reveal,
       }),
     ).rejects.toBeInstanceOf(V2ApiError);
@@ -437,7 +437,7 @@ describe("useCreateAuthKey", () => {
     await act(async () => {
       await result.current.mutateAsync({
         machineId: "mch1",
-        authKey: { name: "n", expiresInDays: 30 },
+        authKey: { name: "n" },
         reveal: () => undefined,
       });
     });
