@@ -1,13 +1,14 @@
 import { Hono } from "hono";
 import { db } from "@onecli/db";
+import type { Prisma } from "@onecli/db";
 import type { ApiEnv } from "../types";
 import { authMiddleware, requireWorkspaceId } from "../middleware/auth";
 import { parseOpenaiMetadata } from "../validations/secret";
 import { buildCodexOAuthStub, CODEX_APIKEY_STUB } from "../lib/codex-stubs";
 import { injectableSecretWhere } from "../services/injectable-secrets";
 
-/** How many OpenAI keys are read: far more than a vault has. */
-const KEYS_READ = 100;
+/** How many sign-ins are read: far more than a vault has. */
+const SIGN_INS_READ = 100;
 
 /** What they all say, or undefined when two differ or one says nothing. */
 const agreed = (said: (string | null | undefined)[]): string | undefined => {
@@ -24,30 +25,32 @@ const resolveCodexStub = async (
   workspaceId: string,
   organizationId: string,
 ) => {
-  const keys = await db.secret.findMany({
+  const keys: Prisma.SecretWhereInput = {
+    AND: [
+      await injectableSecretWhere(workspaceId, organizationId),
+      { type: "openai", enabled: true, deletedAt: null },
+    ],
+  };
+  const rows = await db.secret.findMany({
     where: {
-      AND: [
-        await injectableSecretWhere(workspaceId, organizationId),
-        { type: "openai", enabled: true, deletedAt: null },
-      ],
+      AND: [keys, { metadata: { path: ["authMode"], equals: "oauth" } }],
     },
     select: { metadata: true },
-    take: KEYS_READ,
+    take: SIGN_INS_READ,
   });
-  const signIns = keys.flatMap(({ metadata }) => {
-    const meta = parseOpenaiMetadata(metadata);
-    return meta?.authMode === "oauth" ? [meta] : [];
-  });
-  // A key left unread could be for another account, so then none is named.
+  const signIns = rows.map(({ metadata }) => parseOpenaiMetadata(metadata));
+  // A sign-in left unread could be for another account: then none is named.
   const account =
-    keys.length < KEYS_READ
+    signIns.length < SIGN_INS_READ
       ? {
-          accountId: agreed(signIns.map((meta) => meta.accountId)),
-          planType: agreed(signIns.map((meta) => meta.planType)),
+          accountId: agreed(signIns.map((meta) => meta?.accountId)),
+          planType: agreed(signIns.map((meta) => meta?.planType)),
         }
       : {};
   // A vault with no key, or with both kinds, gets the sign-in's stub.
-  const apiKeysOnly = keys.length > 0 && signIns.length === 0;
+  const apiKeysOnly =
+    signIns.length === 0 &&
+    (await db.secret.findFirst({ where: keys, select: { id: true } })) !== null;
 
   return {
     agent: "codex",

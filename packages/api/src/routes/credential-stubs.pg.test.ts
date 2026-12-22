@@ -206,29 +206,43 @@ describe.skipIf(!PROOF_URL)("the ChatGPT account Codex's stub names", () => {
     expect(await stub()).toEqual(UNNAMED);
   });
 
-  it("is none when there are more keys than were read", async () => {
-    const id = await save(signIn("acc_a", "plus"));
-    const row = await db.secret.findUniqueOrThrow({
+  /** Copies of a saved key, as rows: many are slow to save one by one. */
+  const copy = async (id: string, count: number) => {
+    const { metadata, ...row } = await db.secret.findUniqueOrThrow({
       where: { id },
       select: {
         type: true,
         hostPattern: true,
         workspaceId: true,
         encryptedValue: true,
+        metadata: true,
       },
     });
-    const copies = (from: number, to: number) =>
-      db.secret.createMany({
-        data: Array.from({ length: to - from }, (_, i) => ({
-          ...row,
-          name: `${P}copy-${from + i}`,
-          metadata: { authMode: "oauth", accountId: "acc_a", planType: "plus" },
-        })),
-      });
-    await copies(1, 99);
+    await db.secret.createMany({
+      data: Array.from({ length: count }, () => {
+        saved += 1;
+        return { ...row, name: `${P}key-${saved}`, metadata: metadata ?? {} };
+      }),
+    });
+  };
+
+  it("is none when there are more sign-ins than were read", async () => {
+    const id = await save(signIn("acc_a", "plus"));
+    await copy(id, 98);
     expect(await stub()).toMatchObject({ accountId: "acc_a" });
-    await copies(99, 100);
+    await copy(id, 1);
     expect(await stub()).toEqual(UNNAMED);
+  });
+
+  it("is the sign-in's behind any number of API keys", async () => {
+    await copy(await save(API_KEY), 100);
+    expect(await stub()).toEqual({ authMode: "api-key" });
+    await save(signIn("acc_a", "plus"));
+    expect(await stub()).toEqual({
+      authMode: "oauth",
+      accountId: "acc_a",
+      planType: "plus",
+    });
   });
 
   it("leaves out a paused and a deleted sign-in", async () => {
