@@ -30,7 +30,12 @@ const oauth = (accountId: string | null, planType: string | null = null) => ({
 let made = 0;
 const key = async (
   metadata: Record<string, string | null>,
-  over: { workspaceId?: string; enabled?: boolean; deletedAt?: Date } = {},
+  over: {
+    id?: string;
+    workspaceId?: string;
+    enabled?: boolean;
+    deletedAt?: Date;
+  } = {},
 ) => {
   made += 1;
   await db.secret.create({
@@ -182,25 +187,23 @@ describe.skipIf(!PROOF_URL)("the Codex stub's ChatGPT account", () => {
     expect(await stub()).toEqual({ authMode: "oauth", account: PLACEHOLDER });
   });
 
-  // Each key in turn is the odd one out, so a query that reads only some of
-  // them misses it whatever order the rows come in.
-  it("counts every key of a vault that holds many", async () => {
-    for (let i = 0; i < 12; i += 1) await key(oauth("acc_a"));
-    expect(await stub()).toMatchObject({ account: "acc_a" });
-    const rows = await db.secret.findMany({
-      where: { workspaceId: VAULT },
-      select: { id: true },
+  // The route reads 100 keys at a time. The odd one out sits past the first
+  // page, then past an exactly full second one.
+  it.each([100, 200])("counts a key that follows %i others", async (others) => {
+    await db.secret.createMany({
+      data: Array.from({ length: others }, (_, i) => ({
+        id: `${P}page-${String(i).padStart(3, "0")}`,
+        name: `${P}page-${i}`,
+        type: "openai",
+        hostPattern: "chatgpt.com",
+        workspaceId: VAULT,
+        encryptedValue: "sealed",
+        metadata: oauth("acc_a"),
+      })),
     });
-    for (const { id } of rows) {
-      const say = (accountId: string) =>
-        db.secret.update({
-          where: { id },
-          data: { metadata: oauth(accountId) },
-        });
-      await say("acc_b");
-      expect(await stub()).toMatchObject({ account: PLACEHOLDER });
-      await say("acc_a");
-    }
+    expect(await stub()).toMatchObject({ account: "acc_a" });
+    await key(oauth("acc_b"), { id: `${P}page-zzz` });
+    expect(await stub()).toMatchObject({ account: PLACEHOLDER });
   });
 
   it("does not count a paused or a deleted account", async () => {

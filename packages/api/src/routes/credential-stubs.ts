@@ -5,44 +5,61 @@ import { authMiddleware, requireWorkspaceId } from "../middleware/auth";
 import { parseOpenaiMetadata } from "../validations/secret";
 import { buildCodexOAuthStub, CODEX_APIKEY_STUB } from "../lib/codex-stubs";
 
+const KEYS_PAGE = 100;
+
+/** The one value they all share, or undefined. */
+const agreed = (values: Set<string | undefined>) => {
+  const [only] = values;
+  return values.size === 1 ? only : undefined;
+};
+
 const resolveCodexStub = async (
   workspaceId: string,
   organizationId: string,
 ) => {
-  const openaiSecrets = await db.secret.findMany({
-    where: {
-      deletedAt: null,
-      // A paused service is never injected, so it has no say in the stub.
-      enabled: true,
-      type: "openai",
-      OR: [{ workspaceId }, { organizationId }],
-    },
-    // Every row, never a page: one account more or less changes the answer.
-    select: { metadata: true },
-  });
+  let hasAny = false;
+  let allApiKey = true;
+  const accountIds = new Set<string | undefined>();
+  const planTypes = new Set<string | undefined>();
+
+  // Every key counts, since one account more changes the answer, so read
+  // them a page at a time and keep only what they say.
+  for (let after: string | undefined; ; ) {
+    const page = await db.secret.findMany({
+      where: {
+        deletedAt: null,
+        // A paused service is never injected, so it has no say in the stub.
+        enabled: true,
+        type: "openai",
+        OR: [{ workspaceId }, { organizationId }],
+        ...(after !== undefined && { id: { gt: after } }),
+      },
+      select: { id: true, metadata: true },
+      orderBy: { id: "asc" },
+      take: KEYS_PAGE,
+    });
+    for (const { metadata } of page) {
+      const meta = parseOpenaiMetadata(metadata);
+      hasAny = true;
+      if (meta?.authMode !== "api-key") allApiKey = false;
+      if (meta?.authMode === "oauth") {
+        accountIds.add(meta.accountId);
+        planTypes.add(meta.planType);
+      }
+    }
+    if (page.length < KEYS_PAGE) break;
+    after = page.at(-1)?.id;
+  }
 
   // If ALL OpenAI secrets are api-key mode, use the api-key stub.
   // Otherwise default to OAuth (covers: no secrets, mixed, or all oauth).
-  const hasAny = openaiSecrets.length > 0;
-  const allApiKey =
-    hasAny &&
-    openaiSecrets.every(
-      (s) => parseOpenaiMetadata(s.metadata)?.authMode === "api-key",
-    );
+  allApiKey = hasAny && allApiKey;
 
   // The stub carries one ChatGPT account id and plan. Use each only when every
   // OAuth secret agrees on it; otherwise we can't know which one the gateway
   // will inject, so keep the placeholder account and leave the plan out.
-  const oauthMetas = openaiSecrets
-    .map((s) => parseOpenaiMetadata(s.metadata))
-    .filter((m) => m?.authMode === "oauth");
-  const agreed = (values: Array<string | undefined>) => {
-    const unique = new Set(values);
-    const [only] = unique;
-    return unique.size === 1 ? only : undefined;
-  };
-  const accountId = agreed(oauthMetas.map((m) => m?.accountId));
-  const planType = agreed(oauthMetas.map((m) => m?.planType));
+  const accountId = agreed(accountIds);
+  const planType = agreed(planTypes);
 
   return {
     agent: "codex",
