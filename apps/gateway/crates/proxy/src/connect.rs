@@ -6276,7 +6276,10 @@ mod tests {
             gate(Some(&undeclared), "api.box.com"),
             HostGate::Mismatch { bound_host: None }
         );
-        assert_eq!(gate(None, "api.box.com"), HostGate::Mismatch { bound_host: None });
+        assert_eq!(
+            gate(None, "api.box.com"),
+            HostGate::Mismatch { bound_host: None }
+        );
     }
 
     /// A custom OAuth connection serves every path of a declared host with
@@ -6334,7 +6337,7 @@ mod tests {
                 assert!(matches!(
                     rules[0].injections.as_slice(),
                     [Injection::SetHeader { name, value }]
-                        if name == "authorization" && value.expose() == "Bearer box-token"
+                        if name == "authorization" && *value == "Bearer box-token"
                 ));
             }
             _ => panic!("expected Rules"),

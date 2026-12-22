@@ -172,7 +172,9 @@ pub enum TokenEndpoint {
     /// validated and wrote into the connection's encrypted credentials under
     /// `url_field` at connect time. Used only as a public `https` URL with no
     /// credentials, port or fragment ([`declared_token_url`]).
-    Declared { url_field: &'static str },
+    Declared {
+        url_field: &'static str,
+    },
 }
 
 impl TokenEndpoint {
@@ -3871,8 +3873,7 @@ pub async fn refresh_access_token(
         }
     };
     let resp = req.send().await.map_err(|error| {
-        if config.endpoint.per_connection() || config.requested_lifetimes.is_some()
-        {
+        if config.endpoint.per_connection() || config.requested_lifetimes.is_some() {
             anyhow::anyhow!("refresh request failed")
         } else {
             anyhow::anyhow!("refresh request failed: {error}")
@@ -8709,9 +8710,14 @@ Some("https://test.salesforce.com/services/oauth2/token")
                 ..CUSTOM_OAUTH_REFRESH
             };
             let creds = serde_json::json!({});
-            let result =
-                refresh_access_token(&config, "old-refresh", Some("client"), Some("secret"), &creds)
-                    .await;
+            let result = refresh_access_token(
+                &config,
+                "old-refresh",
+                Some("client"),
+                Some("secret"),
+                &creds,
+            )
+            .await;
             (result, seen)
         }
 
@@ -8728,8 +8734,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
         assert_eq!(access, "new-access");
         assert_eq!(rotated.as_deref(), Some("new-refresh"));
         assert!((before + 3600..=before + 3605).contains(&expires));
-        let sent: std::collections::HashMap<String, String> =
-            form_pairs(&seen.lock().unwrap()[0]);
+        let sent: std::collections::HashMap<String, String> = form_pairs(&seen.lock().unwrap()[0]);
         assert_eq!(
             sent,
             [
@@ -8765,9 +8770,13 @@ Some("https://test.salesforce.com/services/oauth2/token")
     #[test]
     fn custom_oauth_refreshes_only_at_a_valid_declared_token_url() {
         let config = refresh_config(CUSTOM_OAUTH_PROVIDER).expect("custom OAuth refreshes");
-        assert!(config.endpoint.per_connection(), "no redirects, quiet errors");
-        let endpoint =
-            |url: serde_json::Value| config.endpoint_for_connection(&serde_json::json!({ "token_url": url }));
+        assert!(
+            config.endpoint.per_connection(),
+            "no redirects, quiet errors"
+        );
+        let endpoint = |url: serde_json::Value| {
+            config.endpoint_for_connection(&serde_json::json!({ "token_url": url }))
+        };
         assert_eq!(
             endpoint("https://api.box.com/oauth2/token".into()).as_deref(),
             Some("https://api.box.com/oauth2/token")
@@ -8800,10 +8809,26 @@ Some("https://test.salesforce.com/services/oauth2/token")
         let stored = serde_json::json!({ "api_hosts": ["api.box.com", "upload.box.com"] });
         assert!(declares_hosts(CUSTOM_OAUTH_PROVIDER));
         assert!(!declares_hosts("zendesk"));
-        assert!(declares_host(CUSTOM_OAUTH_PROVIDER, Some(&stored), "api.box.com"));
-        assert!(declares_host(CUSTOM_OAUTH_PROVIDER, Some(&stored), "Upload.Box.com:443"));
-        for host in ["box.com", "evil.api.box.com", "api.box.com.evil.com", "account.box.com"] {
-            assert!(!declares_host(CUSTOM_OAUTH_PROVIDER, Some(&stored), host), "{host}");
+        assert!(declares_host(
+            CUSTOM_OAUTH_PROVIDER,
+            Some(&stored),
+            "api.box.com"
+        ));
+        assert!(declares_host(
+            CUSTOM_OAUTH_PROVIDER,
+            Some(&stored),
+            "Upload.Box.com:443"
+        ));
+        for host in [
+            "box.com",
+            "evil.api.box.com",
+            "api.box.com.evil.com",
+            "account.box.com",
+        ] {
+            assert!(
+                !declares_host(CUSTOM_OAUTH_PROVIDER, Some(&stored), host),
+                "{host}"
+            );
         }
         // Another provider never borrows the declaration.
         assert!(!declares_host("zendesk", Some(&stored), "api.box.com"));
@@ -8821,14 +8846,21 @@ Some("https://test.salesforce.com/services/oauth2/token")
                 .and_then(|a| a.first())
                 .and_then(|v| v.as_str())
                 .map_or("api.box.com", |h| h.trim_start_matches("https://"));
-            assert!(!declares_host(CUSTOM_OAUTH_PROVIDER, Some(&bad), host), "{bad}");
+            assert!(
+                !declares_host(CUSTOM_OAUTH_PROVIDER, Some(&bad), host),
+                "{bad}"
+            );
         }
         assert!(!declares_host(CUSTOM_OAUTH_PROVIDER, None, "api.box.com"));
 
         // Statically the provider matches no host, so it never claims one
         // from the built-in apps (guidance, policy, finalizers).
         assert!(!providers_for_host("api.box.com").contains(&CUSTOM_OAUTH_PROVIDER));
-        assert!(!provider_matches_host_and_path(CUSTOM_OAUTH_PROVIDER, "api.box.com", "/2.0/files"));
+        assert!(!provider_matches_host_and_path(
+            CUSTOM_OAUTH_PROVIDER,
+            "api.box.com",
+            "/2.0/files"
+        ));
         assert!(credential_host_field(CUSTOM_OAUTH_PROVIDER, "api.box.com").is_none());
         assert!(needs_access_token(CUSTOM_OAUTH_PROVIDER));
         assert!(!injection_surface_samples()
@@ -8841,7 +8873,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
         assert!(matches!(
             rules[0].1.as_slice(),
             [Injection::SetHeader { name, value }]
-                if name == "authorization" && value.expose() == "Bearer tok"
+                if name == "authorization" && *value == "Bearer tok"
         ));
     }
 
