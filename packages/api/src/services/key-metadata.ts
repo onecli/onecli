@@ -1,10 +1,10 @@
 import { Prisma } from "@onecli/db";
+import { chatgptClaimsOf } from "../lib/chatgpt-claims";
 import {
   detectAnthropicAuthMode,
-  detectOpenaiAuthMode,
   parseOpenaiOAuthJson,
-  readChatgptPlanType,
 } from "../validations/secret";
+import type { OpenaiOAuthJson } from "../validations/secret";
 
 /**
  * A key's `metadata`, written again whole with each new value (a create,
@@ -12,6 +12,22 @@ import {
  * outlives it. A sign-in's refresh job writes its own on top
  * (`private/llm/oauth-refresh.ts`).
  */
+
+/**
+ * The ChatGPT account and plan a pasted sign-in is for, which the Codex stub
+ * names (`lib/codex-stubs.ts`). The account is the one Codex had selected,
+ * and with none selected the one its id token was issued for.
+ */
+const chatgptAccountOf = ({ tokens }: OpenaiOAuthJson) => {
+  const claims = chatgptClaimsOf(tokens.id_token);
+  // The parser checks the two tokens it needs, not this one.
+  const selected =
+    typeof tokens.account_id === "string" ? tokens.account_id : "";
+  return {
+    accountId: selected || claims.accountId,
+    planType: claims.planType,
+  };
+};
 
 /** The metadata of a pasted value: for an LLM key, how it authenticates. */
 export const valueMetadata = (
@@ -22,15 +38,10 @@ export const valueMetadata = (
     return { authMode: detectAnthropicAuthMode(value) ?? "api-key" };
   }
   if (type === "openai") {
-    const authMode = detectOpenaiAuthMode(value);
-    const parsed = authMode === "oauth" ? parseOpenaiOAuthJson(value) : null;
-    return {
-      authMode,
-      ...(parsed && {
-        accountId: parsed.tokens.account_id ?? null,
-        planType: readChatgptPlanType(parsed.tokens.id_token),
-      }),
-    };
+    const signIn = parseOpenaiOAuthJson(value);
+    return signIn
+      ? { authMode: "oauth", ...chatgptAccountOf(signIn) }
+      : { authMode: "api-key" };
   }
   return Prisma.JsonNull;
 };

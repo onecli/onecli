@@ -4,70 +4,56 @@ import type { ApiEnv } from "../types";
 import { authMiddleware, requireWorkspaceId } from "../middleware/auth";
 import { parseOpenaiMetadata } from "../validations/secret";
 import { buildCodexOAuthStub, CODEX_APIKEY_STUB } from "../lib/codex-stubs";
+import { injectableSecretWhere } from "../services/injectable-secrets";
 
-const KEYS_PAGE = 100;
+/** How many OpenAI keys are read: far more than a vault has. */
+const KEYS_READ = 100;
 
-/** The one value they all share, or undefined. */
-const agreed = (values: Set<string | undefined>) => {
-  const [only] = values;
-  return values.size === 1 ? only : undefined;
+/** What they all say, or undefined when two differ or one says nothing. */
+const agreed = (said: (string | null | undefined)[]): string | undefined => {
+  const [first] = said;
+  return first && said.every((one) => one === first) ? first : undefined;
 };
 
+/**
+ * Codex's stub for a vault, by the OpenAI keys the gateway may put on its
+ * sessions' calls. Which of them a session uses is not known here, so the
+ * stub names a ChatGPT account, or its plan, only when every sign-in has it.
+ */
 const resolveCodexStub = async (
   workspaceId: string,
   organizationId: string,
 ) => {
-  let hasAny = false;
-  let allApiKey = true;
-  const accountIds = new Set<string | undefined>();
-  const planTypes = new Set<string | undefined>();
-
-  // Every key counts, since one account more changes the answer, so read
-  // them a page at a time and keep only what they say.
-  for (let after: string | undefined; ; ) {
-    const page = await db.secret.findMany({
-      where: {
-        deletedAt: null,
-        // A paused service is never injected, so it has no say in the stub.
-        enabled: true,
-        type: "openai",
-        OR: [{ workspaceId }, { organizationId }],
-        ...(after !== undefined && { id: { gt: after } }),
-      },
-      select: { id: true, metadata: true },
-      orderBy: { id: "asc" },
-      take: KEYS_PAGE,
-    });
-    for (const { metadata } of page) {
-      const meta = parseOpenaiMetadata(metadata);
-      hasAny = true;
-      if (meta?.authMode !== "api-key") allApiKey = false;
-      if (meta?.authMode === "oauth") {
-        accountIds.add(meta.accountId);
-        planTypes.add(meta.planType);
-      }
-    }
-    if (page.length < KEYS_PAGE) break;
-    after = page.at(-1)?.id;
-  }
-
-  // If ALL OpenAI secrets are api-key mode, use the api-key stub.
-  // Otherwise default to OAuth (covers: no secrets, mixed, or all oauth).
-  allApiKey = hasAny && allApiKey;
-
-  // The stub carries one ChatGPT account id and plan. Use each only when every
-  // OAuth secret agrees on it; otherwise we can't know which one the gateway
-  // will inject, so keep the placeholder account and leave the plan out.
-  const accountId = agreed(accountIds);
-  const planType = agreed(planTypes);
+  const keys = await db.secret.findMany({
+    where: {
+      AND: [
+        await injectableSecretWhere(workspaceId, organizationId),
+        { type: "openai", enabled: true, deletedAt: null },
+      ],
+    },
+    select: { metadata: true },
+    take: KEYS_READ,
+  });
+  const signIns = keys.flatMap(({ metadata }) => {
+    const meta = parseOpenaiMetadata(metadata);
+    return meta?.authMode === "oauth" ? [meta] : [];
+  });
+  // A key left unread could be for another account, so then none is named.
+  const account =
+    keys.length < KEYS_READ
+      ? {
+          accountId: agreed(signIns.map((meta) => meta.accountId)),
+          planType: agreed(signIns.map((meta) => meta.planType)),
+        }
+      : {};
+  // A vault with no key, or with both kinds, gets the sign-in's stub.
+  const apiKeysOnly = keys.length > 0 && signIns.length === 0;
 
   return {
     agent: "codex",
     filePath: "~/.codex/auth.json",
-    content: allApiKey
-      ? CODEX_APIKEY_STUB
-      : buildCodexOAuthStub({ accountId, planType }),
-    authMode: allApiKey ? "api-key" : "oauth",
+    content: apiKeysOnly ? CODEX_APIKEY_STUB : buildCodexOAuthStub(account),
+    authMode: apiKeysOnly ? "api-key" : "oauth",
     permissions: "0600",
   };
 };
