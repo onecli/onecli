@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.5.1](https://github.com/onecli/onecli/compare/v3.5.0...v3.5.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **api:** stamp the real ChatGPT account id into the Codex auth stub ([#578](https://github.com/onecli/onecli/issues/578)) ([b0c32db](https://github.com/onecli/onecli/commit/b0c32dbf2274a8e1d9f4a9bd4a27dac09e822824))
+
 ## [3.5.0](https://github.com/onecli/onecli/compare/v3.4.0...v3.5.0) (2026-12-21)
 
 
