@@ -12,11 +12,13 @@ const resolveCodexStub = async (
   const openaiSecrets = await db.secret.findMany({
     where: {
       deletedAt: null,
+      // A paused service is never injected, so it has no say in the stub.
+      enabled: true,
       type: "openai",
       OR: [{ workspaceId }, { organizationId }],
     },
+    // Every row, never a page: one account more or less changes the answer.
     select: { metadata: true },
-    take: 10,
   });
 
   // If ALL OpenAI secrets are api-key mode, use the api-key stub.

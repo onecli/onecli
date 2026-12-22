@@ -1,5 +1,6 @@
 import { parse } from "tldts";
 import { z } from "zod";
+import { jwtPayloadOf } from "../lib/jwt-payload";
 import { isValidSourceRef, type SourceInput } from "./source-ref";
 
 // Best-effort write-time check that a path-injection regex is syntactically
@@ -486,25 +487,11 @@ export interface OpenaiSecretMetadata {
  * Only the claims are decoded — the signature is never verified — because the
  * plan is used to shape the container's credential stub, not to authorize.
  */
-export const readChatgptPlanType = (
-  idToken: string | null | undefined,
-): string | null => {
-  const payload = idToken?.split(".")[1];
-  if (!payload) return null;
-  try {
-    const claims = JSON.parse(
-      Buffer.from(payload, "base64url").toString(),
-    ) as Record<string, unknown>;
-    const auth = claims["https://api.openai.com/auth"] as
-      | Record<string, unknown>
-      | undefined;
-    const planType = auth?.chatgpt_plan_type;
-    return typeof planType === "string" && planType.length > 0
-      ? planType
-      : null;
-  } catch {
-    return null;
-  }
+export const readChatgptPlanType = (idToken: unknown): string | null => {
+  const auth = jwtPayloadOf(idToken)?.["https://api.openai.com/auth"];
+  if (typeof auth !== "object" || auth === null) return null;
+  const planType = (auth as Record<string, unknown>).chatgpt_plan_type;
+  return typeof planType === "string" && planType.length > 0 ? planType : null;
 };
 
 export const parseOpenaiOAuthJson = (value: string): OpenaiOAuthJson | null => {
