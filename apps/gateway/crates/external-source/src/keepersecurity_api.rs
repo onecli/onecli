@@ -12,8 +12,15 @@ use serde::Deserialize;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Binding a one-time token registers a new client with Keeper, which can be
-/// slow: the API allows itself 20s for it.
-const BIND_TIMEOUT: Duration = Duration::from_secs(45);
+/// slow: the API allows itself up to 2 x 10s for it. It must end inside
+/// [`API_CONNECT_WAIT`], with room to seal and store the config, or a bind
+/// that succeeds could be stored after the person was told it failed, and
+/// its token would already be spent.
+const BIND_TIMEOUT: Duration = Duration::from_secs(25);
+/// How long the API waits for a connect (`TIMEOUT_MS.connect` in
+/// `packages/api/src/lib/gateway-sources.ts`).
+#[cfg(test)]
+const API_CONNECT_WAIT: Duration = Duration::from_secs(30);
 
 /// A failed internal-API call, by what the caller should do about it. The
 /// API's own words are never read: they may carry Keeper's text.
@@ -282,6 +289,12 @@ mod tests {
         for op in [Op::Validate, Op::Resolve, Op::ListRecords, Op::ListFields] {
             assert_eq!(op.timeout(), REQUEST_TIMEOUT);
         }
+    }
+
+    #[test]
+    fn a_bind_ends_before_the_api_stops_waiting_for_the_connect() {
+        // Room left after the bind to seal the config and write the row.
+        assert!(BIND_TIMEOUT + Duration::from_secs(5) <= API_CONNECT_WAIT);
     }
 
     #[test]

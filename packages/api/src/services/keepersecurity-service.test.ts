@@ -29,6 +29,7 @@ import {
   listRecords,
   normalizeConfig,
   resolveSecret,
+  SDK_BIND_TIMEOUT_MS,
   validateConfig,
 } from "./keepersecurity-service";
 import { ServiceError } from "./errors";
@@ -705,6 +706,18 @@ describe("SDK call limits", () => {
     });
     const err = await rejection(resolveSecret(CONFIG_JSON, REF));
     expect(err.code).toBe("RATE_LIMITED");
+  });
+
+  // The gateway waits 25s for a bind (`BIND_TIMEOUT` in
+  // keepersecurity_api.rs) and a bind can make two exchanges: past this, the
+  // gateway would give up while Keeper still binds the token.
+  it("binds inside the gateway's wait", async () => {
+    sdk.inMemoryStorage.mockReturnValue({ kind: "storage" });
+    sdk.getSecrets.mockResolvedValue({ records: [] });
+    await bindOneTimeToken("US:abc");
+    const opts = optionsOf(sdk.getSecrets);
+    expect(opts.requestTimeoutMs).toBe(SDK_BIND_TIMEOUT_MS);
+    expect(2 * SDK_BIND_TIMEOUT_MS).toBeLessThan(25_000);
   });
 
   it("does not report a throttle while binding as a used or expired token", async () => {

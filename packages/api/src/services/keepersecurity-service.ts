@@ -132,8 +132,13 @@ const keeperError = (
  * hears a real failure instead of timing out while this keeps going.
  */
 const SDK_REQUEST_TIMEOUT_MS = 7_000;
-/** Binding registers a new client, which can be slow; the gateway waits 45s. */
-const SDK_BIND_TIMEOUT_MS = 20_000;
+/**
+ * Binding registers a new client, which can be slower. It can also make two
+ * exchanges, so it stays under half of the gateway's 25s wait for it; the
+ * gateway in turn answers inside the API's 30s wait for a connect, so a
+ * token is never spent by a connect the person was told failed.
+ */
+export const SDK_BIND_TIMEOUT_MS = 10_000;
 
 /**
  * When Keeper rate-limits, the SDK by default sleeps and retries up to 5
