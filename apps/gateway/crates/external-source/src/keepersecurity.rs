@@ -390,11 +390,11 @@ async fn list(config: &str, parent: Parent<'_>) -> Result<Vec<SourceEntry>, Sour
                 .map(|r| SourceEntry {
                     id: r.uid,
                     kind: EntryKind::Item,
-                    name: r.title,
-                    detail: Some(match r.folder {
+                    name: shown(&r.title),
+                    detail: Some(shown(&match r.folder {
                         Some(folder) => format!("{} \u{b7} {folder}", r.record_type),
                         None => r.record_type,
-                    }),
+                    })),
                     source_ref: None,
                 })
                 .collect())
@@ -411,24 +411,44 @@ async fn list(config: &str, parent: Parent<'_>) -> Result<Vec<SourceEntry>, Sour
 /// A record's fields as entries, each with the reference a key stores. A
 /// field whose reference would not parse, or is not in this record, is
 /// left out.
+///
+/// A field's `id` is its record's uid and its place in the record, not its
+/// reference: a reference may be longer than an entry id may be, and a
+/// field is never listed into, so the id only tells rows apart.
 fn field_entries(uid: &str, fields: Vec<keepersecurity_api::KeeperField>) -> Vec<SourceEntry> {
     let prefix = format!("keeper://{uid}/");
     fields
         .into_iter()
-        .filter_map(|field| {
+        .enumerate()
+        .filter_map(|(index, field)| {
             if !field.source_ref.starts_with(&prefix) {
                 return None;
             }
             let source_ref = parse_ref(&field.source_ref).ok()?;
             Some(SourceEntry {
-                id: source_ref.as_str().to_string(),
+                id: format!("{uid}/{index}"),
                 kind: EntryKind::Field,
-                name: field.label,
-                detail: Some(field.field_type),
+                name: shown(&field.label),
+                detail: Some(shown(&field.field_type)),
                 source_ref: Some(source_ref.as_str().to_string()),
             })
         })
         .collect()
+}
+
+/// The longest name or detail an entry carries, in characters: the API
+/// refuses a whole listing with a longer one.
+const MAX_SHOWN_CHARS: usize = 512;
+
+/// `text` as an entry shows it: cut to [`MAX_SHOWN_CHARS`], ending in "…".
+/// For display only: a reference is never cut.
+fn shown(text: &str) -> String {
+    if text.chars().count() <= MAX_SHOWN_CHARS {
+        return text.to_string();
+    }
+    let mut cut: String = text.chars().take(MAX_SHOWN_CHARS - 1).collect();
+    cut.push('\u{2026}');
+    cut
 }
 
 /// How long a listed level is kept.
@@ -627,6 +647,159 @@ mod tests {
             entries[0].source_ref.as_deref(),
             Some(format!("keeper://{UID}/field/password").as_str())
         );
+    }
+
+    // The API takes entry ids, names and details of at most 512 characters,
+    // and refuses the whole listing for one longer.
+    #[test]
+    fn a_long_reference_or_label_still_lists() {
+        let long_ref = format!("keeper://{UID}/custom_field/{}", "x".repeat(900));
+        assert!(parse_ref(&long_ref).is_ok());
+        let entries = field_entries(
+            UID,
+            vec![KeeperField {
+                source_ref: long_ref.clone(),
+                label: "y".repeat(2000),
+                field_type: "text".into(),
+            }],
+        );
+        let entry = &entries[0];
+        assert!(entry.id.chars().count() <= 512);
+        assert_eq!(entry.name.chars().count(), MAX_SHOWN_CHARS);
+        assert!(entry.name.ends_with('\u{2026}'));
+        // The reference is whole.
+        assert_eq!(entry.source_ref.as_deref(), Some(long_ref.as_str()));
+    }
+
+    #[test]
+    fn fields_of_one_record_have_distinct_ids() {
+        let field = |name: &str| KeeperField {
+            source_ref: format!("keeper://{UID}/custom_field/{name}"),
+            label: name.into(),
+            field_type: "text".into(),
+        };
+        let entries = field_entries(UID, vec![field("a"), field("b")]);
+        assert_ne!(entries[0].id, entries[1].id);
+    }
+
+    /// A listing that answers `answer` and counts its calls.
+    struct Lister {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Lister {
+        fn new() -> Self {
+            Self {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        async fn list(
+            &self,
+            answer: Result<&str, SourceError>,
+        ) -> Result<Vec<SourceEntry>, SourceError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            answer.map(|name| {
+                vec![SourceEntry {
+                    id: UID.into(),
+                    kind: EntryKind::Item,
+                    name: name.into(),
+                    detail: None,
+                    source_ref: None,
+                }]
+            })
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    fn values() -> ValueCache {
+        ValueCache::new(Duration::from_secs(300))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_level_is_listed_once_in_its_window() {
+        let (listings, values, lister) = (Listings::default(), values(), Lister::new());
+        for _ in 0..3 {
+            let listed = listings
+                .get_or_list("", &values, || lister.list(Ok("GitHub")))
+                .await
+                .expect("a listing");
+            assert_eq!(listed[0].name, "GitHub");
+        }
+        assert_eq!(lister.calls(), 1);
+        // Each level is kept on its own.
+        listings
+            .get_or_list(UID, &values, || lister.list(Ok("Password")))
+            .await
+            .expect("a listing");
+        assert_eq!(lister.calls(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_level_is_listed_again_once_its_window_ends() {
+        let (listings, values, lister) = (Listings::default(), values(), Lister::new());
+        listings
+            .get_or_list("", &values, || lister.list(Ok("GitHub")))
+            .await
+            .expect("a listing");
+        tokio::time::advance(LISTING_TTL).await;
+        let listed = listings
+            .get_or_list("", &values, || lister.list(Ok("GitHub renamed")))
+            .await
+            .expect("a listing");
+        assert_eq!(listed[0].name, "GitHub renamed");
+        assert_eq!(lister.calls(), 2);
+    }
+
+    // Keeper refusing the application fails every listing and every read
+    // alike, so it rests the session: nothing asks Keeper until the rest
+    // ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_application_rests_the_session() {
+        let (listings, values, lister) = (Listings::default(), values(), Lister::new());
+        for _ in 0..2 {
+            let answer = listings
+                .get_or_list("", &values, || lister.list(Err(SourceError::Rejected)))
+                .await;
+            assert_eq!(answer, Err(SourceError::Rejected));
+        }
+        assert_eq!(lister.calls(), 1);
+        assert_eq!(values.resting(Instant::now()), Some(SourceError::Rejected));
+        // Another level rests with it.
+        assert_eq!(
+            listings
+                .get_or_list(UID, &values, || lister.list(Ok("Password")))
+                .await,
+            Err(SourceError::Rejected)
+        );
+        assert_eq!(lister.calls(), 1);
+
+        tokio::time::advance(crate::value_cache::ERROR_COOLDOWN).await;
+        assert!(listings
+            .get_or_list("", &values, || lister.list(Ok("GitHub")))
+            .await
+            .is_ok());
+        assert_eq!(lister.calls(), 2);
+    }
+
+    // A record that is gone says nothing about the connection: it is
+    // neither kept nor a rest.
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_is_never_kept() {
+        let (listings, values, lister) = (Listings::default(), values(), Lister::new());
+        for _ in 0..2 {
+            assert_eq!(
+                listings
+                    .get_or_list(UID, &values, || lister.list(Err(SourceError::NotFound)))
+                    .await,
+                Err(SourceError::NotFound)
+            );
+        }
+        assert_eq!(lister.calls(), 2);
+        assert_eq!(values.resting(Instant::now()), None);
     }
 
     #[test]

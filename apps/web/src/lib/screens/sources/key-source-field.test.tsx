@@ -208,6 +208,34 @@ describe("the Keeper picker", () => {
     });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
+
+  it("shows a retry loading until Keeper answers", async () => {
+    type Listed = Awaited<ReturnType<typeof api.entries>>;
+    let answer: (rows: Listed) => void = () => {};
+    api.entries.mockRejectedValueOnce(new Error("down")).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const user = show([source("keepersecurity")]);
+    await user.click(
+      await screen.findByRole("button", {
+        name: "Use a value from Keeper Security",
+      }),
+    );
+    const dialog = within(await screen.findByRole("dialog"));
+    await user.click(await dialog.findByRole("button", { name: "Try again" }));
+    // Nothing was listed yet, so the retry shows the list loading.
+    expect(
+      await dialog.findByRole("status", { name: "Loading" }),
+    ).toBeInTheDocument();
+    expect(dialog.queryByRole("button", { name: "Try again" })).toBeNull();
+    answer(page([entry("item", "qnXEdBFVi2Gm1UFehAsjew", "GitHub", "login")]));
+    expect(
+      await dialog.findByRole("option", { name: /GitHub/ }),
+    ).toBeInTheDocument();
+  });
 });
 
 describe("the 1Password picker", () => {
