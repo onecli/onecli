@@ -17,7 +17,10 @@ export type V2ApprovalDecided = z.infer<typeof approvalDecidedSchema>;
  * Approve or deny this one request, or `always_allow`: let it through and
  * set the tool it uses to allow on its service, so that tool is not held
  * again. The API offers that only for a request whose row names a
- * `serviceId` and a `tool`, and only to an admin or the owner.
+ * `serviceId` and a `tool`, and only to an admin or the owner. Or
+ * `approve_command`: approve the command the request came from for one
+ * run, offered for a request whose row has a `command`, to whoever may
+ * approve.
  */
 export type V2ApprovalDecision = z.infer<
   typeof approvalDecisionBodySchema

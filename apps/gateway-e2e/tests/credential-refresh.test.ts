@@ -239,7 +239,7 @@ describe("a credential the provider refuses for good", () => {
 
           expect(res.status).toBe(401);
           expect(res.headers["x-should-retry"]).toBe("false");
-          const body = res.json() as {
+          const body = res.gatewayAnswer() as {
             error: string;
             service_id: string;
             url: string;
@@ -308,7 +308,7 @@ describe("a credential the provider refuses for good", () => {
 
       expect(res.status).toBe(401);
       expect(res.headers["x-should-retry"]).toBe("false");
-      expect(res.json()).toMatchObject({
+      expect(res.gatewayAnswer()).toMatchObject({
         error: "service_needs_reconnect",
         service_id: connectionId,
       });

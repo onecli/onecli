@@ -1,13 +1,19 @@
 import { describe, expect, it } from "vitest";
 import {
   DATABASE_TLS_TAGS,
+  connectFieldValues,
   connectionTags,
   connectsAsSuperuser,
   databaseConnectionUrl,
   databaseTlsModeFromTags,
   displayConnectionLabel,
+  extractConnectedWith,
   extractDatabaseTarget,
+  extractKeyId,
+  extractKeyOwner,
+  findConfirmedDuplicateConnection,
   findDuplicateConnection,
+  newKeyConnectionLabel,
   parseLegacyDatabaseName,
   reconnectLabel,
   shortDatabaseServer,
@@ -197,5 +203,281 @@ describe("database targets", () => {
     const existing = [conn("a@x.com"), conn("b@x.com")];
     expect(findDuplicateConnection(existing, "B@x.com", {})).toBe(existing[1]);
     expect(findDuplicateConnection(existing, null, {})).toBe(existing[0]);
+  });
+});
+
+describe("a connection that records which key it holds", () => {
+  const key = (label: string, keyId: string) => ({
+    label,
+    metadata: { name: "AWS", keyId },
+  });
+  /** As AWS connections were saved before the key id had its own field. */
+  const older = (maskedKeyId: string) => ({
+    label: maskedKeyId,
+    metadata: { name: "AWS (us-east-1)", username: maskedKeyId },
+  });
+
+  it("reads the key id from its field, or from an older row's username", () => {
+    expect(extractKeyId({ name: "AWS", keyId: "AKIA...MPLE" })).toBe(
+      "AKIA...MPLE",
+    );
+    expect(extractKeyId(older("AKIA...MPLE").metadata)).toBe("AKIA...MPLE");
+    // An account's username is not a key id.
+    expect(extractKeyId({ username: "sam@acme.com" })).toBeNull();
+    expect(extractKeyId(null)).toBeNull();
+  });
+
+  it("is the same connection only when it is the same key, whatever its name", () => {
+    const existing = [key("AWS", "AKIA...AAAA"), older("AKIA...BBBB")];
+    const again = { name: "AWS", keyId: "AKIA...BBBB" };
+    expect(findDuplicateConnection(existing, "AWS", again)).toBe(existing[1]);
+    // Another key of the same name is kept beside the first, not over it.
+    const another = { name: "AWS", keyId: "AKIA...CCCC" };
+    expect(findDuplicateConnection(existing, "AWS", another)).toBeUndefined();
+  });
+
+  it("says whose key it is only for a connection that records a key id", () => {
+    expect(
+      extractKeyOwner({
+        keyId: "AKIA...MPLE",
+        accountId: "123456789012",
+        iamUser: "dana",
+      }),
+    ).toEqual({ account: "123456789012", user: "dana" });
+    expect(extractKeyOwner({ keyId: "AKIA...MPLE" })).toEqual({
+      account: null,
+      user: null,
+    });
+    // Another app's own account id is not a key's owner.
+    expect(extractKeyOwner({ accountId: "acct_1Example" })).toEqual({
+      account: null,
+      user: null,
+    });
+    expect(extractKeyOwner(null)).toEqual({ account: null, user: null });
+  });
+
+  it("tells two keys that share a masked id apart by their whole ids", () => {
+    const whole = (accessKeyId: string) => ({
+      label: "AWS",
+      metadata: { name: "AWS", keyId: "AKIA...MPLE", accessKeyId },
+    });
+    const first = whole("AKIAIOSFODNN7EXAMPLE");
+    // Another key, the same first and last four characters.
+    const other = {
+      name: "AWS",
+      keyId: "AKIA...MPLE",
+      accessKeyId: "AKIAI44QH8DHBEXAMPLE",
+    };
+    expect(findDuplicateConnection([first], "AWS", other)).toBeUndefined();
+    // The same key again is its own connection.
+    const again = {
+      name: "AWS",
+      keyId: "AKIA...MPLE",
+      accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+    };
+    expect(findDuplicateConnection([first], "AWS", again)).toBe(first);
+    // A connection saved before the whole id was recorded is told by its
+    // masked one.
+    const before = {
+      label: "AWS",
+      metadata: { name: "AWS", keyId: "AKIA...MPLE" },
+    };
+    expect(findDuplicateConnection([before], "AWS", again)).toBe(before);
+  });
+
+  it("gives a second key a name of its own", () => {
+    const existing = [key("AWS", "AKIA...AAAA"), key("AWS 2", "AKIA...BBBB")];
+    const another = { name: "AWS", keyId: "AKIA...CCCC" };
+    expect(newKeyConnectionLabel([], "AWS", another)).toBe("AWS");
+    expect(newKeyConnectionLabel(existing, "AWS", another)).toBe("AWS 3");
+    expect(newKeyConnectionLabel(existing, "production", another)).toBe(
+      "production",
+    );
+    // Any other connection's label is settled as before.
+    expect(newKeyConnectionLabel(existing, "AWS", { name: "AWS" })).toBe(
+      undefined,
+    );
+  });
+
+  it("takes the app's name when an older row's key is entered again", () => {
+    const row = older("AKIA...MPLE");
+    expect(reconnectLabel(row, { name: "AWS", keyId: "AKIA...MPLE" })).toBe(
+      "AWS",
+    );
+    // A name the person chose stays.
+    expect(
+      reconnectLabel(
+        { ...row, label: "production" },
+        { name: "AWS", keyId: "AKIA...MPLE" },
+      ),
+    ).toBe("production");
+  });
+});
+
+describe("a masked key id match is confirmed before it counts", () => {
+  // AWS's documented example key ids, built in parts. They share their
+  // first and last four characters, so their masked ids are the same.
+  const FIRST = ["AKIA", "IOSFODNN7", "EXAMPLE"].join("");
+  const OTHER = ["AKIA", "I44QH8DHB", "EXAMPLE"].join("");
+  const connect = (accessKeyId: string) => ({
+    name: "AWS",
+    keyId: "AKIA...MPLE",
+    accessKeyId,
+  });
+  /** Saved before the whole id was recorded: the masked id alone. */
+  const before = (id: string) => ({
+    id,
+    label: "AKIA...MPLE",
+    metadata: { name: "AWS (us-east-1)", username: "AKIA...MPLE" },
+  });
+  /** Says which connections hold which key, and records what it was asked. */
+  const holder = (held: Record<string, string>) => {
+    const asked: [string, string][] = [];
+    return {
+      asked,
+      holdsSameKey: async (connection: { id: string }, keyId: string) => {
+        asked.push([connection.id, keyId]);
+        return held[connection.id] === keyId;
+      },
+    };
+  };
+
+  it("another key with the same masked id does not replace an older connection", async () => {
+    const older = before("c1");
+    const { asked, holdsSameKey } = holder({ c1: FIRST });
+    expect(
+      await findConfirmedDuplicateConnection(
+        [older],
+        "AWS",
+        connect(OTHER),
+        holdsSameKey,
+      ),
+    ).toBeUndefined();
+    expect(asked).toEqual([["c1", OTHER]]);
+    // The unconfirmed match is what this guards.
+    expect(findDuplicateConnection([older], "AWS", connect(OTHER))).toBe(older);
+  });
+
+  it("the same key again lands on its older connection", async () => {
+    const older = before("c1");
+    const { holdsSameKey } = holder({ c1: FIRST });
+    expect(
+      await findConfirmedDuplicateConnection(
+        [older],
+        "AWS",
+        connect(FIRST),
+        holdsSameKey,
+      ),
+    ).toBe(older);
+  });
+
+  it("tries the next older connection when the first holds another key", async () => {
+    const one = before("c1");
+    const two = before("c2");
+    const { asked, holdsSameKey } = holder({ c1: OTHER, c2: FIRST });
+    expect(
+      await findConfirmedDuplicateConnection(
+        [one, two],
+        "AWS",
+        connect(FIRST),
+        holdsSameKey,
+      ),
+    ).toBe(two);
+    expect(asked.map(([id]) => id)).toEqual(["c1", "c2"]);
+  });
+
+  it("asks nothing when two whole ids already decide", async () => {
+    const whole = {
+      id: "c1",
+      label: "AWS",
+      metadata: { name: "AWS", keyId: "AKIA...MPLE", accessKeyId: FIRST },
+    };
+    const { asked, holdsSameKey } = holder({});
+    expect(
+      await findConfirmedDuplicateConnection(
+        [whole],
+        "AWS",
+        connect(FIRST),
+        holdsSameKey,
+      ),
+    ).toBe(whole);
+    expect(
+      await findConfirmedDuplicateConnection(
+        [whole],
+        "AWS",
+        connect(OTHER),
+        holdsSameKey,
+      ),
+    ).toBeUndefined();
+    expect(asked).toEqual([]);
+  });
+
+  it("leaves every other app's matching as it is, and asks nothing", async () => {
+    const existing = [
+      { id: "c1", label: "work", metadata: { email: "sam@acme.com" } },
+      { id: "c2", label: "personal", metadata: null },
+    ];
+    const { asked, holdsSameKey } = holder({});
+    expect(
+      await findConfirmedDuplicateConnection(
+        existing,
+        "Personal",
+        { email: "dana@acme.com" },
+        holdsSameKey,
+      ),
+    ).toBe(existing[1]);
+    expect(
+      await findConfirmedDuplicateConnection(
+        existing,
+        null,
+        undefined,
+        holdsSameKey,
+      ),
+    ).toBe(existing[0]);
+    expect(asked).toEqual([]);
+  });
+});
+
+describe("the form a connection was made in", () => {
+  it("reads a pasted key or account details, and nothing else", () => {
+    expect(extractConnectedWith({ connectedWith: "api_key" })).toBe("api_key");
+    expect(extractConnectedWith({ connectedWith: "credentials_import" })).toBe(
+      "credentials_import",
+    );
+    // A sign-in records none, and nothing else is taken for one.
+    expect(extractConnectedWith({ email: "sam@acme.com" })).toBeNull();
+    expect(extractConnectedWith({ connectedWith: "oauth" })).toBeNull();
+    expect(extractConnectedWith({ connectedWith: 1 })).toBeNull();
+    expect(extractConnectedWith(["api_key"])).toBeNull();
+    expect(extractConnectedWith(null)).toBeNull();
+  });
+});
+
+describe("what a connect form starts from", () => {
+  const fields = [
+    { name: "accessKeyId", prefill: true },
+    { name: "secretAccessKey", secret: true, prefill: true },
+    { name: "region", prefill: true },
+    { name: "label" },
+  ];
+
+  it("takes the marked fields' text, and never a secret field", () => {
+    expect(
+      connectFieldValues(fields, {
+        accessKeyId: "AKIAEXAMPLE",
+        secretAccessKey: "PLANTED",
+        region: "eu-west-2",
+        label: "prod",
+        accountId: "123456789012",
+      }),
+    ).toEqual({ accessKeyId: "AKIAEXAMPLE", region: "eu-west-2" });
+  });
+
+  it("skips what is empty, not text, or not there", () => {
+    expect(connectFieldValues(fields, { accessKeyId: "", region: 3 })).toEqual(
+      {},
+    );
+    expect(connectFieldValues(fields, null)).toEqual({});
+    expect(connectFieldValues(fields, ["eu-west-2"])).toEqual({});
   });
 });

@@ -14,6 +14,12 @@ export interface HttpResponse {
   readonly body: string;
   header(name: string): string | undefined;
   json(): unknown;
+  /**
+   * The gateway's own answer as it writes it for everyone: the body, or
+   * what stands under `onecli` in a body in the error format of the service
+   * called (`service-error-formats.test.ts`).
+   */
+  gatewayAnswer(): unknown;
 }
 
 /** Collapse Node's `string | string[] | undefined` header bag to lowercase strings. */
@@ -52,10 +58,19 @@ export const makeResponse = (
   status: number,
   headers: Readonly<Record<string, string>>,
   body: string,
-): HttpResponse => ({
-  status,
-  headers,
-  body,
-  header: (name: string) => headers[name.toLowerCase()],
-  json: () => JSON.parse(body) as unknown,
-});
+): HttpResponse => {
+  const json = () => JSON.parse(body) as unknown;
+  return {
+    status,
+    headers,
+    body,
+    header: (name: string) => headers[name.toLowerCase()],
+    json,
+    gatewayAnswer: () => {
+      const answer = json();
+      return typeof answer === "object" && answer !== null && "onecli" in answer
+        ? answer.onecli
+        : answer;
+    },
+  };
+};

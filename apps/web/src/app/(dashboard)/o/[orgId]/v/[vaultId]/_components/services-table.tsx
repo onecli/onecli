@@ -15,6 +15,8 @@ import { useLlmKeyRests } from "@/hooks/use-llm-key-rests";
 import type { Service } from "@/lib/api/v2-services";
 import { InPlaceLink } from "@/lib/components/in-place-link";
 import { restingUntil } from "@/lib/screens/services/llm-rest-words";
+import { PermissionAccess } from "@/lib/screens/services/permission-access";
+import { ReconnectAppButton } from "@/lib/screens/services/reconnect-app-button";
 import { ServiceActions } from "@/lib/screens/services/service-actions";
 import { ServiceName } from "@/lib/screens/services/service-name";
 import { useServicePanel } from "@/lib/screens/services/service-panel-place";
@@ -48,14 +50,18 @@ export interface ServicesTableProps {
 /**
  * A vault's services. Its columns are what `GET /v2/vaults/{id}/services`
  * returns, in kind order: apps, then LLM keys, then API keys, each by
- * name. On a narrow screen the hosts give way, and the name, Manage and
- * the row's menu stay. The name opens the service's panel over this list
- * (`ServicePanel`), Manage opens it on Permissions, and the menu is the
- * service's own, as in that panel (`ServiceActions`). Each of those links
- * is this page's address with the panel added, so the list under it keeps
- * its kind and its page. An app's row shows the app's mark and name, read
- * from the catalogue: the service carries only the app's id. The rows wait
- * for its first read, so an app never shows a key before its mark. A
+ * name. Permissions says what agents may do with each, as Read and Write
+ * (`PermissionAccess`). In a narrow table the hosts and Manage give way,
+ * and the name, Read and Write, and the row's menu stay. The name opens
+ * the service's panel over this list (`ServicePanel`), Read and Write and
+ * Manage open it on Permissions, and the menu is the service's own, as in
+ * that panel (`ServiceActions`). Each of those links is this page's
+ * address with the panel added, so the list under it keeps its kind and
+ * its page. An app's row shows the app's mark and name, read from the
+ * catalogue: the service carries only the app's id. The rows wait for its
+ * first read, so an app never shows a key before its mark. An app that
+ * must be signed in to again has its own Reconnect, on every screen, beside
+ * the tag that says so: in a column of its own it would narrow every name. A
  * resting LLM key says until when beside its name; the rests are read only
  * when the rows hold an LLM key.
  */
@@ -97,6 +103,7 @@ export const ServicesTable = ({
         <TableBody>
           {rows.map((service) => {
             const rest = rests.get(service.id);
+            const appName = appById(apps.data, service.app)?.name ?? null;
             return (
               <TableRow key={service.id}>
                 <TableCell className="max-w-0 whitespace-normal">
@@ -106,6 +113,16 @@ export const ServicesTable = ({
                     href={hrefOf(service.id)}
                     inPlace
                   >
+                    {service.state === "reauth_required" ? (
+                      // Over the name's link, which reaches across the cell.
+                      <span className="relative inline-flex">
+                        <ReconnectAppButton
+                          service={service}
+                          appName={appName}
+                          size="xs"
+                        />
+                      </span>
+                    ) : null}
                     {rest ? (
                       <Badge variant="ask">
                         {restingUntil(rest.until, now)}
@@ -118,35 +135,41 @@ export const ServicesTable = ({
                     ) : null}
                   </ServiceName>
                 </TableCell>
-                <TableCell className="hidden max-w-0 md:table-cell">
+                <TableCell className="hidden max-w-0 @2xl:table-cell">
                   <WorksOnChip hosts={service.hosts} />
                 </TableCell>
-                <TableCell className="text-right">
-                  <Button
-                    asChild
-                    variant="ghost"
-                    size="sm"
-                    className="text-muted-foreground hover:text-foreground"
-                  >
-                    <InPlaceLink
-                      href={hrefOf(service.id, "permissions")}
-                      aria-label={`Manage permissions of ${service.name}`}
-                    >
-                      <Settings2 aria-hidden="true" />
-                      Manage
-                    </InPlaceLink>
-                  </Button>
-                </TableCell>
-                <TableCell className="py-1 text-right">
-                  <ServiceActions
+                <TableCell>
+                  <PermissionAccess
                     service={service}
-                    appName={appById(apps.data, service.app)?.name ?? null}
-                    deleteWarning={deleteServiceWarning(
-                      vaultName,
-                      sessionCount,
-                    )}
-                    rowHref={hrefOf(service.id)}
+                    href={hrefOf(service.id, "permissions")}
                   />
+                </TableCell>
+                <TableCell className="py-1">
+                  <div className="flex items-center justify-end gap-1">
+                    <Button
+                      asChild
+                      variant="ghost"
+                      size="sm"
+                      className="text-muted-foreground hover:text-foreground hidden @lg:inline-flex"
+                    >
+                      <InPlaceLink
+                        href={hrefOf(service.id, "permissions")}
+                        aria-label={`Manage permissions of ${service.name}`}
+                      >
+                        <Settings2 aria-hidden="true" />
+                        Manage
+                      </InPlaceLink>
+                    </Button>
+                    <ServiceActions
+                      service={service}
+                      appName={appName}
+                      deleteWarning={deleteServiceWarning(
+                        vaultName,
+                        sessionCount,
+                      )}
+                      rowHref={hrefOf(service.id)}
+                    />
+                  </div>
                 </TableCell>
               </TableRow>
             );

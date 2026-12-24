@@ -233,7 +233,7 @@ fn corpus_keeps_the_workspace_only_reduction_slice() {
             })
         })
         .collect();
-    assert_eq!(workspace_only.len(), 16, "workspace-only slice drifted");
+    assert_eq!(workspace_only.len(), 17, "workspace-only slice drifted");
     let conditioned = workspace_only
         .iter()
         .filter(|c| {
@@ -250,7 +250,7 @@ fn corpus_keeps_the_workspace_only_reduction_slice() {
 #[test]
 fn corpus_engine_matches_expected() {
     let cases: Vec<Case> = serde_json::from_str(CORPUS).expect("parse policy-cases.json");
-    assert_eq!(cases.len(), 80, "corpus case count changed");
+    assert_eq!(cases.len(), 104, "corpus case count changed");
 
     for case in cases {
         let request = PolicyRequest {

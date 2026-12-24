@@ -333,4 +333,4 @@ pub(crate) async fn check(
 
 #[cfg(test)]
 #[path = "internal_sources_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -22,6 +22,7 @@ const by = (
     deleted: false,
     ...identity,
   },
+  mcpApp: null,
   ...over,
 });
 
@@ -45,6 +46,15 @@ describe("who started a session, as drawn", () => {
       "a person",
       by(null, { via: "dashboard", person: "Ada Lovelace" }),
       "Ada Lovelace",
+    ],
+    [
+      "a person who connected a chat app",
+      by(null, {
+        via: "mcp",
+        person: "Ada Lovelace",
+        mcpApp: { id: "claude", name: "Claude" },
+      }),
+      "Ada Lovelace from Claude",
     ],
     [
       "a removed account",

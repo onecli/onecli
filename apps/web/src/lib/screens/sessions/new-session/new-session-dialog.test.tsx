@@ -31,7 +31,7 @@ import type {
 import type { Service } from "@/lib/api/v2-services";
 import { aDevice } from "@/lib/account/devices/device-fixtures";
 import { aMachine, anAuthKey } from "@/lib/screens/machines/machine-fixtures";
-import { aService } from "@/lib/screens/services/service-fixtures";
+import { aService, aSummary } from "@/lib/screens/services/service-fixtures";
 import type { Vault } from "@/lib/api/v2-vaults";
 import { stubMatchMedia } from "@/test/match-media";
 import type { NewSessionVault } from "./new-session-vault";
@@ -477,7 +477,7 @@ describe("My computer", () => {
         app: "anthropic",
         name: "Team Anthropic key",
         state: "ready",
-        permissionSummary: { service: "allow", allow: 0, ask: 0, never: 0 },
+        permissionSummary: aSummary(),
         shared: { usable: true },
       },
     ];
@@ -526,7 +526,7 @@ describe("My computer", () => {
         app: "anthropic",
         name: "Team Anthropic key",
         state: "ready",
-        permissionSummary: { service: "allow", allow: 0, ask: 0, never: 0 },
+        permissionSummary: aSummary(),
         shared: { usable: true },
       },
     ];
@@ -564,7 +564,7 @@ describe("My computer", () => {
         app: "anthropic",
         name: "Team Anthropic key",
         state: "ready",
-        permissionSummary: { service: "allow", allow: 0, ask: 0, never: 0 },
+        permissionSummary: aSummary(),
         shared: { usable: true },
       },
     ];
@@ -735,6 +735,7 @@ describe("My computer", () => {
           paused: false,
           deleted: false,
         },
+        mcpApp: null,
       },
     });
     sessionsApi.list
@@ -756,6 +757,7 @@ describe("My computer", () => {
           latencyMs: 12,
           result: "allowed",
           approval: null,
+          answeredBy: null,
           serviceIds: ["svc1"],
           services: [],
         },
@@ -1221,12 +1223,7 @@ describe("Manual", () => {
       app: "anthropic",
       name: "Team Anthropic key",
       state: "ready" as const,
-      permissionSummary: {
-        service: "allow" as const,
-        allow: 0,
-        ask: 0,
-        never: 0,
-      },
+      permissionSummary: aSummary(),
       shared: { usable: true },
       ...over,
     });
@@ -1335,7 +1332,7 @@ describe("Manual", () => {
     servicesApi.list.mockResolvedValue(
       page([
         service(1, {
-          permissionSummary: { service: null, allow: 0, ask: 0, never: 0 },
+          permissionSummary: aSummary({ service: null }),
         }),
       ]),
     );

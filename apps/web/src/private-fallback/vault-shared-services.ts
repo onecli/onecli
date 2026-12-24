@@ -15,6 +15,7 @@ export const VaultSharedServices = (props: VaultSharedServicesProps) => {
 
 export interface SharedServiceOptionsAsk {
   vaultId: string | undefined;
+  organizationId?: string;
   enabled?: boolean;
   every?: boolean;
 }

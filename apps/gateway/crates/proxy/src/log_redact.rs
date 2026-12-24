@@ -1,4 +1,5 @@
-//! Credential-bearing query parameters, masked for log lines.
+//! Credential-bearing query parameters, masked for log lines and for the
+//! list of held requests a person's page reads.
 //!
 //! Some providers carry a live credential in the query string rather than a
 //! header: SharePoint upload sessions sign with `tempauth=`, Facebook takes
@@ -8,56 +9,21 @@
 //! request URL on most proxied calls, so without this the credential lands in
 //! the log store verbatim and stays there for as long as the logs are retained.
 //!
-//! Logging only. The forwarded request keeps its real query string or it
-//! would fail upstream, so callers mask the copy bound for `tracing` and never
-//! the value they send. Request telemetry is already safe: it stores the
-//! query-stripped path. Which names count is [`summary::is_url_credential`]'s
-//! call, the one list the approval card's query rows mask by too.
+//! Never the request itself. The forwarded request keeps its real query
+//! string or it would fail upstream, so callers mask the copy bound for
+//! `tracing` or for a person's page, and never the value they send. Request
+//! telemetry is already safe: it stores the query-stripped path. What counts
+//! as a credential is [`summary::mask_urls`]'s call, the one the approval
+//! card masks by too.
 
 use std::borrow::Cow;
 
-/// Shown in place of a masked value.
-const MASK: &str = "***";
-
-/// The name of a `name=value` query pair when that name marks a credential.
-fn credential_name(pair: &str) -> Option<&str> {
-    pair.split_once('=')
-        .map(|(name, _)| name)
-        .filter(|name| summary::is_url_credential(name))
-}
-
-/// `url` (a full URL or a bare path-and-query) with the value of every
-/// credential-looking query parameter replaced by `***`.
-///
-/// The scheme, host, path, parameter names and every other value are kept so
-/// the line is still useful. Borrowed unchanged when nothing needs masking
-/// (no query, or no credential in it): this runs on every proxied request.
-/// String-based on purpose: odd input must degrade to "logged, minus anything
-/// sensitive", never panic.
-pub(crate) fn redact_for_log(url: &str) -> Cow<'_, str> {
-    let Some((base, query)) = url.split_once('?') else {
-        return Cow::Borrowed(url);
-    };
-    if !query.split('&').any(|pair| credential_name(pair).is_some()) {
-        return Cow::Borrowed(url);
-    }
-    let mut masked = String::with_capacity(url.len());
-    masked.push_str(base);
-    masked.push('?');
-    for (i, pair) in query.split('&').enumerate() {
-        if i > 0 {
-            masked.push('&');
-        }
-        match credential_name(pair) {
-            Some(name) => {
-                masked.push_str(name);
-                masked.push('=');
-                masked.push_str(MASK);
-            }
-            None => masked.push_str(pair),
-        }
-    }
-    Cow::Owned(masked)
+/// `url` (a full URL or a bare path-and-query) with its credentials replaced
+/// by `***`. The scheme, host, path, parameter names and every other value
+/// are kept, so the line is still useful. Borrowed unchanged when nothing
+/// needs masking: this runs on every proxied request.
+pub fn redact_for_log(url: &str) -> Cow<'_, str> {
+    summary::mask_urls(url)
 }
 
 #[cfg(test)]
@@ -173,6 +139,12 @@ mod tests {
     fn odd_queries_degrade_safely() {
         let out = redact_for_log("https://x.test/y?&flag&&token=abc&");
         assert_eq!(out, "https://x.test/y?&flag&&token=***&");
+    }
+
+    #[test]
+    fn a_secret_in_front_of_the_host_is_masked() {
+        let out = redact_for_log("https://ada:LIVE@x.test/y?limit=5");
+        assert_eq!(out, "https://ada:***@x.test/y?limit=5");
     }
 
     #[test]

@@ -21,7 +21,8 @@ import { OVERVIEW_NUMBERS } from "./vault-overview-words";
  * then Newest activity with its link and the log's five rows, drawn by the
  * same pieces the page uses while its parts load. What waits on the person
  * and the card to start a session show only when there is something to
- * say, so the picture leaves them out. The route's `loading.tsx` and the
+ * say, so the picture leaves them out. The address for a chat app is last,
+ * under the log, and is left out too. The route's `loading.tsx` and the
  * screen's own first read draw this one picture.
  */
 export const VaultOverviewSkeleton = () => (

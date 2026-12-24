@@ -18,11 +18,14 @@ import { throughProxyReporting } from "../src/proxy.js";
 
 interface Scripted {
   readonly status: number;
+  /** The gateway's error code, which it sends in a header. */
+  readonly code?: string;
   readonly body: string;
 }
 
 const LOOKUP_TIMEOUT: Scripted = {
   status: 504,
+  code: "destination_lookup_timeout",
   body: JSON.stringify({
     error: "destination_lookup_timeout",
     message: "could not look up the host in time",
@@ -53,6 +56,9 @@ const sendTo = async (
     req.on("end", () => {
       res.writeHead(answer?.status ?? 500, {
         "content-type": "application/json",
+        ...(answer?.code === undefined
+          ? {}
+          : { "x-onecli-error": answer.code }),
       });
       res.end(answer?.body ?? "");
     });
@@ -86,6 +92,26 @@ describe("the harness retry on a name lookup timeout", () => {
     expect(outcome.retried).toEqual(["api.example.com"]);
   });
 
+  test("a lookup timeout in a service's own error format is sent once more too", async () => {
+    const outcome = await sendTo(
+      [
+        {
+          status: 200,
+          code: "destination_lookup_timeout",
+          body: JSON.stringify({
+            ok: false,
+            error: "destination_lookup_timeout",
+          }),
+        },
+        { status: 200, body: "{}" },
+      ],
+      "http://slack.com/api/chat.postMessage",
+    );
+    expect(outcome.body).toBe("{}");
+    expect(outcome.requests).toBe(2);
+    expect(outcome.retried).toEqual(["slack.com"]);
+  });
+
   test("a second lookup timeout is returned, never a third attempt", async () => {
     const outcome = await sendTo([LOOKUP_TIMEOUT], "http://api.example.com/a");
     expect(outcome.status).toBe(504);
@@ -97,34 +123,29 @@ describe("the harness retry on a name lookup timeout", () => {
   test.each<[string, Scripted]>([
     [
       "another 504 (the upstream stalled)",
-      { status: 504, body: JSON.stringify({ error: "upstream_timeout" }) },
+      {
+        status: 504,
+        code: "upstream_timeout",
+        body: JSON.stringify({ error: "upstream_timeout" }),
+      },
     ],
     [
-      "the same code under another status",
-      { status: 502, body: LOOKUP_TIMEOUT.body },
+      "the same answer, written by the service",
+      { status: 504, body: LOOKUP_TIMEOUT.body },
     ],
-    ["a 504 that is not JSON", { status: 504, body: "gateway timeout" }],
     [
       "a 504 whose code only contains the name",
       {
         status: 504,
+        code: "destination_lookup_timeout_x",
         body: JSON.stringify({ error: "destination_lookup_timeout_x" }),
-      },
-    ],
-    [
-      "the code somewhere else in the body",
-      {
-        status: 504,
-        body: JSON.stringify({
-          error: "upstream_timeout",
-          message: "destination_lookup_timeout",
-        }),
       },
     ],
     [
       "a refused destination",
       {
         status: 403,
+        code: "destination_not_allowed",
         body: JSON.stringify({ error: "destination_not_allowed" }),
       },
     ],

@@ -3,12 +3,12 @@ import { describe, expect, vi } from "vitest";
 import { DOOR_SECRET, recordFetch } from "../src/api.js";
 import { waitForApproval } from "../src/control.js";
 import type { GatewayHandle } from "../src/gateway.js";
-import { startHeldRequest } from "../src/proxy.js";
+import { keepRequest } from "../src/proxy.js";
 import { scenario, type Cx } from "../src/scenario.js";
 import { SIGN_IN_ENV, addSignedInPerson } from "../src/person.js";
 
 /**
- * The gateway's door for the api, for held approvals
+ * The gateway's door for the api, for calls that wait for a person
  * (`GET /internal/approvals/pending`, `POST /internal/approvals/{id}/decision`),
  * through the real binary.
  *
@@ -27,7 +27,7 @@ const WITH_DOOR = {
   env: { GATEWAY_INTERNAL_SECRET: DOOR_SECRET, ...SIGN_IN_ENV },
 };
 
-/** The owner's key (to watch the held call) and a rule that holds it. */
+/** The owner's key (to watch the waiting call) and a rule that asks for it. */
 const HELD_WORLD = {
   withApiKey: true,
   rules: [
@@ -95,26 +95,24 @@ const idsOf = (answer: Answer): string[] => {
   );
 };
 
-/** The owner's session makes a call that is held. */
-const holdOneCall = async (cx: Cx, gw: GatewayHandle) => {
+/** The owner's session makes a call that is kept for a person: it is
+ * answered `approval_pending` at once, and its card waits. The same call
+ * sent again after the decision (`kept.collect()`) gets the outcome. */
+const keepOneCall = async (cx: Cx, gw: GatewayHandle) => {
   const upstream = await cx.upstream();
   upstream.respond({ status: 200, body: JSON.stringify({ sent: true }) });
-  const held = await startHeldRequest(
-    gw.origin,
-    {
-      method: "POST",
-      url: upstream.url("/v1/send"),
-      token: cx.ids.sessionToken,
-      body: "{}",
-    },
-    300,
-  );
+  const kept = await keepRequest(gw.origin, {
+    method: "POST",
+    url: upstream.url("/v1/send"),
+    token: cx.ids.sessionToken,
+    body: "{}",
+  });
   const approval = await waitForApproval(gw, cx.ids.apiKey);
-  return { upstream, held, approval };
+  return { upstream, kept, approval };
 };
 
-/** The held call is still held: listed, and nothing reached the upstream. */
-const expectStillHeld = async (
+/** The call still waits for a person: listed, and nothing reached the upstream. */
+const expectStillWaiting = async (
   cx: Cx,
   gw: GatewayHandle,
   approvalId: string,
@@ -186,13 +184,41 @@ const withApiClient = async <T>(
   }
 };
 
-describe("the gateway's door for the api: held approvals", () => {
+describe("the gateway's door for the api: waiting approvals", () => {
+  scenario(
+    "a person's page reads a call's address with the credentials of its query masked",
+    async (cx) => {
+      await cx.seed(HELD_WORLD);
+      const gw = await cx.startGateway(WITH_DOOR);
+      const upstream = await cx.upstream();
+      upstream.respond({ status: 200, body: JSON.stringify({ sent: true }) });
+      await keepRequest(gw.origin, {
+        method: "POST",
+        url: upstream.url("/v1/send?key=live-key&page=2"),
+        token: cx.ids.sessionToken,
+        body: "{}",
+      });
+      // A program that answers with its own key reads the call whole.
+      const whole = await waitForApproval(gw, cx.ids.apiKey);
+      expect(whole.url).toContain("/v1/send?key=live-key&page=2");
+
+      // The list a person's page is drawn from never holds the key.
+      const list = await pending(gw.origin, {
+        workspaceId: cx.ids.vault,
+        userId: cx.ids.user,
+      });
+      expect(list.status).toBe(200);
+      expect(idsOf(list)).toEqual([whole.id]);
+      expect(list.text).toContain("/v1/send?key=***&page=2");
+      expect(list.text).not.toContain("live-key");
+    },
+  );
   scenario(
     "the api's own client lists and decides by the door, with no key of the person",
     async (cx) => {
       await cx.seed(HELD_WORLD);
       const gw = await cx.startGateway(WITH_DOOR);
-      const { upstream, held, approval } = await holdOneCall(cx, gw);
+      const { upstream, kept, approval } = await keepOneCall(cx, gw);
       const member = await addSignedInPerson(cx, "m", { member: true });
       const stranger = await addSignedInPerson(cx, "x");
       const as = (userId: string) => ({
@@ -223,7 +249,7 @@ describe("the gateway's door for the api: held approvals", () => {
               decision: "approve",
             }),
           ).toEqual({ outcome: "unauthorized" });
-          await expectStillHeld(cx, gw, approval.id, upstream);
+          await expectStillWaiting(cx, gw, approval.id, upstream);
 
           expect(
             await client.decideApprovalAtGateway({
@@ -232,7 +258,7 @@ describe("the gateway's door for the api: held approvals", () => {
               decision: "approve",
             }),
           ).toEqual({ outcome: "decided" });
-          expect((await held.response).status).toBe(200);
+          expect((await kept.collect()).status).toBe(200);
           expect(await upstream.waitForRequests(1)).toHaveLength(1);
           const log = await decidedLog(cx, approval.id, "approval_approved");
           expect(log.approved_by).toBe(member.id);
@@ -255,7 +281,7 @@ describe("the gateway's door for the api: held approvals", () => {
     async (cx) => {
       await cx.seed(HELD_WORLD);
       const gw = await cx.startGateway(WITH_DOOR);
-      const { upstream, approval } = await holdOneCall(cx, gw);
+      const { upstream, approval } = await keepOneCall(cx, gw);
       const actor = {
         workspaceId: cx.ids.vault,
         userId: cx.ids.user,
@@ -278,14 +304,14 @@ describe("the gateway's door for the api: held approvals", () => {
           ).rejects.toThrow("HTTP 401");
         },
       );
-      await expectStillHeld(cx, gw, approval.id, upstream);
+      await expectStillWaiting(cx, gw, approval.id, upstream);
     },
   );
 
   scenario("an api with no secret is refused as unavailable", async (cx) => {
     await cx.seed(HELD_WORLD);
     const gw = await cx.startGateway(WITH_DOOR);
-    const { upstream, held, approval } = await holdOneCall(cx, gw);
+    const { upstream, kept, approval } = await keepOneCall(cx, gw);
     const actor = {
       workspaceId: cx.ids.vault,
       userId: cx.ids.user,
@@ -316,7 +342,7 @@ describe("the gateway's door for the api: held approvals", () => {
       // No request left the api, to the gateway or anywhere else.
       expect(sent.calls).toEqual([]);
     });
-    await expectStillHeld(cx, gw, approval.id, upstream);
+    await expectStillWaiting(cx, gw, approval.id, upstream);
 
     // Positive control: the same call, the same gateway, an api that
     // holds the secret. The held call is listed and decided by the door.
@@ -337,7 +363,7 @@ describe("the gateway's door for the api: held approvals", () => {
         ).toEqual({ outcome: "decided" });
       },
     );
-    expect((await held.response).status).toBe(200);
+    expect((await kept.collect()).status).toBe(200);
     expect(await upstream.waitForRequests(1)).toHaveLength(1);
   });
 
@@ -346,7 +372,7 @@ describe("the gateway's door for the api: held approvals", () => {
     async (cx) => {
       await cx.seed(HELD_WORLD);
       const gw = await cx.startGateway(WITH_DOOR);
-      const { upstream, held, approval } = await holdOneCall(cx, gw);
+      const { upstream, kept, approval } = await keepOneCall(cx, gw);
       const names = { workspaceId: cx.ids.vault, userId: cx.ids.user };
 
       // The same rows the person's own key reads.
@@ -366,7 +392,7 @@ describe("the gateway's door for the api: held approvals", () => {
       });
       expect(decided.status).toBe(200);
       expect(JSON.parse(decided.text)).toEqual({ success: true });
-      expect((await held.response).status).toBe(200);
+      expect((await kept.collect()).status).toBe(200);
       expect(await upstream.waitForRequests(1)).toHaveLength(1);
 
       // Recorded in the person's name, not the api's.
@@ -392,7 +418,7 @@ describe("the gateway's door for the api: held approvals", () => {
   scenario("denies in the name of the person the api names", async (cx) => {
     await cx.seed(HELD_WORLD);
     const gw = await cx.startGateway(WITH_DOOR);
-    const { upstream, held, approval } = await holdOneCall(cx, gw);
+    const { upstream, kept, approval } = await keepOneCall(cx, gw);
 
     const decided = await decide(gw.origin, approval.id, {
       workspaceId: cx.ids.vault,
@@ -400,7 +426,7 @@ describe("the gateway's door for the api: held approvals", () => {
       decision: "deny",
     });
     expect(decided.status).toBe(200);
-    const denied = await held.response;
+    const denied = await kept.collect();
     expect(denied.status).toBe(403);
     expect(denied.json()).toMatchObject({ error: "manual_approval_denied" });
     expect(upstream.requests()).toHaveLength(0);
@@ -412,7 +438,7 @@ describe("the gateway's door for the api: held approvals", () => {
     await cx.seed(HELD_WORLD);
     const gw = await cx.startGateway(WITH_DOOR);
     const person = await addSignedInPerson(cx, "s", { member: true });
-    const { upstream, held, approval } = await holdOneCall(cx, gw);
+    const { upstream, kept, approval } = await keepOneCall(cx, gw);
     const names = { workspaceId: cx.ids.vault, userId: cx.ids.user };
 
     const refused: Record<string, Record<string, string>> = {
@@ -443,7 +469,7 @@ describe("the gateway's door for the api: held approvals", () => {
       );
       expect(decided.status, who).toBe(401);
     }
-    await expectStillHeld(cx, gw, approval.id, upstream);
+    await expectStillWaiting(cx, gw, approval.id, upstream);
 
     // A gateway with no secret has no door, whatever is sent.
     const shut = await cx.startGateway({ env: {} });
@@ -471,7 +497,7 @@ describe("the gateway's door for the api: held approvals", () => {
       decision: "approve",
     });
     expect(decided.status).toBe(200);
-    expect((await held.response).status).toBe(200);
+    expect((await kept.collect()).status).toBe(200);
   });
 
   scenario(
@@ -480,7 +506,7 @@ describe("the gateway's door for the api: held approvals", () => {
       await cx.seed(HELD_WORLD);
       const gw = await cx.startGateway(WITH_DOOR);
       const { prisma } = cx.db;
-      const { upstream, held, approval } = await holdOneCall(cx, gw);
+      const { upstream, kept, approval } = await keepOneCall(cx, gw);
 
       // A second member, accepted while they are one.
       const member = await addSignedInPerson(cx, "m", { member: true });
@@ -605,14 +631,14 @@ describe("the gateway's door for the api: held approvals", () => {
       expect(sideways.text).toBe(crossed.text);
 
       // Nothing above let the call through.
-      await expectStillHeld(cx, gw, approval.id, upstream);
+      await expectStillWaiting(cx, gw, approval.id, upstream);
       const done = await decide(gw.origin, approval.id, {
         workspaceId: cx.ids.vault,
         userId: cx.ids.user,
         decision: "deny",
       });
       expect(done.status).toBe(200);
-      expect((await held.response).status).toBe(403);
+      expect((await kept.collect()).status).toBe(403);
       expect(upstream.requests()).toHaveLength(0);
     },
   );
@@ -620,7 +646,7 @@ describe("the gateway's door for the api: held approvals", () => {
   scenario("refuses a call it cannot read", async (cx) => {
     await cx.seed(HELD_WORLD);
     const gw = await cx.startGateway(WITH_DOOR);
-    const { upstream, held, approval } = await holdOneCall(cx, gw);
+    const { upstream, kept, approval } = await keepOneCall(cx, gw);
     const names = { workspaceId: cx.ids.vault, userId: cx.ids.user };
     const long = "w".repeat(201);
 
@@ -689,12 +715,12 @@ describe("the gateway's door for the api: held approvals", () => {
     });
     expect(atLimit.status).toBe(403);
 
-    await expectStillHeld(cx, gw, approval.id, upstream);
+    await expectStillWaiting(cx, gw, approval.id, upstream);
     expect(
       (await decide(gw.origin, approval.id, { ...names, decision: "deny" }))
         .status,
     ).toBe(200);
-    expect((await held.response).status).toBe(403);
+    expect((await kept.collect()).status).toBe(403);
   });
 
   scenario("are not opened to a browser on another origin", async (cx) => {

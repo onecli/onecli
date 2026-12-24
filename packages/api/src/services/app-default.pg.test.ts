@@ -102,6 +102,10 @@ const liveRules = async (vaultId = VAULT) => {
   });
 };
 
+/** The tools a rule names. None: the service's own row. */
+const toolsOf = (rule: Awaited<ReturnType<typeof liveRules>>[number]) =>
+  rule.targets[0]?.appTools;
+
 const generationOf = async (vaultId = VAULT) =>
   (
     await db.policyRuleV2.aggregate({
@@ -279,14 +283,15 @@ describe.skipIf(!PROOF_URL)(
 
       const rules = await liveRules();
       const classes = [...permissions.toolClassesOf("attio")];
-      // One row per tool, in catalog order, then the service's own row, last:
-      // every one allowed, each tool under its own name.
-      expect(rules).toHaveLength(classes.length + 1);
-      expect(
-        rules
-          .slice(0, -1)
-          .map((r) => [r.targets[0]?.appTools, permissions.levelOfRule(r)]),
-      ).toEqual(classes.map(([tool]) => [[tool], "allow"]));
+      // One row per tool, then the service's own row, last: every one
+      // allowed, each tool under its own name. `permission-tool-order.test.ts`
+      // pins the order of the tool rows.
+      expect(rules.slice(0, -1).map(toolsOf).sort()).toEqual(
+        classes.map(([tool]) => [tool]).sort(),
+      );
+      expect(rules.map((r) => permissions.levelOfRule(r))).toEqual(
+        rules.map(() => "allow"),
+      );
       expect(classes.some(([, c]) => c === "write")).toBe(true);
       const last = rules.at(-1);
       expect(last?.targets[0]?.appTools).toEqual([]);
@@ -324,10 +329,12 @@ describe.skipIf(!PROOF_URL)(
         }),
       ).toBe(0);
       const rules = await liveRules();
-      expect(rules.map((r) => r.targets[0]?.appTools)).toEqual([
-        ...[...permissions.toolClassesOf("attio")].map(([t]) => [t]),
-        [],
-      ]);
+      expect(rules.map(toolsOf).sort()).toEqual(
+        [
+          [],
+          ...[...permissions.toolClassesOf("attio")].map(([t]) => [t]),
+        ].sort(),
+      );
     });
 
     it("a gate that fails for any reason does not stop the connect", async () => {

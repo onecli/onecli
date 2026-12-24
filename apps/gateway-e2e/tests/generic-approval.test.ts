@@ -1,7 +1,7 @@
 import { describe, expect } from "vitest";
 
 import { decideApproval, waitForApproval } from "../src/control.js";
-import { startHeldRequest } from "../src/proxy.js";
+import { keepRequest } from "../src/proxy.js";
 import { scenario, type Cx } from "../src/scenario.js";
 
 const approvalWorld = (host: string) => ({
@@ -64,23 +64,19 @@ describe("generic approval cards over the wire", () => {
       });
       const gw = await cx.startGateway();
       // Plain HTTP avoids record enrichment. Denial prevents provider access.
-      const held = await startHeldRequest(
-        gw.origin,
-        {
-          method: "POST",
-          url: "http://api.zoom.us/v2/users/me/meetings",
-          token: cx.ids.sessionToken,
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ topic: "Hermetic review", duration: 30 }),
-        },
-        300,
-      );
+      const kept = await keepRequest(gw.origin, {
+        method: "POST",
+        url: "http://api.zoom.us/v2/users/me/meetings",
+        token: cx.ids.sessionToken,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ topic: "Hermetic review", duration: 30 }),
+      });
       const approval = await waitForApproval(gw, cx.ids.apiKey);
       expect(approval.summary?.kind).toBe("event");
       const pending = await waitForLog(cx, approval.id, "approval_pending");
       expect(pending.extraData).toMatchObject({ card: "dedicated" });
       await decideApproval(gw, cx.ids.apiKey, approval.id, "deny");
-      expect((await held.response).status).toBe(403);
+      expect((await kept.collect()).status).toBe(403);
       const denied = await waitForLog(cx, approval.id, "approval_denied");
       expect(denied.id).toBe(pending.id);
       expect(denied.extraData).toMatchObject({ card: "dedicated" });
@@ -94,17 +90,13 @@ describe("generic approval cards over the wire", () => {
       const gw = await cx.startGateway();
       const password = "multipart-secret-sentinel";
       const body = `--E2E\r\nContent-Disposition: form-data; name="password"\r\n\r\n${password}\r\n--E2E--\r\n`;
-      const held = await startHeldRequest(
-        gw.origin,
-        {
-          method: "POST",
-          url: upstream.url("/v1/uploads"),
-          token: cx.ids.sessionToken,
-          headers: { "content-type": "multipart/form-data; boundary=E2E" },
-          body,
-        },
-        300,
-      );
+      const kept = await keepRequest(gw.origin, {
+        method: "POST",
+        url: upstream.url("/v1/uploads"),
+        token: cx.ids.sessionToken,
+        headers: { "content-type": "multipart/form-data; boundary=E2E" },
+        body,
+      });
       const approval = await waitForApproval(gw, cx.ids.apiKey);
       expect(approval.summary?.details).toContainEqual({
         label: "Body",
@@ -135,7 +127,7 @@ describe("generic approval cards over the wire", () => {
       expect(
         (await decideApproval(gw, cx.ids.apiKey, approval.id, "deny")).status,
       ).toBe(200);
-      expect((await held.response).status).toBe(403);
+      expect((await kept.collect()).status).toBe(403);
       const denied = await waitForLog(cx, approval.id, "approval_denied");
       expect(denied.id).toBe(pending.id);
       expect(denied.extraData).toMatchObject({ card: "generic" });
@@ -160,17 +152,13 @@ describe("generic approval cards over the wire", () => {
         ],
       });
       const gw = await cx.startGateway();
-      const held = await startHeldRequest(
-        gw.origin,
-        {
-          method: "POST",
-          url: upstream.url("/v1/notes?topic=e2e"),
-          token: cx.ids.sessionToken,
-          headers: { "content-type": "application/json" },
-          body: "{}",
-        },
-        300,
-      );
+      const kept = await keepRequest(gw.origin, {
+        method: "POST",
+        url: upstream.url("/v1/notes?topic=e2e"),
+        token: cx.ids.sessionToken,
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
       const approval = await waitForApproval(gw, cx.ids.apiKey);
       // The card shows the request as the agent sent it, before injection.
       expect(new URL(approval.url).pathname).toBe("/v1/notes");
@@ -182,7 +170,7 @@ describe("generic approval cards over the wire", () => {
       expect(upstream.requests()).toHaveLength(0);
 
       await decideApproval(gw, cx.ids.apiKey, approval.id, "approve");
-      expect((await held.response).status).toBe(200);
+      expect((await kept.collect()).status).toBe(200);
       const seen = upstream.requests();
       expect(seen).toHaveLength(1);
       const sent = new URL(seen[0]?.url ?? "/", "http://upstream");
@@ -197,19 +185,15 @@ describe("generic approval cards over the wire", () => {
       const upstream = await cx.upstream();
       await cx.seed(approvalWorld("127.0.0.1"));
       const gw = await cx.startGateway();
-      const held = await startHeldRequest(
-        gw.origin,
-        {
-          method: "POST",
-          url: upstream.url(
-            "/v1/search?password=query-password-sentinel&api_key=query-key-sentinel&query=red%20shoes",
-          ),
-          token: cx.ids.sessionToken,
-          headers: { "content-type": "application/json" },
-          body: "{}",
-        },
-        300,
-      );
+      const kept = await keepRequest(gw.origin, {
+        method: "POST",
+        url: upstream.url(
+          "/v1/search?password=query-password-sentinel&api_key=query-key-sentinel&query=red%20shoes",
+        ),
+        token: cx.ids.sessionToken,
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
       const approval = await waitForApproval(gw, cx.ids.apiKey);
       expect(approval.summary?.details).toContainEqual({
         label: "Query",
@@ -228,8 +212,51 @@ describe("generic approval cards over the wire", () => {
       expect(summary).not.toContain("query-password-sentinel");
       expect(summary).not.toContain("query-key-sentinel");
       await decideApproval(gw, cx.ids.apiKey, approval.id, "deny");
-      expect((await held.response).status).toBe(403);
+      expect((await kept.collect()).status).toBe(403);
       expect(upstream.requests()).toHaveLength(0);
+    },
+  );
+
+  scenario(
+    "a URL in a body shows no credential to the person, and the upstream gets it whole",
+    async (cx) => {
+      const upstream = await cx.upstream();
+      await cx.seed(approvalWorld("127.0.0.1"));
+      const gw = await cx.startGateway();
+      const secret = "url-key-sentinel";
+      const body = JSON.stringify({
+        name: "sync",
+        callback: `https://hooks.example.com/in?page=2&key=${secret}`,
+      });
+      const kept = await keepRequest(gw.origin, {
+        method: "POST",
+        url: upstream.url("/v1/webhooks"),
+        token: cx.ids.sessionToken,
+        headers: { "content-type": "application/json" },
+        body,
+      });
+      const approval = await waitForApproval(gw, cx.ids.apiKey);
+      const shown = "https://hooks.example.com/in?page=2&key=***";
+      expect(approval.summary?.details).toContainEqual({
+        label: "Callback",
+        value: shown,
+      });
+      const response = await fetch(`${gw.origin}/v1/approvals/pending`, {
+        headers: { authorization: `Bearer ${cx.ids.apiKey}` },
+      });
+      const payload: unknown = await response.json();
+      expect(payload).toMatchObject({
+        requests: [
+          {
+            rawBody: { text: expect.stringContaining(shown), redacted: true },
+          },
+        ],
+      });
+      expect(JSON.stringify(payload)).not.toContain(secret);
+
+      await decideApproval(gw, cx.ids.apiKey, approval.id, "approve");
+      expect((await kept.collect()).status).toBe(200);
+      expect(upstream.requests().map((r) => r.body)).toEqual([body]);
     },
   );
 });

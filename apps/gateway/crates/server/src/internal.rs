@@ -371,7 +371,8 @@ fn invalid_names() -> Response {
 }
 
 /// `GET /internal/approvals/pending?workspaceId=&userId=`. The workspace's
-/// held approvals right now, in the shape of `GET /v1/approvals/pending`.
+/// held approvals right now, in the shape of `GET /v1/approvals/pending`,
+/// with each call's address as a person may read it ([`page_answer`]).
 /// Never a long poll: the API asks once and answers its own caller.
 pub(crate) async fn pending_approvals(
     _caller: InternalCaller,
@@ -416,10 +417,29 @@ pub(crate) async fn pending_approvals(
             .list_pending(&organization_id, &query.workspace_id)
             .await;
         info!(count = pending.len(), "approval poll completed");
-        crate::pending_answer(&pending).into_response()
+        page_answer(&pending).into_response()
     }
     .instrument(span)
     .await
+}
+
+/// The list of held approvals as a person's page reads it: each call's
+/// `path` and `url` with the credentials of its query masked, the way a log
+/// line's are and the card's own query rows are.
+///
+/// Everyone who may answer a vault's requests reads this list, and a key or
+/// a signature in a call's address is not for them. A program that answers
+/// with its own key (`GET /v1/approvals/pending`) reads the request whole,
+/// as it always has.
+pub(crate) fn page_answer(pending: &[approval::PendingApproval]) -> Json<serde_json::Value> {
+    let Json(mut answer) = crate::pending_answer(pending);
+    let rows = answer["requests"].as_array_mut().into_iter().flatten();
+    for (row, held) in rows.zip(pending) {
+        let path = proxy::log_redact::redact_for_log(&held.path);
+        row["url"] = format!("{}://{}{path}", held.scheme, held.host).into();
+        row["path"] = path.into_owned().into();
+    }
+    Json(answer)
 }
 
 /// `POST /internal/approvals/{id}/decision`, body

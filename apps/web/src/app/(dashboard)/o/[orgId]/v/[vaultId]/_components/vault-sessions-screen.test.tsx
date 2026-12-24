@@ -222,6 +222,7 @@ describe("a vault's Agent sessions", () => {
             keyName: "CI key",
             yourKey: null,
             identity: null,
+            mcpApp: null,
           },
         }),
       ]),
@@ -600,6 +601,7 @@ describe("ending a session from the list", () => {
           keyName: "CI key",
           yourKey: null,
           identity: null,
+          mcpApp: null,
         },
       }),
     );

@@ -1,3 +1,4 @@
+import { DEFAULT_AWS_REGION } from "./aws";
 import type { AppDefinition, OAuthExchangeResult } from "./types";
 
 const AWS_ROLE_ARN_PATTERN = /^arn:aws:iam::\d{12}:role\/.+$/;
@@ -6,7 +7,9 @@ const AWS_REGION_PATTERN = /^[a-z]{2}(-[a-z0-9]+){1,3}$/;
 const exchangeCredentials = async (
   fields: Record<string, string>,
 ): Promise<OAuthExchangeResult> => {
-  const { roleArn, externalId, region } = fields;
+  const roleArn = fields.roleArn?.trim();
+  const { externalId } = fields;
+  const region = fields.region?.trim() || DEFAULT_AWS_REGION;
 
   if (!roleArn) {
     throw new Error("Role ARN is required");
@@ -19,9 +22,6 @@ const exchangeCredentials = async (
     throw new Error(
       "Could not resolve this organization's AWS external ID. Please try again.",
     );
-  }
-  if (!region) {
-    throw new Error("Default region is required");
   }
   if (!AWS_ROLE_ARN_PATTERN.test(roleArn)) {
     throw new Error(
@@ -49,6 +49,9 @@ const exchangeCredentials = async (
       username: roleName,
       name: `AWS ${accountId} (${region})`,
       region,
+      // The form starts from it on a reconnect. It names the role and lets
+      // nobody assume it: the external id does that, and is not here.
+      roleArn,
       accountId,
       tags: [region, accountId],
     },
@@ -72,12 +75,18 @@ export const awsRole: AppDefinition = {
         label: "Role ARN",
         description: "The ARN of the IAM role in your AWS account",
         placeholder: "arn:aws:iam::123456789012:role/OneCLI-Agent-Role",
+        prefill: true,
       },
       {
+        // Under Advanced, already filled: few requests need it.
         name: "region",
         label: "Default Region",
-        description: "AWS region for requests (e.g., us-east-1)",
-        placeholder: "us-east-1",
+        description:
+          "Used for requests whose address names no region. Most name their own.",
+        placeholder: DEFAULT_AWS_REGION,
+        optional: true,
+        defaultValue: DEFAULT_AWS_REGION,
+        prefill: true,
       },
     ],
     exchangeCredentials,

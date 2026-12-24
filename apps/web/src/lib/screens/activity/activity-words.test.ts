@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  answererWords,
   sessionWords,
   daysBounds,
   fromOf,
@@ -15,6 +16,7 @@ import {
   steppedIn,
   timeSpanFrom,
   waitedFor,
+  type ApprovalOutcome,
 } from "./activity-words";
 import { activityHref, logHref, vaultActivityHref } from "./log-href";
 
@@ -24,6 +26,18 @@ describe("how long a request has waited", () => {
     expect(waitedFor("2026-11-27T14:56:00.000Z", now)).toBe("4 min");
     expect(waitedFor("2026-11-27T12:00:00.000Z", now)).toBe("3 h");
     expect(waitedFor("2026-11-27T14:59:59.000Z", now)).toBe("just now");
+  });
+});
+
+describe("who answered a held request", () => {
+  it("is their name, marked once they left, and no name for a person who is gone", () => {
+    expect(answererWords({ person: "Dana Levi", left: false })).toBe(
+      "Dana Levi",
+    );
+    expect(answererWords({ person: "Dana Levi", left: true })).toBe(
+      "Dana Levi (left)",
+    );
+    expect(answererWords({ person: null, left: true })).toBe("A former member");
   });
 });
 
@@ -73,16 +87,23 @@ describe("activity words", () => {
   });
 
   it("says how a held request ended, and that it asked while that is not known", () => {
-    const held = (approval: "approved" | "denied" | "expired" | null) =>
+    const held = (approval: ApprovalOutcome | null) =>
       outcomeWords({ result: "approval", approval });
     expect(held("approved")).toBe("Approved");
     expect(held("denied")).toBe("Denied");
     expect(held("expired")).toBe("Ran out");
+    expect(held("cancelled")).toBe("Cancelled");
     expect(held(null)).toBe("Asked for approval");
   });
 
   it("words every other result as before, whatever the row says of an approval", () => {
-    for (const approval of ["approved", "denied", "expired", null] as const) {
+    for (const approval of [
+      "approved",
+      "denied",
+      "expired",
+      "cancelled",
+      null,
+    ] as const) {
       expect(outcomeWords({ result: "allowed", approval })).toBe("Allowed");
       expect(outcomeWords({ result: "blocked", approval })).toBe("Blocked");
       expect(outcomeWords({ result: "rate_limited", approval })).toBe(
@@ -92,17 +113,24 @@ describe("activity words", () => {
     }
   });
 
-  it("colours a held request by how it ended: approved as allowed, denied as blocked, the rest as asked", () => {
-    const held = (approval: "approved" | "denied" | "expired" | null) =>
+  it("colours a held request by how it ended: approved as allowed, denied as blocked, the rest (ran out, cancelled, not known) as asked", () => {
+    const held = (approval: ApprovalOutcome | null) =>
       outcomeVariant({ result: "approval", approval });
     expect(held("approved")).toBe("allow");
     expect(held("denied")).toBe("never");
     expect(held("expired")).toBe("ask");
+    expect(held("cancelled")).toBe("ask");
     expect(held(null)).toBe("ask");
   });
 
   it("colours every other result as before, whatever the row says of an approval", () => {
-    for (const approval of ["approved", "denied", "expired", null] as const) {
+    for (const approval of [
+      "approved",
+      "denied",
+      "expired",
+      "cancelled",
+      null,
+    ] as const) {
       expect(outcomeVariant({ result: "blocked", approval })).toBe("never");
       expect(outcomeVariant({ result: "rate_limited", approval })).toBe("ask");
     }

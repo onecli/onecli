@@ -2,6 +2,12 @@ import { db } from "@onecli/db";
 import type { AuthContext } from "../providers/types";
 import { LAST_SEEN_WINDOW_MS } from "../lib/last-seen-window";
 import { alwaysAllowApprovals } from "./always-allow-service";
+import {
+  AUDIT_ACTIONS,
+  AUDIT_RESOURCES,
+  AUDIT_SOURCE,
+  withAuditFirst,
+} from "./audit-service";
 import { ServiceError } from "./errors";
 import {
   decideApprovalAtGateway,
@@ -26,7 +32,9 @@ import { assertHeldCallsStand, heldCallStandings } from "./held-call-standing";
  * Where the door is not set up, a call is refused as unavailable.
  *
  * What is answered about a held request is what it asks for: method, host,
- * path and the gateway's own summary of it. Its headers and its body are
+ * path and the gateway's own summary of it. The path comes with the
+ * credentials of its query masked: the gateway masks them in the list it
+ * gives here. Its headers and its body are
  * never read here: the client that reads the gateway drops them.
  */
 
@@ -41,7 +49,11 @@ export const APPROVAL_VAULTS_SCANNED = 1000;
 /** How many of those calls run at once. */
 const GATEWAY_CALLS_AT_ONCE = 5;
 
-export type ApprovalDecision = "approve" | "deny" | "always_allow";
+export type ApprovalDecision =
+  | "approve"
+  | "deny"
+  | "always_allow"
+  | "approve_command";
 
 /** The caller, as the approval calls need it. */
 export type ApprovalCaller = Pick<
@@ -59,6 +71,16 @@ export interface ApprovalView {
   /** The service and tool an "always allow" would change. `null`: none. */
   serviceId: string | null;
   tool: string | null;
+  /** The command line the call came from (`onecli exec`), as the agent
+   * gave it. `null`: none, and `approve_command` is then refused. */
+  command: string | null;
+  /** true: the gateway could not keep the call and nothing waits for it.
+   * `approve` is refused: its command is approved, or it is denied. */
+  commandOnly: boolean;
+  /** true: the request only reads, as the gateway judged it, so approving
+   * its command covers that command's reads only. false: it covers every
+   * call of the command to the same service, or there is no command. */
+  commandReadsOnly: boolean;
   request: {
     method: string;
     host: string;
@@ -72,6 +94,14 @@ export interface ApprovalView {
   };
   createdAt: string | null;
   expiresAt: string | null;
+  /** true: nothing waits on a connection. OneCLI kept the call and sends
+   * it on approval, unless `commandOnly` (then nothing of it is kept).
+   * false: the agent's connection waits. */
+  kept: boolean;
+  /** `sending`: approved and on its way. It can no longer be answered. */
+  state: GatewayPendingApproval["state"];
+  /** `unreachable`: the last approval could not reach the service. */
+  sendFailure: GatewayPendingApproval["sendFailure"];
   status: "pending";
 }
 
@@ -101,6 +131,9 @@ const toView = (
     app: row.app ?? null,
     serviceId: row.alwaysAllowTool?.serviceId ?? null,
     tool: row.alwaysAllowTool?.toolId ?? null,
+    command: row.command ?? null,
+    commandOnly: row.commandOnly,
+    commandReadsOnly: row.commandReadsOnly,
     request: {
       method: row.method ?? "",
       host: row.host ?? "",
@@ -110,6 +143,9 @@ const toView = (
     },
     createdAt: row.createdAt ?? null,
     expiresAt: row.expiresAt ?? null,
+    kept: row.kept,
+    state: row.state,
+    sendFailure: row.sendFailure,
     status: "pending",
   };
 };
@@ -174,15 +210,14 @@ const actorOn = (caller: ApprovalCaller, vaultId: string) => ({
 
 /**
  * The calls the gateway holds on one vault that still wait on a person,
- * asked in the name of `userId`. The one read behind the person's list and
- * a session's own list, so both show the same calls.
+ * asked in the name of `userId`.
  *
- * The person was checked against the vault by the caller, or is the one a
- * session's token answers for. The gateway checks them again on its side.
+ * The person was checked against the vault by the caller. The gateway
+ * checks them again on its side.
  * A gateway that did not answer, or refused the person, is
  * `GatewayUnavailableError`: never "nothing waits".
  */
-export const heldCallsWaiting = async (scope: {
+const heldCallsWaiting = async (scope: {
   userId: string;
   organizationId: string;
   vaultId: string;
@@ -199,17 +234,25 @@ export const heldCallsWaiting = async (scope: {
   } catch {
     throw new GatewayUnavailableError();
   }
+  return callsThatStand({ organizationId, vaultId }, rows);
+};
+
+/**
+ * Of the calls the gateway answered for one vault, the ones a person's
+ * answer can still release.
+ */
+export const callsThatStand = async (
+  scope: { organizationId: string; vaultId: string },
+  rows: readonly GatewayPendingApproval[],
+): Promise<GatewayPendingApproval[]> => {
   // The gateway answers the named vault only. A row that names another
   // vault is dropped, never shown under this one.
   const onVault = rows.filter(
-    (row) => !row.workspaceId || row.workspaceId === vaultId,
+    (row) => !row.workspaceId || row.workspaceId === scope.vaultId,
   );
   // A call whose session is over, or lost the service it uses, waits on
   // nobody: no answer can release it, so it is not shown or counted.
-  const standings = await heldCallStandings(
-    { organizationId, vaultId },
-    onVault,
-  );
+  const standings = await heldCallStandings(scope, onVault);
   return onVault.filter((row) => standings.get(row.id) === "stands");
 };
 
@@ -286,6 +329,10 @@ const NOT_WAITING = "No such request is waiting on this vault.";
 const cannotAnswer = () =>
   new ServiceError("FORBIDDEN", "You cannot answer requests on this vault.");
 const SETTLED = "This request was already answered, or its time ran out.";
+const NO_COMMAND =
+  "This request has no command to approve. Approve it by itself.";
+const COMMAND_ONLY =
+  "OneCLI could not keep this request, so it cannot send it. Approve the command, or deny it.";
 
 /**
  * Answers one held request on one vault. The vault is checked first, like
@@ -295,6 +342,31 @@ const SETTLED = "This request was already answered, or its time ran out.";
  * `always_allow` also changes the permission that held the request, so the
  * next one of its kind is not held: the same change, the same refusals and
  * the same audit row as "always allow" has today.
+ *
+ * `approve_command` approves the command line the request came from
+ * instead of the one call: the gateway lets that command's calls to the
+ * same service through for one run, and ends the waiting requests of that
+ * command the approval covers (reads only, when this request only reads:
+ * `commandReadsOnly`). When this request waits on its open connection,
+ * only the requests of that same run that wait on theirs go out, and the
+ * ones the gateway kept stay waiting. A request that no longer waits is
+ * `GONE`, as it is for a late `approve`.
+ * Whoever may approve may do it. A request with no command is
+ * `CONFLICT`, and nothing is decided.
+ *
+ * `approve_command` is audited, and `approve` and `deny` are not. Those two
+ * answer one request a person saw, and the gateway keeps who answered it
+ * on the request's own row in the request log. A command's approval lets
+ * out calls nobody has seen yet.
+ * The gateway makes it and it cannot be taken back, so its audit row is
+ * written first and nothing is approved without one. An approval the
+ * gateway then refuses is followed by a failure row. The rows hold ids,
+ * never the command.
+ *
+ * A request the gateway could not keep (`commandOnly`) has nothing to
+ * send: `approve` is `CONFLICT` and nothing is decided, and
+ * `always_allow` is refused with 422 before anything changes. Its command
+ * is approved, or it is denied.
  *
  * A request whose agent session is over, or no longer has the service it
  * uses, is `CONFLICT` for every decision, deny too: nothing is released
@@ -348,22 +420,66 @@ export const decideVaultApproval = async (
     held,
   );
 
-  let outcome: Awaited<ReturnType<typeof decideApprovalAtGateway>>["outcome"];
-  try {
-    ({ outcome } = await decideApprovalAtGateway({
-      ...actor,
-      approvalId,
-      decision: input.decision,
-    }));
-  } catch {
-    throw new GatewayUnavailableError();
+  const decision = input.decision;
+  /** Asks the gateway, and throws what it would not do. */
+  const decide = async (): Promise<void> => {
+    let outcome: Awaited<ReturnType<typeof decideApprovalAtGateway>>["outcome"];
+    try {
+      ({ outcome } = await decideApprovalAtGateway({
+        ...actor,
+        approvalId,
+        decision,
+      }));
+    } catch {
+      throw new GatewayUnavailableError();
+    }
+    if (outcome === "not_found") {
+      throw new ServiceError("NOT_FOUND", NOT_WAITING);
+    }
+    if (outcome === "already_settled") throw new ServiceError("GONE", SETTLED);
+    if (outcome === "unauthorized") throw cannotAnswer();
+    if (outcome === "no_command") {
+      throw new ServiceError("CONFLICT", NO_COMMAND);
+    }
+    if (outcome === "command_only") {
+      throw new ServiceError("CONFLICT", COMMAND_ONLY);
+    }
+  };
+
+  if (decision === "approve_command") {
+    const [request] = held;
+    await withAuditFirst(
+      {
+        organizationId: caller.organizationId,
+        workspaceId: input.vaultId,
+        userId: caller.userId,
+        userEmail: caller.userEmail,
+        action: AUDIT_ACTIONS.UPDATE,
+        resource: AUDIT_RESOURCES.AGENT_SESSION,
+        source: AUDIT_SOURCE.API,
+        metadata: {
+          sessionId: request?.session?.id ?? null,
+          vaultId: input.vaultId,
+          approvalId,
+          commandApproved: true,
+          app: request?.app ?? null,
+          readsOnly: request?.commandReadsOnly ?? null,
+        },
+      },
+      decide,
+      // A refusal is the gateway's own answer that it approved nothing.
+      // Any other failure may have approved it, and its row stands.
+      {
+        failClosed: true,
+        changedNothing: (err) => err instanceof ServiceError,
+      },
+    );
+  } else {
+    await decide();
   }
-  if (outcome === "not_found") throw new ServiceError("NOT_FOUND", NOT_WAITING);
-  if (outcome === "already_settled") throw new ServiceError("GONE", SETTLED);
-  if (outcome === "unauthorized") throw cannotAnswer();
   return {
     id: approvalId,
     vaultId: input.vaultId,
-    status: input.decision === "approve" ? "approved" : "denied",
+    status: decision === "deny" ? "denied" : "approved",
   };
 };

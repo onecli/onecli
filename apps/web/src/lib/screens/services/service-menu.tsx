@@ -22,8 +22,10 @@ export interface ServiceMenuProps {
   /** Each is given the menu's own button: the dialog that opens next
    *  gives the keyboard back to it when it closes. */
   onRename: (opener: HTMLElement | null) => void;
-  /** Left out for a key: only an app is signed in to again. */
-  onReconnect?: (opener: HTMLElement | null) => void;
+  /** Left out for a key: only an app is signed in to again. Null while how
+   *  the app connects is not known: the line is there, and cannot be
+   *  pressed yet. */
+  onReconnect?: ((opener: HTMLElement | null) => void) | null;
   onDelete: (opener: HTMLElement | null) => void;
   /** The menu ends the service's row in a list: its button names the
    *  service and is a row's size, and Edit leads the lines, opening the
@@ -75,8 +77,11 @@ export const ServiceMenu = ({
           <Pencil aria-hidden="true" />
           Rename
         </DropdownMenuItem>
-        {onReconnect ? (
-          <DropdownMenuItem onSelect={() => onReconnect(button.current)}>
+        {onReconnect !== undefined ? (
+          <DropdownMenuItem
+            disabled={onReconnect === null}
+            onSelect={() => onReconnect?.(button.current)}
+          >
             <RefreshCw aria-hidden="true" />
             Reconnect
           </DropdownMenuItem>

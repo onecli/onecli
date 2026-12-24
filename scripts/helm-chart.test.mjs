@@ -3,7 +3,8 @@
 // cross-repo invariants no YAML tool can see:
 //
 //   - the chart's route table carries exactly the dashboard's /auth pages
-//     (apps/web/src/proxy.ts WEB_AUTH_PAGES)
+//     (apps/web/src/proxy.ts WEB_AUTH_PAGES) and the api's paths
+//     (packages/api/src/lib/api-surface.ts)
 //   - the api's agent proxy address is the gateway Service
 //   - every image the chart pulls is one publish.yml builds
 //   - the chart ships no Docker socket, hostPath, or privileged anything
@@ -21,7 +22,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readApiSurfacePrefixes } from "./lib/api-surface.mjs";
+import { readApiPaths } from "./lib/api-surface.mjs";
 
 const REPO = fileURLToPath(new URL("..", import.meta.url));
 const CHART = join(REPO, "charts/onecli");
@@ -58,36 +59,56 @@ test("the route table carries exactly the dashboard's /auth pages", () => {
   );
 });
 
-// Every prefix the api-server serves at its root: each API version prefix
-// (`API_SURFACE_PREFIXES`, what `createApiApp` mounts), every app.route()
-// mount, and better-auth's /auth. Same derivation as self-hosting-docs.test.mjs.
-const apiMounts = () => {
-  const app = read("apps/api-server/src/app.ts");
-  const mounts = new Set(readApiSurfacePrefixes(REPO));
-  for (const m of app.matchAll(/app\.route\("(\/[^"]+)"/g)) mounts.add(m[1]);
-  if (/BETTER_AUTH_BASE_PATH\}\/\*/.test(app)) mounts.add("/auth");
-  mounts.delete("/"); // apiApp itself, mounted at the root with its own prefixes
-  return [...mounts].sort();
-};
+// Every path the api-server serves at its root (scripts/lib/api-surface.mjs).
+// Same reading as self-hosting-docs.test.mjs.
+const API_PATHS = readApiPaths(REPO);
 
-const chartApiPrefixes = (routesTpl) => {
+// The paths of one `- /path` list block in _routes.tpl.
+const chartPaths = (routesTpl, name) => {
   const block = routesTpl.match(
-    /define "onecli\.routes\.apiPrefixes" -}}\n([\s\S]*?)\{\{- end -}}/,
+    new RegExp(
+      `define "onecli\\.routes\\.${name}" -}}\\n([\\s\\S]*?)\\{\\{- end -}}`,
+    ),
   );
-  assert.ok(block, "_routes.tpl lost its onecli.routes.apiPrefixes block");
+  assert.ok(block, `_routes.tpl lost its onecli.routes.${name} block`);
   return [...block[1].matchAll(/^- (\S+)$/gm)].map((m) => m[1]).sort();
 };
+const chartApiPrefixes = (routesTpl) => chartPaths(routesTpl, "apiPrefixes");
 
 test("the route table sends every api-server mount to the api", () => {
-  const mounts = apiMounts();
-  assert.ok(mounts.includes("/v2"), "expected /v2 among the api's prefixes");
-  assert.deepEqual(chartApiPrefixes(templates["_routes.tpl"]), mounts);
+  for (const expected of ["/auth", "/v2", "/mcp"])
+    assert.ok(
+      API_PATHS.prefixes.includes(expected),
+      `expected ${expected} among the api's prefixes`,
+    );
+  assert.deepEqual(
+    chartApiPrefixes(templates["_routes.tpl"]),
+    API_PATHS.prefixes,
+  );
 });
 
 test("positive control: a chart without /v2 fails the route check", () => {
   const without = templates["_routes.tpl"].replace(/^- \/v2\n/m, "");
   assert.notEqual(without, templates["_routes.tpl"]);
-  assert.notDeepEqual(chartApiPrefixes(without), apiMounts());
+  assert.notDeepEqual(chartApiPrefixes(without), API_PATHS.prefixes);
+});
+
+test("the route table sends the api's single paths to the api", () => {
+  for (const expected of [
+    "/auth.md",
+    "/.well-known/oauth-authorization-server",
+  ])
+    assert.ok(API_PATHS.exactPaths.includes(expected), `expected ${expected}`);
+  assert.deepEqual(
+    chartPaths(templates["_routes.tpl"], "apiExactPaths"),
+    API_PATHS.exactPaths,
+  );
+  for (const file of ["ingress.yaml", "httproute.yaml"])
+    assert.match(
+      templates[file],
+      /include "onecli\.routes\.apiExactPaths"/,
+      `${file} does not route the api's single paths`,
+    );
 });
 
 test("agents are told to dial the gateway Service", () => {
@@ -278,6 +299,7 @@ const INTENTIONAL_GAPS = {
     APP_URL: SINGLE_ORIGIN,
     API_URL: SINGLE_ORIGIN,
     GATEWAY_API_URL: SINGLE_ORIGIN,
+    ONECLI_MCP_URL: SINGLE_ORIGIN,
     BETTER_AUTH_COOKIE_DOMAIN: SINGLE_ORIGIN,
     ONECLI_BIND_HOST: PUBLISH_ADDRESS,
     ONECLI_APP_PORT: PORTS_MODE,
@@ -449,6 +471,22 @@ test(
         `httproute exact ${page}`,
       );
     }
+    for (const path of API_PATHS.exactPaths) {
+      const escaped = path.replace(/[.\/]/g, "\\$&");
+      assert.match(
+        out,
+        new RegExp(`path: ${escaped}\\n\\s+pathType: Exact`),
+        `ingress exact ${path}`,
+      );
+      assert.match(
+        out,
+        new RegExp(`type: Exact, value: "${escaped}"`),
+        `httproute exact ${path}`,
+      );
+    }
+    // A prefix covers the bare path too, which /mcp needs.
+    assert.match(out, /path: \/mcp\n\s+pathType: Prefix/);
+    assert.match(out, /type: PathPrefix, value: "\/mcp"/);
     assert.match(out, /replacePrefixMatch: \//);
     assert.match(out, /hostnames:\n\s+- "onecli\.example\.test"/);
     assert.match(out, /host: "onecli\.example\.test"/);

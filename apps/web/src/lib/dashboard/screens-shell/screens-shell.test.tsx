@@ -205,6 +205,9 @@ const WAITING: V2Approval = {
   app: "github",
   serviceId: "svc1",
   tool: null,
+  command: null,
+  commandOnly: false,
+  commandReadsOnly: false,
   request: {
     method: "POST",
     host: "api.github.com",
@@ -214,6 +217,9 @@ const WAITING: V2Approval = {
   },
   createdAt: new Date(Date.now() - 4 * 60_000).toISOString(),
   expiresAt: null,
+  kept: true,
+  state: "waiting",
+  sendFailure: null,
   status: "pending",
 };
 
@@ -336,6 +342,36 @@ describe("ScreensShell", () => {
     expect(docs).toHaveAttribute("target", "_blank");
     expect(docs).toHaveAttribute("rel", "noopener noreferrer");
     expect(docs).toHaveAccessibleName("Docs, opens in a new tab");
+  });
+
+  it("marks Services while an app of the open vault needs a new sign-in, and no other row", async () => {
+    getMe.mockResolvedValue(ME);
+    getVault.mockResolvedValue({
+      ...vault("v1", "Engineering"),
+      needsAttention: true,
+      needsAttentionSince: "2026-12-18T11:00:00.000Z",
+    });
+    show("/o/o1/v/v1");
+    const rows = within(screen.getByRole("navigation", { name: "Vault" }));
+    const services = await rows.findByRole("link", {
+      name: "Services, an app needs a new sign-in",
+    });
+    expect(
+      services.querySelector('[data-slot="attention-mark"]'),
+    ).not.toBeNull();
+    expect(
+      screen
+        .getByRole("complementary", { name: "Sidebar" })
+        .querySelectorAll('[data-slot="attention-mark"]'),
+    ).toHaveLength(1);
+  });
+
+  it("marks no row while every app of the open vault is signed in", async () => {
+    getMe.mockResolvedValue(ME);
+    show("/o/o1/v/v1");
+    await screen.findByRole("button", { name: /account menu/ });
+    await vi.waitFor(() => expect(getVault).toHaveBeenCalled());
+    expect(document.querySelector('[data-slot="attention-mark"]')).toBeNull();
   });
 
   it("on a page that names no vault, the rows lead to the vault last opened here", () => {
@@ -699,6 +735,30 @@ describe("ScreensShell: the vault switcher", () => {
       "New vault",
     ]);
     expect(pickVaults).toHaveBeenCalledWith("");
+  });
+
+  it("marks, in the list, only a vault with an app that needs a new sign-in", async () => {
+    getMe.mockResolvedValue(ME);
+    pickVaults.mockResolvedValue({
+      data: [
+        vault("v1", "Engineering"),
+        {
+          ...vault("v2", "Staging"),
+          needsAttention: true,
+          needsAttentionSince: "2026-12-18T11:00:00.000Z",
+        },
+      ],
+      nextCursor: null,
+    });
+    show("/o/o1/v/v1");
+    await userEvent.click(await trigger("Engineering"));
+    const rows = await screen.findAllByRole("option");
+    const marked = rows.filter(
+      (row) => row.querySelector('[data-slot="attention-mark"]') !== null,
+    );
+    expect(marked.map((row) => row.textContent)).toEqual([
+      "SStaging, an app needs a new sign-in",
+    ]);
   });
 
   it("a vault is a vault: none is pinned first or labelled as someone's own", async () => {

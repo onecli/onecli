@@ -39,7 +39,8 @@ const CUT = { 1: "truncate", 2: "line-clamp-2 break-words" } as const;
  *
  * With somewhere to open, the link reaches over the whole place, and under
  * the pointer or the keyboard the name is underlined and an arrow shows at
- * the place's end. A name cut short shows whole in a tooltip.
+ * the place's end. A button among the tags is its own place: on it, no
+ * arrow shows. A name cut short shows whole in a tooltip.
  */
 export const RowName = ({
   name,
@@ -82,7 +83,7 @@ export const RowName = ({
       {href ? (
         <ChevronRight
           aria-hidden="true"
-          className="text-muted-foreground hidden size-4 shrink-0 opacity-0 transition-[opacity,translate] duration-150 ease-out group-hover/name:opacity-100 group-has-focus-visible/name:opacity-100 motion-safe:group-hover/name:translate-x-0.5 motion-reduce:transition-none sm:block"
+          className="text-muted-foreground hidden size-4 shrink-0 opacity-0 transition-[opacity,translate] duration-150 ease-out group-has-[a:hover]/name:opacity-100 group-has-[a:focus-visible]/name:opacity-100 motion-safe:group-has-[a:hover]/name:translate-x-0.5 motion-reduce:transition-none sm:block"
         />
       ) : null}
     </div>

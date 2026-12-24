@@ -344,6 +344,7 @@ describe("a vault's Overview: reading", () => {
       latencyMs: 41,
       result: "allowed",
       approval: null,
+      answeredBy: null,
       serviceIds: ["svc1"],
       services: [{ id: "svc1", name: "GitHub" }],
     });

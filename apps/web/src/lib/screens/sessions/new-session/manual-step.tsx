@@ -19,6 +19,7 @@ import {
   sessionEndDayProblem,
 } from "../session-ends";
 import { SessionEndsField, type SessionEndDraft } from "../session-ends-field";
+import { MoreServicesNote } from "../more-services-note";
 import { SESSION_NAME_MAX, sessionNameProblem } from "../session-name-rule";
 import { SessionServicesField } from "../session-services-field";
 import { usePickableServices } from "../use-pickable-services";
@@ -153,11 +154,7 @@ export const ManualStep = ({
             }}
           />
           {every.data?.truncated ? (
-            <p className="text-muted-foreground text-sm">
-              This vault has more services than one session can be given at the
-              start. The first {services?.length} are listed. Add others from
-              the session&rsquo;s page.
-            </p>
+            <MoreServicesNote listed={services?.length} />
           ) : null}
           <div className="grid gap-5 sm:grid-cols-2">
             <SessionEndsField

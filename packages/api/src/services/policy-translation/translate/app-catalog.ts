@@ -46,9 +46,10 @@ export const allRuleVariants = (tool: AppTool): RuleVariant[] => {
 /**
  * Does `request` hit any tool in an app target? A tool matches when the request
  * host matches the tool's host and any of its path×method variants matches
- * (subject to the rule's conditions), and - for a `graphqlOps`-tagged tool, or
- * an `lfsOps`-tagged tool on a Git LFS batch request - when the fail-closed
- * body classifier agrees with the tool's operation kind.
+ * (subject to the rule's conditions, and loosely on the path when the rule
+ * `restricts`), and - for a `graphqlOps`-tagged tool, or an `lfsOps`-tagged
+ * tool on a Git LFS batch request - when the fail-closed body classifier
+ * agrees with the tool's operation kind.
  * An unknown toolId matches nothing.
  */
 export const appTargetMatches = (
@@ -56,6 +57,7 @@ export const appTargetMatches = (
   provider: string,
   toolIds: string[],
   conditions: OldCondition[] | null,
+  restricts: boolean,
 ): boolean =>
   toolIds.some((toolId) => {
     const tool = getAppTool(provider, toolId);
@@ -85,6 +87,7 @@ export const appTargetMatches = (
         pathPattern: v.pathPattern,
         method: v.method,
         conditions,
+        restricts,
       }),
     );
   });

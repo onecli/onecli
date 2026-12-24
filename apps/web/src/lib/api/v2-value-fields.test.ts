@@ -25,6 +25,10 @@ import {
   llmKeyOrderServiceSchema,
 } from "@onecli/api/lib/openapi/llm-key-order";
 import { llmKeyRestSchema } from "@onecli/api/lib/openapi/llm-key-rests";
+import {
+  mcpAuthorizationDecidedSchema,
+  mcpAuthorizationSchema,
+} from "@onecli/api/lib/openapi/mcp-authorizations";
 import { meSchema } from "@onecli/api/lib/openapi/me";
 import { createdOrgSchema, orgSchema } from "@onecli/api/lib/openapi/org";
 import {
@@ -32,6 +36,10 @@ import {
   orgAppSummarySchema,
 } from "@onecli/api/lib/openapi/org-apps";
 import { orgLogoSchema } from "@onecli/api/lib/openapi/org-logo";
+import {
+  orgMcpAppChangeSchema,
+  orgMcpAppSchema,
+} from "@onecli/api/lib/openapi/org-mcp-apps";
 import { orgRuleSchema } from "@onecli/api/lib/openapi/org-rules";
 import {
   keySourceSchema,
@@ -104,8 +112,14 @@ const READ: Record<string, z.ZodType> = {
   // neither holds the link's token or the agent's key.
   ClaimedSignup: claimedSignupSchema,
   CreatedOrganization: createdOrgSchema,
+  // A chat app's request to connect, and where its answer sends the
+  // browser: the code on that address is the app's, and no screen draws it.
+  McpAuthorization: mcpAuthorizationSchema,
+  McpAuthorizationDecided: mcpAuthorizationDecidedSchema,
   Me: meSchema,
   Organization: orgSchema,
+  OrgMcpApp: orgMcpAppSchema,
+  OrgMcpAppChange: orgMcpAppChangeSchema,
   OrganizationLogo: orgLogoSchema,
   SignupClaim: signupClaimSchema,
   VaultLogo: vaultLogoSchema,
@@ -149,9 +163,10 @@ const ABOUT_A_SECRET: Record<string, string[]> = {
 
 /**
  * What a client imports from the API's schemas that is not an answer a
- * screen reads: the error shape, read by `v2-client.ts` alone.
+ * screen reads: the error shape, read by `v2-client.ts` alone, and the
+ * answer a person gives a chat app's request, which is sent.
  */
-const NOT_AN_ANSWER = new Set(["ErrorBody"]);
+const NOT_AN_ANSWER = new Set(["ErrorBody", "McpAuthorizationDecision"]);
 
 /** A request's body is sent, not read: `*BodySchema` is not walked. */
 const SENT = /BodySchema$/;

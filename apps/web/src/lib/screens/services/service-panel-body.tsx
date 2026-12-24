@@ -141,6 +141,16 @@ export const ServicePanelBody = ({
     app?.name ??
     LLM_PROVIDERS.find((provider) => provider.id === it.app)?.name ??
     null;
+  // An app given its keys in a form has only that form. One that signs in
+  // can offer a form beside it (Attio), and only the service's own read says
+  // which this connection used. Null until both reads have said.
+  const appPending = it.kind === "app" && apps.isPending;
+  const signsIn =
+    it.connectedWith || (app && app.connection !== "oauth")
+      ? false
+      : appPending || (it.kind === "app" && service.isPlaceholderData)
+        ? null
+        : true;
 
   return (
     <>
@@ -168,6 +178,7 @@ export const ServicePanelBody = ({
             <ServiceActions
               service={it}
               appName={appName}
+              signsIn={signsIn}
               deleteWarning={deleteServiceWarning(
                 vaultName,
                 vault.data?.sessionCount ?? null,
@@ -207,16 +218,14 @@ export const ServicePanelBody = ({
               // lands: the lines only that read has keep their place.
               pending={service.isPlaceholderData}
               appName={appName}
+              appPending={appPending}
               vaultName={vaultName}
               vaultLogoUrl={vault.data?.logoUrl ?? null}
               vaultColor={vault.data?.color ?? null}
               vaultHref={vaultPath(orgId, it.vaultId)}
-              {...(it.kind === "app"
-                ? {}
-                : {
-                    onReplace: () => setReplaceOpen(true),
-                    replaceRef: replaceButton,
-                  })}
+              signsIn={signsIn}
+              onReplace={() => setReplaceOpen(true)}
+              replaceRef={replaceButton}
             />
             <ServiceSessions orgId={orgId} service={it} />
             <ServicePlainHttp service={it} />

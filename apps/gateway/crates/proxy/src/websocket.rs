@@ -111,6 +111,11 @@ pub async fn handle_websocket(
     ) {
         return Ok(resp);
     }
+    if let Some(resp) =
+        super::request_path::refuse(proxy_ctx, policy_host, &hyper::Method::GET, &path)
+    {
+        return Ok(resp);
+    }
 
     let has_injections = rules.injects();
 

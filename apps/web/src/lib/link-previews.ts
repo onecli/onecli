@@ -39,6 +39,14 @@ export const APPROVE_PREVIEW: LinkPreview = {
     "Your agent is waiting for you. See what it wants to do, then approve or deny it.",
 };
 
+/** `/authorize/<request>`: where a chat app sends its person to let it
+ *  use a vault. */
+export const AUTHORIZE_PREVIEW: LinkPreview = {
+  title: "Connect a chat app",
+  description:
+    "A chat app asks to use one of your vaults. See what it asks for, then approve or deny it.",
+};
+
 /** `/auth/cli?code=<code>`: what `onecli login` opens or prints. */
 export const CLI_SIGN_IN_PREVIEW: LinkPreview = {
   title: "Sign in a device",

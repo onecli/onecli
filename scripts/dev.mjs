@@ -25,10 +25,14 @@ import {
   readDevProfile,
 } from "./lib/dev-profile.mjs";
 import { sharedStoreFrom, sharedStorePlan } from "./lib/gateway-dev.mjs";
-import { EnvFile, resolveEnv } from "./lib/env-file.mjs";
+import { describeQuotes, EnvFile, resolveEnv } from "./lib/env-file.mjs";
 import { portBusy } from "./lib/ports.mjs";
 import { generatedClientFresh } from "./lib/prisma-client.mjs";
-import { ensureDatabaseUrl, ensureSecrets } from "./lib/secrets.mjs";
+import {
+  ensureDatabaseUrl,
+  ensureSecrets,
+  SECRET_KEYS,
+} from "./lib/secrets.mjs";
 
 // fileURLToPath, not `.pathname`: the latter is percent-encoded, so a repo
 // cloned under a path with a space breaks every check and every spawn.
@@ -277,6 +281,15 @@ const main = async () => {
     for (const line of ENV_HEADER)
       env.entries.push({ kind: "comment", raw: line });
 
+  // A key inside another value looks absent, and creating it again would
+  // orphan everything the first one encrypted.
+  const swallowing = env.swallowingQuotes([...SECRET_KEYS, "DATABASE_URL"]);
+  if (swallowing.length)
+    fail(
+      `.env has a quote that is not closed on its own line: ${describeQuotes(swallowing)}. Nothing was changed.`,
+      "Close or remove the quote there, then re-run pnpm dev.",
+    );
+
   const resolved = resolveEnv(env);
   const { generated, replaced, shadowedInvalid } = ensureSecrets(env, resolved);
   ensureDatabaseUrl(env, resolved);
@@ -295,6 +308,12 @@ const main = async () => {
   const dupes = env.duplicates();
   if (dupes.length)
     warn(`Duplicate keys in .env (last one wins): ${dupes.join(", ")}`);
+  const unclosed = env.unclosedQuotes();
+  if (unclosed.length)
+    warn(
+      `.env has a quote that never closes: ${describeQuotes(unclosed)}`,
+      "Close it. Until then the quote is part of the value, and docker compose may refuse the file.",
+    );
 
   // 2 · the environment the stack will actually see.
   const mergedEnv = { ...DEV_DEFAULTS, ...resolveEnv(env) };

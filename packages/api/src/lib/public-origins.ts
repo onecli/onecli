@@ -93,6 +93,8 @@ export interface PublicOriginsEnvBag {
   agentProxyScheme?: string;
   agentProxyTlsAddress?: string;
   gatewayBaseUrl?: string;
+  mcpUrl?: string;
+  mcpGatewayUrl?: string;
 }
 
 export type OriginsMode = "ports" | "proxy";
@@ -114,6 +116,18 @@ export interface ResolvedPublicOrigins {
   api: string;
   /** Gateway HTTP origin; in proxy mode `external + "/gw"` (prefix-strip). */
   gateway: string;
+  /**
+   * Where chat apps connect over MCP (`/mcp` on it) and sign in. The api
+   * origin, unless `ONECLI_MCP_URL` names another: a deployment that serves
+   * MCP on a host of its own.
+   */
+  mcp: string;
+  /**
+   * The gateway origin the MCP endpoint sends agent sessions' calls to,
+   * when `ONECLI_MCP_GATEWAY_URL` names one. Unset: the endpoint chooses
+   * (mcp/gateway-call.ts).
+   */
+  mcpGateway?: string;
   /**
    * Scheme-less `host:port`, the gateway's PLAIN proxy address. Agents use
    * it with http, unless ONECLI_AGENT_PROXY_SCHEME is https (see
@@ -140,6 +154,7 @@ export interface ResolvedPublicOrigins {
     external: ResolvedOriginSource;
     api: ResolvedOriginSource;
     gateway: ResolvedOriginSource;
+    mcp: ResolvedOriginSource;
     agentProxyAddress: ResolvedOriginSource;
     agentProxyScheme: ResolvedOriginSource;
     agentProxyTlsAddress: ResolvedOriginSource;
@@ -266,6 +281,25 @@ const validateAgentProxyAddress = (
     ]);
   }
   return trimmed;
+};
+
+/**
+ * The MCP addresses are new names, so they are read strictly: a plain
+ * origin. `fixedPath`: why no path can be given.
+ */
+const validateMcpOrigin = (
+  name: string,
+  raw: string,
+  fixedPath: string,
+): string => {
+  const normalized = normalizeOrigin(raw);
+  if (!normalized) {
+    throw new OriginConfigError(`${name}="${raw}" is not a plain origin.`, [
+      "Use scheme://host[:port] with no path, query, or credentials:",
+      fixedPath,
+    ]);
+  }
+  return normalized;
 };
 
 /**
@@ -428,12 +462,35 @@ export const resolvePublicOrigins = (
     ? { source: "set", envVar: "ONECLI_AGENT_PROXY_TLS_ADDRESS" }
     : { source: "default" };
 
+  // ── mcp ───────────────────────────────────────────────────────────────
+  const mcpSet = firstConfigured(env.mcpUrl);
+  const mcp = mcpSet
+    ? validateMcpOrigin(
+        "ONECLI_MCP_URL",
+        mcpSet,
+        "the MCP endpoint is always /mcp on it.",
+      )
+    : api;
+  const mcpSource: ResolvedOriginSource = mcpSet
+    ? { source: "set", envVar: "ONECLI_MCP_URL" }
+    : { source: "derived" };
+  const mcpGatewaySet = firstConfigured(env.mcpGatewayUrl);
+  const mcpGateway = mcpGatewaySet
+    ? validateMcpOrigin(
+        "ONECLI_MCP_GATEWAY_URL",
+        mcpGatewaySet,
+        "a call is always /r/<host>/<path> on it.",
+      )
+    : undefined;
+
   return {
     external,
     mode,
     app: external,
     api,
     gateway,
+    mcp,
+    mcpGateway,
     agentProxyAddress: agentProxy,
     agentGateway,
     externalConfigured,
@@ -441,6 +498,7 @@ export const resolvePublicOrigins = (
       external: externalSource,
       api: apiSource,
       gateway: gatewaySource,
+      mcp: mcpSource,
       agentProxyAddress: agentProxySource,
       agentProxyScheme: agentProxySchemeSource,
       agentProxyTlsAddress: agentProxyTlsSource,
@@ -591,6 +649,7 @@ export const formatOriginsBanner = (
   `  external     ${resolved.external} ${sourceTag(resolved.sources.external)}`,
   `  api          ${resolved.api} ${sourceTag(resolved.sources.api)}`,
   `  gateway      ${resolved.gateway} ${sourceTag(resolved.sources.gateway)}`,
+  `  mcp          ${resolved.mcp} ${sourceTag(resolved.sources.mcp)}`,
   `  agent proxy  ${resolved.agentProxyAddress} ${sourceTag(resolved.sources.agentProxyAddress)}`,
   `  agents told  ${resolved.agentGateway.scheme}://${resolved.agentGateway.address} scheme ${sourceTag(resolved.sources.agentProxyScheme)} tls address ${sourceTag(resolved.sources.agentProxyTlsAddress)}`,
 ];
@@ -616,6 +675,8 @@ const readEnvBag = (): PublicOriginsEnvBag => ({
   agentProxyScheme: process.env.ONECLI_AGENT_PROXY_SCHEME,
   agentProxyTlsAddress: process.env.ONECLI_AGENT_PROXY_TLS_ADDRESS,
   gatewayBaseUrl: process.env.GATEWAY_BASE_URL,
+  mcpUrl: process.env.ONECLI_MCP_URL,
+  mcpGatewayUrl: process.env.ONECLI_MCP_GATEWAY_URL,
 });
 
 export const resolveOriginsFromEnv = (): ResolvedPublicOrigins =>
@@ -636,6 +697,13 @@ export const apiOrigin = (): string => resolveOriginsFromEnv().api;
 
 /** The gateway HTTP origin (approvals, vault status) — NOT the CONNECT proxy. */
 export const gatewayHttpOrigin = (): string => resolveOriginsFromEnv().gateway;
+
+/** The MCP origin: where chat apps connect and sign in. */
+export const mcpOrigin = (): string => resolveOriginsFromEnv().mcp;
+
+/** The gateway origin named for the MCP endpoint's calls, when one is. */
+export const mcpGatewayOrigin = (): string | undefined =>
+  resolveOriginsFromEnv().mcpGateway;
 
 /** Scheme-less host:port agent containers use as their CONNECT proxy target. */
 export const agentProxyAddress = (): string =>

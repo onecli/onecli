@@ -10,7 +10,6 @@ import {
   InputGroupInput,
 } from "@onecli/ui/components/input-group";
 import { Label } from "@onecli/ui/components/label";
-import { Skeleton } from "@onecli/ui/components/skeleton";
 import { Switch } from "@onecli/ui/components/switch";
 import { cn } from "@onecli/ui/lib/utils";
 import type {
@@ -32,6 +31,7 @@ import { PermissionGroup } from "./permission-group";
 import { PermissionToolRow } from "./permission-tool-row";
 import {
   NO_EDITS,
+  asksAnywhere,
   draftOf,
   groupsOf,
   isOn,
@@ -43,10 +43,11 @@ import {
   writeOf,
   type PermissionEdits,
 } from "./permissions-draft";
-import { SERVICE_NEVER_NOTE } from "./service-words";
+import { ServicePermissionsSkeleton } from "./service-permissions-skeleton";
+import { SERVICE_NEVER_NOTE, otherRowsOf, toolsSet } from "./service-words";
 
 export interface ServicePermissionsEditorProps<TInput> {
-  service: Pick<Service, "kind" | "name">;
+  service: Pick<Service, "kind" | "name" | "permissionSummary">;
   /** The vault these permissions are for, for the note. Null while it is
    *  not known. */
   vaultName: string | null;
@@ -78,8 +79,6 @@ const permissionsProblem = (error: unknown, asks: boolean) =>
 /** An app with more tools than this gets a search field. */
 const SEARCH_FROM = 8;
 
-const SKELETON_ROWS = [0, 1, 2];
-
 /** When the vault's permissions reach its agent sessions, as the note
  *  says it. */
 export const permissionsNote = (vaultName: string | null) =>
@@ -87,10 +86,11 @@ export const permissionsNote = (vaultName: string | null) =>
 
 /**
  * What agents may do with one service on one vault, changed right here: a
- * level for each of an app's tools and for every other request, or one
- * level for a key. Nothing is sent until Save, and a refused save keeps
- * what was chosen. The screen reads and saves: a vault's own service, or an
- * organization's service shared with the vault.
+ * level for each of an app's tools, one for other reads and one for other
+ * writes (or one for every other request, where the method does not tell
+ * them apart), or one level for a key. Nothing is sent until Save, and a
+ * refused save keeps what was chosen. The screen reads and saves: a vault's
+ * own service, or an organization's service shared with the vault.
  */
 export const ServicePermissionsEditor = <TInput,>({
   service,
@@ -109,8 +109,9 @@ export const ServicePermissionsEditor = <TInput,>({
   const switchId = useId();
 
   const read = permissions.data;
+  const saved = read ? draftOf(read) : null;
   const draft = read ? withEdits(read, edits) : null;
-  const changed = read && draft ? !sameDraft(draft, draftOf(read)) : false;
+  const changed = saved && draft ? !sameDraft(draft, saved) : false;
   const on = draft ? isOn(draft) : true;
   const groups = read ? groupsOf(read) : [];
   // The API may name and describe each tool; a row without them shows the id.
@@ -121,8 +122,9 @@ export const ServicePermissionsEditor = <TInput,>({
     ]),
   );
   const toolCount = read?.tools.length ?? 0;
+  // From the list's row: known before the permissions land.
+  const { permissionSummary } = service;
   const isKey = service.kind !== "app";
-  const rowsOff = !on || save.isPending;
 
   const change = (next: PermissionEdits) => {
     // A new choice: the last refusal was about the old one.
@@ -148,23 +150,22 @@ export const ServicePermissionsEditor = <TInput,>({
       .catch(() => undefined);
   };
 
-  const asks =
-    draft !== null &&
-    (draft.service === "ask" ||
-      Object.values(draft.tools).some((level) => level === "ask"));
+  const asks = draft !== null && asksAnywhere(draft);
   const problem = save.isError ? problemOf(save.error, asks) : null;
 
   const shown = groups.map((group) => ({
     ...group,
     tools: matching(group.tools, query),
   }));
-  const otherShown =
-    query.trim() === "" ||
-    "other requests".includes(query.trim().toLowerCase());
+  const typed = query.trim().toLowerCase();
+  const others = otherRowsOf({
+    split: read?.otherSplit === true,
+    listsTools: toolCount > 0,
+  }).filter((row) => row.name.toLowerCase().includes(typed));
   const nothingMatches =
     read !== undefined &&
     shown.every((group) => group.tools.length === 0) &&
-    !otherShown;
+    others.length === 0;
 
   return (
     <section
@@ -223,18 +224,13 @@ export const ServicePermissionsEditor = <TInput,>({
         )}
       >
         {permissions.isPending ? (
-          <div className={cn("space-y-2", !inSheet && "p-3")}>
-            <span className="sr-only">Loading permissions</span>
-            {SKELETON_ROWS.map((row) => (
-              <div key={row} className="flex items-center gap-4">
-                <div className="flex-1 space-y-1.5">
-                  <Skeleton className="h-3.5 w-32" />
-                  <Skeleton className="h-3 w-48" />
-                </div>
-                <Skeleton className="h-8 w-24" />
-              </div>
-            ))}
-          </div>
+          <ServicePermissionsSkeleton
+            isKey={isKey}
+            inSheet={inSheet}
+            reads={toolsSet(permissionSummary.read)}
+            writes={toolsSet(permissionSummary.write)}
+            searchable={toolsSet(permissionSummary) > SEARCH_FROM}
+          />
         ) : !read || !draft ? (
           <div className={cn(!inSheet && "p-3")}>
             <ScreenError
@@ -268,11 +264,13 @@ export const ServicePermissionsEditor = <TInput,>({
           </div>
         ) : (
           <>
-            {on ? null : (
+            {/* From what is saved, not from the draft: a note that came or
+                went with a pick would move the next row under the pointer. */}
+            {saved && !isOn(saved) ? (
               <p className="text-muted-foreground text-sm">
                 {SERVICE_NEVER_NOTE}
               </p>
-            )}
+            ) : null}
             {toolCount > SEARCH_FROM ? (
               <InputGroup className="h-8">
                 <InputGroupAddon>
@@ -298,12 +296,12 @@ export const ServicePermissionsEditor = <TInput,>({
                     description: about.get(id)?.description,
                   }))}
                   draft={draft}
-                  disabled={rowsOff}
+                  disabled={save.isPending}
                   onSet={setTools}
                 />
               ),
             )}
-            {otherShown ? (
+            {others.length > 0 ? (
               <section
                 aria-label={toolCount === 0 ? "Requests" : "Not listed above"}
               >
@@ -312,20 +310,19 @@ export const ServicePermissionsEditor = <TInput,>({
                     {toolCount === 0 ? "Requests" : "Not listed above"}
                   </h3>
                 </div>
-                <ul>
-                  <PermissionToolRow
-                    name={toolCount === 0 ? "Every request" : "Other requests"}
-                    description={
-                      toolCount === 0
-                        ? "This app lists no tools: one level for every request."
-                        : draft.service === "never"
-                          ? "A request that is none of the tools above. At Never, it is refused."
-                          : "A request that is none of the tools above."
-                    }
-                    value={draft.service}
-                    disabled={rowsOff}
-                    onValueChange={setService}
-                  />
+                <ul className="divide-y">
+                  {others.map(({ level, name, description }) => (
+                    <PermissionToolRow
+                      key={level}
+                      name={name}
+                      description={description}
+                      value={draft[level]}
+                      disabled={save.isPending}
+                      onValueChange={(value) =>
+                        change({ ...edits, [level]: value })
+                      }
+                    />
+                  ))}
                 </ul>
               </section>
             ) : null}

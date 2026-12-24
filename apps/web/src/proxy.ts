@@ -40,7 +40,7 @@ const getSetupError = (): SetupErrorCode | null => {
  * The dashboard's own pages under `/auth/*`, which must KEEP the setup-error
  * redirect below: they render HTML, and the setup screen is exactly the right
  * answer on a misconfigured install. Everything else under `/auth/` (and all
- * of `/v1/`, `/v2/`, `/gw/`) is API surface the dev server proxies to the api-server
+ * of `/v1/`, `/v2/`, `/mcp`, `/gw/`) is API surface the dev server proxies to the api-server
  * and gateway (`next.config.js` rewrites) — this middleware runs BEFORE those
  * rewrites, and their callers expect JSON or better-auth's own responses, not
  * a 307 to an HTML page; the API reports its own configuration errors.
@@ -145,8 +145,9 @@ const isClaimLinkFetch = (request: NextRequest): boolean =>
   !(request.headers.get("accept") ?? "").includes("text/html") &&
   !LINK_PREVIEW_FETCHER.test(request.headers.get("user-agent") ?? "");
 
-/** API surface the dev server proxies on (the api's version prefixes, `/gw`, and
- *  `/auth/*` outside the dashboard's own pages). It skips the setup gate. */
+/** API surface the dev server proxies on (the api's prefixes, `/gw`, and
+ *  `/auth/*` outside the dashboard's own pages). It skips the setup gate.
+ *  The dashboard's `/authorize` pages are not under `/auth/` and keep it. */
 export const isProxiedApiPath = (pathname: string): boolean => {
   if (isApiSurfacePath(pathname) || pathname.startsWith("/gw/")) return true;
   return pathname.startsWith("/auth/") && !isWebAuthPage(pathname);

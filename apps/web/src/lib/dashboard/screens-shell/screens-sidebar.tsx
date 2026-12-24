@@ -14,6 +14,8 @@ import {
   useSidebar,
 } from "@onecli/ui/components/sidebar";
 import { OrgNavRows } from "@private/org-nav";
+import { useMe } from "@/hooks/use-me";
+import { useVault } from "@/hooks/use-vaults";
 import { BrandMark } from "@/lib/components/brand-mark";
 import { BrandWordmark } from "@/lib/components/brand-wordmark";
 import { orgHomePath, screensOrgId, vaultPath } from "@/lib/navigation";
@@ -47,6 +49,16 @@ export const ScreensSidebar = ({ orgId }: ScreensSidebarProps) => {
   // Get started reads the organization's vault: only on its own pages,
   // where every call names it (`/account` names none).
   const onOrg = screensOrgId(pathname) === orgId;
+  // The open vault has an app that must be signed in to again: Services
+  // is marked until it is. Asked only once `/v2/me` has said the
+  // organization is the person's, as the vault switcher does.
+  const me = useMe();
+  const onVault =
+    onOrg &&
+    vaultId !== null &&
+    (me.data?.organizations.some((org) => org.id === orgId) ?? false);
+  const vault = useVault(vaultId ?? "", { enabled: onVault });
+  const needsSignIn = onVault && vault.data?.needsAttention === true;
   const { setOpenMobile } = useSidebar();
   const usage = usageNavRow(orgId);
   return (
@@ -80,6 +92,11 @@ export const ScreensSidebar = ({ orgId }: ScreensSidebarProps) => {
                     key={row.id}
                     row={row}
                     active={row.id === active}
+                    attention={
+                      row.id === "services" && needsSignIn
+                        ? "an app needs a new sign-in"
+                        : undefined
+                    }
                   />
                 ))}
               </SidebarMenu>

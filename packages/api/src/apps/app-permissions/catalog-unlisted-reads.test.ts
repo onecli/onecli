@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { getAppPermissionDefinitions } from ".";
+import { getApps } from "../registry";
 import { allGroupTools, type AppPermissionDefinition } from "./types";
 import { evaluateNew } from "../../services/policy-translation/evaluator";
 import { permissionStack } from "../../testing/permission-stack";
@@ -235,6 +236,18 @@ const SENSITIVE_READS: Record<string, SensitiveRead[]> = {
       why: "returns the custom headers a webhook sends (Get Webhook By Id)",
     },
   ],
+  "context-dev": [
+    {
+      host: "api.context.dev",
+      path: "/v1/monitors/mon_1",
+      why: "returns the monitor's webhook signing secret (webhook.secret)",
+    },
+    {
+      host: "api.context.dev",
+      path: "/v1/monitors",
+      why: "lists monitors, each with its webhook signing secret",
+    },
+  ],
 };
 
 /** Catalogs left unmarked with no SENSITIVE_READS case, each with the
@@ -296,6 +309,17 @@ describe("the unlistedReads mark: one per audited catalog", () => {
     expect(exhaustive.map((d) => d.provider)).toContain("postgres");
     for (const def of exhaustive) {
       expect(def.unlisted, def.provider).toBe("block");
+    }
+  });
+
+  // A database's Read and Write marks in the dashboard leave its own level
+  // out, on the word of this.
+  it("every database app's catalog is marked exhaustive", () => {
+    const databases = getApps().filter((app) => app.database);
+    expect(databases.map((app) => app.id)).toContain("postgres");
+    for (const app of databases) {
+      const def = definitions.find((d) => d.provider === app.id);
+      expect(def?.exhaustive, app.id).toBe(true);
     }
   });
 

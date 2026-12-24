@@ -30,12 +30,14 @@ vi.mock("@onecli/api/services/web-session-user", () => ({
     organizationMemberships: state.memberships,
   }),
   findSessionUserById: async () => null,
-  findUserIdentityByEmail: async () => null,
-  upsertSessionUser: async () => {
-    throw new Error("an existing user is never upserted");
-  },
   findWorkspaceInOrgs: async () => null,
   findMembershipRole: async () => null,
+}));
+
+vi.mock("@onecli/api/services/user-identity-service", () => ({
+  syncSessionUserRow: async () => {
+    throw new Error("an existing user's row is never synced here");
+  },
 }));
 
 vi.mock("@onecli/api/services/organization-service", () => ({

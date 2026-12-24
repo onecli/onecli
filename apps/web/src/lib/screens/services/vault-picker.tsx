@@ -17,6 +17,7 @@ import {
   PopoverTrigger,
 } from "@onecli/ui/components/popover";
 import { cn } from "@onecli/ui/lib/utils";
+import { failedToShow } from "@/lib/screens/refusals";
 import { VaultTile } from "@/lib/screens/vaults/vault-tile";
 import { useDebouncedSearch } from "@/hooks/use-debounced-search";
 import { useVaultPicker } from "@/hooks/use-vaults";
@@ -155,7 +156,7 @@ export const VaultPicker = ({
             onValueChange={type}
           />
           <CommandList id={listId} aria-busy={vaults.isFetching}>
-            {vaults.isError ? (
+            {failedToShow(vaults) ? (
               <div role="alert" className="grid gap-2 p-3 text-sm">
                 Could not load your vaults.
                 <Button

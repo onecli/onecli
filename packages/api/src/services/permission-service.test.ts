@@ -12,7 +12,11 @@ import {
   toolClassesOf,
   writeServicePermissionsInTx,
 } from "./permission-service";
-import type { PermissionRuleRow } from "./permission-service";
+import type {
+  PermissionLevel,
+  PermissionRuleRow,
+  ServicePermissions,
+} from "./permission-service";
 
 const SECRET = { table: "secret", id: "s1" } as const;
 const GITHUB = { table: "connection", id: "c1", provider: "github" } as const;
@@ -60,6 +64,9 @@ describe("servicePermissionsFrom", () => {
   it("reads null for a service with no rule (before the move), never a default", () => {
     expect(servicePermissionsFrom(SECRET, [])).toEqual({
       service: null,
+      otherReads: null,
+      otherWrites: null,
+      otherSplit: false,
       tools: [],
     });
     const app = servicePermissionsFrom(GITHUB, []);
@@ -76,6 +83,9 @@ describe("servicePermissionsFrom", () => {
     ];
     expect(servicePermissionsFrom(SECRET, rules)).toEqual({
       service: "ask",
+      otherReads: "ask",
+      otherWrites: "ask",
+      otherSplit: false,
       tools: [],
     });
   });
@@ -250,7 +260,10 @@ describe("summarize", () => {
   it("counts the tools per level and keeps the service's switch", () => {
     expect(
       summarize({
-        service: "allow",
+        service: "ask",
+        otherReads: "ask",
+        otherWrites: "allow",
+        otherSplit: true,
         tools: [
           {
             tool: "a",
@@ -283,7 +296,47 @@ describe("summarize", () => {
           { tool: "e", name: "e", description: "", class: "read", level: null },
         ],
       }),
-    ).toEqual({ service: "allow", allow: 1, ask: 2, never: 1 });
+    ).toEqual({
+      service: "ask",
+      otherReads: "ask",
+      otherWrites: "allow",
+      exhaustive: false,
+      allow: 1,
+      ask: 2,
+      never: 1,
+      read: { allow: 1, ask: 0, never: 0 },
+      write: { allow: 0, ask: 2, never: 1 },
+    });
+  });
+
+  /** What was read of a service with one level and no tool listed. */
+  const plain = (level: PermissionLevel): ServicePermissions => ({
+    service: level,
+    otherReads: level,
+    otherWrites: level,
+    otherSplit: false,
+    tools: [],
+  });
+
+  it("says when an app's tools are every request it can make", () => {
+    const of = (provider: string) =>
+      summarize(plain("allow"), provider).exhaustive;
+    expect(of("postgres")).toBe(true);
+    expect(of("github")).toBe(false);
+  });
+
+  it("counts nothing by class for a key, which has no tools", () => {
+    expect(summarize(plain("ask"))).toEqual({
+      service: "ask",
+      otherReads: "ask",
+      otherWrites: "ask",
+      exhaustive: false,
+      allow: 0,
+      ask: 0,
+      never: 0,
+      read: { allow: 0, ask: 0, never: 0 },
+      write: { allow: 0, ask: 0, never: 0 },
+    });
   });
 });
 
@@ -330,12 +383,13 @@ describe("writeServicePermissionsInTx", () => {
       ["target", 3],
     ]);
     const [rules, identities, targets] = calls.map((c) => c.data);
-    // Tool rows first, then the service's own switch, after the tail.
+    // Tool rows first, the stricter level before the looser, then the
+    // service's own switch, after the tail.
     expect(
       rules?.map((r) => [r.priority, r.action, r.requireApproval]),
     ).toEqual([
-      [8, "allow", false],
-      [9, "block", false],
+      [8, "block", false],
+      [9, "allow", false],
       [10, "allow", true],
     ]);
     const ids = rules?.map((r) => r.id);
@@ -343,10 +397,16 @@ describe("writeServicePermissionsInTx", () => {
     expect(identities?.map((i) => [i.ruleId, i.profileId])).toEqual(
       ids?.map((id) => [id, "p1"]),
     );
-    expect(targets?.map((t) => [t.ruleId, t.appTools])).toEqual([
-      [ids?.[0], ["a"]],
-      [ids?.[1], ["b"]],
-      [ids?.[2], []],
+    // No method on any row: other reads and other writes are one level.
+    expect(targets?.map((t) => [t.ruleId, t.appTools, t.method])).toEqual([
+      [ids?.[0], ["b"], null],
+      [ids?.[1], ["a"], null],
+      [ids?.[2], [], null],
+    ]);
+    expect(rules?.map((r) => r.name)).toEqual([
+      "Permission b",
+      "Permission a",
+      "Permission",
     ]);
   });
 

@@ -46,8 +46,24 @@ export const activitySchema = z
     }),
     approval: z.enum(APPROVAL_OUTCOMES).nullable().openapi({
       description:
-        "How a request held for a person ended: approved (a person approved it: `status` says what came of the request), denied (a person denied it) or expired (nobody answered in time). null: the request was not held, it still waits, or how it ended is not known. Never who answered.",
+        "How a request held for a person ended: approved (a person approved it: `status` says what came of the request), denied (a person denied it), expired (nobody answered in time) or cancelled (the agent cancelled the request, replaced it, or closed its connection while it waited: nothing was sent). null: the request was not held, it still waits, or how it ended is not known.",
     }),
+    answeredBy: z
+      .object({
+        person: z.string().nullable().openapi({
+          description:
+            "The name of who answered, or their email. null: they were removed from the organization, or their account is gone.",
+        }),
+        left: z.boolean().openapi({
+          description:
+            "true: the person who answered is no longer an active member.",
+        }),
+      })
+      .nullable()
+      .openapi({
+        description:
+          "Who approved or denied a request held for a person. An answer given with an API key names the key's owner, and a request let through by an approved command names who approved the command. null: approval is neither approved nor denied, or who answered is not known. Never a person's id.",
+      }),
     serviceIds: z.array(z.string()).openapi({
       description: "The services the request used. Ids only.",
     }),
@@ -94,6 +110,7 @@ const toWire = (row: ActivityView): z.infer<typeof activitySchema> => ({
   latencyMs: row.latencyMs,
   result: row.result,
   approval: row.approval,
+  answeredBy: row.answeredBy,
   serviceIds: row.serviceIds,
   services: row.services.map(({ id, name }) => ({ id, name })),
 });

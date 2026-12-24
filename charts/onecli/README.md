@@ -91,7 +91,8 @@ One origin, split by path:
 
 | Path                                                                                                         | Backend   |
 | ------------------------------------------------------------------------------------------------------------ | --------- |
-| `/v1`, `/v2`, `/auth`                                                                                        | `api`     |
+| `/v1`, `/v2`, `/mcp`, `/auth`, `/.well-known/oauth-protected-resource`                                       | `api`     |
+| `/auth.md`, `/.well-known/oauth-authorization-server` (exact)                                                | `api`     |
 | `/gw` (prefix-stripped: `/gw/x` reaches the gateway as `/x`)                                                 | `gateway` |
 | `/auth/login`, `/auth/login/*`, `/auth/signup`, `/auth/cli`, `/auth/forgot-password`, `/auth/reset-password` | `web`     |
 | everything else                                                                                              | `web`     |
@@ -235,6 +236,51 @@ docker run --rm -v "$PWD/ca:/mint" ghcr.io/onecli/onecli-gateway:<version> --gen
 kubectl -n onecli create secret generic onecli-gateway-ca \
   --from-file=GATEWAY_CA_KEY=ca/gateway/ca.key --from-file=GATEWAY_CA_CERT=ca/gateway/ca.pem
 ```
+
+### Changing the CA
+
+Agents install the CA when they connect, so a new one in the Secret would
+break every running agent. Change it in three steps instead, on any machine
+with Docker. Start from the pair in use:
+
+```sh
+mkdir -p -m 700 ca/gateway
+kubectl -n onecli get secret onecli-gateway-ca -o jsonpath='{.data.GATEWAY_CA_KEY}' | base64 -d > ca/gateway/ca.key
+kubectl -n onecli get secret onecli-gateway-ca -o jsonpath='{.data.GATEWAY_CA_CERT}' | base64 -d > ca/gateway/ca.pem
+```
+
+Then run this once for each step, with `STEP` set to `publish`, `switch` and
+`drop-old` in turn:
+
+```sh
+docker run --rm --user "$(id -u)" -v "$PWD/ca:/mint" ghcr.io/onecli/onecli-gateway:<version> \
+  --rotate-ca "$STEP" --data-dir /mint
+kubectl -n onecli create secret generic onecli-gateway-ca --dry-run=client -o yaml \
+  --from-file=GATEWAY_CA_KEY=ca/gateway/ca.key --from-file=GATEWAY_CA_CERT=ca/gateway/ca.pem \
+  | kubectl replace -f -
+kubectl -n onecli rollout restart deployment/onecli-gateway deployment/onecli-api
+kubectl -n onecli rollout status deployment/onecli-gateway
+kubectl -n onecli rollout status deployment/onecli-api
+```
+
+Start the next step only when both say `successfully rolled out`: until then
+an old pod may still sign with the CA of the step before.
+
+| Step       | The gateway signs with | Agents are given | Then                       |
+| ---------- | ---------------------- | ---------------- | -------------------------- |
+| `publish`  | the old CA             | old and new      | wait at least two days     |
+| `switch`   | the new CA             | new and old      | check that your agents run |
+| `drop-old` | the new CA             | new              | delete the `ca` folder     |
+
+The two days let the CLI, which reads the list again once a day, fetch the
+new CA before the gateway signs with it. An agent that never fetches it keeps
+working too: after `switch` the gateway also sends the new CA signed by the
+old one. That lasts until the old one ends, or until the `switch` of a later
+change: reconnect such an agent before either. A step that was already taken
+changes nothing and says so.
+
+Keep the `ca` folder private and in place until the last step: between
+`publish` and `switch` it holds the only copy of the new key.
 
 ## Upgrades
 

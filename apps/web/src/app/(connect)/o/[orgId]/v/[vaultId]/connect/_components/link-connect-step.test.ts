@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { App } from "@/lib/api/v2-apps";
 import type { Service } from "@/lib/api/v2-services";
-import type { Vault } from "@/lib/api/v2-vaults";
-import { aService } from "@/lib/screens/services/service-fixtures";
+import { aService, aSummary } from "@/lib/screens/services/service-fixtures";
 import type { PickableService } from "@/lib/screens/sessions/session-service-words";
+import { aVault } from "@/lib/screens/vaults/vault-fixtures";
 import { linkConnectStep, type LinkConnectReads } from "./link-connect-step";
 
 const gmail = {
@@ -17,21 +17,7 @@ const gmail = {
   setup: "ready",
   available: true,
 } satisfies App;
-const vault = {
-  id: "v1",
-  name: "Home",
-  slug: null,
-  logoUrl: null,
-  color: "navy",
-  sessionCount: 0,
-  serviceCount: 0,
-  lastUsedAt: null,
-  createdAt: "2026-11-02T10:00:00.000Z",
-  members: [],
-  memberCount: 1,
-  canManage: true,
-  createdByYou: true,
-} satisfies Vault;
+const vault = aVault({ name: "Home" });
 const svc = (over: Partial<Service>): Service =>
   aService({ kind: "app", app: null, ...over });
 const sharedApp = (over: Partial<PickableService> = {}): PickableService => ({
@@ -40,7 +26,7 @@ const sharedApp = (over: Partial<PickableService> = {}): PickableService => ({
   app: "gmail",
   name: "Gmail",
   state: "ready",
-  permissionSummary: { service: "allow", allow: 0, ask: 0, never: 0 },
+  permissionSummary: aSummary(),
   shared: { usable: true },
   ...over,
 });

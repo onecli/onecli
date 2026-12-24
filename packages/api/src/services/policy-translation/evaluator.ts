@@ -1,6 +1,6 @@
 import { endpointMatches } from "./endpoint-match";
 import { hostMatches } from "../../lib/path-match";
-import { strictnessRank } from "./strictness";
+import { ruleRestricts, strictnessRank } from "./strictness";
 import { appTargetMatches, providerHostMatches } from "./translate/app-catalog";
 import type {
   Decision,
@@ -72,6 +72,7 @@ const targetMatches = (
           pathPattern: target.pathPattern ?? "*",
           method: target.method,
           conditions: rule.conditions,
+          restricts: ruleRestricts(rule),
         })
       );
     case "app":
@@ -89,6 +90,7 @@ const targetMatches = (
         target.provider,
         target.tools,
         rule.conditions,
+        ruleRestricts(rule),
       );
     case "connection": {
       // A RESOLVED connection target (provider present) binds to the account
@@ -110,7 +112,13 @@ const targetMatches = (
         if (!methodAllows(target.method, request.method)) return false;
         return providerHostMatches(request.host, provider);
       }
-      return appTargetMatches(request, provider, target.tools, rule.conditions);
+      return appTargetMatches(
+        request,
+        provider,
+        target.tools,
+        rule.conditions,
+        ruleRestricts(rule),
+      );
     }
     case "secret": {
       // A secret gates its host (step 8): permit on allow / block on block, like an

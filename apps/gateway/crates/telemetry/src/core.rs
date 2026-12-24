@@ -66,6 +66,13 @@ pub enum RequestDecision {
         /// The user who approved the request.
         approved_by: Option<String>,
     },
+    /// The call's agent took it back while it was kept: it cancelled it, or
+    /// replaced it with another. Nothing was sent, and no person decided.
+    ApprovalCancelled {
+        approval_id: String,
+        triggered_at: String,
+        resolved_at: String,
+    },
     BlockedByDefaultPolicy,
     /// The upstream refused an uncredentialed request and the gateway
     /// answered with its own guidance (`no_service`, `not_in_session`,
@@ -114,7 +121,8 @@ impl RequestDecision {
             Self::RateLimited { .. } => "rate_limited",
             Self::ApprovalPending { .. }
             | Self::ApprovalDenied { .. }
-            | Self::ApprovalApproved { .. } => "approval",
+            | Self::ApprovalApproved { .. }
+            | Self::ApprovalCancelled { .. } => "approval",
         }
     }
 }
@@ -285,13 +293,47 @@ impl Default for DropCounter {
 
 pub static DROPS: DropCounter = DropCounter::new();
 
+tokio::task_local! {
+    /// The row of the call being sent ([`as_row`]).
+    static OWN_ROW: String;
+}
+
+/// Run `send`: the gateway's own send of a call that has its row in the
+/// request log already, `log_id`, opened when the call was kept for a
+/// person's approval.
+///
+/// While it runs, [`on_request`] writes that row and no other. A call is
+/// refused on its way by many hands (a rule, the destination guard, a
+/// credential not allowed over clear text), and each records its refusal as
+/// it does for any request: a second row for the one call, counted twice.
+/// Here that row is not written. Whoever sends the call closes its own row
+/// with the refusal.
+///
+/// It holds for what `send` awaits, not for a task it spawns.
+pub async fn as_row<F: std::future::Future>(log_id: String, send: F) -> F::Output {
+    OWN_ROW.scope(log_id, send).await
+}
+
+/// Whether `event` would be a second row for a call that has one
+/// ([`as_row`]).
+fn is_second_row(event: &RequestEvent) -> bool {
+    OWN_ROW
+        .try_with(|own| event.existing_log_id.as_deref() != Some(own.as_str()))
+        .unwrap_or(false)
+}
+
 /// Record a request event, without ever blocking the caller.
 ///
 /// A full channel drops a non-injected event at once. An injected event gets
 /// [`INJECTED_EVENT_WAIT`] more on a spawned task: the callers are sync code
 /// on tokio worker threads, which must never block, and a spawned send
 /// leaves the request itself undelayed. Every drop is counted ([`DROPS`]).
+///
+/// The send of a call that has a row writes no other ([`as_row`]).
 pub fn on_request(mut event: RequestEvent) {
+    if is_second_row(&event) {
+        return;
+    }
     if let Some(tx) = SENDER.get() {
         // A path can carry raw UTF-8, so cut on a character boundary.
         let cut = event.path.floor_char_boundary(MAX_PATH_LEN);
@@ -509,6 +551,32 @@ pub fn extract_columns(events: &[&RequestEvent]) -> BatchColumns {
 mod tests {
     use super::*;
 
+    /// The send of a call that has a row writes that row and no other: not
+    /// a new one, and not another call's. Outside such a send every row is
+    /// written.
+    #[tokio::test]
+    async fn the_send_of_a_call_that_has_a_row_writes_no_other() {
+        let naming = |row: Option<&str>| RequestEvent {
+            existing_log_id: row.map(str::to_string),
+            ..base_event()
+        };
+        let (new, own, other) = (naming(None), naming(Some("row-1")), naming(Some("row-2")));
+
+        for event in [&new, &own, &other] {
+            assert!(!is_second_row(event), "no call is being sent here");
+        }
+        as_row("row-1".to_string(), async {
+            assert!(is_second_row(&new), "a new row");
+            assert!(is_second_row(&other), "another call's row");
+            assert!(!is_second_row(&own), "its own row");
+            // What the send awaits is the send.
+            tokio::task::yield_now().await;
+            assert!(is_second_row(&new), "after a wait");
+        })
+        .await;
+        assert!(!is_second_row(&new), "the send is over");
+    }
+
     fn base_event() -> RequestEvent {
         RequestEvent {
             org_id: "org1".into(),
@@ -713,6 +781,14 @@ mod tests {
                     triggered_at: approval(),
                     resolved_at: approval(),
                     approved_by: None,
+                },
+                "approval",
+            ),
+            (
+                RequestDecision::ApprovalCancelled {
+                    approval_id: approval(),
+                    triggered_at: approval(),
+                    resolved_at: approval(),
                 },
                 "approval",
             ),

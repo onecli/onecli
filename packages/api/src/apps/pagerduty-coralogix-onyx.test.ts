@@ -5,9 +5,8 @@ import { onyx } from "./onyx";
 import { pagerdutyPermissions } from "./app-permissions/pagerduty";
 import { coralogixPermissions } from "./app-permissions/coralogix";
 import { onyxPermissions } from "./app-permissions/onyx";
-import type { AppPermissionDefinition } from "./app-permissions/types";
 import type { AppDefinition } from "./types";
-import { hostMatches, pathMatches } from "../lib/path-match";
+import { catalogToolsFor } from "../testing/catalog-tools";
 
 const resolverOf = (app: AppDefinition) => {
   if (app.connectionMethod.type !== "api_key") throw new Error(app.id);
@@ -21,24 +20,6 @@ const json = (status: number, body: unknown = {}) => ({
   ok: status >= 200 && status < 300,
   json: () => Promise.resolve(body),
 });
-
-/** Which tools a request falls under (any host of the tool, method, path). */
-const toolsFor =
-  (def: AppPermissionDefinition) =>
-  (method: string, host: string, path: string) =>
-    def.groups
-      .flatMap((g) => g.tools)
-      .filter((t) => {
-        const methods = t.methods ?? (t.method ? [t.method] : null);
-        const hosts = [t.hostPattern, ...(t.hostAliasPatterns ?? [])];
-        const paths = [t.pathPattern, ...(t.aliasPatterns ?? [])];
-        return (
-          (methods === null || methods.includes(method)) &&
-          hosts.some((h) => hostMatches(host, h)) &&
-          paths.some((p) => pathMatches(path, p))
-        );
-      })
-      .map((t) => t.id);
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -156,7 +137,7 @@ describe("pagerduty", () => {
     });
   });
 
-  const tools = toolsFor(pagerdutyPermissions);
+  const tools = catalogToolsFor(pagerdutyPermissions);
   it.each([
     ["GET", "/incidents", ["list_incidents"]],
     ["GET", "/incidents/PABC123", ["get_incident"]],
@@ -274,7 +255,7 @@ describe("coralogix", () => {
     }
   });
 
-  const tools = toolsFor(coralogixPermissions);
+  const tools = catalogToolsFor(coralogixPermissions);
   it.each([
     ["POST", "/api/v1/dataprime/query", ["query_logs"]],
     ["GET", "/metrics/api/v1/query", ["query_metrics"]],
@@ -384,7 +365,7 @@ describe("onyx", () => {
     });
   });
 
-  const tools = toolsFor(onyxPermissions);
+  const tools = catalogToolsFor(onyxPermissions);
   it.each([
     ["GET", "/api/me", ["get_me"]],
     ["POST", "/api/search/send-search-message", ["search"]],

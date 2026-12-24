@@ -4,7 +4,11 @@ import { skipToken, useQuery } from "@tanstack/react-query";
 import { useQueryKeys } from "@/hooks/use-query-keys";
 import { keepPreviousWithin } from "@/lib/api/keep-previous";
 import type { QueryKeys } from "@/lib/api/keys";
-import { list, type ActivityFilters } from "@/lib/api/v2-activity";
+import {
+  list,
+  type ActivityFilters,
+  type ActivityRow,
+} from "@/lib/api/v2-activity";
 import {
   summary,
   vaultNames,
@@ -62,6 +66,7 @@ const isVaultLog = (
 export const useActivity = (
   filters: ActivityFilters,
   cursor: string | null,
+  enabled = true,
 ) => {
   const queryKeys = useQueryKeys();
   const tidied = activityFilters(filters);
@@ -69,6 +74,7 @@ export const useActivity = (
   return useQuery({
     queryKey: queryKeys.v2.activity.list(tidied, cursor),
     queryFn: () => list(tidied, cursor),
+    enabled,
     staleTime: ACTIVITY_STALE_MS,
     placeholderData: (previous, previousQuery) =>
       isVaultLog(queryKeys, previousQuery?.queryKey, vault)
@@ -76,6 +82,34 @@ export const useActivity = (
         : undefined,
     retry: retryUnlessRefused,
   });
+};
+
+/**
+ * A request as it is now, from its row in a list. Only one held for an
+ * answer still changes, so only that one is read, while `shown`. The read
+ * is its own (the held requests of its session at its instant), because
+ * newer requests can push it off its list's page before the answer.
+ */
+export const useRequestNow = (
+  row: ActivityRow | null,
+  shown: boolean,
+): ActivityRow | null => {
+  const held = row?.result === "approval" && row.approval === null;
+  const read = useActivity(
+    held
+      ? {
+          vault: row.vaultId,
+          session: row.sessionId,
+          result: "approval",
+          from: row.createdAt,
+          to: row.createdAt,
+        }
+      : {},
+    null,
+    held && shown,
+  );
+  if (!held) return row;
+  return read.data?.data.find(({ id }) => id === row.id) ?? row;
 };
 
 /**

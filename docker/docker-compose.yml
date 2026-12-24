@@ -103,9 +103,9 @@ services:
       # THE canonical public URL — the address people open OneCLI at. Every
       # other origin derives from it (http means ports mode: api/gateway on
       # the same host's ports; https means proxy mode: one origin, a reverse
-      # proxy routes /v1, /v2, /auth, the api's /auth.md and
-      # /.well-known/oauth-protected-resource, and /gw, with the dashboard's
-      # own /auth pages carved out; configs in docs/self-hosting.md). install.sh
+      # proxy routes /v1, /v2, /mcp, /auth, the api's /auth.md and its two
+      # /.well-known/oauth-* paths, and /gw, with the dashboard's own /auth
+      # pages carved out; configs in docs/self-hosting.md). install.sh
       # and the setup wizard write it into the `.env` beside this file; unset
       # means localhost.
       ONECLI_EXTERNAL_URL: ${ONECLI_EXTERNAL_URL:-}
@@ -115,6 +115,9 @@ services:
       APP_URL: ${APP_URL:-}
       API_URL: ${API_URL:-}
       GATEWAY_API_URL: ${GATEWAY_API_URL:-}
+      # The origin chat apps reach the MCP endpoint at, when it is not the
+      # api's. Unset: the api's origin.
+      ONECLI_MCP_URL: ${ONECLI_MCP_URL:-}
       # Extra browser origins the auth layer should trust (comma-separated),
       # for installs reachable at more than one address (IP + DNS name).
       ONECLI_TRUSTED_ORIGINS: ${ONECLI_TRUSTED_ORIGINS:-}

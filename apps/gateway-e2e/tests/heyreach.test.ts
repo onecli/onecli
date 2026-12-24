@@ -2,7 +2,7 @@ import { describe, expect } from "vitest";
 
 import { decideApproval, waitForApproval } from "../src/control.js";
 import { startForwardProxy } from "../src/forward-proxy.js";
-import { startHeldRequest, throughProxy } from "../src/proxy.js";
+import { keepRequest, throughProxy } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
 
 /**
@@ -150,17 +150,13 @@ describe("heyreach", () => {
     // HeyReach's summarizer runs for its host on the approval path, and
     // that the key never rides along.
     for (const c of cases) {
-      const held = await startHeldRequest(
-        gw.origin,
-        {
-          method: "POST",
-          url: c.url,
-          token: cx.ids.sessionToken,
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(c.body),
-        },
-        300,
-      );
+      const kept = await keepRequest(gw.origin, {
+        method: "POST",
+        url: c.url,
+        token: cx.ids.sessionToken,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(c.body),
+      });
       const row = await waitForApproval(gw, cx.ids.apiKey);
       expect(row.summary?.action, c.url).toBe(c.action);
       const details = Object.fromEntries(
@@ -170,7 +166,7 @@ describe("heyreach", () => {
       expect(JSON.stringify(row), c.url).not.toContain("hr-key");
 
       await decideApproval(gw, cx.ids.apiKey, row.id, "deny");
-      expect((await held.response).status).toBe(403);
+      expect((await kept.collect()).status).toBe(403);
     }
   });
 });

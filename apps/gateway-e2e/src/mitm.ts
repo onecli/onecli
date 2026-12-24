@@ -21,7 +21,7 @@ export interface MitmRequestOptions {
   /** `127.0.0.1:<port>` of the upstream to tunnel to. */
   readonly authority: string;
   readonly path: string;
-  readonly method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+  readonly method?: "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE";
   /** Required: the gateway refuses an untokened CONNECT outright. */
   readonly token: string;
   /**

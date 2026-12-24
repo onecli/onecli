@@ -2,6 +2,10 @@ import type { AppPermissionDefinition } from "./types";
 
 export const vertexAiPermissions: AppPermissionDefinition = {
   provider: "vertex-ai",
+  // GET …/datasetVersions/{id}:restore overwrites the dataset.
+  getCanWrite: {
+    hosts: ["*-aiplatform.googleapis.com", "oauth2.googleapis.com"],
+  },
   groups: [
     {
       category: "read",

@@ -9,7 +9,7 @@ import {
   waitForApproval,
 } from "../src/control.js";
 import { startForwardProxy } from "../src/forward-proxy.js";
-import { startHeldRequest, throughProxy } from "../src/proxy.js";
+import { keepRequest, throughProxy } from "../src/proxy.js";
 import { scenario, type Cx } from "../src/scenario.js";
 import { listOn } from "../src/session.js";
 
@@ -39,7 +39,6 @@ import { listOn } from "../src/session.js";
  * credential over plain http, as a person would on the service.
  */
 const ATTIO = "http://api.attio.com/v2";
-const HOLD_MS = 300;
 const TOKEN = "e2e-attio-default-token";
 const BEARER = `Bearer ${TOKEN}`;
 
@@ -236,11 +235,7 @@ describe("a connected app's default permission (wire-level)", () => {
         });
 
         // 1. An update is held, and its card names the tool.
-        const held = await startHeldRequest(
-          gw.origin,
-          update(cx, "4f9c"),
-          HOLD_MS,
-        );
+        const kept = await keepRequest(gw.origin, update(cx, "4f9c"));
         const row = await waitForApproval(gw, cx.ids.apiKey);
         expect(row.alwaysAllowTool).toEqual({
           serviceId: connection.id,
@@ -257,7 +252,7 @@ describe("a connected app's default permission (wire-level)", () => {
             approvalIds: [row.id],
           }),
         ).toEqual({ decided: [row.id], alreadySettled: [], failed: [] });
-        expect((await held.response).status).toBe(200);
+        expect((await kept.collect()).status).toBe(200);
 
         // 3. It wrote that tool's row, and only that: the other asked tool
         //    keeps its "ask" row, and every other tool stays at "allow".
@@ -299,14 +294,14 @@ describe("a connected app's default permission (wire-level)", () => {
         ]);
 
         // 5. The other asked tool is still held, and still names itself.
-        const other = await startHeldRequest(gw.origin, create(cx), HOLD_MS);
+        const other = await keepRequest(gw.origin, create(cx));
         const otherRow = await waitForApproval(gw, cx.ids.apiKey);
         expect(otherRow.alwaysAllowTool).toEqual({
           serviceId: connection.id,
           toolId: "create_record",
         });
         await decideApproval(gw, cx.ids.apiKey, otherRow.id, "deny");
-        expect((await other.response).status).toBe(403);
+        expect((await other.collect()).status).toBe(403);
         expect(proxy.requests().filter((r) => r.method === "POST")).toEqual([]);
       } finally {
         await proxy.close();
@@ -337,15 +332,11 @@ describe("a connected app's default permission (wire-level)", () => {
         // No tool row can hold this write. The service's row does, and that
         // row lists no tool: the card has nothing to flip and "Always
         // allow" is not offered.
-        const held = await startHeldRequest(
-          gw.origin,
-          undescribed(cx),
-          HOLD_MS,
-        );
+        const kept = await keepRequest(gw.origin, undescribed(cx));
         const row = await waitForApproval(gw, cx.ids.apiKey);
         expect(row.alwaysAllowTool ?? null).toBeNull();
         await decideApproval(gw, cx.ids.apiKey, row.id, "deny");
-        expect((await held.response).status).toBe(403);
+        expect((await kept.collect()).status).toBe(403);
         expect(proxy.requests().map((r) => r.url)).toEqual([
           `${ATTIO}/objects/people/records`,
         ]);
@@ -389,11 +380,11 @@ describe("a connected app's default permission (wire-level)", () => {
           },
         ]);
 
-        const held = await startHeldRequest(gw.origin, read(cx), HOLD_MS);
+        const kept = await keepRequest(gw.origin, read(cx));
         const row = await waitForApproval(gw, cx.ids.apiKey);
         expect(row.alwaysAllowTool ?? null).toBeNull();
         await decideApproval(gw, cx.ids.apiKey, row.id, "deny");
-        expect((await held.response).status).toBe(403);
+        expect((await kept.collect()).status).toBe(403);
         expect(proxy.requests()).toEqual([]);
       } finally {
         await proxy.close();

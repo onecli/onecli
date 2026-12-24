@@ -21,6 +21,7 @@ use clap::Parser;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+use ca::rotation::{self, CaStore, DiskStore, Step};
 use ca::CertificateAuthority;
 use context::{PolicyEngine, RefreshGate};
 use external_source::bitwarden::{BitwardenConfig, BitwardenSourceProvider};
@@ -55,6 +56,14 @@ struct Cli {
     /// back through `GATEWAY_CA_KEY` / `GATEWAY_CA_CERT`. Needs no database.
     #[arg(long)]
     generate_ca: bool,
+
+    /// Take one step of a CA change and exit without starting the proxy:
+    /// `publish`, then `switch`, then `drop-old`. Restart the gateway after
+    /// each. Agents keep working at every step (see `ca::rotation`). Works on
+    /// the CA in `<data-dir>/gateway/`, or where the build keeps its CA.
+    /// Needs no database.
+    #[arg(long, value_name = "STEP")]
+    rotate_ca: Option<Step>,
 }
 
 /// Cap on the final telemetry flush, inside the overall shutdown budget.
@@ -74,8 +83,9 @@ fn default_data_dir() -> &'static str {
 /// Run the gateway with the given [`Hooks`] until shutdown.
 ///
 /// The whole process lifecycle: the rustls provider, the CLI, the one-shot
-/// modes (`--healthcheck`, `--generate-ca`, which exit), the startup checks,
-/// the wiring, the listener and the drain. A binary's `main` is this call.
+/// modes (`--healthcheck`, `--generate-ca`, `--rotate-ca`, which exit), the
+/// startup checks, the wiring, the listener and the drain. A binary's `main`
+/// is this call.
 pub async fn run(mut hooks: Hooks) -> Result<()> {
     // First: every TLS config built below, and reqwest, read this provider.
     ca::install_crypto_provider();
@@ -92,6 +102,10 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
     // it needs nothing but a writable --data-dir. Exits.
     if cli.generate_ca {
         run_generate_ca(&expand_tilde(&cli.data_dir)).await;
+    }
+
+    if let Some(step) = cli.rotate_ca {
+        run_rotate_ca(hooks.ca_store().await, &expand_tilde(&cli.data_dir), step).await;
     }
 
     // Initialize logging: JSON for production (log aggregators), text for dev
@@ -214,7 +228,11 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
     }
 
     let ca = CertificateAuthority::load_or_generate(&data_dir).await?;
-    info!("CA certificate loaded");
+    info!(
+        sha256 = %ca.fingerprint(),
+        ends = %ca.not_after()?.date(),
+        "CA certificate loaded"
+    );
 
     // Support both DATABASE_URL and individual DB_* vars (injected separately by some deployments)
     let database_url = match std::env::var("DATABASE_URL") {
@@ -480,6 +498,27 @@ async fn run_generate_ca(data_dir: &Path) -> ! {
             std::process::exit(1);
         }
     }
+}
+
+/// `onecli-gateway --rotate-ca STEP`: take one step of a CA change and exit.
+/// Says what was done, never the key.
+async fn run_rotate_ca(store: Result<Option<Box<dyn CaStore>>>, data_dir: &Path, step: Step) -> ! {
+    let done = async {
+        let store: Box<dyn CaStore> = match store? {
+            Some(store) => store,
+            None => Box::new(DiskStore::lock(data_dir).await?),
+        };
+        rotation::rotate(store.as_ref(), step).await
+    };
+    match done.await {
+        Ok(true) => println!("done"),
+        Ok(false) => println!("already done"),
+        Err(error) => {
+            eprintln!("rotate-ca: {error:#}");
+            std::process::exit(1);
+        }
+    }
+    std::process::exit(0);
 }
 
 /// Self-probe for container healthchecks (`onecli-gateway --healthcheck`):

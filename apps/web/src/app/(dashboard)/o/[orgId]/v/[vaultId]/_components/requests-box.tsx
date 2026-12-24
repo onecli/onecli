@@ -8,7 +8,7 @@ import {
   usageSpan,
   vaultActivityHref,
 } from "@/lib/screens/activity/log-href";
-import { requestIdOf } from "@/lib/screens/refusals";
+import { failedToShow, requestIdOf } from "@/lib/screens/refusals";
 import { ScreenError } from "@/lib/screens/screen-error";
 import { OverviewCard } from "./overview-card";
 import { useOverviewUsage } from "./overview-reads";
@@ -61,7 +61,7 @@ export const RequestsBox = ({ orgId, vaultId }: RequestsBoxProps) => {
         )
       }
     >
-      {usage.isError ? (
+      {failedToShow(usage) ? (
         <ScreenError
           title="Could not load the requests"
           requestId={requestIdOf(usage.error)}

@@ -10,6 +10,8 @@ import type { AlwaysAllowable } from "./always-allowable";
 export interface AlwaysAllowButtonProps {
   /** A waiting request that names the tool it uses and its service. */
   approval: AlwaysAllowable;
+  /** It no longer waits: the button stays, and takes no press. */
+  over: boolean;
   /** The shared answer mutation: one answer at a time. */
   decide: ReturnType<typeof useDecideV2Approval>;
 }
@@ -26,6 +28,7 @@ export interface AlwaysAllowButtonProps {
  */
 export const AlwaysAllowButton = ({
   approval,
+  over,
   decide,
 }: AlwaysAllowButtonProps) => {
   const permissions = useServicePermissions(approval.serviceId);
@@ -48,7 +51,7 @@ export const AlwaysAllowButton = ({
     <Button
       size="sm"
       variant="outline"
-      disabled={decide.isPending}
+      disabled={over || decide.isPending}
       loading={busy}
       onClick={() => decide.mutate({ approval, decision: "always_allow" })}
     >

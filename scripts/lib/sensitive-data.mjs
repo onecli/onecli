@@ -49,6 +49,7 @@ export const ALLOWED = new Map([
   ["dana.cohen@gmail.com", "made up: the org-name helper's test"],
   ["john.smith@gmail.com", "made up: the org bootstrap test"],
   ["person@gmail.com", "made up: a sign-up test"],
+  ["person@googlemail.com", "made up: a Google-hosted address test"],
   ["person@outlook.com", "made up: a sign-up test"],
   ["person@proton.me", "made up: a sign-up test"],
   ["someone@gmail.com", "made up: a sign-in lookup test"],

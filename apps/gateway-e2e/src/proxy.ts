@@ -2,6 +2,7 @@ import { request as httpRequest } from "node:http";
 import { connect as netConnect } from "node:net";
 import { inject } from "vitest";
 
+import { flattenHeaders, makeResponse, type HttpResponse } from "./http.js";
 import { isLookupTimeout, noteLookupRetry } from "./lookup-retry.js";
 
 /**
@@ -12,14 +13,6 @@ import { isLookupTimeout, noteLookupRetry } from "./lookup-retry.js";
  * MITM path, but needs no TLS and no CA — which makes it the cheapest way to
  * cover the bulk of the gateway's behavior. CONNECT gets its own focused tests.
  */
-
-export interface ProxyResponse {
-  readonly status: number;
-  readonly headers: Readonly<Record<string, string>>;
-  readonly body: string;
-  header(name: string): string | undefined;
-  json(): unknown;
-}
 
 /**
  * The string fields of a JSON answer, read with no cast. A field that is
@@ -62,7 +55,7 @@ export const proxyAuthHeader = (token: string, user = "x"): string =>
 const sendOnce = (
   gatewayOrigin: string,
   options: ProxyRequestOptions,
-): Promise<ProxyResponse> => {
+): Promise<HttpResponse> => {
   const gateway = new URL(gatewayOrigin);
   const target = new URL(options.url);
 
@@ -81,7 +74,7 @@ const sendOnce = (
     headers["content-length"] = String(Buffer.byteLength(options.body));
   }
 
-  return new Promise<ProxyResponse>((resolve, reject) => {
+  return new Promise<HttpResponse>((resolve, reject) => {
     const req = httpRequest(
       {
         host: gateway.hostname,
@@ -95,19 +88,13 @@ const sendOnce = (
         const chunks: Buffer[] = [];
         res.on("data", (c: Buffer) => chunks.push(c));
         res.on("end", () => {
-          const flat: Record<string, string> = {};
-          for (const [k, v] of Object.entries(res.headers)) {
-            if (typeof v === "string") flat[k.toLowerCase()] = v;
-            else if (Array.isArray(v)) flat[k.toLowerCase()] = v.join(", ");
-          }
-          const body = Buffer.concat(chunks).toString("utf8");
-          resolve({
-            status: res.statusCode ?? 0,
-            headers: flat,
-            body,
-            header: (name: string) => flat[name.toLowerCase()],
-            json: () => JSON.parse(body) as unknown,
-          });
+          resolve(
+            makeResponse(
+              res.statusCode ?? 0,
+              flattenHeaders(res.headers),
+              Buffer.concat(chunks).toString("utf8"),
+            ),
+          );
         });
       },
     );
@@ -116,6 +103,14 @@ const sendOnce = (
       req.destroy(new Error(`proxy request to ${options.url} timed out`));
     });
     req.on("error", reject);
+    // The gateway may answer a large request before it has read the body
+    // (a refusal needs none of it) and close. The rest of the write then
+    // fails on the socket after the answer was read, where the request no
+    // longer listens. The answer is what the scene reads, and a failure
+    // before any answer still rejects through the request's own error.
+    req.on("socket", (socket) => {
+      socket.on("error", () => undefined);
+    });
     if (options.body !== undefined) req.write(options.body);
     req.end();
   });
@@ -130,9 +125,9 @@ export const throughProxyReporting = async (
   gatewayOrigin: string,
   options: ProxyRequestOptions,
   onRetry: (host: string) => void,
-): Promise<ProxyResponse> => {
+): Promise<HttpResponse> => {
   const first = await sendOnce(gatewayOrigin, options);
-  if (!isLookupTimeout(first.status, first.body)) return first;
+  if (!isLookupTimeout(first)) return first;
   onRetry(new URL(options.url).hostname);
   return sendOnce(gatewayOrigin, options);
 };
@@ -148,7 +143,7 @@ export const throughProxyReporting = async (
 export const throughProxy = (
   gatewayOrigin: string,
   options: ProxyRequestOptions,
-): Promise<ProxyResponse> =>
+): Promise<HttpResponse> =>
   throughProxyReporting(gatewayOrigin, options, (host) =>
     noteLookupRetry(inject("lookupRetryLog"), host),
   );
@@ -306,10 +301,17 @@ export const connectThroughProxy = (
   });
 };
 
+/**
+ * A body one byte over what the gateway keeps (1 MiB). A call that carries
+ * it and needs a person's approval cannot be kept, so it waits on its own
+ * connection, which is what a scene about a waiting connection needs.
+ */
+export const UNKEEPABLE_BODY = "x".repeat(1024 * 1024 + 1);
+
 /** A request the gateway is deliberately holding, plus its eventual response. */
 export interface HeldRequest {
   /** Resolves when the gateway finally answers — after an approval decision. */
-  readonly response: Promise<ProxyResponse>;
+  readonly response: Promise<HttpResponse>;
 }
 
 /**
@@ -342,4 +344,58 @@ export const startHeldRequest = async (
     );
   }
   return { response: inFlight };
+};
+
+/** A call the gateway kept, and its agent's way to the outcome. */
+export interface KeptRequest {
+  /** The id `approval_pending` named. */
+  readonly approvalId: string;
+  /**
+   * Collect the outcome as an agent does, by sending the same call again,
+   * once a person decided: the service's own answer when they approved, or
+   * the gateway's refusal when they denied it or the call can no longer go
+   * out. An outcome is told once, so a second collect is a new call. Fails
+   * when the call has no outcome yet, so a scene cannot take
+   * `approval_pending` for a refusal.
+   */
+  collect(): Promise<HttpResponse>;
+}
+
+/**
+ * Send a call that needs a person's approval and can be kept, as an agent
+ * meets it: the gateway answers `403 approval_pending` at once, and the very
+ * same call sent again after the decision gets the outcome.
+ *
+ * Fails unless the first answer is `approval_pending`. What it carries is
+ * pinned whole in `kept-calls.test.ts`; here it is only a scene's way to a
+ * card.
+ */
+export const keepRequest = async (
+  gatewayOrigin: string,
+  options: ProxyRequestOptions,
+): Promise<KeptRequest> => {
+  const first = await throughProxy(gatewayOrigin, options);
+  const approvalId = first.header("x-onecli-approval-id");
+  if (
+    first.status !== 403 ||
+    approvalId === undefined ||
+    stringFields(first.gatewayAnswer()).error !== "approval_pending"
+  ) {
+    throw new Error(
+      `expected the call to be kept (403 approval_pending), got ${String(first.status)}: ${first.body}`,
+    );
+  }
+  const collect = async (): Promise<HttpResponse> => {
+    const again = await throughProxy(gatewayOrigin, options);
+    if (
+      again.status === 403 &&
+      again.header("x-onecli-error") === "approval_pending"
+    ) {
+      throw new Error(
+        `the kept call ${approvalId} has no outcome to collect yet: ${again.body}`,
+      );
+    }
+    return again;
+  };
+  return { approvalId, collect };
 };

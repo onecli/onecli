@@ -23,6 +23,7 @@ const by = (over: Partial<AgentSessionStartedBy>): AgentSessionStartedBy => ({
   keyName: null,
   yourKey: null,
   identity: null,
+  mcpApp: null,
   ...over,
 });
 

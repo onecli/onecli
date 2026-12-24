@@ -20,6 +20,7 @@ import type { ApiHooks } from "./hooks";
 import { installLegacyProjectCompat } from "./lib/legacy-project-compat";
 import { errorHandler, notFoundHandler } from "./middleware/error-handler";
 import { mountV2 } from "./lib/openapi/mount";
+import { mcpRoutes } from "./mcp/routes";
 import { API_V1_PREFIX, API_V2_PREFIX } from "./lib/api-surface";
 import { failureAudit } from "./middleware/failure-audit";
 import {
@@ -105,9 +106,10 @@ export const createApiApp = (
   if (options?.ruleActionGate) initRuleActionGate(options.ruleActionGate);
   if (options?.sessionHooks) initSessionHooks(options.sessionHooks);
 
-  // One router, two surfaces (`API_SURFACE_PREFIXES`). `/v1` is the clone
-  // below, unchanged. `/v2` is mounted on the root and shares the router, so
-  // this app's fetch serves both.
+  // One router for everything the api serves at its root
+  // (`API_SURFACE_PREFIXES`): two API surfaces and the MCP routes. `/v1` is
+  // the clone below, unchanged. `/v2` and the MCP routes are mounted on the
+  // root and share the router, so this app's fetch serves them all.
   const root = new Hono<ApiEnv>();
   // Before every route, so it sees the finished response of both surfaces.
   root.use(`${API_V1_PREFIX}/*`, failureAudit);
@@ -117,6 +119,8 @@ export const createApiApp = (
   root.use(`${API_V2_PREFIX}/*`, authDiscoveryHeaders);
   // `auth.md` and its RFC 9728 metadata, on the root beside both surfaces.
   root.route("/", agentDiscoveryRoutes());
+  // Chat apps over MCP: the endpoint, its sign-in and their two documents.
+  root.route("/", mcpRoutes(options?.version));
   const app = root.basePath(API_V1_PREFIX);
   app.onError(errorHandler);
   app.notFound(notFoundHandler);

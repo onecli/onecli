@@ -29,6 +29,7 @@ use cache::CacheStore;
 use context::credentials::{self, Family, PepperMatch};
 use crypto::owners;
 use inject::secret_inject;
+use inject::settled_path::settled;
 use inject::{Injection, InjectionRule, Secret};
 
 /// How long to cache resolved connect responses before re-checking.
@@ -1439,8 +1440,8 @@ fn secret_injection_rule(
     InjectionRule {
         path_pattern: secret
             .path_pattern
-            .clone()
-            .unwrap_or_else(|| "*".to_string()),
+            .as_deref()
+            .map_or_else(|| "*".to_string(), |p| settled(p).into_owned()),
         injections: secret_inject::build_injections(
             &secret.type_,
             value,

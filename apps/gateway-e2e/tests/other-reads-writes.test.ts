@@ -1,16 +1,17 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect } from "vitest";
 
 import { decideApproval, waitForApproval } from "../src/control.js";
 import { chooseTools, type WorldSpec } from "../src/fixtures.js";
 import { startForwardProxy } from "../src/forward-proxy.js";
-import { startHeldRequest, throughProxy } from "../src/proxy.js";
+import { keepRequest, startHeldRequest, throughProxy } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
 
 /**
  * Other reads and other writes, end to end through the real binary: what
  * happens to a request no tool of the app describes, with reads and writes
- * at different levels. The service's own row takes the looser level, and a
- * custom rule narrowed by method the stricter (`chooseTools` says why).
+ * at different levels. The rows are the product's own (`chooseTools`):
+ * a row for every tool of the catalog, then the stricter of the two levels
+ * narrowed to its methods, then the other with no method.
  *
  * The field report: a GitHub service set tool by tool held `GET
  * /installation/repositories` for approval, because the catalog does not
@@ -68,21 +69,17 @@ describe("permissions tool by tool: other reads and other writes (wire-level)", 
     await cx.seed({ ...world("allow"), withApiKey: true });
     const gw = await cx.startGateway();
 
-    const held = await startHeldRequest(
-      gw.origin,
-      {
-        method: "POST",
-        url: `${GH}/repos/acme/web/labels`,
-        token: cx.ids.sessionToken,
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: "e2e" }),
-      },
-      HOLD_MS,
-    );
+    const held = await keepRequest(gw.origin, {
+      method: "POST",
+      url: `${GH}/repos/acme/web/labels`,
+      token: cx.ids.sessionToken,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "e2e" }),
+    });
     const approval = await waitForApproval(gw, cx.ids.apiKey);
     expect(approval.url).toContain("/repos/acme/web/labels");
     await decideApproval(gw, cx.ids.apiKey, approval.id, "deny");
-    expect((await held.response).status).toBe(403);
+    expect((await held.collect()).status).toBe(403);
   });
 
   scenario(
@@ -91,8 +88,8 @@ describe("permissions tool by tool: other reads and other writes (wire-level)", 
       await cx.seed(world("allow"));
       const gw = await cx.startGateway();
 
-      // search is a catalog GET the person left on never: its own row at
-      // never is stricter than the service's row that allows other reads.
+      // search is a catalog GET the person left on never: its own row
+      // comes before the row that allows other reads.
       const res = await throughProxy(gw.origin, {
         url: `${GH}/search/code?q=e2e`,
         token: cx.ids.sessionToken,
@@ -105,23 +102,119 @@ describe("permissions tool by tool: other reads and other writes (wire-level)", 
     },
   );
 
+  scenario(
+    "read tools asking, other reads asking: an unlisted GET is held",
+    async (cx) => {
+      await cx.seed({
+        appConnections: [{ provider: "github-app", label: "acme" }],
+        ...chooseTools("github-app", {
+          ask: ["get_repo"],
+          otherReads: "ask",
+          otherWrites: "allow",
+        }),
+        withApiKey: true,
+      });
+      const gw = await cx.startGateway();
+
+      const held = await keepRequest(gw.origin, {
+        url: `${GH}/installation/repositories`,
+        token: cx.ids.sessionToken,
+      });
+      const approval = await waitForApproval(gw, cx.ids.apiKey);
+      expect(approval.url).toContain("/installation/repositories");
+      await decideApproval(gw, cx.ids.apiKey, approval.id, "deny");
+      expect((await held.collect()).status).toBe(403);
+    },
+  );
+
+  scenario(
+    "other writes asking: an allowed write tool is not held",
+    async (cx) => {
+      // create_issue is a POST with a row of its own at allow, before the
+      // row that holds every other write.
+      await cx.seed({
+        appConnections: [{ provider: "github-app", label: "acme" }],
+        ...chooseTools("github-app", {
+          allow: ["get_repo", "create_issue"],
+          otherReads: "allow",
+          otherWrites: "ask",
+        }),
+      });
+      const proxy = await startForwardProxy();
+      try {
+        const gw = await cx.startGateway({
+          env: {
+            HTTP_PROXY: proxy.url,
+            HTTPS_PROXY: proxy.url,
+            NO_PROXY: "127.0.0.1",
+          },
+        });
+        const res = await throughProxy(gw.origin, {
+          method: "POST",
+          url: `${GH}/repos/acme/web/issues`,
+          token: cx.ids.sessionToken,
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ title: "e2e" }),
+          timeoutMs: 30_000,
+        });
+        // Forwarded straight away: not held, not refused.
+        expect(res.status).toBe(200);
+        expect(proxy.requests().map((r) => r.url)).toEqual([
+          `${GH}/repos/acme/web/issues`,
+        ]);
+      } finally {
+        await proxy.close();
+      }
+    },
+  );
+
+  scenario(
+    "a narrow tool asking under a broad one allowed: its own level holds the call",
+    async (cx) => {
+      // get_repo is /repos/*/*, so it describes the pull requests too, and
+      // it is named first here. Only the narrower tool asks, so a held call
+      // means its row is stored first.
+      await cx.seed({
+        appConnections: [{ provider: "github-app", label: "acme" }],
+        ...chooseTools("github-app", {
+          allow: ["get_repo"],
+          ask: ["list_pulls"],
+          otherReads: "allow",
+          otherWrites: "never",
+        }),
+        withApiKey: true,
+      });
+      const gw = await cx.startGateway();
+
+      const held = await keepRequest(gw.origin, {
+        url: `${GH}/repos/acme/web/pulls`,
+        token: cx.ids.sessionToken,
+      });
+      const approval = await waitForApproval(gw, cx.ids.apiKey);
+      expect(approval.url).toContain("/repos/acme/web/pulls");
+      // Two tools describe the call, so the card offers no Always allow.
+      expect(approval.alwaysAllowTool ?? null).toBeNull();
+      await decideApproval(gw, cx.ids.apiKey, approval.id, "deny");
+      expect((await held.collect()).status).toBe(403);
+    },
+  );
+
   scenario("other reads asking: an unlisted GET is held", async (cx) => {
     await cx.seed({ ...world("ask"), withApiKey: true });
     const gw = await cx.startGateway();
 
-    const held = await startHeldRequest(
-      gw.origin,
-      { url: `${GH}/installation/repositories`, token: cx.ids.sessionToken },
-      HOLD_MS,
-    );
+    const held = await keepRequest(gw.origin, {
+      url: `${GH}/installation/repositories`,
+      token: cx.ids.sessionToken,
+    });
     const approval = await waitForApproval(gw, cx.ids.apiKey);
     expect(approval.url).toContain("/installation/repositories");
     await decideApproval(gw, cx.ids.apiKey, approval.id, "deny");
-    expect((await held.response).status).toBe(403);
+    expect((await held.collect()).status).toBe(403);
   });
 
   scenario(
-    "other reads never, other writes asking: an unlisted GET is refused by the rule for reads",
+    "other reads never, other writes asking: an unlisted GET is refused by the row for reads",
     async (cx) => {
       await cx.seed({
         appConnections: [{ provider: "github-app", label: "acme" }],
@@ -139,29 +232,10 @@ describe("permissions tool by tool: other reads and other writes (wire-level)", 
       expect(res.status).toBe(403);
       expect(res.json()).toMatchObject({
         error: "blocked_by_policy",
-        rule_name: "Other reads",
+        rule_name: "Permission other reads",
       });
     },
   );
-
-  test("a choice the rule for the stricter side would tighten is refused", () => {
-    // create_issue is a POST: the rule for other writes would hold it too.
-    expect(() =>
-      chooseTools("github-app", {
-        allow: ["get_repo", "create_issue"],
-        otherReads: "allow",
-        otherWrites: "ask",
-      }),
-    ).toThrow("would also reach create_issue");
-    // get_repo is a GET: the rule for other reads would refuse it too.
-    expect(() =>
-      chooseTools("github-app", {
-        allow: ["get_repo"],
-        otherReads: "never",
-        otherWrites: "ask",
-      }),
-    ).toThrow("would also reach get_repo");
-  });
 });
 
 describe("a read that returns a secret always asks (wire-level)", () => {

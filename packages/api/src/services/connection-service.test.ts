@@ -18,6 +18,8 @@ const store = vi.hoisted(() => ({
   existingProvider: "prov",
   existingLabel: "old" as string | null,
   existingMetadata: null as Record<string, unknown> | null,
+  existingCredentials: undefined as string | undefined,
+  findFirstWhere: null as unknown,
 }));
 
 vi.mock("@onecli/db", () => ({
@@ -33,14 +35,18 @@ vi.mock("@onecli/db", () => ({
         store.createData = data;
         return { id: "new-conn", provider: data.provider, status: "connected" };
       },
-      findFirst: async () => ({
-        id: "conn-1",
-        workspaceId: "p-1",
-        organizationId: null,
-        label: store.existingLabel,
-        provider: store.existingProvider,
-        metadata: store.existingMetadata,
-      }),
+      findFirst: async (args?: { where?: unknown }) => {
+        store.findFirstWhere = args?.where ?? null;
+        return {
+          id: "conn-1",
+          workspaceId: "p-1",
+          organizationId: null,
+          label: store.existingLabel,
+          provider: store.existingProvider,
+          metadata: store.existingMetadata,
+          credentials: store.existingCredentials,
+        };
+      },
       update: async ({ data }: { data: WriteData }) => {
         store.updateData = data;
         return { id: "conn-1", provider: "prov", status: "connected" };
@@ -61,6 +67,7 @@ vi.mock("../providers", () => ({
 }));
 
 import {
+  connectionHoldsKeyId,
   createConnection,
   reconnectConnection,
   linkConnectionToAppConfig,
@@ -73,6 +80,58 @@ beforeEach(() => {
   store.existingProvider = "prov";
   store.existingLabel = "old";
   store.existingMetadata = null;
+  store.existingCredentials = undefined;
+  store.findFirstWhere = null;
+});
+
+describe("whether a connection holds a key, by its public id", () => {
+  // AWS's documented example key ids, built in parts.
+  const FIRST = ["AKIA", "IOSFODNN7", "EXAMPLE"].join("");
+  const OTHER = ["AKIA", "I44QH8DHB", "EXAMPLE"].join("");
+  const stored = (accessKeyId: string) =>
+    `enc:${JSON.stringify({ accessKeyId, secretAccessKey: "not-a-real-secret" })}`;
+
+  it("is true for the key it holds and false for another", async () => {
+    store.existingCredentials = stored(FIRST);
+    expect(
+      await connectionHoldsKeyId({ workspaceId: "p-1" }, "conn-1", FIRST),
+    ).toBe(true);
+    expect(
+      await connectionHoldsKeyId({ workspaceId: "p-1" }, "conn-1", OTHER),
+    ).toBe(false);
+  });
+
+  it("looks only inside the scope it is given", async () => {
+    store.existingCredentials = stored(FIRST);
+    await connectionHoldsKeyId({ workspaceId: "p-1" }, "conn-1", FIRST);
+    expect(store.findFirstWhere).toEqual({
+      id: "conn-1",
+      workspaceId: "p-1",
+      deletedAt: null,
+    });
+    await connectionHoldsKeyId({ organizationId: "org-1" }, "conn-1", FIRST);
+    expect(store.findFirstWhere).toEqual({
+      id: "conn-1",
+      organizationId: "org-1",
+      scope: "organization",
+      deletedAt: null,
+    });
+  });
+
+  it("is false for a connection it cannot read, so nothing is replaced unchecked", async () => {
+    store.existingCredentials = undefined;
+    expect(
+      await connectionHoldsKeyId({ workspaceId: "p-1" }, "conn-1", FIRST),
+    ).toBe(false);
+    store.existingCredentials = "enc:not json";
+    expect(
+      await connectionHoldsKeyId({ workspaceId: "p-1" }, "conn-1", FIRST),
+    ).toBe(false);
+    store.existingCredentials = `enc:${JSON.stringify([FIRST])}`;
+    expect(
+      await connectionHoldsKeyId({ workspaceId: "p-1" }, "conn-1", FIRST),
+    ).toBe(false);
+  });
 });
 
 describe("reconnect label: renames survive, identities follow the account", () => {

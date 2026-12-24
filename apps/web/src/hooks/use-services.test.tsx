@@ -15,6 +15,10 @@ import type {
   NewKey,
   PermissionsWrite,
 } from "@/lib/api/v2-services";
+import {
+  aSummary,
+  permissionsAt,
+} from "@/lib/screens/services/service-fixtures";
 
 // Rendered without `ApiScopeProvider`: the keys of a page naming no scope.
 const queryKeys = queryKeysFor({});
@@ -72,7 +76,7 @@ const SERVICE: Service = {
   app: null,
   hosts: ["api.stripe.com"],
   state: "ready",
-  permissionSummary: { service: "allow", allow: 0, ask: 0, never: 0 },
+  permissionSummary: aSummary(),
   allowPlainHttp: false,
   createdAt: "2026-11-02T10:00:00.000Z",
   rotatedAt: "2026-11-02T10:00:00.000Z",
@@ -82,7 +86,7 @@ const SERVICE: Service = {
   deletedAt: null,
   purgeAt: null,
 };
-const PERMISSIONS: ServicePermissions = { service: "allow", tools: [] };
+const PERMISSIONS: ServicePermissions = permissionsAt("allow");
 
 const refusal = (status: number) =>
   new V2ApiError({
@@ -344,7 +348,7 @@ describe("the service writes", () => {
   });
 
   it("a save stores the API's answer and asks again for the services, whose rows summarize it", async () => {
-    const saved: ServicePermissions = { service: "ask", tools: [] };
+    const saved: ServicePermissions = permissionsAt("ask");
     api.putPermissions.mockResolvedValue(saved);
     const { client, wrapper } = setup();
     const { result } = renderHook(() => useSaveServicePermissions(), {

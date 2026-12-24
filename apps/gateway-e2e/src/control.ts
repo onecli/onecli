@@ -118,7 +118,7 @@ export const decideApproval = async (
   gw: GatewayHandle,
   apiKey: string,
   id: string,
-  decision: "approve" | "deny",
+  decision: "approve" | "deny" | "approve_command",
   extraHeaders: Record<string, string> = {},
   extraBody: Record<string, unknown> = {},
 ): Promise<DecisionResult> => {

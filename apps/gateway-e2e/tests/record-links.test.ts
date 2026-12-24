@@ -2,17 +2,14 @@ import { describe, expect } from "vitest";
 
 import { decideApproval, waitForApproval } from "../src/control.js";
 import { throughMitm } from "../src/mitm.js";
-import { startHeldRequest } from "../src/proxy.js";
+import { keepRequest } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
-
-/** How long to prove the socket is genuinely held before acting on it. */
-const HOLD_MS = 300;
 
 /** Reads as issue 1 of a/b; the dot segments resolve it to c/d#2. Sent raw
  *  in absolute form: a URL-parsing client (undici, fetch) would resolve them
  *  before the gateway ever sees them. */
-const DOTTED =
-  "/repos/a/b/issues/1/%2e%2e/%2e%2e/%2e%2e/%2e%2e/repos/c/d/issues/2";
+const DOTTED = "/repos/a/b/issues/1/%2e%2e/%2e%2e/%2e%2e/%2e%2e/c/d/issues/2";
+const RESOLVED = "/repos/c/d/issues/2";
 
 const approvalWorld = (host: string) => ({
   withApiKey: true,
@@ -39,7 +36,7 @@ describe("record links on approval cards (wire-level)", () => {
       await cx.seed(approvalWorld("api.github.com"));
       const gw = await cx.startGateway();
 
-      const held = throughMitm(gw.origin, {
+      const answer = await throughMitm(gw.origin, {
         authority: "api.github.com:443",
         path: "/repos/acme/web/issues/42",
         method: "PATCH",
@@ -48,6 +45,9 @@ describe("record links on approval cards (wire-level)", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ state: "closed" }),
       });
+      // Kept for a person: the agent is told at once, and the card waits.
+      expect(answer.status).toBe(403);
+      expect(answer.json()).toMatchObject({ error: "approval_pending" });
       const row = await waitForApproval(gw, cx.ids.apiKey);
       expect(row.summary?.details[0]).toEqual({
         label: "Issue",
@@ -68,62 +68,57 @@ describe("record links on approval cards (wire-level)", () => {
         value: "/repos/acme/web/issues/42",
       });
 
-      await decideApproval(gw, cx.ids.apiKey, row.id, "deny");
-      expect((await held).status).toBe(403);
+      const denied = await decideApproval(gw, cx.ids.apiKey, row.id, "deny");
+      expect(denied.status).toBe(200);
     },
   );
 
-  // Why a dotted path may not link: the request the reviewer approves goes
-  // out on the RESOLVED path, so a link built from the raw one would point
-  // at a record the request never touches.
-  scenario("the upstream receives a dotted path resolved", async (cx) => {
+  // The reviewer approves the path the request goes out on, never the one it
+  // was written with, which seems to name another record.
+  scenario("a dotted path is shown and sent resolved", async (cx) => {
     const upstream = await cx.upstreamTls();
     upstream.respond({ status: 200, body: "{}" });
     await cx.seed(approvalWorld("127.0.0.1"));
     const gw = await cx.startGateway();
 
-    const held = await startHeldRequest(
-      gw.origin,
-      {
-        method: "PATCH",
-        url: `https://${upstream.authority}${DOTTED}`,
-        token: cx.ids.sessionToken,
-        body: "{}",
-      },
-      HOLD_MS,
-    );
+    const kept = await keepRequest(gw.origin, {
+      method: "PATCH",
+      url: `https://${upstream.authority}${DOTTED}`,
+      token: cx.ids.sessionToken,
+      body: "{}",
+    });
     const row = await waitForApproval(gw, cx.ids.apiKey);
-    expect(row.url).toContain(DOTTED);
+    expect(row.url).toBe(`https://${upstream.authority}${RESOLVED}`);
 
     await decideApproval(gw, cx.ids.apiKey, row.id, "approve");
-    await held.response;
+    await kept.collect();
     const [seen] = await upstream.waitForRequests(1);
-    expect(seen?.url).toBe("/repos/repos/c/d/issues/2");
+    expect(seen?.url).toBe(RESOLVED);
   });
 
   scenario(
-    "so a dotted GitHub path gets no link to the record it seems to name",
+    "so a dotted GitHub path links to the record it goes to",
     async (cx) => {
       await cx.seed(approvalWorld("api.github.com"));
       const gw = await cx.startGateway();
 
-      const held = await startHeldRequest(
-        gw.origin,
-        {
-          method: "PATCH",
-          url: `https://api.github.com${DOTTED}`,
-          token: cx.ids.sessionToken,
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ state: "closed" }),
-        },
-        HOLD_MS,
-      );
+      const kept = await keepRequest(gw.origin, {
+        method: "PATCH",
+        url: `https://api.github.com${DOTTED}`,
+        token: cx.ids.sessionToken,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ state: "closed" }),
+      });
       const row = await waitForApproval(gw, cx.ids.apiKey);
-      expect(row.url).toContain(DOTTED);
-      expect(row.summary?.details.some((d) => d.url !== undefined)).toBe(false);
+      expect(row.url).toBe(`https://api.github.com${RESOLVED}`);
+      expect(row.summary?.details[0]).toEqual({
+        label: "Issue",
+        value: "c/d#2",
+        url: "https://github.com/c/d/issues/2",
+      });
 
       await decideApproval(gw, cx.ids.apiKey, row.id, "deny");
-      expect((await held.response).status).toBe(403);
+      expect((await kept.collect()).status).toBe(403);
     },
   );
 });

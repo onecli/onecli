@@ -42,13 +42,15 @@ const APPROVAL_WORDS: Record<ApprovalOutcome, string> = {
   approved: "Approved",
   denied: "Denied",
   expired: "Ran out",
+  cancelled: "Cancelled",
 };
 
 /**
  * What happened to a request, as the log and a request's details say it. A
- * held request says how it ended (approved, denied, ran out). One still
- * waiting, and one whose end is not known, says it asked. Every other
- * result reads as `resultWords`. Never who answered: the row does not say.
+ * held request says how it ended (approved, denied, ran out, or cancelled
+ * by its agent). One still waiting, and one whose end is not known, says
+ * it asked. Every other result reads as `resultWords`. Who answered is
+ * `answererWords`.
  */
 export const outcomeWords = ({
   result,
@@ -57,6 +59,17 @@ export const outcomeWords = ({
   result === "approval" && approval !== null
     ? APPROVAL_WORDS[approval]
     : resultWords(result);
+
+/**
+ * Who approved or denied a held request: "Dana Levi", or "Dana Levi (left)"
+ * once they are no longer an active member. A person who was removed, or
+ * whose account is gone, has no name to give.
+ */
+export const answererWords = ({
+  person,
+  left,
+}: NonNullable<ActivityRow["answeredBy"]>): string =>
+  person === null ? "A former member" : `${person}${left ? " (left)" : ""}`;
 
 /** A result where the gateway stepped in: blocked, held or rate limited. */
 export type SteppedInResult = Exclude<ActivityResult, "allowed">;
@@ -70,7 +83,7 @@ export interface SteppedInOutcome {
 /**
  * The colour of an outcome's badge: `allow` for a held request a person
  * approved, `never` for a blocked one and a denied one, `ask` for the rest
- * (rate limited, ran out, still waiting or not known).
+ * (rate limited, ran out, cancelled, still waiting or not known).
  */
 export const outcomeVariant = ({
   result,

@@ -27,6 +27,7 @@ import {
   vaultPath,
   vaultsPath,
 } from "@/lib/navigation";
+import { AttentionMark } from "@/lib/components/attention-mark";
 import { NewVaultDialog } from "@/lib/screens/vaults/new-vault-dialog";
 import { VaultTile } from "@/lib/screens/vaults/vault-tile";
 import { useOpenVaultId } from "./use-open-vault";
@@ -169,6 +170,14 @@ export const ScreensVaultSwitcher = ({ orgId }: ScreensVaultSwitcherProps) => {
                       <span className="min-w-0 flex-1 truncate">
                         {vault.name}
                       </span>
+                      {vault.needsAttention ? (
+                        <>
+                          <AttentionMark />
+                          <span className="sr-only">
+                            , an app needs a new sign-in
+                          </span>
+                        </>
+                      ) : null}
                       {vault.id === openId ? (
                         <>
                           <Check aria-hidden="true" />

@@ -9,9 +9,9 @@
 //! does send are counted, under a small hourly cap.
 //!
 //! One function decides it for every way a call leaves: a request inside TLS
-//! and a plain HTTP one (`forward`), a WebSocket upgrade (`websocket`) and
-//! the open lane's CONNECT (`tunnel`). A session of an ordinary organization
-//! is let through on its first line.
+//! and a plain HTTP one (`forward`), a WebSocket upgrade (`websocket`), the
+//! open lane's CONNECT (`tunnel`) and the address form (`server`). A session
+//! of an ordinary organization is let through on its first line.
 
 use hyper::{Response, StatusCode};
 use tracing::warn;

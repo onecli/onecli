@@ -10,18 +10,24 @@
 //! Zero latency impact on the request path: events are buffered in a channel
 //! and flushed every 5 seconds or when the buffer reaches 500 events.
 //!
+//! Once a window's rows are written, the vaults they belong to are signalled
+//! to the API ([`changes`]), so a dashboard that shows them reads them again.
+//!
 //! The [`core`] submodule holds the event types, the channel, and the flush
 //! plumbing the request hooks share; this crate owns the sinks.
 
+pub mod changes;
 pub mod core;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::core::{
@@ -55,21 +61,14 @@ fn keeps_event(e: &RequestEvent, keeps_model_calls: bool) -> bool {
         || (keeps_model_calls && is_llm_provider(&e.provider))
 }
 
-async fn insert_batch(
-    pool: &PgPool,
-    events: &[RequestEvent],
-    keeps_model_calls: bool,
-) -> Result<(), sqlx::Error> {
-    let injected: Vec<&RequestEvent> = events
-        .iter()
-        .filter(|e| keeps_event(e, keeps_model_calls))
-        .collect();
-    if injected.is_empty() {
+/// Insert one row for each event. `kept` is what the log keeps of a flush
+/// window ([`keeps_event`]).
+async fn insert_batch(pool: &PgPool, kept: &[&RequestEvent]) -> Result<(), sqlx::Error> {
+    if kept.is_empty() {
         return Ok(());
     }
-    let c = extract_columns(&injected);
-    let extra_data: Vec<Option<String>> =
-        injected.iter().map(|e| serialize_extra_data(e)).collect();
+    let c = extract_columns(kept);
+    let extra_data: Vec<Option<String>> = kept.iter().map(|e| serialize_extra_data(e)).collect();
 
     sqlx::query(
         "INSERT INTO request_logs (id, vault_id, agent_session_id, method, host, path, provider, status, latency_ms, injection_count, extra_data, matched_rule_logical_id, service_ids, decision)
@@ -163,16 +162,60 @@ async fn touch_last_used(pool: &PgPool, events: &[RequestEvent]) -> Result<u64, 
     Ok(u64::try_from(written).unwrap_or(0))
 }
 
-async fn update_batch(pool: &PgPool, events: &[RequestEvent]) {
-    for event in events {
-        let Some(log_id) = event.existing_log_id.as_ref() else {
-            continue;
-        };
-        let extra = serialize_extra_data(event).unwrap_or_else(|| "{}".to_string());
-        // The resolution sets the final decision word too (an approval row
-        // stays `approval`). An approved request injects only after the
-        // pending row was written, so its services arrive here.
-        if let Err(e) = sqlx::query(
+/// How long the close of a row is tried again while its row is not there.
+///
+/// A kept call's row is opened by the gateway that kept the call and closed
+/// by the one that settled it: a cancel, an approval or a denial reaches
+/// whichever instance takes it. Each instance writes through its own queue,
+/// so a close can be written before its row. It is tried again until the
+/// row is there, and given up after this long: the row was never written
+/// (its event was dropped, or its batch failed).
+const CLOSE_WAITS: Duration = Duration::from_secs(30);
+
+/// The least time between two tries of the closes that wait, so a busy
+/// gateway does not ask the database for them with every window.
+const CLOSE_TRIED_EVERY: Duration = Duration::from_secs(1);
+
+/// At most this many closes wait for their rows, so rows that are never
+/// written cannot grow the list without end. Past it a close that finds no
+/// row is given up at once.
+const MAX_WAITING_CLOSES: usize = 1_000;
+
+/// The close of a request log row another event opened: what its `UPDATE`
+/// sets, and the vault that hears of it.
+struct Close {
+    log_id: String,
+    status: i32,
+    latency_ms: i32,
+    extra: String,
+    decision: &'static str,
+    service_ids: String,
+    org_id: String,
+    workspace_id: String,
+}
+
+impl Close {
+    /// The close `event` asks for. `None`: the event is a row of its own.
+    fn of(event: &RequestEvent) -> Option<Self> {
+        Some(Self {
+            log_id: event.existing_log_id.clone()?,
+            status: event.status as i32,
+            latency_ms: event.latency_ms as i32,
+            extra: serialize_extra_data(event).unwrap_or_else(|| "{}".to_string()),
+            decision: event.decision.column(),
+            service_ids: crate::core::pg_text_array(&event.service_refs),
+            org_id: event.org_id.clone(),
+            workspace_id: event.workspace_id.clone(),
+        })
+    }
+
+    /// Close the row. `false`: there is no such row, yet or ever.
+    ///
+    /// The resolution sets the final decision word too (an approval row
+    /// stays `approval`). An approved request injects only after the
+    /// pending row was written, so its services arrive here.
+    async fn write(&self, pool: &PgPool) -> Result<bool, sqlx::Error> {
+        let result = sqlx::query(
             "UPDATE request_logs \
              SET status = $1, latency_ms = $2, \
                  extra_data = COALESCE(extra_data, '{}'::jsonb) || $3::jsonb, \
@@ -181,17 +224,119 @@ async fn update_batch(pool: &PgPool, events: &[RequestEvent]) {
                                  THEN $6::text[] ELSE service_ids END \
              WHERE id = $4",
         )
-        .bind(event.status as i32)
-        .bind(event.latency_ms as i32)
-        .bind(&extra)
-        .bind(log_id)
-        .bind(event.decision.column())
-        .bind(crate::core::pg_text_array(&event.service_refs))
+        .bind(self.status)
+        .bind(self.latency_ms)
+        .bind(&self.extra)
+        .bind(&self.log_id)
+        .bind(self.decision)
+        .bind(&self.service_ids)
         .execute(pool)
-        .await
-        {
-            warn!(log_id = %log_id, error = %e, "telemetry approval update failed");
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+}
+
+/// The closes that found no row, each with when it is given up
+/// ([`CLOSE_WAITS`]).
+struct WaitingCloses {
+    closes: Vec<(Instant, Close)>,
+    /// When the ones that wait are tried next ([`CLOSE_TRIED_EVERY`]).
+    due: Instant,
+}
+
+impl WaitingCloses {
+    fn new(now: Instant) -> Self {
+        Self {
+            closes: Vec::new(),
+            due: now,
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.closes.is_empty()
+    }
+
+    /// Write the closes `updates` ask for, and the ones that wait when they
+    /// are due. Returns the organization and the vault of each row that is
+    /// closed now.
+    async fn write(
+        &mut self,
+        pool: &PgPool,
+        updates: &[RequestEvent],
+        now: Instant,
+    ) -> Vec<(String, String)> {
+        let mut waited = Vec::new();
+        if now >= self.due {
+            self.due = now + CLOSE_TRIED_EVERY;
+            waited = std::mem::take(&mut self.closes);
+        }
+        let asked = updates
+            .iter()
+            .filter_map(Close::of)
+            .map(|close| (now + CLOSE_WAITS, close));
+        let mut closed = Vec::new();
+        for (until, close) in waited.into_iter().chain(asked) {
+            match close.write(pool).await {
+                Ok(true) => closed.push((close.org_id, close.workspace_id)),
+                Ok(false) if now < until && self.closes.len() < MAX_WAITING_CLOSES => {
+                    self.closes.push((until, close));
+                }
+                Ok(false) => {
+                    warn!(log_id = %close.log_id, "a request log row was not there to be closed");
+                }
+                Err(e) => {
+                    warn!(log_id = %close.log_id, error = %e, "telemetry approval update failed");
+                }
+            }
+        }
+        closed
+    }
+}
+
+/// The Postgres part of one flush window: the rows the log keeps are
+/// inserted, the rows of answered approvals are closed ([`WaitingCloses`]),
+/// and then the vaults of both are signalled ([`changes`]). An event the
+/// log drops signals nothing, and neither does a batch that was not written.
+///
+/// The signal is a statement of its own, after the writes and never inside
+/// them: one that fails is logged, and no row is lost with it.
+async fn write_window(
+    pool: &PgPool,
+    regular: &[RequestEvent],
+    updates: &[RequestEvent],
+    waiting: &mut WaitingCloses,
+    keeps_model_calls: bool,
+) {
+    let kept: Vec<&RequestEvent> = regular
+        .iter()
+        .filter(|e| keeps_event(e, keeps_model_calls))
+        .collect();
+    let inserted = match insert_batch(pool, &kept).await {
+        Ok(()) => kept,
+        Err(e) => {
+            warn!(count = kept.len(), error = %e, "telemetry postgres batch failed");
+            Vec::new()
+        }
+    };
+    let closed = waiting.write(pool, updates, Instant::now()).await;
+
+    let changed = changes::messages(
+        inserted
+            .into_iter()
+            .map(|e| (e.org_id.as_str(), e.workspace_id.as_str()))
+            .chain(
+                closed
+                    .iter()
+                    .map(|(org, vault)| (org.as_str(), vault.as_str())),
+            ),
+    );
+    // A slow pool or database must not stall the other sinks. Database
+    // errors may include bound values, so log only the count and outcome.
+    let budget = std::time::Duration::from_millis(250);
+    match tokio::time::timeout(budget, changes::notify(pool, &changed)).await {
+        Ok(Ok(())) => (),
+        Ok(Err(_)) => warn!(count = changed.len(), "telemetry change signal failed"),
+        Err(_) => warn!(count = changed.len(), "telemetry change signal timed out"),
     }
 }
 
@@ -257,6 +402,16 @@ fn serialize_extra_data(event: &RequestEvent) -> Option<String> {
             obj["triggered_at"] = serde_json::json!(triggered_at);
             obj["resolved_at"] = serde_json::json!(resolved_at);
             obj["approved_by"] = serde_json::json!(approved_by);
+        }
+        RequestDecision::ApprovalCancelled {
+            ref approval_id,
+            ref triggered_at,
+            ref resolved_at,
+        } => {
+            obj["decision"] = serde_json::json!("approval_cancelled");
+            obj["approval_id"] = serde_json::json!(approval_id);
+            obj["triggered_at"] = serde_json::json!(triggered_at);
+            obj["resolved_at"] = serde_json::json!(resolved_at);
         }
         RequestDecision::BlockedByDefaultPolicy => {
             obj["decision"] = serde_json::json!("blocked_by_default_policy");
@@ -378,6 +533,7 @@ pub fn init(
 
 async fn flush_loop(mut rx: mpsc::Receiver<RequestEvent>, ctx: FlushContext) {
     let mut buffer: Vec<RequestEvent> = Vec::with_capacity(FLUSH_BATCH_SIZE);
+    let mut waiting = WaitingCloses::new(Instant::now());
 
     loop {
         if !collect_batch(&mut rx, &mut buffer).await {
@@ -385,6 +541,11 @@ async fn flush_loop(mut rx: mpsc::Receiver<RequestEvent>, ctx: FlushContext) {
         }
 
         if buffer.is_empty() {
+            // Nothing new in this window: only the closes that wait for
+            // their rows are tried again.
+            if !waiting.is_empty() {
+                write_window(&ctx.pool, &[], &[], &mut waiting, ctx.keeps_model_calls).await;
+            }
             continue;
         }
 
@@ -400,21 +561,23 @@ async fn flush_loop(mut rx: mpsc::Receiver<RequestEvent>, ctx: FlushContext) {
             }
         }
 
-        // 1a. Postgres batch INSERT (regular events)
-        if let Err(e) = insert_batch(&ctx.pool, &regular, ctx.keeps_model_calls).await {
-            warn!(count = regular.len(), error = %e, "telemetry postgres batch failed");
-        }
-
-        // 1b. Postgres token-merge UPDATEs (approved approval events)
-        if !updates.is_empty() {
-            update_batch(&ctx.pool, &updates).await;
-        }
+        // 1a. Postgres: the batch INSERT (regular events), the token-merge
+        // UPDATEs (approved approval events), then the change signal for the
+        // vaults of both.
+        write_window(
+            &ctx.pool,
+            &regular,
+            &updates,
+            &mut waiting,
+            ctx.keeps_model_calls,
+        )
+        .await;
 
         // Recombine for PostHog + Redis flushes (they need all events)
         buffer.extend(regular);
         buffer.extend(updates);
 
-        // 1c. When each used service was last used (at most hourly per service)
+        // 1b. When each used service was last used (at most hourly per service)
         if let Err(e) = touch_last_used(&ctx.pool, &buffer).await {
             warn!(error = %e, "telemetry last used update failed");
         }
@@ -428,6 +591,19 @@ async fn flush_loop(mut rx: mpsc::Receiver<RequestEvent>, ctx: FlushContext) {
         flush_redis(&ctx, &buffer).await;
 
         buffer.clear();
+    }
+
+    // The gateway stops, and there is no later window: the closes that wait
+    // for their rows get their last try now, due or not.
+    if !waiting.is_empty() {
+        waiting.due = Instant::now();
+        write_window(&ctx.pool, &[], &[], &mut waiting, ctx.keeps_model_calls).await;
+        if !waiting.is_empty() {
+            warn!(
+                count = waiting.closes.len(),
+                "request log rows were not there to be closed when the gateway stopped"
+            );
+        }
     }
 }
 
@@ -898,7 +1074,7 @@ mod tests {
         blocked.decision = RequestDecision::Blocked {
             rule_name: "r".into(),
         };
-        insert_batch(&pool, &[injected, blocked], false)
+        insert_batch(&pool, &[&injected, &blocked])
             .await
             .expect("insert");
 
@@ -944,7 +1120,9 @@ mod tests {
             resolved_at: "t".into(),
             approved_by: None,
         };
-        update_batch(&pool, &[resolved]).await;
+        WaitingCloses::new(Instant::now())
+            .write(&pool, &[resolved], Instant::now())
+            .await;
         let updated = read(injected_id).await;
 
         sqlx::query("DELETE FROM request_logs WHERE vault_id = $1")
@@ -967,6 +1145,186 @@ mod tests {
         assert_eq!(by_service, 1);
         assert_eq!(updated.0, vec!["sec_2".to_string()]);
         assert_eq!(updated.3.as_deref(), Some("approval"));
+    }
+
+    /// A flush window tells the API which vaults to read again: the vault of
+    /// a row it wrote and the vault of a held call it answered, once each,
+    /// and never the vault of an event the log dropped. Heard the way the
+    /// API hears it, on a listening connection.
+    #[tokio::test]
+    async fn a_flush_window_signals_the_vaults_it_wrote_and_no_other() {
+        use crate::core::RequestDecision;
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let n = uuid::Uuid::new_v4().simple().to_string();
+        let org = format!("org_{n}");
+        let (written, answered, dropped) = (
+            format!("ws_a_{n}"),
+            format!("ws_b_{n}"),
+            format!("ws_c_{n}"),
+        );
+        let event = |vault: &str| {
+            let mut event = base_event();
+            event.org_id = org.clone();
+            event.workspace_id = vault.to_string();
+            event
+        };
+        // Two requests on one vault: it is named once.
+        let (first, second) = (event(&written), event(&written));
+        // Allowed, no credential added, not a model call: the log drops it.
+        let mut unlogged = event(&dropped);
+        unlogged.injected = false;
+        unlogged.provider = "example".into();
+        let mut pending = event(&answered);
+        pending.log_id = Some(uuid::Uuid::new_v4().to_string());
+        pending.injected = false;
+        pending.decision = RequestDecision::ApprovalPending {
+            approval_id: "ap".into(),
+            triggered_at: "t".into(),
+            generic_card: false,
+        };
+        insert_batch(&pool, &[&pending]).await.expect("pending row");
+        let mut missing = event(&format!("ws_missing_{n}"));
+        missing.existing_log_id = Some(uuid::Uuid::new_v4().to_string());
+        let mut resolved = event(&answered);
+        resolved.existing_log_id = pending.log_id;
+        resolved.decision = RequestDecision::ApprovalDenied {
+            approval_id: "ap".into(),
+            reason: "denied".into(),
+            triggered_at: "t".into(),
+            resolved_at: "t".into(),
+            approved_by: None,
+        };
+
+        let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+            .await
+            .expect("listen");
+        listener.listen(changes::CHANNEL).await.expect("listen");
+
+        write_window(
+            &pool,
+            &[first, second, unlogged],
+            &[missing, resolved],
+            &mut WaitingCloses::new(Instant::now()),
+            false,
+        )
+        .await;
+
+        // Other suites share the database and the channel: only this
+        // organization's messages are read, until the channel is quiet.
+        let mut heard: Vec<String> = Vec::new();
+        while let Ok(Ok(notification)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), listener.recv()).await
+        {
+            let message: Value = serde_json::from_str(notification.payload()).expect("JSON");
+            if message["org"] == org.as_str() {
+                heard.push(message["vault"].as_str().expect("a vault id").to_string());
+            }
+        }
+
+        sqlx::query("DELETE FROM request_logs WHERE vault_id = ANY($1)")
+            .bind(vec![written.clone(), answered.clone(), dropped])
+            .execute(&pool)
+            .await
+            .expect("clean up");
+
+        assert_eq!(heard, vec![written, answered]);
+    }
+
+    /// The row of a kept call is opened by the gateway that kept it and
+    /// closed by the one that settled it, each through its own queue. A
+    /// close that is written first waits for its row, and closes it once it
+    /// is there: the row never stays "asked for approval" for a call that
+    /// was cancelled, approved or denied.
+    #[tokio::test]
+    async fn a_close_written_before_its_row_closes_it_once_the_row_is_there() {
+        use crate::core::RequestDecision;
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let vault = format!("ws_{}", uuid::Uuid::new_v4());
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut pending = base_event();
+        pending.workspace_id = vault.clone();
+        pending.log_id = Some(id.clone());
+        pending.injected = false;
+        pending.status = 202;
+        pending.decision = RequestDecision::ApprovalPending {
+            approval_id: "ap".into(),
+            triggered_at: "t".into(),
+            generic_card: false,
+        };
+        let mut cancelled = base_event();
+        cancelled.workspace_id = vault.clone();
+        cancelled.existing_log_id = Some(id.clone());
+        cancelled.status = 202;
+        cancelled.decision = RequestDecision::ApprovalCancelled {
+            approval_id: "ap".into(),
+            triggered_at: "t".into(),
+            resolved_at: "t".into(),
+        };
+
+        let start = Instant::now();
+        let mut waiting = WaitingCloses::new(start);
+        // The close comes first. There is no row, so it waits.
+        let before_the_row = waiting.write(&pool, &[cancelled], start).await;
+        let waits = waiting.closes.len();
+        insert_batch(&pool, &[&pending]).await.expect("pending row");
+        // It is not tried again before it is due, and then it is.
+        let too_soon = waiting
+            .write(&pool, &[], start + CLOSE_TRIED_EVERY / 2)
+            .await;
+        let when_due = waiting.write(&pool, &[], start + CLOSE_TRIED_EVERY).await;
+        let (decision,): (Option<String>,) =
+            sqlx::query_as("SELECT extra_data ->> 'decision' FROM request_logs WHERE id = $1")
+                .bind(&id)
+                .fetch_one(&pool)
+                .await
+                .expect("read");
+        sqlx::query("DELETE FROM request_logs WHERE vault_id = $1")
+            .bind(&vault)
+            .execute(&pool)
+            .await
+            .expect("clean up");
+
+        assert!(before_the_row.is_empty() && too_soon.is_empty());
+        assert_eq!(waits, 1);
+        // The vault hears of it when the row is closed, not before.
+        assert_eq!(when_due, vec![("org1".to_string(), vault)]);
+        assert_eq!(decision.as_deref(), Some("approval_cancelled"));
+        assert!(waiting.is_empty());
+    }
+
+    /// A close whose row never comes is given up when its time is over, and
+    /// no more than [`MAX_WAITING_CLOSES`] wait at once.
+    #[tokio::test]
+    async fn a_close_whose_row_never_comes_is_given_up() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let close = || {
+            let mut event = base_event();
+            event.existing_log_id = Some(uuid::Uuid::new_v4().to_string());
+            event
+        };
+        let start = Instant::now();
+        let mut waiting = WaitingCloses::new(start);
+        waiting.write(&pool, &[close()], start).await;
+        assert_eq!(waiting.closes.len(), 1);
+        // It waits up to the end of its time, and no longer.
+        waiting
+            .write(&pool, &[], start + CLOSE_WAITS - CLOSE_TRIED_EVERY)
+            .await;
+        assert_eq!(waiting.closes.len(), 1);
+        waiting.write(&pool, &[], start + CLOSE_WAITS).await;
+        assert!(waiting.is_empty());
+
+        let many: Vec<RequestEvent> = (0..=MAX_WAITING_CLOSES).map(|_| close()).collect();
+        waiting
+            .write(&pool, &many, start + CLOSE_WAITS + CLOSE_TRIED_EVERY)
+            .await;
+        assert_eq!(waiting.closes.len(), MAX_WAITING_CLOSES);
     }
 
     #[test]

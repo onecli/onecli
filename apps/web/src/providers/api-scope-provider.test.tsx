@@ -64,6 +64,38 @@ describe("ApiScopeProvider", () => {
     const { result } = renderHook(() => useQueryKeys());
     expect(result.current.v2.root()).toEqual(["v2", "default"]);
   });
+
+  it("an organization read by name keys as that organization's own pages do", () => {
+    // The page that approves a chat app names no organization in its
+    // address and reads the vault's own. A switch moved in that
+    // organization's settings, or a service changed in the vault, sweeps
+    // its own keys: the read has to be under them.
+    route.pathname = "/authorize/r1";
+    const named = renderHook(() => useQueryKeys("org-b"), { wrapper }).result
+      .current;
+    route.pathname = "/o/org-b/settings/mcp";
+    const own = renderHook(() => useQueryKeys(), { wrapper }).result.current;
+    expect(named.v2.orgMcpApps.list()).toEqual(own.v2.orgMcpApps.list());
+    expect(named.v2.services.every("v1")).toEqual(own.v2.services.every("v1"));
+    // And as the page's own keys name it by name.
+    route.pathname = "/authorize/r1";
+    const page = renderHook(() => useQueryKeys(), { wrapper }).result.current;
+    expect(page.v2.orgMcpApps.root("org-b")).toEqual(own.v2.orgMcpApps.root());
+    expect(page.v2.orgMcpApps.list()).not.toEqual(own.v2.orgMcpApps.list());
+  });
+
+  it("keeps the same keys object while the organization read by name stays", () => {
+    route.pathname = "/authorize/r1";
+    const { result, rerender } = renderHook(
+      ({ org }: { org: string }) => useQueryKeys(org),
+      { wrapper, initialProps: { org: "org-b" } },
+    );
+    const first = result.current;
+    rerender({ org: "org-b" });
+    expect(result.current).toBe(first);
+    rerender({ org: "org-c" });
+    expect(result.current).not.toBe(first);
+  });
 });
 
 describe("the scope requests send", () => {
