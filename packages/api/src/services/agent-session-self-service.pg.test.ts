@@ -453,6 +453,33 @@ describe.skipIf(!PROOF_URL)(
         });
       });
 
+      it("says an app needs approval when only what is none of its actions asks", async () => {
+        // Its writing actions have a level of their own, so other writes is
+        // the one level left that asks.
+        const writes = [...permissions.toolClassesOf("attio")]
+          .filter(([, cls]) => cls === "write")
+          .map(([tool]) => ({ tool, level: "allow" as const }));
+        await allow(
+          { table: "connection", id: ATTIO, provider: "attio" },
+          {
+            service: "allow",
+            otherReads: "allow",
+            otherWrites: "ask",
+            tools: writes,
+          },
+        );
+        const principal = await sessionWith([ATTIO]);
+        const detail = await self.getAgentSessionService(principal, ATTIO);
+        expect(detail.actions.some((action) => action.level === "ask")).toBe(
+          false,
+        );
+        expect(detail).toMatchObject({
+          allows: ["read", "write"],
+          needsApproval: true,
+          otherWrites: "ask",
+        });
+      });
+
       it("answers a key one level for everything, and no actions", async () => {
         await allow(
           { table: "secret", id: KEY_A },

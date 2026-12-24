@@ -1,4 +1,5 @@
 import { db } from "@onecli/db";
+import { getAppPermissionDefinition } from "../apps/app-permissions";
 import { agentGateway, agentProxyUrlFor } from "../lib/agent-gateway";
 import type { AgentGateway } from "../lib/agent-gateway";
 import { flushGatewayCache } from "../lib/gateway-invalidate";
@@ -112,27 +113,32 @@ const stateOf = (state: ServiceState): SessionServiceState =>
   state === "ready" ? "working" : "needs_reconnecting";
 
 /**
- * What the vault's permissions let a session do with one service. `allow`
- * and `ask` both count as usable, and `ask` sets `needsApproval`. A
- * permission that is not set, or is `never`, allows nothing here.
+ * What the vault's permissions let a session do with one service: with its
+ * tools, and with a request that is none of them (other reads, other
+ * writes). `allow` and `ask` both count as usable, and `ask` sets
+ * `needsApproval`. A permission that is not set, or is `never`, allows
+ * nothing here. `app` is the service's own, null for a key.
  */
 export const allowsOf = (
   permissions: ServicePermissions,
+  app: string | null,
 ): { allows: ToolClass[]; needsApproval: boolean } => {
-  if (permissions.tools.length === 0) {
-    const usable =
-      permissions.service === "allow" || permissions.service === "ask";
-    return {
-      allows: usable ? [...TOOL_CLASSES] : [],
-      needsApproval: permissions.service === "ask",
-    };
-  }
-  const usable = permissions.tools.filter(
-    (t) => t.level === "allow" || t.level === "ask",
+  // Where the tools are every request the app can make, the other levels
+  // decide nothing.
+  const exhaustive =
+    app !== null && getAppPermissionDefinition(app)?.exhaustive === true;
+  const others: Pick<ToolPermission, "class" | "level">[] = exhaustive
+    ? []
+    : [
+        { class: "read", level: permissions.otherReads },
+        { class: "write", level: permissions.otherWrites },
+      ];
+  const usable = [...permissions.tools, ...others].filter(
+    ({ level }) => level === "allow" || level === "ask",
   );
   return {
-    allows: TOOL_CLASSES.filter((cls) => usable.some((t) => t.class === cls)),
-    needsApproval: usable.some((t) => t.level === "ask"),
+    allows: TOOL_CLASSES.filter((cls) => usable.some((u) => u.class === cls)),
+    needsApproval: usable.some((u) => u.level === "ask"),
   };
 };
 
@@ -162,7 +168,7 @@ const toOwnService = (
   name: service.view.name,
   app: service.view.app,
   hosts: service.view.hosts,
-  ...allowsOf(service.permissions),
+  ...allowsOf(service.permissions, service.view.app),
   state: stateOf(service.view.state),
   example: exampleFor(service.view.hosts, gateway),
   createdAt: service.view.createdAt,

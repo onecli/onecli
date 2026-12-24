@@ -100,7 +100,6 @@ describe("a call with no credential of OneCLI's", () => {
   it.each([
     ["no Authorization header", null],
     ["another scheme", `Basic ${SESSION_TOKEN}`],
-    ["the scheme in lower case", `bearer ${SESSION_TOKEN}`],
     ["a header with no token", "Bearer "],
     ["the token with no scheme", SESSION_TOKEN],
     [
@@ -175,6 +174,18 @@ describe("a token that works", () => {
     expect(new URL(request?.url ?? "").pathname).toBe(MCP_PREFIX);
     expect(await request?.json()).toMatchObject({ method: "tools/list" });
   });
+
+  it.each(["bearer", "BEARER"])(
+    "is served with its scheme written as %s",
+    async (scheme) => {
+      await post(`${scheme} ${SESSION_TOKEN}`);
+      expect(stubs.standing).toHaveBeenCalledWith(SESSION_TOKEN);
+      expect(serve.mock.calls[0]?.[1]).toEqual({
+        principal: PRINCIPAL,
+        token: SESSION_TOKEN,
+      });
+    },
+  );
 
   it("gets the server's own answer, as it is", async () => {
     serve.mockResolvedValue(

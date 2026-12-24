@@ -30,12 +30,29 @@ const requestReads = (keys: V2Keys): QueryKey[] => [
   keys.approvals.root(),
   // A vault card's "last used".
   keys.vaults.lists(),
+  // Whether one of a vault's apps needs a new sign-in. A request is what
+  // finds that out: its provider refuses the saved one.
+  keys.vaults.details(),
 ];
+
+/**
+ * The vault whose apps `query` reads, for the notice that names the ones to
+ * sign in to again. null: it is another read. The rest of a vault's service
+ * list is not asked again for a request.
+ */
+const vaultOfAppsRead = (keys: V2Keys, query: Query): string | null => {
+  const vault = query.queryKey[keys.services.lists().length];
+  return typeof vault === "string" &&
+    matchQuery({ queryKey: keys.services.everyApp(vault), exact: true }, query)
+    ? vault
+    : null;
+};
 
 /** Any of those reads, whatever its vault. */
 const everyRequestRead = (keys: V2Keys) => {
   const reads = requestReads(keys);
   return (query: Query) =>
+    vaultOfAppsRead(keys, query) !== null ||
     reads.some((queryKey) => matchQuery({ queryKey }, query));
 };
 
@@ -48,11 +65,14 @@ const vaultReads = (keys: V2Keys, vaultIds: readonly string[]) => {
     keys.approvals.list(null),
     keys.usage.vaultSummaries(null),
     keys.agentSessions.vaultLists(null),
+    keys.vaults.detail(""),
   ].map((key) => key.slice(0, -1));
   const details = keys.agentSessions.details();
   const cards = keys.vaults.lists();
   return (query: Query) => {
     if (matchQuery({ queryKey: cards }, query)) return true;
+    const apps = vaultOfAppsRead(keys, query);
+    if (apps !== null) return changed.has(apps);
     if (matchQuery({ queryKey: details }, query)) {
       // The id is only in the answer. Include a detail still loading.
       const data = query.state.data;

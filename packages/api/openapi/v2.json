@@ -385,7 +385,7 @@
             "type": "string"
           },
           "readAgain": {
-            "description": "true: the call was a GET or HEAD that its service answered with a status under 400, and the answer's body was kept. The same call sent again gets this same answer every time until expiresAt, and no person is asked. DELETE on this call drops the answer, and the same call sent again is then a new call. false for every other state and answer.",
+            "description": "true: the call was a GET or HEAD that its service answered with a status under 400, and the answer's body was kept. The same call sent again gets this same answer every time until expiresAt, and no person is asked. It is a new call instead once your session has another service for it than the one that was answered. DELETE on this call drops the answer, and the same call sent again is then a new call. false for every other state and answer.",
             "type": "boolean"
           },
           "state": {
@@ -7358,7 +7358,7 @@
         }
       },
       "get": {
-        "description": "One call of the calling session that needed a person's answer, with how it stands and, once it was approved and sent, the answer that came back. With ?wait= the request is held open while the call waits or is being sent, and answers as soon as that changes. Reading a call that ended tells its outcome once: the same call sent again is then a new call, which asks a person again. The exception is an answer with readAgain true: the same call sent again keeps getting that answer until expiresAt, however often it is read here. A call you cancelled has nothing to tell, so the same call sent again is a new call either way. So is a call that ended as command_approved: run its command again with onecli exec, and that run's calls to the same service go through without asking, for 15 minutes at most from the approval. Approved on a read, it covers reads only: the first change asks again. Reading by id again before expiresAt answers the same thing. Nothing is ever sent by this read.",
+        "description": "One call of the calling session that needed a person's answer, with how it stands and, once it was approved and sent, the answer that came back. With ?wait= the request is held open while the call waits or is being sent, and answers as soon as that changes. Reading a call that ended tells its outcome once: the same call sent again is then a new call, which asks a person again. The exception is an answer with readAgain true: the same call sent again keeps getting that answer until expiresAt, however often it is read here, while your session has the same service for it. A call you cancelled has nothing to tell, so the same call sent again is a new call either way. So is a call that ended as command_approved: run its command again with onecli exec, and that run's calls to the same service go through without asking, for 15 minutes at most from the approval. Approved on a read, it covers reads only: the first change asks again. Reading by id again before expiresAt answers the same thing. Nothing is ever sent by this read.",
         "parameters": [
           {
             "description": "The call's approval id.",

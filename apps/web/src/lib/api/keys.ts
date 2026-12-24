@@ -122,8 +122,9 @@ export const queryKeysFor = (apiScope: ApiScope) => {
          *  `/account`). The list is that organization's, under its root. */
         list: (q: string, cursor: string | null, orgId?: string) =>
           [...queryKeys.v2.vaults.root(orgId), "list", q, cursor] as const,
-        detail: (id: string) =>
-          [...queryKeys.v2.vaults.root(), "detail", id] as const,
+        /** Every single vault, and no list. */
+        details: () => [...queryKeys.v2.vaults.root(), "detail"] as const,
+        detail: (id: string) => [...queryKeys.v2.vaults.details(), id] as const,
         /** The first vaults that match, for a vault picker. */
         picker: (q: string) =>
           [...queryKeys.v2.vaults.root(), "picker", q] as const,

@@ -16,6 +16,8 @@
 // `node:crypto` is loaded where it is used, never at the top: the apps
 // registry is reachable from client code (see `ConnectionMethod`).
 
+import { cleanLabel } from "../lib/clean-label";
+
 export interface AwsSigningInput {
   method: "GET" | "POST";
   host: string;
@@ -170,22 +172,6 @@ const xmlField = (xml: string, tag: string): string | null => {
   return match?.[1] === undefined ? null : xmlText(match[1]);
 };
 
-/**
- * One line a person can read as a name: no control characters, runs of
- * white space as one space, and no longer than a name should be. The text
- * is whatever someone typed into AWS, so it is treated as any typed name.
- */
-const asName = (raw: string): string | null => {
-  const line = raw
-    // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u001f\u007f]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, DESCRIPTION_MAX)
-    .trim();
-  return line === "" ? null : line;
-};
-
 /** The user's name in an IAM user's ARN (`…:user/path/dana`), `root` for
  *  the account's own (`…:root`), and null for any other caller. */
 export const iamUserOf = (arn: string): string | null => {
@@ -196,7 +182,8 @@ export const iamUserOf = (arn: string): string | null => {
   return /^[\w+=,.@-]{1,64}$/.test(name) ? name : null;
 };
 
-/** The description tag of `accessKeyId` in a `ListUserTags` answer. */
+/** The description tag of `accessKeyId` in a `ListUserTags` answer, as one
+ *  line a person can read as a name: it is whatever someone typed into AWS. */
 export const keyDescriptionIn = (
   xml: string,
   accessKeyId: string,
@@ -205,7 +192,7 @@ export const keyDescriptionIn = (
   for (const member of xml.matchAll(/<member>([\s\S]*?)<\/member>/g)) {
     const body = member[1] ?? "";
     if (xmlField(body, "Key")?.toLowerCase() !== wanted) continue;
-    return asName(xmlField(body, "Value") ?? "");
+    return cleanLabel(xmlField(body, "Value") ?? "", DESCRIPTION_MAX);
   }
   return null;
 };

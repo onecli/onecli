@@ -1065,6 +1065,7 @@ async fn forward_request_metered<B: RequestBody>(
                         &engine.crypto,
                         proxy_ctx,
                         &fingerprint,
+                        &kept_as,
                         command.as_ref(),
                     )
                     .await
@@ -1687,11 +1688,16 @@ async fn forward_request_metered<B: RequestBody>(
                     expires_at: now + approval::kept::KEEP_SECS,
                     ..approval.clone()
                 };
-                let stopped =
-                    kept::keep_for_command(&**approval_store, &engine.crypto, &card, || {
+                let stopped = kept::keep_for_command(
+                    &**approval_store,
+                    &engine.crypto,
+                    &card,
+                    &kept_as,
+                    || {
                         on_stored("stopping request for its command's approval");
-                    })
-                    .await;
+                    },
+                )
+                .await;
                 if let Some(resp) = stopped {
                     return Ok(super::git_answer::refuse_unread(
                         held_push.as_ref(),

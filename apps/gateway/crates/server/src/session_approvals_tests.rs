@@ -158,6 +158,7 @@ fn answer(headers: Vec<Header>, body: &[u8]) -> Answer {
         body_kept: true,
         address: None,
         own: false,
+        decided: None,
     }
 }
 

@@ -120,6 +120,18 @@ describe("keyDescriptionIn", () => {
     ).toHaveLength(100);
   });
 
+  it("leaves no invisible character that would make it read as another name", () => {
+    expect(
+      keyDescriptionIn(
+        tagsXml([[KEY_ID, "prod\u202Eyek\u202C \u200Bbackup"]]),
+        KEY_ID,
+      ),
+    ).toBe("prod yek backup");
+    expect(
+      keyDescriptionIn(tagsXml([[KEY_ID, "\u200B\u2060"]]), KEY_ID),
+    ).toBeNull();
+  });
+
   it("is null with no tag for the key, or an empty one", () => {
     expect(
       keyDescriptionIn(tagsXml([["team", "platform"]]), KEY_ID),

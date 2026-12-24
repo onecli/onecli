@@ -20,8 +20,15 @@ it("refreshes the affected vault and aggregate reads, not another vault or organ
     v.approvals.list(null),
     v.approvals.list("work"),
     v.vaults.list("", null),
+    // What the notice that an app needs a new sign-in is drawn from.
+    v.vaults.detail("work"),
+    v.services.everyApp("work"),
   ];
   const unaffected = [
+    v.vaults.detail("home"),
+    v.services.everyApp("home"),
+    v.services.every("work"),
+    v.services.page("work", null, { kind: "app" }),
     v.usage.summary(30, { vault: "home" }),
     v.usage.vaultNames(),
     v.activity.list({ vault: "home" }, null),
@@ -48,8 +55,12 @@ it("resyncs every read of requests, and nothing else", () => {
     v.agentSessions.detail("build"),
     v.approvals.list("work"),
     v.vaults.list("", null),
+    v.vaults.detail("work"),
+    v.services.everyApp("home"),
   ];
   const others = [
+    v.vaults.picker(""),
+    v.services.every("work"),
     v.services.list("work"),
     v.usage.vaultNames(),
     queryKeysFor({ organizationId: "other" }).v2.activity.list({}, null),

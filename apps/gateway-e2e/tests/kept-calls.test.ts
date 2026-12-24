@@ -52,7 +52,12 @@ import {
 } from "../src/odd-upstreams.js";
 import { freePort } from "../src/ports.js";
 import { scenario, type Cx } from "../src/scenario.js";
-import { endSession, startSession, unlistFrom } from "../src/session.js";
+import {
+  endSession,
+  listOn,
+  startSession,
+  unlistFrom,
+} from "../src/session.js";
 import { websocketUpgrade } from "../src/websocket.js";
 
 /**
@@ -2252,6 +2257,53 @@ const expectReadAnswer = (res: HttpResponse, approvalId: string): void => {
  * record runs out. Every other outcome is told once, as before.
  */
 describe("an answered read is read again", () => {
+  scenario(
+    "a session whose service was changed for another account's is never given the first account's answer",
+    async (cx) => {
+      const other = "sk-e2e-the-other-account";
+      const a = { secret: `${cx.ids.vault}-sec-0` };
+      const b = { secret: `${cx.ids.vault}-sec-1` };
+      const { upstream, gw, route, actor, of } = await start(cx, {
+        world: {
+          ...WORLD,
+          secrets: [
+            ...WORLD.secrets,
+            {
+              hostPattern: "127.0.0.1",
+              headerName: "x-test-key",
+              value: other,
+            },
+          ],
+        },
+      });
+      upstream.respond(READ_ANSWER);
+      // The session starts with the first account's key alone.
+      await unlistFrom(cx.db.prisma, cx.ids.org, cx.ids.session, [b]);
+      const kept = expectPending(await send(route, READ), of);
+      await decide(gw.origin, kept.approvalId, actor, "approve");
+      await upstream.waitForRequests(1);
+      expectReadAnswer(await send(route, READ), kept.approvalId);
+
+      // A person takes that key out and adds the other account's.
+      await unlistFrom(cx.db.prisma, cx.ids.org, cx.ids.session, [a]);
+      await listOn(cx.db.prisma, cx.ids.org, cx.ids.session, [b]);
+      await flushVaultCache(gw.origin, cx.ids.apiKey);
+
+      const theirs = { ...READ_ANSWER, body: JSON.stringify({ items: ["c"] }) };
+      upstream.respond(theirs);
+      const asked = expectPending(await send(route, READ), of);
+      expect(asked.approvalId).not.toBe(kept.approvalId);
+      expect(upstream.requests()).toHaveLength(1);
+
+      await decide(gw.origin, asked.approvalId, actor, "approve");
+      const [, sent] = await upstream.waitForRequests(2);
+      expect(sent?.header("x-test-key")).toBe(other);
+      const res = await send(route, READ);
+      expect(res.body).toBe(theirs.body);
+      expect(res.header("x-onecli-approval-id")).toBe(asked.approvalId);
+    },
+  );
+
   scenario(
     "a GET that was approved and sent once answers the same call three times in a row, and the service saw one request",
     async (cx) => {

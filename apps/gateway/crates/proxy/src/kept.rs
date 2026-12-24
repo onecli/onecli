@@ -429,6 +429,10 @@ pub struct Answer {
     /// JSON is told it in its own shape, as on the day it was written.
     #[serde(default)]
     pub own: bool,
+    /// The services its call carried, so whose answer this is. `None`: it
+    /// was kept before this was recorded, and nobody knows.
+    #[serde(default)]
+    pub decided: Option<Decided>,
 }
 
 impl Answer {
@@ -467,6 +471,7 @@ impl Answer {
                 Door::Tunnel | Door::Proxy => None,
             },
             own,
+            decided: Some(call.decided.clone()),
         })
     }
 
@@ -494,6 +499,7 @@ impl Answer {
             body_kept: false,
             address: None,
             own: self.own,
+            decided: self.decided.clone(),
         }
     }
 
@@ -959,12 +965,15 @@ fn pending<S>(card: &PendingApproval) -> Response<ForwardBody<S>> {
 /// may have changed since the call was kept, and a call that went out
 /// beside its kept twin would run twice. One whose `command` a person
 /// approved for this run does not wait on: it ends unsent, and this is a
-/// new call ([`crate::command::end_if_approved`]).
+/// new call ([`crate::command::end_if_approved`]). So is a read whose kept
+/// answer came with other services than `decided`, the ones this call
+/// carries ([`read_with_others`]).
 pub async fn answer_as_kept<S>(
     store: &dyn ApprovalStore,
     crypto: &CryptoService,
     ctx: &ProxyContext,
     fingerprint: &str,
+    decided: &Decided,
     command: Option<&Command>,
 ) -> Option<Response<ForwardBody<S>>> {
     let (organization_id, workspace_id) = (
@@ -983,7 +992,7 @@ pub async fn answer_as_kept<S>(
         crate::command::end_if_approved(store, ctx, command, &id).await;
     }
     info!(approval_id = %id, "the same call as one already kept");
-    same_call_answer(store, crypto, organization_id, workspace_id, &id).await
+    same_call_answer(store, crypto, organization_id, workspace_id, &id, decided).await
 }
 
 /// What a connection that sent a kept call again gets: its outcome, or word
@@ -1001,6 +1010,7 @@ async fn same_call_answer<S>(
     organization_id: &str,
     workspace_id: &str,
     id: &str,
+    decided: &Decided,
 ) -> Option<Response<ForwardBody<S>>> {
     let unread = |error: anyhow::Error| {
         warn!(approval_id = %id, error = ?error, "the kept call this one repeats could not be read; request not sent");
@@ -1031,17 +1041,32 @@ async fn same_call_answer<S>(
     };
     match now {
         Standing::Open(card) => Some(pending(&card)),
-        Standing::Settled(settled) => outcome_answer(store, crypto, &settled).await,
+        Standing::Settled(settled) => outcome_answer(store, crypto, &settled, decided).await,
     }
 }
 
+/// Whether `answer` is what a service told a read that carried other
+/// services than `decided`: another account's data, which is no answer to a
+/// call that would go out as this one. A session's one service for a host
+/// may have been changed for another since the read was approved.
+///
+/// Only a read's. Asked anew it changes nothing, while a write is never
+/// sent beside one that ran, whatever it carries now. And not the gateway's
+/// own refusal: that the services changed may be the very thing it says.
+fn read_with_others(settled: &Settled, answer: &Answer, decided: &Decided) -> bool {
+    is_read(&settled.host, &settled.method, &settled.path)
+        && !answer.own
+        && answer.decided.as_ref() != Some(decided)
+}
+
 /// How a settled call is answered on a connection, which is its agent
-/// reading how it ended ([`told`]). `None`: it has no answer, and what was
-/// sent is a new call.
+/// reading how it ended ([`told`]). `None`: it has no answer for a call
+/// that carries `decided`, and what was sent is a new call.
 async fn outcome_answer<S>(
     store: &dyn ApprovalStore,
     crypto: &CryptoService,
     settled: &Settled,
+    decided: &Decided,
 ) -> Option<Response<ForwardBody<S>>> {
     Some(match settled.outcome {
         // Its command was approved while this send of it was on its way
@@ -1061,9 +1086,24 @@ async fn outcome_answer<S>(
             told(store, settled).await;
             response::approval_result_unknown(&settled.id)
         }
-        Outcome::Answered => match read_answer(store, crypto, settled).await {
-            Ok(Some(answer)) => answer.into_response(&settled.id),
-            Ok(None) => response::approval_result_unknown(&settled.id),
+        Outcome::Answered => match answer_of(store, crypto, settled).await {
+            Ok(Some(answer)) if read_with_others(settled, &answer, decided) => {
+                // Dropped first: while it is there it is what the same call
+                // finds, so the new call could not be kept.
+                if store.collect(settled).await {
+                    info!(approval_id = %settled.id, "a kept answer came with other services than this call carries; it is a new call");
+                    return None;
+                }
+                warn!(approval_id = %settled.id, "a kept answer that came with other services was not dropped; request not sent");
+                response::approval_store_unavailable()
+            }
+            Ok(answer) => {
+                answer_told(store, settled, answer.as_ref()).await;
+                match answer {
+                    Some(answer) => answer.into_response(&settled.id),
+                    None => response::approval_result_unknown(&settled.id),
+                }
+            }
             // The answer may be there. Its agent asks again, and is not
             // told that nobody knows what its call did.
             Err(error) => {
@@ -1096,12 +1136,18 @@ pub async fn read_answer(
     settled: &Settled,
 ) -> anyhow::Result<Option<Answer>> {
     let answer = answer_of(store, crypto, settled).await?;
+    answer_told(store, settled, answer.as_ref()).await;
+    Ok(answer)
+}
+
+/// Its agent was given `answer`, or was told that it cannot be read
+/// ([`read_answer`]).
+async fn answer_told(store: &dyn ApprovalStore, settled: &Settled, answer: Option<&Answer>) {
     if answer.is_some() {
         told(store, settled).await;
     } else {
         store.collect(settled).await;
     }
-    Ok(answer)
 }
 
 /// Keep `call` under `card`, and answer its agent: it waits (with its id
@@ -1127,13 +1173,14 @@ pub async fn keep<S>(
             return Some(response::approval_store_unavailable());
         }
     };
-    store_card(store, crypto, card, &sealed, on_kept).await
+    store_card(store, crypto, card, &sealed, &call.decided, on_kept).await
 }
 
 /// Stop a call that is not kept for its command: `card`
 /// ([`command_only`]) is stored with no call behind it, and its agent is
 /// answered as [`keep`] answers. A person approves the command or denies
 /// the card, and the command run again sends the call: nothing here can.
+/// `decided` is what the call carries.
 ///
 /// `None`: the store has no room for even the card, and the caller holds
 /// the call on its connection.
@@ -1141,9 +1188,10 @@ pub async fn keep_for_command<S>(
     store: &dyn ApprovalStore,
     crypto: &CryptoService,
     card: &PendingApproval,
+    decided: &Decided,
     on_kept: impl FnOnce(),
 ) -> Option<Response<ForwardBody<S>>> {
-    store_card(store, crypto, card, NO_CALL, on_kept).await
+    store_card(store, crypto, card, NO_CALL, decided, on_kept).await
 }
 
 /// What is stored as the call of a card that has none
@@ -1156,6 +1204,7 @@ async fn store_card<S>(
     crypto: &CryptoService,
     card: &PendingApproval,
     sealed: &str,
+    decided: &Decided,
     on_kept: impl FnOnce(),
 ) -> Option<Response<ForwardBody<S>>> {
     Some(match store.keep(card, sealed).await {
@@ -1176,6 +1225,7 @@ async fn store_card<S>(
             &card.organization_id,
             &card.workspace_id,
             &id,
+            decided,
         )
         .await
         .unwrap_or_else(response::approval_store_unavailable),
@@ -1876,8 +1926,13 @@ mod tests {
             "/v1/things?x=1",
             &map,
             body.to_vec(),
-            Decided::with(true, Some("conn-1"), &[]),
+            carried(),
         )
+    }
+
+    /// What the calls of these tests carry.
+    fn carried() -> Decided {
+        Decided::with(true, Some("conn-1"), &[])
     }
 
     fn card(id: &str, call: &Call) -> PendingApproval {
@@ -2245,9 +2300,10 @@ mod tests {
         let _: Option<Response<TestBody>> = keep(&*store, &crypto, &first, &stored, || {}).await;
 
         let asked = Instant::now();
-        let resp: Response<TestBody> = same_call_answer(&*store, &crypto, "org", "ws", "a1")
-            .await
-            .expect("an answer");
+        let resp: Response<TestBody> =
+            same_call_answer(&*store, &crypto, "org", "ws", "a1", &carried())
+                .await
+                .expect("an answer");
         assert!(asked.elapsed() < Duration::from_secs(1), "it waited");
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         assert_eq!(resp.headers()[response::APPROVAL_ID_HEADER], "a1");
@@ -2290,7 +2346,7 @@ mod tests {
             let (store, crypto) = (std::sync::Arc::clone(&store), self::crypto());
             tokio::spawn(async move {
                 let answer: Option<Response<TestBody>> =
-                    same_call_answer(&*store, &crypto, "org", "ws", "a1").await;
+                    same_call_answer(&*store, &crypto, "org", "ws", "a1", &carried()).await;
                 answer
             })
         };
@@ -2338,9 +2394,10 @@ mod tests {
                 Some("a1"),
                 "{reason}"
             );
-            let resp: Response<TestBody> = same_call_answer(&*store, &crypto, "org", "ws", "a1")
-                .await
-                .expect("an answer");
+            let resp: Response<TestBody> =
+                same_call_answer(&*store, &crypto, "org", "ws", "a1", &carried())
+                    .await
+                    .expect("an answer");
             assert_eq!(resp.status(), StatusCode::FORBIDDEN);
             let body = body_json(resp).await;
             assert_eq!(body["error"], "manual_approval_denied");
@@ -2369,9 +2426,10 @@ mod tests {
         first.expires_at = unix_now() - 1;
         let _: Option<Response<TestBody>> = keep(&*store, &crypto, &first, &stored, || {}).await;
 
-        let resp: Response<TestBody> = same_call_answer(&*store, &crypto, "org", "ws", "a1")
-            .await
-            .expect("an answer");
+        let resp: Response<TestBody> =
+            same_call_answer(&*store, &crypto, "org", "ws", "a1", &carried())
+                .await
+                .expect("an answer");
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         let body = body_json(resp).await;
         assert_eq!(body["error"], "manual_approval_denied");
@@ -2437,9 +2495,10 @@ mod tests {
                 .as_deref(),
             Some("a1")
         );
-        let resp: Response<TestBody> = same_call_answer(&*store, &crypto, "org", "ws", "a1")
-            .await
-            .expect("an answer");
+        let resp: Response<TestBody> =
+            same_call_answer(&*store, &crypto, "org", "ws", "a1", &carried())
+                .await
+                .expect("an answer");
         assert_eq!(resp.status(), 200);
         assert_eq!(resp.headers()[response::APPROVAL_ID_HEADER], "a1");
         assert_eq!(body_json(resp).await, serde_json::json!({ "sent": 1 }));
@@ -2491,7 +2550,7 @@ mod tests {
             let fingerprint = stored.fingerprint("s1");
             for _ in 0..3 {
                 let resp: Response<TestBody> =
-                    same_call_answer(&*store, &crypto, "org", "ws", "a1")
+                    same_call_answer(&*store, &crypto, "org", "ws", "a1", &carried())
                         .await
                         .expect("an answer");
                 assert_eq!(resp.status(), 200, "{method}");
@@ -2522,6 +2581,96 @@ mod tests {
                     .expect("kept")
                     .collected
             );
+        }
+    }
+
+    /// A session's one service for a host may be changed for another while
+    /// a read's answer is kept. What the first account was told is no answer
+    /// for the second: the read is a new call, and the old answer is dropped
+    /// so that the new call can be kept. An error it was told is the first
+    /// account's too, and so is an answer whose services nobody recorded.
+    #[tokio::test]
+    async fn a_read_answered_with_other_services_is_a_new_call() {
+        let get = read(&hyper::Method::GET);
+        let good = Answer::capture(&get, answered(200, b"{\"login\":\"a\"}".to_vec()))
+            .await
+            .unwrap();
+        let missing = Answer::capture(&get, answered(404, b"{}".to_vec()))
+            .await
+            .unwrap();
+        let unrecorded = Answer {
+            decided: None,
+            ..good.clone()
+        };
+        let account_b = Decided::with(true, Some("conn-2"), &[]);
+        let a_key = Decided::with(true, None, &["key-1".to_string()]);
+        for (what, answer, now) in [
+            ("another connection", &good, &account_b),
+            ("a key", &good, &a_key),
+            ("another connection, after an error", &missing, &account_b),
+            ("services nobody recorded", &unrecorded, &carried()),
+        ] {
+            let store = approval::in_memory();
+            let crypto = crypto();
+            kept_and_answered(&*store, &crypto, "a1", &get, answer).await;
+
+            let told: Option<Response<TestBody>> =
+                same_call_answer(&*store, &crypto, "org", "ws", "a1", now).await;
+            assert!(told.is_none(), "{what}");
+            assert_eq!(
+                store
+                    .same_call("org", "ws", "s1", &get.fingerprint("s1"))
+                    .await,
+                None,
+                "{what}"
+            );
+            let with_these = Call {
+                decided: now.clone(),
+                ..get.clone()
+            };
+            let mut stored = false;
+            let resp: Response<TestBody> = keep(
+                &*store,
+                &crypto,
+                &card("a2", &with_these),
+                &with_these,
+                || {
+                    stored = true;
+                },
+            )
+            .await
+            .expect("there is room");
+            assert!(stored, "{what}");
+            assert_eq!(resp.headers()[response::APPROVAL_ID_HEADER], "a2", "{what}");
+        }
+    }
+
+    /// A write that ran is never sent again because its session's services
+    /// changed: its outcome is told, once. So is the gateway's own refusal
+    /// of a read, which may say that very change.
+    #[tokio::test]
+    async fn a_write_and_a_refusal_are_told_whatever_the_services_are_now() {
+        let post = call(&[], b"{}");
+        let get = read(&hyper::Method::GET);
+        let ran = Answer::capture(&post, answered(201, b"{\"sent\":1}".to_vec()))
+            .await
+            .unwrap();
+        let refusal: Response<hooks::ForwardResponseBody> = response::rate_limited(1, "minute", 37);
+        let refused = Answer::capture(&get, refusal).await.unwrap();
+        let account_b = Decided::with(true, Some("conn-2"), &[]);
+        for (what, stored, answer, status) in [
+            ("a write", &post, &ran, 201),
+            ("a refusal", &get, &refused, 429),
+        ] {
+            let store = approval::in_memory();
+            let crypto = crypto();
+            kept_and_answered(&*store, &crypto, "a1", stored, answer).await;
+            let resp: Response<TestBody> =
+                same_call_answer(&*store, &crypto, "org", "ws", "a1", &account_b)
+                    .await
+                    .expect(what);
+            assert_eq!(resp.status(), status, "{what}");
+            assert_eq!(resp.headers()[response::APPROVAL_ID_HEADER], "a1", "{what}");
         }
     }
 
@@ -2571,7 +2720,7 @@ mod tests {
             assert!(!settled.read_again, "{what}");
 
             let told: Option<Response<TestBody>> =
-                same_call_answer(&*store, &crypto, "org", "ws", "a1").await;
+                same_call_answer(&*store, &crypto, "org", "ws", "a1", &carried()).await;
             assert!(told.is_some(), "{what}");
             assert!(
                 store
@@ -2657,9 +2806,10 @@ mod tests {
             .expect("the store answers")
             .expect("settled");
         assert!(!settled.read_again);
-        let resp: Response<TestBody> = same_call_answer(&*store, &crypto, "org", "ws", "a1")
-            .await
-            .expect("an answer");
+        let resp: Response<TestBody> =
+            same_call_answer(&*store, &crypto, "org", "ws", "a1", &carried())
+                .await
+                .expect("an answer");
         assert_eq!(
             body_json(resp).await["error"],
             response::ERROR_APPROVAL_ANSWER_TOO_LARGE
@@ -2691,9 +2841,10 @@ mod tests {
             .await
             .unwrap());
 
-        let resp: Response<TestBody> = same_call_answer(&*store, &crypto, "org", "ws", "a1")
-            .await
-            .expect("an answer");
+        let resp: Response<TestBody> =
+            same_call_answer(&*store, &crypto, "org", "ws", "a1", &carried())
+                .await
+                .expect("an answer");
         assert_eq!(
             body_json(resp).await["error"],
             response::ERROR_APPROVAL_RESULT_UNKNOWN
@@ -3203,9 +3354,10 @@ mod tests {
             .expect("settled");
         assert_eq!(settled.outcome, Outcome::Answered);
         // Its agent, sending the same call again, reads the refusal.
-        let resp: Response<TestBody> = same_call_answer(&*store, &crypto, "org", "ws", "a1")
-            .await
-            .expect("still there");
+        let resp: Response<TestBody> =
+            same_call_answer(&*store, &crypto, "org", "ws", "a1", &carried())
+                .await
+                .expect("still there");
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         assert_eq!(resp.headers()[response::APPROVAL_ID_HEADER], "a1");
         // Still the gateway's own, for a client told it in its own shape.
@@ -3245,9 +3397,10 @@ mod tests {
                 .expect("settled");
             assert_eq!(settled.outcome, Outcome::Unknown, "{sent:?}");
             assert!(claim_waiting(&*store, "org", "ws", "a1").await.is_none());
-            let resp: Response<TestBody> = same_call_answer(&*store, &crypto, "org", "ws", "a1")
-                .await
-                .expect("still there");
+            let resp: Response<TestBody> =
+                same_call_answer(&*store, &crypto, "org", "ws", "a1", &carried())
+                    .await
+                    .expect("still there");
             // Never a status a client sends again by itself: a second send
             // would be a new call, for a person to approve a second time.
             assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -3277,9 +3430,10 @@ mod tests {
                 .expect("the store answers")
                 .expect("settled");
             assert_eq!(settled.outcome, Outcome::Answered);
-            let resp: Response<TestBody> = same_call_answer(&*store, &crypto, "org", "ws", "a1")
-                .await
-                .expect("still there");
+            let resp: Response<TestBody> =
+                same_call_answer(&*store, &crypto, "org", "ws", "a1", &carried())
+                    .await
+                    .expect("still there");
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
             assert_eq!(resp.headers()[response::APPROVAL_ID_HEADER], "a1");
             assert_eq!(body_json(resp).await["error"], error);
