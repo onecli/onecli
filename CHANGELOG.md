@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.6.0](https://github.com/onecli/onecli/compare/v3.5.1...v3.6.0) (2026-12-24)
+
+
+### Features
+
+* chat apps over MCP, approvals that do not hang, live requests ([#710](https://github.com/onecli/onecli/issues/710)) ([dfe3aa8](https://github.com/onecli/onecli/commit/dfe3aa844b6a9381786280e206a6e096806a4c2d))
+
 ## [3.5.1](https://github.com/onecli/onecli/compare/v3.5.0...v3.5.1) (2026-12-22)
 
 
