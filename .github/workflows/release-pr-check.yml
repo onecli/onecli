@@ -1,0 +1,64 @@
+name: Release PR check
+
+# The branch ruleset requires a `Greptile Review` check, and Greptile does not
+# review release-please's pull requests. Without this workflow a release waits
+# for a check that never comes.
+#
+# This job writes that check, as neutral, on a release pull request and nowhere
+# else: the branch is release-please's own, in this repository, and the commit
+# changes only the files a release changes. Anything else still needs the
+# review.
+#
+# The ruleset takes the check from any source, since a workflow cannot write
+# one that is pinned to the Greptile app. So never give a job that name: a job
+# called `Greptile Review` counts as the review on every pull request it is
+# listed on, even when it is skipped. That is why this one has another name and
+# writes the check through the API.
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  release-pr:
+    name: Release PR check
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.head_ref, 'release-please--branches--main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      checks: write # to write the check
+      contents: read # to list the files the commit changes
+    steps:
+      - name: Mark Greptile's review as not needed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Read from the commit, not the pull request, whose head can move
+          # while this runs. An empty answer is refused too.
+          other=$(gh api "repos/$REPO/compare/main...$HEAD_SHA" --jq '
+            if (.files | length) == 0 then "(no files)"
+            else
+              [.files[] | .filename, (.previous_filename // empty)]
+              - ["CHANGELOG.md", "package.json"]
+              | .[]
+            end')
+          if [[ -n "$other" ]]; then
+            echo "::error::This changes more than a release does, so it needs a review"
+            echo "$other"
+            exit 1
+          fi
+
+          gh api "repos/$REPO/check-runs" --silent \
+            -f name="Greptile Review" \
+            -f head_sha="$HEAD_SHA" \
+            -f status=completed \
+            -f conclusion=neutral \
+            -f "output[title]=Not needed on a release pull request" \
+            -f "output[summary]=release-please wrote this pull request, and it changes only release files."
