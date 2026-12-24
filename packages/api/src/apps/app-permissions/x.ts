@@ -96,6 +96,14 @@ export const xPermissions: AppPermissionDefinition = {
           method: "GET",
         },
         {
+          id: "list_dm_conversation_events",
+          name: "List DM conversation events",
+          description: "List direct message events for a conversation",
+          hostPattern: "api.x.com",
+          pathPattern: "/2/dm_conversations/*/dm_events",
+          method: "GET",
+        },
+        {
           id: "list_lists",
           name: "List lists",
           description: "List a user's lists",
