@@ -13170,6 +13170,17 @@
         "GET"
       ]
     },
+    "list_dm_conversation_events": {
+      "hosts": [
+        "api.x.com"
+      ],
+      "paths": [
+        "/2/dm_conversations/*/dm_events"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
     "list_dm_events": {
       "hosts": [
         "api.x.com"
