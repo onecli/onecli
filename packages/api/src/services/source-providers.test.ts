@@ -31,7 +31,7 @@ describe("the source providers table", () => {
   it("names every provider the gateway pairs, and no other", () => {
     const names = gatewayProviders();
     // The read itself found them: an empty list would pass any table.
-    expect(names).toEqual(["bitwarden", "onepassword"]);
+    expect(names).toEqual(["bitwarden", "keepersecurity", "onepassword"]);
     expect(Object.keys(SOURCE_PROVIDERS).sort()).toEqual(names);
   });
 
@@ -43,6 +43,13 @@ describe("the source providers table", () => {
     expect(sourceCapabilities("bitwarden")).toEqual({
       browse: false,
       search: true,
+    });
+  });
+
+  it("Keeper is browsed, records then fields", () => {
+    expect(sourceCapabilities("keepersecurity")).toEqual({
+      browse: true,
+      search: false,
     });
   });
 

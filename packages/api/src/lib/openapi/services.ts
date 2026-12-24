@@ -88,7 +88,8 @@ export const permissionSummarySchema = z
 export const keySourceSchema = z
   .object({
     provider: z.string().openapi({
-      description: "The secret manager: onepassword or bitwarden.",
+      description:
+        "The secret manager: onepassword, bitwarden or keepersecurity.",
     }),
     ref: z.string().openapi({
       description:
@@ -369,8 +370,8 @@ const keySource = sourceInputSchema.meta({
   description: [
     "Where the gateway reads the value instead of one kept here: an item in a secret manager connected to this vault. Needs vault manage.",
     "",
-    "- `provider`: `onepassword` or `bitwarden`.",
-    "- `ref`: for onepassword `op://vault/item/field` or `op://vault/item/section/field`; for bitwarden `bw://<item id>/password` or `bw://<item id>/username`. `GET /v2/sources/{id}/entries` lists them.",
+    "- `provider`: `onepassword`, `bitwarden` or `keepersecurity`.",
+    "- `ref`: for onepassword `op://vault/item/field` or `op://vault/item/section/field`; for bitwarden `bw://<item id>/password` or `bw://<item id>/username`; for keepersecurity `keeper://<record uid>/field/<field>` or `keeper://<record uid>/custom_field/<label>`. `GET /v2/sources/{id}/entries` lists them.",
     "- `label`: up to 4 names to show for it, for example the vault, item and field. Each is kept trimmed and cut to 200 characters (ending in …), and an empty one is left out.",
   ].join("\n"),
   example: {

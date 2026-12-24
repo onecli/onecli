@@ -289,6 +289,7 @@ impl PolicyEngine {
     pub fn test_with_pool(pool: sqlx::PgPool, lock_wait: std::time::Duration) -> Self {
         use crypto::CryptoService;
         use external_source::bitwarden::{BitwardenConfig, BitwardenSourceProvider};
+        use external_source::keepersecurity::KeeperSecuritySourceProvider;
         use external_source::onepassword::OnePasswordSourceProvider;
         use external_source::ExternalSourceService;
 
@@ -307,6 +308,10 @@ impl PolicyEngine {
                     BitwardenConfig {
                         proxy_url: "ws://127.0.0.1:9".into(),
                     },
+                    pool.clone(),
+                    Arc::clone(&crypto),
+                )),
+                Arc::new(KeeperSecuritySourceProvider::new(
                     pool.clone(),
                     Arc::clone(&crypto),
                 )),

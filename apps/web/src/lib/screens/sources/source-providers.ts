@@ -5,7 +5,11 @@
  * Words only, so any screen may read it without pulling in a dialog.
  */
 
-export const SOURCE_PROVIDERS = ["onepassword", "bitwarden"] as const;
+export const SOURCE_PROVIDERS = [
+  "onepassword",
+  "bitwarden",
+  "keepersecurity",
+] as const;
 export type SourceProviderId = (typeof SOURCE_PROVIDERS)[number];
 
 export interface SourceProviderInfo {
@@ -28,6 +32,12 @@ export const SOURCE_PROVIDER_INFO: Record<
     name: "Bitwarden",
     icon: "/icons/bitwarden.svg",
     guide: "https://onecli.sh/docs/vaults/bitwarden",
+  },
+  keepersecurity: {
+    name: "Keeper Security",
+    icon: "/icons/keeper-security.png",
+    guide:
+      "https://docs.keeper.io/keeperpam/secrets-manager/integrations/onecli-external-source",
   },
 };
 

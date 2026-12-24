@@ -16,6 +16,7 @@ import {
   disconnectProblem,
   keyCount,
   pickTooltip,
+  KEEPER_METHOD_WORDS,
   problemHint,
   sourceFact,
   standingOf,
@@ -209,5 +210,38 @@ describe("a Bitwarden reference", () => {
         isValidSourceRef("bitwarden", `bw://${typed}/password`),
       );
     }
+  });
+});
+
+describe("Keeper Security's words", () => {
+  it("offers each way to give the application", () => {
+    expect(Object.keys(KEEPER_METHOD_WORDS)).toEqual([
+      "one_time_token",
+      "base64",
+      "json",
+    ]);
+  });
+
+  it("words a connect failure in fixed sentences only", () => {
+    expect(
+      connectProblem("keepersecurity", refusal(422, "connection_rejected")),
+    ).toBe(
+      "Keeper did not accept this. A one-time access token works once and expires.",
+    );
+    expect(connectProblem("keepersecurity", refusal(422))).toBe(
+      "That is not a one-time access token or a configuration.",
+    );
+    expect(connectProblem("keepersecurity", refusal(503))).toBe(
+      "Keeper Security did not answer. Try again.",
+    );
+  });
+
+  it("says what to do when Keeper refuses the application", () => {
+    expect(problemHint("keepersecurity", "rejected", true)).toEqual([
+      "Keeper refused the application. Its access may have expired or been revoked. Reconnect with a new one-time access token.",
+    ]);
+    expect(problemHint("keepersecurity", "rejected", false)).toEqual([
+      "Keeper refused the application. Its access may have expired or been revoked. Ask someone who manages this vault to reconnect.",
+    ]);
   });
 });

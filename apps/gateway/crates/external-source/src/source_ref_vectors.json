@@ -55,6 +55,26 @@
     {
       "provider": "bitwarden",
       "ref": "bw://.../password"
+    },
+    {
+      "provider": "keepersecurity",
+      "ref": "keeper://aaaaaaaaa/field/password"
+    },
+    {
+      "provider": "keepersecurity",
+      "ref": "keeper://aaaaaaaaa/custom_field/API Key"
+    },
+    {
+      "provider": "keepersecurity",
+      "ref": "keeper://aaaaaaaaa/field/keyPair[0][privateKey]"
+    },
+    {
+      "provider": "keepersecurity",
+      "ref": "keeper://aaaaaaaaa/custom_field/a\\/b"
+    },
+    {
+      "provider": "keepersecurity",
+      "ref": "keeper://a-b_C1/field/login"
     }
   ],
   "invalid": [
@@ -267,6 +287,56 @@
       "provider": "bitwarden",
       "ref": "bw://abc%2fx/password",
       "why": "percent in item id"
+    },
+    {
+      "provider": "keepersecurity",
+      "ref": "keeper://qnXEdBFVi2Gm1UFehAsjew",
+      "why": "keeper: no selector or field"
+    },
+    {
+      "provider": "keepersecurity",
+      "ref": "keeper://qnXEdBFVi2Gm1UFehAsjew/field",
+      "why": "keeper: no field"
+    },
+    {
+      "provider": "keepersecurity",
+      "ref": "keeper://qnXEdBFVi2Gm1UFehAsjew/field/",
+      "why": "keeper: empty field"
+    },
+    {
+      "provider": "keepersecurity",
+      "ref": "keeper://qnXEdBFVi2Gm1UFehAsjew/title/x",
+      "why": "keeper: a selector keys may not read"
+    },
+    {
+      "provider": "keepersecurity",
+      "ref": "keeper://qnXEdBFVi2Gm1UFehAsjew/field/..",
+      "why": "keeper: dot field"
+    },
+    {
+      "provider": "keepersecurity",
+      "ref": "keeper://qnXEdBFVi2Gm1UFehAsjew/field/a\nb",
+      "why": "keeper: control character"
+    },
+    {
+      "provider": "keepersecurity",
+      "ref": "keeper://bad uid/field/password",
+      "why": "keeper: uid with a space"
+    },
+    {
+      "provider": "keepersecurity",
+      "ref": "keeper:///field/password",
+      "why": "keeper: empty uid"
+    },
+    {
+      "provider": "keepersecurity",
+      "ref": "op://qnXEdBFVi2Gm1UFehAsjew/field/password",
+      "why": "keeper: another provider's scheme"
+    },
+    {
+      "provider": "keepersecurity",
+      "ref": "keeper://qnXEdBFVi2Gm1UFehAsjew/field/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "why": "keeper: over 1024 bytes"
     }
   ]
 }

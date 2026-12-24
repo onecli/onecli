@@ -6,6 +6,7 @@ import type {
   SourceProblem,
 } from "@/lib/api/v2-sources";
 import { dayOf } from "@/lib/screens/services/service-words";
+import type { KeeperConnectMethod } from "@onecli/api/services/external-source-service";
 import { sourceName, type SourceProviderId } from "./source-providers";
 
 /** Every sentence about secret managers, in one place. */
@@ -33,6 +34,33 @@ export const CONNECT_FIELDS: Record<
     label: "Pairing code",
     placeholder: "a1b2c3d4…_e5f6a7b8…",
     help: ["Run ", { code: "aac listen --psk" }, " and paste the code."],
+  },
+  keepersecurity: {
+    label: "One-time access token",
+    placeholder: "US:…",
+    help: ["Share with the application only the records agents need."],
+  },
+};
+
+/** How a Keeper Secrets Manager application is given, as Keeper names it. */
+export const KEEPER_METHOD_WORDS: Record<
+  KeeperConnectMethod,
+  { option: string; label: string; placeholder: string }
+> = {
+  one_time_token: {
+    option: "One-time access token",
+    label: "One-time access token",
+    placeholder: "US:…",
+  },
+  base64: {
+    option: "Base64 configuration",
+    label: "Base64 configuration",
+    placeholder: "eyJob3N0bmFtZSI6…",
+  },
+  json: {
+    option: "JSON configuration",
+    label: "JSON configuration",
+    placeholder: '{"hostname": "keepersecurity.com", …}',
   },
 };
 
@@ -103,11 +131,19 @@ export const problemHint = (
             ` is running. ${CLEARS_ON_ANSWER}`,
           ];
     case "rejected":
-      return provider === "bitwarden"
-        ? [`The pairing ended. ${reconnect("Reconnect with a new code.")}`]
-        : [
-            `The token no longer works. ${reconnect("Reconnect with a new one.")}`,
-          ];
+      if (provider === "bitwarden") {
+        return [
+          `The pairing ended. ${reconnect("Reconnect with a new code.")}`,
+        ];
+      }
+      if (provider === "keepersecurity") {
+        return [
+          `Keeper refused the application. Its access may have expired or been revoked. ${reconnect("Reconnect with a new one-time access token.")}`,
+        ];
+      }
+      return [
+        `The token no longer works. ${reconnect("Reconnect with a new one.")}`,
+      ];
     default:
       return null;
   }
@@ -132,18 +168,22 @@ export const connectProblem = (
 ): string => {
   const name = sourceName(provider);
   if (issueOf(error) === "connection_rejected") {
-    return provider === "bitwarden"
-      ? "Bitwarden did not accept this code."
-      : `${name} did not accept this token.`;
+    if (provider === "bitwarden") return "Bitwarden did not accept this code.";
+    if (provider === "keepersecurity") {
+      return "Keeper did not accept this. A one-time access token works once and expires.";
+    }
+    return `${name} did not accept this token.`;
   }
   switch (statusOf(error)) {
     case 403:
     case 404:
       return NOT_YOURS;
     case 422:
-      return provider === "bitwarden"
-        ? "That is not a pairing code."
-        : "That is not a service account token.";
+      if (provider === "bitwarden") return "That is not a pairing code.";
+      if (provider === "keepersecurity") {
+        return "That is not a one-time access token or a configuration.";
+      }
+      return "That is not a service account token.";
     case 429:
       return TOO_MANY;
     case 503:

@@ -16,7 +16,11 @@ import { z } from "zod";
  */
 
 /** The providers, in the order a person is shown them. */
-export const SOURCE_PROVIDER_IDS = ["onepassword", "bitwarden"] as const;
+export const SOURCE_PROVIDER_IDS = [
+  "onepassword",
+  "bitwarden",
+  "keepersecurity",
+] as const;
 
 export type SourceProvider = (typeof SOURCE_PROVIDER_IDS)[number];
 
@@ -68,12 +72,50 @@ const isBitwardenRef = (ref: string): boolean => {
   );
 };
 
+/** A Keeper record uid. Keeper's are 22 characters of base64url. */
+const KEEPER_UID = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** The parts of a Keeper record a key may read. */
+const KEEPER_SELECTORS = ["field", "custom_field"] as const;
+
+// eslint-disable-next-line no-control-regex -- refusing them is the point
+const KEEPER_FORBIDDEN = /[\u0000-\u001f\u007f-\u009f]/u;
+
+/**
+ * `keeper://<record uid>/<field | custom_field>/<field>`, KSM notation. The
+ * field may hold an escaped `/` and `[i][key]` for one part of a field, so
+ * it is not split further.
+ */
+const isKeeperRef = (ref: string): boolean => {
+  if (!ref.startsWith("keeper://")) return false;
+  const rest = ref.slice("keeper://".length);
+  const uidEnd = rest.indexOf("/");
+  if (uidEnd < 0) return false;
+  const uid = rest.slice(0, uidEnd);
+  const afterUid = rest.slice(uidEnd + 1);
+  const selectorEnd = afterUid.indexOf("/");
+  if (selectorEnd < 0) return false;
+  const selector = afterUid.slice(0, selectorEnd);
+  const field = afterUid.slice(selectorEnd + 1);
+  return (
+    KEEPER_UID.test(uid) &&
+    KEEPER_SELECTORS.some((known) => known === selector) &&
+    field.length > 0 &&
+    !isDotSegment(field) &&
+    !KEEPER_FORBIDDEN.test(field)
+  );
+};
+
 const REF_RULES: Record<
   SourceProvider,
   { valid: (ref: string) => boolean; example: string }
 > = {
   onepassword: { valid: isOnePasswordRef, example: "op://vault/item/field" },
   bitwarden: { valid: isBitwardenRef, example: "bw://item-id/password" },
+  keepersecurity: {
+    valid: isKeeperRef,
+    example: "keeper://record-uid/field/password",
+  },
 };
 
 export const isSourceProvider = (value: string): value is SourceProvider =>

@@ -24,6 +24,7 @@ use tracing_subscriber::EnvFilter;
 use ca::CertificateAuthority;
 use context::{PolicyEngine, RefreshGate};
 use external_source::bitwarden::{BitwardenConfig, BitwardenSourceProvider};
+use external_source::keepersecurity::KeeperSecuritySourceProvider;
 use external_source::onepassword::OnePasswordSourceProvider;
 use external_source::{ExternalSourceService, SourceProvider};
 use server::{Entrypoint, GatewayServer};
@@ -283,6 +284,10 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
             )
             .with_store(Arc::clone(&cache)),
         ),
+        Arc::new(KeeperSecuritySourceProvider::new(
+            pool.clone(),
+            Arc::clone(&crypto),
+        )),
     ];
     // A value a destination refused is dropped on every process, through
     // the flush signal.

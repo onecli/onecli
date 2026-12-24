@@ -42,6 +42,10 @@ describe("ciphertext owner names", () => {
         table: "vault_connections",
         column: declared("EXTERNAL_SOURCE_ONEPASSWORD_TOKEN"),
       },
+      keepersecurityConfig: {
+        table: "vault_connections",
+        column: declared("EXTERNAL_SOURCE_KEEPERSECURITY_CONFIG"),
+      },
       bitwardenPairing: {
         table: "vault_connections",
         column: declared("EXTERNAL_SOURCE_BITWARDEN_PAIRING"),
@@ -50,6 +54,9 @@ describe("ciphertext owner names", () => {
     // And pinned here too, so a change on both sides at once still fails.
     expect(EXTERNAL_SOURCE_CELLS.onepasswordToken.column).toBe(
       "connectionData.encrypted_service_account_token",
+    );
+    expect(EXTERNAL_SOURCE_CELLS.keepersecurityConfig.column).toBe(
+      "connectionData.encrypted_ksm_config",
     );
     expect(EXTERNAL_SOURCE_CELLS.bitwardenPairing.column).toBe(
       "connectionData.encrypted",

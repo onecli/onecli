@@ -242,6 +242,9 @@ importers:
       '@hono/zod-openapi':
         specifier: 1.6.3
         version: 1.6.3(hono@4.13.26)(zod@4.6.7)
+      '@keeper-security/secrets-manager-core':
+        specifier: ^17.6.0
+        version: 17.6.0
       '@onecli/db':
         specifier: workspace:*
         version: link:../db
@@ -1139,6 +1142,10 @@ packages:
 
   '@jridgewell/trace-mapping@0.3.31':
     resolution: {integrity: sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw==}
+
+  '@keeper-security/secrets-manager-core@17.6.0':
+    resolution: {integrity: sha512-shFMy9+O8ea/7eArEqtSdg7fx53kb/N4eRJkl7h/MLhMG0k7HxhBOSZvXlqTTmq0+3whfAMoHBI8N1f6pgl7jA==}
+    engines: {node: '>=20'}
 
   '@napi-rs/wasm-runtime@0.2.12':
     resolution: {integrity: sha512-ZVWUcfwY4E/yPitQJl481FjFo3K22D6qF0DuFH6Y/nbnE11GY5uguDxZMGXPQ8WQ0128MXQD7TnfHyK4oWoIJQ==}
@@ -5820,6 +5827,8 @@ snapshots:
     dependencies:
       '@jridgewell/resolve-uri': 3.1.2
       '@jridgewell/sourcemap-codec': 1.5.5
+
+  '@keeper-security/secrets-manager-core@17.6.0': {}
 
   '@napi-rs/wasm-runtime@0.2.12':
     dependencies:
