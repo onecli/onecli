@@ -31,6 +31,15 @@ const RETURN_PAGES = [CLAIM_PATH] as const;
 const APPROVE_RETURN = /^\/approve\/[A-Za-z0-9_-]{1,64}\/[A-Za-z0-9_-]{1,64}$/;
 
 /**
+ * The page that answers a chat app's request to connect
+ * (`/authorize/<requestId>`): one id of ours, a UUID, and nothing else.
+ * The id is not a secret, and the page asks the API about it before it
+ * shows anything.
+ */
+const AUTHORIZE_RETURN =
+  /^\/authorize\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
  * Park the current page to come back to after sign-in: its path, or a
  * vault's short link rebuilt with its query (`vaultLinkReturn`).
  */
@@ -51,6 +60,7 @@ export const parkReturn = (
 export const isReturnPage = (value: string): boolean =>
   RETURN_PAGES.some((page) => page === value) ||
   APPROVE_RETURN.test(value) ||
+  AUTHORIZE_RETURN.test(value) ||
   isVaultLinkReturn(value) ||
   CLI_AUTH_RETURN.test(value);
 

@@ -18,6 +18,7 @@
 //! Self-contained: callers (the proxy, the database proxy and the private
 //! crate) use its public functions and never its internals.
 
+mod acting_reads;
 mod assemble;
 mod catalog;
 mod enforce;
@@ -43,6 +44,7 @@ mod enforce_pg_test;
 #[cfg(test)]
 mod tie_order_pg_test;
 
+pub use acting_reads::read_that_acts;
 pub use enforce::{
     carried_services_permission, evaluate, load_connect_v2, needs_body_buffer, preview,
     preview_with_body, would_allow, CarriedPermission, PreviewDecision,

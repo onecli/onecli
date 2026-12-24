@@ -11,8 +11,8 @@
 
 # -- The one URL people open OneCLI at: `https://host`, no path. Every other
 # address derives from it: one origin, with your Ingress or Gateway API
-# route splitting `/v1`, `/v2` and `/auth` to the api and `/gw` to the
-# gateway (the chart's routes do exactly that). Required.
+# route splitting `/v1`, `/v2`, `/mcp` and `/auth` to the api and `/gw` to
+# the gateway (the chart's routes do exactly that). Required.
 externalUrl: ""
 
 # -- Allow an `http://` externalUrl. Only for a port-forward trial with no

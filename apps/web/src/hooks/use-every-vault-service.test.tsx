@@ -64,9 +64,10 @@ describe("every service of a vault, for a picker", () => {
       .mockResolvedValueOnce({ data: services(101, 1), nextCursor: null });
     const { client, result } = await read();
     expect(api.list.mock.calls).toEqual([
-      ["v1", { cursor: null }],
-      ["v1", { cursor: "c2" }],
-      ["v1", { cursor: "c3" }],
+      // No organization named: the page's own.
+      ["v1", { cursor: null }, undefined],
+      ["v1", { cursor: "c2" }, undefined],
+      ["v1", { cursor: "c3" }, undefined],
     ]);
     expect(result.current.data?.services.map((service) => service.id)).toEqual(
       services(1, 101).map((service) => service.id),

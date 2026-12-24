@@ -3,7 +3,9 @@ import { getApp } from "../apps/registry";
 import { getUsageExtraCounts } from "../providers/hooks/usage-extra-counts";
 import { serviceNamesIn, sharedServiceIdsOfVaults } from "./service-service";
 import { escapeLike } from "../lib/like-escape";
+import { shownPerson } from "../lib/person-name";
 import { sessionNamesIn } from "./agent-session-live";
+import { activeMembershipWhere } from "./organization-service";
 import {
   assertVaultAccess,
   usableVaultsWhere,
@@ -22,9 +24,10 @@ import {
  *
  * A row holds what the request was (method, host, path without its query
  * string, status) and ids. It never held a header, a body or a credential.
- * Of `extra_data`, exactly two keys are read, `decision` and
- * `approval_reason`, to say how a held call ended (`approvalOf`). Who
- * answered, the rule names and every other key of it are not read here.
+ * Of `extra_data`, exactly three keys are read: `decision` and
+ * `approval_reason`, to say how a held call ended (`approvalOf`), and
+ * `approved_by`, to name the person who answered it (`answererIdOf`). The
+ * rule names, the approval's id and every other key are not read here.
  */
 
 /** What the policy did with a request, as the log's column states it. */
@@ -44,16 +47,23 @@ export const resultOf = (decision: string | null): ActivityResult | null =>
   isResult(decision) ? decision : null;
 
 /** How a call held for a person ended. */
-export const APPROVAL_OUTCOMES = ["approved", "denied", "expired"] as const;
+export const APPROVAL_OUTCOMES = [
+  "approved",
+  "denied",
+  "expired",
+  "cancelled",
+] as const;
 export type ApprovalOutcome = (typeof APPROVAL_OUTCOMES)[number];
 
 /**
  * How a held call ended, from the row's result and two keys of its
  * `extra_data`, as the gateway's telemetry writes them: `decision` is
  * `approval_approved`, or `approval_denied` with an `approval_reason` of
- * `denied` (a person said no) or `timed out` (nobody answered). `null` for
- * a row that was not held, one still waiting (`approval_pending`), an older
- * row with no `extra_data`, and any other word: nothing is guessed.
+ * `denied` (a person said no) or `timed out` (nobody answered), or
+ * `approval_cancelled` (the call's agent cancelled it, replaced it, or
+ * closed the connection of a held call while it waited). `null` for a row
+ * that was not held, one still waiting (`approval_pending`), an older row
+ * with no `extra_data`, and any other word: nothing is guessed.
  */
 const approvalOf = (
   result: ActivityResult | null,
@@ -68,10 +78,80 @@ const approvalOf = (
     return null;
   const { decision, approval_reason: reason } = extraData;
   if (decision === "approval_approved") return "approved";
+  if (decision === "approval_cancelled") return "cancelled";
   if (decision !== "approval_denied") return null;
   if (reason === "denied") return "denied";
   if (reason === "timed out") return "expired";
   return null;
+};
+
+/**
+ * The user id of who approved or denied a held call. The gateway writes it
+ * as `approved_by` on both. A decision made with an API key holds the key's
+ * owner. `null` when no person's answer ended the call, and on a row that
+ * does not hold one.
+ */
+const answererIdOf = (
+  approval: ApprovalOutcome | null,
+  extraData: Prisma.JsonValue,
+): string | null => {
+  if (
+    (approval !== "approved" && approval !== "denied") ||
+    typeof extraData !== "object" ||
+    extraData === null ||
+    Array.isArray(extraData)
+  )
+    return null;
+  const { approved_by: userId } = extraData;
+  return typeof userId === "string" && userId !== "" ? userId : null;
+};
+
+/** Who answered a held call. */
+export interface AnswererView {
+  /** Their name, else their email. `null`: they were removed from the
+   *  organization, or their account is gone. */
+  person: string | null;
+  /** They are not an active member of the organization now. */
+  left: boolean;
+}
+
+const GONE: AnswererView = { person: null, left: true };
+
+/**
+ * The people with these ids who have a membership in this organization, by
+ * user id: one read for the whole page. An id with none has no entry, so a
+ * person of another organization is never named.
+ */
+const answerersIn = async (
+  organizationId: string,
+  userIds: readonly (string | null)[],
+): Promise<Map<string, AnswererView>> => {
+  const ids = [...new Set(userIds.filter((id) => id !== null))];
+  if (ids.length === 0) return new Map();
+  const users = await db.user.findMany({
+    where: {
+      id: { in: ids },
+      organizationMemberships: { some: { organizationId } },
+    },
+    select: {
+      id: true,
+      name: true,
+      email: true,
+      organizationMemberships: {
+        where: { organizationId, ...activeMembershipWhere },
+        select: { userId: true },
+      },
+    },
+  });
+  return new Map(
+    users.map((user) => [
+      user.id,
+      {
+        person: shownPerson(user),
+        left: user.organizationMemberships.length === 0,
+      },
+    ]),
+  );
 };
 
 export interface ActivityFilters {
@@ -112,6 +192,8 @@ export interface ActivityView {
   result: ActivityResult | null;
   /** How a held call ended. `null`: not held, still waiting, or not known. */
   approval: ApprovalOutcome | null;
+  /** Who approved or denied it. `null`: nobody did, or it is not known. */
+  answeredBy: AnswererView | null;
   serviceIds: string[];
   /** The names of the row's services the caller can use now, in `serviceIds`
    *  order. A service they cannot use, or a deleted one, is left out. */
@@ -220,7 +302,8 @@ const activitySelect = {
   latencyMs: true,
   decision: true,
   serviceIds: true,
-  // Read only by `approvalOf`, for two of its keys. Never copied to a view.
+  // Read only by `approvalOf` and `answererIdOf`, for three of its keys.
+  // Never copied to a view.
   extraData: true,
 } satisfies Prisma.RequestLogSelect;
 
@@ -246,39 +329,50 @@ export const listActivity = async (
     take: page.take,
     select: activitySelect,
   });
-  const nameOf = await sessionNamesIn(
-    caller.organizationId,
-    vaultIds,
-    rows.map((row) => row.agentSessionId),
-  );
-  const serviceNames = await serviceNamesIn(
-    caller.organizationId,
-    vaultIds,
-    rows.flatMap((row) => row.serviceIds),
-  );
-  return rows.map((row) => {
+  const ended = rows.map((row) => {
     const result = resultOf(row.decision);
-    return {
-      id: row.id,
-      createdAt: row.createdAt,
-      vaultId: row.workspaceId,
-      sessionId: row.agentSessionId,
-      sessionName: nameOf.get(row.agentSessionId) ?? null,
-      method: row.method,
-      host: row.host,
-      path: row.path,
-      provider: row.provider,
-      status: row.status,
-      latencyMs: row.latencyMs,
-      result,
-      approval: approvalOf(result, row.extraData),
-      serviceIds: row.serviceIds,
-      services: row.serviceIds.flatMap((id) => {
-        const name = serviceNames.get(id);
-        return name === undefined ? [] : [{ id, name }];
-      }),
-    };
+    const approval = approvalOf(result, row.extraData);
+    const answererId = answererIdOf(approval, row.extraData);
+    return { row, result, approval, answererId };
   });
+  const [nameOf, serviceNames, answerers] = await Promise.all([
+    sessionNamesIn(
+      caller.organizationId,
+      vaultIds,
+      rows.map((row) => row.agentSessionId),
+    ),
+    serviceNamesIn(
+      caller.organizationId,
+      vaultIds,
+      rows.flatMap((row) => row.serviceIds),
+    ),
+    answerersIn(
+      caller.organizationId,
+      ended.map(({ answererId }) => answererId),
+    ),
+  ]);
+  return ended.map(({ row, result, approval, answererId }) => ({
+    id: row.id,
+    createdAt: row.createdAt,
+    vaultId: row.workspaceId,
+    sessionId: row.agentSessionId,
+    sessionName: nameOf.get(row.agentSessionId) ?? null,
+    method: row.method,
+    host: row.host,
+    path: row.path,
+    provider: row.provider,
+    status: row.status,
+    latencyMs: row.latencyMs,
+    result,
+    approval,
+    answeredBy:
+      answererId === null ? null : (answerers.get(answererId) ?? GONE),
+    serviceIds: row.serviceIds,
+    services: row.serviceIds.flatMap((id) => {
+      const name = serviceNames.get(id);
+      return name === undefined ? [] : [{ id, name }];
+    }),
+  }));
 };
 
 /** The spans the usage read counts over, in days. */

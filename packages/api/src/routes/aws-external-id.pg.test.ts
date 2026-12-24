@@ -423,4 +423,40 @@ describe.skipIf(!PROOF_URL)("AWS external id (real PostgreSQL)", () => {
     const stored = await storedExternalId("aws-role");
     expect(stored).toBe(await ensureOrgAwsExternalId(ORG));
   });
+
+  it("connects a role to a VAULT as the dashboard does, with an empty org header", async () => {
+    // The connect window names its vault and sends the other scope's header
+    // empty. That emptiness was read as an org, so no external id was found
+    // and no role could be connected to a vault from the dashboard.
+    const res = await app.request("/v1/apps/aws-role/connect", {
+      method: "POST",
+      headers: {
+        "x-test-user": USER,
+        "x-workspace-id": WORKSPACE,
+        "x-organization-id": "",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        fields: {
+          roleArn: "arn:aws:iam::123456789012:role/OneCLI-Agent-Role",
+          region: "eu-west-2",
+        },
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const conn = await db.appConnection.findFirstOrThrow({
+      where: { workspaceId: WORKSPACE, provider: "aws-role" },
+      select: { id: true, scope: true, credentials: true },
+    });
+    expect(conn.scope).toBe("workspace");
+    const { getCrypto } = await import("../providers/index.js");
+    const stored = JSON.parse(
+      await getCrypto().decrypt(
+        conn.credentials!,
+        ciphertextOwner("appConnection", ORG, conn.id),
+      ),
+    ) as { externalId?: string };
+    expect(stored.externalId).toBe(await ensureOrgAwsExternalId(ORG));
+  });
 });

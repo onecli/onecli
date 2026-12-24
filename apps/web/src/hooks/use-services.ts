@@ -68,16 +68,26 @@ export const useVaultServices = (
  * Every service of a vault in one list, read page after page: for a
  * picker, which must show all of what can be ticked. `truncated`: the
  * vault holds more than the most a start takes, and the rest is not here.
+ * `organizationId`: the vault's organization, where the URL names none
+ * (the page that approves a chat app's connection).
  */
-export const useEveryVaultService = (vaultId: string, enabled = true) => {
-  const queryKeys = useQueryKeys();
+export const useEveryVaultService = (
+  vaultId: string,
+  enabled = true,
+  organizationId?: string,
+) => {
+  const queryKeys = useQueryKeys(organizationId);
   return useQuery<{ services: Service[]; truncated: boolean }>({
     queryKey: queryKeys.v2.services.every(vaultId),
     queryFn: async () => {
       const services: Service[] = [];
       let cursor: string | null = null;
       do {
-        const page: V2Page<Service> = await list(vaultId, { cursor });
+        const page: V2Page<Service> = await list(
+          vaultId,
+          { cursor },
+          organizationId,
+        );
         services.push(...page.data);
         cursor = page.nextCursor;
       } while (cursor !== null && services.length < SESSION_SERVICES_MAX);
@@ -94,9 +104,10 @@ export const useEveryVaultService = (vaultId: string, enabled = true) => {
 /**
  * Every app of a vault, every page, with no limit: a vault holds few, and
  * a missing one must mean it is not there (an agent's connect link reads
- * it to send a person to the account it already has).
+ * it to send a person to the account it already has, and the reconnect
+ * notice to name each app that needs a sign-in).
  */
-export const useEveryVaultApp = (vaultId: string) => {
+export const useEveryVaultApp = (vaultId: string, enabled = true) => {
   const queryKeys = useQueryKeys();
   return useQuery<Service[]>({
     queryKey: queryKeys.v2.services.everyApp(vaultId),
@@ -114,6 +125,7 @@ export const useEveryVaultApp = (vaultId: string) => {
       return services;
     },
     retry: retryUnlessRefused,
+    enabled,
   });
 };
 

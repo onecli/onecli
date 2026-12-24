@@ -22,7 +22,8 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::{CertifiedKey, SigningKey};
 use rustls::{ServerConfig, SignatureScheme};
-use tracing::{error, info};
+use time::OffsetDateTime;
+use tracing::{error, info, warn};
 
 use crate::AppProtocol;
 
@@ -33,6 +34,14 @@ pub const KEY_SETTING: &str = "GATEWAY_TLS_KEY_FILE";
 
 /// How often the files are read again for a changed pair.
 pub const RELOAD_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How often the days left on the certificate are logged.
+const REPORT_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+
+/// Under this many days left, a renewal is late: ACME clients renew with a
+/// third of the certificate's life left, which is 15 days of the 47 a public
+/// certificate may last from 2029.
+const RENEWAL_LATE_DAYS: i64 = 10;
 
 /// Where the pair comes from, read from the two settings. `None` when
 /// neither is set (no TLS hop: the port works as it always has).
@@ -172,6 +181,7 @@ impl PublicCert {
                 *self.current.write().unwrap_or_else(|p| p.into_inner()) = Loaded { key, source };
                 self.good();
                 info!("TLS certificate reloaded");
+                self.report_days_left();
                 Reload::Replaced
             }
             Err(e) => {
@@ -238,18 +248,42 @@ impl PublicCert {
         Arc::new(config)
     }
 
-    /// Read the files again every [`RELOAD_INTERVAL`], for as long as the
-    /// process runs.
+    /// Whole days until the certificate served right now ends, negative once
+    /// it has.
+    fn days_left(&self) -> Result<i64> {
+        let key = self.current();
+        let leaf = key.cert.first().context("no certificate is served")?;
+        Ok((crate::not_after(leaf)? - OffsetDateTime::now_utc()).whole_days())
+    }
+
+    /// Log how long the certificate lasts: a warning once a renewal is late.
+    fn report_days_left(&self) {
+        match self.days_left() {
+            Ok(days_left) if days_left < RENEWAL_LATE_DAYS => {
+                warn!(days_left, "the TLS certificate is about to end; renew it");
+            }
+            Ok(days_left) => info!(days_left, "TLS certificate"),
+            Err(e) => warn!(error = %e, "could not read when the TLS certificate ends"),
+        }
+    }
+
+    /// Read the files again every [`RELOAD_INTERVAL`], and report the days
+    /// left every [`REPORT_INTERVAL`], for as long as the process runs.
     pub fn watch(self: &Arc<Self>) {
         let this = Arc::clone(self);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(RELOAD_INTERVAL);
+            let mut report = tokio::time::interval(REPORT_INTERVAL);
             tick.tick().await;
             loop {
-                tick.tick().await;
-                let this = Arc::clone(&this);
-                // File reads off the async threads.
-                let _ = tokio::task::spawn_blocking(move || this.reload()).await;
+                tokio::select! {
+                    _ = report.tick() => this.report_days_left(),
+                    _ = tick.tick() => {
+                        let this = Arc::clone(&this);
+                        // File reads off the async threads.
+                        let _ = tokio::task::spawn_blocking(move || this.reload()).await;
+                    }
+                }
             }
         });
     }
@@ -312,6 +346,25 @@ mod tests {
 
     fn serial(cert: &PublicCert) -> Vec<u8> {
         cert.current().cert[0].as_ref().to_vec()
+    }
+
+    #[test]
+    fn counts_the_days_left_on_the_pair_it_serves() {
+        let ending_in = |days: i64| {
+            let key = KeyPair::generate().unwrap();
+            let mut params = CertificateParams::new(vec!["gw.test".to_string()]).unwrap();
+            // Half a day more, so the count does not turn over mid-test.
+            params.not_after = OffsetDateTime::now_utc() + time::Duration::hours(days * 24 + 12);
+            (params.self_signed(&key).unwrap().pem(), key.serialize_pem())
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (c, k) = write(dir.path(), &ending_in(47));
+        let cert = PublicCert::load(&c, &k).unwrap();
+        assert_eq!(cert.days_left().unwrap(), 47);
+
+        write(dir.path(), &ending_in(3));
+        assert_eq!(cert.reload(), Reload::Replaced);
+        assert_eq!(cert.days_left().unwrap(), 3);
     }
 
     #[test]

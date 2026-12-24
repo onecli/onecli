@@ -65,7 +65,6 @@ export const DatabaseCredentialsFlow = (props: CredentialsFlowProps) => {
           {...props}
           fields={formFields}
           connectionId={savedId}
-          inlineErrors
           beforeSave={() => {
             const scopeId =
               scope.kind === "organization"

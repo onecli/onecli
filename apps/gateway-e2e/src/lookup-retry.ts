@@ -1,14 +1,16 @@
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 
+import type { HttpResponse } from "./http.js";
+
 /**
  * The one answer a proxy request may be sent again for.
  *
  * The gateway looks up the target's name before it sends anything, also
  * behind the recording forward proxy, so this suite depends on the machine's
  * resolver. When the resolver does not answer in time the gateway refuses the
- * request with `504 destination_lookup_timeout`. Nothing was sent, so sending
- * the request once more cannot repeat an operation and cannot hide a wrong
- * answer: every other status, and every other 504, is returned as it came.
+ * request with `destination_lookup_timeout`. Nothing was sent, so sending the
+ * request once more cannot repeat an operation and cannot hide a wrong
+ * answer: every other one is returned as it came.
  *
  * Each retry is printed and written to a log the run's global setup created,
  * and the count is printed when the run ends. A retry that goes unseen would
@@ -16,22 +18,13 @@ import { appendFileSync, existsSync, readFileSync } from "node:fs";
  */
 export const LOOKUP_TIMEOUT_CODE = "destination_lookup_timeout";
 
-const errorCodeOf = (body: string): string | undefined => {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(body);
-  } catch {
-    return undefined;
-  }
-  if (typeof parsed !== "object" || parsed === null || !("error" in parsed)) {
-    return undefined;
-  }
-  return typeof parsed.error === "string" ? parsed.error : undefined;
-};
-
-/** Whether an answer is exactly the gateway's refused-lookup answer. */
-export const isLookupTimeout = (status: number, body: string): boolean =>
-  status === 504 && errorCodeOf(body) === LOOKUP_TIMEOUT_CODE;
+/**
+ * Whether an answer is exactly the gateway's refused-lookup answer. Its code
+ * is read from the header: the body and the status are in the error format of
+ * the service called.
+ */
+export const isLookupTimeout = (res: HttpResponse): boolean =>
+  res.header("x-onecli-error") === LOOKUP_TIMEOUT_CODE;
 
 /** Print one line for a retry and add it to the run's log. */
 export const noteLookupRetry = (logPath: string, host: string): void => {

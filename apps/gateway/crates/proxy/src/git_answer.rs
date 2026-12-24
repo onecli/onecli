@@ -31,11 +31,7 @@ use hyper::{Response, StatusCode};
 use serde_json::Value;
 
 use crate::connect::SERVICE_ID_HEADER;
-use crate::response::{ForwardBody, GatewayAnswer};
-
-/// The most of an answer read back to be put in words. Every answer the
-/// gateway writes is far smaller.
-const MAX_ANSWER_BYTES: usize = 64 * 1024;
+use crate::response::{own_answer_bytes, ForwardBody, GatewayAnswer};
 
 /// Said when an answer cannot be read back.
 const REFUSED: &str = "OneCLI refused this request.";
@@ -59,10 +55,10 @@ const BAND_ERROR: u8 = 3;
 /// carries a full pkt-line.
 const SIDE_BAND_PAYLOAD: usize = 996;
 
-/// How much of a refused push's pack the gateway reads before it answers,
-/// and for how long. git reads the answer only once it has sent the whole
-/// pack: answered sooner, it sees the connection close and none of the
-/// words.
+/// How much of a refused request's body the gateway reads before it
+/// answers, and for how long. git reads the answer only once it has sent
+/// the whole pack: answered sooner, it sees the connection close and none
+/// of the words.
 const MAX_DRAIN_BYTES: usize = 256 * 1024 * 1024;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -130,18 +126,41 @@ impl HeldPush {
 }
 
 /// `resp`, the refusal of a held request whose unread rest is `body`. For a
-/// push ([`HeldPush`]), the rest of its pack is read first (and dropped), up
-/// to `MAX_DRAIN_BYTES` or `DRAIN_TIMEOUT`, and the push rides on the
-/// answer for [`readable`].
+/// push ([`HeldPush`]), the rest of its pack is read first ([`drain`]), and
+/// the push rides on the answer for [`readable`].
 pub async fn refuse_held<B>(
+    push: Option<&HeldPush>,
+    body: reqwest::Body,
+    resp: Response<B>,
+) -> Response<B> {
+    match push {
+        Some(_) => refuse_unread(push, body, resp).await,
+        None => resp,
+    }
+}
+
+/// `resp`, the answer of a request that stops the moment it comes in, whose
+/// unread rest is `body`: an upload, a push. The rest is read first
+/// ([`drain`]), whatever sent it. Its client is still sending, and one that
+/// reads its answer only after it sent everything would see the connection
+/// close and none of the answer. A push ([`HeldPush`]) rides on the answer
+/// for [`readable`].
+pub async fn refuse_unread<B>(
     push: Option<&HeldPush>,
     body: reqwest::Body,
     mut resp: Response<B>,
 ) -> Response<B> {
-    let Some(push) = push else {
-        return resp;
-    };
-    let drain = async {
+    drain(body).await;
+    if let Some(push) = push {
+        resp.extensions_mut().insert(push.clone());
+    }
+    resp
+}
+
+/// Read the rest of a request's `body` and drop it, up to `MAX_DRAIN_BYTES`
+/// or `DRAIN_TIMEOUT`.
+async fn drain(body: reqwest::Body) {
+    let rest = async {
         let mut stream = BodyDataStream::new(body);
         let mut read = 0usize;
         while read < MAX_DRAIN_BYTES {
@@ -151,9 +170,7 @@ pub async fn refuse_held<B>(
             }
         }
     };
-    let _ = tokio::time::timeout(DRAIN_TIMEOUT, drain).await;
-    resp.extensions_mut().insert(push.clone());
-    resp
+    let _ = tokio::time::timeout(DRAIN_TIMEOUT, rest).await;
 }
 
 /// `data` on sideband `band`, in packets of at most `max` bytes.
@@ -215,9 +232,7 @@ pub async fn readable_axum(
         return resp;
     }
     let (parts, body) = resp.into_parts();
-    let json = axum::body::to_bytes(body, MAX_ANSWER_BYTES)
-        .await
-        .unwrap_or_default();
+    let json = own_answer_bytes(body).await;
     let (parts, answer) = for_git(method, path, &remote(), parts, &json);
     Response::from_parts(parts, axum::body::Body::from(answer))
 }
@@ -624,9 +639,7 @@ mod tests {
         let resp = readable_axum("GET", CLONE, remote, resp).await;
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         assert_eq!(resp.headers()[CONTENT_TYPE], "text/plain; charset=utf-8");
-        let body = axum::body::to_bytes(resp.into_body(), MAX_ANSWER_BYTES)
-            .await
-            .unwrap();
+        let body = own_answer_bytes(resp.into_body()).await;
         let body = String::from_utf8(body.to_vec()).unwrap();
         assert!(body.contains("OneCLI:   svc-a  GitHub\n"), "{body}");
     }

@@ -87,13 +87,14 @@ describe("the settings pages", () => {
   });
 
   // Team is the sidebar's own row, not a tab.
-  it("are General, Groups, Shared services, App config, Rules, API keys, Sign-in", () => {
+  it("are General, Groups, Shared services, App config, Rules, MCP, API keys, Sign-in", () => {
     expect(SETTINGS_PAGES.map((entry) => entry.title)).toEqual([
       "General",
       "Groups",
       "Shared services",
       "App config",
       "Rules",
+      "MCP",
       "API keys",
       "Sign-in",
     ]);

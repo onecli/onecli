@@ -3,6 +3,7 @@
 import { Button } from "@onecli/ui/components/button";
 import { useDecideV2Approval, useV2Approvals } from "@/hooks/use-v2-approvals";
 import { waitingTitle } from "./activity-words";
+import { WaitingRequestList } from "./waiting-request-list";
 import { WaitingRequestRow } from "./waiting-request-row";
 
 export interface WaitingBoxProps {
@@ -54,16 +55,20 @@ export const WaitingBox = ({ vault, session }: WaitingBoxProps) => {
       <h2 className="text-ask-foreground border-ask-border/60 border-b px-4 py-3 text-sm font-medium">
         {waitingTitle(rows.length)}
       </h2>
-      <ul className="divide-border-soft divide-y">
-        {rows.map((approval) => (
+      <WaitingRequestList
+        approvals={rows}
+        list={JSON.stringify([vault, session])}
+      >
+        {(approval, over) => (
           <WaitingRequestRow
             key={approval.id}
             approval={approval}
+            over={over}
             decide={decide}
             layout="wide"
           />
-        ))}
-      </ul>
+        )}
+      </WaitingRequestList>
     </section>
   );
 };

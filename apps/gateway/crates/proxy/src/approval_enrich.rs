@@ -92,8 +92,8 @@ pub struct EnrichContext<'a> {
 
 /// Link and name the records `summary` shows, for the catalog app the
 /// request matched (`app`; never a guess from the host), then fold the
-/// record the action is about into the title. Never fails: on any problem a
-/// record keeps its id.
+/// record the action is about into the title, with the credentials of any URL
+/// on the card masked. Never fails: on any problem a record keeps its id.
 pub async fn enrich(summary: &mut ApprovalSummary, app: Option<&str>, ctx: &EnrichContext<'_>) {
     if let (Some(app), "https") = (app, ctx.scheme) {
         let host = common::util::strip_port(ctx.host);
@@ -114,6 +114,7 @@ pub async fn enrich(summary: &mut ApprovalSummary, app: Option<&str>, ctx: &Enri
         }
         resolve_current(summary, ctx, &format!("https://{}", ctx.host)).await;
     }
+    summary.mask_texts();
     summary.finalize_title();
 }
 
@@ -856,6 +857,52 @@ mod tests {
 
     /// Plain http: the credential never travels on an internal read, and no
     /// link is built; the title still says which record.
+    /// Whatever the app and the field, a URL on the card shows no credential,
+    /// and the rest of the card reads as sent.
+    #[tokio::test]
+    async fn a_urls_credentials_never_reach_the_card() {
+        let fx = Fixture::new();
+        let salesforce = "/services/data/v62.0/composite/sobjects";
+        for (app, method, path, body) in [
+            (
+                None,
+                "POST",
+                "/hooks",
+                r#"{"name":"sync","target":{"url":"https://x.test/in?page=2&key=LIVE"}}"#,
+            ),
+            (
+                Some("github"),
+                "POST",
+                "/repos/acme/app/issues",
+                r#"{"title":"sync","body":"See https://x.test/in?page=2&key=LIVE"}"#,
+            ),
+            (
+                Some("salesforce"),
+                "PATCH",
+                salesforce,
+                r#"{"records":[
+                    {"attributes":{"type":"Contact"},"id":"003000000000001AAA","Site__c":"https://x.test/in?page=2&key=LIVE"},
+                    {"attributes":{"type":"Contact"},"id":"003000000000002AAA","Site__c":"https://x.test/in?page=2&key=LIVE"}
+                ]}"#,
+            ),
+        ] {
+            let mut s = summary::summarize_request(
+                app.unwrap_or("x.test"),
+                method,
+                path,
+                Some("application/json"),
+                Some(body.as_bytes()),
+            );
+            enrich(&mut s, app, &fx.ctx("https", None, ALLOW)).await;
+            let card = serde_json::to_string(&s).unwrap() + &s.render_text();
+            assert!(!card.contains("LIVE"), "{app:?}: {card}");
+            assert!(
+                card.contains("https://x.test/in?page=2&key=***"),
+                "{app:?}: {card}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn plain_http_gets_no_read_and_no_link() {
         let fx = Fixture::new();

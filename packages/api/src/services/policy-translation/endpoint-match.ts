@@ -1,4 +1,8 @@
-import { asciiLower, pathMatches } from "../../lib/path-match";
+import {
+  asciiLower,
+  pathMatches,
+  pathMatchesLoosely,
+} from "../../lib/path-match";
 import type { OldCondition, PolicyRequest } from "./types";
 
 // The request-level matcher shared by the oracle (per old rule) and the new
@@ -63,6 +67,8 @@ export interface EndpointPattern {
   pathPattern: string;
   method: string | null;
   conditions: OldCondition[] | null;
+  /** Whether the rule restricts (`ruleRestricts`): its path then matches loosely. */
+  restricts: boolean;
 }
 
 /**
@@ -77,8 +83,9 @@ export const endpointMatches = (
   request: PolicyRequest,
   pattern: EndpointPattern,
 ): boolean => {
+  const matchesPath = pattern.restricts ? pathMatchesLoosely : pathMatches;
   const direct =
-    pathMatches(request.path, pattern.pathPattern) &&
+    matchesPath(request.path, pattern.pathPattern) &&
     (pattern.method === null ||
       asciiLower(pattern.method) === asciiLower(request.method)) &&
     conditionsMatch(pattern.conditions, request.body);

@@ -18,23 +18,22 @@ use proxy::test_support as fixtures;
 use crate::{build_http_client, build_ws_tls_config, GatewayState};
 
 /// Longer than the door's minimum.
-const SECRET: &str = "a-test-secret-for-the-internal-door-0123456789";
+pub(crate) const SECRET: &str = "a-test-secret-for-the-internal-door-0123456789";
 
 /// The door reads its secret once per process.
-fn install_secret() {
+pub(crate) fn install_secret() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| std::env::set_var("GATEWAY_INTERNAL_SECRET", SECRET));
 }
 
-async fn state(engine: context::PolicyEngine) -> GatewayState {
+pub(crate) async fn state(engine: context::PolicyEngine) -> GatewayState {
     ca::install_crypto_provider();
-    let data_dir = std::env::temp_dir().join("onecli-sources-door-test");
-    tokio::fs::create_dir_all(&data_dir)
-        .await
-        .expect("a data dir");
+    // Its own folder: tests run side by side, and two that share one can read
+    // a key and a certificate of different authorities.
+    let data_dir = tempfile::tempdir().expect("a data dir");
     GatewayState {
         ca: Arc::new(
-            ca::CertificateAuthority::load_or_generate(&data_dir)
+            ca::CertificateAuthority::load_or_generate(data_dir.path())
                 .await
                 .expect("a certificate authority"),
         ),

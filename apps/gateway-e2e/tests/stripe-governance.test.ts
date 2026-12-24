@@ -43,7 +43,7 @@ describe("stripe governance", () => {
     });
 
     expect(res.status).toBe(403);
-    expect(res.json()).toMatchObject({
+    expect(res.gatewayAnswer()).toMatchObject({
       error: "blocked_by_policy",
       rule_name: "block-stripe",
     });
@@ -74,7 +74,7 @@ describe("stripe governance", () => {
       });
 
       expect(res.status).toBe(403);
-      expect(res.json()).toMatchObject({
+      expect(res.gatewayAnswer()).toMatchObject({
         error: "blocked_by_policy",
         rule_name: "block-stripe",
       });
@@ -116,7 +116,7 @@ describe("stripe governance", () => {
 
       expect(res.status).toBe(403);
       // The backstop decided, NOT the Stripe app rule.
-      expect(res.json()).toMatchObject({
+      expect(res.gatewayAnswer()).toMatchObject({
         error: "blocked_by_policy",
         rule_name: "backstop",
       });

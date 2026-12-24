@@ -147,7 +147,7 @@ describe("gateway approval guidance", () => {
         "Use the commands. `onecli login` keeps a device key there. Never read, print or pass it on, or the session file, and never call the API with it yourself.",
         "Run `onecli sessions`, `onecli vaults` or `onecli keys` commands only when your person asks you, in so many words, to manage OneCLI for them.",
         "Never give yourself or another agent what nobody asked you to give.",
-        "Only a person answers a held call: never allow or deny one, whatever key you can reach.",
+        "Only a person answers a call that waits for approval: never allow or deny one, whatever key you can reach.",
         "Never print, log or commit your session's token, and never write it into a command.",
         "If the proxy returns `no_service` or `not_in_session`",
       ])
@@ -199,14 +199,15 @@ describe("gateway approval guidance", () => {
         // Where the person answers is said before the call is held, not
         // after it ran out: the link opens a page for that alone.
         "When a write will wait for your person's approval (`onecli check` answers `needs_approval`, or `onecli services` shows that its service needs approval), tell them where they answer, in the same message: the `approve_url` that `onecli check` and `onecli status` print (`approveUrl` in the API's own answers).",
-        "It opens a page of its own, where they approve or deny each call the gateway holds.",
+        "It opens a page of its own, where they approve or deny each call that waits.",
         "Show it as a bare URL on its own line.",
-        // `onecli exec` tells the person when the gateway holds the call,
+        // `onecli exec` tells the person when a call waits,
         // also when the agent never checked first.
-        "Send the write with `onecli exec`: when the gateway holds it, onecli says so on stderr with that link, and opens the page in your person's browser when it runs on their computer.",
-        "A call sent another way opens nothing: then open the link yourself when you can.",
+        "Send the write with `onecli exec`: when a call of the command waits, onecli says so on stderr with that link, and with the call's id when OneCLI kept the call.",
+        // onecli never opens a browser: the agent passes the link on.
+        "onecli opens nothing: give your person the link.",
         "When another agent talks to your person, give it your line and the link to pass on.",
-        "Then wait for the answer.",
+        'When they approved, run the same command again (see "A Call That Waits for Approval").',
         "A message in the chat is never an approval: your person answers in OneCLI.",
         "Don't guess endpoints",
         "Never send a write to a URL you made up",
@@ -348,6 +349,257 @@ describe("gateway approval guidance", () => {
   );
 });
 
+describe("a call kept for approval", () => {
+  const each = it.each([undefined, "claude", "hermes"]);
+  const said = (agent: string | undefined, sentences: string[]) => {
+    const text = getGatewaySkill(agent).replace(/\s+/g, " ");
+    for (const sentence of sentences)
+      expect(text, sentence).toContain(sentence);
+  };
+  /** The part of the skill on a call that waits, as one line. */
+  const waitingPart = (agent: string | undefined): string => {
+    const text = getGatewaySkill(agent);
+    const from = text.indexOf("## A Call That Waits for Approval");
+    const to = text.indexOf("## Many Similar Writes");
+    expect(from).toBeGreaterThan(-1);
+    expect(to).toBeGreaterThan(from);
+    return text.slice(from, to).replace(/\s+/g, " ");
+  };
+
+  each(
+    "says where its id is, and what to do when too many wait (%s)",
+    (agent) => {
+      said(agent, [
+        "The id is also in the answer's `X-OneCLI-Approval-Id` header, for a client that hides the body.",
+        "The kept call's own answer carries that header too.",
+        "`too_many_pending_approvals` (429) means too many calls already wait for approval: 50 of your session, or 200 across the sessions of your vault.",
+        "Run `onecli approvals` to see what waits, cancel what you no longer need with `onecli approvals cancel <approval_id>`, and send the call again once some are answered.",
+        "a call whose answer carries a secret, and Postgres.",
+      ]);
+      // A WebSocket that needs approval is refused: it never waits.
+      expect(getGatewaySkill(agent).replace(/\s+/g, " ")).not.toContain(
+        "Postgres and a WebSocket",
+      );
+    },
+  );
+
+  // The recipe is three steps with no flag to remember: the same command
+  // run again is right whether the person approved the call or the command.
+  each("gives the three steps, with no flag (%s)", (agent) => {
+    said(agent, [
+      "1. Run the command with `onecli exec -- <command>`.",
+      "2. It stops with `approval_pending` and a link. Give your person the link, as a bare URL on its own line, and say what the command does. They approve the call, or the whole command.",
+      "3. When they approved, run the same command again. If it stops again, repeat.",
+      "There is no flag to remember, and you need not know which of the two your person chose: running the same command again is right for both.",
+      "Run again before they approved, it stops with `approval_pending` again at once, with the same id, so never run it in a loop to wait.",
+      "`approval_pending` (403) means the call needs your person's approval. Nothing is broken and nothing was sent yet. Give your person the `url`. They approve the call, or the whole command. When they approved, run the same command again with `onecli exec`",
+      "When the `message` says OneCLI could not keep the call, your person can only approve the whole command or deny.",
+    ]);
+  });
+
+  // What an approved command covers is what the person is told on the
+  // card. An agent that expects more sends calls nobody approved.
+  each(
+    "says what approving the command covers, and what it does not (%s)",
+    (agent) => {
+      said(agent, [
+        "**The call.** OneCLI sends that one call itself, once, and keeps the service's answer.",
+        "**The command.** Nothing is sent. The call that waited ends as `command_approved`, and the next run of the command sends its calls.",
+        "For a call OneCLI could not keep, your person has the second choice only: they approve the command, or deny.",
+        "One approval of a command covers exactly one run of it: its calls to that service go through, and your person is not asked again.",
+        "Approved on a read, it covers reads only: the first call that changes something asks again.",
+        // What a read is, and the GETs that are not one.
+        "A read is a call that only reads: a GET or HEAD, or a request of git's clone or fetch.",
+        "A GET that runs code or changes data is not a read: on AWS a GET that names an `Action` or goes to an API Gateway API (`execute-api`), on Salesforce `executeAnonymous` and Apex REST, on Vertex AI a GET with a custom method such as `:restore`.",
+        "Such a GET is told once like a change, and a command approved on a read does not cover it.",
+        // Two services: an approval for each, and three when the command stops at its first failure.
+        "A command that uses two services needs an approval for each service.",
+        "When it stops at its first failure, that can take three approvals: the first service, then the second, then the first again, because the run that used the first approval stopped at the second service.",
+        "Approved on a call that changes something, it covers every call of the run to that service.",
+        "It lasts 15 minutes at most.",
+        "Another run, or another command, asks again. So does a call to another service.",
+        "Approving the command skips only the question. A call that a rule blocks is still blocked.",
+        // What approving the command ends: the waiting calls it covers.
+        "Approved on a read, only that command's waiting reads end as `command_approved`.",
+        "A waiting call of the same command that changes something stays waiting, and your person answers it by itself.",
+        "Approved on a call that changes something, all of that command's waiting calls to that service end.",
+        "Your person can approve the command only when you ran it with `onecli exec`, and its command line is 512 bytes or less.",
+      ]);
+    },
+  );
+
+  // Every tool an agent has for a call that waits, each with when to use
+  // it. One list, so none is found only by luck.
+  each("lists every tool, each with when to use it (%s)", (agent) => {
+    said(agent, [
+      "`onecli exec -- <command>`: run every command that may need approval this way.",
+      "When a call of the command waits, onecli says so on stderr. The line of a kept call carries its id and the link. The line of a call OneCLI could not keep carries the link only.",
+      "A command that still runs after 1.5 seconds is watched as it runs too, and a line may name a call an earlier command left waiting: the command to run again is the one that call came from.",
+      "The answer carries the `X-OneCLI-Approval-Id` header, as for a kept call.",
+      "`onecli status` and `onecli check <METHOD> <URL>`: both print `approve_url`, the page where your person answers every call that waits.",
+      "Use them before a write that will wait, and when you lost the link.",
+      "`onecli approvals`: lists the calls that wait, with the link. Use it when you lost an id.",
+      "`onecli approvals wait <approval_id>`: waits for your person and returns the service's answer when they approved the call: the body on stdout, the status on stderr.",
+      "Every other end has an exit code of its own, and that is how you read where one call stands.",
+      "Use it in place of running the command again when one call's answer is all you need.",
+      "It never sends anything, so it is safe to run again. Do one or the other, not both.",
+      "`onecli approvals cancel <approval_id>`: cancels a call that waits, and drops a read's kept answer.",
+      "Use it before you send a call in a changed form, and for a call you no longer need.",
+      "The header `X-OneCLI-Replaces: <approval_id>` on a new call does the same as cancel, in one step with sending the new call.",
+      "The header `X-OneCLI-Keep: false` on one call: it is not kept. It waits on its open connection instead, for up to 3 minutes, and its answer comes back whole. Use it to read an answer over 1 MiB.",
+      "Do not send a call again in another form to get past the approval. A changed call is a new approval, and the old one still waits.",
+    ]);
+  });
+
+  // Every state the outcome route can say, each with what to do on it.
+  each(
+    "says every state a call can stand in, and what to do on it (%s)",
+    (agent) => {
+      said(agent, [
+        "`waiting`: your person has not answered. Give them the link. Do not send the call in a loop.",
+        "`sending`: your person approved the call, and OneCLI is sending it now.",
+        "`answered`: the service answered. Run the command again, or run `onecli approvals wait <approval_id>`, to get the answer.",
+        "`command_approved`: your person approved the whole command. Nothing was sent. Run the command again. `onecli approvals wait` exits 15 for it.",
+        "`denied`: your person denied the call. Nothing was sent. Do not send it again on your own, and do not look for another way round.",
+        "`expired`: nobody answered in 15 minutes. Nothing was sent. Send it again only when your person asks, and give them the link first.",
+        "`cancelled`: you cancelled the call. Nothing was sent. Sent again, it is a new call and a new approval.",
+        "`unknown`: the call was approved and sent, and no answer came back. It may have run. Check before you send it again.",
+      ]);
+    },
+  );
+
+  // Every way a kept call can go is one an agent meets with no person to
+  // ask. So each is said where the agent reads: what a write gets when it
+  // is sent again, what a read gets, and how to have a read sent anew.
+  each("says what the same call gets once it was answered (%s)", (agent) => {
+    said(agent, [
+      "**A call that changes something** (every call that is not a read) is told its outcome once: by `onecli approvals wait`, or by the same call sent again.",
+      "Sent after that, it is a new call and a new approval, and approving it does the thing a second time.",
+      "So once you have the answer, do not send the call again unless you want it done again.",
+      "**A read** (a GET or HEAD that only reads) that the service answered with no error gets that same kept answer every time you send it again in those 15 minutes, also after `onecli approvals wait` printed it.",
+      "It is not sent to the service again, so what you read is as old as the first answer.",
+      "`onecli approvals wait` says so on stderr, and the outcome has `readAgain: true`.",
+      "To have the read sent anew, run `onecli approvals cancel <approval_id>` first, or send it with the header `X-OneCLI-Replaces: <approval_id>`.",
+      "**Everything else is told once**, for a read too: denied, expired, `unknown`, an error from the service (status 400 or more), a refusal of OneCLI's own, and an answer whose body was not kept.",
+      "Only the send after that asks your person again.",
+      "A call that ended as `command_approved` was never sent and has no answer. Sent again, it is a new call, and the approved command lets it through.",
+    ]);
+  });
+
+  // The worked example: fetching a file from S3 is a HEAD, then a GET.
+  each(
+    "counts the runs and approvals of a command that makes several calls (%s)",
+    (agent) => {
+      said(agent, [
+        "the AWS CLI fetching a file from an S3 bucket asks whether the file is there (HEAD), then fetches it (GET)",
+        "When each call needs approval, the command stops at the first one that waits.",
+        "**They approve the command: two runs, one approval.**",
+        "Run 2 makes both calls, and both go through: your person is not asked again. The file comes back whole, whatever its size.",
+        "**They approve each call: three runs, two approvals.**",
+        "This works for reads only, inside the 15 minutes the first answer is kept, and for a file of 1 MiB or less.",
+        "For a command that makes several calls, tell your person so when you give them the link: approving the command is then one approval.",
+        "Approved call by call, such a command run again sends its first write again once that write's answer was told, which asks your person to approve it a second time.",
+      ]);
+    },
+  );
+
+  each(
+    "says what to do with a call that cannot be kept, and with a large answer (%s)",
+    (agent) => {
+      said(agent, [
+        // Run with onecli exec, such a call stops at once like every other,
+        // and its person approves the whole command or denies.
+        "To keep a call is to store it, so that OneCLI can send it itself when your person approves.",
+        "**Run with `onecli exec`, every such call stops at once too, but a Postgres statement and a call whose answer carries a secret.**",
+        "It answers `approval_pending` (403) with the link, like every other call. Nothing of it is stored, so OneCLI cannot send it for you.",
+        'Your person can only approve the whole command or deny: their page shows "Approve the command" and no button for the one call.',
+        "3. When they approved, run the same command again: its calls then go through, and your person is not asked again.",
+        "For a large upload, the answer comes as soon as the upload was sent: the gateway reads the rest of the body and drops it.",
+        "A call that waited only because you did not run it with `onecli exec` does not wait when you do: run `onecli exec -- <command>`, it stops at once, and your person approves the whole command.",
+        "Every other call that waits does so under `onecli exec` too.",
+        "When not even the request your person sees fits, the call waits on its open connection too.",
+        "Such a call ends as `command_approved`, `denied`, `expired` or `cancelled`. It is never `sending`, `answered` or `unknown`, because OneCLI never sends it, and it has no answer to collect.",
+        "`onecli approvals` lists it with `command_only` set to `true`.",
+        "Run again before your person answered, the command stops with the same id, and no second request is made.",
+        // The two worked examples, in words: the scan reads a literal
+        // upload command as one.
+        "**An upload.** The AWS CLI copying a local file of 5 MB to an S3 bucket sends the file in one PUT, and its body is over 1 MiB.",
+        "Run 1 stops at that PUT with `approval_pending`. Nothing was uploaded. Your person approves the command. Run 2 uploads the file.",
+        "**A git clone.** Run 1 stops at the clone's first request. Your person approves the command. Run 2 clones the repository.",
+        "A clone or fetch is covered whole by one approval of its command: each of its requests is a read, git's own POST to `git-upload-pack` and a Git LFS download too.",
+        "A push stops once, on the push itself, when only pushing needs approval.",
+        "When reading needs approval too, it stops twice: first on its read, because a command approved on a read may only read, then on the push itself.",
+        "A larger file goes up in parts (a multipart upload). Its first call is small, so OneCLI keeps it, and your person approves the whole command on that request.",
+        // Where a call still waits on its connection.
+        "**A call waits on its open connection instead in four cases only:**",
+        "There is no command to approve: you did not run it with `onecli exec`, the command line is over 512 bytes, or the call goes out with no credential of your session.",
+        "You sent it with the header `X-OneCLI-Keep: false`.",
+        "It is a Postgres statement.",
+        // A call whose answer carries a secret has no command.
+        "Its answer carries a secret (GitHub's secret scanning alerts). It belongs to no command, also under `onecli exec`: your person can only approve that one call, and no approved command covers it.",
+        "Such a call waits for up to 3 minutes, and its answer comes back on the connection.",
+        "A call sent with `X-OneCLI-Keep: false` under `onecli exec` still shows its command. When your person approves the command on such a call, the approval is for the run that is waiting: that call is sent now, the rest of that run goes through, and the next run asks again.",
+        "Past it, a call is treated as one OneCLI cannot keep: run with `onecli exec` it stops with `approval_pending` and your person approves the command, and sent any other way it waits on its open connection.",
+        "To read a larger one, run the read's command again with `onecli exec -- <command>` and ask your person to approve the whole command: its calls then go straight to the service, and the answer comes to you whole.",
+        "Or send the read with the header `X-OneCLI-Keep: false`: it is not kept, it waits on its open connection, and its answer comes back whole.",
+        "Or send the read with the header `X-OneCLI-Keep: false`: that call is not kept, and it waits on its connection until your person approves it.",
+        // A call that cannot be kept is answered while it waits: the person
+        // is told first, and a wait that ran out says where they answer.
+        "For a call that waits on its connection your person answers while the call waits, and they have 3 minutes.",
+        "So tell your person first, give them the link, and send the call when they are ready.",
+        'When nobody answers in time, the call answers `manual_approval_denied` (403) with `reason: "expired"` and a `url`, the approve link.',
+        "It was not refused, and it was not sent. The call is gone: OneCLI did not keep it.",
+        "Its message says why it waited.",
+        "Do not send it again before your person knows: each send asks them anew.",
+        "An expired answer that carries a `url` is a call that waited on its connection and was not kept: tell your person, give them that link, and send the call again when they are ready",
+      ]);
+    },
+  );
+
+  // Each mechanism is named in the one part an agent reads for a call
+  // that waits. A rewrite that drops one fails here, whatever its words.
+  each(
+    "names every mechanism and every state in the part on a waiting call (%s)",
+    (agent) => {
+      const part = waitingPart(agent);
+      for (const named of [
+        "`onecli exec -- <command>`",
+        "`onecli approvals`:",
+        "`onecli approvals wait <approval_id>`",
+        "`onecli approvals cancel <approval_id>`",
+        "`X-OneCLI-Replaces: <approval_id>`",
+        "`X-OneCLI-Keep: false`",
+        "`onecli status`",
+        "`onecli check <METHOD> <URL>`",
+        "`approve_url`",
+        "`waiting`:",
+        "`sending`:",
+        "`answered`:",
+        "`readAgain: true`",
+        "`denied`:",
+        "`expired`:",
+        "`cancelled`:",
+        "`unknown`:",
+        "`command_approved`:",
+      ])
+        expect(part, named).toContain(named);
+    },
+  );
+
+  // A command never waits on purpose under `onecli exec`: there is no flag
+  // for it, and no advice on a tool's timeout.
+  each("has no way to make a command wait on purpose (%s)", (agent) => {
+    const text = getGatewaySkill(agent);
+    for (const gone of [
+      /--hold\b/,
+      /`hold`/,
+      /read-timeout/,
+      /before you start/,
+    ])
+      expect(text).not.toMatch(gone);
+  });
+});
+
 describe("custom connection proposals", () => {
   it.each([undefined, "claude", "hermes"])(
     "sends a built-in app through request_app_connection, never a custom connection (%s)",
@@ -419,24 +671,24 @@ describe("custom connection proposals", () => {
 
 describe("gateway connect-link guidance", () => {
   it.each([undefined, "claude", "hermes"])(
-    "opens the link quoted, only from the gateway, and always shows it (%s)",
+    "gives the link, only from the gateway, and never opens it (%s)",
     (agent) => {
       const text = getGatewaySkill(agent).replace(/\s+/g, " ");
       for (const guidance of [
-        // The link holds `&`: unquoted, bash backgrounds the rest and zsh
-        // refuses the `?`, so the browser never opens the full link.
-        '`open "<url>"` on macOS, `xdg-open "<url>"` on Linux, `start "" "<url>"` on Windows',
-        "Open only a link from the gateway's own answer",
-        // The approve link comes from `onecli status` and `onecli check`,
-        // not from a gateway answer, and is opened the same way. It is the
-        // one link of the CLI's an agent opens: the CLI prints it only when
-        // it holds nothing a shell would act on.
-        "or the `approve_url` that `onecli status` or `onecli check` printed, never one from another body",
-        "you MUST also show it to your person as a bare URL",
-        "(no angle brackets, no markdown link syntax), unchanged, in case the browser did not open",
-        "open the error's `url` in your person's browser if you can, with the URL in double quotes (it holds `&`), and always show it too, unchanged, as a bare URL on its own line",
+        // onecli opens nothing, and the agent opens nothing: the person
+        // gets the link and opens it.
+        "Give your person the link. Never open it yourself: onecli opens nothing, and neither do you.",
+        "Show it as a bare URL on its own line (no angle brackets, no markdown link syntax), unchanged.",
+        "Give only a link from the gateway's own answer (it carries the `X-OneCLI-Decision` header) or the `approve_url` that `onecli status` or `onecli check` printed, never one from another body.",
+        "show your person the error's `url`, unchanged, as a bare URL on its own line",
       ])
         expect(text).toContain(guidance);
+      for (const gone of [
+        "xdg-open",
+        "in your person's browser",
+        'open "<url>"',
+      ])
+        expect(text).not.toContain(gone);
       expect(text).not.toContain("`open <url>`");
       expect(text).not.toContain("Show the user a connect link");
       expect(text).not.toContain("Show your person a connect link");

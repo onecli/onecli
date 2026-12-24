@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -41,6 +41,8 @@ const { queryKeysFor } = await import("@/lib/api/keys");
 // Rendered without `ApiScopeProvider`: the keys of a page naming no scope.
 const queryKeys = queryKeysFor({});
 const { V2ApiError } = await import("@/lib/api/v2-client");
+const { APPROVED, COULD_NOT_REACH, SENDING_NOW } =
+  await import("./approval-standing");
 const { toast } = await import("sonner");
 
 const approval = (n: number, over: Partial<V2Approval> = {}): V2Approval => ({
@@ -51,6 +53,9 @@ const approval = (n: number, over: Partial<V2Approval> = {}): V2Approval => ({
   app: "stripe",
   serviceId: "svc1",
   tool: null,
+  command: null,
+  commandOnly: false,
+  commandReadsOnly: false,
   request: {
     method: "POST",
     host: "api.stripe.com",
@@ -60,6 +65,9 @@ const approval = (n: number, over: Partial<V2Approval> = {}): V2Approval => ({
   },
   createdAt: new Date(Date.now() - 4 * 60_000).toISOString(),
   expiresAt: null,
+  kept: true,
+  state: "waiting",
+  sendFailure: null,
   status: "pending",
   ...over,
 });
@@ -80,7 +88,11 @@ const show = (vault: string | null = null, session: string | null = null) => {
       <WaitingBox vault={vault} session={session} />
     </QueryClientProvider>,
   );
-  return { spy };
+  return {
+    spy,
+    /** Reads what waits again, as a change notice does. */
+    readAgain: () => act(() => client.invalidateQueries()),
+  };
 };
 
 afterEach(() => {
@@ -131,6 +143,93 @@ describe("the requests waiting on you", () => {
     expect(api.list).toHaveBeenCalledWith("v1");
   });
 
+  describe("while the pointer is on the list", () => {
+    const asked = () =>
+      screen.getAllByRole("listitem").map((row) => row.textContent);
+    const pointAtApprove = async () => {
+      const user = userEvent.setup();
+      await user.hover(await screen.findByRole("button", { name: "Approve" }));
+      return user;
+    };
+
+    it("a new request comes last, so Approve stays the one pointed at", async () => {
+      api.list.mockResolvedValue(listOf([approval(1)]));
+      const { readAgain } = show();
+      const user = await pointAtApprove();
+      api.list.mockResolvedValue(listOf([approval(2), approval(1)]));
+      await readAgain();
+      expect(
+        await screen.findByText("2 requests waiting on you"),
+      ).toBeVisible();
+      expect(asked()).toEqual([
+        expect.stringContaining("Agent 1"),
+        expect.stringContaining("Agent 2"),
+      ]);
+
+      // Newest first again once the pointer is away.
+      await user.unhover(
+        screen.getAllByRole("button", { name: "Approve" })[0]!,
+      );
+      expect(asked()).toEqual([
+        expect.stringContaining("Agent 2"),
+        expect.stringContaining("Agent 1"),
+      ]);
+    });
+
+    it("a request answered elsewhere keeps its place, and takes no press", async () => {
+      api.list.mockResolvedValue(listOf([approval(1)]));
+      const { readAgain } = show();
+      const user = await pointAtApprove();
+      api.list.mockResolvedValue(listOf([approval(2)]));
+      await readAgain();
+      expect(await screen.findByText("Agent 2")).toBeVisible();
+      const [gone, waits] = screen.getAllByRole("listitem");
+      expect(gone).toHaveTextContent("Agent 1");
+      expect(gone).toHaveTextContent("No longer waiting");
+      for (const button of within(gone!).getAllByRole("button"))
+        expect(button).toBeDisabled();
+      expect(
+        within(waits!).getByRole("button", { name: "Approve" }),
+      ).toBeEnabled();
+
+      await user.unhover(gone!);
+      expect(screen.queryByText("Agent 1")).toBeNull();
+    });
+
+    it("a request that ends while it keeps its place says only what is still true of it", async () => {
+      api.list.mockResolvedValue(
+        listOf([
+          approval(1, { sendFailure: "unreachable" }),
+          approval(2, { state: "sending" }),
+          approval(3),
+        ]),
+      );
+      const { readAgain } = show();
+      const user = userEvent.setup();
+      const [first] = await screen.findAllByRole("button", { name: "Approve" });
+      await user.hover(first!);
+      api.list.mockResolvedValue(listOf([approval(3)]));
+      await readAgain();
+      expect(await screen.findByText("1 request waiting on you")).toBeVisible();
+
+      const [failed, sent, waits] = screen.getAllByRole("listitem");
+      if (!failed || !sent || !waits) throw new Error("three rows are drawn");
+      // It offers no answer any more, so it does not say "Approve to try again".
+      expect(failed).toHaveTextContent("No longer waiting");
+      expect(within(failed).queryByText(COULD_NOT_REACH)).toBeNull();
+      for (const button of within(failed).getAllByRole("button"))
+        expect(button).toBeDisabled();
+      // The send is over: it is not "sending it now", and no button comes back.
+      expect(sent).toHaveTextContent("No longer waiting");
+      expect(within(sent).getByText(APPROVED)).toBeVisible();
+      expect(within(sent).queryByText(SENDING_NOW)).toBeNull();
+      expect(within(sent).queryByRole("button")).toBeNull();
+      expect(
+        within(waits).getByRole("button", { name: "Approve" }),
+      ).toBeEnabled();
+    });
+  });
+
   it("Approve and Deny answer on the request's vault, and refresh the box and the bell", async () => {
     api.list.mockResolvedValue(listOf([approval(1)]));
     api.decide.mockResolvedValue({
@@ -159,6 +258,27 @@ describe("the requests waiting on you", () => {
         "deny",
       ),
     );
+  });
+
+  it("a request being sent offers no answer, and one that could not be sent says so and keeps its answers", async () => {
+    api.list.mockResolvedValue(
+      listOf([
+        approval(1, { state: "sending" }),
+        approval(2, { sendFailure: "unreachable" }),
+      ]),
+    );
+    show();
+    const [sending, failed] = await screen.findAllByRole("listitem");
+    if (!sending || !failed) throw new Error("two rows are drawn");
+    expect(within(sending).getByText(SENDING_NOW)).toBeVisible();
+    expect(within(sending).queryByRole("button")).toBeNull();
+    expect(within(sending).queryByText(COULD_NOT_REACH)).toBeNull();
+    expect(within(failed).getByText(COULD_NOT_REACH)).toBeVisible();
+    expect(
+      within(failed).getByRole("button", { name: "Approve" }),
+    ).toBeEnabled();
+    expect(within(failed).getByRole("button", { name: "Deny" })).toBeEnabled();
+    expect(within(failed).queryByText(SENDING_NOW)).toBeNull();
   });
 
   it("a failed answer still refreshes both lists, so they cannot disagree", async () => {
@@ -215,6 +335,29 @@ describe("the requests waiting on you", () => {
       show();
       await screen.findByRole("button", { name: "Approve" });
       expect(screen.queryByRole("button", { name: /Always allow/ })).toBeNull();
+      expect(servicesApi.permissions).not.toHaveBeenCalled();
+    });
+
+    it("is not offered on a request OneCLI could not keep: its answers are Approve the command and Deny", async () => {
+      api.list.mockResolvedValue(
+        listOf([
+          approval(1, {
+            app: "gmail",
+            tool: "gmail_send",
+            command: "gmail send --to team",
+            commandOnly: true,
+            kept: true,
+          }),
+        ]),
+      );
+      show();
+      const main = await screen.findByRole("button", {
+        name: "Approve the command",
+      });
+      const row = within(main.closest("li")!);
+      expect(
+        row.getAllByRole("button").map((button) => button.textContent),
+      ).toEqual(["Deny", "Approve the command"]);
       expect(servicesApi.permissions).not.toHaveBeenCalled();
     });
 
@@ -359,6 +502,112 @@ describe("the requests waiting on you", () => {
         expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
       },
     );
+  });
+
+  describe("a request that came from a command", () => {
+    const COMMAND = "stripe refunds create --charge ch_1";
+
+    it("shows no command and no approval of one for a request with none", async () => {
+      api.list.mockResolvedValue(listOf([approval(1)]));
+      show();
+      await screen.findByRole("button", { name: "Approve" });
+      expect(screen.queryByText("Command, as the agent gave it")).toBeNull();
+      expect(
+        screen.queryByRole("button", { name: "Approve the command" }),
+      ).toBeNull();
+    });
+
+    it("shows the command under its name and what approving it lets through, to a member too", async () => {
+      role.useCanAlwaysAllow.mockReturnValue(false);
+      api.list.mockResolvedValue(listOf([approval(1, { command: COMMAND })]));
+      show();
+      const lesser = await screen.findByRole("button", {
+        name: "Approve the command",
+      });
+      expect(lesser.getAttribute("data-variant")).toBe("outline");
+      expect(
+        screen.getByRole("button", { name: "Approve" }).dataset.variant,
+      ).toBe("default");
+      expect(screen.getByRole("term").textContent).toBe(
+        "Command, as the agent gave it",
+      );
+      const shown = screen.getByRole("definition");
+      expect(shown.textContent).toBe(COMMAND);
+      expect(shown.className).toContain("wrap-anywhere");
+      expect(shown.className).not.toContain("truncate");
+      expect(
+        screen.getByText(
+          "Approve the command lets this agent run it once: its calls that use the same service as this request go through without asking, for 15 minutes at most. OneCLI cannot check what the command does.",
+        ),
+      ).toBeVisible();
+    });
+
+    it("one OneCLI could not keep has no Approve: it says why, and Approve the command is the main answer", async () => {
+      const waiting = approval(1, {
+        command: COMMAND,
+        commandOnly: true,
+        kept: true,
+      });
+      api.list.mockResolvedValue(listOf([waiting, approval(2)]));
+      api.decide.mockResolvedValue({
+        id: "ap1",
+        vaultId: "v1",
+        status: "approved",
+      });
+      show();
+      const main = await screen.findByRole("button", {
+        name: "Approve the command",
+      });
+      expect(main.getAttribute("data-variant")).toBe("default");
+      const row = within(main.closest("li")!);
+      expect(row.queryByRole("button", { name: "Approve" })).toBeNull();
+      expect(row.getByRole("button", { name: "Deny" })).toBeEnabled();
+      expect(
+        row.getByText(
+          "OneCLI could not keep this request, so it cannot send it for the agent. Approve the command, and the agent runs it again.",
+        ),
+      ).toBeVisible();
+      expect(
+        row.getByText(/Approve the command lets this agent/),
+      ).toBeVisible();
+      // Only that row: a request OneCLI can send keeps its Approve.
+      expect(screen.getAllByRole("button", { name: "Approve" })).toHaveLength(
+        1,
+      );
+      expect(screen.getAllByText(/OneCLI could not keep/)).toHaveLength(1);
+
+      await userEvent.click(main);
+      await waitFor(() =>
+        expect(api.decide).toHaveBeenCalledWith(waiting, "approve_command"),
+      );
+    });
+
+    it("answers approve_command on the request's vault, and its toast holds no word of the command", async () => {
+      const waiting = approval(1, { command: COMMAND });
+      api.list.mockResolvedValue(listOf([waiting]));
+      api.decide.mockResolvedValue({
+        id: "ap1",
+        vaultId: "v1",
+        status: "approved",
+      });
+      const { spy } = show();
+      await userEvent.click(
+        await screen.findByRole("button", { name: "Approve the command" }),
+      );
+      await waitFor(() =>
+        expect(api.decide).toHaveBeenCalledWith(waiting, "approve_command"),
+      );
+      await waitFor(() =>
+        expect(toast.success).toHaveBeenCalledWith("Command approved."),
+      );
+      expect(JSON.stringify(vi.mocked(toast.success).mock.calls)).not.toContain(
+        "stripe refunds",
+      );
+      const keys = spy.mock.calls.map(([filter]) => filter?.queryKey);
+      expect(keys).toContainEqual(queryKeys.v2.approvals.root());
+      // No permission changed.
+      expect(keys).not.toContainEqual(queryKeys.v2.permissions.root());
+    });
   });
 
   it("says when it could not look, with Try again", async () => {

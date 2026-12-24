@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, writeFileSync, statSync, readdirSync } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { EnvFile, expand, resolveEnv } from "./env-file.mjs";
+import { describeQuotes, EnvFile, expand, resolveEnv } from "./env-file.mjs";
 
 const dir = () => mkdtempSync(join(tmpdir(), "env-file-test-"));
 const file = (content) => {
@@ -189,12 +189,67 @@ test("an unterminated quote does NOT swallow the rest of the file", () => {
   // …and every later key stays visible — nothing gets silently re-minted.
   assert.equal(env.get("DATABASE_URL"), "postgresql://real");
   assert.equal(env.get("KEY"), "alive");
+  assert.equal(describeQuotes(env.unclosedQuotes()), "line 1 (BROKEN)");
   env.dirty = true;
   env.save();
   assert.equal(
     readFileSync(env.path, "utf8"),
     'BROKEN="oops\nDATABASE_URL=postgresql://real\nKEY=alive\n',
   );
+});
+
+test("a later quote with text after it does not close a value", async (t) => {
+  for (const [name, opening, later] of [
+    ["an apostrophe in a comment", "'x", "# the database's password"],
+    ["an apostrophe before a space", "'x", "# users' data"],
+    ["another single-quoted value", "'x", "OTHER='y'"],
+    ["another double-quoted value", '"x', 'OTHER="y"'],
+  ])
+    for (const eol of ["\n", "\r\n"])
+      await t.test(`${name}, ${JSON.stringify(eol)}`, () => {
+        const env = load(
+          ["A=1", `export BROKEN=${opening}`, "SECRET=s", later, ""].join(eol),
+        );
+        assert.equal(env.get("BROKEN"), opening);
+        assert.equal(env.get("SECRET"), "s");
+        assert.equal(describeQuotes(env.unclosedQuotes()), "line 2 (BROKEN)");
+      });
+});
+
+test("a multi-line value keeps its escaped quotes and a comment's apostrophe", () => {
+  const env = load("KEY='a\nit\\'s\nb' # it's\nAFTER=1\n");
+  assert.equal(env.get("KEY"), "a\nit\\'s\nb");
+  assert.equal(env.get("AFTER"), "1");
+  assert.deepEqual(env.unclosedQuotes(), []);
+});
+
+test("a lone backtick is a plain character, not a stray quote", () => {
+  const env = load("TICK=`x\nAFTER=1\n");
+  assert.equal(env.get("TICK"), "`x");
+  assert.deepEqual(env.unclosedQuotes(), []);
+});
+
+test("swallowingQuotes finds a multi-line value that sets or swallowed a one-line key", () => {
+  const env = load(
+    [
+      "PEM='-----BEGIN",
+      "SECRET-----'",
+      "OPEN='x",
+      "export SECRET=s",
+      "# for the admins'",
+      "URL='http://x",
+      "# for the admins'",
+      "",
+    ].join("\n"),
+  );
+  assert.deepEqual(env.unclosedQuotes(), []);
+  assert.equal(
+    describeQuotes(env.swallowingQuotes(["SECRET", "URL"])),
+    "line 3 (OPEN), line 6 (URL)",
+  );
+  // Setting the key closes its quote.
+  env.upsert("URL", "http://y");
+  assert.deepEqual(env.swallowingQuotes(["URL"]), []);
 });
 
 test("a multi-line value closing mid-line keeps its tail and the next key", () => {

@@ -8,6 +8,7 @@ import {
   replaceValueBodySchema,
   updateServiceBodySchema,
 } from "@onecli/api/lib/openapi/services";
+import { aSummary } from "@/lib/screens/services/service-fixtures";
 
 const apiFetch = vi.hoisted(() =>
   vi.fn<(path: string, init?: RequestInit) => Promise<Response>>(),
@@ -38,7 +39,7 @@ const SERVICE = {
   app: null,
   hosts: ["api.stripe.com"],
   state: "ready",
-  permissionSummary: { service: "allow", allow: 0, ask: 0, never: 0 },
+  permissionSummary: aSummary(),
   createdAt: "2026-11-01T10:00:00.000Z",
 };
 

@@ -49,7 +49,8 @@ import { buildFragmentBridgeHtml } from "../lib/fragment-bridge";
 import { flushGatewayCache } from "../lib/gateway-invalidate";
 import {
   extractLabel,
-  findDuplicateConnection,
+  findConfirmedDuplicateConnection,
+  newKeyConnectionLabel,
 } from "../lib/connection-display";
 import {
   listConnections,
@@ -57,6 +58,7 @@ import {
   reconnectConnection,
   linkConnectionToAppConfig,
   listConnectionsByProvider,
+  connectionHoldsKeyId,
 } from "../services/connection-service";
 import { connectGitHubInstallation } from "../services/github-installation-connect-service";
 import { disconnectOwnedConnection, patchOwnedConnection } from "./connections";
@@ -874,7 +876,9 @@ export const appRoutes = () => {
       // org has to be fenced HERE, because the interceptor's own membership
       // gate runs later, after the resolve. (The interceptor still applies the
       // role check; this is only the "may you touch this org at all" arm.)
-      const headerOrgId = c.req.header("x-organization-id");
+      // The dashboard sends the header EMPTY on a vault's connect, to say it
+      // names no org: that is the vault's own org, not an org called "".
+      const headerOrgId = c.req.header("x-organization-id") || undefined;
       if (
         headerOrgId &&
         headerOrgId !== auth.organizationId &&
@@ -956,10 +960,14 @@ export const appRoutes = () => {
         const effectiveLabel =
           connectionOpts.label || extractLabel(metadata) || null;
 
-        const duplicate = findDuplicateConnection(
+        // A match on a masked key id alone is checked against what the
+        // connection holds, so another key never replaces it.
+        const duplicate = await findConfirmedDuplicateConnection(
           existing,
           effectiveLabel,
           metadata,
+          (candidate, keyId) =>
+            connectionHoldsKeyId({ workspaceId }, candidate.id, keyId),
         );
 
         if (duplicate) {
@@ -977,7 +985,15 @@ export const appRoutes = () => {
             { workspaceId },
             provider,
             credentials,
-            { ...workspaceConnectionOpts, userId: auth.userId },
+            {
+              ...workspaceConnectionOpts,
+              // A second key of the app is kept beside the first, under a
+              // name of its own.
+              label:
+                newKeyConnectionLabel(existing, effectiveLabel, metadata) ??
+                workspaceConnectionOpts.label,
+              userId: auth.userId,
+            },
           );
           connection = fresh;
           created = { id: fresh.id, label: fresh.label };

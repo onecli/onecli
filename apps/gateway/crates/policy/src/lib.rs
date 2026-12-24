@@ -11,7 +11,7 @@ pub use condition_match::{BufferedBody, ConditionBody};
 use tracing::warn;
 
 use cache::CacheStore;
-use inject::path_matches;
+use inject::{path_matches, path_matches_loosely};
 
 // ── Data types ──────────────────────────────────────────────────────────
 
@@ -39,6 +39,17 @@ pub struct PolicyRule {
     pub action: PolicyAction,
     #[serde(default)]
     pub conditions_raw: Option<serde_json::Value>,
+}
+
+impl PolicyRule {
+    /// Whether the rule holds a request back (blocks it, asks a person, or
+    /// counts it) rather than letting it through. What cannot be told for
+    /// sure about a request (an unseen part of its body, another spelling of
+    /// its path) then counts as a match, so a doubt never lets it past.
+    #[must_use]
+    pub fn restricts(&self) -> bool {
+        !matches!(self.action, PolicyAction::Allow)
+    }
 }
 
 /// The v2 rule that decided a request — recorded into telemetry so Activity
@@ -173,17 +184,24 @@ fn rate_window_name(window_secs: u64) -> &'static str {
 /// `Truncated` body resolves an unfound value by the rule's polarity
 /// (`condition_match::matches`), so throwaway rules built for this matcher
 /// must carry the REAL rule's polarity in `action`, never a hardcoded one.
+/// The path follows it too: a rule that restricts matches every spelling a
+/// service may read as its path, a rule that allows only its own.
 pub fn matches_request(
     rule: &PolicyRule,
     method: &str,
     path: &str,
     body: ConditionBody<'_>,
 ) -> bool {
-    let direct = path_matches(path, &rule.path_pattern)
-        && rule
-            .method
-            .as_ref()
-            .is_none_or(|m| m.eq_ignore_ascii_case(method))
+    let path_matches = if rule.restricts() {
+        path_matches_loosely
+    } else {
+        path_matches
+    };
+    let direct = rule
+        .method
+        .as_ref()
+        .is_none_or(|m| m.eq_ignore_ascii_case(method))
+        && path_matches(path, &rule.path_pattern)
         && crate::condition_match::matches(rule, body);
     if direct {
         return true;

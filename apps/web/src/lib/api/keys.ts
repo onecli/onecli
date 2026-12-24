@@ -54,6 +54,21 @@ export const queryKeysFor = (apiScope: ApiScope) => {
           scope?.vaultId ?? "-",
         ] as const,
     },
+    connectFields: {
+      // What a connection's connect form starts from, read in the connect
+      // popup. Keyed on the scope the window was told, as `awsExternalId`
+      // is: its address names no organization for `scope()` to read.
+      one: (
+        scope: { vaultId?: string; orgId?: string },
+        connectionId: string,
+      ) =>
+        [
+          "connect-fields",
+          scope.orgId ?? "-",
+          scope.vaultId ?? "-",
+          connectionId,
+        ] as const,
+    },
     // The account is PER-USER, deliberately unscoped: what deleting it does
     // to the user's organizations does not depend on which one the URL
     // happens to name.
@@ -76,6 +91,12 @@ export const queryKeysFor = (apiScope: ApiScope) => {
      */
     signupClaim: () => ["signup-claim"] as const,
     /**
+     * `GET /v2/mcp-authorizations/{id}`: a chat app's request to connect,
+     * as the person who decides reads it. The call names no organization,
+     * so its key names none either.
+     */
+    mcpAuthorization: (id: string) => ["mcp-authorization", id] as const,
+    /**
      * The `/v2` screens' keys. Scoped by organization only: a `/v2` read
      * never depends on the URL's vault. Each resource has a `root()` so
      * one invalidation sweeps all of its keys.
@@ -95,12 +116,15 @@ export const queryKeysFor = (apiScope: ApiScope) => {
       vaults: {
         root: (orgId?: string) =>
           [...queryKeys.v2.root(orgId), "vaults"] as const,
+        /** Every list of vaults, and no single one. */
+        lists: () => [...queryKeys.v2.vaults.root(), "list"] as const,
         /** `orgId`: an organization the URL does not name (the sidebar on
          *  `/account`). The list is that organization's, under its root. */
         list: (q: string, cursor: string | null, orgId?: string) =>
           [...queryKeys.v2.vaults.root(orgId), "list", q, cursor] as const,
-        detail: (id: string) =>
-          [...queryKeys.v2.vaults.root(), "detail", id] as const,
+        /** Every single vault, and no list. */
+        details: () => [...queryKeys.v2.vaults.root(), "detail"] as const,
+        detail: (id: string) => [...queryKeys.v2.vaults.details(), id] as const,
         /** The first vaults that match, for a vault picker. */
         picker: (q: string) =>
           [...queryKeys.v2.vaults.root(), "picker", q] as const,
@@ -216,6 +240,14 @@ export const queryKeysFor = (apiScope: ApiScope) => {
         detail: (provider: string) =>
           [...queryKeys.v2.orgApps.root(), "detail", provider] as const,
       },
+      /** The chat apps that may connect over MCP (`/v2/org/mcp-apps`).
+       *  `orgId`: an organization the page does not name (the page that
+       *  approves a chat app). */
+      orgMcpApps: {
+        root: (orgId?: string) =>
+          [...queryKeys.v2.root(orgId), "org-mcp-apps"] as const,
+        list: () => [...queryKeys.v2.orgMcpApps.root(), "list"] as const,
+      },
       /** A vault's secret managers: the connected ones, one with its
        *  live state, and what one holds. The vault is its own part, so one
        *  vault's reads share a prefix and another vault's are never touched. */
@@ -241,8 +273,8 @@ export const queryKeysFor = (apiScope: ApiScope) => {
             search,
           ] as const,
       },
-      /** The request log and its counts. Read-only, 30 s stale, never
-       *  invalidated by a write. */
+      /** The request log and its counts. Read-only, 30 s stale, and read
+       *  again when a change notice names their vault (`lib/live`). */
       activity: {
         /** `orgId`: another organization's, as `v2.root` reads it. */
         root: (orgId?: string) =>
@@ -265,10 +297,19 @@ export const queryKeysFor = (apiScope: ApiScope) => {
       },
       usage: {
         root: () => [...queryKeys.v2.root(), "usage"] as const,
+        /** Every count of requests, whatever its span and vault. */
+        summaries: () => [...queryKeys.v2.usage.root(), "summary"] as const,
+        vaultSummaries: (vault: string | null) =>
+          [...queryKeys.v2.usage.summaries(), vault] as const,
         summary: (
           days: import("./v2-usage").UsageDays,
           filters: import("./v2-usage").UsageFilters,
-        ) => [...queryKeys.v2.usage.root(), "summary", days, filters] as const,
+        ) =>
+          [
+            ...queryKeys.v2.usage.vaultSummaries(filters.vault ?? null),
+            days,
+            filters,
+          ] as const,
         vaultNames: () =>
           [...queryKeys.v2.usage.root(), "vault-names"] as const,
       },
@@ -306,8 +347,10 @@ export const queryKeysFor = (apiScope: ApiScope) => {
             cursor,
             identityId,
           ] as const,
+        details: () =>
+          [...queryKeys.v2.agentSessions.root(), "detail"] as const,
         detail: (id: string) =>
-          [...queryKeys.v2.agentSessions.root(), "detail", id] as const,
+          [...queryKeys.v2.agentSessions.details(), id] as const,
         /** The live sessions that list one service. Under the vault's
          *  lists, so a session write refreshes it with them. */
         ofService: (vaultId: string, serviceId: string) =>
@@ -367,9 +410,9 @@ export const queryKeysFor = (apiScope: ApiScope) => {
           ] as const,
       },
       /**
-       * A pick of a vault (the claim page, a connect link's pick). Its URL
-       * names no organization, so the one the person picked is in the key
-       * itself.
+       * A pick of a vault (the claim page, a connect link's pick, the page
+       * that approves a chat app). Its URL names no organization, so the
+       * one the person picked is in the key itself.
        */
       vaultPick: {
         vaults: (organizationId: string) =>

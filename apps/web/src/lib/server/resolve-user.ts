@@ -20,10 +20,9 @@ import {
   findMembershipRole,
   findSessionUserByExternalId,
   findSessionUserById,
-  findUserIdentityByEmail,
   findWorkspaceInOrgs,
-  upsertSessionUser,
 } from "@onecli/api/services/web-session-user";
+import { syncSessionUserRow } from "@onecli/api/services/user-identity-service";
 import { joinSignInOrganization } from "@private/server";
 
 export interface UserContext {
@@ -50,20 +49,12 @@ const resolveAuthenticatedUser = async () => {
   let user = await findSessionUserByExternalId(session.id);
 
   if (!user && session.email) {
-    const existedByEmail = await findUserIdentityByEmail(session.email);
-
-    if (existedByEmail && existedByEmail.externalAuthId !== session.id) {
-      const decision = await resolveIdentityConflict(existedByEmail, session);
-      if (decision === "reject") {
-        throw new Error(IDENTITY_CONFLICT_ERROR);
-      }
-    }
-
-    const dbUser = await upsertSessionUser({
-      id: session.id,
-      email: session.email,
-      name: session.name,
-    });
+    const synced = await syncSessionUserRow(
+      { ...session, email: session.email },
+      resolveIdentityConflict,
+    );
+    if (synced === "conflict") throw new Error(IDENTITY_CONFLICT_ERROR);
+    const { user: dbUser, firstSignIn } = synced;
 
     // Mirror the /v1/auth/session ordering: the sign-in organization's
     // membership is granted before the default-workspace check so a
@@ -71,7 +62,7 @@ const resolveAuthenticatedUser = async () => {
     // self-skips.
     await joinSignInOrganization(session, dbUser);
 
-    if (!existedByEmail) {
+    if (firstSignIn) {
       const defaultWorkspace = await findUserDefaultWorkspace(dbUser.id);
       if (!defaultWorkspace) {
         await ensureUserOrganization(dbUser.id, dbUser.email);

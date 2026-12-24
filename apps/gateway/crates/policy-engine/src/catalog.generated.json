@@ -2224,6 +2224,442 @@
       ]
     }
   },
+  "context-dev": {
+    "answers": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/web/answers"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "brand": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/brand"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "brand_search": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/brand/search"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "browser_profiles": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/org/browser/profiles"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "cancel_batch": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/batch/*/cancel"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "classify": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/web/naics",
+        "/v1/web/sic"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "company_search": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/company/search"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "crawl": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/web/crawl"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "create_access_policy": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/access-policies"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "create_monitor": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/monitors"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "delete_batch": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/batch/*/"
+      ],
+      "methods": [
+        "DELETE"
+      ]
+    },
+    "feedback": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/feedback"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "get_webhook_delivery": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/webhooks/deliveries/*/",
+        "/v1/webhooks/deliveries/*/attempts"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_webhook_deliveries": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/webhooks/deliveries"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "logs": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/org/logs",
+        "/v1/org/logs/*/"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "map": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/web/urls"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "mcp_access": {
+      "hosts": [
+        "mcp.context.dev"
+      ],
+      "paths": [
+        "/mcp",
+        "/mcp/*"
+      ],
+      "methods": []
+    },
+    "monitor_activity": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/monitors/runs",
+        "/v1/monitors/changes",
+        "/v1/monitors/changes/*/",
+        "/v1/monitors/limits",
+        "/v1/monitors/credit-usage",
+        "/v1/monitors/*/runs",
+        "/v1/monitors/*/runs/*/",
+        "/v1/monitors/*/changes"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "news_search": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/news/search"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "parse": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/parse"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "people_enrich": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/people/enrich"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "people_search": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/people/search"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "prefetch": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/utility/prefetch"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "read_url": {
+      "hosts": [
+        "r.context.dev"
+      ],
+      "paths": [
+        "/*"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ]
+    },
+    "retry_webhook_delivery": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/webhooks/deliveries/*/retry"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "rotate_monitor_secret": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/monitors/*/webhook/rotate-secret"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "run_monitor": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/monitors/*/run"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "scholar_search": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/scholar/search"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "scrape": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/web/scrape"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "search": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/search"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "search_url": {
+      "hosts": [
+        "s.context.dev"
+      ],
+      "paths": [
+        "/*"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ]
+    },
+    "set_batch_storage": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/batch/storage"
+      ],
+      "methods": [
+        "PUT"
+      ]
+    },
+    "submit_batch": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/batch/submit"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "update_access_policy": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/access-policies/*/"
+      ],
+      "methods": [
+        "PATCH",
+        "DELETE"
+      ]
+    },
+    "update_monitor": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/monitors/*/"
+      ],
+      "methods": [
+        "PATCH",
+        "DELETE"
+      ]
+    },
+    "usage": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/org/usage",
+        "/v1/org/usage/history"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "view_access_policies": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/access-policies",
+        "/v1/access-policies/*/"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "view_batches": {
+      "hosts": [
+        "api.context.dev"
+      ],
+      "paths": [
+        "/v1/batch/*/",
+        "/v1/batch/*/results"
+      ],
+      "methods": [
+        "GET"
+      ]
+    }
+  },
   "coralogix": {
     "delete_alert": {
       "hosts": [

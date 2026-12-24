@@ -23,6 +23,10 @@ const OTHER_VAULT = `${P}ov`;
 const SECRET = `${P}s`;
 const CONN = `${P}c`;
 const SESSION = `${P}a`;
+const AWS_CONN = `${P}c-aws`;
+const ORG_CONN = `${P}c-org`;
+// AWS's documented example key id, built in parts.
+const AWS_KEY_ID = ["AKIA", "IOSFODNN7", "EXAMPLE"].join("");
 const PLANTED = "PLANTED-VALUE-public-3c2b1a-do-not-leak";
 
 type Db = typeof import("@onecli/db").db;
@@ -104,6 +108,10 @@ describe.skipIf(!PROOF_URL)(
       await db.secret.deleteMany({ where: { workspaceId: { in: vaults } } });
       await db.appConnection.deleteMany({
         where: { workspaceId: { in: vaults } },
+      });
+      // An organization's own connection names no vault.
+      await db.appConnection.deleteMany({
+        where: { organizationId: { in: [ORG, OTHER_ORG] } },
       });
       await db.workspace.deleteMany({ where: { id: { in: vaults } } });
       // Failure audit rows name these users; they would block the
@@ -204,6 +212,8 @@ describe.skipIf(!PROOF_URL)(
       `/services/${CONN}`,
       `/services/${SECRET}/permissions`,
       `/services/${CONN}/permissions`,
+      `/services/${SECRET}/connect-fields`,
+      `/services/${CONN}/connect-fields`,
       `/agent-sessions/${SESSION}`,
     ];
     /** A list with a filter: it answers a page, never a 404. */
@@ -352,6 +362,81 @@ describe.skipIf(!PROOF_URL)(
       const nothing = await get(`/agent-sessions?vault=${P}no-such-vault`);
       expect(nothing.status).toBe(404);
       expect(await narrowed.json()).toEqual(await nothing.json());
+    });
+
+    it("a service's connect fields answer only what its form fills in again, and 404 to another organization", async () => {
+      const held = {
+        name: "AWS",
+        region: "eu-west-2",
+        keyId: "AKIA...MPLE",
+        accessKeyId: AWS_KEY_ID,
+        accountId: "123456789012",
+        secretAccessKey: PLANTED,
+      };
+      await db.appConnection.create({
+        data: {
+          id: AWS_CONN,
+          workspaceId: VAULT,
+          provider: "aws",
+          credentials: PLANTED,
+          metadata: held,
+        },
+      });
+      const own = await get(`/services/${AWS_CONN}/connect-fields`);
+      expect(own.status).toBe(200);
+      expect(await own.json()).toEqual({
+        fields: { accessKeyId: AWS_KEY_ID, region: "eu-west-2" },
+      });
+      // A key has no form, and an app with no such field answers none.
+      for (const id of [SECRET, CONN]) {
+        const none = await get(`/services/${id}/connect-fields`);
+        expect(await none.json()).toEqual({ fields: {} });
+      }
+      const theirs = await get(
+        `/services/${AWS_CONN}/connect-fields`,
+        OTHER,
+        OTHER_ORG,
+      );
+      expect(theirs.status).toBe(404);
+      expect(await theirs.text()).not.toContain(AWS_KEY_ID);
+
+      // The organization's own connection: its admin, and nobody else.
+      await db.appConnection.create({
+        data: {
+          id: ORG_CONN,
+          organizationId: ORG,
+          scope: "organization",
+          provider: "aws",
+          credentials: PLANTED,
+          metadata: held,
+        },
+      });
+      const shared = await get(`/org/connections/${ORG_CONN}/connect-fields`);
+      expect(shared.status).toBe(200);
+      const text = await shared.text();
+      expect(JSON.parse(text)).toEqual({
+        fields: { accessKeyId: AWS_KEY_ID, region: "eu-west-2" },
+      });
+      expect(text).not.toContain(PLANTED);
+      for (const [id, user, org] of [
+        // Another organization's admin.
+        [ORG_CONN, OTHER, OTHER_ORG],
+        // A vault's own connection is not the organization's.
+        [AWS_CONN, USER, ORG],
+        [`${P}no-such-connection`, USER, ORG],
+      ] as const) {
+        const res = await get(
+          `/org/connections/${id}/connect-fields`,
+          user,
+          org,
+        );
+        expect({ id, status: res.status }).toEqual({ id, status: 404 });
+        expect(await res.text()).not.toContain(AWS_KEY_ID);
+      }
+      // The vault route does not answer for the organization's connection.
+      expect((await get(`/services/${ORG_CONN}/connect-fields`)).status).toBe(
+        404,
+      );
     });
 
     it("a vault's answer has no personal field, and the list has no such filter", async () => {
@@ -694,6 +779,31 @@ describe.skipIf(!PROOF_URL)(
 
       // Control: an app has no line, and its planted metadata stays out.
       expect((await read(CONN)).sentAs).toBeNull();
+
+      // An app says which key it holds once its connection records one,
+      // masked as it is stored. A key never does.
+      expect((await read(CONN)).keyId).toBeNull();
+      expect((await read(SECRET)).keyId).toBeNull();
+      await db.appConnection.update({
+        where: { id: CONN },
+        data: {
+          metadata: {
+            token: PLANTED,
+            keyId: "AKIA...MPLE",
+            accountId: "123456789012",
+            iamUser: "dana",
+          },
+        },
+      });
+      expect(await read(CONN)).toMatchObject({
+        keyId: "AKIA...MPLE",
+        keyAccount: "123456789012",
+        keyUser: "dana",
+      });
+      await db.appConnection.update({
+        where: { id: CONN },
+        data: { metadata: { token: PLANTED } },
+      });
     });
 
     it("a key answers who added it, and nobody once they left the organization", async () => {

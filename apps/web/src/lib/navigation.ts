@@ -72,6 +72,7 @@ export type ScreenPage =
   | "settings/api-keys"
   | "settings/apps"
   | "settings/rules"
+  | "settings/mcp"
   | "settings/plan"
   | "settings/members"
   | "settings/groups"
@@ -404,6 +405,9 @@ export interface AppConnectOptions {
    *  page with no window to hand "Configure credentials" back to. It does
    *  not make the connection the organization's. */
   settingsOrgId?: string;
+  /** The connection was made with a pasted key: an app that also signs in
+   *  opens on its key form. Nothing changes for any other app. */
+  method?: "api_key";
   /** Go to the app's sign-in at once, with no countdown (a link the
    *  person opened to connect just this). */
   now?: boolean;
@@ -412,13 +416,21 @@ export interface AppConnectOptions {
 /** `/app-connect/<app>`: the connect window of one app. */
 export const appConnectPath = (
   appId: string,
-  { connectionId, vaultId, orgId, settingsOrgId, now }: AppConnectOptions = {},
+  {
+    connectionId,
+    vaultId,
+    orgId,
+    settingsOrgId,
+    method,
+    now,
+  }: AppConnectOptions = {},
 ): string => {
   const query = new URLSearchParams();
   if (connectionId) query.set("connectionId", connectionId);
   if (vaultId) query.set("vaultId", vaultId);
   if (orgId) query.set("orgId", orgId);
   if (settingsOrgId) query.set("settingsOrg", settingsOrgId);
+  if (method) query.set("method", method);
   if (now) query.set("start", "now");
   const qs = query.toString();
   return `/app-connect/${seg(appId)}${qs ? `?${qs}` : ""}`;

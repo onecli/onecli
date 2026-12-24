@@ -82,10 +82,18 @@ export type CappedBinaryBody =
   | { ok: true; bytes: Buffer }
   | { ok: false; reason: "too_large" | "empty" | "unreadable" };
 
-/** Both `Request` and `Response` qualify — the reader only needs these. */
+/**
+ * Both `Request` and `Response` qualify, the platform's and undici's: the
+ * reader only needs these.
+ */
 interface BinaryBodyCarrier {
-  headers: Headers;
-  body: ReadableStream<Uint8Array> | null;
+  headers: { get(name: string): string | null };
+  body: {
+    getReader(): {
+      read(): Promise<{ done: boolean; value?: Uint8Array }>;
+      cancel(): Promise<void>;
+    };
+  } | null;
 }
 
 export const readCappedBinaryBody = async (

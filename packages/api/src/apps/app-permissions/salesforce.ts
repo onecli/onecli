@@ -27,6 +27,8 @@ const HOST = "*.my.salesforce.com";
 
 export const salesforcePermissions: AppPermissionDefinition = {
   provider: "salesforce",
+  // GET /tooling/executeAnonymous runs the Apex in its query string.
+  getCanWrite: { hosts: [HOST] },
   groups: [
     {
       category: "read",

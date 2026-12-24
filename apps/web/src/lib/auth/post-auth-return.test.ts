@@ -144,6 +144,40 @@ describe("parkReturn", () => {
   });
 });
 
+describe("the page that answers a chat app's request", () => {
+  const PAGE = "/authorize/3f2a9c1e-7b4d-4e8a-9c0f-1a2b3c4d5e6f";
+
+  it("is parked by its path, taken back once", () => {
+    parkReturn(PAGE, new URLSearchParams("next=https://evil.example"));
+    expect(localStorage.getItem(POST_AUTH_RETURN_KEY)).toBe(PAGE);
+    expect(isSignInReturn(PAGE)).toBe(true);
+    expect(takeParkedReturn()).toBe(PAGE);
+    expect(takeParkedReturn()).toBeNull();
+  });
+
+  it("is taken back in exactly that shape, and nothing near it", () => {
+    for (const value of [
+      "/authorize",
+      "/authorize/",
+      "/authorize/r1",
+      `${PAGE}/`,
+      `${PAGE}/more`,
+      `${PAGE}?next=https://evil.example`,
+      `${PAGE}#frag`,
+      PAGE.toUpperCase(),
+      `/${PAGE}`,
+      `https://evil.example${PAGE}`,
+      `${PAGE}\n/x`,
+      "/authorize/..%2F..%2Fauth",
+    ]) {
+      expect(isReturnPage(value), value).toBe(false);
+      localStorage.clear();
+      parkReturn(value);
+      expect(localStorage.getItem(POST_AUTH_RETURN_KEY), value).toBeNull();
+    }
+  });
+});
+
 describe("a terminal's sign-in link", () => {
   const CODE = "4ab3b525909d0f626d0ddc0c8d254c41";
 

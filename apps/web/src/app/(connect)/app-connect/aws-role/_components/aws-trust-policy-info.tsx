@@ -2,9 +2,6 @@
 
 import { useState } from "react";
 
-const ONECLI_AWS_ACCOUNT_ID =
-  process.env.NEXT_PUBLIC_ONECLI_AWS_ACCOUNT_ID ?? "YOUR_ACCOUNT_ID";
-
 const CopyableField = ({
   label,
   value,
@@ -91,48 +88,58 @@ export const AwsTrustPolicyInfo = ({
   externalId,
   loading,
   failed,
-}: AwsTrustPolicyInfoProps) => (
-  <>
-    <div className="rounded-lg border border-dashed bg-muted/20 px-4 py-3.5 space-y-3">
-      <div className="flex items-center gap-2">
-        <div className="flex size-5 items-center justify-center rounded-none bg-muted text-[10px] font-bold text-muted-foreground">
-          1
-        </div>
-        <span className="text-xs font-medium">
-          Use these in your IAM role&apos;s trust policy
-        </span>
-      </div>
-      <div className="space-y-2 pl-7">
-        <CopyableField
-          label="OneCLI Account ID"
-          value={ONECLI_AWS_ACCOUNT_ID}
-        />
-        <CopyableField
-          label="External ID"
-          value={externalId}
-          loading={loading}
-          failed={failed}
-        />
-      </div>
-      {failed && (
-        <p className="pl-7 text-[11px] text-muted-foreground">
-          Could not load your organization&apos;s external ID. Close this window
-          and try again, or ask an organization admin.
-        </p>
-      )}
-    </div>
+}: AwsTrustPolicyInfoProps) => {
+  // Baked into the hosted build. Self-hosted, it is the account the gateway's
+  // own AWS credentials belong to, which only the person running it knows.
+  const accountId = process.env.NEXT_PUBLIC_ONECLI_AWS_ACCOUNT_ID;
 
-    <div className="flex items-center gap-3">
-      <div className="bg-border h-px flex-1" />
-      <div className="flex items-center gap-2">
-        <div className="flex size-5 items-center justify-center rounded-none bg-muted text-[10px] font-bold text-muted-foreground">
-          2
+  return (
+    <>
+      <div className="rounded-lg border border-dashed bg-muted/20 px-4 py-3.5 space-y-3">
+        <div className="flex items-center gap-2">
+          <div className="flex size-5 items-center justify-center rounded-none bg-muted text-[10px] font-bold text-muted-foreground">
+            1
+          </div>
+          <span className="text-xs font-medium">
+            Use these in your IAM role&apos;s trust policy
+          </span>
         </div>
-        <span className="text-muted-foreground/60 text-[10px] uppercase tracking-widest">
-          Connect
-        </span>
+        <div className="space-y-2 pl-7">
+          {accountId ? (
+            <CopyableField label="OneCLI Account ID" value={accountId} />
+          ) : (
+            <p className="text-muted-foreground text-xs">
+              Trust the AWS account your OneCLI gateway uses, with this external
+              ID:
+            </p>
+          )}
+          <CopyableField
+            label="External ID"
+            value={externalId}
+            loading={loading}
+            failed={failed}
+          />
+        </div>
+        {failed && (
+          <p className="pl-7 text-[11px] text-muted-foreground">
+            Could not load your organization&apos;s external ID. Close this
+            window and try again, or ask an organization admin.
+          </p>
+        )}
       </div>
-      <div className="bg-border h-px flex-1" />
-    </div>
-  </>
-);
+
+      <div className="flex items-center gap-3">
+        <div className="bg-border h-px flex-1" />
+        <div className="flex items-center gap-2">
+          <div className="flex size-5 items-center justify-center rounded-none bg-muted text-[10px] font-bold text-muted-foreground">
+            2
+          </div>
+          <span className="text-muted-foreground text-[10px] uppercase tracking-widest">
+            Connect
+          </span>
+        </div>
+        <div className="bg-border h-px flex-1" />
+      </div>
+    </>
+  );
+};

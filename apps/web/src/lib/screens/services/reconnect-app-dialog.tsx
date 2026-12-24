@@ -17,6 +17,7 @@ import { Button } from "@onecli/ui/components/button";
 import { useConnectWindow } from "@/hooks/use-connect-window";
 import { useQueryKeys } from "@/hooks/use-query-keys";
 import type { Service } from "@/lib/api/v2-services";
+import { reconnectScope } from "./reconnect-scope";
 
 export interface ReconnectAppDialogProps {
   /** An app service: its id is its connection's id. */
@@ -32,6 +33,12 @@ export interface ReconnectAppDialogProps {
   /** A link asked for the reconnect: no window has opened yet, and the
    *  person's press on Reconnect opens the first one. */
   asked?: boolean;
+  /** What was pressed, for the title: the menu's Reconnect, or Configure
+   *  beside the app's secret. */
+  verb?: "Reconnect" | "Configure";
+  /** The app connects with a sign-in. False for one given a key or account
+   *  details in a form: its window asks for those again. */
+  signsIn?: boolean;
   open: boolean;
   onClose: () => void;
   /** The dialog has closed: where the keyboard goes back to. */
@@ -39,17 +46,20 @@ export interface ReconnectAppDialogProps {
 }
 
 /**
- * Sign in to a connected app again, for the same connection in the same
- * vault: new credentials, same service, same permissions, same agents. The
- * connect window (`/app-connect/<app>?connectionId=`) does the work; this
- * dialog waits on it and says where things stand. A window that posts
- * `app-connected` for this app means the sign-in went through.
+ * Sign in to a connected app again, or give it its keys again, for the same
+ * connection in the same vault: new credentials, same service, same
+ * permissions, same agents. The connect window
+ * (`/app-connect/<app>?connectionId=`) does the work. This dialog waits on
+ * it and says where things stand. A window that posts `app-connected` for
+ * this app means the new credentials are in.
  */
 export const ReconnectAppDialog = ({
   service,
   appName,
   window: given,
   asked = false,
+  verb = "Reconnect",
+  signsIn = true,
   open,
   onClose,
   onCloseAutoFocus,
@@ -58,10 +68,12 @@ export const ReconnectAppDialog = ({
   const queryClient = useQueryClient();
   const { waiting, stop, reopen, focus } = useConnectWindow({
     appId: service.app ?? "",
-    scope: { connectionId: service.id, vaultId: service.vaultId },
+    scope: reconnectScope(service, signsIn),
     given,
     onConnected: () => {
-      toast.success(`${appName} reconnected`);
+      toast.success(
+        signsIn ? `${appName} reconnected` : `${appName} credentials saved`,
+      );
       // The service, and the vault's list: a row reconnected from the list
       // drops its "Sign in again" as the panel does.
       void queryClient.invalidateQueries({
@@ -69,6 +81,11 @@ export const ReconnectAppDialog = ({
       });
       void queryClient.invalidateQueries({
         queryKey: queryKeys.v2.services.lists(),
+      });
+      // The vault too: it says whether an app still needs a sign-in, which
+      // the notice over its pages and the sidebar's mark are drawn from.
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.v2.vaults.root(),
       });
       onClose();
       return null;
@@ -82,7 +99,9 @@ export const ReconnectAppDialog = ({
     : stop === "blocked"
       ? "The browser blocked the connect window. Allow pop-ups for this site, then try again."
       : stop === "closed"
-        ? `The window was closed before ${appName} was signed in again. Nothing changed.`
+        ? signsIn
+          ? `The window was closed before ${appName} was signed in again. Nothing changed.`
+          : `The window was closed before the new ${appName} credentials were saved. Nothing changed.`
         : stop === "needs_setup"
           ? `${appName} needs to be set up for this organization before it can connect.`
           : null;
@@ -98,17 +117,21 @@ export const ReconnectAppDialog = ({
       <AlertDialogContent onCloseAutoFocus={onCloseAutoFocus}>
         <AlertDialogHeader>
           <AlertDialogTitle>
-            Reconnect &ldquo;{service.name}&rdquo;
+            {verb} &ldquo;{service.name}&rdquo;
           </AlertDialogTitle>
           <AlertDialogDescription>
-            Sign in to {appName} again. The service, its permissions and the
-            agent sessions using it stay as they are: only the credentials are
-            replaced.
+            {signsIn
+              ? `Sign in to ${appName} again.`
+              : `Enter the ${appName} credentials again.`}{" "}
+            The service, its permissions and the agent sessions using it stay as
+            they are: only the credentials are replaced.
           </AlertDialogDescription>
         </AlertDialogHeader>
         <p role="status" aria-live="polite" className="text-sm">
           {waiting
-            ? `Finish in the window that opened. This closes when ${appName} is signed in.`
+            ? signsIn
+              ? `Finish in the window that opened. This closes when ${appName} is signed in.`
+              : `Finish in the window that opened. This closes when the ${appName} credentials are saved.`
             : ""}
         </p>
         {problem ? (
@@ -137,7 +160,7 @@ export const ReconnectAppDialog = ({
                 Waiting…
               </>
             ) : untried ? (
-              "Reconnect"
+              verb
             ) : (
               "Try again"
             )}

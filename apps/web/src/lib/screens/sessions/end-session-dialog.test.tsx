@@ -27,6 +27,7 @@ const byKey = (
   keyName: "CI key",
   yourKey: null,
   identity: null,
+  mcpApp: null,
   ...over,
 });
 

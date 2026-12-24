@@ -2,7 +2,17 @@ import { randomUUID } from "node:crypto";
 import { db } from "@onecli/db";
 import type { Prisma } from "@onecli/db";
 import { getAppPermissionDefinition } from "../apps/app-permissions";
+import { methodsOf } from "../apps/app-permissions/types";
 import { ServiceError } from "./errors";
+import {
+  PERMISSION_LEVELS,
+  STRICTNESS,
+  stricterLevel,
+} from "../lib/permission-levels";
+import type {
+  PermissionLevel,
+  PermissionWrite,
+} from "../lib/permission-levels";
 import { POLICY_RULE_ORDER } from "../lib/policy-rule-order";
 import {
   PERMISSION_SOURCE,
@@ -10,6 +20,8 @@ import {
   lockScope,
   publishDraftInTx,
 } from "./policy-service";
+import { narrowestFirst, toolOverlapOf } from "./permission-tool-order";
+import { methodAllows } from "./policy-translation/evaluator";
 import { getRuleActionGate } from "../providers";
 
 /**
@@ -18,8 +30,11 @@ import { getRuleActionGate } from "../providers";
  *
  * A permission is a published, enabled rule on the vault (`scope =
  * 'workspace'`), with `source = 'permission'`, one identity on the vault's
- * access record, and a target on the service. A target with no tools is the
- * service's own switch. A target that names tools sets those tools.
+ * access record, and a target on the service. A target that names tools
+ * sets those tools. A target with no tools decides every request that is
+ * none of the app's tools: one such row for all of them, or two, the first
+ * narrowed by method, when other reads (GET, HEAD) and other writes (every
+ * other method) differ.
  *
  * Levels map onto today's columns: `allow` is allow, `ask` is allow with
  * `require_approval`, `never` is block.
@@ -41,8 +56,8 @@ export const VAULT_HAS_NO_ACCESS_RECORD =
 
 export { PERMISSION_SOURCE };
 
-export const PERMISSION_LEVELS = ["allow", "ask", "never"] as const;
-export type PermissionLevel = (typeof PERMISSION_LEVELS)[number];
+export { PERMISSION_LEVELS };
+export type { PermissionLevel, PermissionWrite };
 
 export const TOOL_CLASSES = ["read", "write"] as const;
 export type ToolClass = (typeof TOOL_CLASSES)[number];
@@ -60,6 +75,11 @@ export interface PermissionRuleRow {
     secretId: string | null;
     appConnectionId: string | null;
     appTools: string[];
+    /**
+     * Narrows a target with no tools by HTTP method, as stored: `GET,HEAD`
+     * is those two, `!GET,HEAD` every other. null or absent: any method.
+     */
+    method?: string | null;
   }[];
 }
 
@@ -75,16 +95,38 @@ export interface ToolPermission {
 }
 
 export interface ServicePermissions {
-  /** The service's own switch. null: not set on this vault yet. */
+  /**
+   * The service's own switch. null: not set on this vault yet. For an app
+   * whose other reads and other writes differ, the stricter of the two.
+   */
   service: PermissionLevel | null;
+  /** A GET or HEAD request that is none of the app's tools. A key: `service`. */
+  otherReads: PermissionLevel | null;
+  /** Any other request that is none of the app's tools. A key: `service`. */
+  otherWrites: PermissionLevel | null;
+  /** Whether other reads and other writes can be set apart on this service. */
+  otherSplit: boolean;
   tools: ToolPermission[];
 }
 
-export interface PermissionSummary {
-  service: PermissionLevel | null;
+/** How many tools are at each level. A tool with no level is not counted. */
+export interface LevelCounts {
   allow: number;
   ask: number;
   never: number;
+}
+
+export interface PermissionSummary extends LevelCounts {
+  service: PermissionLevel | null;
+  otherReads: PermissionLevel | null;
+  otherWrites: PermissionLevel | null;
+  /** The tools are every request the app can make, so the levels above decide
+   *  none (`AppPermissionDefinition.exhaustive`). */
+  exhaustive: boolean;
+  /** The tools that read, by level. All zero for a key: it has no tools. */
+  read: LevelCounts;
+  /** The tools that write, by level. All zero for a key. */
+  write: LevelCounts;
 }
 
 /** A rule's level. An action this code does not know reads as unset. */
@@ -137,6 +179,55 @@ export const toolLabelsOf = (provider: string): Map<string, ToolLabel> => {
   return labels;
 };
 
+/** The methods "other reads" covers. Every other method is an other write. */
+const READ_METHODS = ["GET", "HEAD"] as const;
+const READS_ONLY = READ_METHODS.join(",");
+const WRITES_ONLY = `!${READS_ONLY}`;
+
+const isReadMethod = (method: string): boolean =>
+  READ_METHODS.some((m) => m === method.toUpperCase());
+
+/**
+ * Whether a service takes two levels for requests outside its tools. A key
+ * has no tools. An app with no catalog has nothing to be outside of. On an
+ * app where a GET can change data (`getCanWrite`: AWS, Salesforce, Vertex
+ * AI) the method says nothing about the risk, and on a database front door
+ * every statement is one of the tools (`exhaustive`).
+ */
+export const otherSplitOf = (service: PermissionService): boolean => {
+  if (service.table === "secret") return false;
+  const definition = getAppPermissionDefinition(service.provider);
+  if (!definition || definition.getCanWrite || definition.exhaustive)
+    return false;
+  return definition.groups.some((group) => group.tools.length > 0);
+};
+
+type ToolReach = "read" | "write" | "both";
+
+/**
+ * Which whole-app row a tool with no row of its own falls to, by the methods
+ * it answers on. A tool with no method answers on any.
+ */
+const toolReachOf = (provider: string): Map<string, ToolReach> => {
+  const reach = new Map<string, ToolReach>();
+  for (const group of getAppPermissionDefinition(provider)?.groups ?? []) {
+    for (const tool of group.tools) {
+      const methods = methodsOf(tool);
+      const own: ToolReach =
+        methods.length === 0
+          ? "both"
+          : methods.every(isReadMethod)
+            ? "read"
+            : methods.some(isReadMethod)
+              ? "both"
+              : "write";
+      const seen = reach.get(tool.id);
+      reach.set(tool.id, seen === undefined || seen === own ? own : "both");
+    }
+  }
+  return reach;
+};
+
 const targetsService = (
   target: PermissionRuleRow["targets"][number],
   service: PermissionService,
@@ -170,17 +261,29 @@ export const servicePermissionsFrom = (
   service: PermissionService,
   rules: PermissionRuleRow[],
 ): ServicePermissions => {
-  let serviceLevel: PermissionLevel | null = null;
-  let serviceSet = false;
+  // The first whole-service row that covers a GET decides other reads, the
+  // first that covers any other method decides other writes. A row with no
+  // method covers both.
+  let reads: PermissionLevel | null = null;
+  let readsSet = false;
+  let writes: PermissionLevel | null = null;
+  let writesSet = false;
   const toolLevels = new Map<string, PermissionLevel | null>();
   for (const rule of rules) {
     const level = levelOfRule(rule);
     for (const target of rule.targets) {
       if (!targetsService(target, service)) continue;
       if (target.appTools.length === 0) {
-        if (!serviceSet) {
-          serviceSet = true;
-          serviceLevel = level;
+        // Only an app's target is narrowed by method (the gateway reads the
+        // column there alone).
+        const method = service.table === "secret" ? null : target.method;
+        if (!readsSet && methodAllows(method, "GET")) {
+          readsSet = true;
+          reads = level;
+        }
+        if (!writesSet && methodAllows(method, "POST")) {
+          writesSet = true;
+          writes = level;
         }
         continue;
       }
@@ -189,17 +292,35 @@ export const servicePermissionsFrom = (
       }
     }
   }
-  if (service.table === "secret") return { service: serviceLevel, tools: [] };
+  const serviceLevel = stricterLevel(reads, writes);
+  const levels = {
+    service: serviceLevel,
+    otherReads: reads,
+    otherWrites: writes,
+    otherSplit: otherSplitOf(service),
+  };
+  if (service.table === "secret") return { ...levels, tools: [] };
   // Tools come from the app's catalog. A rule on a tool the catalog no
   // longer lists has no class to show, so it is left out.
   const tools: ToolPermission[] = [];
   const labels = toolLabelsOf(service.provider);
+  const reach = toolReachOf(service.provider);
   for (const [tool, cls] of toolClassesOf(service.provider)) {
-    // A tool's own row first, then the service's base (first match, as the
-    // gateway reads them). A never base with no tool rows is the switch
+    // A tool's own row first, then the whole-service row its methods reach
+    // (first match, as the gateway reads them): other reads for a tool that
+    // only reads, other writes for one that never does, the stricter for a
+    // tool that does both. A never base with no tool rows is the switch
     // off: never on every tool. A never base WITH tool rows is "the tools
     // not listed: never".
-    const level = toolLevels.get(tool) ?? serviceLevel ?? null;
+    const fallback =
+      reach.get(tool) === "read"
+        ? reads
+        : reach.get(tool) === "write"
+          ? writes
+          : serviceLevel;
+    const level = toolLevels.has(tool)
+      ? (toolLevels.get(tool) ?? null)
+      : fallback;
     const label = labels.get(tool) ?? { name: tool, description: "" };
     tools.push({
       tool,
@@ -209,21 +330,31 @@ export const servicePermissionsFrom = (
       level,
     });
   }
-  return { service: serviceLevel, tools };
+  return { ...levels, tools };
 };
 
-/** The short form the vault's service list shows. */
+const noTools = (): LevelCounts => ({ allow: 0, ask: 0, never: 0 });
+
+/** The short form the vault's service list shows. `provider` is the app's,
+ *  and left out for a key. */
 export const summarize = (
   permissions: ServicePermissions,
+  provider?: string,
 ): PermissionSummary => {
+  const catalog = provider ? getAppPermissionDefinition(provider) : undefined;
   const summary: PermissionSummary = {
     service: permissions.service,
-    allow: 0,
-    ask: 0,
-    never: 0,
+    otherReads: permissions.otherReads,
+    otherWrites: permissions.otherWrites,
+    exhaustive: catalog?.exhaustive ?? false,
+    ...noTools(),
+    read: noTools(),
+    write: noTools(),
   };
   for (const tool of permissions.tools) {
-    if (tool.level) summary[tool.level] += 1;
+    if (!tool.level) continue;
+    summary[tool.level] += 1;
+    summary[tool.class][tool.level] += 1;
   }
   return summary;
 };
@@ -275,6 +406,7 @@ export const loadVaultPermissionRules = async (
           secretId: true,
           appConnectionId: true,
           appTools: true,
+          method: true,
         },
       },
     },
@@ -295,11 +427,101 @@ export const loadVaultPermissionRules = async (
 
 type Tx = Prisma.TransactionClient;
 
-/** The levels to write for one service: its switch and any tool that differs. */
-export interface PermissionWrite {
-  service: PermissionLevel | null;
-  tools: { tool: string; level: PermissionLevel }[];
+/** One permission rule to store for a service. */
+export interface PermissionRow {
+  name: string;
+  level: PermissionLevel;
+  /** The tools the row names. None: every request outside the app's tools. */
+  tools: string[];
+  /** Narrows a row with no tools by method. null: any method. */
+  method: string | null;
 }
+
+/**
+ * The tools a write gives a row of its own, narrowest first. A tool the
+ * write leaves out is at `service`, and the row for every other request
+ * decides it, unless something would decide it first: two levels for the
+ * other requests, which split by method and not by tool, or a named tool
+ * that describes the same request and is not the narrower of the two. Such
+ * a tool is named too, so what it reads as is what the gateway does.
+ */
+const namedTools = (
+  provider: string,
+  write: PermissionWrite,
+): PermissionWrite["tools"] => {
+  const overlap = toolOverlapOf(provider);
+  const level = write.service;
+  if (level === null) return narrowestFirst(write.tools, overlap);
+  const oneLevel =
+    (write.otherReads ?? level) === level &&
+    (write.otherWrites ?? level) === level;
+  const decidedByAnother = (tool: string) =>
+    write.tools.some(
+      (named) =>
+        overlap.overlaps(named.tool, tool) &&
+        !overlap.narrower(named.tool, tool),
+    );
+  const named = new Set(write.tools.map((t) => t.tool));
+  const leftOut = [...toolClassesOf(provider).keys()].filter(
+    (tool) => !named.has(tool) && (!oneLevel || decidedByAnother(tool)),
+  );
+  return narrowestFirst(
+    [...write.tools, ...leftOut.map((tool) => ({ tool, level }))],
+    overlap,
+  );
+};
+
+/**
+ * The rows a write stores, in priority order: the tool rows, narrowest tool
+ * first (`narrowestFirst`), then the rows for every other request. The one
+ * place that decides them, so the writer, the "Always allow" click and the
+ * tests cannot drift. The order comes from the catalog and the levels, never
+ * from the order a caller names the tools in.
+ *
+ * Other reads and other writes equal: one row with no method. Different: the
+ * stricter one first, narrowed to its methods, then the other with none. So
+ * an engine that ignored the method would apply the stricter level to every
+ * request, never the looser.
+ */
+export const permissionRowsOf = (
+  service: PermissionService,
+  write: PermissionWrite,
+): PermissionRow[] => {
+  const tools =
+    service.table === "connection" ? namedTools(service.provider, write) : [];
+  const toolRows: PermissionRow[] = tools.map((t) => ({
+    name: `Permission ${t.tool}`,
+    level: t.level,
+    tools: [t.tool],
+    method: null,
+  }));
+  if (write.service === null) return toolRows;
+  const reads = write.otherReads ?? write.service;
+  const writes = write.otherWrites ?? write.service;
+  if (reads === writes) {
+    return [
+      ...toolRows,
+      { name: "Permission", level: reads, tools: [], method: null },
+    ];
+  }
+  const readsRow = { name: "Permission other reads", level: reads, tools: [] };
+  const writesRow = {
+    name: "Permission other writes",
+    level: writes,
+    tools: [],
+  };
+  return STRICTNESS[reads] > STRICTNESS[writes]
+    ? [
+        ...toolRows,
+        { ...readsRow, method: READS_ONLY },
+        { ...writesRow, method: null },
+      ]
+    : [
+        ...toolRows,
+        { ...writesRow, method: WRITES_ONLY },
+        { ...readsRow, method: null },
+      ];
+};
 
 const ruleColumns = (
   level: PermissionLevel,
@@ -316,8 +538,10 @@ const targetsServiceWhere = (
     : { targets: { some: { appConnectionId: service.id } } };
 
 /**
- * Checks a permission write against the service: a key has no tools, and an
- * app's tools must be in its catalog. `UNPROCESSABLE` otherwise.
+ * Checks a permission write against the service: a key has no tools and one
+ * level, an app's tools must be in its catalog, and other reads and other
+ * writes differ only where the service takes two (`otherSplitOf`).
+ * `UNPROCESSABLE` otherwise.
  */
 export const assertPermissionWrite = (
   service: PermissionService,
@@ -327,6 +551,32 @@ export const assertPermissionWrite = (
     throw new ServiceError(
       "UNPROCESSABLE",
       "A key has no tools. Set the service's level only.",
+    );
+  }
+  const others = [write.otherReads, write.otherWrites].filter(
+    (level) => level !== undefined,
+  );
+  if (service.table === "secret" && others.length > 0) {
+    throw new ServiceError(
+      "UNPROCESSABLE",
+      "A key has one level. Set the service's level only.",
+    );
+  }
+  if (write.service === null && others.length > 0) {
+    throw new ServiceError(
+      "UNPROCESSABLE",
+      "Other reads and other writes need the service's level. Send service with them.",
+    );
+  }
+  if (
+    write.service !== null &&
+    (write.otherReads ?? write.service) !==
+      (write.otherWrites ?? write.service) &&
+    !otherSplitOf(service)
+  ) {
+    throw new ServiceError(
+      "UNPROCESSABLE",
+      "This service takes one level for requests outside its tools. Send the same level for other reads and other writes.",
     );
   }
   if (service.table === "connection") {
@@ -348,6 +598,13 @@ export const assertPermissionWrite = (
   }
 };
 
+/** Whether a write holds a level that needs approval, anywhere. */
+export const writeAsks = (write: PermissionWrite): boolean =>
+  write.service === "ask" ||
+  write.otherReads === "ask" ||
+  write.otherWrites === "ask" ||
+  write.tools.some((t) => t.level === "ask");
+
 /**
  * The plan gate for a write that needs approval, as policy rules call it
  * (`policy-service` `gatedActions`). Run before
@@ -357,9 +614,7 @@ export const assertLevelsAllowed = async (
   vaultId: string,
   write: PermissionWrite,
 ): Promise<void> => {
-  const asks =
-    write.service === "ask" || write.tools.some((t) => t.level === "ask");
-  if (!asks) return;
+  if (!writeAsks(write)) return;
   await getRuleActionGate().assertAllowed(
     { workspaceId: vaultId },
     gatedActions({ requireApproval: true }),
@@ -406,11 +661,11 @@ export const deleteServicePermissionsInTx = async (
 };
 
 /**
- * Writes the service's draft permission rules on one vault: the switch rule
- * (no tools) and one rule per tool level, appended after every rule there.
- * Tool rules go first, so a tool's own level wins over the switch
- * (first match). The one identity is the vault's
- * access record. Callers hold the scope lock and publish after.
+ * Writes the service's draft permission rules on one vault, as
+ * `permissionRowsOf` orders them, appended after every rule there. Tool
+ * rules go first, so a tool's own level wins over the rows for every other
+ * request (first match). The one identity is the vault's access record.
+ * Callers hold the scope lock and publish after.
  */
 export const writeServicePermissionsInTx = async (
   tx: Tx,
@@ -427,16 +682,11 @@ export const writeServicePermissionsInTx = async (
     _max: { priority: true },
   });
   const first = (tail._max.priority ?? 0) + 1;
-  const rows = [
-    ...write.tools.map((t) => ({
-      name: `Permission ${t.tool}`,
-      level: t.level,
-      tools: [t.tool],
-    })),
-    ...(write.service === null
-      ? []
-      : [{ name: "Permission", level: write.service, tools: [] }]),
-  ].map((row, i) => ({ ...row, id: randomUUID(), priority: first + i }));
+  const rows = permissionRowsOf(service, write).map((row, i) => ({
+    ...row,
+    id: randomUUID(),
+    priority: first + i,
+  }));
   if (rows.length === 0) return;
   // Three inserts however many tools the app has: a large catalog is a
   // few hundred rows, and a connect writes them all.
@@ -468,6 +718,7 @@ export const writeServicePermissionsInTx = async (
             kind: "connection",
             appConnectionId: service.id,
             appTools: row.tools,
+            method: row.method,
           },
     ),
   });

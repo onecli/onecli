@@ -42,6 +42,17 @@ pub enum Stopped {
     Paused,
 }
 
+impl Stopped {
+    /// The word the request log carries for a call that ended this way.
+    #[must_use]
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Over => "session_over",
+            Self::Paused => "session_paused",
+        }
+    }
+}
+
 /// The watches that run, by session. The value is the sending half: why
 /// the session stopped is sent once, when it has.
 pub(super) type Watches = DashMap<String, Arc<watch::Sender<Option<Stopped>>>>;

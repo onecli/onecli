@@ -4,6 +4,7 @@ import { activityHref } from "@/lib/screens/activity/log-href";
 import Link from "next/link";
 import { Skeleton } from "@onecli/ui/components/skeleton";
 import { useDecideV2Approval, useV2Approvals } from "@/hooks/use-v2-approvals";
+import { WaitingRequestList } from "@/lib/screens/activity/waiting-request-list";
 import { useOpenVaultId } from "./use-open-vault";
 import { ScreensWaitingApproval } from "./screens-waiting-approval";
 import { waitingLabel } from "./screens-waiting-words";
@@ -74,15 +75,20 @@ export const ScreensWaitingList = ({ orgId }: ScreensWaitingListProps) => {
           it shows here.
         </p>
       ) : (
-        <ul className="divide-border-soft max-h-96 divide-y overflow-y-auto">
-          {rows.map((approval) => (
+        <WaitingRequestList
+          approvals={rows}
+          list="every vault"
+          className="max-h-96 overflow-y-auto"
+        >
+          {(approval, over) => (
             <ScreensWaitingApproval
               key={approval.id}
               approval={approval}
+              over={over}
               decide={decide}
             />
-          ))}
-        </ul>
+          )}
+        </WaitingRequestList>
       )}
     </div>
   );

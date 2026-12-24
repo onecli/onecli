@@ -22,6 +22,7 @@
     "@onecli/ui": "workspace:*",
     "@tanstack/react-query": "^5",
     "better-auth": "1.7.30",
+    "eventsource-parser": "^4.1.3",
     "hono": "^4.13.23",
     "lucide-react": "^0.562.0",
     "nanoid": "^5.1.16",

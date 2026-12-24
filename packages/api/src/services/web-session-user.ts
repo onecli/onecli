@@ -6,8 +6,10 @@ import { activeMembershipWhere } from "./organization-service";
  * The dashboard's server-side session reads (apps/web
  * `lib/server/resolve-user.ts`), kept here so the web app holds no
  * database client. Each function is one query, unchanged from where it
- * lived. The decisions (identity conflicts, the sign-in organization, the
- * session enforcer, which workspace a header may name) stay in the caller.
+ * lived. A first sign-in's row is written by `syncSessionUserRow`
+ * (`user-identity-service.ts`). The decisions (identity conflicts, the
+ * sign-in organization, the session enforcer, which workspace a header may
+ * name) stay in the caller.
  *
  * Every read is fenced by the caller's own ids: a user by their external
  * auth id or email, a workspace only inside organizations the caller is an
@@ -36,34 +38,6 @@ export const findSessionUserByExternalId = (externalAuthId: string) =>
 /** The same, by the row id (after a first sign-in made the row). */
 export const findSessionUserById = (id: string) =>
   db.user.findUnique({ where: { id }, select: sessionUserSelect });
-
-/** Who holds this email, to tell a relink from a new account. */
-export const findUserIdentityByEmail = (email: string) =>
-  db.user.findUnique({
-    where: { email },
-    select: { id: true, email: true, externalAuthId: true },
-  });
-
-/** The first sign-in's row: made, or linked to this identity. */
-export const upsertSessionUser = (session: {
-  id: string;
-  email: string;
-  name?: string;
-}) =>
-  db.user.upsert({
-    where: { email: session.email },
-    create: {
-      externalAuthId: session.id,
-      email: session.email,
-      name: session.name,
-      lastLoginAt: new Date(),
-    },
-    update: {
-      externalAuthId: session.id,
-      lastLoginAt: new Date(),
-    },
-    select: { id: true, email: true, name: true },
-  });
 
 /** A workspace, only when it sits in one of these organizations. */
 export const findWorkspaceInOrgs = (

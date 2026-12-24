@@ -356,7 +356,7 @@ describe("app availability", () => {
     // block rule answers instead. Without this, a gateway that rejected every
     // provider request outright would pass the test above.
     expect(res.status).toBe(403);
-    expect(res.json()).toMatchObject({
+    expect(res.gatewayAnswer()).toMatchObject({
       error: "blocked_by_policy",
       rule_name: "block-gmail",
     });

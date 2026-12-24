@@ -6,7 +6,8 @@ import type { AppPermissionDefinition } from "./types";
 // provably pure query documents; write rows govern everything else. Without
 // the tags all ten rows were the same request, so a rule naming only the
 // write tools also decided every read. Within a kind the tools remain aliases
-// of the same endpoint (allowing one read tool allows all reads).
+// of the same endpoint, so the strictest level set on one of them decides
+// them all (`narrowestFirst`).
 
 export const mondayPermissions: AppPermissionDefinition = {
   provider: "monday",

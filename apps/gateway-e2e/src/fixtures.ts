@@ -1,5 +1,3 @@
-import { getAppPermissionDefinition } from "@onecli/api/apps/app-permissions";
-import { methodsOf } from "@onecli/api/apps/app-permissions/types";
 import { catalogToolIds } from "@onecli/api/apps/app-permissions/validate";
 import { cryptoService } from "@onecli/api/lib/crypto";
 import type { Prisma, PrismaClient } from "@prisma/client";
@@ -483,82 +481,32 @@ export interface ToolChoice {
   readonly otherWrites: Level;
 }
 
-const READ_METHODS = ["GET", "HEAD"];
-
-const strictness = (level: Level): number =>
-  level === "never" ? 2 : level === "ask" ? 1 : 0;
-
 /**
  * A tool by tool choice on the world's first app connection, in the rows
- * the product writes for it: `allow` and `ask` tools at their level, every
- * other catalog tool at never, and the service's own level for what no
- * tool describes (`connectionPermissions`, saved through the API).
- *
- * The product has one level for what no tool describes. When reads and
- * writes differ, the service takes the looser one and a custom rule,
- * narrowed by method, takes the stricter. The gateway applies the stricter
- * of a custom rule and a service's level, so that rule also reaches every
- * tool on its side. A chosen tool it would tighten (an allowed write under
- * other writes asking) is refused here: the rows would not be the choice.
+ * the product writes for it (`connectionPermissions`, saved through the
+ * API): `allow` and `ask` tools at their level, every other catalog tool at
+ * never, then the row or two for what no tool describes. Every tool of the
+ * catalog is named, so the service's own level decides none of them: it is
+ * the level of other reads.
  */
 export const chooseTools = (
   provider: string,
   { allow = [], ask = [], otherReads, otherWrites }: ToolChoice,
-): Pick<WorldSpec, "connectionPermissions" | "rules"> => {
+): Pick<WorldSpec, "connectionPermissions"> => {
   const chosen = new Set([...allow, ...ask]);
-  const tools = [
-    ...allow.map((tool) => ({ tool, level: "allow" as const })),
-    ...ask.map((tool) => ({ tool, level: "ask" as const })),
-    ...catalogToolIds(provider)
-      .filter((tool) => !chosen.has(tool))
-      .map((tool) => ({ tool, level: "never" as const })),
-  ];
-  const readsStricter = strictness(otherReads) > strictness(otherWrites);
-  const looser = readsStricter ? otherWrites : otherReads;
-  const stricter = readsStricter ? otherReads : otherWrites;
-  if (looser !== stricter) {
-    const catalog = (
-      getAppPermissionDefinition(provider)?.groups ?? []
-    ).flatMap((group) => group.tools);
-    const isRead = (method: string) => READ_METHODS.includes(method);
-    /** Whether the stricter side's rule matches some call of the tool. */
-    const onStricterSide = (id: string): boolean => {
-      const tool = catalog.find((t) => t.id === id);
-      const methods = tool === undefined ? [] : methodsOf(tool);
-      // No method: the tool answers on any, so both sides reach it.
-      if (methods.length === 0) return true;
-      return readsStricter ? methods.some(isRead) : !methods.every(isRead);
-    };
-    const tightened = tools.filter(
-      ({ tool, level }) =>
-        strictness(level) < strictness(stricter) && onStricterSide(tool),
-    );
-    if (tightened.length > 0) {
-      throw new Error(
-        `chooseTools: the rule for other ${readsStricter ? "reads" : "writes"} at ${stricter} would also reach ${tightened.map((t) => t.tool).join(", ")}`,
-      );
-    }
-  }
   return {
-    connectionPermissions: { service: looser, tools },
-    rules:
-      looser === stricter
-        ? []
-        : [
-            {
-              name: readsStricter ? "Other reads" : "Other writes",
-              action: stricter === "never" ? "block" : "allow",
-              requireApproval: stricter === "ask",
-              identities: ["vault"],
-              targets: [
-                {
-                  kind: "connection",
-                  connectionIndex: 0,
-                  method: readsStricter ? "GET,HEAD" : "!GET,HEAD",
-                },
-              ],
-            },
-          ],
+    connectionPermissions: {
+      service: otherReads,
+      otherReads,
+      otherWrites,
+      tools: [
+        ...allow.map((tool) => ({ tool, level: "allow" as const })),
+        ...ask.map((tool) => ({ tool, level: "ask" as const })),
+        ...catalogToolIds(provider)
+          .filter((tool) => !chosen.has(tool))
+          .map((tool) => ({ tool, level: "never" as const })),
+      ],
+    },
   };
 };
 

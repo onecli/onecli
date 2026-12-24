@@ -5,7 +5,7 @@ import { decideApproval, waitForApproval } from "../src/control.js";
 import { chooseTools } from "../src/fixtures.js";
 import { startForwardProxy } from "../src/forward-proxy.js";
 import { throughMitm } from "../src/mitm.js";
-import { startHeldRequest, throughProxy } from "../src/proxy.js";
+import { keepRequest, throughProxy } from "../src/proxy.js";
 import { scenario, type Cx } from "../src/scenario.js";
 
 /**
@@ -145,22 +145,18 @@ describe("twilio", () => {
         },
       ];
       for (const c of cases) {
-        const held = await startHeldRequest(
-          gw.origin,
-          {
-            method: c.body === undefined ? "GET" : "POST",
-            url: c.url,
-            token: cx.ids.sessionToken,
-            headers: { "content-type": "application/x-www-form-urlencoded" },
-            body: c.body,
-          },
-          300,
-        );
+        const kept = await keepRequest(gw.origin, {
+          method: c.body === undefined ? "GET" : "POST",
+          url: c.url,
+          token: cx.ids.sessionToken,
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: c.body,
+        });
         const row = await waitForApproval(gw, cx.ids.apiKey);
         expect(row.summary?.action).toBe(c.action);
         expect(JSON.stringify(row)).not.toContain("tw-secret");
         await decideApproval(gw, cx.ids.apiKey, row.id, "deny");
-        expect((await held.response).status).toBe(403);
+        expect((await kept.collect()).status).toBe(403);
       }
     },
   );

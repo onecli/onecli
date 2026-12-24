@@ -1,14 +1,15 @@
 "use client";
 
-import type { useDecideV2Approval } from "@/hooks/use-v2-approvals";
 import { useVault } from "@/hooks/use-vaults";
-import type { V2Approval } from "@/lib/api/v2-approvals";
-import { WaitingRequestRow } from "@/lib/screens/activity/waiting-request-row";
+import {
+  WaitingRequestRow,
+  type WaitingRequestRowProps,
+} from "@/lib/screens/activity/waiting-request-row";
 
-export interface ScreensWaitingApprovalProps {
-  approval: V2Approval;
-  decide: ReturnType<typeof useDecideV2Approval>;
-}
+export type ScreensWaitingApprovalProps = Pick<
+  WaitingRequestRowProps,
+  "approval" | "over" | "decide"
+>;
 
 /**
  * One held call in the bell's list. The bell lists every vault's, so the
@@ -17,12 +18,14 @@ export interface ScreensWaitingApprovalProps {
  */
 export const ScreensWaitingApproval = ({
   approval,
+  over,
   decide,
 }: ScreensWaitingApprovalProps) => {
   const vault = useVault(approval.vaultId);
   return (
     <WaitingRequestRow
       approval={approval}
+      over={over}
       decide={decide}
       layout="compact"
       vaultName={vault.data?.name}

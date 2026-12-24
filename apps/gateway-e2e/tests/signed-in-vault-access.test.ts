@@ -1,7 +1,7 @@
 import { describe, expect } from "vitest";
 
 import { decideApproval, waitForApproval } from "../src/control.js";
-import { startHeldRequest } from "../src/proxy.js";
+import { keepRequest } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
 import {
   SIGN_IN_ENV,
@@ -47,16 +47,12 @@ describe("a signed-in person and the vault they name (public build)", () => {
       const person = await addSignedInPerson(cx, "p", { member: true });
       const key = await addVaultKey(cx, person, "p", cx.ids.vault);
 
-      const held = await startHeldRequest(
-        gw.origin,
-        {
-          method: "POST",
-          url: upstream.url("/v1/send"),
-          token: cx.ids.sessionToken,
-          body: "{}",
-        },
-        300,
-      );
+      const kept = await keepRequest(gw.origin, {
+        method: "POST",
+        url: upstream.url("/v1/send"),
+        token: cx.ids.sessionToken,
+        body: "{}",
+      });
       const approval = await waitForApproval(gw, cx.ids.apiKey);
 
       // The key and the signed-in person agree: both are let in.
@@ -84,7 +80,7 @@ describe("a signed-in person and the vault they name (public build)", () => {
         },
       );
       expect(approved.status).toBe(200);
-      expect((await held.response).status).toBe(200);
+      expect((await kept.collect()).status).toBe(200);
       expect(upstream.requests()).toHaveLength(1);
     },
   );

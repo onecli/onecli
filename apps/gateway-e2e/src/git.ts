@@ -135,6 +135,11 @@ const serveWithBackend = (
     }
     res.writeHead(status, headers).end(all.subarray(split + 4));
   });
+  // git can answer and exit before it reads the body, which breaks this pipe.
+  // Its answer is on stdout all the same.
+  cgi.stdin.on("error", (error: NodeJS.ErrnoException) => {
+    if (error.code !== "EPIPE") throw error;
+  });
   cgi.stdin.end(body);
 };
 

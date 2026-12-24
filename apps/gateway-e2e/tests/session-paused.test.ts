@@ -7,6 +7,7 @@ import {
 } from "../src/control.js";
 import { callOnTunnel, openTunnel } from "../src/mitm.js";
 import {
+  UNKEEPABLE_BODY,
   connectThroughProxy,
   startHeldRequest,
   throughProxy,
@@ -22,8 +23,9 @@ import { scenario, type Cx } from "../src/scenario.js";
  * `session_over`: an agent told "over" stops for good, and this session
  * comes back.
  *
- * - A call held for approval is let go with 401 `session_paused`, and an
- *   approval that comes first sends nothing and answers the same.
+ * - A call that waits on its connection for approval (here: one too large
+ *   to be kept) is let go with 401 `session_paused`, and an approval that
+ *   comes first sends nothing and answers the same.
  * - A request on a connection opened while the session worked is answered
  *   401 `session_paused` and the connection is closed.
  * - A new connection gets the 407 every refused token gets, which never
@@ -89,7 +91,8 @@ const holdOne = async (cx: Cx) => {
       method: "POST",
       url: upstream.url("/v1/send"),
       token: cx.ids.sessionToken,
-      body: "{}",
+      // Too large to be kept, so it waits on its connection.
+      body: UNKEEPABLE_BODY,
     },
     HOLD_MS,
   );

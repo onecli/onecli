@@ -15,6 +15,8 @@ export interface AuthUser {
   // multi-linked profiles carry every provider here while federatedProvider
   // only sees the first. Empty/unset for native sign-ins.
   identityProviders?: string[];
+  // When the person signed in (the ID token's auth_time); unset when unknown.
+  authenticatedAt?: Date | null;
 }
 
 export type EmailOtpStep = "CONFIRM_SIGN_UP" | "CONFIRM_SIGN_IN" | "DONE";

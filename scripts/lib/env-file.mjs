@@ -25,6 +25,8 @@ import { basename, dirname, join } from "node:path";
 
 const ASSIGN_RE = /^(\s*)(export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/;
 const QUOTES = new Set(['"', "'", "`"]);
+// All that may follow a closing quote on its line.
+const AFTER_CLOSE_RE = /^\s*(?:#.*)?$/;
 
 /** Index of the first unescaped `quote` in `text`, or -1. */
 const findClose = (text, quote, from = 0) => {
@@ -36,6 +38,25 @@ const findClose = (text, quote, from = 0) => {
     if (text[i] === quote) return i;
   }
   return -1;
+};
+
+/**
+ * Where the value opened on `lines[start]` closes on a later line, or null.
+ * dotenv's rule: a quote with more text after it closes nothing, so an
+ * apostrophe in a comment further down never ends a value. A backslash keeps
+ * a quote inside the value.
+ */
+const findMultilineClose = (lines, start, quote) => {
+  for (let line = start + 1; line < lines.length; line++) {
+    const text = lines[line];
+    let at = findClose(text, quote);
+    while (at !== -1) {
+      if (AFTER_CLOSE_RE.test(text.slice(at + 1))) return { line, at };
+      if (text[at - 1] !== "\\") return null;
+      at = findClose(text, quote, at + 1);
+    }
+  }
+  return null;
 };
 
 /** Parse the part after `=`. Returns {quote, value, tail, open}. */
@@ -78,6 +99,8 @@ const assignment = (raw, leading, exportPrefix, key, quote, value, tail) => ({
   value,
   tail,
   modified: false,
+  line: null, // 1-based, set when read from a file
+  unclosed: false, // opened a quote that never closes
 });
 
 const rawLine = (kind, text) => ({ kind, raw: text });
@@ -164,43 +187,33 @@ export class EnvFile {
         this.entries.push(c);
         continue;
       }
+      c.entry.line = i + 1;
       if (c.open) {
-        // Multi-line quoted value: consume until the first unescaped closing
-        // quote (anywhere in a line — `def" # comment` closes at the quote).
-        const parts = [lines[i]];
-        const inner = [c.entry.value];
-        let closedAt = -1;
-        let tail = "";
-        let j = i;
-        while (++j < lines.length) {
-          const idx = findClose(lines[j], c.entry.quote);
-          parts.push(lines[j]);
-          if (idx !== -1) {
-            inner.push(lines[j].slice(0, idx));
-            tail = lines[j].slice(idx + 1);
-            closedAt = j;
-            break;
-          }
-          inner.push(lines[j]);
-        }
-        if (closedAt !== -1) {
-          c.entry.raw = parts.join(this.eol);
-          c.entry.value = inner.join("\n");
-          c.entry.tail = tail;
-          this.entries.push(c.entry);
-          i = closedAt;
+        const close = findMultilineClose(lines, i, c.entry.quote);
+        if (close) {
+          const last = lines[close.line];
+          c.entry.raw = lines.slice(i, close.line + 1).join(this.eol);
+          c.entry.value = [
+            c.entry.value,
+            ...lines.slice(i + 1, close.line),
+            last.slice(0, close.at),
+          ].join("\n");
+          c.entry.tail = last.slice(close.at + 1);
+          i = close.line;
         } else {
           // Unterminated quote: dotenv treats the line as a bare value (the
           // quote char included) and every following line parses normally —
           // NOT as part of a value. Anything else lets one hand-edit typo
           // swallow the rest of the file, hide real keys, and trick a caller
-          // into re-minting secrets that already exist.
+          // into re-minting secrets that already exist. A lone backtick is
+          // no typo: Compose reads it as a plain character too.
+          c.entry.unclosed = c.entry.quote !== "`";
           c.entry.quote = null;
           c.entry.value = `${lines[i].match(ASSIGN_RE)[4]}`;
           c.entry.tail = "";
-          this.entries.push(c.entry);
         }
-      } else this.entries.push(c.entry);
+      }
+      this.entries.push(c.entry);
     }
   }
 
@@ -219,6 +232,29 @@ export class EnvFile {
       if (e.kind === "assignment")
         seen.set(e.key, (seen.get(e.key) ?? 0) + 1);
     return [...seen.entries()].filter(([, n]) => n > 1).map(([k]) => k);
+  }
+
+  /** Values that open a quote and never close it; callers may warn or stop. */
+  unclosedQuotes() {
+    return this.entries.filter((e) => e.unclosed && !e.modified);
+  }
+
+  /**
+   * Values that span lines and set, or swallowed, one of `oneLineKeys`: their
+   * quote was left open and closed by chance further down. To every reader of
+   * the file the swallowed keys are absent, so check before creating one.
+   */
+  swallowingQuotes(oneLineKeys) {
+    const oneLine = new Set(oneLineKeys);
+    return this.entries.filter(
+      (e) =>
+        e.kind === "assignment" &&
+        !e.modified &&
+        e.raw.includes("\n") &&
+        e.raw
+          .split(/\r?\n/)
+          .some((text) => oneLine.has(text.match(ASSIGN_RE)?.[3])),
+    );
   }
 
   has(key) {
@@ -330,6 +366,10 @@ export class EnvFile {
     return true;
   }
 }
+
+/** Where those values are, for a message: the line and the key, never a value. */
+export const describeQuotes = (entries) =>
+  entries.map(({ key, line }) => `line ${line} (${key})`).join(", ");
 
 /**
  * dotenv-expand-compatible expansion: ${VAR}, ${VAR:-def}, ${VAR-def}, $VAR,

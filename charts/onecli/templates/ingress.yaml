@@ -48,6 +48,11 @@ spec:
           - path: /auth/login/
             pathType: Prefix
             backend: { service: { name: {{ $web }}, port: { name: http } } }
+          {{- range (include "onecli.routes.apiExactPaths" . | fromYamlArray) }}
+          - path: {{ . }}
+            pathType: Exact
+            backend: { service: { name: {{ $api }}, port: { name: http } } }
+          {{- end }}
           {{- range (include "onecli.routes.apiPrefixes" . | fromYamlArray) }}
           - path: {{ . }}
             pathType: Prefix

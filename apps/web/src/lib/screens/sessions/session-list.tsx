@@ -20,7 +20,11 @@ import { SlidingNav } from "@/lib/components/sliding-tabs-list";
 import { TabsActionRow } from "@/lib/components/tabs-action";
 import { sessionPath } from "@/lib/navigation";
 import { DeadPage } from "@/lib/screens/dead-page";
-import { isDeadCursor, requestIdOf } from "@/lib/screens/refusals";
+import {
+  failedToShow,
+  isDeadCursor,
+  requestIdOf,
+} from "@/lib/screens/refusals";
 import { ScreenError } from "@/lib/screens/screen-error";
 import { TrailPager } from "@/lib/screens/trail-pager";
 import { replaceUrl } from "@/lib/shallow-url";
@@ -155,7 +159,7 @@ export const SessionList = ({
   const none = rows?.length === 0 && cursor === null && q === "";
 
   const body = (() => {
-    if (sessions.isError && !deadLink)
+    if (failedToShow(sessions) && !deadLink)
       return (
         <ScreenError
           title={words.loadFailed}

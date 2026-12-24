@@ -272,7 +272,9 @@ export const startGateway = async (
     // The stubs live on loopback, which the destination guard refuses by
     // default. The guard judges resolved addresses, so this also lets a name
     // like `localhost` through; egress.test.ts clears it to test the default.
-    GATEWAY_ALLOW_PRIVATE_DESTINATIONS: "127.0.0.1",
+    // Some CI runners resolve `api.github.com` to a non-public address. No
+    // test's call reaches it: a local forward proxy answers, or a rule refuses.
+    GATEWAY_ALLOW_PRIVATE_DESTINATIONS: "127.0.0.1,api.github.com",
     // Makes agent-facing dashboard links deterministic and silences a boot warning.
     APP_URL: GATEWAY_APP_URL,
     LOG_FORMAT: "json",

@@ -314,9 +314,7 @@ const seed = async (): Promise<void> => {
   // github tool land in the blocked complement. The enforce test then decides
   // real request bodies against the exact rows production would write.
   // `search` (/search/*) is the allowed REST tool because no other github
-  // tool's path covers it: the vault's permission rows go in catalog order,
-  // so a narrow tool under a broader blocked one (`list_pulls` under
-  // `get_repo`) is decided by the broader one.
+  // tool's path covers it, so its own row alone decides it.
   await setPermissions(FIXTURE.connGhGraphql, "github", {
     allow: ["graphql_query", "search"],
     ask: [],

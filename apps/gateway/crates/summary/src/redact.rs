@@ -9,11 +9,25 @@
 //!
 //! A URL's query carries credentials under names no body would use
 //! (`X-Amz-Signature`, `sig`, `code`): [`is_url_credential`] widens the
-//! list for those, and both the card's query rows and the gateway's log
-//! lines mask by it.
+//! list for those. The card's query rows mask by it, and so does every URL
+//! a text holds ([`mask_urls`]), whatever field it stands in: a webhook's
+//! address in a body, a link in an email, the request's own address on a
+//! log line. A text that is JSON itself, a string of a body as often, is
+//! masked as one ([`mask_text`]).
+
+use std::borrow::Cow;
+use std::ops::Range;
 
 use percent_encoding::percent_decode_str;
+use serde::de::IgnoredAny;
 use serde_json::Value;
+
+/// Shown in place of a credential.
+const MASK: &str = "***";
+
+/// How deep a URL that is percent-encoded inside another one's query is
+/// read (`?next=https%3A%2F%2F…`).
+const MAX_URL_NESTING: u8 = 3;
 
 /// Whether a JSON / form key names a secret (`password`, `client_secret`,
 /// `api_key`, a 2FA key, a session cookie, …). A header-style or spaced
@@ -21,9 +35,11 @@ use serde_json::Value;
 /// one.
 #[must_use]
 pub fn is_sensitive_key(k: &str) -> bool {
-    let k = k.to_ascii_lowercase().replace(['-', ' '], "_");
-    // A PIN only as the whole name: as a fragment, `pin` is in `shipping`.
+    let k = k.to_ascii_lowercase().replace(['-', ' ', '.'], "_");
+    // A PIN only as the whole name or its last word (`card_pin`): as a
+    // fragment, `pin` is in `shipping`.
     k == "pin"
+        || k.ends_with("_pin")
         || [
             "authorization",
             "password",
@@ -71,6 +87,187 @@ pub fn is_url_credential(name: &str) -> bool {
         || URL_CREDENTIAL_FRAGMENTS.iter().any(|f| name.contains(f))
 }
 
+/// `text` with the credentials of every URL in it replaced by `***`: the
+/// secret in front of a host (`https://name:secret@host`) and each pair of a
+/// query or a fragment whose name marks one ([`is_url_credential`]). The
+/// rest reads as it was. An address with no scheme (`/files?key=…`) counts
+/// too. Borrowed when there is nothing to mask.
+///
+/// A URL ends at a space. One that starts right behind a quote or a tag
+/// (`href="https://…"`, `<https://…>`) also ends where that closes, so what
+/// follows stays readable. Every step reads the text once: a body can be
+/// large, and an agent wrote it.
+#[must_use]
+pub fn mask_urls(text: &str) -> Cow<'_, str> {
+    mask_urls_nested(text, MAX_URL_NESTING)
+}
+
+fn mask_urls_nested(text: &str, nesting: u8) -> Cow<'_, str> {
+    if !text.contains(['?', '#', '@']) {
+        return Cow::Borrowed(text);
+    }
+    rewrite(text, |out| {
+        let mut at = 0;
+        for word in text.split_inclusive(char::is_whitespace) {
+            let end = at + word.len();
+            while let Some(url) = next_url(&text[at..end]) {
+                let url = at + url.start..at + url.end;
+                if let Cow::Owned(masked) = mask_url(&text[url.clone()], nesting) {
+                    out.replace(url.clone(), &masked);
+                }
+                at = url.end;
+            }
+            at = end;
+        }
+    })
+}
+
+/// A copy of a text with some ranges replaced, made only once one is.
+struct Rewrite<'a> {
+    text: &'a str,
+    out: String,
+    copied: usize,
+}
+
+impl Rewrite<'_> {
+    /// Ranges come in order and never overlap.
+    fn replace(&mut self, range: Range<usize>, with: &str) {
+        self.out.push_str(&self.text[self.copied..range.start]);
+        self.out.push_str(with);
+        self.copied = range.end;
+    }
+}
+
+fn rewrite<'a>(text: &'a str, edit: impl FnOnce(&mut Rewrite<'a>)) -> Cow<'a, str> {
+    let mut rewrite = Rewrite {
+        text,
+        out: String::new(),
+        copied: 0,
+    };
+    edit(&mut rewrite);
+    if rewrite.copied == 0 {
+        return Cow::Borrowed(text);
+    }
+    rewrite.out.push_str(&text[rewrite.copied..]);
+    Cow::Owned(rewrite.out)
+}
+
+/// Where the first URL of a word stands: from its scheme, or the whole word
+/// for an address with none.
+fn next_url(word: &str) -> Option<Range<usize>> {
+    let whole = word.trim_end().len();
+    let scheme = word.find("://");
+    if word[..scheme.unwrap_or(word.len())].contains(['?', '#']) {
+        return Some(0..whole);
+    }
+    let scheme = scheme?;
+    // A scheme is ASCII, so its characters are its bytes.
+    let name = word[..scheme]
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+        .count();
+    let start = scheme - name;
+    let end = word[..start]
+        .chars()
+        .next_back()
+        .and_then(|open| closed_at(&word[scheme..], open))
+        .map_or(whole, |n| scheme + n);
+    Some(start..end)
+}
+
+/// Where the quote or tag that `open` opened closes in `text`. A quote with
+/// more of a URL behind it (`?id='a1'&sig=…`) is the URL's own.
+fn closed_at(text: &str, open: char) -> Option<usize> {
+    let close = match open {
+        '"' | '\'' | '`' => open,
+        '<' => return text.find('>'),
+        '>' => return text.find('<'),
+        _ => return None,
+    };
+    text.match_indices(close).map(|(at, _)| at).find(|at| {
+        !text[at + 1..].starts_with(|c: char| c.is_alphanumeric() || matches!(c, '&' | '=' | '%'))
+    })
+}
+
+/// One URL, or a bare path and query, with its credentials masked.
+fn mask_url(url: &str, nesting: u8) -> Cow<'_, str> {
+    rewrite(url, |out| {
+        let query = url.find(['?', '#']).unwrap_or(url.len());
+        if let Some(secret) = userinfo_secret(&url[..query]) {
+            out.replace(secret, MASK);
+        }
+        let mut at = query;
+        // A value ends where a server ends it, at `&` or `#`.
+        for part in url[query..].split_inclusive(['&', '#']) {
+            let end = at + part.trim_end_matches(['&', '#']).len();
+            mask_part(out, at..end, nesting);
+            at += part.len();
+        }
+    })
+}
+
+/// The secret in front of a URL's host: what follows the `:` of
+/// `name:secret@`, or all of it when there is no `:` (`https://token@host`).
+/// It may hold an `@`: the last one before the path ends it.
+fn userinfo_secret(base: &str) -> Option<Range<usize>> {
+    let start = base.find("://")? + 3;
+    let authority = base[start..].split('/').next().unwrap_or_default();
+    let end = start + authority.rfind('@')?;
+    let secret = base[start..end].find(':').map_or(start, |n| start + n + 1);
+    (secret < end).then_some(secret..end)
+}
+
+/// Mask one `name=value` of a query. A `;` or a `?` in it may start another
+/// name (`&amp;key=…`, `next=/files?key=…`): the first name that marks a
+/// credential hides the rest. What stands before that may hold a whole URL,
+/// percent-encoded or as it is.
+fn mask_part(out: &mut Rewrite<'_>, part: Range<usize>, nesting: u8) {
+    let text = &out.text[part.clone()];
+    let mut at = 0;
+    let mut secret = None;
+    for pair in text.split_inclusive([';', '?']) {
+        if let Some((name, _)) = pair.split_once('=') {
+            if is_url_credential(name) {
+                secret = Some(at + name.len() + 1);
+                break;
+            }
+        }
+        at += pair.len();
+    }
+    let shown = secret.map_or(text.len(), |_| at);
+    let value = text[..shown].find('=').map_or(0, |n| n + 1);
+    if let Cow::Owned(masked) = mask_inner_urls(&text[value..shown], nesting) {
+        out.replace(part.start + value..part.start + shown, &masked);
+    }
+    if let Some(secret) = secret.filter(|&n| n < text.len()) {
+        out.replace(part.start + secret..part.end, MASK);
+    }
+}
+
+/// A query's or a form's value with the credentials of each URL it holds
+/// masked. A percent-encoded one is encoded again. Borrowed when it holds
+/// none.
+fn mask_inner_urls(value: &str, nesting: u8) -> Cow<'_, str> {
+    if nesting == 0 {
+        return Cow::Borrowed(value);
+    }
+    if value.contains("://") {
+        return mask_urls_nested(value, nesting - 1);
+    }
+    if !value.contains('%') {
+        return Cow::Borrowed(value);
+    }
+    let spaced = value.replace('+', " ");
+    let decoded = percent_decode_str(&spaced).decode_utf8_lossy();
+    match mask_urls_nested(&decoded, nesting - 1) {
+        Cow::Owned(masked) => {
+            Cow::Owned(form_urlencoded::byte_serialize(masked.as_bytes()).collect())
+        }
+        Cow::Borrowed(_) => Cow::Borrowed(value),
+    }
+}
+
 /// A parsed value as the card may show it: a secret-named key's value is
 /// `***` (whatever its shape), strings are elided by [`redact_string`].
 pub(crate) fn redact_value(key: Option<&str>, v: &Value) -> Value {
@@ -104,7 +301,8 @@ pub(crate) fn redact_string(s: &str) -> String {
 
 pub(crate) fn looks_like_base64_blob(s: &str) -> bool {
     let n = s.len();
-    if n < 100 {
+    // A long address has the same characters, and a person must read it.
+    if n < 100 || s.contains("://") {
         return false;
     }
     let b64 = s
@@ -123,15 +321,99 @@ pub(crate) fn looks_like_base64_blob(s: &str) -> bool {
 /// - Multipart form (`Content-Disposition: form-data; name="password"`):
 ///   the part's value, through its closing boundary line.
 /// - Form style (`a=b&c=d`): `password=***`, through the next `&`.
+/// - A URL in any of them: its credentials ([`mask_urls`]), read from the
+///   value as the service reads it, so an escaped or percent-encoded one
+///   (`?a=1\u0026key=…`, `url=https%3A%2F%2F…`) hides the same.
 #[must_use]
 pub fn mask_secrets(text: &str) -> (String, bool) {
+    if starts_like_json(text) {
+        let masked = mask_text(text);
+        let hit = matches!(masked, Cow::Owned(_));
+        return (masked.into_owned(), hit);
+    }
     let (text, json_hit) = mask_json_values(text);
-    let (text, pairs_hit) = if is_multipart(&text) {
-        mask_multipart_values(&text)
+    let urls = mask_urls(&text);
+    let urls_hit = matches!(urls, Cow::Owned(_));
+    let (text, pairs_hit) = if is_multipart(&urls) {
+        mask_multipart_values(&urls)
     } else {
-        mask_form_values(&text)
+        mask_form_values(&urls)
     };
-    (text, json_hit || pairs_hit)
+    (text, json_hit || urls_hit || pairs_hit)
+}
+
+/// A text a card shows, or a string of a JSON body, with what is secret in
+/// it masked: the values of the secret-named fields when it is JSON itself,
+/// and the credentials of every URL it holds. Borrowed when there is nothing
+/// to mask.
+///
+/// JSON inside a string of JSON doubles the backslashes in front of its
+/// quotes, so a body holds only a few levels of it, however large it is.
+pub(crate) fn mask_text(text: &str) -> Cow<'_, str> {
+    if !starts_like_json(text) {
+        return mask_urls(text);
+    }
+    let (masked, hit) = mask_json_values(text);
+    if !is_json(text) {
+        // A URL may stand outside of its strings.
+        if let Cow::Owned(masked) = mask_urls(&masked) {
+            return Cow::Owned(masked);
+        }
+    }
+    if hit {
+        Cow::Owned(masked)
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// Whether `text` is JSON, also one that was cut. `[Note] see …` is none.
+fn is_json(text: &str) -> bool {
+    serde_json::from_str::<IgnoredAny>(text).map_or_else(|e| e.is_eof(), |_| true)
+}
+
+fn starts_like_json(text: &str) -> bool {
+    text.trim_start().starts_with(['{', '['])
+}
+
+/// The inside of a JSON string as its reader reads it. `None` when it is not
+/// the inside of one.
+fn read_json_string(inside: &str) -> Option<String> {
+    serde_json::from_str(&format!("\"{inside}\"")).ok()
+}
+
+/// Whether the name of a JSON member, as written, names a secret:
+/// `\u0074oken` is `token` to its reader.
+fn is_sensitive_member(name: &str) -> bool {
+    is_sensitive_key(name)
+        || (name.contains('\\')
+            && read_json_string(name).is_some_and(|name| is_sensitive_key(&name)))
+}
+
+/// The inside of a JSON string as written, with what is secret in it masked
+/// ([`mask_text`]). `None` when there is nothing. The string is read as JSON
+/// reads it and written again, so an escape inside a URL hides nothing. One
+/// the gateway's peek cut may end in half an escape, which is dropped.
+fn mask_json_string(inside: &str) -> Option<String> {
+    // A character outside the first plane is two `\uXXXX`.
+    const LONGEST_ESCAPE: usize = 12;
+    if !inside.contains(['?', '#', '@', '\\']) {
+        return None;
+    }
+    let read = (0..LONGEST_ESCAPE)
+        .find_map(|cut| read_json_string(inside.get(..inside.len().checked_sub(cut)?)?));
+    let Some(read) = read else {
+        // Not a JSON string after all (a quote in plain text).
+        return match mask_urls(inside) {
+            Cow::Owned(masked) => Some(masked),
+            Cow::Borrowed(_) => None,
+        };
+    };
+    let Cow::Owned(masked) = mask_text(&read) else {
+        return None;
+    };
+    let written = Value::String(masked).to_string();
+    Some(written[1..written.len() - 1].to_string())
 }
 
 fn mask_json_values(text: &str) -> (String, bool) {
@@ -185,15 +467,18 @@ fn mask_json_values(text: &str) -> (String, bool) {
         }
         let key_end = string_end(i);
         let colon = skip_ws(key_end + 1);
-        if key_end >= n || colon >= n || b[colon] != b':' {
-            // A string value, not a key: skip past it.
-            i = key_end + 1;
-            continue;
-        }
-        let key = String::from_utf8_lossy(&b[i + 1..key_end]);
+        let is_key = key_end < n && colon < n && b[colon] == b':';
+        let inside = String::from_utf8_lossy(&b[i + 1..key_end.max(i + 1)]);
         let v = skip_ws(colon + 1);
-        if v >= n || !is_sensitive_key(&key) {
-            i = v;
+        if !is_key || v >= n || !is_sensitive_member(&inside) {
+            // Nothing its name hides: only a URL or JSON in it may.
+            if let Some(masked) = mask_json_string(&inside) {
+                out.extend_from_slice(&b[copied..=i]);
+                out.extend_from_slice(masked.as_bytes());
+                copied = key_end;
+                hit = true;
+            }
+            i = if is_key { v } else { key_end + 1 };
             continue;
         }
         // (keep through, resume copying at, mask, continue scanning at)
@@ -350,9 +635,8 @@ fn part_name(line: &str) -> Option<String> {
 }
 
 fn mask_form_values(text: &str) -> (String, bool) {
-    // Only bodies that look like `a=b&c=d`, never JSON.
-    let trimmed = text.trim_start();
-    if trimmed.starts_with('{') || trimmed.starts_with('[') || !text.contains('=') {
+    // Only bodies that look like `a=b&c=d`.
+    if !text.contains('=') {
         return (text.to_string(), false);
     }
     let mut hit = false;
@@ -363,7 +647,14 @@ fn mask_form_values(text: &str) -> (String, bool) {
                 hit = true;
                 format!("{k}=***")
             }
-            _ => pair.to_string(),
+            Some((k, v)) => match mask_inner_urls(v, MAX_URL_NESTING) {
+                Cow::Owned(masked) => {
+                    hit = true;
+                    format!("{k}={masked}")
+                }
+                Cow::Borrowed(_) => pair.to_string(),
+            },
+            None => pair.to_string(),
         })
         .collect();
     (parts.join("&"), hit)
@@ -388,6 +679,30 @@ mod tests {
 
     /// The card hides a secret key's value whatever its shape, so the raw
     /// view must too: an object or array under a secret key is masked whole.
+    #[test]
+    fn a_secret_name_written_with_escapes_still_hides_its_value() {
+        for (body, shown) in [
+            (
+                r#"{"\u0074oken":"s3cr3t","n":1}"#,
+                r#"{"\u0074oken":"***","n":1}"#,
+            ),
+            (
+                r#"{"token\"id":"s3cr3t","n":1}"#,
+                r#"{"token\"id":"***","n":1}"#,
+            ),
+            (
+                r#"{"\u0070assword":["s3cr3t"]}"#,
+                r#"{"\u0070assword":"***"}"#,
+            ),
+            (
+                r#"{"body":"{\"\\u0074oken\":\"s3cr3t\"}"}"#,
+                r#"{"body":"{\"\\u0074oken\":\"***\"}"}"#,
+            ),
+        ] {
+            assert_eq!(mask_secrets(body), (shown.to_string(), true), "{body}");
+        }
+    }
+
     #[test]
     fn masks_an_object_or_array_under_a_secret_key_whole() {
         let (text, hit) = mask_secrets(
@@ -514,6 +829,177 @@ mod tests {
     }
 
     #[test]
+    fn a_urls_credentials_are_masked_wherever_it_stands() {
+        for (text, shown) in [
+            (
+                "https://x.test/f?key=LIVE&page=2",
+                "https://x.test/f?key=***&page=2",
+            ),
+            ("/f?key=LIVE&page=2", "/f?key=***&page=2"),
+            (
+                "https://x.test/#access_token=LIVE&state=1",
+                "https://x.test/#access_token=***&state=1",
+            ),
+            ("https://ada:LIVE@x.test/f", "https://ada:***@x.test/f"),
+            ("https://ada:LIVE@LIVE@x.test/f", "https://ada:***@x.test/f"),
+            ("https://LIVE@x.test/f", "https://***@x.test/f"),
+            (
+                "postgres://ada:LIVE@db.test/app",
+                "postgres://ada:***@db.test/app",
+            ),
+            // In prose, a link, a tag and a list.
+            (
+                "See https://x.test/f?sig=LIVE and\nhttps://y.test/?token=LIVE now",
+                "See https://x.test/f?sig=*** and\nhttps://y.test/?token=*** now",
+            ),
+            (
+                "<a href=\"https://x.test/f?key=LIVE\">the file</a>",
+                "<a href=\"https://x.test/f?key=***\">the file</a>",
+            ),
+            (
+                "<https://x.test/f?key=LIVE>, thanks",
+                "<https://x.test/f?key=***>, thanks",
+            ),
+            (
+                "['https://x.test/?key=LIVE','https://y.test/?key=LIVE']",
+                "['https://x.test/?key=***','https://y.test/?key=***']",
+            ),
+            // An HTML-escaped `&`, and a value with a `;` or an `=` in it.
+            (
+                "https://x.test/f?a=1&amp;key=LIVE",
+                "https://x.test/f?a=1&amp;key=***",
+            ),
+            (
+                "https://x.test/f?key=LIVE;LIVE==&a=1",
+                "https://x.test/f?key=***&a=1",
+            ),
+            // A URL inside a URL, encoded or as it is.
+            (
+                "https://x.test/?next=https%3A%2F%2Fy.test%2F%3Fkey%3DLIVE&a=1",
+                "https://x.test/?next=https%3A%2F%2Fy.test%2F%3Fkey%3D***&a=1",
+            ),
+            (
+                "https://x.test/?next=https://y.test/?key=LIVE&a=1",
+                "https://x.test/?next=https://y.test/?key=***&a=1",
+            ),
+            (
+                "https://x.test/?next=https://ada:LIVE@y.test/&a=1",
+                "https://x.test/?next=https://ada:***@y.test/&a=1",
+            ),
+        ] {
+            assert_eq!(mask_urls(text), shown);
+        }
+    }
+
+    /// `'` is a URL's own character too: SharePoint and OData put it around
+    /// ids, before and inside the query.
+    #[test]
+    fn a_quote_inside_a_url_does_not_end_it() {
+        for text in [
+            "/_api/web/f('a')/add(url='b')?guid='a1'&tempauth=LIVE",
+            "https://x.test/f('a')?guid='a1'&tempauth=LIVE",
+            "'https://x.test/f?guid='a1'&tempauth=LIVE'",
+            "'https://x.test/f?guid='&tempauth=LIVE'",
+        ] {
+            let shown = mask_urls(text);
+            assert!(shown.contains("tempauth=***"), "{shown}");
+            assert!(!shown.contains("LIVE"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_long_address_is_not_taken_for_base64() {
+        let path = "docs/".repeat(30);
+        assert!(!looks_like_base64_blob(&format!("https://x.test/{path}")));
+        assert!(looks_like_base64_blob(&path));
+    }
+
+    #[test]
+    fn a_text_with_no_credential_in_a_url_is_not_copied() {
+        for text in [
+            "Is it ready? Mail ada@x.test #soon",
+            "https://x.test/@ada/f?page=2&q=a%20b#top",
+            "https://x.test/users/ada@x.test/messages?limit=5",
+            "https://x.test/?next=https%3A%2F%2Fy.test%2F%3Fpage%3D2",
+            "://?#@&;=",
+            "",
+        ] {
+            assert!(matches!(mask_urls(text), Cow::Borrowed(t) if t == text));
+        }
+    }
+
+    /// The raw view hides a URL's credentials as the service reads the URL,
+    /// whatever way the body writes it, and stays the same everywhere else.
+    #[test]
+    fn the_raw_view_masks_a_urls_credentials_in_every_kind_of_body() {
+        for (body, shown) in [
+            (
+                r#"{"url": "https://x.test/hook?key=LIVE&a=1", "n":  1}"#,
+                r#"{"url": "https://x.test/hook?key=***&a=1", "n":  1}"#,
+            ),
+            // An escape inside the name, and an escaped quote around it.
+            (
+                r#"{"url":"https:\/\/x.test\/?a=1\u0026k\u0065y=LIVE"}"#,
+                r#"{"url":"https://x.test/?a=1&key=***"}"#,
+            ),
+            (
+                r#"{"html":"<a href=\"https://x.test/?key=LIVE\">f</a>"}"#,
+                r#"{"html":"<a href=\"https://x.test/?key=***\">f</a>"}"#,
+            ),
+            // JSON in a string, and in a string of that.
+            (
+                r#"{"body":"{\"password\":\"LI\\\"VE\",\"n\":1}","m":2}"#,
+                r#"{"body":"{\"password\":\"***\",\"n\":1}","m":2}"#,
+            ),
+            (
+                r#"["[{\"a\":\"{\\\"token\\\":[\\\"LIVE\\\"]}\"}]"]"#,
+                r#"["[{\"a\":\"{\\\"token\\\":\\\"***\\\"}\"}]"]"#,
+            ),
+            // In a list, as a key, and cut by the peek in half an escape.
+            (
+                r#"["https://x.test/?sig=LIVE"]"#,
+                r#"["https://x.test/?sig=***"]"#,
+            ),
+            (
+                r#"{"https://x.test/?sig=LIVE":true}"#,
+                r#"{"https://x.test/?sig=***":true}"#,
+            ),
+            (
+                r#"{"url":"https://x.test/?sig=LIVE\u00"#,
+                r#"{"url":"https://x.test/?sig=***"#,
+            ),
+            (
+                "a=1&url=https%3A%2F%2Fx.test%2F%3Fkey%3DLIVE%26b%3D2&c=3",
+                "a=1&url=https%3A%2F%2Fx.test%2F%3Fkey%3D***%26b%3D2&c=3",
+            ),
+            (
+                "text=see+https%3A%2F%2Fx.test%2F%3Fkey%3DLIVE+now",
+                "text=see+https%3A%2F%2Fx.test%2F%3Fkey%3D***+now",
+            ),
+            ("Get https://x.test/?key=LIVE now", "Get https://x.test/?key=*** now"),
+            // It starts like JSON, and is none.
+            ("[Note] https://x.test/?key=LIVE now", "[Note] https://x.test/?key=*** now"),
+            // Cut, with a number behind the URL: that stays.
+            (
+                r#"{"text":"at https://x.test/?key=LIVE","amount":500,"note":"#,
+                r#"{"text":"at https://x.test/?key=***","amount":500,"note":"#,
+            ),
+            (
+                "--b\r\nContent-Disposition: form-data; name=\"url\"\r\n\r\nhttps://x.test/?key=LIVE\r\n--b--",
+                "--b\r\nContent-Disposition: form-data; name=\"url\"\r\n\r\nhttps://x.test/?key=***\r\n--b--",
+            ),
+        ] {
+            assert_eq!(mask_secrets(body), (shown.to_string(), true));
+        }
+        for body in [
+            r#"{"url":"https:\/\/x.test\/?page=2\u0026q=caf\u00e9","at":"ada@x.test"}"#,
+            "a=1&url=https%3a%2f%2fx.test%2f%3fpage%3d2",
+        ] {
+            assert_eq!(mask_secrets(body), (body.to_string(), false));
+        }
+    }
+
+    #[test]
     fn survives_hostile_input_without_panicking() {
         for s in [
             "\"",
@@ -535,7 +1021,14 @@ mod tests {
 
     #[test]
     fn header_and_spaced_spellings_name_the_same_secret() {
-        for key in ["X-Api-Key", "api key", "Client-Secret", "x-access-key"] {
+        for key in [
+            "X-Api-Key",
+            "api key",
+            "api.key",
+            "Client-Secret",
+            "x-access-key",
+            "user.pin",
+        ] {
             assert!(is_sensitive_key(key), "{key}");
         }
         assert!(!is_sensitive_key("Content-Type"));
@@ -546,12 +1039,18 @@ mod tests {
     /// (HeyReach's `li_account/Connect`, `SubmitPin`, `ConnectWithCookies`).
     #[test]
     fn sign_in_secrets_are_masked_on_the_card_and_in_the_raw_view() {
-        for key in ["twoFactorAuthKey", "two_factor_code", "pin", "PIN"] {
+        for key in [
+            "twoFactorAuthKey",
+            "two_factor_code",
+            "pin",
+            "PIN",
+            "card-pin",
+        ] {
             assert!(is_sensitive_key(key), "{key}");
         }
         assert!(is_sensitive_key("cookies") && is_sensitive_key("Set-Cookie"));
-        // A PIN only as the whole name.
-        for key in ["shipping", "pinned", "mapping", "spinner"] {
+        // A PIN only as the whole name or its last word.
+        for key in ["shipping", "pinned", "mapping", "spinner", "pin_id"] {
             assert!(!is_sensitive_key(key), "{key}");
         }
         let (text, hit) = mask_secrets(

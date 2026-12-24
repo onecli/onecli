@@ -4,24 +4,6 @@ import {
 } from "../validations/secret";
 
 /**
- * Picks a name for a service the caller sent without one: `base`, else
- * `base 2`, `base 3` and so on, the first that is not `taken`. `taken` holds
- * the names already in use that start with `base`, read under the lock the
- * create holds, so two creates cannot pick the same one.
- */
-export const firstFreeName = (
-  base: string,
-  taken: ReadonlySet<string>,
-): string => {
-  if (!taken.has(base)) return base;
-  // Ends: `taken` is finite, so some number is free.
-  for (let n = 2; ; n += 1) {
-    const name = `${base} ${n}`;
-    if (!taken.has(name)) return name;
-  }
-};
-
-/**
  * The names an LLM key goes by when it is sent without one, by the kind of
  * key it is: an API key by its provider's ("Anthropic API key"), a
  * subscription's credential by the account it signs in as ("Claude

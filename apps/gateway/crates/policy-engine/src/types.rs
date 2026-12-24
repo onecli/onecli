@@ -198,38 +198,6 @@ impl MethodFilter {
     }
 }
 
-#[cfg(test)]
-mod method_filter_tests {
-    use super::MethodFilter;
-
-    #[test]
-    fn parses_only_except_and_any() {
-        assert_eq!(MethodFilter::parse(None), MethodFilter::Any);
-        assert_eq!(MethodFilter::parse(Some(" ")), MethodFilter::Any);
-        assert_eq!(MethodFilter::parse(Some("!")), MethodFilter::Any);
-        assert_eq!(
-            MethodFilter::parse(Some("get, head")),
-            MethodFilter::Only(vec!["GET".into(), "HEAD".into()])
-        );
-        assert_eq!(
-            MethodFilter::parse(Some("!GET,HEAD")),
-            MethodFilter::Except(vec!["GET".into(), "HEAD".into()])
-        );
-    }
-
-    #[test]
-    fn only_and_except_partition_every_method() {
-        let only = MethodFilter::parse(Some("GET,HEAD"));
-        let except = MethodFilter::parse(Some("!GET,HEAD"));
-        for m in [
-            "GET", "get", "HEAD", "POST", "PATCH", "PUT", "DELETE", "OPTIONS",
-        ] {
-            assert_ne!(only.allows(m), except.allows(m), "{m}");
-            assert!(MethodFilter::Any.allows(m));
-        }
-    }
-}
-
 /// A rule target. `Network` matches host/path/method verbatim; `App` names a
 /// provider and tool set the catalog re-expands to the same network fan-out
 /// (§7.7) — or, with NO tools, the whole app: host-only against every catalog
@@ -343,4 +311,36 @@ pub(super) fn strictness_rank(rule: &NewRule) -> u8 {
         return 2;
     }
     3
+}
+
+#[cfg(test)]
+mod method_filter_tests {
+    use super::MethodFilter;
+
+    #[test]
+    fn parses_only_except_and_any() {
+        assert_eq!(MethodFilter::parse(None), MethodFilter::Any);
+        assert_eq!(MethodFilter::parse(Some(" ")), MethodFilter::Any);
+        assert_eq!(MethodFilter::parse(Some("!")), MethodFilter::Any);
+        assert_eq!(
+            MethodFilter::parse(Some("get, head")),
+            MethodFilter::Only(vec!["GET".into(), "HEAD".into()])
+        );
+        assert_eq!(
+            MethodFilter::parse(Some("!GET,HEAD")),
+            MethodFilter::Except(vec!["GET".into(), "HEAD".into()])
+        );
+    }
+
+    #[test]
+    fn only_and_except_partition_every_method() {
+        let only = MethodFilter::parse(Some("GET,HEAD"));
+        let except = MethodFilter::parse(Some("!GET,HEAD"));
+        for m in [
+            "GET", "get", "HEAD", "POST", "PATCH", "PUT", "DELETE", "OPTIONS",
+        ] {
+            assert_ne!(only.allows(m), except.allows(m), "{m}");
+            assert!(MethodFilter::Any.allows(m));
+        }
+    }
 }

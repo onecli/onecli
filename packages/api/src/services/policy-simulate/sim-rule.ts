@@ -1,3 +1,4 @@
+import { settledPath } from "../../lib/path-match";
 import type { OldCondition } from "../policy-translation/types";
 import type {
   NewIdentity,
@@ -128,7 +129,8 @@ const decodeTarget = (
       return {
         kind: "network",
         hostPattern: target.hostPattern ?? "",
-        pathPattern: target.pathPattern,
+        pathPattern:
+          target.pathPattern === null ? null : settledPath(target.pathPattern),
         method: target.method,
       };
     default:

@@ -5,6 +5,7 @@
  * also covers what a save reads from the value.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { z } from "zod";
 import { proofDatabaseUrl } from "../testing/pg-proof.js";
 
 const PROOF_URL = proofDatabaseUrl();
@@ -55,19 +56,21 @@ const save = async (
   return id;
 };
 
+const stubAnswer = z.object({ authMode: z.string(), content: z.string() });
+const stubFile = z.object({
+  tokens: z
+    .object({ id_token: z.string(), account_id: z.string().optional() })
+    .optional(),
+});
+
 /** The stub's kind, and the account and plan it names. */
 const stub = async () => {
   const res = await app.request("/v1/credential-stubs/codex", {
     headers: { "x-workspace-id": VAULT },
   });
   expect(res.status).toBe(200);
-  const { authMode, content } = (await res.json()) as {
-    authMode: string;
-    content: string;
-  };
-  const { tokens } = JSON.parse(content) as {
-    tokens?: { id_token: string; account_id?: string };
-  };
+  const { authMode, content } = stubAnswer.parse(await res.json());
+  const { tokens } = stubFile.parse(JSON.parse(content));
   if (!tokens) return { authMode };
   const { accountId, planType } = chatgptClaimsOf(tokens.id_token);
   expect(tokens.account_id ?? null).toBe(accountId);

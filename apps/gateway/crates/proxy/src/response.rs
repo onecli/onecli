@@ -10,6 +10,11 @@ use hyper::{Response, StatusCode};
 /// answered instead of the upstream. A forwarded answer carries none.
 pub const DECISION_HEADER: &str = "x-onecli-decision";
 
+/// The header on every error the gateway writes itself, naming its `error`
+/// code. A client sent the answer in another shape (`crate::service_answer`)
+/// still reads the code here. A forwarded answer carries none.
+pub const ERROR_HEADER: &str = "x-onecli-error";
+
 /// Why the gateway answered a request itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
@@ -91,7 +96,9 @@ fn unauthenticated_body(how: &str) -> serde_json::Value {
 /// `200`, and a client that answers a 407 (the CLI's local forwarder
 /// retries it once) must still see the 407.
 fn proxy_refused(body: serde_json::Value) -> Response<axum::body::Body> {
+    let code = error_code(&body);
     let mut resp = json_axum(StatusCode::PROXY_AUTHENTICATION_REQUIRED, body);
+    name_error(&mut resp, code);
     resp.headers_mut().insert(
         "proxy-authenticate",
         HeaderValue::from_static("Basic realm=\"OneCLI Gateway\""),
@@ -283,15 +290,40 @@ pub fn json<S>(status: StatusCode, body: serde_json::Value) -> Response<ForwardB
 }
 
 /// Marks an error the gateway wrote itself, never the upstream's, so it can
-/// be put in words a client that reads no JSON shows (`crate::git_answer`).
+/// be put in words its client shows (`crate::git_answer`,
+/// `crate::service_answer`).
 /// Kept on the response, never sent.
 #[derive(Debug, Clone, Copy)]
 pub struct GatewayAnswer;
 
+/// The bytes of an answer the gateway wrote itself ([`GatewayAnswer`]),
+/// read back to be put in the words of the client that asked. It is whole
+/// in memory already, so it is read whatever its length: an answer that
+/// lists a session's services is as long as the list.
+pub async fn own_answer_bytes(body: axum::body::Body) -> Bytes {
+    axum::body::to_bytes(body, usize::MAX)
+        .await
+        .unwrap_or_default()
+}
+
+/// The `error` code of an answer's `body`, as the value of [`ERROR_HEADER`].
+fn error_code(body: &serde_json::Value) -> Option<HeaderValue> {
+    HeaderValue::from_str(body.get("error")?.as_str()?).ok()
+}
+
+/// Name the error `response` is in [`ERROR_HEADER`].
+fn name_error<B>(response: &mut Response<B>, code: Option<HeaderValue>) {
+    if let Some(code) = code {
+        response.headers_mut().insert(ERROR_HEADER, code);
+    }
+}
+
 /// Build a JSON error response with the given status code and body.
 /// Used by `forward_request` (MITM and HTTP proxy forwarding path).
 pub fn json_error<S>(status: StatusCode, body: serde_json::Value) -> Response<ForwardBody<S>> {
+    let code = error_code(&body);
     let mut response = json(status, body);
+    name_error(&mut response, code);
     response.extensions_mut().insert(GatewayAnswer);
     response
 }
@@ -309,7 +341,9 @@ fn json_axum(status: StatusCode, body: serde_json::Value) -> Response<axum::body
 /// Build a JSON error response with `axum::body::Body`.
 /// Used by `handle_connect` and `handle_http_proxy` (before forwarding).
 fn json_error_axum(status: StatusCode, body: serde_json::Value) -> Response<axum::body::Body> {
+    let code = error_code(&body);
     let mut response = json_axum(status, body);
+    name_error(&mut response, code);
     response.extensions_mut().insert(GatewayAnswer);
     response
 }
@@ -317,9 +351,13 @@ fn json_error_axum(status: StatusCode, body: serde_json::Value) -> Response<axum
 /// Mark a response as non-transient so clients know not to retry.
 pub fn with_no_retry<B>(mut resp: Response<B>) -> Response<B> {
     resp.headers_mut()
-        .insert("x-should-retry", HeaderValue::from_static("false"));
+        .insert(SHOULD_RETRY_HEADER, HeaderValue::from_static("false"));
     resp
 }
+
+/// The header that tells a client not to send the call again by itself
+/// ([`with_no_retry`]).
+pub const SHOULD_RETRY_HEADER: &str = "x-should-retry";
 
 /// 400 Bad Request: the proxy target is not a plain `host[:port]` (it
 /// names a user, or no host). Echoes nothing of the request: the userinfo
@@ -415,7 +453,9 @@ fn no_service_json(hostname: &str, path: &str, vault_id: Option<&str>) -> serde_
 }
 
 /// `no_service`, in place of an upstream auth failure on a request that
-/// carried no credential. Keeps the upstream's status.
+/// carried no credential (the upstream's status is kept), and for an
+/// address-form request to a host the vault has nothing for, which is not
+/// sent (403).
 pub fn no_service<S>(
     status: StatusCode,
     hostname: &str,
@@ -425,22 +465,6 @@ pub fn no_service<S>(
     decided(Decision::NoCredential, {
         with_no_retry(json_error(
             status,
-            no_service_json(hostname, path, vault_id),
-        ))
-    })
-}
-
-/// 403 for an address-form request to a host the session has no service
-/// for: the gateway sends nothing it would add nothing to. The body is
-/// [`no_service`]'s.
-pub fn no_service_axum(
-    hostname: &str,
-    path: &str,
-    vault_id: Option<&str>,
-) -> Response<axum::body::Body> {
-    decided(Decision::NoCredential, {
-        with_no_retry(json_error_axum(
-            StatusCode::FORBIDDEN,
             no_service_json(hostname, path, vault_id),
         ))
     })
@@ -498,6 +522,30 @@ fn service_app<'a>(
     }
 }
 
+/// How a request that carried no credential ended. The answers that say
+/// what became of the request ([`withheld`], [`credential_unavailable`])
+/// read it, so each says what is true.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Uncredentialed {
+    /// It went out without one and the upstream refused it. The answer
+    /// keeps the upstream's status.
+    Sent(StatusCode),
+    /// It was not sent: the address form sends nothing the gateway adds no
+    /// credential to. The answer is a 403.
+    NotSent,
+}
+
+impl Uncredentialed {
+    /// The status of the answer that replaces the request's.
+    #[must_use]
+    pub fn status(self) -> StatusCode {
+        match self {
+            Self::Sent(status) => status,
+            Self::NotSent => StatusCode::FORBIDDEN,
+        }
+    }
+}
+
 /// The code of the answer for a service whose credential the vault's
 /// permissions withhold.
 #[must_use]
@@ -511,13 +559,14 @@ pub fn withheld_code(why: crate::connect::Withholding) -> &'static str {
 /// `permission_not_set` and `permission_never`: the session lists a service
 /// for this host and the vault's permissions withhold its credential (no
 /// level is set, or the whole service is at never), so the request went out
-/// without it. Never `no_service` (the vault has it) and never
+/// without it, or was not sent (`request`). Never `no_service` (the vault
+/// has it) and never
 /// `not_in_session` (the session lists it): asking for it or adding it
 /// again would change nothing. Names the service by id (never by label) and
 /// links its page, where a person sets what agents may do with it.
 /// `provider` is the service's app, absent for a key.
 pub fn withheld<S>(
-    status: StatusCode,
+    request: Uncredentialed,
     why: crate::connect::Withholding,
     service_id: &str,
     provider: Option<&str>,
@@ -539,11 +588,15 @@ pub fn withheld<S>(
             ),
             crate::connect::Withholding::Never => format!(
                 "{display_name} is in this agent session, but this vault is set to never give it to agents, \
-                 so the call went out without it. Only your person can change that: {url}"
+                 so the call {}. Only your person can change that: {url}",
+                match request {
+                    Uncredentialed::Sent(_) => "went out without it",
+                    Uncredentialed::NotSent => "was not sent",
+                }
             ),
         };
         with_no_retry(json_error(
-            status,
+            request.status(),
             serde_json::json!({
                 "error": withheld_code(why),
                 "message": message,
@@ -572,14 +625,15 @@ fn host_app<'a>(hostname: &'a str, path: &str) -> (&'a str, &'a str) {
 }
 
 /// The words of `claim_required` for the app or host `name`. They point at
-/// `onecli status` for the claim link, which is never in an answer.
+/// `onecli status` for the claim link, which is never in an answer. An agent
+/// with no CLI was given the link once, when it signed up.
 fn claim_required_words(name: &str, unclaimed_until_ms: i64) -> String {
     let ends = ends_on(unclaimed_until_ms)
         .map(|day| format!(" It ends on {day}."))
         .unwrap_or_default();
     format!(
         "{name} is not connected yet: this OneCLI account waits for your person to claim it.{ends} \
-         Run `onecli status` for the link."
+         Run `onecli status` for the link, or send your person the one your sign-up gave you."
     )
 }
 
@@ -628,7 +682,7 @@ pub fn unclaimed_rate_limited<S>(
                 "error": ERROR_UNCLAIMED_RATE_LIMITED,
                 "message": format!(
                     "This OneCLI account waits for your person to claim it, and until then it sends {limit} calls an hour. \
-                     Wait, then try again. Run `onecli status` for the link."
+                     Wait, then try again. Run `onecli status` for the link, or send your person the one your sign-up gave you."
                 ),
                 "provider": host_app(hostname, path).0,
             }),
@@ -642,12 +696,12 @@ pub fn unclaimed_rate_limited<S>(
 
 /// JSON error response when the session HAS a secret for this host but its
 /// value could not be produced (a decrypt failure, an unresolved 1Password
-/// reference), so the request went out without it. Never `not_in_session`:
-/// telling the agent to ask for a key it already holds sends its person to
-/// the wrong fix. Keeps the upstream status and links the service's page,
-/// where the value is entered again.
+/// reference), so the request went out without it, or was not sent
+/// (`request`). Never `not_in_session`: telling the agent to ask for a key
+/// it already holds sends its person to the wrong fix. Links the service's
+/// page, where the value is entered again.
 pub fn credential_unavailable<S>(
-    status: StatusCode,
+    request: Uncredentialed,
     service_id: &str,
     hostname: &str,
     path: &str,
@@ -657,11 +711,15 @@ pub fn credential_unavailable<S>(
         let (provider, display_name) =
             apps::guidance_provider_for(hostname, path).unwrap_or((hostname, hostname));
         let url = crate::links::service(service_id, vault_id);
+        let became = match request {
+            Uncredentialed::Sent(_) => "sent without it",
+            Uncredentialed::NotSent => "not sent",
+        };
         with_no_retry(json_error(
-            status,
+            request.status(),
             serde_json::json!({
                 "error": ERROR_CREDENTIAL_UNAVAILABLE,
-                "message": format!("This agent session has a {display_name} key in OneCLI, but its stored value could not be read, so the request was sent without it. Ask your person to enter the key again: {url}"),
+                "message": format!("This agent session has a {display_name} key in OneCLI, but its stored value could not be read, so the request was {became}. Ask your person to enter the key again: {url}"),
                 "provider": provider,
                 "service_id": service_id,
                 "url": url,
@@ -1251,6 +1309,35 @@ pub fn approval_no_longer_valid<S>(approval_id: &str) -> Response<ForwardBody<S>
 /// The `error` of [`approval_no_longer_valid`].
 pub const ERROR_APPROVAL_NO_LONGER_VALID: &str = "approval_no_longer_valid";
 
+/// The gateway's own refusal of an approved kept call, for an agent whose
+/// organization had no room left to keep the refusal's body
+/// (`approval::kept::ORG_BYTES_MAX`, `STORE_BYTES_MAX`): the `status` it was
+/// refused with and the `code` that names why, as they were, and the body's
+/// other details gone. So a call a rate limit refused still reads 429
+/// `rate_limited`, and one whose service must be connected again still
+/// reads that.
+pub fn approved_call_refused<S>(
+    approval_id: &str,
+    status: StatusCode,
+    code: &str,
+) -> Response<ForwardBody<S>> {
+    about_approval(
+        approval_id,
+        json_error(
+            status,
+            serde_json::json!({
+                "error": code,
+                "message": "This call was approved, and OneCLI answered it with this error \
+                            instead of a service's answer. OneCLI kept the error's code and \
+                            status and not its other details: your organization's kept calls \
+                            already held as much as they may. Run `onecli check` to see what \
+                            the call would do now.",
+                "approval_id": approval_id,
+            }),
+        ),
+    )
+}
+
 /// The reason an open WebSocket is closed with (1008) when a new upgrade
 /// would no longer be let through with the services it carries: one was
 /// taken out of the session, deleted, turned off or set to never, or the
@@ -1288,6 +1375,297 @@ pub fn manual_approval_denied<S>(
             }),
         ))
     })
+}
+
+/// 403 Forbidden: nobody answered a call that waited on its connection
+/// before its time ran out (`approval::APPROVAL_TIMEOUT_SECS`). The code
+/// and the reason of [`manual_approval_denied`] for a request that expired,
+/// with the link of the page where a person answers (`url`).
+///
+/// A call that is held is not kept: its request is gone with its
+/// connection, so the person answers the next send while it waits. The
+/// agent is told to bring its person there first, since each send asks
+/// them anew, and what would make the next send stop at once instead
+/// ([`Held`]): only what is true of this call.
+pub fn approval_wait_expired<S>(
+    approval_id: &str,
+    url: &str,
+    held: Held,
+) -> Response<ForwardBody<S>> {
+    let (why, next) = match held {
+        Held::OutsideARun => (
+            "OneCLI could not keep this call",
+            "Run with `onecli exec -- <command>`, such a call does not wait: it stops at \
+             once, your person approves the whole command on that page, and you run the \
+             command again. Sent as it was, it waits up to 3 minutes for their answer again.",
+        ),
+        Held::InARun => (
+            "OneCLI could not keep this call",
+            "Sent as it was, it waits up to 3 minutes for their answer again.",
+        ),
+        Held::Asked => (
+            "It was sent with `X-OneCLI-Keep: false`, so OneCLI did not keep it",
+            "Sent with the header again, it waits up to 3 minutes for their answer again.",
+        ),
+        Held::SecretRead => (
+            "Its answer carries a secret, so OneCLI does not keep it",
+            "Only this one request can be approved, not its command, also under \
+             `onecli exec`. Sent again, it waits up to 3 minutes for their answer again.",
+        ),
+    };
+    decided(Decision::Blocked, {
+        with_no_retry(json_error(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": "manual_approval_denied",
+                "reason": "expired",
+                "message": format!(
+                    "Nobody answered this approval request in time, so the request was not \
+                     sent. It was not refused. {why}: it waited on its connection, and the \
+                     request is gone now. Tell your person and give them this link. {next} \
+                     Do not send it again before your person knows: each send asks them \
+                     anew. {url}"
+                ),
+                "approval_id": approval_id,
+                "url": url,
+            }),
+        ))
+    })
+}
+
+/// Why a call waited on its connection, which decides what its agent is
+/// told when nobody answered ([`approval_wait_expired`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// OneCLI could not keep it, and no run of a command made it: run with
+    /// `onecli exec`, it stops at once for its command's approval.
+    OutsideARun,
+    /// A run of a command made it (`onecli exec`), and it waited all the
+    /// same: the store had no room for even its card, or it goes out with
+    /// no credential of its session, so it has no command to approve.
+    InARun,
+    /// Its agent asked for it (`X-OneCLI-Keep: false`).
+    Asked,
+    /// Its answer carries a secret: it is never kept, and it belongs to no
+    /// command.
+    SecretRead,
+}
+
+impl Held {
+    /// Why a call that is about to wait on its connection does: its answer
+    /// carries a secret (`secret_read`), its agent `asked`, or neither, in
+    /// a run of a command or outside one (`in_a_run`). The first that
+    /// holds, since a secret read waits whatever its agent asked.
+    #[must_use]
+    pub fn of(secret_read: bool, asked: bool, in_a_run: bool) -> Self {
+        match (secret_read, asked, in_a_run) {
+            (true, _, _) => Self::SecretRead,
+            (false, true, _) => Self::Asked,
+            (false, false, true) => Self::InARun,
+            (false, false, false) => Self::OutsideARun,
+        }
+    }
+}
+
+/// The header that names the approval an answer is about: on the answer to
+/// a call the gateway kept, and on that call's own answer once it was sent.
+/// Only the gateway sets it (an upstream's is dropped).
+pub const APPROVAL_ID_HEADER: &str = "x-onecli-approval-id";
+
+/// Name the approval `resp` is about in [`APPROVAL_ID_HEADER`].
+pub fn about_approval<B>(approval_id: &str, mut resp: Response<B>) -> Response<B> {
+    // An id the gateway made is always a header value. One that is not
+    // goes unnamed rather than failing the answer.
+    if let Ok(value) = HeaderValue::from_str(approval_id) {
+        resp.headers_mut().insert(APPROVAL_ID_HEADER, value);
+    }
+    resp
+}
+
+/// The `error` of [`approval_pending`].
+pub const ERROR_APPROVAL_PENDING: &str = "approval_pending";
+
+/// What a call that stopped for a person, and has no outcome yet, waits
+/// for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Waits {
+    /// A person has not answered. The gateway kept the call.
+    ForAPerson,
+    /// A person approved it, and the gateway is sending it.
+    ToBeSent,
+    /// A person has not answered, and the gateway did not keep the call:
+    /// they approve its whole command, and its agent runs that again.
+    ForItsCommand,
+}
+
+/// 403 Forbidden: the call stopped for a person, and has no outcome yet. It
+/// needs a person's approval, or it has it and is being sent (`waits`).
+/// Answered at once instead of holding the connection: the gateway sends a
+/// call it kept itself when a person approves, and the agent collects the
+/// answer. A call it did not keep is sent by its command, run again. The
+/// message of a call a person has yet to answer ends with the link, so a
+/// client that shows only the message still shows it whole.
+pub fn approval_pending<S>(
+    approval_id: &str,
+    url: &str,
+    expires_at: u64,
+    waits: Waits,
+) -> Response<ForwardBody<S>> {
+    let message = match waits {
+        Waits::ForAPerson => format!(
+            "A person must approve this call before it is sent. Nothing was sent yet: OneCLI \
+             kept the call and sends it itself, once, as soon as they approve. To get the \
+             service's answer, run `onecli approvals wait {approval_id}`: it waits for your \
+             person. Or send the very same call again once they have approved, by running the \
+             same command again. Do not send it in another form: a changed call needs a new \
+             approval. A command run with `onecli exec -- <command>` can be approved whole: \
+             your person picks \"Approve the command\" on the page, nothing is sent, and you \
+             run the same command again: its calls then go through without asking. Give your \
+             person this link to approve it: {url}"
+        ),
+        Waits::ToBeSent => format!(
+            "Your person approved this call, and OneCLI is sending it now. To get the \
+             service's answer, run `onecli approvals wait {approval_id}`, or send the very \
+             same call again in a few seconds. Do not send it in another form: a changed \
+             call needs a new approval."
+        ),
+        Waits::ForItsCommand => format!(
+            "A person must approve this before it is sent. Nothing was sent, and OneCLI could \
+             not keep this call (it is over 1 MiB, or of a kind OneCLI does not keep), so \
+             OneCLI will not send it for you. Your person approves the whole command on the \
+             page, with \"Approve the command\". When they have, run the same command again: \
+             its calls then go through without asking. `onecli approvals wait {approval_id}` \
+             waits for their answer. Give your person this link to approve it: {url}"
+        ),
+    };
+    decided(Decision::NeedsApproval, {
+        about_approval(
+            approval_id,
+            with_no_retry(json_error(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({
+                    "error": ERROR_APPROVAL_PENDING,
+                    "message": message,
+                    "approval_id": approval_id,
+                    "url": url,
+                    "expires_at": approval::format_unix_ts(expires_at),
+                }),
+            )),
+        )
+    })
+}
+
+/// The `error` of [`too_many_pending_approvals`].
+pub const ERROR_TOO_MANY_PENDING_APPROVALS: &str = "too_many_pending_approvals";
+
+/// 429 Too Many Requests: the session, or its vault, already has as many
+/// kept calls waiting as it may. This one was not kept and nothing was sent.
+pub fn too_many_pending_approvals<S>(url: &str) -> Response<ForwardBody<S>> {
+    decided(Decision::NeedsApproval, {
+        with_no_retry(json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            serde_json::json!({
+                "error": ERROR_TOO_MANY_PENDING_APPROVALS,
+                "message": format!(
+                    "Too many calls are waiting for approval ({} for one agent session, {} \
+                     for one vault), so this one was not kept and nothing was sent. Run \
+                     `onecli approvals` to see the ones of this session, and cancel what you \
+                     no longer need with `onecli approvals cancel <id>`. Send this call again \
+                     once some are answered. Your person answers them here: {url}",
+                    approval::kept::SESSION_MAX,
+                    approval::kept::VAULT_MAX,
+                ),
+                "url": url,
+            }),
+        ))
+    })
+}
+
+/// The `error` of [`approval_cancelled`].
+pub const ERROR_APPROVAL_CANCELLED: &str = "approval_cancelled";
+
+/// 403 Forbidden: the agent withdrew this kept call (a cancel, or a newer
+/// call that replaced it) before a person answered. Nothing was sent. No
+/// decision header: nothing refused it.
+pub fn approval_cancelled<S>(approval_id: &str) -> Response<ForwardBody<S>> {
+    about_approval(
+        approval_id,
+        with_no_retry(json_error(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": ERROR_APPROVAL_CANCELLED,
+                "message": "This call was cancelled before a person answered it, so nothing \
+                            was sent. Send it again only if you still need it: it will ask \
+                            for a new approval.",
+                "approval_id": approval_id,
+            }),
+        )),
+    )
+}
+
+/// The `error` of [`approval_result_unknown`].
+pub const ERROR_APPROVAL_RESULT_UNKNOWN: &str = "approval_result_unknown";
+
+/// 403 Forbidden: the kept call was approved and sent, and no answer came
+/// back (the connection broke, the answer did not come in time, or the
+/// gateway that was sending it stopped). It may have run, so it is never
+/// sent again unasked.
+///
+/// Not a 5xx, though the trouble is upstream of the agent: a client that
+/// sends a 5xx again by itself (the AWS SDKs do, whatever
+/// `x-should-retry` says) would never show this answer. Its second send is
+/// a new call, so its agent would read "approval pending" and ask its
+/// person to approve a call that may have run already.
+pub fn approval_result_unknown<S>(approval_id: &str) -> Response<ForwardBody<S>> {
+    about_approval(
+        approval_id,
+        with_no_retry(json_error(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": ERROR_APPROVAL_RESULT_UNKNOWN,
+                "message": "This call was approved and sent, but no answer came back, so it \
+                            may or may not have run. Do not send it again before you have \
+                            checked the service.",
+                "approval_id": approval_id,
+            }),
+        )),
+    )
+}
+
+/// The `error` of [`approval_answer_too_large`].
+pub const ERROR_APPROVAL_ANSWER_TOO_LARGE: &str = "approval_answer_too_large";
+
+/// 403 Forbidden: the kept call was approved and sent, and the body of the
+/// service's answer was not kept: it was more than the gateway keeps of one
+/// answer, or its organization or the store had no room left for it
+/// (`approval::kept::ORG_BYTES_MAX`, `STORE_BYTES_MAX`). Its status is told,
+/// its body is gone.
+/// The call ran. Not a 5xx, for the reason [`approval_result_unknown`] is
+/// not one.
+pub fn approval_answer_too_large<S>(approval_id: &str, status: u16) -> Response<ForwardBody<S>> {
+    about_approval(
+        approval_id,
+        with_no_retry(json_error(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": ERROR_APPROVAL_ANSWER_TOO_LARGE,
+                "message": format!(
+                    "This call was approved and sent, and the service answered with status \
+                     {status}. OneCLI did not keep the answer's body: it was larger than \
+                     1 MiB, or your organization's kept calls already held as much as they \
+                     may. The call ran: if it changed anything, do not send it again. To \
+                     read an answer that was not kept, run the read's command again with \
+                     `onecli exec -- <command>` and ask your person to approve the whole \
+                     command: its calls then go straight to the service, and the answer \
+                     comes to you whole. Or send the read with the header \
+                     `X-OneCLI-Keep: false`: that call is not kept, it waits on its \
+                     connection until your person approves it."
+                ),
+                "approval_id": approval_id,
+                "status": status,
+            }),
+        )),
+    )
 }
 
 /// 503 Service Unavailable — the gateway is shutting down while this request
@@ -1345,6 +1723,37 @@ pub fn method_override_refused<S>(
             }),
         ))
     })
+}
+
+/// The `error` code of [`unclear_path_refused`].
+pub const ERROR_UNCLEAR_PATH: &str = "unclear_path_refused";
+
+/// What the refusal of a path that hides a dot segment tells the agent.
+pub fn unclear_path_words(method: &str, path: &str) -> String {
+    format!(
+        "OneCLI refused {method} {path}: the path has a \".\" or \"..\" that is hidden: \
+         next to an encoded slash (%2F or %5C), encoded twice (%252e), or before a \";\". \
+         Services read that as different addresses, so OneCLI can't tell which one would be \
+         called, and it was not sent. Send it again with the full path written out, without \
+         the \".\" or \"..\"."
+    )
+}
+
+/// 403 Forbidden: the path can be read as more than one address
+/// (`request_path`).
+pub fn unclear_path_refused<S>(method: &str, path: &str) -> Response<ForwardBody<S>> {
+    decided(
+        Decision::Blocked,
+        with_no_retry(json_error(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": ERROR_UNCLEAR_PATH,
+                "message": unclear_path_words(method, path),
+                "method": method,
+                "path": path,
+            }),
+        )),
+    )
 }
 
 /// 403 Forbidden — request blocked by a policy rule.
@@ -1520,8 +1929,29 @@ mod tests {
         assert_eq!(auth_header, "Basic realm=\"OneCLI Gateway\"");
         assert_eq!(resp.headers()["content-type"], "application/json");
         assert_eq!(resp.headers()[DECISION_HEADER], "unauthenticated");
+        assert_eq!(resp.headers()[ERROR_HEADER], "unauthenticated");
         // A 407 stays a 407 for git too, never put in git's words.
         assert!(resp.extensions().get::<GatewayAnswer>().is_none());
+    }
+
+    // The code is read without the body, which a vendor's client may be
+    // sent in its vendor's shape.
+    #[tokio::test]
+    async fn every_error_names_its_code_in_a_header() {
+        let forwarded: Response<TestBody> = blocked_by_policy("GET", "/x", "r", None, None);
+        assert_eq!(forwarded.headers()[ERROR_HEADER], "blocked_by_policy");
+        assert_eq!(body_json(forwarded).await["error"], "blocked_by_policy");
+
+        let before_forwarding = invalid_proxy_target();
+        let code = before_forwarding.headers()[ERROR_HEADER].clone();
+        assert_eq!(
+            axum_body_json(before_forwarding).await["error"],
+            code.to_str().unwrap()
+        );
+
+        // An answer that is no error names none.
+        let ok: Response<TestBody> = json(StatusCode::OK, serde_json::json!({ "ok": true }));
+        assert!(ok.headers().get(ERROR_HEADER).is_none());
     }
 
     async fn axum_body_json(resp: Response<axum::body::Body>) -> serde_json::Value {
@@ -1723,25 +2153,6 @@ mod tests {
         assert_eq!(body_json(resp).await["url"], dashboard_url());
     }
 
-    /// The axum form (the address form's 403) carries the same body.
-    #[tokio::test]
-    async fn no_service_axum_matches_the_forward_variant() {
-        let forward: Response<TestBody> = no_service(
-            StatusCode::FORBIDDEN,
-            "api.resend.com",
-            "/emails",
-            Some("v1"),
-        );
-        let axum = no_service_axum("api.resend.com", "/emails", Some("v1"));
-        assert_eq!(axum.status(), StatusCode::FORBIDDEN);
-        assert_eq!(axum.headers()["x-should-retry"], "false");
-        let bytes = axum::body::to_bytes(axum.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let axum_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(axum_json, body_json(forward).await);
-    }
-
     /// `not_in_session` names the service by id and the session's page,
     /// where a person adds it. An app's service names its app. A key
     /// names the app of the host, or the host.
@@ -1818,7 +2229,7 @@ mod tests {
             assert_eq!(resp.headers()["content-type"], "application/json");
             let message = format!(
                 "{name} is not connected yet: this OneCLI account waits for your person to claim it. \
-                 It ends on 22 Dec. Run `onecli status` for the link."
+                 It ends on 22 Dec. Run `onecli status` for the link, or send your person the one your sign-up gave you."
             );
             assert_eq!(
                 claim_required_message(hostname, "/user", until_ms),
@@ -1847,7 +2258,7 @@ mod tests {
         assert_eq!(
             claim_required_message("example.com", "/", i64::MAX),
             "example.com is not connected yet: this OneCLI account waits for your person to claim it. \
-             Run `onecli status` for the link."
+             Run `onecli status` for the link, or send your person the one your sign-up gave you."
         );
     }
 
@@ -1863,7 +2274,7 @@ mod tests {
             serde_json::json!({
                 "error": "unclaimed_rate_limited",
                 "message": "This OneCLI account waits for your person to claim it, and until then it sends 120 calls an hour. \
-                            Wait, then try again. Run `onecli status` for the link.",
+                            Wait, then try again. Run `onecli status` for the link, or send your person the one your sign-up gave you.",
                 "provider": "httpbin.org",
             })
         );
@@ -1889,7 +2300,7 @@ mod tests {
             ),
         ] {
             let app: Response<TestBody> = withheld(
-                StatusCode::UNAUTHORIZED,
+                Uncredentialed::Sent(StatusCode::UNAUTHORIZED),
                 why,
                 "conn 1",
                 Some("resend"),
@@ -1912,7 +2323,7 @@ mod tests {
         }
 
         let key: Response<TestBody> = withheld(
-            StatusCode::FORBIDDEN,
+            Uncredentialed::Sent(StatusCode::FORBIDDEN),
             Withholding::Never,
             "sec_1",
             None,
@@ -1931,12 +2342,52 @@ mod tests {
         );
     }
 
+    /// A request the gateway did not send (the address form) is a 403, and
+    /// the two answers that say what became of it say it was not sent.
+    #[tokio::test]
+    async fn a_request_that_was_not_sent_is_never_said_to_have_gone_out() {
+        use crate::connect::Withholding;
+        let never: Response<TestBody> = withheld(
+            Uncredentialed::NotSent,
+            Withholding::Never,
+            "sec_1",
+            None,
+            "api.internal.example",
+            "/",
+            Some("v1"),
+        );
+        assert_eq!(never.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            body_json(never).await["message"],
+            format!(
+                "A service for api.internal.example is in this agent session, but this vault is set to never give it to agents, so the call was not sent. Only your person can change that: {}/v/v1?service=sec_1",
+                dashboard_url()
+            )
+        );
+
+        let unreadable: Response<TestBody> = credential_unavailable(
+            Uncredentialed::NotSent,
+            "sec_1",
+            "api.internal.example",
+            "/",
+            Some("v1"),
+        );
+        assert_eq!(unreadable.status(), StatusCode::FORBIDDEN);
+        let json = body_json(unreadable).await;
+        let message = json["message"].as_str().unwrap();
+        assert!(
+            message.contains("so the request was not sent."),
+            "{message}"
+        );
+        assert!(!message.contains("without it"), "{message}");
+    }
+
     /// The unreadable key's own page, where its value is entered again:
     /// never the link that adds a service the session already has.
     #[tokio::test]
     async fn credential_unavailable_says_enter_it_again_and_links_the_service() {
         let resp: Response<TestBody> = credential_unavailable(
-            StatusCode::UNAUTHORIZED,
+            Uncredentialed::Sent(StatusCode::UNAUTHORIZED),
             "sec 1",
             "api.anthropic.com",
             "/v1/messages",
@@ -1952,6 +2403,10 @@ mod tests {
         );
         let message = json["message"].as_str().unwrap();
         assert!(message.contains("enter the key again"), "{message}");
+        assert!(
+            message.contains("so the request was sent without it."),
+            "{message}"
+        );
     }
 
     fn two_gmail_accounts() -> Vec<crate::connect::ServiceChoice> {
@@ -2024,6 +2479,139 @@ mod tests {
             "application/json"
         );
         assert_eq!(resp.headers().get("x-should-retry").unwrap(), "false");
+    }
+
+    /// A call that waited on its connection and ran out of time reads as a
+    /// request that expired, and brings the page its person answers on:
+    /// nothing of it is kept to answer later.
+    #[tokio::test]
+    async fn an_expired_wait_carries_the_page_to_bring_a_person_to() {
+        use http_body_util::BodyExt;
+        const PAGE: &str = "https://app.example.test/approve/ws_1/s_1";
+        let resp: Response<TestBody> =
+            approval_wait_expired("approval-123", PAGE, Held::OutsideARun);
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(resp.headers().get("x-should-retry").unwrap(), "false");
+        let bytes = match resp.into_body() {
+            Either::Left(full) => full.collect().await.expect("collect body").to_bytes(),
+            Either::Right(_) => panic!("expected full response"),
+        };
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON");
+        assert_eq!(body["error"], "manual_approval_denied");
+        assert_eq!(body["reason"], "expired");
+        assert_eq!(body["approval_id"], "approval-123");
+        assert_eq!(body["url"], PAGE);
+        let message = body["message"].as_str().expect("message");
+        // A client that shows only the message still shows the link whole.
+        assert!(message.ends_with(PAGE), "{message}");
+        for guidance in [
+            "It was not refused",
+            "OneCLI could not keep this call: it waited on its connection",
+            "Tell your person and give them this link",
+            "Run with `onecli exec -- <command>`, such a call does not wait",
+            "Do not send it again before your person knows",
+        ] {
+            assert!(message.contains(guidance), "{message}");
+        }
+    }
+
+    #[test]
+    fn why_a_call_waits_is_its_secret_then_its_agent_s_asking_then_its_run() {
+        // A secret read waits whatever its agent asked, in a run or not.
+        assert_eq!(Held::of(true, false, false), Held::SecretRead);
+        assert_eq!(Held::of(true, true, true), Held::SecretRead);
+        assert_eq!(Held::of(false, true, true), Held::Asked);
+        assert_eq!(Held::of(false, true, false), Held::Asked);
+        // A call of a run that did not stop at once: `onecli exec` is
+        // already there, so it is not what its agent is told to do.
+        assert_eq!(Held::of(false, false, true), Held::InARun);
+        assert_eq!(Held::of(false, false, false), Held::OutsideARun);
+    }
+
+    /// `onecli exec` is the way out of the wait only for a call it would
+    /// stop at once. The other calls that wait are told what is true of
+    /// them, and never to run with it.
+    #[tokio::test]
+    async fn an_expired_wait_promises_onecli_exec_only_where_it_would_stop_the_call() {
+        use http_body_util::BodyExt;
+        const PAGE: &str = "https://app.example.test/approve/ws_1/s_1";
+        for (held, says) in [
+            (Held::InARun, "OneCLI could not keep this call: it waited"),
+            (
+                Held::Asked,
+                "It was sent with `X-OneCLI-Keep: false`, so OneCLI did not keep it: it waited",
+            ),
+            (
+                Held::SecretRead,
+                "Only this one request can be approved, not its command, also under `onecli exec`.",
+            ),
+        ] {
+            let resp: Response<TestBody> = approval_wait_expired("approval-123", PAGE, held);
+            let bytes = match resp.into_body() {
+                Either::Left(full) => full.collect().await.expect("collect body").to_bytes(),
+                Either::Right(_) => panic!("expected full response"),
+            };
+            let body: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON");
+            assert_eq!(body["reason"], "expired", "{held:?}");
+            assert_eq!(body["url"], PAGE, "{held:?}");
+            let message = body["message"].as_str().expect("message");
+            assert!(message.contains(says), "{held:?}: {message}");
+            assert!(!message.contains("Run with"), "{held:?}: {message}");
+            for guidance in [
+                "It was not refused",
+                "Tell your person and give them this link",
+                "it waits up to 3 minutes for their answer again",
+                "Do not send it again before your person knows",
+            ] {
+                assert!(message.contains(guidance), "{held:?}: {message}");
+            }
+            assert!(message.ends_with(PAGE), "{held:?}: {message}");
+        }
+    }
+
+    /// A call that stopped for a person says what its agent does next, and
+    /// each of the three says something else: collect the answer, wait a
+    /// moment, or run the command again.
+    #[tokio::test]
+    async fn a_pending_call_says_what_its_agent_does_next() {
+        use http_body_util::BodyExt;
+        const PAGE: &str = "https://app.example.test/approve/ws_1/s_1";
+        let message = |waits: Waits| async move {
+            let resp: Response<TestBody> = approval_pending("approval-123", PAGE, 0, waits);
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            assert_eq!(resp.headers()[APPROVAL_ID_HEADER], "approval-123");
+            let bytes = match resp.into_body() {
+                Either::Left(full) => full.collect().await.expect("collect body").to_bytes(),
+                Either::Right(_) => panic!("expected full response"),
+            };
+            let body: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON");
+            assert_eq!(body["error"], ERROR_APPROVAL_PENDING);
+            assert_eq!(body["url"], PAGE);
+            body["message"].as_str().expect("message").to_string()
+        };
+
+        let kept = message(Waits::ForAPerson).await;
+        assert!(kept.contains("OneCLI kept the call and sends it itself"));
+        assert!(kept.ends_with(PAGE), "{kept}");
+
+        let sending = message(Waits::ToBeSent).await;
+        assert!(sending.contains("OneCLI is sending it now"), "{sending}");
+
+        // Not kept: nothing promises it will be sent, or an answer to wait
+        // for. The link still ends the message.
+        let command = message(Waits::ForItsCommand).await;
+        for guidance in [
+            "OneCLI could not keep this call",
+            "OneCLI will not send it for you",
+            "\"Approve the command\"",
+            "run the same command again",
+            "`onecli approvals wait approval-123` waits for their answer",
+        ] {
+            assert!(command.contains(guidance), "{command}");
+        }
+        assert!(!command.contains("sends it itself"), "{command}");
+        assert!(!command.contains("service's answer"), "{command}");
+        assert!(command.ends_with(PAGE), "{command}");
     }
 
     #[test]

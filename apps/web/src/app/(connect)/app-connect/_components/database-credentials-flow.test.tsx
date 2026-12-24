@@ -33,7 +33,6 @@ beforeEach(() => {
 });
 const setup = (connectionId?: string, orgId?: string, stalled = false) => {
   const onSuccess = vi.fn();
-  const onError = vi.fn();
   const client = new QueryClient();
   if (stalled)
     vi.spyOn(client, "invalidateQueries").mockImplementation(
@@ -74,7 +73,6 @@ const setup = (connectionId?: string, orgId?: string, stalled = false) => {
         vaultId="w"
         orgId={orgId}
         onSuccess={onSuccess}
-        onError={onError}
       />
     </QueryClientProvider>,
   );
@@ -90,7 +88,6 @@ const setup = (connectionId?: string, orgId?: string, stalled = false) => {
   });
   return {
     onSuccess,
-    onError,
     client,
     submit: () =>
       fireEvent.click(
@@ -123,7 +120,6 @@ describe("verified database credentials", () => {
             ]}
             vaultId={vaultId}
             onSuccess={vi.fn()}
-            onError={vi.fn()}
           />
         </QueryClientProvider>,
       );
@@ -156,7 +152,6 @@ describe("verified database credentials", () => {
           fields={postgres.connectionMethod.fields}
           vaultId="w"
           onSuccess={() => {}}
-          onError={() => {}}
         />
       </QueryClientProvider>,
     );
@@ -317,13 +312,12 @@ describe("verified database credentials", () => {
       // lib/api/connect-credentials.test.ts.
       if (failure === "failed")
         save.mockRejectedValue(new Error("Saving timed out. Try again."));
-      const { submit, onSuccess, onError } = setup();
+      const { submit, onSuccess } = setup();
       submit();
       await screen.findByRole("alert");
       expect(screen.getByLabelText(/Password/)).toHaveValue("secret");
       expect(test).not.toHaveBeenCalled();
       expect(onSuccess).not.toHaveBeenCalled();
-      expect(onError).not.toHaveBeenCalled();
       expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
     },
   );
@@ -410,7 +404,6 @@ describe("SSL-off message", () => {
           ]}
           vaultId="w"
           onSuccess={vi.fn()}
-          onError={vi.fn()}
         />
       </QueryClientProvider>,
     );

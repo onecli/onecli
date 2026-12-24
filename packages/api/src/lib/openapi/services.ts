@@ -22,6 +22,7 @@ import {
   setServicePlainHttp,
 } from "../../services/service-service";
 import { getServiceDetails } from "../../services/service-details-service";
+import { FORM_CONNECT_METHODS } from "../connection-display";
 import type { ServiceDetailsView } from "../../services/service-details-service";
 import {
   AUDIT_ACTIONS,
@@ -48,7 +49,10 @@ import {
   PERMISSION_LEVELS,
   TOOL_CLASSES,
 } from "../../services/permission-service";
-import type { ServicePermissions } from "../../services/permission-service";
+import type {
+  LevelCounts,
+  ServicePermissions,
+} from "../../services/permission-service";
 import { ServiceError } from "../../services/errors";
 import { RETENTION_DAYS } from "../../services/service-retention-service";
 import { flushGatewayCache } from "../gateway-invalidate";
@@ -76,12 +80,35 @@ const levelSchema = z.enum(PERMISSION_LEVELS).nullable().openapi({
     "allow: always allowed. ask: a person approves each call first. never, on a service: the service's credential is not given to the agent session's calls, and they are sent without it. never, on a tool: the tool is refused. A service at never with a tool above never: that tool works and every other call to the service is refused. null: not set. The gateway gives agent sessions nothing from the service until a level is set, and tells the agent permission_not_set.",
 });
 
+const levelCounts = {
+  allow: z.number().int().openapi({ description: "Tools always allowed." }),
+  ask: z.number().int().openapi({ description: "Tools that need approval." }),
+  never: z.number().int().openapi({ description: "Tools refused." }),
+};
+const levelCountsSchema = z
+  .object(levelCounts)
+  .openapi("PermissionLevelCounts", {
+    description:
+      "The app's tools that read, or those that write, counted by level. All zero for a key, which has no tools: its level is service.",
+  });
+
+const otherReadsWords =
+  "The level of a GET or HEAD request that is none of the app's tools. On a key it is the same as service. On an app that takes one level it is too, from its next save: permissions stored before can still hold two. null: not set.";
+const otherWritesWords =
+  "The level of any other request that is none of the app's tools: create, update, delete. On a key, and on an app that takes one level, as for otherReads. null: not set.";
+
 export const permissionSummarySchema = z
   .object({
     service: levelSchema,
-    allow: z.number().int().openapi({ description: "Tools always allowed." }),
-    ask: z.number().int().openapi({ description: "Tools that need approval." }),
-    never: z.number().int().openapi({ description: "Tools refused." }),
+    otherReads: levelSchema.openapi({ description: otherReadsWords }),
+    otherWrites: levelSchema.openapi({ description: otherWritesWords }),
+    exhaustive: z.boolean().openapi({
+      description:
+        "true: the app's tools are every request it can make (a database), so otherReads and otherWrites decide no request. false: a request outside the tools gets one of those two levels.",
+    }),
+    ...levelCounts,
+    read: levelCountsSchema,
+    write: levelCountsSchema,
   })
   .openapi("PermissionSummary");
 
@@ -168,6 +195,22 @@ export const serviceDetailsSchema = serviceSchema
       description:
         "Who added the key. null: an app, not known, or that person is no longer in the organization.",
     }),
+    keyId: z.string().nullable().openapi({
+      description:
+        "Which key an app holds, masked, for example AKIA...MPLE. Never the key. null: a key, or an app that records none.",
+    }),
+    keyAccount: z.string().nullable().openapi({
+      description:
+        "The provider account an app's key belongs to, for AWS the account id. null: a key, or an app that records none.",
+    }),
+    keyUser: z.string().nullable().openapi({
+      description:
+        "The provider user an app's key belongs to, for AWS the IAM user's name. null: a key, or an app that records none.",
+    }),
+    connectedWith: z.enum(FORM_CONNECT_METHODS).nullable().openapi({
+      description:
+        "The form an app was connected in: a pasted key (api_key) or account details (credentials_import). null: a key, an app that signed in, or one connected before this was recorded.",
+    }),
   })
   .openapi("ServiceDetails");
 
@@ -217,12 +260,41 @@ export const toolPermissionSchema = z
 
 export const permissionsSchema = z
   .object({
-    service: levelSchema,
+    service: levelSchema.openapi({
+      description:
+        "The service's own level. For an app whose otherReads and otherWrites differ, the stricter of the two.",
+    }),
+    otherReads: levelSchema.openapi({ description: otherReadsWords }),
+    otherWrites: levelSchema.openapi({ description: otherWritesWords }),
+    otherSplit: z.boolean().openapi({
+      description:
+        "Whether a save can set otherReads and otherWrites apart on this service. false: a key, an app with no tools, and an app where the method does not say what a request does (AWS, Salesforce, Vertex AI, a database).",
+    }),
     tools: z.array(toolPermissionSchema).openapi({
       description: "One row per tool of the app. Empty for a key.",
     }),
   })
   .openapi("ServicePermissions");
+
+const levelCountsToWire = ({ allow, ask, never }: LevelCounts) => ({
+  allow,
+  ask,
+  never,
+});
+
+/** A service's permission summary as the API sends it: the fields named one
+ *  by one, so nothing else on the view can reach an answer. */
+export const permissionSummaryToWire = (
+  summary: ServiceView["permissionSummary"],
+): z.infer<typeof permissionSummarySchema> => ({
+  service: summary.service,
+  otherReads: summary.otherReads,
+  otherWrites: summary.otherWrites,
+  exhaustive: summary.exhaustive,
+  ...levelCountsToWire(summary),
+  read: levelCountsToWire(summary.read),
+  write: levelCountsToWire(summary.write),
+});
 
 export const serviceToWire = (
   service: ServiceView,
@@ -234,12 +306,7 @@ export const serviceToWire = (
   app: service.app,
   hosts: service.hosts,
   state: service.state,
-  permissionSummary: {
-    service: service.permissionSummary.service,
-    allow: service.permissionSummary.allow,
-    ask: service.permissionSummary.ask,
-    never: service.permissionSummary.never,
-  },
+  permissionSummary: permissionSummaryToWire(service.permissionSummary),
   allowPlainHttp: service.allowPlainHttp,
   createdAt: service.createdAt.toISOString(),
   rotatedAt: service.rotatedAt.toISOString(),
@@ -265,12 +332,19 @@ const detailsToWire = (
   ...serviceToWire(service),
   sentAs: service.sentAs,
   addedBy: service.addedBy ? { name: service.addedBy.name } : null,
+  keyId: service.keyId,
+  keyAccount: service.keyAccount,
+  keyUser: service.keyUser,
+  connectedWith: service.connectedWith,
 });
 
-const permissionsToWire = (
+export const permissionsToWire = (
   permissions: ServicePermissions,
 ): z.infer<typeof permissionsSchema> => ({
   service: permissions.service,
+  otherReads: permissions.otherReads,
+  otherWrites: permissions.otherWrites,
+  otherSplit: permissions.otherSplit,
   tools: permissions.tools.map((t) => ({
     tool: t.tool,
     name: t.name,
@@ -515,7 +589,18 @@ export const updateServiceBodySchema = z
 
 export const putPermissionsBodySchema = z
   .object({
-    service: z.enum(PERMISSION_LEVELS).nullable(),
+    service: z.enum(PERMISSION_LEVELS).nullable().openapi({
+      description:
+        "The service's own level, and the level of every tool the body does not name. null with no tools clears the permissions.",
+    }),
+    otherReads: z.enum(PERMISSION_LEVELS).optional().openapi({
+      description:
+        "An app's level for a GET or HEAD request that is none of its tools. Left out: the same as service. 422 on a key, with service null, and when it differs from otherWrites on a service whose otherSplit is false.",
+    }),
+    otherWrites: z.enum(PERMISSION_LEVELS).optional().openapi({
+      description:
+        "An app's level for any other request that is none of its tools. Left out: the same as service. 422 as for otherReads.",
+    }),
     tools: z
       .array(
         z
@@ -527,6 +612,16 @@ export const putPermissionsBodySchema = z
   })
   .strict()
   .openapi("ServicePermissionsWrite");
+
+/** The levels of a permissions write, for its audit row. Levels and tool ids only. */
+export const permissionAuditLevels = (
+  body: z.infer<typeof putPermissionsBodySchema>,
+) => ({
+  service: body.service,
+  ...(body.otherReads === undefined ? {} : { otherReads: body.otherReads }),
+  ...(body.otherWrites === undefined ? {} : { otherWrites: body.otherWrites }),
+  tools: body.tools.map((t) => `${t.tool}:${t.level}`),
+});
 
 const serviceAnswer = (description: string) => ({
   description,
@@ -780,7 +875,7 @@ export const putPermissionsRoute = v2Route({
   authOptions: VAULT_AUTH,
   summary: "Set what agents may do with a service",
   description:
-    "Replaces the service's permissions on its vault: the service's own level, and a level for any tool that differs. service null with no tools clears them.",
+    "Replaces the service's permissions on its vault: the service's own level, a level for any tool that differs, and for an app the levels of a request that is none of its tools (otherReads, otherWrites). service null with no tools clears them.",
   request: {
     params: idParams("The service's id."),
     body: {
@@ -1015,8 +1110,7 @@ export const registerServiceRoutes = (app: OpenAPIHono<ApiEnv>) => {
         metadata: {
           serviceId: id,
           vaultId: p.vaultId,
-          service: body.service,
-          tools: body.tools.map((t) => `${t.tool}:${t.level}`),
+          ...permissionAuditLevels(body),
         },
       }),
     );

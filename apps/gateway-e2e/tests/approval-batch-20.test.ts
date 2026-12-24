@@ -5,12 +5,12 @@ import {
   pendingApprovals,
   waitForApproval,
 } from "../src/control.js";
-import { startHeldRequest } from "../src/proxy.js";
+import { keepRequest } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
 
 /**
  * A tagged batch of 20 updates, sent at once the way the agent instructions
- * now ask, is held as 20 approvals that all carry the same batch tag and
+ * now ask, is kept as 20 approvals that all carry the same batch tag and
  * each name their record, so one card can list (and sort, and label) all 20
  * and approve them in one click.
  *
@@ -57,30 +57,26 @@ const WORLD = {
 
 describe("a tagged batch of 20 (wire-level)", () => {
   scenario(
-    "20 parallel tagged updates are held together, each naming its record and change",
+    "20 parallel tagged updates wait together, each naming its record and change",
     async (cx) => {
       await cx.seed(WORLD);
       const gw = await cx.startGateway();
 
       // Sent in arrival order 20, 19, … 1: the card must not depend on it.
-      const held = await Promise.all(
+      const kept = await Promise.all(
         Array.from({ length: 20 }, (_, i) => 20 - i).map((n) =>
-          startHeldRequest(
-            gw.origin,
-            {
-              method: "PATCH",
-              url: `http://${HOST}/services/data/v59.0/sobjects/Contact/${ID(n)}`,
-              token: cx.ids.sessionToken,
-              headers: {
-                "content-type": "application/json",
-                "x-onecli-batch": "title-after",
-                "x-onecli-batch-label": "Set Title=After on 20 contacts",
-                "x-onecli-batch-total": "20",
-              },
-              body: JSON.stringify({ Title: "After" }),
+          keepRequest(gw.origin, {
+            method: "PATCH",
+            url: `http://${HOST}/services/data/v59.0/sobjects/Contact/${ID(n)}`,
+            token: cx.ids.sessionToken,
+            headers: {
+              "content-type": "application/json",
+              "x-onecli-batch": "title-after",
+              "x-onecli-batch-label": "Set Title=After on 20 contacts",
+              "x-onecli-batch-total": "20",
             },
-            300,
-          ),
+            body: JSON.stringify({ Title: "After" }),
+          }),
         ),
       );
       await waitForApproval(gw, cx.ids.apiKey);
@@ -119,7 +115,7 @@ describe("a tagged batch of 20 (wire-level)", () => {
       for (const a of pending) {
         await decideApproval(gw, cx.ids.apiKey, a.id, "deny");
       }
-      for (const h of held) expect((await h.response).status).toBe(403);
+      for (const h of kept) expect((await h.collect()).status).toBe(403);
     },
   );
 });

@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { gatewayHttpOrigin } from "../lib/public-origins";
-import { loadCaCertificate } from "../lib/gateway-ca";
+import { loadPublishedCa } from "../lib/gateway-ca";
 
 // Public discovery endpoint — no auth, mirroring the `/gateway/ca` sibling
 // below. It returns only the deployment's gateway proxy URL: a static,
@@ -22,9 +22,9 @@ export const gatewayCaRoutes = () => {
   const app = new Hono();
 
   app.get("/ca", (c) => {
-    const pem = loadCaCertificate();
+    const ca = loadPublishedCa();
 
-    if (!pem) {
+    if (!ca) {
       return c.json(
         {
           error:
@@ -34,7 +34,7 @@ export const gatewayCaRoutes = () => {
       );
     }
 
-    return c.body(pem, 200, {
+    return c.body(ca.pem, 200, {
       "content-type": "application/x-pem-file",
       "content-disposition": 'attachment; filename="onecli-gateway-ca.pem"',
     });

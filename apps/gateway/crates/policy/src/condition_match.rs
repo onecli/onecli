@@ -20,7 +20,7 @@ use futures_util::{Stream, StreamExt};
 use http_body_util::BodyDataStream;
 use tracing::warn;
 
-use crate::{PolicyAction, PolicyRule};
+use crate::PolicyRule;
 
 /// Default cap on the buffered body prefix. Sized above typical LLM request
 /// bodies (the traffic #985 pulled into this path peaks around 32 KB; agent
@@ -166,7 +166,7 @@ pub fn matches(rule: &PolicyRule, body: ConditionBody<'_>) -> bool {
     // matches; a permissive rule refuses to grant on unseen bytes. Callers
     // that thread conditions through throwaway rules (`pseudo_rule`,
     // `variant_rule`) must set `action` to the REAL rule's polarity.
-    let restrictive = !matches!(rule.action, PolicyAction::Allow);
+    let restrictive = rule.restricts();
 
     conditions
         .iter()
@@ -200,11 +200,15 @@ fn contains_value(bytes: &[u8], value_lower: &str) -> bool {
     haystack.contains(value_lower)
 }
 
-pub async fn prepare_body(
-    body: hyper::body::Incoming,
+pub async fn prepare_body<B>(
+    body: B,
     method: &str,
     url: &str,
-) -> anyhow::Result<(BufferedBody, reqwest::Body)> {
+) -> anyhow::Result<(BufferedBody, reqwest::Body)>
+where
+    B: hyper::body::Body<Data = hyper::body::Bytes> + Send + 'static,
+    B::Error: std::fmt::Display + Send + Sync + 'static,
+{
     let stream = Box::pin(BodyDataStream::new(body));
     let limit = condition_body_buffer_limit();
     let (buffered, observed_len, reassembled) = buffer_prefix(stream, limit).await?;

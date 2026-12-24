@@ -2,6 +2,7 @@ import { z } from "@hono/zod-openapi";
 import { VAULT_COLORS } from "../vault-colors";
 import type { OpenAPIHono } from "@hono/zod-openapi";
 import type { ApiEnv } from "../../types";
+import { mcpEndpointUrl } from "../../mcp/addresses";
 import {
   assertVaultAccess,
   createVault,
@@ -68,6 +69,14 @@ export const vaultSchema = z
         "The vault's agent sessions that are not over (live or paused).",
     }),
     serviceCount: z.number().int(),
+    needsAttention: z.boolean().openapi({
+      description:
+        "true when one of the vault's apps must be signed in to again: agent sessions cannot use that service until a person reconnects it.",
+    }),
+    needsAttentionSince: z.string().nullable().openapi({
+      description:
+        "ISO 8601. When the newest of those apps stopped accepting its sign-in. null while needsAttention is false.",
+    }),
     lastUsedAt: z.string().nullable().openapi({
       description:
         "ISO 8601. The newest use of any service in the vault that is not deleted. null: never used.",
@@ -88,6 +97,10 @@ export const vaultSchema = z
     createdByYou: z.boolean().openapi({
       description: "Whether you made this vault. false for an identity.",
     }),
+    mcpUrl: z.string().openapi({
+      description:
+        "The vault's own MCP address. A chat app that connects to it is approved for this vault and no other.",
+    }),
   })
   .openapi("Vault");
 
@@ -102,12 +115,15 @@ const toWire = (
   color: vault.color,
   sessionCount: vault.sessionCount,
   serviceCount: vault.serviceCount,
+  needsAttention: vault.needsAttention,
+  needsAttentionSince: vault.needsAttentionSince?.toISOString() ?? null,
   lastUsedAt: vault.lastUsedAt?.toISOString() ?? null,
   createdAt: vault.createdAt.toISOString(),
   members: vault.members,
   memberCount: vault.memberCount,
   canManage: managed.has(vault.id),
   createdByYou: vault.createdByYou,
+  mcpUrl: mcpEndpointUrl(vault.id),
 });
 
 /**

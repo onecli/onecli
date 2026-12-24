@@ -62,6 +62,8 @@ export const awsPermissions: AppPermissionDefinition = {
   // request outside the tools gets the service's own level, which starts
   // at Always allow (see `unlisted`).
   unlisted: "block",
+  // The Query API runs any Action, deletes included, as a GET.
+  getCanWrite: { hosts: ["*.amazonaws.com", "*.api.aws"] },
   groups: [
     {
       category: "read",

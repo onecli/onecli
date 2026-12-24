@@ -49,6 +49,7 @@ interface Row {
   latencyMs: number;
   result: string | null;
   approval: string | null;
+  answeredBy: { person: string | null; left: boolean } | null;
   serviceIds: string[];
 }
 interface Page {
@@ -89,7 +90,7 @@ const log = (
   injectionCount: 1,
   decision,
   serviceIds: [`${P}service-${n}`],
-  // Never answered: a rule's name and who approved live here.
+  // Never answered as written: a rule's name and a user id live here.
   extraData: { matched_rule_name: PLANTED, approved_by: PLANTED },
   createdAt: new Date(Date.UTC(2026, 0, 1, 0, n)),
 });
@@ -268,6 +269,7 @@ describe.skipIf(!PROOF_URL)("GET /v2/activity (real PostgreSQL)", () => {
       result: "rate_limited",
       // Not held for a person, so no answer of one.
       approval: null,
+      answeredBy: null,
       serviceIds: [`${P}service-7`],
       // No such service exists, so it has no name: left out.
       services: [],
@@ -451,6 +453,10 @@ describe.skipIf(!PROOF_URL)("GET /v2/activity (real PostgreSQL)", () => {
         // A word that is a property of every object is not a word of the table.
         held(35, { decision: "constructor" }),
         held(36, { decision: "approval_denied", approval_reason: "toString" }),
+        // The agent cancelled it, replaced it, or closed its connection.
+        held(37, { decision: "approval_cancelled" }),
+        // Not held: its cancelled word is not read either.
+        held(38, { decision: "approval_cancelled" }, "allowed"),
       ],
     });
     const rows = (await page(`?vault=${V1}`)).data;
@@ -459,12 +465,15 @@ describe.skipIf(!PROOF_URL)("GET /v2/activity (real PostgreSQL)", () => {
       expect({ n, found: row !== undefined }).toEqual({ n, found: true });
       return row?.approval;
     };
-    expect([20, 21, 22].map(approvalOf)).toEqual([
+    expect([20, 21, 22, 37].map(approvalOf)).toEqual([
       "approved",
       "denied",
       "expired",
+      "cancelled",
     ]);
-    for (const n of [23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36])
+    for (const n of [
+      23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 38,
+    ])
       expect({ n, approval: approvalOf(n) }).toEqual({ n, approval: null });
     // The rows of the suite, with no decision in their extra data.
     for (const n of [1, 2, 4, 7])
@@ -475,13 +484,17 @@ describe.skipIf(!PROOF_URL)("GET /v2/activity (real PostgreSQL)", () => {
     // What it is filed under does not change: every held row, however it
     // ended, is still a held row.
     expect(await ids(`?vault=${V1}&result=approval`)).toEqual(
-      [36, 35, 32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20].map(L),
+      [37, 36, 35, 32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20].map(L),
     );
-    expect(await ids(`?vault=${V1}&result=allowed`)).toEqual([L(33), L(1)]);
+    expect(await ids(`?vault=${V1}&result=allowed`)).toEqual([
+      L(38),
+      L(33),
+      L(1),
+    ]);
   });
 
-  it("a held request's answer never says who answered, which rule held it, or the approval's id", async () => {
-    const WHO = "who-answered-3b9c-do-not-leak@example.com";
+  it("a held request's answer never holds what the gateway wrote: the user id, the rule, the approval's id", async () => {
+    const WHO = "who-answered-3b9c-do-not-leak";
     const RULE = "rule-name-5d2a-do-not-leak";
     const RULE_ID = "rule-id-8e4f-do-not-leak";
     const APPROVAL = "approval-id-1c7b-do-not-leak";
@@ -492,6 +505,7 @@ describe.skipIf(!PROOF_URL)("GET /v2/activity (real PostgreSQL)", () => {
           { decision: "approval_denied", approval_reason: "denied" },
           { decision: "approval_denied", approval_reason: "timed out" },
           { decision: "approval_pending" },
+          { decision: "approval_cancelled" },
         ] satisfies Record<string, string>[]
       ).map((ended, i) => ({
         ...log(40 + i, V1, A1, "approval"),
@@ -519,18 +533,21 @@ describe.skipIf(!PROOF_URL)("GET /v2/activity (real PostgreSQL)", () => {
       "approval_denied",
       "approval_approved",
       "approval_pending",
+      "approval_cancelled",
     ])
       expect(text).not.toContain(key);
     const body = JSON.parse(text) as Page;
     expect(body.data.map((row) => [row.id, row.approval])).toEqual([
+      [L(44), "cancelled"],
       [L(43), null],
       [L(42), "expired"],
       [L(41), "denied"],
       [L(40), "approved"],
     ]);
-    // A row has the field and no other new one.
+    // These fields and no other.
     expect(Object.keys(body.data[0] ?? {}).sort()).toEqual(
       [
+        "answeredBy",
         "approval",
         "createdAt",
         "host",
@@ -548,6 +565,97 @@ describe.skipIf(!PROOF_URL)("GET /v2/activity (real PostgreSQL)", () => {
         "vaultId",
       ].sort(),
     );
+  });
+
+  it("names who approved or denied a held request, and says when they left", async () => {
+    await db.user.update({
+      where: { id: OWNER },
+      data: { name: "Dana Levi" },
+    });
+    const answered = (
+      n: number,
+      by: Json | undefined,
+      ended: Record<string, string> = { decision: "approval_approved" },
+      decision = "approval",
+    ) => ({
+      ...log(n, V1, A1, decision),
+      extraData: { ...ended, ...(by === undefined ? {} : { approved_by: by }) },
+    });
+    const denied = (approval_reason: string) => ({
+      decision: "approval_denied",
+      approval_reason,
+    });
+    await db.requestLog.createMany({
+      data: [
+        answered(50, OWNER),
+        answered(51, OWNER, denied("denied")),
+        // No name of their own: their email, as a session's starter has.
+        answered(52, MEMBER),
+        // A member of another organization only: never named here.
+        answered(53, OTHER),
+        // An account that is gone.
+        answered(54, `${P}deleted`),
+        // Not known who: an older gateway, or not a word.
+        answered(55, undefined),
+        answered(56, 7),
+        answered(57, ""),
+        // No person's answer ended these, whatever the row holds.
+        answered(58, OWNER, denied("timed out")),
+        answered(59, OWNER, denied("no_longer_allowed")),
+        answered(60, OWNER, { decision: "approval_cancelled" }),
+        answered(61, OWNER, { decision: "approval_pending" }),
+        answered(62, OWNER, { decision: "approval_approved" }, "allowed"),
+      ],
+    });
+    const read = async (user = OWNER) => {
+      const res = await get(`?vault=${V1}`, user);
+      expect(res.status).toBe(200);
+      const text = await res.text();
+      const { data } = JSON.parse(text) as Page;
+      return {
+        text,
+        by: (n: number) => {
+          const row = data.find(({ id }) => id === L(n));
+          expect({ n, found: row !== undefined }).toEqual({ n, found: true });
+          return row?.answeredBy;
+        },
+      };
+    };
+    const dana = { person: "Dana Levi", left: false };
+    const gone = { person: null, left: true };
+    // The same for a plain member of the vault as for an owner.
+    for (const reader of [OWNER, MEMBER]) {
+      const { text, by } = await read(reader);
+      expect([50, 51, 52, 53, 54].map(by)).toEqual([
+        dana,
+        dana,
+        { person: `${MEMBER}@example.com`, left: false },
+        gone,
+        gone,
+      ]);
+      for (const n of [55, 56, 57, 58, 59, 60, 61, 62])
+        expect({ n, by: by(n) }).toEqual({ n, by: null });
+      // A name only: no id, and no email of a person who has a name.
+      expect(text).not.toContain(`"${OWNER}"`);
+      expect(text).not.toContain(`${OWNER}@example.com`);
+      expect(text).not.toContain(OTHER + "@");
+      expect(text).not.toContain(`${P}deleted`);
+    }
+    // Suspended: named, and said to have left.
+    const membership = { organizationId: ORG, userId: MEMBER };
+    await db.organizationMember.updateMany({
+      where: membership,
+      data: { status: "suspended" },
+    });
+    expect((await read()).by(52)).toEqual({
+      person: `${MEMBER}@example.com`,
+      left: true,
+    });
+    // Removed: the organization has no tie to them, so they are not named.
+    await db.organizationMember.deleteMany({ where: membership });
+    const removed = await read();
+    expect(removed.by(52)).toEqual(gone);
+    expect(removed.text).not.toContain(`${MEMBER}@example.com`);
   });
 
   it("a caller pinned to one vault reads that vault's log only", async () => {

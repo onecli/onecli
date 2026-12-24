@@ -45,8 +45,12 @@ docker run -d --name gwe2e-db -p 5434:5432 \
   -e POSTGRES_USER=ci -e POSTGRES_PASSWORD=ci -e POSTGRES_DB=onecli \
   postgres:18-alpine -c max_connections=200
 
-# 2. Redis: the private project runs the Redis-backed stores.
-docker run -d --name gwe2e-redis -p 6379:6379 redis:7-alpine
+# 2. Redis: the private project runs the Redis-backed stores. The memory limit
+#    is what the gateway sizes its room for kept calls by (a third of it), and
+#    that room is counted for about an hour: with no limit named, a few runs
+#    within the hour fill it and kept calls start to wait on their connections.
+docker run -d --name gwe2e-redis -p 6379:6379 redis:7-alpine \
+  redis-server --maxmemory 16gb
 
 # 3. Create and migrate the template database the tests clone per test.
 docker exec gwe2e-db psql -U ci -d onecli -c 'CREATE DATABASE onecli_e2e_template'
@@ -72,20 +76,36 @@ denied), the Postgres scenes time out: their `psql` runs in a container and
 reaches the gateway on the host through Docker's bridge. Let that bridge in
 first: `sudo ufw allow in on docker0`.
 
-### Real approval expiration
+### The real approval times
 
-The normal approval suite covers explicit review decisions. To also exercise the
-shipped 180-second approval deadline and verify a subsequent request needs fresh
-approval, run the opt-in slow test with the same database/Redis environment:
+The normal run covers every decision a person or an agent makes. Two things
+only time brings are opt-in, because the gateway has no setting that shortens
+them: a kept call nobody answered in 15 minutes, and a call that cannot be
+kept running out on its connection after 180 seconds. Run them with the same environment:
 
 ```bash
 E2E_APPROVAL_EXPIRATION=1 pnpm --filter @onecli/gateway-e2e test:e2e:no-build tests/approval-expiration.test.ts
 ```
 
-This runs both Redis and in-memory approval stores, taking just over six minutes
-when run serially. Neither lane shortens the gateway timer. The HTTP client's
-deadline is longer than the approval deadline so the tests observe the gateway's
-expiration response rather than a client-side timeout.
+Together they take about twenty minutes. The HTTP client waits longer than the
+gateway does, so each scene reads the gateway's own answer rather than a
+client-side timeout.
+
+### Kept calls and held calls
+
+A call that needs a person's approval is **kept** when it can be: the gateway
+stores it, answers `403 approval_pending` at once, and sends it itself when a
+person approves. `tests/kept-calls.test.ts` pins that, and
+`private/kept-calls-shared.test.ts` pins it across two gateway instances on one
+Redis. A scene that only needs a card uses `keepRequest` (`src/proxy.ts`): it
+sends the call, and its `collect()` sends the same call again after the
+decision to read the outcome. The same call sent before a person answered is
+told `approval_pending` again at once, so no connection of a kept call waits.
+
+A call that cannot be kept (a body over 1 MiB, git, a model call, a read that
+returns a secret) is **held** on its connection as before. A scene about a
+waiting connection uses `startHeldRequest` with such a call, usually
+`UNKEEPABLE_BODY`.
 
 ## Isolation
 
@@ -152,8 +172,8 @@ Known gaps, all deliberate:
   own token URL, so `credential-refresh.test.ts` also completes a real re-mint against a
   local stub (exempted with `NO_PROXY`). The resolution outcomes (ambiguity, not-found) are
   covered elsewhere, since they answer before any socket opens.
-- **No approval timeout in the default run.** The opt-in expiration suite above
-  exercises the real 180-second deadline on both approval backends.
+- **No approval timeout in the default run.** The opt-in suite above waits out
+  the real 15 minutes of a kept call and the real 180 seconds of a connection.
 - **No live key-service decryption.** The hosted key service is deployment plumbing; its envelope format
   is unit-pinned cross-language (see above), and the live AWS round-trip is proven by cloud
   deploys, not this suite.

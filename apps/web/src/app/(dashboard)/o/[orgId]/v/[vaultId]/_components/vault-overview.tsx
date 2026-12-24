@@ -19,7 +19,7 @@ import { giveFocusBack } from "@/lib/focus-back";
 import { vaultsPath } from "@/lib/navigation";
 import { ActivityTable } from "@/lib/screens/activity/activity-table";
 import { WaitingBox } from "@/lib/screens/activity/waiting-box";
-import { requestIdOf } from "@/lib/screens/refusals";
+import { failedToShow, requestIdOf } from "@/lib/screens/refusals";
 import { ScreenError } from "@/lib/screens/screen-error";
 import { NewSessionDialog } from "@/lib/screens/sessions/new-session";
 import { DeleteVaultDialog } from "@/lib/screens/vaults/delete-vault-dialog";
@@ -29,6 +29,7 @@ import { useVaultImage } from "@/lib/screens/vaults/use-vault-image";
 import { VaultRowMenu } from "@/lib/screens/vaults/vault-row-menu";
 import { VaultShare } from "@private/vault-share";
 import { VaultTile } from "@/lib/screens/vaults/vault-tile";
+import { McpAddressCard } from "./mcp-address-card";
 import { useOverviewNewest } from "./overview-reads";
 import { OVERVIEW_ACTIVITY_ROWS, OVERVIEW_DAYS } from "./overview-requests";
 import { RequestsBox } from "./requests-box";
@@ -119,7 +120,8 @@ export const VaultOverview = ({
 
       {/* One column, 20px apart: starting a session leads while none is
           active, the numbers sum the vault up, then what needs the person,
-          the last 14 days of requests and the newest of them. */}
+          the last 14 days of requests and the newest of them. The address
+          for a chat app is last, so it pushes none of them down. */}
       <div className="flex min-w-0 flex-col gap-5">
         {sessions.value === 0 ? (
           <StartSessionCard
@@ -153,7 +155,7 @@ export const VaultOverview = ({
               All activity
             </Link>
           </div>
-          {newest.isError ? (
+          {failedToShow(newest) ? (
             <ScreenError
               title="Could not load the newest activity"
               requestId={requestIdOf(newest.error)}
@@ -169,10 +171,12 @@ export const VaultOverview = ({
             <ActivityTable
               orgId={orgId}
               rows={rows}
+              list={vaultId}
               loadingRows={OVERVIEW_ACTIVITY_ROWS}
             />
           )}
         </section>
+        <McpAddressCard mcpUrl={vault.mcpUrl} />
       </div>
 
       <NewSessionDialog

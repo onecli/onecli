@@ -74,6 +74,7 @@ const SCREEN_PAGES = [
   "settings/api-keys",
   "settings/apps",
   "settings/rules",
+  "settings/mcp",
   "settings/plan",
   "settings/members",
   "settings/groups",

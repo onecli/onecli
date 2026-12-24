@@ -6,7 +6,7 @@ import {
   waitForApproval,
 } from "../src/control.js";
 import type { GatewayHandle } from "../src/gateway.js";
-import { startHeldRequest, throughProxy } from "../src/proxy.js";
+import { keepRequest, throughProxy } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
 import { websocketAccept } from "../src/upstream.js";
 import { openWebSocket, websocketUpgrade } from "../src/websocket.js";
@@ -212,23 +212,19 @@ describe("websocket policy", () => {
       // approval" proves nothing if approvals are simply broken. Here the HTTP
       // request demonstrably queues one, and the WS upgrade demonstrably does
       // not.
-      const held = await startHeldRequest(
-        gw.origin,
-        {
-          method: "POST",
-          url: upstream.url("/v1/send"),
-          token: cx.ids.sessionToken,
-          body: "{}",
-        },
-        300,
-      );
+      const kept = await keepRequest(gw.origin, {
+        method: "POST",
+        url: upstream.url("/v1/send"),
+        token: cx.ids.sessionToken,
+        body: "{}",
+      });
 
       const pending = await waitForApproval(gw, cx.ids.apiKey);
       expect(pending.url).toContain("/v1/send");
       expect(await pendingApprovals(gw, cx.ids.apiKey)).toHaveLength(1);
 
       await decideApproval(gw, cx.ids.apiKey, pending.id, "deny");
-      await held.response;
+      await kept.collect();
     },
   );
 });

@@ -114,12 +114,74 @@ export interface SummaryWords {
 
 const OFF: SummaryWords = { tone: "off", text: "Never" };
 
+/** A row of the permissions editor for requests outside an app's tools. */
+export interface OtherRow {
+  /** The level of the draft the row shows and sets. */
+  level: "service" | "otherReads" | "otherWrites";
+  name: string;
+  description: string;
+}
+
+/**
+ * The rows for a request that is none of an app's tools: one for reads and
+ * one for writes where the app takes two levels, else one for both. An app
+ * that lists no tools has one row for every request.
+ */
+export const otherRowsOf = ({
+  split,
+  listsTools,
+}: {
+  split: boolean;
+  listsTools: boolean;
+}): OtherRow[] => {
+  if (!listsTools)
+    return [
+      {
+        level: "service",
+        name: "Every request",
+        description: "This app lists no tools: one level for every request.",
+      },
+    ];
+  return split
+    ? [
+        {
+          level: "otherReads",
+          name: "Other reads",
+          description: "A GET or HEAD request that is none of the tools above.",
+        },
+        {
+          level: "otherWrites",
+          name: "Other writes",
+          description:
+            "Any other request that is none of the tools above: create, update, delete.",
+        },
+      ]
+    : [
+        {
+          level: "service",
+          name: "Other requests",
+          description: "A request that is none of the tools above.",
+        },
+      ];
+};
+
+/**
+ * Whether every request outside the tools is refused, reads and writes
+ * alike. `service` alone is the stricter of the two, so it reads Never when
+ * only one of them is.
+ */
+export const otherAllNever = ({
+  otherReads,
+  otherWrites,
+}: Service["permissionSummary"]): boolean =>
+  otherReads === "never" && otherWrites === "never";
+
 /** Under "Agent sessions that list it", when listing the service gives a
  *  session nothing: the level is Never, or nobody set one. Else null. */
 export const listedButNotGiven = (
   summary: Service["permissionSummary"],
 ): string | null =>
-  summary.service === "never"
+  otherAllNever(summary)
     ? "This service is set to Never, so these sessions do not get its credential."
     : summary.service === null
       ? "Nobody set what agents may do with it yet, so these sessions do not get its credential."
@@ -134,6 +196,24 @@ export const listedButNotGiven = (
 export const SERVICE_NEVER_NOTE =
   "Never: no agent session gets this service's credential. A call to its host goes out without it.";
 
+/** How many tools are at each level. */
+export type LevelCounts = Pick<Service["permissionSummary"], PermissionLevel>;
+
+/** How many tools those are: the ones with a level. */
+export const toolsSet = ({ allow, ask, never }: LevelCounts): number =>
+  allow + ask + never;
+
+/** Tools by level, for those not all at one: "3 allowed, 4 need approval,
+ *  2 blocked". A level no tool is at is left out. */
+export const countsWords = ({ allow, ask, never }: LevelCounts): string =>
+  [
+    allow > 0 ? `${allow} allowed` : null,
+    ask > 0 ? `${ask} ${ask === 1 ? "needs" : "need"} approval` : null,
+    never > 0 ? `${never} blocked` : null,
+  ]
+    .filter((part) => part !== null)
+    .join(", ");
+
 /**
  * What agents may do with a service, in one short line, from the counts the
  * list carries: the service's own level, and how many of its tools are at
@@ -143,18 +223,22 @@ export const summaryWords = (
   summary: Service["permissionSummary"],
 ): SummaryWords => {
   const { service, allow, ask, never } = summary;
-  const tools = allow + ask + never;
+  const tools = toolsSet(summary);
   if (tools === 0) {
     if (service === null) return { tone: "unset", text: "Not set" };
-    if (service === "never") return OFF;
+    if (otherAllNever(summary)) return OFF;
+    // Rows from before vaults can refuse reads or writes alone.
+    if (service === "never")
+      return { tone: "mixed", text: "Some requests refused" };
     return service === "allow"
       ? { tone: "allow", text: "Always allowed" }
       : { tone: "ask", text: "Needs approval" };
   }
-  // Every tool refused. With the service's own level refused too, that is
-  // the switch off. Otherwise other requests still get through.
+  // Every tool refused. With every other request refused too, reads and
+  // writes alike, that is the switch off. Otherwise other requests still
+  // get through.
   if (never === tools)
-    return service === "never"
+    return otherAllNever(summary)
       ? OFF
       : { tone: "never", text: "No tool allowed" };
   // The count is in the words, so no tooltip is needed to read it.
@@ -162,12 +246,7 @@ export const summaryWords = (
   const need = tools === 1 ? "needs" : "need";
   if (allow === tools) return { tone: "allow", text: `${all} allowed` };
   if (ask === tools) return { tone: "ask", text: `${all} ${need} approval` };
-  const parts = [
-    allow > 0 ? `${allow} allowed` : null,
-    ask > 0 ? `${ask} need approval` : null,
-    never > 0 ? `${never} never` : null,
-  ].filter((part) => part !== null);
-  return { tone: "mixed", text: parts.join(", ") };
+  return { tone: "mixed", text: countsWords(summary) };
 };
 
 /**

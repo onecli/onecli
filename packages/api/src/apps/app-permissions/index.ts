@@ -91,6 +91,7 @@ import { dripifyPermissions } from "./dripify";
 import { webflowPermissions } from "./webflow";
 import { tavilyPermissions } from "./tavily";
 import { zendeskPermissions } from "./zendesk";
+import { contextDevPermissions } from "./context-dev";
 
 const permissionRegistry = new Map<string, AppPermissionDefinition>();
 
@@ -184,3 +185,4 @@ register(dripifyPermissions);
 register(webflowPermissions);
 register(tavilyPermissions);
 register(zendeskPermissions);
+register(contextDevPermissions);

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use approval::ApprovalStore;
+use ca::rotation::CaStore;
 use cache::flush::FlushSignal;
 use cache::CacheStore;
 use context::auth::{RoleCheck, SessionValidator};
@@ -58,6 +59,7 @@ pub trait SharedStores: Send + Sync {
 #[derive(Default)]
 pub struct Hooks {
     envelope: Option<EnvelopeBackend>,
+    ca_store: Option<CaStoreBackend>,
     shared_stores: Option<Box<dyn SharedStores>>,
     session_check: Option<Box<dyn SessionValidator>>,
     role_check: Option<Box<dyn RoleCheck>>,
@@ -74,6 +76,12 @@ pub struct Hooks {
     keeps_model_calls: bool,
     build_label: Option<&'static str>,
 }
+
+/// Builds the store `--rotate-ca` works on. `None` for a deployment that keeps
+/// its CA on the gateway's disk.
+pub(crate) type CaStoreBackend = Box<
+    dyn FnOnce() -> Pin<Box<dyn Future<Output = Result<Option<Box<dyn CaStore>>>> + Send>> + Send,
+>;
 
 /// A build's own check of the deployment, run once at startup. An error
 /// refuses to start.
@@ -107,6 +115,33 @@ impl Hooks {
             })
         }));
         self
+    }
+
+    /// Where the build keeps the gateway's CA, for `--rotate-ca`. `build` runs
+    /// only in that mode, and answers `None` for a deployment that keeps it
+    /// in the gateway's data dir, which is where every other build does.
+    #[must_use]
+    pub fn with_ca_store<F, Fut, S>(mut self, build: F) -> Self
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Option<S>>> + Send + 'static,
+        S: CaStore + 'static,
+    {
+        self.ca_store = Some(Box::new(move || {
+            Box::pin(async move {
+                Ok(build()
+                    .await?
+                    .map(|store| Box::new(store) as Box<dyn CaStore>))
+            })
+        }));
+        self
+    }
+
+    pub(crate) async fn ca_store(&mut self) -> Result<Option<Box<dyn CaStore>>> {
+        match self.ca_store.take() {
+            Some(build) => build().await,
+            None => Ok(None),
+        }
     }
 
     /// Stores to use when a shared store is configured. Without them such a
