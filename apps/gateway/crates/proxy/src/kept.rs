@@ -1311,6 +1311,24 @@ pub async fn settle(
     record(store, claimed, &settled, sealed_answer).await
 }
 
+/// Settle `claimed` in `store` and emit `approval.resolved` once when written.
+async fn settle_in_store(
+    store: &dyn ApprovalStore,
+    claimed: &Claimed,
+    settled: &Settled,
+    sealed_answer: Option<&str>,
+) -> anyhow::Result<bool> {
+    let wrote = store.settle(claimed, settled, sealed_answer).await?;
+    if wrote {
+        approval::webhook::notify_resolved(
+            &claimed.card.id,
+            &claimed.card.workspace_id,
+            approval::webhook::ResolvedOutcome::from_kept_outcome(settled.outcome),
+        );
+    }
+    Ok(wrote)
+}
+
 /// Write `settled` as how the call in this caller's hands ended. `false`:
 /// nothing was written.
 async fn record(
@@ -1319,16 +1337,8 @@ async fn record(
     settled: &Settled,
     sealed_answer: Option<&str>,
 ) -> bool {
-    match store.settle(claimed, settled, sealed_answer).await {
-        Ok(true) => {
-            approval::webhook::notify_resolved(
-                &claimed.card.id,
-                &claimed.card.workspace_id,
-                approval::webhook::ResolvedOutcome::from_kept_outcome(settled.outcome),
-            );
-            true
-        }
-        Ok(false) => false,
+    match settle_in_store(store, claimed, settled, sealed_answer).await {
+        Ok(wrote) => wrote,
         Err(error) => {
             warn!(approval_id = %claimed.card.id, error = ?error, "a kept call's outcome could not be recorded");
             false
@@ -1615,10 +1625,13 @@ pub async fn wait_again(store: &dyn ApprovalStore, claimed: &Claimed) {
         kept.state = KeptState::Waiting;
         kept.unreachable = true;
     }
-    if let Err(error) = store.release(&waiting).await {
+    match store.release(&waiting).await {
+        Ok(()) => approval::webhook::notify_pending(&waiting.card),
         // It stays claimed and marked as sending. Whoever finds it when the
         // claim runs out reads it as sent, which errs on the safe side.
-        warn!(approval_id = %claimed.card.id, error = ?error, "a kept call could not be given back to wait");
+        Err(error) => {
+            warn!(approval_id = %claimed.card.id, error = ?error, "a kept call could not be given back to wait");
+        }
     }
 }
 
@@ -1844,14 +1857,8 @@ pub async fn cancel(
             let Some(cancelled) = Settled::of(&claimed.card, Outcome::Cancelled, unix_now()) else {
                 return Cancel::Conflict;
             };
-            match store.settle(&claimed, &cancelled, None).await {
-                Ok(true) => {
-                    approval::webhook::notify_resolved(
-                        &claimed.card.id,
-                        &claimed.card.workspace_id,
-                        approval::webhook::ResolvedOutcome::from_kept_outcome(cancelled.outcome),
-                    );
-                }
+            match settle_in_store(store, &claimed, &cancelled, None).await {
+                Ok(true) => {}
                 // Only as the call's holder still: a cancel held up past
                 // its claim ends nothing, whatever became of the call
                 // meanwhile.
@@ -3629,6 +3636,46 @@ mod tests {
 
         let store = approval::in_memory();
         let crypto = crypto();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, serde_json::Value)>(8);
+        let app = axum::Router::new().route(
+            "/hook",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                    let tx = tx.clone();
+                    async move {
+                        let event = headers
+                            .get("x-onecli-event")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_string();
+                        let json: serde_json::Value =
+                            serde_json::from_slice(&body).expect("json body");
+                        let _ = tx.send((event, json)).await;
+                        axum::http::StatusCode::NO_CONTENT
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let webhook_server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let cfg = approval::webhook::WebhookConfig::from_env_values(
+            Some(&format!("http://{addr}/hook")),
+            None,
+            Some("5"),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let _registered = approval::webhook::ScopedTestWebhook::register(
+            &vault,
+            approval::webhook::ApprovalWebhook::build(cfg)
+                .await
+                .unwrap(),
+        );
+
         let stored = call(&[("authorization", "Bearer never-recorded")], b"{}");
         let mut waiting = card("a1", &stored);
         waiting.organization_id.clone_from(&org_id);
@@ -3638,6 +3685,12 @@ mod tests {
             kept.fingerprint = stored.fingerprint(&session);
         }
         let _: Option<Response<TestBody>> = keep(&*store, &crypto, &waiting, &stored, || {}).await;
+        let (ev, body) = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            .await
+            .expect("pending webhook")
+            .expect("channel open");
+        assert_eq!(ev, "approval.pending");
+        assert_eq!(body["id"], "a1");
 
         // A session the vault does not have records nothing and cancels
         // nothing, even when the store would let it.
@@ -3658,6 +3711,21 @@ mod tests {
                 expected
             );
         }
+        let (ev, body) = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            .await
+            .expect("cancelled webhook")
+            .expect("channel open");
+        assert_eq!(ev, "approval.resolved");
+        assert_eq!(body["id"], "a1");
+        assert_eq!(body["vaultId"], vault);
+        assert_eq!(body["outcome"], "cancelled");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(80), rx.recv())
+                .await
+                .is_err(),
+            "idempotent second cancel must not emit another approval.resolved"
+        );
+        webhook_server.abort();
         // Its agent knows it cancelled: the same call sent again is new.
         assert!(store
             .same_call(&org_id, &vault, &session, &stored.fingerprint(&session))
@@ -3786,11 +3854,16 @@ mod tests {
             .await
             .unwrap();
         wait_again(&*store, &claimed).await;
+        let (ev, body) = recv(&mut rx).await;
+        assert_eq!(ev, "approval.pending");
+        assert_eq!(body["id"], "kept-deny");
+        assert_eq!(body["state"], "waiting");
+        assert_eq!(body["sendFailure"], "unreachable");
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(80), rx.recv())
                 .await
                 .is_err(),
-            "wait_again keeps the approval pending and must not emit approval.resolved"
+            "wait_again must only re-emit approval.pending, never approval.resolved"
         );
 
         let claimed = claim_waiting(&*store, "org", workspace_id, "kept-deny")

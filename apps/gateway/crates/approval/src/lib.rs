@@ -795,6 +795,7 @@ pub fn pending_approval_row(a: &PendingApproval) -> serde_json::Value {
         "headers": a.headers,
         "bodyPreview": a.body_preview,
         "summary": a.summary,
+        "displayDetails": a.summary.as_ref().map(summary::ApprovalSummary::display_details),
         "rawBody": a.raw_body,
         "app": a.app,
         "batch": a.batch,
@@ -1008,6 +1009,20 @@ mod tests {
 
         a.command = Some(command(false));
         assert_eq!(pending_approval_row(&a)["commandReadsOnly"], false);
+    }
+
+    #[test]
+    fn a_row_includes_canonical_display_details_when_summarized() {
+        let mut a = make_approval("ap-display", "ws-1");
+        assert!(pending_approval_row(&a)["displayDetails"].is_null());
+
+        let mut s = summary::ApprovalSummary::new("Create issue");
+        s.push("Title", "Fix bug");
+        a.summary = Some(s);
+        assert_eq!(
+            pending_approval_row(&a)["displayDetails"],
+            serde_json::json!([{ "label": "Title", "text": "Fix bug" }])
+        );
     }
 
     use super::*;

@@ -38,6 +38,7 @@ mod redact;
 mod bitbucket;
 pub mod bulk;
 mod change;
+mod display;
 mod generic;
 mod git;
 mod github;
@@ -60,6 +61,7 @@ mod zendesk;
 mod zoom;
 
 pub use change::ChangeHint;
+pub use display::DisplayDetail;
 pub use records::{ContextField, CurrentRecord, RecordResolver, Subject};
 use records::{Named, RecordRef, Target};
 pub use redact::{is_sensitive_key, is_url_credential, mask_secrets, mask_urls};

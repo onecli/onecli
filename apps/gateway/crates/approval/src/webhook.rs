@@ -42,10 +42,6 @@ pub const MAX_TIMEOUT_SECS: u64 = 30;
 pub const MIN_SECRET_LENGTH: usize = 32;
 
 const MAX_IN_FLIGHT: usize = 32;
-const DETAILS_MAX: usize = 50;
-const DETAIL_LABEL_MAX: usize = 120;
-const DETAIL_TEXT_MAX: usize = 3000;
-const RECORD_TEXT_MAX: usize = 50_000;
 
 /// How a pending approval ended, as reported in `approval.resolved`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,150 +436,6 @@ pub fn sign_payload(secret: &str, timestamp: u64, body: &[u8]) -> String {
     format!("sha256={}", hex::encode(tag.as_ref()))
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(max_chars).collect();
-    format!("{kept}… ({} more characters not shown)", count - max_chars)
-}
-
-fn bulk_field_text(
-    bulk: &summary::bulk::BulkChange,
-    row: &summary::bulk::BulkRow,
-    field_idx: usize,
-) -> Option<String> {
-    let old = if bulk.old_values_read {
-        row.old
-            .get(field_idx)
-            .and_then(|v| v.as_deref())
-            .filter(|s| !s.trim().is_empty())
-    } else {
-        None
-    };
-    if matches!(bulk.kind, summary::bulk::BulkKind::Delete) {
-        return old.map(str::to_string);
-    }
-    let next = row.new.get(field_idx).and_then(|v| v.as_deref())?;
-    if matches!(bulk.kind, summary::bulk::BulkKind::Create) {
-        return Some(if next.trim().is_empty() {
-            "(empty)".to_string()
-        } else {
-            next.to_string()
-        });
-    }
-    let after = if next.trim().is_empty() {
-        "(cleared)"
-    } else {
-        next
-    };
-    Some(match old {
-        None => after.to_string(),
-        Some(prev) if prev == next => format!("{next} (unchanged)"),
-        Some(prev) => format!("{prev} → {after}"),
-    })
-}
-
-fn bulk_record_pairs(
-    bulk: &summary::bulk::BulkChange,
-    row: &summary::bulk::BulkRow,
-) -> Vec<(String, String)> {
-    let mut pairs = Vec::new();
-    if !matches!(bulk.kind, summary::bulk::BulkKind::Create) && !row.id.is_empty() {
-        pairs.push(("Record ID".to_string(), row.id.clone()));
-    }
-    for (ctx_idx, column) in bulk.context.iter().enumerate() {
-        if let Some(value) = row
-            .context
-            .get(ctx_idx)
-            .and_then(|v| v.as_deref())
-            .filter(|s| !s.is_empty())
-        {
-            pairs.push((column.label.clone(), value.to_string()));
-        }
-    }
-    for (field_idx, field) in bulk.fields.iter().enumerate() {
-        if let Some(text) = bulk_field_text(bulk, row, field_idx) {
-            pairs.push((field.label.clone(), text));
-        }
-    }
-    pairs
-}
-
-fn bulk_record_rows(bulk: &summary::bulk::BulkChange) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    if let [only] = bulk.rows.as_slice() {
-        if !matches!(bulk.kind, summary::bulk::BulkKind::Create) {
-            if let Some(name) = only
-                .name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                out.push((bulk.object_label.clone(), name.to_string()));
-            }
-        }
-        out.extend(bulk_record_pairs(bulk, only));
-    } else {
-        let cap = summary::bulk::MAX_BULK_ROWS;
-        for (idx, row) in bulk.rows.iter().take(cap).enumerate() {
-            let label = row
-                .name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("{} {}", bulk.object_label, idx + 1));
-            let text = bulk_record_pairs(bulk, row)
-                .into_iter()
-                .map(|(k, v)| format!("{k}: {v}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            out.push((label, text));
-        }
-        if bulk.rows.len() > cap {
-            out.push((
-                "Not shown".to_string(),
-                format!("{} more records", bulk.rows.len() - cap),
-            ));
-        }
-    }
-    if !bulk.hidden_fields.is_empty() {
-        out.push(("Also sets".to_string(), bulk.hidden_fields.join(", ")));
-    }
-    out
-}
-
-fn summary_details(summary: Option<&summary::ApprovalSummary>) -> Vec<Value> {
-    let Some(summary) = summary else {
-        return Vec::new();
-    };
-    if let Some(bulk) = &summary.bulk {
-        return bulk_record_rows(bulk)
-            .into_iter()
-            .map(|(label, value)| {
-                json!({
-                    "label": truncate_chars(&label, DETAIL_LABEL_MAX),
-                    "text": truncate_chars(&value, RECORD_TEXT_MAX),
-                })
-            })
-            .collect();
-    }
-
-    summary
-        .details
-        .iter()
-        .take(DETAILS_MAX)
-        .map(|d| {
-            json!({
-                "label": truncate_chars(&d.label, DETAIL_LABEL_MAX),
-                "text": truncate_chars(&d.value, DETAIL_TEXT_MAX),
-            })
-        })
-        .collect()
-}
-
 /// Sanitized `approval.pending` webhook body, matching `GET /v2/approvals`.
 /// Never carries request headers, raw bodies, or credentials.
 #[must_use]
@@ -603,6 +455,11 @@ pub fn pending_payload(approval: &PendingApproval) -> Value {
     let command_only = approval.kept.as_ref().is_some_and(|k| k.command_only);
     let command_reads_only = approval.command.as_ref().is_some_and(|c| c.reads);
     let action = approval.summary.as_ref().map(|s| s.action.as_str());
+    let details = approval
+        .summary
+        .as_ref()
+        .map(summary::ApprovalSummary::display_details)
+        .unwrap_or_default();
     let path = summary::mask_urls(&approval.path);
     let kept = approval.kept.is_some();
     let state = approval
@@ -632,7 +489,7 @@ pub fn pending_payload(approval: &PendingApproval) -> Value {
             "host": approval.host,
             "path": path,
             "action": action,
-            "details": summary_details(approval.summary.as_ref()),
+            "details": details,
         },
         "createdAt": format_unix_ts(approval.created_at),
         "expiresAt": format_unix_ts(approval.expires_at),
@@ -993,199 +850,6 @@ mod tests {
         for leaked in ["super-secret", "sig-val", "ak-val"] {
             assert!(!path.contains(leaked), "{leaked} leaked in {path}");
         }
-    }
-
-    #[test]
-    fn bulk_summary_details_match_single_record_update_and_create() {
-        // Single-record update: object name, Record ID, context, fields, hidden_fields.
-        let mut update_summary = summary::ApprovalSummary::new("Update Opportunity Big deal");
-        update_summary.bulk = Some(summary::bulk::BulkChange {
-            kind: summary::bulk::BulkKind::Update,
-            object: "Opportunity".into(),
-            object_label: "Opportunity".into(),
-            fields: vec![
-                summary::bulk::BulkField {
-                    api: "Amount".into(),
-                    label: "Amount".into(),
-                },
-                summary::bulk::BulkField {
-                    api: "StageName".into(),
-                    label: "Stage".into(),
-                },
-            ],
-            rows: vec![summary::bulk::BulkRow {
-                id: "006A".into(),
-                name: Some("Big deal".into()),
-                url: None,
-                new: vec![Some("900".into()), Some("Closed".into())],
-                old: vec![Some("100".into()), Some("Closed".into())],
-                ops: Vec::new(),
-                op: None,
-                context: vec![Some("Acme".into())],
-            }],
-            old_values_read: true,
-            hidden_fields: vec!["Description".into(), "Owner".into()],
-            context: vec![summary::bulk::BulkField {
-                api: "Account".into(),
-                label: "Account".into(),
-            }],
-        });
-
-        assert_eq!(
-            summary_details(Some(&update_summary)),
-            vec![
-                json!({ "label": "Opportunity", "text": "Big deal" }),
-                json!({ "label": "Record ID", "text": "006A" }),
-                json!({ "label": "Account", "text": "Acme" }),
-                json!({ "label": "Amount", "text": "100 → 900" }),
-                json!({ "label": "Stage", "text": "Closed (unchanged)" }),
-                json!({ "label": "Also sets", "text": "Description, Owner" }),
-            ]
-        );
-
-        // Single-record create: omits object name and Record ID, shows (empty) for blank.
-        let mut create_summary = summary::ApprovalSummary::new("Create Contact");
-        create_summary.bulk = Some(summary::bulk::BulkChange {
-            kind: summary::bulk::BulkKind::Create,
-            object: "Contact".into(),
-            object_label: "Contact".into(),
-            fields: vec![
-                summary::bulk::BulkField {
-                    api: "LastName".into(),
-                    label: "Last name".into(),
-                },
-                summary::bulk::BulkField {
-                    api: "Title".into(),
-                    label: "Title".into(),
-                },
-            ],
-            rows: vec![summary::bulk::BulkRow {
-                id: "1".into(),
-                name: Some("Hopper".into()),
-                url: None,
-                new: vec![Some("Hopper".into()), Some("   ".into())],
-                old: Vec::new(),
-                ops: Vec::new(),
-                op: None,
-                context: Vec::new(),
-            }],
-            old_values_read: false,
-            hidden_fields: Vec::new(),
-            context: Vec::new(),
-        });
-
-        assert_eq!(
-            summary_details(Some(&create_summary)),
-            vec![
-                json!({ "label": "Last name", "text": "Hopper" }),
-                json!({ "label": "Title", "text": "(empty)" }),
-            ]
-        );
-    }
-
-    #[test]
-    fn bulk_summary_details_match_multi_record_context_cap_and_hidden_fields() {
-        let mut multi = summary::ApprovalSummary::new("Update 2 Contacts");
-        multi.bulk = Some(summary::bulk::BulkChange {
-            kind: summary::bulk::BulkKind::Update,
-            object: "Contact".into(),
-            object_label: "Contact".into(),
-            fields: vec![
-                summary::bulk::BulkField {
-                    api: "MailingCountry".into(),
-                    label: "Mailing country".into(),
-                },
-                summary::bulk::BulkField {
-                    api: "Phone".into(),
-                    label: "Phone".into(),
-                },
-            ],
-            rows: vec![
-                summary::bulk::BulkRow {
-                    id: "003A".into(),
-                    name: Some("Ada Lovelace".into()),
-                    url: None,
-                    new: vec![Some("Canada".into()), Some(String::new())],
-                    old: vec![Some("France".into()), Some("555".into())],
-                    ops: Vec::new(),
-                    op: None,
-                    context: vec![Some("Acme".into())],
-                },
-                summary::bulk::BulkRow {
-                    id: "003B".into(),
-                    name: None,
-                    url: None,
-                    new: vec![Some("Canada".into()), Some("556".into())],
-                    old: vec![Some("Canada".into()), None],
-                    ops: Vec::new(),
-                    op: None,
-                    context: Vec::new(),
-                },
-            ],
-            old_values_read: true,
-            hidden_fields: vec!["Fax".into(), "Department".into()],
-            context: vec![summary::bulk::BulkField {
-                api: "Account".into(),
-                label: "Account".into(),
-            }],
-        });
-
-        assert_eq!(
-            summary_details(Some(&multi)),
-            vec![
-                json!({
-                    "label": "Ada Lovelace",
-                    "text": "Record ID: 003A\nAccount: Acme\nMailing country: France → Canada\nPhone: 555 → (cleared)",
-                }),
-                json!({
-                    "label": "Contact 2",
-                    "text": "Record ID: 003B\nMailing country: Canada (unchanged)\nPhone: 556",
-                }),
-                json!({
-                    "label": "Also sets",
-                    "text": "Fax, Department",
-                }),
-            ]
-        );
-
-        // Over MAX_BULK_ROWS (200): caps at 200, appends Not shown, then Also sets.
-        let rows: Vec<_> = (1..=203)
-            .map(|i| summary::bulk::BulkRow {
-                id: i.to_string(),
-                name: None,
-                url: None,
-                new: vec![Some("x".into())],
-                old: Vec::new(),
-                ops: Vec::new(),
-                op: None,
-                context: Vec::new(),
-            })
-            .collect();
-        let mut capped = summary::ApprovalSummary::new("Create 203 Contacts");
-        capped.bulk = Some(summary::bulk::BulkChange {
-            kind: summary::bulk::BulkKind::Create,
-            object: "Contact".into(),
-            object_label: "Contact".into(),
-            fields: vec![summary::bulk::BulkField {
-                api: "Title".into(),
-                label: "Title".into(),
-            }],
-            rows,
-            old_values_read: false,
-            hidden_fields: vec!["Fax".into(), "Department".into()],
-            context: Vec::new(),
-        });
-
-        let details = summary_details(Some(&capped));
-        assert_eq!(details.len(), summary::bulk::MAX_BULK_ROWS + 2);
-        assert_eq!(
-            details[details.len() - 2],
-            json!({ "label": "Not shown", "text": "3 more records" })
-        );
-        assert_eq!(
-            details[details.len() - 1],
-            json!({ "label": "Also sets", "text": "Fax, Department" })
-        );
     }
 
     #[test]
