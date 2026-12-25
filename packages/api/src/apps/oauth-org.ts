@@ -35,6 +35,7 @@ import {
   oauthStateCookieOptions,
 } from "../lib/oauth-state";
 import { logger } from "../lib/logger";
+import { safeFetch } from "../lib/safe-fetch";
 import { db } from "@onecli/db";
 import { roleAtLeast, roleOf } from "../providers/access-check";
 import type { AuthContext } from "../providers";
@@ -274,6 +275,7 @@ export const tryHandleOrgCallback = async (
       stateCookie: parseCookies(cookieHeader, OAUTH_STATE_COOKIE)[
         OAUTH_STATE_COOKIE
       ],
+      safeFetch,
     };
 
     // One more provider round trip before anything is stored: the next leg

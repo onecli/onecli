@@ -127,6 +127,9 @@ const orgAppFieldSchema = z
       description:
         "The id of the choice to start from, for a field with options.",
     }),
+    isOptional: z.boolean().openapi({
+      description: "Whether a save may leave this field empty.",
+    }),
   })
   .openapi("OrgAppField");
 
@@ -201,6 +204,7 @@ const toOrgAppSummary = (
           warning: option.warning ?? null,
         })) ?? null,
       defaultValue: field.defaultValue ?? null,
+      isOptional: field.optional === true,
     })),
     configured: state !== undefined,
     enabled: state?.enabled ?? false,

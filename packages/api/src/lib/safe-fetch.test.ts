@@ -40,6 +40,18 @@ describe("safeFetch", () => {
     });
   });
 
+  it("refuses a POST to a host that resolves to a private address", async () => {
+    const res = await safeFetch(
+      "https://token.example.com/oauth2/token",
+      resolvesTo("169.254.169.254"),
+      { method: "POST", body: new URLSearchParams({ code: "c" }) },
+    );
+    expect(res).toEqual({
+      ok: false,
+      reason: "URL resolves to a private address",
+    });
+  });
+
   it("refuses plain http before any lookup", async () => {
     const lookup: AddressLookup = async () => {
       throw new Error("must not resolve");

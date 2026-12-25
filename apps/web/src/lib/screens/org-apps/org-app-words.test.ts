@@ -40,6 +40,7 @@ const field = (name: string, over: Partial<OrgAppField> = {}): OrgAppField => ({
   isSecret: false,
   options: null,
   defaultValue: null,
+  isOptional: false,
   ...over,
 });
 
@@ -205,6 +206,13 @@ describe("what is still to fill", () => {
         (each) => each.name,
       ),
     ).toEqual(["clientId", "clientSecret"]);
+  });
+
+  it("an optional field may stay empty", () => {
+    const scopes = field("scopes", { isOptional: true });
+    expect(
+      missingFields([CLIENT_ID, scopes], { clientId: "id", scopes: "" }, false),
+    ).toEqual([]);
   });
 
   it("blanks do not fill a field", () => {

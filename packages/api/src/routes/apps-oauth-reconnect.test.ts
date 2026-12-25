@@ -47,6 +47,8 @@ vi.mock("@onecli/db", async () => {
       organizationMember: {
         findFirst: async () => ({ userId: "user-1" }),
       },
+      // No access profile holds this vault: no app default to write.
+      accessProfileVault: { findUnique: async () => null },
       workspace: {
         findUnique: async () => ({ id: "ws-1", organizationId: "org-1" }),
         findFirst: async () => ({ id: "ws-1", organizationId: "org-1" }),
@@ -124,6 +126,17 @@ vi.mock("../services/connection-service", () => ({
   },
   linkConnectionToAppConfig: async () => undefined,
   findInstallationConnection: async () => null,
+}));
+
+vi.mock("../services/app-config-service", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../services/app-config-service")>()),
+  // The settings-changed check reads the row under a lock: the pg proof.
+  withUnchangedAppConfig: async (
+    _id: string,
+    _values: unknown,
+    _fields: unknown,
+    write: () => Promise<unknown>,
+  ) => write(),
 }));
 
 vi.mock("../lib/gateway-invalidate", () => ({

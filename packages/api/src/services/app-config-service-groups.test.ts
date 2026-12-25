@@ -81,6 +81,11 @@ vi.mock("@onecli/db", () => {
       },
     },
   };
+  // A transaction is the same client here; its row locks need Postgres.
+  Object.assign(db, {
+    $transaction: async (work: (tx: typeof db) => unknown) => work(db),
+    $queryRaw: async () => [],
+  });
   return { Prisma: {}, db };
 });
 

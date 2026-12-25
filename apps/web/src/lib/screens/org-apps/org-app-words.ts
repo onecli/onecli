@@ -113,8 +113,8 @@ const typed = (field: OrgAppField, draft: OrgAppDraft): string => {
 };
 
 /**
- * The fields still to fill before a save: every setting that is not
- * secret, and the secret too unless one is stored already.
+ * The fields still to fill before a save: every required setting that is
+ * not secret, and the secret too unless one is stored already.
  */
 export const missingFields = (
   fields: readonly OrgAppField[],
@@ -123,7 +123,9 @@ export const missingFields = (
 ): OrgAppField[] =>
   fields.filter(
     (field) =>
-      typed(field, draft) === "" && !(field.isSecret && hasClientSecret),
+      !field.isOptional &&
+      typed(field, draft) === "" &&
+      !(field.isSecret && hasClientSecret),
   );
 
 /**

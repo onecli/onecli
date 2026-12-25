@@ -51,6 +51,7 @@ const field = (
   isSecret: false,
   options: null,
   defaultValue: null,
+  isOptional: false,
   ...over,
 });
 

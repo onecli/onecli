@@ -1,7 +1,7 @@
 import { Hono, type Context } from "hono";
 import { setCookie, getCookie, deleteCookie } from "hono/cookie";
 import { z } from "zod";
-import { db } from "@onecli/db";
+import { db, type Prisma } from "@onecli/db";
 import type { ApiEnv } from "../types";
 import { authMiddleware, requireWorkspaceId, auth } from "../middleware/auth";
 import { hasActiveMembership } from "../middleware/auth/resolve";
@@ -70,7 +70,9 @@ import {
   saveAppConfigWithoutDisconnect,
   toggleAppConfigEnabled,
   listConfiguredProviders,
+  withUnchangedAppConfig,
 } from "../services/app-config-service";
+import { appDefaultFor } from "../services/permission-service";
 import { parseConfigBody } from "../validations/app-config";
 import {
   withAudit,
@@ -86,6 +88,7 @@ import {
   removeBlocklistRule,
 } from "../services/app-blocklist-service";
 import { logger } from "../lib/logger";
+import { safeFetch } from "../lib/safe-fetch";
 import { setPartialGrantParams } from "../apps/missing-permissions";
 import { registerGitHubAppShareRoutes } from "./github-app-share";
 
@@ -651,6 +654,7 @@ export const appRoutes = () => {
         ...(accessLevel ? { accessLevel } : {}),
         state,
         stateCookie: getCookie(c, OAUTH_STATE_COOKIE),
+        safeFetch,
       };
 
       // One more provider round trip before anything is stored: the next leg
@@ -696,6 +700,23 @@ export const appRoutes = () => {
       // The actor: the callback is unauthenticated, so it comes from the
       // signed state.
       const actorId = typeof state.userId === "string" ? state.userId : null;
+      // The app config may have been saved, disabled or removed while the
+      // user was at the provider. Its new settings (another token URL, API
+      // hosts or client) must not end up beside a token minted with the old
+      // ones, so the write happens only while the row still holds the ones
+      // this sign-in used.
+      const fieldNames = appDef.configurable?.fields.map((f) => f.name) ?? [];
+      const storeMinted = <T>(
+        write: (tx?: Prisma.TransactionClient) => Promise<T>,
+      ): Promise<T> =>
+        resolved.appConfigId
+          ? withUnchangedAppConfig(
+              resolved.appConfigId,
+              resolved.values,
+              fieldNames,
+              write,
+            )
+          : write();
 
       if (provider === "github-app") {
         const result = await connectGitHubInstallation({
@@ -720,29 +741,39 @@ export const appRoutes = () => {
         connectionId = result.connection.id;
         if (result.status === "created") createdId = connectionId;
       } else if (reconnectId) {
-        const updated = await reconnectConnection(
-          { workspaceId: state.workspaceId },
-          reconnectId,
-          credentials,
-          {
-            scopes,
-            metadata,
-            appConfigId: resolved.appConfigId,
-          },
+        const target = reconnectId;
+        const updated = await storeMinted((tx) =>
+          reconnectConnection(
+            { workspaceId: state.workspaceId },
+            target,
+            credentials,
+            {
+              scopes,
+              metadata,
+              appConfigId: resolved.appConfigId,
+            },
+            tx,
+          ),
         );
         connectionId = updated.id;
       } else {
         await getConnectionHooks().beforeCreate(stateOrgId);
-        const fresh = await createConnection(
-          { workspaceId: state.workspaceId },
-          provider,
-          credentials,
-          {
-            scopes,
-            metadata,
-            appConfigId: resolved.appConfigId,
-            userId: actorId,
-          },
+        // Settled before the transaction, which it does not read through.
+        const appDefault = await appDefaultFor(state.workspaceId, provider);
+        const fresh = await storeMinted((tx) =>
+          createConnection(
+            { workspaceId: state.workspaceId },
+            provider,
+            credentials,
+            {
+              scopes,
+              metadata,
+              appConfigId: resolved.appConfigId,
+              userId: actorId,
+              appDefault,
+            },
+            tx,
+          ),
         );
         createdId = fresh.id;
         // A new connection is in the vault, and in no agent session until a

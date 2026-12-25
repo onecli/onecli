@@ -32,13 +32,16 @@ export const resolveScopedAppConfig = async (
   app: AppDefinition,
 ): Promise<ResolvedAppCredentials | null> => {
   if (!app.configurable) return null;
-  const requiredFields = app.configurable.fields.map((f) => f.name);
+  const { fields } = app.configurable;
 
   for (const key of configKeysFor(app)) {
     const config = await getAppConfigCredentials(scope, key);
-    if (config && requiredFields.every((f) => !!config.fields[f])) {
+    if (config && fields.every((f) => f.optional || !!config.fields[f.name])) {
       const values: Record<string, string> = {};
-      for (const f of requiredFields) values[f] = config.fields[f]!;
+      for (const { name } of fields) {
+        const value = config.fields[name];
+        if (value) values[name] = value;
+      }
       return {
         values,
         source: "app_config",
@@ -51,8 +54,8 @@ export const resolveScopedAppConfig = async (
 };
 
 /**
- * The platform (env) tier: every required field from its `envDefaults`
- * variable, or null when any is unset. Shared by the workspace and org
+ * The platform (env) tier: every field from its `envDefaults` variable, or
+ * null when a required one is unset. Shared by the workspace and org
  * resolvers.
  */
 export const resolveEnvAppCredentials = (
@@ -61,11 +64,11 @@ export const resolveEnvAppCredentials = (
   if (!app.configurable) return null;
   const envDefaults = app.configurable.envDefaults ?? {};
   const values: Record<string, string> = {};
-  for (const { name } of app.configurable.fields) {
+  for (const { name, optional } of app.configurable.fields) {
     const envVar = envDefaults[name];
     const value = envVar ? process.env[envVar] : undefined;
-    if (!value) return null;
-    values[name] = value;
+    if (value) values[name] = value;
+    else if (!optional) return null;
   }
   return { values, source: "env" };
 };

@@ -3,6 +3,9 @@ vi.hoisted(() => {
   process.env.OAUTH_STATE_SECRET = "custom-oauth-test-signing-key";
 });
 import { createHash } from "node:crypto";
+import type { safeFetch } from "../lib/safe-fetch";
+
+const network = vi.hoisted(() => ({ fetch: vi.fn<typeof safeFetch>() }));
 import { apiHosts, customOauth, endpointUrl } from "./custom-oauth";
 import { getApp } from "./registry";
 
@@ -41,10 +44,18 @@ const exchange = (
     appCredentials,
     callbackParams,
     redirectUri: REDIRECT,
+    safeFetch: network.fetch,
+  });
+
+const respond = (payload: unknown, status = 200) =>
+  network.fetch.mockResolvedValue({
+    ok: true,
+    status,
+    body: JSON.stringify(payload),
   });
 
 afterEach(() => {
-  vi.unstubAllGlobals();
+  network.fetch.mockReset();
   vi.useRealTimers();
 });
 
@@ -148,21 +159,21 @@ describe("custom OAuth authorization", () => {
 });
 
 describe("custom OAuth code exchange", () => {
-  it("exchanges the code with the PKCE verifier and stores the endpoint and hosts", async () => {
+  it("posts the code with the PKCE verifier through the guarded fetcher", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-21T00:00:00Z"));
-    const fetchMock = vi.fn<typeof fetch>(async () =>
-      Response.json({ ...grant, scope: "root_readwrite" }),
-    );
-    vi.stubGlobal("fetch", fetchMock);
+    respond({ ...grant, scope: "root_readwrite" });
     const url = await authUrl();
     const result = await exchange();
 
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [input, init] = fetchMock.mock.calls[0]!;
-    expect(String(input)).toBe(TOKEN_URL);
-    expect(init?.redirect).toBe("error");
-    const body = new URLSearchParams(String(init?.body));
+    expect(network.fetch).toHaveBeenCalledTimes(1);
+    const [input, resolve, request] = network.fetch.mock.calls[0]!;
+    expect(input).toBe(TOKEN_URL);
+    // The default resolver: every address is checked, the checked one is
+    // dialed, and a redirect is refused (see safe-fetch.test.ts).
+    expect(resolve).toBeUndefined();
+    expect(request?.method).toBe("POST");
+    const body = new URLSearchParams(request?.body);
     const verifier = body.get("code_verifier")!;
     expect(createHash("sha256").update(verifier).digest("base64url")).toBe(
       url.searchParams.get("code_challenge"),
@@ -191,28 +202,25 @@ describe("custom OAuth code exchange", () => {
   });
 
   it("accepts a token with no refresh token, expiry or type", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn<typeof fetch>(async () =>
-        Response.json({ access_token: "tok-1", expires_in: "7200" }),
-      ),
-    );
+    respond({ access_token: "tok-1", expires_in: "7200" });
     const before = Math.floor(Date.now() / 1000);
     const result = await exchange();
     expect(result.credentials.refresh_token).toBeUndefined();
     expect(result.credentials.expires_at).toBeGreaterThanOrEqual(before + 7200);
     expect(result.scopes).toEqual(["root_readwrite", "manage_webhook"]);
 
-    vi.stubGlobal(
-      "fetch",
-      vi.fn<typeof fetch>(async () => Response.json({ access_token: "tok-1" })),
-    );
+    respond({ access_token: "tok-1" });
     expect((await exchange()).credentials.expires_at).toBeUndefined();
   });
 
+  it("works with no scopes configured", async () => {
+    const noScopes = { ...config, scopes: "" };
+    expect((await authUrl(noScopes)).searchParams.has("scope")).toBe(false);
+    respond({ access_token: "tok-1" });
+    expect((await exchange(noScopes)).scopes).toEqual([]);
+  });
+
   it("rejects callback errors and missing codes without fetch", async () => {
-    const fetchMock = vi.fn<typeof fetch>();
-    vi.stubGlobal("fetch", fetchMock);
     await expect(
       exchange(config, { error: "access_denied", error_description: "x" }),
     ).rejects.toThrow("Authorization was denied or failed");
@@ -222,26 +230,28 @@ describe("custom OAuth code exchange", () => {
     await expect(
       exchange({ ...config, tokenUrl: "https://localhost/token" }),
     ).rejects.toThrow("Invalid token URL");
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(network.fetch).not.toHaveBeenCalled();
   });
 
-  it("reports only the status and the error code of a refused exchange", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn<typeof fetch>(async () =>
-        Response.json(
-          { error: "invalid_client", error_description: "sensitive" },
-          { status: 401 },
-        ),
-      ),
+  it("reports the fetcher's own reason when it refuses the token URL", async () => {
+    network.fetch.mockResolvedValue({
+      ok: false,
+      reason: "URL resolves to a private address",
+    });
+    await expect(exchange()).rejects.toThrow(
+      /^Token exchange failed: URL resolves to a private address$/,
     );
+  });
+
+  it("reports only the status and a standard error code of a refused exchange", async () => {
+    respond({ error: "invalid_client", error_description: "sensitive" }, 401);
     await expect(exchange()).rejects.toThrow(
       /^Token exchange failed: 401 invalid_client$/,
     );
-    vi.stubGlobal(
-      "fetch",
-      vi.fn<typeof fetch>(async () => new Response("<html>", { status: 500 })),
-    );
+    // A code RFC 6749 does not define is the provider's text.
+    respond({ error: "see_https://evil.example/phish" }, 400);
+    await expect(exchange()).rejects.toThrow(/^Token exchange failed: 400$/);
+    network.fetch.mockResolvedValue({ ok: true, status: 500, body: "<html>" });
     await expect(exchange()).rejects.toThrow(/^Token exchange failed: 500$/);
   });
 
@@ -258,10 +268,7 @@ describe("custom OAuth code exchange", () => {
     { ...grant, token_type: "mac" },
     { ...grant, scope: ["a"] },
   ])("rejects a malformed token response %j", async (payload) => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn<typeof fetch>(async () => Response.json(payload)),
-    );
+    respond(payload);
     await expect(exchange()).rejects.toThrow(/Invalid token response/);
   });
 });

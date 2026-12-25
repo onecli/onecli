@@ -7,7 +7,8 @@ import { ONECLI_USER_AGENT } from "./user-agent";
 
 /**
  * Outbound fetcher for an address somebody else chose: a document an admin
- * named, or the identity document of a chat app that connects over MCP.
+ * named, the identity document of a chat app that connects over MCP, or the
+ * token endpoint of a custom OAuth app.
  * Guards: https-only, and a host is refused when any address it resolves to
  * is private, loopback, link-local, ULA, benchmark, multicast or broadcast.
  * Redirects are not followed and the response is capped at 1 MB. Callers
@@ -28,6 +29,13 @@ export type SafeFetcher = (rawUrl: string) => Promise<SafeFetchResult>;
 export type AddressLookup = (
   host: string,
 ) => Promise<ReadonlyArray<{ address: string; family: number }>>;
+
+/** What to send instead of a bare GET, e.g. a token request's form POST. */
+export type SafeRequest = {
+  method?: "GET" | "POST";
+  headers?: Record<string, string>;
+  body?: URLSearchParams;
+};
 
 const resolveAll: AddressLookup = (host) => lookup(host, { all: true });
 
@@ -85,6 +93,7 @@ const isPrivateAddress = (ip: string): boolean => {
 export const safeFetch = async (
   rawUrl: string,
   resolve: AddressLookup = resolveAll,
+  request: SafeRequest = {},
 ): Promise<SafeFetchResult> => {
   let url: URL;
   try {
@@ -122,7 +131,7 @@ export const safeFetch = async (
 
   const dispatcher = new Agent({ connect: { lookup: pinnedLookup(pinned) } });
   try {
-    return await fetchCapped(url, dispatcher);
+    return await fetchCapped(url, dispatcher, request);
   } finally {
     void dispatcher.close();
   }
@@ -131,14 +140,17 @@ export const safeFetch = async (
 const fetchCapped = async (
   url: URL,
   dispatcher: Agent,
+  request: SafeRequest,
 ): Promise<SafeFetchResult> => {
   let res: Awaited<ReturnType<typeof undiciFetch>>;
   try {
     res = await undiciFetch(url, {
       dispatcher,
+      method: request.method ?? "GET",
+      body: request.body,
       redirect: "manual",
       signal: AbortSignal.timeout(10_000),
-      headers: { "user-agent": ONECLI_USER_AGENT },
+      headers: { ...request.headers, "user-agent": ONECLI_USER_AGENT },
     });
   } catch {
     return { ok: false, reason: "Request failed or timed out" };

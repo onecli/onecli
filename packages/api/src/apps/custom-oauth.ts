@@ -18,6 +18,17 @@ export const CUSTOM_OAUTH_PROVIDER = "custom-oauth";
 const MAX_ACCESS_TOKEN_SECONDS = 365 * 24 * 60 * 60;
 const MAX_API_HOSTS = 20;
 
+/** The error codes RFC 6749 section 5.2 defines for a token request. A code
+ *  outside this list is the provider's own text and is never shown. */
+const TOKEN_ERROR_CODES = new Set([
+  "invalid_request",
+  "invalid_client",
+  "invalid_grant",
+  "unauthorized_client",
+  "unsupported_grant_type",
+  "invalid_scope",
+]);
+
 const tokenSchema = z.object({
   access_token: z.string().trim().min(1),
   refresh_token: z.string().trim().min(1).optional(),
@@ -129,7 +140,12 @@ export const customOauth: AppDefinition = {
       url.searchParams.set("code_challenge_method", "S256");
       return url.toString();
     },
-    exchangeCode: async ({ appCredentials, callbackParams, redirectUri }) => {
+    exchangeCode: async ({
+      appCredentials,
+      callbackParams,
+      redirectUri,
+      safeFetch,
+    }) => {
       if (callbackParams.error) {
         throw new Error("Authorization was denied or failed");
       }
@@ -140,11 +156,15 @@ export const customOauth: AppDefinition = {
       const hosts = apiHosts(appCredentials.apiHosts);
       const tokenUrl = endpointUrl(appCredentials.tokenUrl, "token URL");
 
-      const tokenRes = await fetch(tokenUrl, {
+      // The guarded fetcher: a token URL whose host resolves to a private
+      // address is refused, the connection goes to the address that was
+      // checked, and a redirect is not followed.
+      if (!safeFetch) throw new Error("Token exchange needs the guarded fetch");
+      const tokenRes = await safeFetch(tokenUrl.toString(), undefined, {
         method: "POST",
         headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-          Accept: "application/json",
+          "content-type": "application/x-www-form-urlencoded",
+          accept: "application/json",
         },
         body: new URLSearchParams({
           grant_type: "authorization_code",
@@ -154,19 +174,26 @@ export const customOauth: AppDefinition = {
           client_secret: appCredentials.clientSecret!,
           code_verifier: await pkceVerifier(callbackParams.state),
         }),
-        redirect: "error",
-        signal: AbortSignal.timeout(10_000),
       });
-      const body: unknown = await tokenRes.json().catch(() => null);
+      // The reason is one of the fetcher's own fixed sentences.
       if (!tokenRes.ok) {
-        // The RFC 6749 error code helps fix a misconfigured app; the
-        // description and the rest of the body are the provider's text.
-        const code = z
-          .object({ error: z.string().regex(/^[\w.-]{1,64}$/) })
-          .safeParse(body);
-        throw new Error(
-          `Token exchange failed: ${tokenRes.status}${code.success ? ` ${code.data.error}` : ""}`,
-        );
+        throw new Error(`Token exchange failed: ${tokenRes.reason}`);
+      }
+      let body: unknown = null;
+      try {
+        body = JSON.parse(tokenRes.body);
+      } catch {
+        // Not JSON: handled below as an error status or an invalid response.
+      }
+      if (tokenRes.status < 200 || tokenRes.status >= 300) {
+        // A standard RFC 6749 error code helps fix a misconfigured app; any
+        // other text in the body is the provider's and is not repeated.
+        const code = z.object({ error: z.string() }).safeParse(body);
+        const known =
+          code.success && TOKEN_ERROR_CODES.has(code.data.error)
+            ? ` ${code.data.error}`
+            : "";
+        throw new Error(`Token exchange failed: ${tokenRes.status}${known}`);
       }
       const parsed = tokenSchema.safeParse(body);
       if (!parsed.success) {
@@ -229,8 +256,10 @@ export const customOauth: AppDefinition = {
       {
         name: "scopes",
         label: "Scopes",
-        description: "The scopes to request, separated by spaces",
+        description:
+          "The scopes to request, separated by spaces. Leave empty for a provider that grants its default access",
         placeholder: "root_readwrite",
+        optional: true,
       },
       {
         name: "clientId",

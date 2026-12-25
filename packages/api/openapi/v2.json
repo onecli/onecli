@@ -3024,6 +3024,10 @@
               "null"
             ]
           },
+          "isOptional": {
+            "description": "Whether a save may leave this field empty.",
+            "type": "boolean"
+          },
           "isSecret": {
             "description": "Whether the field is written and never answered, like a client secret.",
             "type": "boolean"
@@ -3079,7 +3083,8 @@
           "placeholder",
           "isSecret",
           "options",
-          "defaultValue"
+          "defaultValue",
+          "isOptional"
         ],
         "type": "object"
       },

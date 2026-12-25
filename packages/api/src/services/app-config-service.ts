@@ -4,6 +4,7 @@ import { getCrypto } from "../providers";
 import { scopedOwner } from "../lib/ciphertext-owners";
 import { logger } from "../lib/logger";
 import { ServiceError } from "./errors";
+import { VAULT_POLICY_TX_OPTIONS } from "./permission-service";
 import type { OAuthConfigField } from "../apps/types";
 import {
   configKeyFor,
@@ -56,6 +57,20 @@ const existingKeyFor = async (
   return legacyRow ? provider : key;
 };
 
+type Executor = Prisma.TransactionClient;
+
+/**
+ * Holds an AppConfig row against change until `tx` ends. A save, toggle or
+ * removal takes it `FOR UPDATE` before its disconnect sweep; a sign-in that
+ * stores a connection minted with the row takes it `FOR SHARE` and checks
+ * the settings it signed in with are still the row's. So the connection
+ * lands either before the sweep, which then removes it, or not at all.
+ */
+const lockAppConfig = (tx: Executor, id: string, mode: "update" | "share") =>
+  mode === "update"
+    ? tx.$queryRaw`SELECT id FROM app_configs WHERE id = ${id} FOR UPDATE`
+    : tx.$queryRaw`SELECT id FROM app_configs WHERE id = ${id} FOR SHARE`;
+
 const disconnectIfConnected = async (
   scope: TenantScope,
   key: string,
@@ -64,6 +79,7 @@ const disconnectIfConnected = async (
   knownConfigId?: string,
   // True when this change turns an org vendor client ON (save, toggle-on).
   enabling = false,
+  executor: Executor = db,
 ) => {
   // Org-scope removal also drops the workspace connections this config minted:
   // their OAuth refresh tokens are bound to the client credentials being
@@ -73,7 +89,7 @@ const disconnectIfConnected = async (
   const orgConfigId = isOrgScope(scope)
     ? (knownConfigId ??
       (
-        await db.appConfig.findUnique({
+        await executor.appConfig.findUnique({
           where: appConfigKey(scope, key),
           select: { id: true },
         })
@@ -82,18 +98,18 @@ const disconnectIfConnected = async (
 
   // A group key covers every member app: their connections were minted with
   // the shared client being replaced or removed.
-  await db.appConnection.deleteMany({
+  await executor.appConnection.deleteMany({
     where: { ...scopeWhere(scope), provider: providerFilter(key) },
   });
   if (orgConfigId) {
-    await db.appConnection.deleteMany({
+    await executor.appConnection.deleteMany({
       where: { appConfigId: orgConfigId, scope: "workspace" },
     });
   }
   if (enabling) {
-    const ids = await platformMintedConnectionIds(scope, key);
+    const ids = await platformMintedConnectionIds(scope, key, executor);
     if (ids.length > 0) {
-      await db.appConnection.deleteMany({ where: { id: { in: ids } } });
+      await executor.appConnection.deleteMany({ where: { id: { in: ids } } });
     }
   }
 };
@@ -111,10 +127,11 @@ const disconnectIfConnected = async (
 const platformMintedConnectionIds = async (
   scope: TenantScope,
   key: string,
+  executor: Executor,
 ): Promise<string[]> => {
   if (!isOrgScope(scope) || !isOAuthClientGroupId(key)) return [];
   const members = providersForConfigKey(key);
-  const candidates = await db.appConnection.findMany({
+  const candidates = await executor.appConnection.findMany({
     where: {
       deletedAt: null,
       scope: "workspace",
@@ -125,7 +142,7 @@ const platformMintedConnectionIds = async (
     select: { id: true, provider: true, workspaceId: true },
   });
   if (candidates.length === 0) return [];
-  const overrides = await db.appConfig.findMany({
+  const overrides = await executor.appConfig.findMany({
     where: {
       workspaceId: { in: [...new Set(candidates.map((c) => c.workspaceId!))] },
       enabled: true,
@@ -211,8 +228,9 @@ export const getAppConfigCredentials = async (
  */
 export const getAppConfigCredentialsById = async (
   appConfigId: string,
+  executor: Executor = db,
 ): Promise<Record<string, string> | null> => {
-  const config = await db.appConfig.findUnique({
+  const config = await executor.appConfig.findUnique({
     where: { id: appConfigId },
     select: {
       settings: true,
@@ -233,7 +251,7 @@ export const getAppConfigCredentialsById = async (
     const decrypted = JSON.parse(
       await getCrypto().decrypt(
         config.credentials,
-        await scopedOwner("appConfig", config, appConfigId),
+        await scopedOwner("appConfig", config, appConfigId, executor),
       ),
     ) as Record<string, string>;
     return { ...settings, ...decrypted };
@@ -281,7 +299,7 @@ export const countAppConfigDependents = async (
       : 0,
     // Platform-minted accounts a save/enable of this org vendor client would
     // make reconnect (empty once a first save has already swept them).
-    platformMintedConnectionIds(scope, key).then((ids) => ids.length),
+    platformMintedConnectionIds(scope, key, db).then((ids) => ids.length),
   ]);
   const workspaceConnections = linked + platformMinted;
 
@@ -346,28 +364,31 @@ export const upsertAppConfig = async (
     }
   }
 
-  await disconnectIfConnected(scope, key, undefined, true);
-  if (isOAuthClientGroupId(key)) await removeLegacyMemberRows(scope, key);
+  return db.$transaction(async (tx) => {
+    if (target) await lockAppConfig(tx, target.id, "update");
+    await disconnectIfConnected(scope, key, undefined, true, tx);
+    if (isOAuthClientGroupId(key)) await removeLegacyMemberRows(scope, key, tx);
 
-  return db.appConfig.upsert({
-    where: appConfigKey(scope, key),
-    create: {
-      id: rowId,
-      ...scopeCreate(scope),
-      provider: key,
-      enabled: true,
-      settings: plainFields as Prisma.InputJsonValue,
-      credentials: encryptedCredentials ?? null,
-    },
-    update: {
-      enabled: true,
-      settings: plainFields as Prisma.InputJsonValue,
-      ...(encryptedCredentials !== undefined && {
-        credentials: encryptedCredentials,
-      }),
-    },
-    select: { id: true, provider: true },
-  });
+    return tx.appConfig.upsert({
+      where: appConfigKey(scope, key),
+      create: {
+        id: rowId,
+        ...scopeCreate(scope),
+        provider: key,
+        enabled: true,
+        settings: plainFields as Prisma.InputJsonValue,
+        credentials: encryptedCredentials ?? null,
+      },
+      update: {
+        enabled: true,
+        settings: plainFields as Prisma.InputJsonValue,
+        ...(encryptedCredentials !== undefined && {
+          credentials: encryptedCredentials,
+        }),
+      },
+      select: { id: true, provider: true },
+    });
+  }, VAULT_POLICY_TX_OPTIONS);
 };
 
 /**
@@ -376,25 +397,30 @@ export const upsertAppConfig = async (
  * winning resolution (app-first) for that one app. Their connections were
  * already swept by `disconnectIfConnected`.
  */
-const removeLegacyMemberRows = async (scope: TenantScope, key: string) => {
+const removeLegacyMemberRows = async (
+  scope: TenantScope,
+  key: string,
+  tx: Executor,
+) => {
   const where = {
     ...scopeWhere(scope),
     provider: { in: providersForConfigKey(key) },
   };
+  const legacy = await tx.appConfig.findMany({ where, select: { id: true } });
+  // A sign-in may be finishing with one of them (`lockAppConfig`).
+  for (const row of legacy) await lockAppConfig(tx, row.id, "update");
   // Org rows also minted workspace connections (provenance FK). Drop those
   // BEFORE the rows go: onDelete SetNull would orphan them, and their refresh
   // tokens are bound to the legacy client being removed.
   if (isOrgScope(scope)) {
-    const legacy = await db.appConfig.findMany({ where, select: { id: true } });
-    if (legacy.length === 0) return;
-    await db.appConnection.deleteMany({
+    await tx.appConnection.deleteMany({
       where: {
         appConfigId: { in: legacy.map((r) => r.id) },
         scope: "workspace",
       },
     });
   }
-  await db.appConfig.deleteMany({ where });
+  await tx.appConfig.deleteMany({ where });
 };
 
 export const saveAppConfigWithoutDisconnect = async (
@@ -444,13 +470,13 @@ export const deleteAppConfig = async (scope: TenantScope, provider: string) => {
     throw new ServiceError("NOT_FOUND", "App config not found");
   }
 
-  // Disconnect BEFORE deleting the row: onDelete SetNull would null the
-  // provenance FKs first and blind the org-scope dependent sweep.
-  await disconnectIfConnected(scope, key, config.id);
-
-  await db.appConfig.delete({
-    where: appConfigKey(scope, key),
-  });
+  await db.$transaction(async (tx) => {
+    await lockAppConfig(tx, config.id, "update");
+    // Disconnect BEFORE deleting the row: onDelete SetNull would null the
+    // provenance FKs first and blind the org-scope dependent sweep.
+    await disconnectIfConnected(scope, key, config.id, false, tx);
+    await tx.appConfig.delete({ where: appConfigKey(scope, key) });
+  }, VAULT_POLICY_TX_OPTIONS);
 };
 
 export const hasAppConfig = async (
@@ -526,11 +552,44 @@ export const toggleAppConfigEnabled = async (
     throw new ServiceError("NOT_FOUND", "App config not found");
   }
 
-  await disconnectIfConnected(scope, key, config.id, enabled);
-
-  return db.appConfig.update({
-    where: appConfigKey(scope, key),
-    data: { enabled },
-    select: { id: true, enabled: true },
-  });
+  return db.$transaction(async (tx) => {
+    await lockAppConfig(tx, config.id, "update");
+    await disconnectIfConnected(scope, key, config.id, enabled, tx);
+    return tx.appConfig.update({
+      where: appConfigKey(scope, key),
+      data: { enabled },
+      select: { id: true, enabled: true },
+    });
+  }, VAULT_POLICY_TX_OPTIONS);
 };
+
+/**
+ * Runs `write`, which stores a connection minted with AppConfig
+ * `appConfigId`, only if the row still holds the settings the sign-in used.
+ * The row is held `FOR SHARE` until `write` commits (`lockAppConfig`), so a
+ * save, toggle or removal either sweeps the new connection or happened
+ * first and the sign-in is refused: a connection never carries a token URL,
+ * API hosts or client its config no longer has.
+ */
+export const withUnchangedAppConfig = <T>(
+  appConfigId: string,
+  signedInWith: Record<string, string>,
+  fieldNames: readonly string[],
+  write: (tx: Executor) => Promise<T>,
+): Promise<T> =>
+  db.$transaction(async (tx) => {
+    await lockAppConfig(tx, appConfigId, "share");
+    const current = await getAppConfigCredentialsById(appConfigId, tx);
+    if (
+      !current ||
+      fieldNames.some(
+        (name) => (current[name] ?? "") !== (signedInWith[name] ?? ""),
+      )
+    ) {
+      throw new ServiceError(
+        "CONFLICT",
+        "The app's settings changed during sign-in. Try again.",
+      );
+    }
+    return write(tx);
+  }, VAULT_POLICY_TX_OPTIONS);

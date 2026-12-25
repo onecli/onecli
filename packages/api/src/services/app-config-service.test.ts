@@ -94,6 +94,11 @@ vi.mock("@onecli/db", () => {
       findMany: async () => [] as { agent: { workspaceId: string } }[],
     },
   };
+  // A transaction is the same client here; its row locks need Postgres.
+  Object.assign(db, {
+    $transaction: async (work: (tx: typeof db) => unknown) => work(db),
+    $queryRaw: async () => [],
+  });
   return { Prisma: {}, db };
 });
 
@@ -121,6 +126,7 @@ import {
   countAppConfigDependents,
   getAppConfigCredentials,
   hasAppConfig,
+  withUnchangedAppConfig,
 } from "./app-config-service";
 
 const seedConfig = (id = "cfg-1") => {
@@ -369,5 +375,41 @@ describe("getAppConfigCredentials reshape", () => {
     expect(
       await getAppConfigCredentials({ workspaceId: "p" }, "prov"),
     ).toBeNull();
+  });
+});
+
+describe("withUnchangedAppConfig — a sign-in stores only under the settings it used", () => {
+  const fields = ["clientId"] as const;
+
+  it("runs the write while the row still holds the signed-in values", async () => {
+    seedConfig();
+    const write = vi.fn(async () => "stored");
+    await expect(
+      withUnchangedAppConfig("cfg-1", { clientId: "cid" }, fields, write),
+    ).resolves.toBe("stored");
+    expect(write).toHaveBeenCalledOnce();
+  });
+
+  it("refuses when a field changed during sign-in", async () => {
+    seedConfig();
+    const write = vi.fn(async () => "stored");
+    await expect(
+      withUnchangedAppConfig("cfg-1", { clientId: "old" }, fields, write),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("refuses when the row was disabled or removed", async () => {
+    seedConfig();
+    store.appConfigRow!.enabled = false;
+    const write = vi.fn(async () => "stored");
+    await expect(
+      withUnchangedAppConfig("cfg-1", { clientId: "cid" }, fields, write),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    store.appConfigRow = null;
+    await expect(
+      withUnchangedAppConfig("cfg-1", { clientId: "cid" }, fields, write),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(write).not.toHaveBeenCalled();
   });
 });
