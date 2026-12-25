@@ -109,6 +109,12 @@ port_in_use() {
   fi
 }
 
+ensure_trailing_newline() {
+  if [ -n "$(tail -c 1 "$1" 2>/dev/null)" ]; then
+    echo >> "$1"
+  fi
+}
+
 # Idempotently ensure a secret exists in $ENV_FILE: keep an existing line,
 # otherwise append $2 (or a fresh random value).
 ensure_env_secret() {
@@ -119,8 +125,7 @@ ensure_env_secret() {
   if [ -z "$_val" ]; then
     _val=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
   fi
-  printf '%s=%s\n' "$1" "$_val" >> "$ENV_FILE"
-  chmod 600 "$ENV_FILE"
+  ensure_env_value "$1" "$_val"
 }
 
 # Idempotently ensure a plain (non-secret) setting exists in $ENV_FILE.
@@ -128,6 +133,7 @@ ensure_env_value() {
   if [ -f "$ENV_FILE" ] && grep -q "^$1=" "$ENV_FILE"; then
     return
   fi
+  ensure_trailing_newline "$ENV_FILE"
   printf '%s=%s\n' "$1" "$2" >> "$ENV_FILE"
   chmod 600 "$ENV_FILE"
 }
@@ -447,6 +453,7 @@ provision_external_url() {
   if [ -n "${APP_URL:-}" ]; then
     return 0
   fi
+  ensure_trailing_newline "$ENV_FILE"
   if bind_is_reachable "$ONECLI_BIND_HOST"; then
     _url="http://$(url_host "$ONECLI_BIND_HOST"):${ONECLI_APP_PORT:-10254}"
     # Defense in depth: an exotic bind value that would not survive the
