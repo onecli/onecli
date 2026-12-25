@@ -2425,13 +2425,13 @@ static APP_PROVIDERS: &[AppProvider] = &[
     AppProvider {
         provider: "linear",
         display_name: "Linear",
-        host_rules: &[HostRule {
-            pattern: HostPattern::Exact("api.linear.app"),
-            path_prefix: None,
-            strategy: AuthStrategy::Bearer,
-            intercept: false,
-            credential_host_field: None,
-        }],
+        host_rules: &[
+            bearer_host("api.linear.app"),
+            // Files uploaded to Linear (images and attachments in issues and
+            // comments) are served from this host and need the same token.
+            // https://linear.app/developers/file-storage-authentication
+            bearer_host("uploads.linear.app"),
+        ],
         refresh: Some(&LINEAR_REFRESH),
         metadata_headers: &[],
         credential_headers: &[],
@@ -7975,6 +7975,19 @@ Some("https://test.salesforce.com/services/oauth2/token")
                 name: "authorization".to_string(),
                 value: "Bearer lin_oauth_test".to_string().into(),
             }
+        );
+    }
+
+    #[test]
+    fn linear_uploads_use_bearer() {
+        assert_eq!(providers_for_host("uploads.linear.app"), vec!["linear"]);
+        let injections = build_app_injections("linear", "uploads.linear.app", "lin_oauth_test");
+        assert_eq!(
+            injections,
+            vec![Injection::SetHeader {
+                name: "authorization".to_string(),
+                value: "Bearer lin_oauth_test".to_string().into(),
+            }]
         );
     }
 
