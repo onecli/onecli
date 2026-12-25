@@ -196,10 +196,6 @@ const pendingRow = z.object({
   summary: z
     .object({
       action: z.string().optional(),
-      details: z
-        .array(z.object({ label: z.string(), value: z.string() }))
-        .optional()
-        .catch(undefined),
     })
     .nullish()
     .catch(undefined),

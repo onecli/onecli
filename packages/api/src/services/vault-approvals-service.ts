@@ -138,12 +138,7 @@ const toView = (
       host: row.host ?? "",
       path: row.path ?? "",
       action: row.summary?.action ?? null,
-      details:
-        row.displayDetails ??
-        (row.summary?.details ?? []).map(({ label, value }) => ({
-          label,
-          text: value,
-        })),
+      details: row.displayDetails ?? [],
     },
     createdAt: row.createdAt ?? null,
     expiresAt: row.expiresAt ?? null,
