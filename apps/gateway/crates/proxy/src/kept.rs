@@ -1209,6 +1209,7 @@ async fn store_card<S>(
 ) -> Option<Response<ForwardBody<S>>> {
     Some(match store.keep(card, sealed).await {
         Ok(Keep::Stored) => {
+            approval::webhook::notify_pending(card);
             on_kept();
             pending(card)
         }
@@ -1319,7 +1320,15 @@ async fn record(
     sealed_answer: Option<&str>,
 ) -> bool {
     match store.settle(claimed, settled, sealed_answer).await {
-        Ok(wrote) => wrote,
+        Ok(true) => {
+            approval::webhook::notify_resolved(
+                &claimed.card.id,
+                &claimed.card.workspace_id,
+                approval::webhook::ResolvedOutcome::from_kept_outcome(settled.outcome),
+            );
+            true
+        }
+        Ok(false) => false,
         Err(error) => {
             warn!(approval_id = %claimed.card.id, error = ?error, "a kept call's outcome could not be recorded");
             false
@@ -1542,6 +1551,11 @@ pub async fn approve_command(
     {
         return Ok(false);
     }
+    approval::webhook::notify_resolved(
+        &claimed.card.id,
+        &claimed.card.workspace_id,
+        approval::webhook::ResolvedOutcome::from_kept_outcome(settled.outcome),
+    );
     close_row_approved(
         &claimed.card,
         StatusCode::ACCEPTED,
@@ -1831,7 +1845,13 @@ pub async fn cancel(
                 return Cancel::Conflict;
             };
             match store.settle(&claimed, &cancelled, None).await {
-                Ok(true) => {}
+                Ok(true) => {
+                    approval::webhook::notify_resolved(
+                        &claimed.card.id,
+                        &claimed.card.workspace_id,
+                        approval::webhook::ResolvedOutcome::from_kept_outcome(cancelled.outcome),
+                    );
+                }
                 // Only as the call's holder still: a cancel held up past
                 // its claim ends nothing, whatever became of the call
                 // meanwhile.
@@ -3676,5 +3696,192 @@ mod tests {
                 },
             })]
         );
+    }
+
+    #[tokio::test]
+    async fn kept_lifecycle_delivers_pending_and_resolved_webhooks() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, serde_json::Value)>(16);
+        let app = axum::Router::new().route(
+            "/hook",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                    let tx = tx.clone();
+                    async move {
+                        let event = headers
+                            .get("x-onecli-event")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_string();
+                        let json: serde_json::Value =
+                            serde_json::from_slice(&body).expect("json body");
+                        let _ = tx.send((event, json)).await;
+                        axum::http::StatusCode::NO_CONTENT
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let workspace_id = "ws-kept-webhook";
+        let cfg = approval::webhook::WebhookConfig::from_env_values(
+            Some(&format!("http://{addr}/hook")),
+            None,
+            Some("5"),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let _registered = approval::webhook::ScopedTestWebhook::register(
+            workspace_id,
+            approval::webhook::ApprovalWebhook::build(cfg)
+                .await
+                .unwrap(),
+        );
+
+        let store = approval::in_memory();
+        let crypto = crypto();
+
+        let make_card = |id: &str, body: &[u8]| {
+            let req = call(&[], body);
+            let mut c = card(id, &req);
+            c.workspace_id = workspace_id.to_string();
+            (req, c)
+        };
+
+        async fn recv(
+            rx: &mut tokio::sync::mpsc::Receiver<(String, serde_json::Value)>,
+        ) -> (String, serde_json::Value) {
+            tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+                .await
+                .expect("timed out waiting for webhook")
+                .expect("channel open")
+        }
+
+        // 1. Keep stores a card and emits approval.pending; duplicate keep does not;
+        //    wait_again (unreachable retry) does not emit approval.resolved; refuse emits denied.
+        let (req1, card1) = make_card("kept-deny", b"{\"n\":1}");
+        let _: Option<Response<TestBody>> = keep(&*store, &crypto, &card1, &req1, || {}).await;
+        let (ev, body) = recv(&mut rx).await;
+        assert_eq!(ev, "approval.pending");
+        assert_eq!(body["id"], "kept-deny");
+        assert_eq!(body["vaultId"], workspace_id);
+        assert_eq!(body["kept"], true);
+        assert_eq!(body["state"], "waiting");
+
+        let mut dup = card1.clone();
+        dup.id = "kept-deny-dup".to_string();
+        let _: Option<Response<TestBody>> = keep(&*store, &crypto, &dup, &req1, || {}).await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(80), rx.recv())
+                .await
+                .is_err(),
+            "duplicate keep must not emit another approval.pending"
+        );
+
+        let claimed = claim_waiting(&*store, "org", workspace_id, "kept-deny")
+            .await
+            .unwrap();
+        wait_again(&*store, &claimed).await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(80), rx.recv())
+                .await
+                .is_err(),
+            "wait_again keeps the approval pending and must not emit approval.resolved"
+        );
+
+        let claimed = claim_waiting(&*store, "org", workspace_id, "kept-deny")
+            .await
+            .unwrap();
+        assert!(refuse(&*store, &claimed, Rejection::Declined, Some("u1".into())).await);
+        let (ev, body) = recv(&mut rx).await;
+        assert_eq!(ev, "approval.resolved");
+        assert_eq!(body["id"], "kept-deny");
+        assert_eq!(body["outcome"], "denied");
+
+        // 2. Expired kept call emits approval.resolved with outcome "expired".
+        let (req2, card2) = make_card("kept-expire", b"{\"n\":2}");
+        let _: Option<Response<TestBody>> = keep(&*store, &crypto, &card2, &req2, || {}).await;
+        let (ev, _) = recv(&mut rx).await;
+        assert_eq!(ev, "approval.pending");
+        let claimed = claim_waiting(&*store, "org", workspace_id, "kept-expire")
+            .await
+            .unwrap();
+        assert!(refuse(&*store, &claimed, Rejection::Expired, None).await);
+        let (ev, body) = recv(&mut rx).await;
+        assert_eq!(ev, "approval.resolved");
+        assert_eq!(body["id"], "kept-expire");
+        assert_eq!(body["outcome"], "expired");
+
+        // 3. Approved + answered kept call emits approval.resolved with outcome "approved".
+        let (req3, card3) = make_card("kept-answer", b"{\"n\":3}");
+        let _: Option<Response<TestBody>> = keep(&*store, &crypto, &card3, &req3, || {}).await;
+        let (ev, _) = recv(&mut rx).await;
+        assert_eq!(ev, "approval.pending");
+        let claimed = claim_waiting(&*store, "org", workspace_id, "kept-answer")
+            .await
+            .unwrap();
+        let ans = Answer {
+            status: 200,
+            headers: Vec::new(),
+            body: b"ok".to_vec(),
+            body_kept: true,
+            address: None,
+            own: false,
+            decided: None,
+        };
+        assert!(settle_answered(&*store, &crypto, &claimed, &ans).await);
+        let (ev, body) = recv(&mut rx).await;
+        assert_eq!(ev, "approval.resolved");
+        assert_eq!(body["id"], "kept-answer");
+        assert_eq!(body["outcome"], "approved");
+
+        // 4. Whole-command approval resolves both the primary card (approve_command)
+        //    and a sibling card (end_for_command) with outcome "approved".
+        let (req4, card4) = make_card("kept-cmd-1", b"{\"n\":4}");
+        let (req5, card5) = make_card("kept-cmd-2", b"{\"n\":5}");
+        let _: Option<Response<TestBody>> = keep(&*store, &crypto, &card4, &req4, || {}).await;
+        let (ev, _) = recv(&mut rx).await;
+        assert_eq!(ev, "approval.pending");
+        let _: Option<Response<TestBody>> = keep(&*store, &crypto, &card5, &req5, || {}).await;
+        let (ev, _) = recv(&mut rx).await;
+        assert_eq!(ev, "approval.pending");
+
+        let claimed4 = claim_waiting(&*store, "org", workspace_id, "kept-cmd-1")
+            .await
+            .unwrap();
+        let pass_key = PassKey {
+            organization_id: "org".to_string(),
+            workspace_id: workspace_id.to_string(),
+            session_id: "s1".to_string(),
+            command: "cmd-digest".to_string(),
+        };
+        let pass = Pass {
+            approval_id: "kept-cmd-1".to_string(),
+            triggered_at: "2026-01-01T00:00:00Z".to_string(),
+            approved_by: Some("u1".to_string()),
+            writes: true,
+        };
+        assert!(approve_command(&*store, &claimed4, &pass_key, &pass)
+            .await
+            .unwrap());
+        let (ev, body) = recv(&mut rx).await;
+        assert_eq!(ev, "approval.resolved");
+        assert_eq!(body["id"], "kept-cmd-1");
+        assert_eq!(body["outcome"], "approved");
+
+        let claimed5 = claim_waiting(&*store, "org", workspace_id, "kept-cmd-2")
+            .await
+            .unwrap();
+        assert!(end_for_command(&*store, &claimed5, Some("u1".into())).await);
+        let (ev, body) = recv(&mut rx).await;
+        assert_eq!(ev, "approval.resolved");
+        assert_eq!(body["id"], "kept-cmd-2");
+        assert_eq!(body["outcome"], "approved");
+
+        server.abort();
     }
 }

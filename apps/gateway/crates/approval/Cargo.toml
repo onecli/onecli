@@ -10,6 +10,9 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 dashmap = { workspace = true }
 common = { path = "../common" }
+hex = { workspace = true }
+reqwest = { workspace = true }
+ring = { workspace = true }
 shutdown = { path = "../shutdown" }
 summary = { path = "../summary" }
 serde = { workspace = true }
@@ -17,3 +20,12 @@ serde_json = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+uuid = { workspace = true }
+
+[features]
+# Exposes per-workspace test webhook registration for cross-crate tests.
+# Only ever turned on from a `[dev-dependencies]` entry: no build that ships has it.
+test-support = []
+
+[dev-dependencies]
+axum = { workspace = true }
