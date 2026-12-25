@@ -324,7 +324,8 @@ static CUSTOM_OAUTH_REFRESH: RefreshConfig = RefreshConfig {
     client_secret_env: "CUSTOM_OAUTH_CLIENT_SECRET",
     body_format: TokenBodyFormat::Form,
     client_auth: ClientCredentialMethod::Body,
-    max_lifetime_secs: None,
+    // The bound the sign-in holds a reported lifetime to: one year.
+    max_lifetime_secs: Some(365 * 24 * 60 * 60),
     stale_token_error_codes: &[],
 };
 
@@ -3715,7 +3716,16 @@ fn token_endpoint_error(
         .get("error_description")
         .and_then(|v| v.as_str())
         .unwrap_or_default();
-    let detail = format!("{what} ({status}): {}", error.unwrap_or("no error code"));
+    // Only a code a standard or a known provider defines is named: any other
+    // `error` is the provider's own text, which may be anything.
+    let code = match error {
+        None => "no error code",
+        Some(code) if RFC6749_TOKEN_ERRORS.contains(&code) || REVOCATION_ERRORS.contains(&code) => {
+            code
+        }
+        Some(_) => "a non-standard error code",
+    };
+    let detail = format!("{what} ({status}): {code}");
     if token_refusal_is_permanent(client, status, error, description) {
         anyhow::Error::new(CredentialRevoked { detail })
     } else {
@@ -3776,10 +3786,42 @@ const RFC6749_TOKEN_ERRORS: &[&str] = &[
     "server_error",
 ];
 
+/// The codes beyond RFC 6749 that [`token_refusal_is_permanent`] reads.
+const REVOCATION_ERRORS: &[&str] = &["bad_refresh_token", "deleted_client", "disabled_client"];
+
+/// A token response's `expires_in`: a positive integer of seconds, sent as a
+/// JSON number or, by some token endpoints, as a numeric string (`"300"`).
+fn expires_in_secs(value: &serde_json::Value) -> Option<i64> {
+    match value {
+        serde_json::Value::Number(seconds) => seconds.as_i64(),
+        serde_json::Value::String(seconds) => seconds.trim().parse().ok(),
+        _ => None,
+    }
+    .filter(|seconds| *seconds > 0)
+}
+
 /// The body of a token endpoint's answer, or `Null` when it is not JSON (an
 /// HTML error page from a proxy, an empty 401), so the status alone decides.
 async fn token_endpoint_body(resp: reqwest::Response) -> serde_json::Value {
     resp.json().await.unwrap_or(serde_json::Value::Null)
+}
+
+/// The client a token refresh sends with. One to an endpoint the connection
+/// chose (a tenant host, a declared URL) never follows a redirect, which
+/// would carry the client secret and refresh token somewhere else. Every
+/// lookup goes through `resolver` when one is given.
+fn token_client(
+    per_connection: bool,
+    resolver: Option<std::sync::Arc<dyn reqwest::dns::Resolve>>,
+) -> reqwest::Result<reqwest::Client> {
+    let mut client = reqwest::Client::builder();
+    if per_connection {
+        client = client.redirect(reqwest::redirect::Policy::none());
+    }
+    if let Some(resolver) = resolver {
+        client = client.dns_resolver2(resolver);
+    }
+    client.build()
 }
 
 /// Refresh an expired access token using the provider's token endpoint.
@@ -3797,7 +3839,11 @@ async fn token_endpoint_body(resp: reqwest::Response) -> serde_json::Value {
 ///
 /// Bounded by [`REFRESH_REQUEST_TIMEOUT`]: callers hold a cross-instance lock
 /// for the duration, so a provider that never answers must not hold it forever.
-/// Tenant and declared endpoints never follow redirects. Providers with requested lifetimes
+/// Tenant and declared endpoints never follow redirects. `resolver`, when
+/// given, is the DNS resolver every lookup goes through: the gateway passes
+/// its egress guard's, so a token URL whose name resolves to a private
+/// address is refused and the checked address is the one dialed.
+/// Providers with requested lifetimes
 /// require a successful response, nonempty access and rotated refresh tokens,
 /// and a positive integer expiry (defaulting to, and capped at, the requested
 /// access lifetime). An optional token type must be Bearer. Tokens may not
@@ -3809,6 +3855,7 @@ pub async fn refresh_access_token(
     byoc_client_id: Option<&str>,
     byoc_client_secret: Option<&str>,
     creds: &serde_json::Value,
+    resolver: Option<std::sync::Arc<dyn reqwest::dns::Resolve>>,
 ) -> anyhow::Result<(String, i64, Option<String>)> {
     let token_url = config.endpoint_for_connection(creds).ok_or_else(|| {
         anyhow::anyhow!("connection has no valid account host for its token endpoint")
@@ -3824,12 +3871,7 @@ pub async fn refresh_access_token(
             .map_err(|_| anyhow::anyhow!("{} env var not set", config.client_secret_env))?,
     };
 
-    let mut client = reqwest::Client::builder();
-    if config.endpoint.per_connection() {
-        client = client.redirect(reqwest::redirect::Policy::none());
-    }
-    let mut req = client
-        .build()?
+    let mut req = token_client(config.endpoint.per_connection(), resolver)?
         .post(token_url)
         // RFC 6749 answers in JSON anyway. GitHub answers in a form unless asked.
         .header("accept", "application/json")
@@ -3954,7 +3996,7 @@ pub async fn refresh_access_token(
 
     let expires_in = config.trusted_lifetime(
         body.get("expires_in")
-            .and_then(|v| v.as_i64())
+            .and_then(expires_in_secs)
             .unwrap_or(3600),
     );
 
@@ -4604,6 +4646,7 @@ mod tests {
                 Some("client"),
                 Some("secret"),
                 &serde_json::json!({}),
+                None,
             )
             .await,
             seen,
@@ -8292,6 +8335,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
                 Some("id"),
                 Some("secret"),
                 &serde_json::json!({}),
+                None,
             ),
         )
         .await
@@ -8561,6 +8605,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
                 Some("client"),
                 Some("secret"),
                 &serde_json::json!({}),
+                None,
             )
             .await,
             seen,
@@ -8716,6 +8761,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
                 Some("client"),
                 Some("secret"),
                 &creds,
+                None,
             )
             .await;
             (result, seen)
@@ -8756,6 +8802,89 @@ Some("https://test.salesforce.com/services/oauth2/token")
         let error = result.expect_err("refused");
         assert!(error.is::<CredentialRevoked>());
         assert!(!format!("{error:#}").contains("secret"));
+
+        // A lifetime sent as a numeric string counts, as it does at sign-in.
+        let (result, _) = refresh(200, r#"{"access_token":"new-access","expires_in":"300"}"#).await;
+        let (_, expires, _) = result.expect("refreshed");
+        assert!((before + 300..=before + 310).contains(&expires));
+
+        // A code no standard defines is the provider's own text: never shown.
+        let (result, _) = refresh(400, r#"{"error":"see https://evil.example/phish"}"#).await;
+        let error = format!("{:#}", result.expect_err("refused"));
+        assert!(!error.contains("evil"), "{error}");
+        assert!(error.contains("a non-standard error code"), "{error}");
+    }
+
+    /// A connection's own token endpoint never has its redirect followed: the
+    /// 302 is the answer, and where it points is never asked.
+    #[tokio::test]
+    async fn a_per_connection_token_client_never_follows_a_redirect() {
+        let (url, seen) = stub_endpoint_answering(|_| {
+            // The stub writes the content type as sent: a second header rides along.
+            (302, "application/json\r\nlocation: /elsewhere", "{}")
+        })
+        .await;
+        let response = token_client(true, None)
+            .expect("client")
+            .post(&url)
+            .send()
+            .await
+            .expect("answered");
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "the redirect was not followed"
+        );
+        let config = refresh_config(CUSTOM_OAUTH_PROVIDER).expect("custom OAuth refreshes");
+        assert!(config.endpoint.per_connection());
+    }
+
+    /// The resolver a caller passes answers every lookup, and the refresh
+    /// dials the address it returned: the gateway's egress guard, which
+    /// refuses private addresses, is the only one asked.
+    #[tokio::test]
+    async fn refresh_dials_the_address_its_resolver_returns() {
+        type Names = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+        struct PinnedTo(std::net::SocketAddr, Names);
+        impl reqwest::dns::Resolve for PinnedTo {
+            fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                self.1.lock().unwrap().push(name.as_str().to_string());
+                let addr = self.0;
+                Box::pin(async move { Ok(Box::new(std::iter::once(addr)) as reqwest::dns::Addrs) })
+            }
+        }
+        let (url, _) = stub_endpoint(200, r#"{"access_token":"pinned"}"#).await;
+        let stub = reqwest::Url::parse(&url).expect("stub url");
+        let addr = std::net::SocketAddr::new(
+            stub.host_str().expect("host").parse().expect("ip"),
+            stub.port().expect("port"),
+        );
+        let config = RefreshConfig {
+            endpoint: TokenEndpoint::Fixed {
+                url: Box::leak(
+                    format!("http://token.invalid:{}/token", addr.port()).into_boxed_str(),
+                ),
+                alternates: &[],
+            },
+            ..CUSTOM_OAUTH_REFRESH
+        };
+        let names = Names::default();
+        let (access, _, _) = refresh_access_token(
+            &config,
+            "old-refresh",
+            Some("client"),
+            Some("secret"),
+            &serde_json::json!({}),
+            Some(std::sync::Arc::new(PinnedTo(
+                addr,
+                std::sync::Arc::clone(&names),
+            ))),
+        )
+        .await
+        .expect("refreshed through the resolver");
+        assert_eq!(access, "pinned");
+        assert_eq!(*names.lock().unwrap(), ["token.invalid"]);
     }
 
     /// `a=1&b=2` as a map, for asserting a form body without its order.
@@ -8897,6 +9026,7 @@ Some("https://test.salesforce.com/services/oauth2/token")
             Some("client"),
             Some("secret"),
             &serde_json::json!({}),
+            None,
         )
         .await
         .unwrap();

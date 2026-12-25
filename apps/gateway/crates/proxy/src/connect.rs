@@ -1543,9 +1543,9 @@ fn reconnect_refusal(error: &anyhow::Error, from_scoper: bool) -> Option<&apps::
 }
 
 /// Every app connection the session's v2 allow rules select, regardless of
-/// host: the shared pool behind `resolve_app_connections` (which keeps the
-/// providers that inject on the host) and `resolve_alias_connections` (which
-/// keeps the provider owning a non-injecting alias host).
+/// host: the shared pool behind [`app_connections_for_host`] (the providers
+/// that inject on the host) and [`alias_connections_for_host`] (the provider
+/// owning a non-injecting alias host), loaded once per CONNECT.
 async fn selected_app_connections(
     engine: &PolicyEngine,
     session: &db::SessionRow,
@@ -1590,6 +1590,51 @@ async fn selected_app_connections(
     // Its default stamps none.
     stamp_access_limits(&mut merged, selection, context::hooks::request_scope());
     Ok(merged)
+}
+
+/// The connections of `pool` that inject on `hostname`: a provider the
+/// registry places there, or a declared-host connection picked by its
+/// non-secret metadata (its credentials, which hold the same hosts, gate the
+/// injection itself: `credential_host_gate`). Credentials are decrypted and
+/// injection rules built per request
+/// ([`PolicyEngineExt::resolve_app_injection_for_request`]).
+fn app_connections_for_host(
+    pool: Vec<db::AppConnectionRow>,
+    hostname: &str,
+) -> Vec<db::AppConnectionRow> {
+    let providers = apps::providers_for_host(hostname);
+    debug!(host = %hostname, providers = ?providers, "app_connections: matched providers");
+    let matching: Vec<db::AppConnectionRow> = pool
+        .into_iter()
+        .filter(|c| {
+            providers.contains(&c.provider.as_str())
+                || apps::declares_host(&c.provider, c.metadata.as_ref(), hostname)
+        })
+        .collect();
+    debug!(host = %hostname, count = matching.len(), "app_connections: deferred connections");
+    matching
+}
+
+/// For a non-injecting alias host (`apps::alias_host`, e.g.
+/// `login.salesforce.com`), the connections of `pool` of the owning
+/// provider, credentials stripped. Used only to tell the agent which host
+/// its connection is actually bound to.
+fn alias_connections_for_host(
+    pool: &[db::AppConnectionRow],
+    hostname: &str,
+) -> Vec<db::AppConnectionRow> {
+    let Some(alias) = apps::alias_host(hostname) else {
+        return Vec::new();
+    };
+    pool.iter()
+        .filter(|c| c.provider == alias.provider)
+        .map(|c| db::AppConnectionRow {
+            // Guidance only — never injected, so the credential has no
+            // business riding along in the cached response.
+            credentials: None,
+            ..c.clone()
+        })
+        .collect()
 }
 
 /// Stamp what each connection may reach: its own selected scope narrowed to
@@ -2290,17 +2335,6 @@ pub trait PolicyEngineExt {
         selection: &db::InjectSelection,
     ) -> Result<Vec<db::AppConnectionRow>, ConnectError>;
 
-    /// For a non-injecting alias host (`apps::alias_host`, e.g.
-    /// `login.salesforce.com`), the session's connections of the owning
-    /// provider, credentials stripped. Used only to tell the agent which host
-    /// its connection is actually bound to.
-    async fn resolve_alias_connections(
-        &self,
-        session: &db::SessionRow,
-        hostname: &str,
-        selection: &db::InjectSelection,
-    ) -> Result<Vec<db::AppConnectionRow>, ConnectError>;
-
     #[expect(clippy::too_many_arguments)]
     async fn resolve_app_injection_for_request(
         &self,
@@ -2629,12 +2663,10 @@ impl PolicyEngineExt for PolicyEngine {
         } = self
             .resolve_secret_injections(session, hostname, &inject_selection, named)
             .await?;
-        let app_connections = self
-            .resolve_app_connections(session, hostname, &inject_selection)
-            .await?;
-        let alias_connections = self
-            .resolve_alias_connections(session, hostname, &inject_selection)
-            .await?;
+        // One load of the session's connections serves both lookups.
+        let pool = selected_app_connections(self, session, &inject_selection).await?;
+        let alias_connections = alias_connections_for_host(&pool, hostname);
+        let app_connections = app_connections_for_host(pool, hostname);
         // Intercept when this host has a credential to inject. Enforcement does
         // NOT depend on this: `server/src/lib.rs` forces MITM for every authenticated
         // agent, so a block / rate-limit / approval rule on an uncredentialed host
@@ -2987,46 +3019,8 @@ impl PolicyEngineExt for PolicyEngine {
         hostname: &str,
         selection: &db::InjectSelection,
     ) -> Result<Vec<db::AppConnectionRow>, ConnectError> {
-        let providers = apps::providers_for_host(hostname);
-        debug!(host = %hostname, providers = ?providers, "app_connections: matched providers");
-
-        // A declared-host connection is picked by its non-secret metadata;
-        // its credentials, which hold the same hosts, gate the injection
-        // itself (`credential_host_gate`).
-        let matching: Vec<db::AppConnectionRow> =
-            selected_app_connections(self, session, selection)
-                .await?
-                .into_iter()
-                .filter(|c| {
-                    providers.contains(&c.provider.as_str())
-                        || apps::declares_host(&c.provider, c.metadata.as_ref(), hostname)
-                })
-                .collect();
-
-        debug!(host = %hostname, count = matching.len(), "app_connections: deferred connections");
-        Ok(matching)
-    }
-
-    async fn resolve_alias_connections(
-        &self,
-        session: &db::SessionRow,
-        hostname: &str,
-        selection: &db::InjectSelection,
-    ) -> Result<Vec<db::AppConnectionRow>, ConnectError> {
-        let Some(alias) = apps::alias_host(hostname) else {
-            return Ok(Vec::new());
-        };
-        Ok(selected_app_connections(self, session, selection)
-            .await?
-            .into_iter()
-            .filter(|c| c.provider == alias.provider)
-            .map(|mut c| {
-                // Guidance only — never injected, so the credential has no
-                // business riding along in the cached response.
-                c.credentials = None;
-                c
-            })
-            .collect())
+        let pool = selected_app_connections(self, session, selection).await?;
+        Ok(app_connections_for_host(pool, hostname))
     }
 
     async fn resolve_app_injection_for_request(

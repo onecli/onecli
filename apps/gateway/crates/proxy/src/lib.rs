@@ -22,6 +22,8 @@ pub mod body;
 mod byoc_groups_pg_test;
 pub mod command;
 pub mod connect;
+#[cfg(test)]
+mod custom_oauth_hosts_pg_test;
 pub mod egress;
 pub mod finalizers;
 pub mod forward;
