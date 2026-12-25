@@ -217,7 +217,7 @@ pub async fn mitm(
                     // Re-resolve rules from cache on each request so that
                     // secret/rule changes take effect without a reconnect.
                     let resolved =
-                        resolve_rules(&ctx, hostname, &engine, &*cache, pins, Some(&failed.path))
+                        resolve_rules(&ctx, &host, &engine, &*cache, pins, Some(&failed.path))
                             .await;
                     let answer = match resolved_or_answer(resolved, &ctx, &host, &failed) {
                         Ok(resolved) if is_ws => {
@@ -485,15 +485,7 @@ pub async fn send_kept(
     };
     let failed = FailedRequest::of(&req);
     let host = call.authority.as_str();
-    let resolved = resolve_rules_of(
-        session,
-        common::util::strip_port(host),
-        engine,
-        cache,
-        pins,
-        Some(&failed.path),
-    )
-    .await;
+    let resolved = resolve_rules_of(session, host, engine, cache, pins, Some(&failed.path)).await;
     Ok(match resolved_or_answer(resolved, &ctx, host, &failed) {
         Ok(resolved) => {
             forward_resolved(
@@ -694,12 +686,13 @@ enum ResolveResult {
 /// merged per request (`inject::merge_injection_rules`).
 async fn resolve_rules(
     ctx: &ProxyContext,
-    hostname: &str,
+    authority: &str,
     engine: &PolicyEngine,
     cache: &dyn CacheStore,
     pins: connect::ServicePins<'_>,
     request_path: Option<&str>,
 ) -> Result<ResolveResult, crate::connect::ConnectError> {
+    let hostname = common::util::strip_port(authority);
     let workspace_id = ctx.workspace_id.as_deref().ok_or_else(|| {
         crate::connect::ConnectError::Internal(anyhow::anyhow!("MITM session missing workspace_id"))
     })?;
@@ -734,7 +727,7 @@ async fn resolve_rules(
         organization_id,
         workspace_id,
         session_id,
-        hostname,
+        authority,
         engine,
         cache,
         pins,
@@ -749,12 +742,13 @@ async fn resolve_rules(
 /// from the cache, and never by a token.
 async fn resolve_rules_of(
     session: &db::SessionRow,
-    hostname: &str,
+    authority: &str,
     engine: &PolicyEngine,
     cache: &dyn CacheStore,
     pins: connect::ServicePins<'_>,
     request_path: Option<&str>,
 ) -> Result<ResolveResult, crate::connect::ConnectError> {
+    let hostname = common::util::strip_port(authority);
     let named: Vec<&str> = pins.named().into_iter().collect();
     let resp = engine.resolve_naming(session, hostname, &named).await?;
     assemble_rules(
@@ -762,7 +756,7 @@ async fn resolve_rules_of(
         &session.organization_id,
         &session.workspace_id,
         &session.id,
-        hostname,
+        authority,
         engine,
         cache,
         pins,
@@ -775,16 +769,23 @@ async fn resolve_rules_of(
 /// per-request app connection disambiguation.
 #[allow(clippy::too_many_arguments)]
 async fn assemble_rules(
-    resp: connect::ConnectResponse,
+    mut resp: connect::ConnectResponse,
     organization_id: &str,
     workspace_id: &str,
     session_id: &str,
-    hostname: &str,
+    authority: &str,
     engine: &PolicyEngine,
     cache: &dyn CacheStore,
     pins: connect::ServicePins<'_>,
     request_path: Option<&str>,
 ) -> Result<ResolveResult, crate::connect::ConnectError> {
+    let (_, port) = common::util::split_authority(authority, 443);
+    let hostname = common::util::strip_port(authority);
+    // Everything else is resolved by host name alone. A remote MCP server is
+    // one URL on the default port, and its host is a stranger's: what
+    // listens on another port there is another service, which never gets
+    // the token. Its connections are not there for such a request.
+    apps::remote_mcp::drop_off_port(&mut resp.app_connections, port, |c| &c.provider);
     let service_id = pins.choose(&resp.injection_rules, &resp.app_connections);
     // A pin that names nothing here is refused before anything is chosen,
     // whatever else could serve the request.

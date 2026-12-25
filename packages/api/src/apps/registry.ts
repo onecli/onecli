@@ -67,6 +67,7 @@ import { heyreach } from "./heyreach";
 import { zohoCrm } from "./zoho-crm";
 import { snowflake } from "./snowflake";
 import { postgres } from "./postgres";
+import { remoteMcp } from "./remote-mcp";
 import { stripe } from "./stripe";
 import { navan } from "./navan";
 import { salesforce } from "./salesforce";
@@ -148,6 +149,7 @@ const staticApps: AppDefinition[] = [
   zohoCrm,
   snowflake,
   postgres,
+  remoteMcp,
   stripe,
   navan,
   pylon,

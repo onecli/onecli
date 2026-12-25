@@ -202,6 +202,10 @@ const NOT_REACHED: Record<string, string> = {
     "Needs the state this server signed and a code from the provider. Every answer is a redirect.",
   "/v1/apps/oauth/:group/callback":
     "Needs the state this server signed and a code from the provider. Every answer is a redirect.",
+  "/v1/apps/remote-mcp/authorize":
+    "Success is a redirect (302) to the MCP server's sign-in page, never a 200. remote-mcp.pg.test.ts reads it.",
+  "/v1/apps/remote-mcp/callback":
+    "Needs the state this server signed and a code from the MCP server. Every answer is a redirect.",
   "/v1/apps/github-app/connections/:connectionId/repositories":
     "Reads the repository list live from GitHub with an installation key. The test dials nothing.",
   "/v1/org/apps/github-app/connections/:connectionId/repositories":

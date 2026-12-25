@@ -368,6 +368,7 @@ model Workspace {
   vaultConnections   VaultConnection[]
   onboardingSurvey   OnboardingSurvey?
   appConnections     AppConnection[]
+  mcpServers         McpServer[]
   appConfigs         AppConfig[]
   accessBindings     WorkspaceAccess[]
   accessProfile      AccessProfileVault?  @relation("VaultLink")
@@ -1135,6 +1136,36 @@ model AppConnection {
   // The reconnect notice's read: the connections refused lately.
   @@index([reauthRequiredAt])
   @@map("app_connections")
+}
+
+// A remote MCP server a vault connects to from its URL, with what its
+// discovery found and the OAuth client OneCLI registered there. It exists
+// before the first sign-in ends, and a reconnect uses the same client.
+model McpServer {
+  id                    String    @id @default(uuid())
+  workspaceId           String    @map("vault_id")
+  // https, lower case host, no port, query or fragment, no trailing slash.
+  url                   String
+  // The `resource` (RFC 8707) every authorization and token request names.
+  resource              String
+  issuer                String
+  // The server says its sign-in answer names the issuer (RFC 9207): an
+  // answer without one is then refused.
+  returnsIssuer         Boolean   @default(false) @map("returns_issuer")
+  authorizationEndpoint String    @map("authorization_endpoint")
+  tokenEndpoint         String    @map("token_endpoint")
+  // The public client OneCLI registered there (RFC 7591). It has no secret.
+  clientId              String    @map("client_id")
+  // The return address the client was registered with. Another one (the
+  // dashboard moved) means the client is registered again.
+  redirectUri           String    @map("redirect_uri")
+  scopes                String[]  @default([])
+  createdAt             DateTime  @default(now()) @map("created_at")
+  updatedAt             DateTime  @updatedAt @map("updated_at")
+  workspace             Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, url])
+  @@map("mcp_servers")
 }
 
 model AppConfig {

@@ -154,6 +154,7 @@ describe("service mapping", () => {
       lastUsedAt: new Date("2026-02-06T00:00:00Z"),
       enabled: true,
       deletedAt: null,
+      metadata: null,
     };
     const service = connectionToService(row, "v1", NO_PERMS);
     expect(service.kind).toBe("app");
@@ -166,6 +167,22 @@ describe("service mapping", () => {
     expect(
       connectionToService({ ...row, label: "octo" }, "v1", NO_PERMS).name,
     ).toBe("octo");
+    // A remote MCP server has no catalog: its host is its own server's.
+    expect(
+      connectionToService(
+        {
+          ...row,
+          provider: "remote-mcp",
+          metadata: { mcp_server_url: "https://mcp.example.com/mcp" },
+        },
+        "v1",
+        NO_PERMS,
+      ).hosts,
+    ).toEqual(["mcp.example.com"]);
+    expect(
+      connectionToService({ ...row, provider: "remote-mcp" }, "v1", NO_PERMS)
+        .hosts,
+    ).toEqual([]);
     // Only a database's tools are every request it can make.
     expect(service.permissionSummary.exhaustive).toBe(false);
     expect(

@@ -26,6 +26,7 @@ import { registerOrgRoutes } from "./org";
 import { registerOrgLogoRoutes } from "./org-logo";
 import { registerOrgMcpAppRoutes } from "./org-mcp-apps";
 import { registerMcpAuthorizationRoutes } from "./mcp-authorizations";
+import { registerMcpServerRoutes } from "./mcp-servers";
 import { registerVaultLogoRoutes } from "./vault-logo";
 import { registerAgentSessionRoutes } from "./agent-sessions";
 import { registerAgentSessionSelfRoutes } from "./agent-sessions-me";
@@ -98,6 +99,7 @@ export const createV2App = (options?: V2AppOptions) => {
   registerOrgLogoRoutes(app);
   registerOrgMcpAppRoutes(app);
   registerMcpAuthorizationRoutes(app);
+  registerMcpServerRoutes(app);
   registerVaultLogoRoutes(app);
 
   app.openapi(healthRoute, (c) =>

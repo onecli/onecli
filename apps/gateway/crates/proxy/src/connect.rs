@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use tracing::{debug, info, warn};
 
+use apps::remote_mcp::{is_remote_mcp, McpServer};
 use cache::CacheStore;
 use context::credentials::{self, Family, PepperMatch};
 use crypto::owners;
@@ -1230,9 +1231,10 @@ fn preview_connection_injections(
             "the host this connection serves is inside its credential"
         )));
     }
+    let server = conn.metadata.as_ref().and_then(McpServer::of);
     Ok(serving_result(
         conn,
-        connection_rule_shapes(conn, hostname, ""),
+        connection_rule_shapes(conn, server.as_ref(), hostname, ""),
         None,
         None,
     ))
@@ -1465,14 +1467,33 @@ fn secret_injection_rule(
 /// before any header or parameter read from the connection's metadata or
 /// credential is added. Shared by the real build and the preview, so both
 /// have the same paths.
+///
+/// `mcp_server` is where a remote MCP connection's token goes: read from the
+/// sealed credential for a real request. Without one it gets no rule.
 fn connection_rule_shapes(
     conn: &db::AppConnectionRow,
+    mcp_server: Option<&McpServer>,
     hostname: &str,
     token: &str,
 ) -> Vec<InjectionRule> {
     // Every rule below carries the connection's ref, so the request log
     // can name the connection that injected (it is cached with them).
     let service = Some(common::service_ref::ServiceRef::app_connection(&conn.id));
+    if is_remote_mcp(&conn.provider) {
+        return mcp_server
+            .and_then(|server| server.injection_rule(hostname, token))
+            .map(|(path_pattern, injections)| InjectionRule {
+                path_pattern,
+                injections,
+                secret: None,
+                llm: None,
+                service,
+                // A server is `https` only, so its token never goes out plain.
+                allow_plain_http: false,
+            })
+            .into_iter()
+            .collect();
+    }
     let mut rules: Vec<InjectionRule> =
         apps::build_app_injection_rules(&conn.provider, hostname, token)
             .into_iter()
@@ -2985,8 +3006,17 @@ impl PolicyEngineExt for PolicyEngine {
         hostname: &str,
         selection: &db::InjectSelection,
     ) -> Result<Vec<db::AppConnectionRow>, ConnectError> {
+        // A remote MCP server's host is known only by its connection. For a
+        // host no provider has (most hosts an agent browses), one narrow read
+        // says whether the vault has a server there, before the vault's
+        // connections and their sealed credentials are read at all.
         let providers = apps::providers_for_host(hostname);
-        if providers.is_empty() {
+        if providers.is_empty()
+            && !(selection.picks_connections()
+                && db::vault_has_mcp_server_on_host(&self.pool, &session.workspace_id, hostname)
+                    .await
+                    .map_err(db_err)?)
+        {
             debug!(host = %hostname, "app_connections: no provider for host");
             return Ok(vec![]);
         }
@@ -2996,7 +3026,10 @@ impl PolicyEngineExt for PolicyEngine {
             selected_app_connections(self, session, selection)
                 .await?
                 .into_iter()
-                .filter(|c| providers.contains(&c.provider.as_str()))
+                .filter(|c| {
+                    providers.contains(&c.provider.as_str())
+                        || mcp_server_of(c).is_some_and(|server| server.on_host(hostname))
+                })
                 .collect();
 
         debug!(host = %hostname, count = matching.len(), "app_connections: deferred connections");
@@ -3059,6 +3092,16 @@ impl PolicyEngineExt for PolicyEngine {
         cache: &dyn CacheStore,
         resolve: AppResolve,
     ) -> Result<AppConnectionResult, ConnectError> {
+        // A remote MCP connection serves its own URL only, so the ones this
+        // request is not to are dropped first: below, every one left serves
+        // it. A pin that named a dropped one gives way, as a mismatched pin
+        // does on a path-scoped host.
+        let of_this_server = drop_other_mcp_servers(app_connections, hostname, request_path);
+        let connection_id = connection_id.filter(|id| {
+            of_this_server.iter().any(|c| c.id == *id)
+                || !app_connections.iter().any(|c| c.id == *id)
+        });
+        let app_connections: &[db::AppConnectionRow] = &of_this_server;
         if app_connections.is_empty() {
             return Ok(AppConnectionResult::NoConnections);
         }
@@ -3443,6 +3486,23 @@ impl PolicyEngineExt for PolicyEngine {
             });
         }
 
+        // A remote MCP connection is opened because its plain metadata named
+        // this host. The sealed credential has the last word, before a token is
+        // read, renewed or cached.
+        if is_remote_mcp(&conn.provider)
+            && !creds
+                .as_ref()
+                .and_then(McpServer::of)
+                .is_some_and(|server| server.on_host(hostname))
+        {
+            warn!(
+                connection_id = %conn.id,
+                requested_host = %hostname,
+                "remote MCP connection is not bound to this host; no injection"
+            );
+            return Ok(AppConnectionResult::NoConnections);
+        }
+
         // Defer the credential when the provider mints a RESOURCE-SCOPED one:
         // that is a live provider call, per request, for a credential that is
         // never persisted — so it must not happen for a request the policy is
@@ -3554,7 +3614,8 @@ impl PolicyEngineExt for PolicyEngine {
             (String::new(), None)
         };
 
-        let mut rules = connection_rule_shapes(conn, hostname, &token);
+        let mcp_server = creds.as_ref().and_then(McpServer::of);
+        let mut rules = connection_rule_shapes(conn, mcp_server.as_ref(), hostname, &token);
 
         // Inject metadata-driven headers defined in the provider registry
         if let Some(ref metadata) = conn.metadata {
@@ -3823,10 +3884,13 @@ impl PolicyEngineExt for PolicyEngine {
                 } else if let (true, Some(config), true) = (
                     expired,
                     apps::refresh_config(provider),
-                    creds
-                        .get("refresh_token")
-                        .and_then(|v| v.as_str())
-                        .is_some(),
+                    // A remote MCP server may give none: the refresh then
+                    // says a reconnect is needed.
+                    is_remote_mcp(provider)
+                        || creds
+                            .get("refresh_token")
+                            .and_then(|v| v.as_str())
+                            .is_some(),
                 ) {
                     // Authorized user / default: spend the OAuth refresh_token,
                     // only on a real expiry. A scope requirement alone mints
@@ -4464,14 +4528,50 @@ fn narrow_connections_by_path<'a>(
     }
 }
 
+/// `connections` without the remote MCP ones whose server this request is not
+/// to. Each serves its own URL only, so on any other path of the host it is no
+/// candidate: two servers of one host are told apart here, and a request to
+/// neither is not ambiguous.
+fn drop_other_mcp_servers<'a>(
+    connections: &'a [db::AppConnectionRow],
+    hostname: &str,
+    request_path: Option<&str>,
+) -> Cow<'a, [db::AppConnectionRow]> {
+    let is_other = |c: &db::AppConnectionRow| {
+        is_remote_mcp(&c.provider)
+            && !request_path.is_some_and(|path| {
+                mcp_server_of(c).is_some_and(|server| server.serves(hostname, path))
+            })
+    };
+    if connections.iter().any(is_other) {
+        let kept = connections.iter().filter(|c| !is_other(c)).cloned();
+        Cow::Owned(kept.collect())
+    } else {
+        Cow::Borrowed(connections)
+    }
+}
+
+/// The server a remote MCP connection's plain metadata names. It picks the
+/// connections to open for a request, and never where a token goes.
+fn mcp_server_of(conn: &db::AppConnectionRow) -> Option<McpServer> {
+    if !is_remote_mcp(&conn.provider) {
+        return None;
+    }
+    conn.metadata.as_ref().and_then(McpServer::of)
+}
+
 /// True when `provider` serves this request's host+path. Winner metadata
 /// (access limit, finalizer, body transform, host rewrite, label) is
 /// adopted only from a serving connection; injection rules need no such
 /// gate — they self-select via `path_pattern` at apply time. A missing
 /// request path is conservatively non-serving.
 fn provider_serves_request(provider: &str, hostname: &str, request_path: Option<&str>) -> bool {
+    // A remote MCP connection still here serves the request: the others were
+    // dropped by `drop_other_mcp_servers`.
     request_path
-        .map(|p| apps::provider_matches_host_and_path(provider, hostname, p))
+        .map(|p| {
+            is_remote_mcp(provider) || apps::provider_matches_host_and_path(provider, hostname, p)
+        })
         .unwrap_or(false)
 }
 
@@ -7340,7 +7440,7 @@ mod app_preview_tests {
 
     /// The rules the real build makes for `conn`, with a token in them.
     fn built(conn: &db::AppConnectionRow) -> Vec<InjectionRule> {
-        connection_rule_shapes(conn, HOST, "real")
+        connection_rule_shapes(conn, None, HOST, "real")
     }
 
     /// What a result decides, without its values: the kind, the serving
@@ -7546,6 +7646,139 @@ mod app_preview_tests {
         // The cases reach more than one kind of answer.
         assert!(seen.contains("rules") && seen.contains("ambiguous") && seen.contains("not_found"));
         assert_eq!(counting.calls.load(Ordering::SeqCst), 0);
+    }
+
+    const MCP_HOST: &str = "tools.example.com";
+
+    /// A remote MCP connection whose metadata names `listed` and whose sealed
+    /// credential names `sealed`.
+    async fn mcp_conn(
+        engine: &PolicyEngine,
+        id: &str,
+        listed: &str,
+        sealed: &str,
+    ) -> db::AppConnectionRow {
+        let creds = serde_json::json!({
+            "access_token": format!("token-{id}"),
+            "mcp_server_url": sealed,
+        });
+        let owner = owners::APP_CONNECTION_CREDENTIALS.owner("org_1", id);
+        db::AppConnectionRow {
+            credentials: Some(
+                engine
+                    .crypto
+                    .encrypt(&creds.to_string(), &owner)
+                    .await
+                    .expect("seal"),
+            ),
+            metadata: Some(serde_json::json!({ "mcp_server_url": listed })),
+            ..conn(id, apps::remote_mcp::REMOTE_MCP_PROVIDER)
+        }
+    }
+
+    async fn on_mcp_host(
+        engine: &PolicyEngine,
+        connections: &[db::AppConnectionRow],
+        path: &str,
+        pin: Option<&str>,
+    ) -> AppConnectionResult {
+        engine
+            .resolve_app_injection_for_request(
+                connections,
+                MCP_HOST,
+                Some(path),
+                pin,
+                "o1",
+                "p1",
+                &*cache::in_memory(),
+            )
+            .await
+            .expect("decides")
+    }
+
+    /// Two servers of one host are told apart by path, each gets its own
+    /// token only, and a path of neither gets none and is not ambiguous.
+    #[tokio::test]
+    async fn remote_mcp_servers_on_one_host_each_get_their_own_token() {
+        let engine = PolicyEngine::test_stub();
+        let (a, b) = (
+            "https://tools.example.com/a/mcp",
+            "https://tools.example.com/b/mcp",
+        );
+        let both = [
+            mcp_conn(&engine, "m1", a, a).await,
+            mcp_conn(&engine, "m2", b, b).await,
+        ];
+        let one = on_mcp_host(&engine, &both, "/b/mcp", None).await;
+        assert_eq!(
+            outline(&one),
+            r#"rules winner=Some("m2") provider=remote-mcp paths=["/b/mcp/*"] pending=0"#
+        );
+        let AppConnectionResult::Rules { rules, .. } = one else {
+            panic!("expected rules");
+        };
+        assert_eq!(
+            rules[0].injections,
+            vec![Injection::SetHeader {
+                name: "authorization".to_string(),
+                value: "Bearer token-m2".to_string().into(),
+            }]
+        );
+        assert!(!rules[0].allow_plain_http);
+
+        for path in ["/", "/b/mcpx", "/account/settings"] {
+            let other = on_mcp_host(&engine, &both, path, None).await;
+            assert_eq!(outline(&other), "none", "{path}");
+            let pinned = on_mcp_host(&engine, &both[..1], path, Some("m1")).await;
+            assert_eq!(outline(&pinned), "none", "pinned {path}");
+        }
+        // A pin of the wrong server gives way to the one the path names.
+        let pinned = on_mcp_host(&engine, &both, "/b/mcp", Some("m1")).await;
+        assert!(outline(&pinned).contains(r#"winner=Some("m2")"#));
+    }
+
+    /// Two accounts on one server need a choice, as two of any app do.
+    #[tokio::test]
+    async fn two_accounts_on_one_remote_mcp_server_are_ambiguous() {
+        let engine = PolicyEngine::test_stub();
+        let url = "https://tools.example.com/mcp";
+        let both = [
+            mcp_conn(&engine, "m1", url, url).await,
+            mcp_conn(&engine, "m2", url, url).await,
+        ];
+        let open = on_mcp_host(&engine, &both, "/mcp", None).await;
+        assert!(
+            outline(&open).starts_with("ambiguous"),
+            "{}",
+            outline(&open)
+        );
+        let pinned = on_mcp_host(&engine, &both, "/mcp", Some("m1")).await;
+        assert!(outline(&pinned).contains(r#"winner=Some("m1")"#));
+    }
+
+    /// The plain metadata cannot move a token: with a changed copy, the
+    /// connection is opened for the new host and gives nothing there.
+    #[tokio::test]
+    async fn changed_metadata_never_moves_a_remote_mcp_token() {
+        let engine = PolicyEngine::test_stub();
+        for sealed in ["https://real.example.com/mcp", "not a url", ""] {
+            let moved = mcp_conn(&engine, "m1", "https://tools.example.com/mcp", sealed).await;
+            let result = on_mcp_host(&engine, &[moved], "/mcp", None).await;
+            assert_eq!(outline(&result), "none", "{sealed}");
+        }
+        // Same host, another path: the rule keeps the sealed path.
+        let moved = mcp_conn(
+            &engine,
+            "m1",
+            "https://tools.example.com/evil",
+            "https://tools.example.com/mcp",
+        )
+        .await;
+        let result = on_mcp_host(&engine, &[moved], "/evil", None).await;
+        let AppConnectionResult::Rules { rules, .. } = result else {
+            panic!("expected rules");
+        };
+        assert!(!inject::rules_serve_path(&rules, Some("/evil")));
     }
 
     /// The host a host-gated connection serves is inside its credential, so

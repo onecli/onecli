@@ -10,6 +10,7 @@ use common::util::parse_jwt_exp;
 use inject::Injection;
 
 mod github;
+pub mod remote_mcp;
 pub use github::{github_target, GitHubTarget, GITHUB_APP_PROVIDER, GITHUB_PROVIDER};
 
 // ── Host rule ──────────────────────────────────────────────────────────
@@ -150,7 +151,8 @@ impl TenantTokenUrl {
 }
 
 /// A refresh destination controlled by the provider, never an arbitrary URL
-/// read from a connection. Tenant endpoints have no fixed fallback.
+/// read from a connection, except [`TokenEndpoint::Connection`]. Tenant
+/// endpoints have no fixed fallback.
 #[derive(Debug, Clone, Copy)]
 pub enum TokenEndpoint {
     Fixed {
@@ -160,6 +162,11 @@ pub enum TokenEndpoint {
         alternates: &'static [&'static str],
     },
     Tenant(TenantTokenUrl),
+    /// The connection's own sealed credential names the endpoint and the
+    /// client registered there (remote MCP servers). Spent only by
+    /// `proxy::remote_mcp`, which dials it through the egress guard;
+    /// [`refresh_access_token`] refuses it.
+    Connection,
 }
 
 /// Lifetimes requested on every renewal, in seconds. Some older OAuth clients
@@ -207,6 +214,7 @@ impl RefreshConfig {
     #[must_use]
     pub fn endpoint_for_connection(&self, creds: &serde_json::Value) -> Option<String> {
         match self.endpoint {
+            TokenEndpoint::Connection => None,
             TokenEndpoint::Tenant(tenant) => {
                 let host = creds.get(tenant.host_field).and_then(|v| v.as_str())?;
                 tenant.url_for(host)
@@ -322,6 +330,22 @@ static ATLASSIAN_REFRESH: RefreshConfig = RefreshConfig {
     client_id_env: "ATLASSIAN_CLIENT_ID",
     client_secret_env: "ATLASSIAN_CLIENT_SECRET",
     body_format: TokenBodyFormat::Json,
+    client_auth: ClientCredentialMethod::Body,
+    max_lifetime_secs: None,
+    stale_token_error_codes: &[],
+};
+
+/// Refresh config for remote MCP servers. It holds nothing about the server:
+/// its token endpoint and client are the connection's own
+/// (`TokenEndpoint::Connection`), so the env vars are never read.
+/// It lists no refusal codes: a remote MCP server's 401 is itself the
+/// refusal of the token (`proxy::stale_token::refused_token`).
+static REMOTE_MCP_REFRESH: RefreshConfig = RefreshConfig {
+    endpoint: TokenEndpoint::Connection,
+    requested_lifetimes: None,
+    client_id_env: "",
+    client_secret_env: "",
+    body_format: TokenBodyFormat::Form,
     client_auth: ClientCredentialMethod::Body,
     max_lifetime_secs: None,
     stale_token_error_codes: &[],
@@ -1835,6 +1859,18 @@ static APP_PROVIDERS: &[AppProvider] = &[
             credential_host_field: Some("host"),
         }],
         refresh: None,
+        metadata_headers: &[],
+        credential_headers: &[],
+        credential_params: &[],
+        host_rewrite: None,
+        finalizer: None,
+        body_transform: None,
+    },
+    AppProvider {
+        provider: remote_mcp::REMOTE_MCP_PROVIDER,
+        display_name: "MCP server",
+        host_rules: remote_mcp::REMOTE_MCP_HOST_RULES,
+        refresh: Some(&REMOTE_MCP_REFRESH),
         metadata_headers: &[],
         credential_headers: &[],
         credential_params: &[],
@@ -3585,6 +3621,17 @@ fn token_endpoint_error(
     } else {
         anyhow::anyhow!("{detail}")
     }
+}
+
+/// The refusal of a token endpoint whose client is the connection's own (a
+/// remote MCP server): a refused client is dead with the credential, and a
+/// reconnect registers a new one.
+#[must_use]
+pub fn connection_token_refusal(
+    status: reqwest::StatusCode,
+    body: &serde_json::Value,
+) -> anyhow::Error {
+    token_endpoint_error("token refresh", TokenClient::Connection, status, body)
 }
 
 /// Whether a token endpoint's error means the stored credential itself is

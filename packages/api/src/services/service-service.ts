@@ -1,6 +1,10 @@
 import { db } from "@onecli/db";
 import type { Prisma } from "@onecli/db";
 import { getApp } from "../apps/registry";
+import {
+  REMOTE_MCP_PROVIDER,
+  mcpServerUrlOf,
+} from "../apps/oauth/mcp/server-url";
 import { hostPatternsOf } from "../apps/app-permissions";
 import { getAppPermissionDefinition } from "../apps/app-permissions";
 import { isLlmProviderId, LLM_PROVIDER_IDS } from "../llm/registry";
@@ -147,6 +151,8 @@ export const connectionSelect = {
   lastUsedAt: true,
   enabled: true,
   deletedAt: true,
+  // For the host of the server a remote MCP connection signed in to.
+  metadata: true,
 } satisfies Prisma.AppConnectionSelect;
 
 export type SecretServiceRow = Prisma.SecretGetPayload<{
@@ -169,6 +175,18 @@ export const appHosts = (provider: string): string[] => {
     }
   }
   return [...hosts].sort();
+};
+
+/**
+ * The hosts the gateway uses a connection for. A remote MCP connection has
+ * no catalog: its one host is its server's, from its own metadata.
+ */
+const connectionHosts = (
+  row: Pick<ConnectionServiceRow, "provider" | "metadata">,
+): string[] => {
+  if (row.provider !== REMOTE_MCP_PROVIDER) return appHosts(row.provider);
+  const url = mcpServerUrlOf(row.metadata);
+  return url && URL.canParse(url) ? [new URL(url).hostname] : [];
 };
 
 /** A host or path pattern with each `*` filled, so it names one real place. */
@@ -261,7 +279,7 @@ export const connectionToService = (
   kind: "app",
   name: row.label ?? getApp(row.provider)?.name ?? row.provider,
   app: row.provider,
-  hosts: appHosts(row.provider),
+  hosts: connectionHosts(row),
   state: connectionState(row),
   permissionSummary: summarize(permissions, row.provider),
   allowPlainHttp: row.allowPlainHttp,

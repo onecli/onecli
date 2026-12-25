@@ -2223,7 +2223,7 @@ async fn forward_request_metered<B: RequestBody>(
                 proxy_ctx.workspace_id.as_deref(),
             ) {
                 (Some(rejected), Some(organization_id), Some(workspace_id))
-                    if super::stale_token::is_stale(target.config, &first_headers, &head) =>
+                    if super::stale_token::refused_token(target, &first_headers, &head) =>
                 {
                     super::stale_token::recover(
                         engine,

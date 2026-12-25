@@ -198,25 +198,47 @@ pub(crate) async fn refresh_oauth_token(
         return RefreshOutcome::NeedsReconnect;
     }
 
+    let remote_mcp = apps::remote_mcp::is_remote_mcp(refresh.provider);
     let Some(refresh_token) = current
         .get("refresh_token")
         .and_then(Value::as_str)
         .map(str::to_string)
     else {
+        // A remote MCP server that gives no refresh token: only signing in
+        // again gets a new one, so an expired token is never sent. Flagged on
+        // the expiry alone, a fact of the row, not on one refusal.
+        if remote_mcp {
+            return if usable_token(&current, now_secs(), None).is_some() {
+                RefreshOutcome::NeedsReconnect
+            } else {
+                flag_refused(
+                    tx,
+                    refresh.connection_id,
+                    refresh.provider,
+                    &stored.credentials,
+                )
+                .await
+            };
+        }
         // The row moved on to a credential with nothing to refresh with; the
         // caller falls back to what it had, as it always did.
         return RefreshOutcome::Unavailable;
     };
 
     // Only the request that actually spends looks up the OAuth client; the
-    // ones that found a fresh token above never needed it.
-    let byoc = engine
-        .resolve_byoc_credentials(
-            refresh.workspace_id,
-            refresh.provider,
-            refresh.connection_id,
-        )
-        .await;
+    // ones that found a fresh token above never needed it. A remote MCP
+    // connection's client is in its own credential.
+    let byoc = if remote_mcp {
+        None
+    } else {
+        engine
+            .resolve_byoc_credentials(
+                refresh.workspace_id,
+                refresh.provider,
+                refresh.connection_id,
+            )
+            .await
+    };
 
     // Detached from the request: once the provider is asked, the answer must
     // reach the database even if the request that asked is gone. The task owns
@@ -236,15 +258,16 @@ pub(crate) async fn refresh_oauth_token(
             Some((id, secret)) => (Some(id.as_str()), Some(secret.as_str())),
             None => (None, None),
         };
-        let (access_token, expires_at, rotated) = match apps::refresh_access_token(
-            config,
-            &refresh_token,
-            byoc_id,
-            byoc_secret,
-            &current,
-        )
-        .await
-        {
+        let minted = if remote_mcp {
+            crate::remote_mcp::renew(&refresh_token, &current)
+                .await
+                .map(|new| (new.access_token, new.expires_at, new.refresh_token))
+        } else {
+            apps::refresh_access_token(config, &refresh_token, byoc_id, byoc_secret, &current)
+                .await
+                .map(|(token, expires_at, rotated)| (token, Some(expires_at), rotated))
+        };
+        let (access_token, expires_at, rotated) = match minted {
             Ok(minted) => minted,
             Err(e) if e.is::<apps::CredentialRevoked>() => {
                 return flag_refused(tx, &connection_id, &provider, &stored).await;
@@ -278,7 +301,7 @@ pub(crate) async fn refresh_oauth_token(
         // it. Serving it costs nothing even when the row moved on.
         RefreshOutcome::Token {
             access_token,
-            expires_at: Some(expires_at),
+            expires_at,
         }
     });
 
