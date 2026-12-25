@@ -13,7 +13,7 @@ import {
 } from "@1password/sdk";
 import { createHash } from "node:crypto";
 import {
-  Agent,
+  EnvHttpProxyAgent,
   fetch as undiciFetch,
   Headers as undiciHeaders,
   Request as undiciRequest,
@@ -71,8 +71,9 @@ const errCause = (err: unknown): string | undefined => {
 // error sending request". We pin every SDK call onto one self-consistent undici
 // (its fetch + Request/Response/Headers + a dedicated Agent passed per request,
 // so the global dispatcher is never touched), restoring the originals after.
+// The Agent honours HTTP(S)_PROXY and NO_PROXY like the global one (#677).
 // See https://github.com/1Password/onepassword-sdk-js/issues/134.
-const sdkAgent = new Agent();
+const sdkAgent = new EnvHttpProxyAgent();
 const pinnedFetch = ((
   input: Parameters<typeof undiciFetch>[0],
   init?: Parameters<typeof undiciFetch>[1],
