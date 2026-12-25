@@ -5,6 +5,7 @@ const state = vi.hoisted(() => ({
   findManyArgs: null as { take?: number } | null,
   groupByIds: [] as string[],
   asked: [] as string[],
+  rows: [] as Record<string, unknown>[],
 }));
 
 vi.mock("@onecli/db", () => ({
@@ -33,10 +34,20 @@ vi.mock("./gateway-approvals", () => ({
   decideApprovalAtGateway: async () => ({}),
   listPendingApprovalsAtGateway: async (actor: { workspaceId: string }) => {
     state.asked.push(actor.workspaceId);
-    return [];
+    return state.rows;
   },
   // The door is set up here: asking for it refuses nothing.
   requireGatewayDoor: () => ({ origin: "http://gw-internal", secret: "" }),
+}));
+
+vi.mock("./agent-session-live", () => ({
+  sessionNamesIn: async () => new Map<string, string>(),
+}));
+
+vi.mock("./held-call-standing", () => ({
+  assertHeldCallsStand: async () => {},
+  heldCallStandings: async (_scope: unknown, rows: readonly { id: string }[]) =>
+    new Map(rows.map((row) => [row.id, "stands" as const])),
 }));
 
 vi.mock("./always-allow-service", () => ({ alwaysAllowApprovals: vi.fn() }));
@@ -60,6 +71,7 @@ beforeEach(() => {
   state.findManyArgs = null;
   state.groupByIds = [];
   state.asked = [];
+  state.rows = [];
 });
 
 describe("listVaultApprovals with no vault named", () => {
@@ -77,5 +89,65 @@ describe("listVaultApprovals with no vault named", () => {
     const { truncated } = await listVaultApprovals(CALLER, undefined);
     expect(state.asked).toHaveLength(3);
     expect(truncated).toBe(false);
+  });
+});
+
+describe("listVaultApprovals display details", () => {
+  it("returns gateway displayDetails as request.details and ignores summary.details", async () => {
+    state.rows = [
+      {
+        id: "ap-display",
+        method: "PATCH",
+        host: "sf.example.com",
+        path: "/sobjects/Opportunity/006A",
+        kept: true,
+        state: "waiting",
+        sendFailure: null,
+        command: null,
+        commandOnly: false,
+        commandReadsOnly: false,
+        summary: {
+          action: "Update Opportunity",
+          details: [{ label: "Legacy summary", value: "must not be used" }],
+        },
+        displayDetails: [
+          { label: "Opportunity", text: "Big deal" },
+          { label: "Amount", text: "100 → 900" },
+        ],
+        createdAt: "2026-01-01T00:02:00Z",
+        expiresAt: "2026-01-01T00:17:00Z",
+      },
+      {
+        id: "ap-empty",
+        method: "POST",
+        host: "api.example.com",
+        path: "/v1/items",
+        kept: false,
+        state: "waiting",
+        sendFailure: null,
+        command: null,
+        commandOnly: false,
+        commandReadsOnly: false,
+        summary: {
+          action: "Create item",
+          details: [{ label: "Legacy summary", value: "must not be used" }],
+        },
+        displayDetails: null,
+        createdAt: "2026-01-01T00:01:00Z",
+        expiresAt: "2026-01-01T00:04:00Z",
+      },
+    ];
+
+    const { approvals } = await listVaultApprovals(CALLER, "v1");
+    expect(approvals.map((a) => [a.id, a.request.details])).toEqual([
+      [
+        "ap-display",
+        [
+          { label: "Opportunity", text: "Big deal" },
+          { label: "Amount", text: "100 → 900" },
+        ],
+      ],
+      ["ap-empty", []],
+    ]);
   });
 });

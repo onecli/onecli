@@ -182,6 +182,7 @@ const held = (id: string, vault: string, session: string, minute: number) => ({
     action: "Create thing",
     details: [{ label: "Name", value: `thing ${id}` }],
   },
+  displayDetails: [{ label: "Name", text: `thing ${id}` }],
   app: "example",
   ruleId: null,
   alwaysAllowTool: null,
@@ -198,6 +199,7 @@ let pending: (ReturnType<typeof held> & {
   command?: unknown;
   commandOnly?: boolean;
   commandReadsOnly?: unknown;
+  displayDetails?: { label: string; text: string }[] | null;
 })[] = [];
 /** Requests the stub gateway answered or ended: it holds them no more. */
 const settledAtGateway = new Set<string>();
