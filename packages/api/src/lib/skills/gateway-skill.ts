@@ -1006,6 +1006,14 @@ credential env vars or config fields. The same error-handling rules apply:
 if auth fails, show the error's \`url\`, so your person can give your
 session the service.
 
+Any remote MCP server that signs in with OAuth can be connected this way,
+not only the built-in apps: your person adds it in the OneCLI dashboard
+(**Add service**, then **MCP server**) with the server's URL, and signs in
+there. The gateway then adds the token to your requests to that URL and
+to any path under it, and renews it. If the server answers 401 through the
+gateway, the sign-in has ended: ask your person to open the service in the
+dashboard and connect it again.
+
 `;
 
 const RULES = `## Rules

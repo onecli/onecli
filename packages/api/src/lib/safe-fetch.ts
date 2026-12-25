@@ -22,6 +22,34 @@ export type SafeFetchResult =
   | { ok: true; status: number; body: string }
   | { ok: false; reason: string };
 
+/** A {@link safeRequest} answer: the same, with the response's headers. */
+export type SafeRequestResult =
+  | {
+      ok: true;
+      status: number;
+      body: string;
+      /** A response header by name; null when absent. */
+      header: (name: string) => string | null;
+    }
+  | { ok: false; reason: string };
+
+/** `safeRequest`, or a stand-in a test passes in its place. */
+export type SafeRequester = (
+  rawUrl: string,
+  request?: SafeRequest,
+) => Promise<SafeRequestResult>;
+
+/**
+ * What a request sends, for a caller that does more than read a document
+ * (an OAuth token or registration request). The guards are the same.
+ */
+export interface SafeRequest {
+  method?: "GET" | "POST";
+  /** Sent as they are, next to the user agent. Never logged. */
+  headers?: Record<string, string>;
+  body?: string;
+}
+
 /** `safeFetch`, or a stand-in a test passes in its place. */
 export type SafeFetcher = (rawUrl: string) => Promise<SafeFetchResult>;
 
@@ -82,10 +110,20 @@ const isPrivateAddress = (ip: string): boolean => {
   return isIP(ip) === 4 ? isPrivateV4(ip) : isPrivateV6(ip);
 };
 
-export const safeFetch = async (
+export const safeFetch = (
   rawUrl: string,
   resolve: AddressLookup = resolveAll,
-): Promise<SafeFetchResult> => {
+): Promise<SafeFetchResult> => safeRequest(rawUrl, {}, resolve);
+
+/**
+ * {@link safeFetch} for a request with a method, headers or a body, whose
+ * answer's headers are read too. Every guard is the same one.
+ */
+export const safeRequest = async (
+  rawUrl: string,
+  request: SafeRequest = {},
+  resolve: AddressLookup = resolveAll,
+): Promise<SafeRequestResult> => {
   let url: URL;
   try {
     url = new URL(rawUrl);
@@ -122,7 +160,7 @@ export const safeFetch = async (
 
   const dispatcher = new Agent({ connect: { lookup: pinnedLookup(pinned) } });
   try {
-    return await fetchCapped(url, dispatcher);
+    return await fetchCapped(url, dispatcher, request);
   } finally {
     void dispatcher.close();
   }
@@ -131,14 +169,17 @@ export const safeFetch = async (
 const fetchCapped = async (
   url: URL,
   dispatcher: Agent,
-): Promise<SafeFetchResult> => {
+  request: SafeRequest,
+): Promise<SafeRequestResult> => {
   let res: Awaited<ReturnType<typeof undiciFetch>>;
   try {
     res = await undiciFetch(url, {
       dispatcher,
       redirect: "manual",
       signal: AbortSignal.timeout(10_000),
-      headers: { "user-agent": ONECLI_USER_AGENT },
+      method: request.method ?? "GET",
+      headers: { ...request.headers, "user-agent": ONECLI_USER_AGENT },
+      ...(request.body === undefined ? {} : { body: request.body }),
     });
   } catch {
     return { ok: false, reason: "Request failed or timed out" };
@@ -162,5 +203,6 @@ const fetchCapped = async (
     ok: true,
     status: res.status,
     body: read.ok ? new TextDecoder().decode(read.bytes) : "",
+    header: (name) => res.headers.get(name),
   };
 };

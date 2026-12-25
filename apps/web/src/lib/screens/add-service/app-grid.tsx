@@ -49,6 +49,9 @@ const NOUNS = {
   database: { one: "database", many: "databases", an: "a database" },
 } as const;
 
+/** The app that stands for any remote MCP server. */
+const ANY_MCP_SERVER = "remote-mcp";
+
 /** Whether an app of the catalogue is in a view. */
 export const inAppGridView = (app: App, view: AppGridView): boolean =>
   view === "all" || app.database;
@@ -113,10 +116,16 @@ export const AppGrid = ({
     );
 
   // An app the organization does not let this vault connect is not offered.
+  const offered = apps.data.filter(
+    (app) => app.available && inAppGridView(app, view),
+  );
   const shown = appsPage(
     [
       ...extra,
-      ...apps.data.filter((app) => app.available && inAppGridView(app, view)),
+      // "MCP server" stands for any server, not one app: it leads the grid,
+      // where a person looking for a server no tile names will find it.
+      ...offered.filter((app) => app.id === ANY_MCP_SERVER),
+      ...offered.filter((app) => app.id !== ANY_MCP_SERVER),
     ],
     query,
     page,

@@ -105,8 +105,15 @@ fn target_matches(
             tools,
             methods,
         } => {
-            request.winning_connection_id.as_deref() == Some(id.as_str())
-                && (!tools.is_empty() || methods.allows(&request.method))
+            if request.winning_connection_id.as_deref() != Some(id.as_str()) {
+                return false;
+            }
+            // A remote MCP server is in no catalog: its URL decided that the
+            // connection serves this request, and it has no tools to narrow by.
+            if apps::remote_mcp::is_remote_mcp(provider) {
+                return tools.is_empty() && methods.allows(&request.method);
+            }
+            (!tools.is_empty() || methods.allows(&request.method))
                 && super::catalog::app_target_matches(
                     provider,
                     tools,
@@ -501,6 +508,33 @@ mod tests {
             profile_id: None,
             injected_secret_ids: Vec::new(),
         }
+    }
+
+    /// A remote MCP server's host is in no catalog: its rows decide by the
+    /// connection that serves the request, and never another connection's.
+    #[test]
+    fn a_remote_mcp_row_decides_for_the_connection_that_serves() {
+        use super::super::types::MethodFilter;
+        let of = |id: &str| Target::Connection {
+            id: id.to_string(),
+            provider: "remote-mcp".to_string(),
+            tools: Vec::new(),
+            methods: MethodFilter::parse(None),
+        };
+        let mut req = request();
+        req.host = "mcp.example.com".to_string();
+        req.path = "/mcp".to_string();
+        req.method = "POST".to_string();
+        let hits = |target: Target, req: &PolicyRequest| {
+            let mut rule = matching_rule("m", 2, Action::Block);
+            rule.targets = vec![target];
+            target_matches(&rule.targets[0], &rule, req, ConditionBody::None)
+        };
+        assert!(!hits(of("mcp-1"), &req));
+
+        req.winning_connection_id = Some("mcp-1".to_string());
+        assert!(hits(of("mcp-1"), &req));
+        assert!(!hits(of("mcp-2"), &req));
     }
 
     /// Two rules sharing a priority resolve by their STABLE id (lower first),

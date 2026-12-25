@@ -7,6 +7,10 @@ import { appConnectPreview } from "@/lib/link-previews";
 import { ConnectFlow } from "../_components/connect-flow";
 import { ConnectLayout } from "../_components/connect-layout";
 import { ConnectUpdated } from "../_components/connect-updated";
+import { McpServerFlow } from "../_components/mcp-server-flow";
+
+/** The app that stands for any remote MCP server. */
+const REMOTE_MCP = "remote-mcp";
 
 interface Props {
   params: Promise<{ provider: string }>;
@@ -75,6 +79,25 @@ export default async function ConnectPage({ params, searchParams }: Props) {
     );
   }
 
+  // A remote MCP server starts from its URL, not from a sign-in OneCLI
+  // already knows. Connecting one again skips the form: the service says
+  // which server it is.
+  const remoteMcp = provider === REMOTE_MCP;
+  if (remoteMcp && status !== "success" && !connectionId) {
+    return (
+      <McpServerFlow
+        app={{
+          id: app.id,
+          name: app.name,
+          icon: app.icon,
+          darkIcon: app.darkIcon,
+        }}
+        errorMessage={status === "error" ? message : undefined}
+        vaultId={vaultId}
+      />
+    );
+  }
+
   const missingScopes = new Set((missing ?? "").split(" "));
   const missingPermissions = describeScopes(provider, (scope) =>
     missingScopes.has(scope),
@@ -131,7 +154,7 @@ export default async function ConnectPage({ params, searchParams }: Props) {
             ? app.connectionMethod.accessLevels
             : undefined,
       }}
-      hasDefaults={hasEnvDefaults || hasAppConfig}
+      hasDefaults={remoteMcp || hasEnvDefaults || hasAppConfig}
       status={status === "success" || status === "error" ? status : undefined}
       errorMessage={message}
       connectionId={connectionId}

@@ -44,6 +44,7 @@ pub mod refresh;
 pub mod relay;
 #[cfg(test)]
 mod release_check_pg_test;
+mod remote_mcp;
 pub mod request_path;
 pub mod response;
 #[cfg(test)]

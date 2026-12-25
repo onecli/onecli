@@ -62,6 +62,7 @@ import {
 } from "../services/connection-service";
 import { connectGitHubInstallation } from "../services/github-installation-connect-service";
 import { disconnectOwnedConnection, patchOwnedConnection } from "./connections";
+import { registerRemoteMcpRoutes } from "./remote-mcp";
 import { getConnectionHooks } from "../providers";
 import {
   getAppConfig,
@@ -307,6 +308,10 @@ export const appRoutes = () => {
   // ── /apps/github-app/… ── shared GitHub App installations ──────────────
   // Before GET /:provider so the static segments aren't swallowed.
   registerGitHubAppShareRoutes(app, authMiddleware, "workspace");
+
+  // ── /apps/remote-mcp/… ── an MCP server connected from its URL ─────────
+  // Before the /:provider routes: its sign-in is not the generic OAuth one.
+  registerRemoteMcpRoutes(app, authMiddleware);
 
   // ── GET /apps/:provider ── single app detail ───────────────────────────
   app.get("/:provider", authMiddleware, async (c) => {
