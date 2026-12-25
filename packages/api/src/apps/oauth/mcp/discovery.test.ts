@@ -92,6 +92,44 @@ describe("discovering an MCP server's sign-in", () => {
     expect(asked[0]?.request?.headers).not.toHaveProperty("authorization");
   });
 
+  it("reads the Bearer challenge among others, in any order", async () => {
+    // Somewhere no well-known address would find it.
+    const elsewhere = "https://mcp.example.com/meta/resource";
+    for (const header of [
+      `Basic realm="x", Bearer resource_metadata="${elsewhere}", scope="read"`,
+      `Bearer resource_metadata="${elsewhere}", scope="read", Basic realm="x"`,
+      `Negotiate, bearer scope="read", resource_metadata="${elsewhere}"`,
+      `Basic realm="a, Bearer b", Bearer scope="read", resource_metadata="${elsewhere}"`,
+    ]) {
+      const { request } = web({
+        [SERVER]: { status: 401, headers: { "www-authenticate": header } },
+        [elsewhere]: { status: 200, body: resourceDoc },
+        [SERVER_DOC]: { status: 200, body: serverDoc },
+      });
+      const found = await discoverMcpServer(SERVER, request);
+      expect(found.scopes, header).toEqual(["read"]);
+    }
+  });
+
+  it("takes nothing from a challenge that is not Bearer", async () => {
+    const elsewhere = "https://mcp.example.com/meta/resource";
+    for (const header of [
+      `Basic realm="x", resource_metadata="${elsewhere}", scope="read"`,
+      `Bearer realm="x", Digest resource_metadata="${elsewhere}", scope="read"`,
+      `Basic realm="Bearer resource_metadata=\\"${elsewhere}\\""`,
+    ]) {
+      const { request, asked } = web({
+        [SERVER]: { status: 401, headers: { "www-authenticate": header } },
+        [elsewhere]: { status: 200, body: resourceDoc },
+        [RESOURCE_DOC]: { status: 200, body: resourceDoc },
+        [SERVER_DOC]: { status: 200, body: serverDoc },
+      });
+      const found = await discoverMcpServer(SERVER, request);
+      expect(found.scopes, header).toEqual(["read", "write"]);
+      expect(asked.map((one) => one.url)).not.toContain(elsewhere);
+    }
+  });
+
   it("finds the resource document at its well-known address", async () => {
     const { request } = web({
       [SERVER]: { status: 401 },

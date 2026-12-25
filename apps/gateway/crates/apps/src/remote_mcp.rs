@@ -39,6 +39,20 @@ pub fn is_remote_mcp(provider: &str) -> bool {
     provider == REMOTE_MCP_PROVIDER
 }
 
+/// The one port a remote MCP server is on: its URL names none.
+pub const SERVER_PORT: u16 = 443;
+
+/// Drop the remote MCP connections from `connections` for a request to
+/// another port than the server's. The gateway resolves by host name, and a
+/// built-in app's hosts are its provider's own on every port. A remote MCP
+/// server's host is whatever a person pasted: another port there is another
+/// service, and the token is not for it.
+pub fn drop_off_port<T>(connections: &mut Vec<T>, port: u16, provider: impl Fn(&T) -> &str) {
+    if port != SERVER_PORT {
+        connections.retain(|connection| !is_remote_mcp(provider(connection)));
+    }
+}
+
 /// The host and path one connection's token may go to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServer {
@@ -123,6 +137,19 @@ impl McpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_port_of_the_host_has_no_remote_mcp_connection() {
+        let all = || vec!["github", REMOTE_MCP_PROVIDER, "notion"];
+        let mut on_default = all();
+        drop_off_port(&mut on_default, 443, |provider| provider);
+        assert_eq!(on_default, all());
+        for port in [80, 8443, 0] {
+            let mut elsewhere = all();
+            drop_off_port(&mut elsewhere, port, |provider| provider);
+            assert_eq!(elsewhere, vec!["github", "notion"], "{port}");
+        }
+    }
 
     fn server(url: &str) -> McpServer {
         McpServer::parse(url).expect("a server URL")

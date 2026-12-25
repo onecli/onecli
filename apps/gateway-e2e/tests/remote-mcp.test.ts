@@ -106,6 +106,9 @@ describe("a remote MCP server", () => {
         { authority: `${MCP_HOST}:443`, path: "/mcpx" },
         { authority: `${MCP_HOST}:443`, path: "/" },
         { authority: `${MCP_HOST}:443`, path: "/other/mcp" },
+        // The server's own path on another port of its host: another
+        // service, which the token is not for.
+        { authority: `${MCP_HOST}:8443`, path: "/mcp" },
         // The same path on a host the connection does not name.
         { authority: `other.remote-e2e.example:443`, path: "/mcp" },
       ]);

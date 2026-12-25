@@ -1,38 +1,25 @@
 import { z } from "zod";
-import { apiFetch } from "@/lib/api-fetch";
-import { vaultScope } from "@/lib/api/client";
+import { v2Post } from "./v2-client";
 
 const prepared = z.object({ id: z.string(), url: z.string() });
 
-const refusal = z.object({ error: z.object({ message: z.string() }) });
-
-export type PrepareMcpServerResult =
-  | { ok: true; server: z.infer<typeof prepared> }
-  | { ok: false; message: string };
+export type PreparedMcpServer = z.infer<typeof prepared>;
 
 /**
- * Make a remote MCP server ready to sign in to, from its URL. A refusal
- * comes back with the server's own sentence, written for a person.
+ * Make a remote MCP server ready to sign in to, from its URL, in one vault.
+ * A refusal throws the `/v2` error, with the API's own sentence, written
+ * for a person (`refusalText`).
  */
-export const prepareMcpServer = async (
-  body: { url: string },
-  vaultId?: string,
-): Promise<PrepareMcpServerResult> => {
-  const res = await apiFetch("/v1/apps/remote-mcp/servers", {
-    ...vaultScope(vaultId),
-    method: "POST",
-    body: JSON.stringify(body),
-  });
-  const json: unknown = await res.json().catch(() => null);
-  if (res.ok) {
-    const server = prepared.safeParse(json);
-    if (server.success) return { ok: true, server: server.data };
-  }
-  const refused = refusal.safeParse(json);
-  return {
-    ok: false,
-    message: refused.success
-      ? refused.data.error.message
-      : "This server could not be set up. Try again.",
-  };
-};
+export const prepareMcpServer = async ({
+  vaultId,
+  url,
+}: {
+  vaultId: string;
+  url: string;
+}): Promise<PreparedMcpServer> =>
+  prepared.parse(
+    await v2Post<unknown>(
+      `/vaults/${encodeURIComponent(vaultId)}/mcp-servers`,
+      { url },
+    ),
+  );

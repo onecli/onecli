@@ -12,11 +12,14 @@ OneCLI reads the server's sign-in details from the URL, registers itself as a cl
 
 Connect the same server twice to use two accounts. Each sign-in is its own service.
 
+OneCLI registers itself anew each time you enter a URL. If a server forgets OneCLI and its sign-in page says the client is unknown, enter the server's URL again.
+
 ## What the gateway does
 
-- It adds the token to requests for the server's URL and any path under it. A server at `https://mcp.example.com/mcp` gets its token on `/mcp` and `/mcp/messages`, never on `/mcpx`, another host or plain `http`.
+- It adds the token to requests for the server's URL and any path under it. A server at `https://mcp.example.com/mcp` gets its token on `/mcp` and `/mcp/messages`, never on `/mcpx`, another host, another port or plain `http`.
 - It renews the token before it ends, at the token address the server published when you connected.
-- When the server refuses to renew, the service shows **Reconnect**. Sign in again from the service's page. Its permissions stay as they were.
+- It also renews the token when the server answers 401 to it, which is how a server that gives a token no end date says the token is over. The agent's next call carries the new token. A call with no body is sent again by the gateway itself.
+- When the server refuses to renew, or gave nothing to renew with, the service shows **Reconnect** or the agent is told to ask you. Sign in again from the service's page. Its permissions stay as they were.
 
 The agent is never given the token. Point the agent's MCP client at the server's URL with no authentication.
 

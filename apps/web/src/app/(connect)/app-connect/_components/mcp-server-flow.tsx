@@ -5,8 +5,9 @@ import { Loader2 } from "lucide-react";
 import { Button } from "@onecli/ui/components/button";
 import { Input } from "@onecli/ui/components/input";
 import { Label } from "@onecli/ui/components/label";
+import { usePrepareMcpServer } from "@/hooks/use-prepare-mcp-server";
 import { API_ORIGIN, getAuthToken } from "@/lib/api-fetch";
-import { prepareMcpServer } from "@/lib/api/mcp-servers";
+import { refusalText } from "@/lib/api/v2-client";
 import { ConnectLayout } from "./connect-layout";
 
 interface McpServerFlowProps {
@@ -30,33 +31,39 @@ export const McpServerFlow = ({
   const [error, setError] = useState(errorMessage ?? "");
   const [working, setWorking] = useState(false);
   const submittingRef = useRef(false);
+  const prepare = usePrepareMcpServer();
 
   const canSubmit = url.trim() !== "" && !working;
 
   const submit = async () => {
     if (!canSubmit || submittingRef.current) return;
+    if (!vaultId) {
+      setError("Open a vault, choose Add service, then MCP server.");
+      return;
+    }
     submittingRef.current = true;
     setWorking(true);
     setError("");
+    // The form is given back on every way out but one: the browser leaving
+    // for the sign-in, where the spinner stays until it has gone.
+    let leaving = false;
     try {
-      const result = await prepareMcpServer({ url: url.trim() }, vaultId);
-      if (!result.ok) {
-        setError(result.message);
-        return;
-      }
-      const params = new URLSearchParams({ server: result.server.id });
+      const server = await prepare.mutateAsync({ vaultId, url: url.trim() });
+      const params = new URLSearchParams({ server: server.id });
       if (name.trim()) params.set("name", name.trim());
       const token = await getAuthToken();
       if (token) params.set("_token", token);
-      if (vaultId) params.set("_workspace", vaultId);
-      // The spinner stays until the browser leaves for the sign-in.
+      params.set("_workspace", vaultId);
       window.location.href = `${API_ORIGIN}/v1/apps/${app.id}/authorize?${params}`;
-      return;
-    } catch {
-      setError("OneCLI could not be reached. Try again.");
+      leaving = true;
+    } catch (refused) {
+      setError(refusalText(refused));
+    } finally {
+      if (!leaving) {
+        submittingRef.current = false;
+        setWorking(false);
+      }
     }
-    submittingRef.current = false;
-    setWorking(false);
   };
 
   return (

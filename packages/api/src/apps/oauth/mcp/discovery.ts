@@ -102,10 +102,36 @@ const cleanScopes = (scopes: readonly string[]): string[] =>
     MAX_SCOPES,
   );
 
-/** One quoted parameter of a `Bearer` challenge. */
+/** Where another challenge starts: `, Scheme` before a parameter or the end. */
+const NEXT_CHALLENGE =
+  /,\s*[A-Za-z][\w-]*(?=\s*$|\s*,|\s+[\w-]+\s*=|\s+[\w+/.~-]+=*\s*(?:,|$))/;
+
+/**
+ * The parameters of the `Bearer` challenge in a `WWW-Authenticate` header,
+ * which may list several challenges (`Basic realm="x", Bearer ...`), in any
+ * order. null when none is `Bearer`.
+ */
+const bearerChallenge = (header: string | null): string | null => {
+  if (!header) return null;
+  // Schemes are looked for outside quoted values, which may hold anything.
+  const outside = header.replace(
+    /"(?:[^"\\]|\\.)*"/g,
+    (quoted) => `"${"x".repeat(quoted.length - 2)}"`,
+  );
+  const start = /(?:^|,)\s*bearer(?:\s+|$)/i.exec(outside);
+  if (!start) return null;
+  const from = start.index + start[0].length;
+  const next = NEXT_CHALLENGE.exec(outside.slice(from));
+  return header.slice(from, next ? from + next.index : undefined);
+};
+
+/** One quoted parameter of the `Bearer` challenge. */
 const challengeParam = (header: string | null, name: string): string | null => {
-  if (!header || !/^\s*bearer\b/i.test(header)) return null;
-  return new RegExp(`\\b${name}="([^"]*)"`, "i").exec(header)?.[1] ?? null;
+  const params = bearerChallenge(header);
+  if (params === null) return null;
+  return (
+    new RegExp(`(?:^|[\\s,])${name}="([^"]*)"`, "i").exec(params)?.[1] ?? null
+  );
 };
 
 const sameUrl = (a: string, b: string): boolean =>

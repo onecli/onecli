@@ -140,7 +140,8 @@ describe("exchanging a code", () => {
 
   it("refuses what is not a bearer token, and quotes no answer", async () => {
     const cases = [
-      [401, { error: "invalid_client" }, "refused"],
+      // The client itself: its registration is gone at the server.
+      [401, { error: "invalid_client" }, "client_refused"],
       [
         400,
         { error: "invalid_grant", error_description: "<b>who?</b>" },

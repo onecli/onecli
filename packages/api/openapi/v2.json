@@ -2819,6 +2819,39 @@
           }
         ]
       },
+      "McpServer": {
+        "properties": {
+          "id": {
+            "description": "The server's id in this vault. The sign-in is started with it.",
+            "type": "string"
+          },
+          "url": {
+            "description": "The server's URL as OneCLI keeps it. A token is only ever sent to this URL and paths under it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "url"
+        ],
+        "type": "object"
+      },
+      "McpServerPrepare": {
+        "additionalProperties": false,
+        "properties": {
+          "url": {
+            "description": "The MCP server's URL: https, a public host name, the default port, no query.",
+            "example": "https://mcp.example.com/mcp",
+            "maxLength": 2048,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      },
       "Me": {
         "properties": {
           "activeOrganizationId": {
@@ -18727,6 +18760,153 @@
           }
         ],
         "summary": "Make a machine identity for a vault",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "deviceKey",
+            "personSession"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
+      }
+    },
+    "/v2/vaults/{id}/mcp-servers": {
+      "post": {
+        "description": "Reads the URL, asks the server how to sign in (OAuth discovery), and registers OneCLI there as a client. Nothing is connected yet: a person then signs in on the server's own page, and the service appears in the vault when that finishes. Sending a URL again registers a new client. Audited as a change of an app's configuration.",
+        "parameters": [
+          {
+            "description": "Optional. 1 to 255 visible characters. A retry with the same key, path and body returns the first answer (with Idempotent-Replayed: true) for 24 hours. The same key with another path or body is 422 idempotency_conflict.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "maxLength": 255,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "The vault's id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "The vault's id.",
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpServerPrepare"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpServer"
+                }
+              }
+            },
+            "description": "The server, ready to sign in to."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not a URL OneCLI connects."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not signed in."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "You cannot use this vault."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such vault in this organization."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The host is one of OneCLI's own apps: connect it from the list of apps."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not valid, or the server could not be reached, does not sign in with OAuth and PKCE, or does not let OneCLI register itself."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "An auth key (oc_auth_...) or a device key (oc_device_...) was sent from an address with too many failed tries, or with too many tries at once (then Retry-After is 1 and the message says so). Retry-After is the seconds to wait. Only a build that counts failed tries answers this."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unexpected error."
+          }
+        },
+        "security": [
+          {
+            "userBearer": []
+          }
+        ],
+        "summary": "Make a remote MCP server ready to sign in to",
         "x-onecli-access": {
           "credentials": [
             "key",

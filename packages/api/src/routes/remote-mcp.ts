@@ -1,4 +1,4 @@
-import type { Context, Hono, MiddlewareHandler } from "hono";
+import type { Context, Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { z } from "zod";
 import { db } from "@onecli/db";
@@ -10,7 +10,6 @@ import {
   mcpServerUrlOf,
 } from "../apps/oauth/mcp/server-url";
 import { pkceChallenge, pkceVerifier } from "../apps/oauth/pkce";
-import { flushGatewayCache } from "../lib/gateway-invalidate";
 import { logger } from "../lib/logger";
 import {
   OAUTH_STATE_COOKIE,
@@ -25,34 +24,35 @@ import {
   AUDIT_ACTIONS,
   AUDIT_RESOURCES,
   AUDIT_SOURCE,
-  withAudit,
+  withAuditTx,
 } from "../services/audit-service";
 import {
   createConnection,
-  listConnectionsByProvider,
   reconnectConnection,
 } from "../services/connection-service";
 import { ServiceError } from "../services/errors";
 import {
   completeMcpSignIn,
+  forgetMcpClient,
   freeMcpServiceName,
   mcpAuthorizeUrl,
   mcpServerForSignIn,
-  prepareMcpServer,
 } from "../services/mcp-server-service";
+import { appDefaultFor } from "../services/permission-service";
+import { assertVaultAccess } from "../services/vault-service";
 
 /**
- * Connecting a remote MCP server from its URL (`/v1/apps/remote-mcp/…`).
+ * Signing in to a remote MCP server (`/v1/apps/remote-mcp/…`): the two legs
+ * the browser itself travels, beside every other app's.
  *
- *   POST servers    read the URL, discover the sign-in, register a client
- *   GET  authorize  send the browser to the server's sign-in (PKCE)
- *   GET  callback   exchange the code, store the token as a service
+ *   GET authorize  send the browser to the server's sign-in (PKCE)
+ *   GET callback   exchange the code, store the token as a service
+ *
+ * The server is made ready first, by `POST /v2/vaults/{id}/mcp-servers`.
  *
  * Registered before the `/:provider` routes, whose generic OAuth legs would
  * otherwise answer for these paths.
  */
-
-const prepareBody = z.object({ url: z.string().min(1).max(2048) });
 
 /** The name a person gives the service: one line, nothing invisible. */
 const serviceName = z
@@ -62,55 +62,45 @@ const serviceName = z
   .max(80)
   .regex(/^[\p{L}\p{N}\p{P}\p{S} ]+$/u);
 
+/** The `error`s that say the server does not know the client it was sent. */
+const CLIENT_REFUSALS = ["invalid_client", "unauthorized_client"];
+
 /** What the provider may say in `error`, in a person's words. */
 const SIGN_IN_ERRORS: Record<string, string> = {
   access_denied: "The sign-in was cancelled. Nothing was connected.",
   invalid_scope: "The server refused the access OneCLI asked for.",
   server_error: "The server's sign-in failed. Try again.",
+  ...Object.fromEntries(
+    CLIENT_REFUSALS.map((code) => [
+      code,
+      "The server no longer knows OneCLI. Start again: OneCLI registers itself anew.",
+    ]),
+  ),
   temporarily_unavailable: "The server's sign-in is unavailable. Try again.",
 };
 
 const connectPage = (appOrigin: string, params: Record<string, string>) =>
   `${appOrigin}/app-connect/${REMOTE_MCP_PROVIDER}?${new URLSearchParams(params)}`;
 
-export const registerRemoteMcpRoutes = (
-  app: Hono<ApiEnv>,
-  guard: MiddlewareHandler<ApiEnv>,
-) => {
-  const base = `/${REMOTE_MCP_PROVIDER}`;
-
-  // ── POST servers ── make a server ready to sign in to ─────────────────
-  app.post(`${base}/servers`, guard, async (c) => {
-    const authContext = c.get("auth");
-    const vaultId = requireWorkspaceId(authContext);
-    const parsed = prepareBody.safeParse(await c.req.json().catch(() => null));
-    if (!parsed.success) {
-      throw new ServiceError("BAD_REQUEST", "Enter the server's URL");
-    }
-    const { server } = await withAudit(
-      () =>
-        prepareMcpServer({
-          vaultId,
-          url: parsed.data.url,
-          apiOrigin: getApiCallbackOrigin(c.req.raw),
-        }),
-      ({ server, created }) => ({
-        workspaceId: vaultId,
-        userId: authContext.userId,
-        userEmail: authContext.userEmail,
-        action: created ? AUDIT_ACTIONS.CREATE : AUDIT_ACTIONS.UPDATE,
-        resource: AUDIT_RESOURCES.APP_CONFIG,
-        source: AUDIT_SOURCE.API,
-        metadata: {
-          provider: REMOTE_MCP_PROVIDER,
-          mcpServerId: server.id,
-          url: server.url,
-          issuer: server.issuer,
-        },
-      }),
-    );
-    return c.json({ id: server.id, url: server.url });
+/**
+ * Where a sign-in that did not finish lands: the same vault, and the same
+ * service when it was being connected again, so a retry is for the same
+ * thing.
+ */
+const failurePage = (
+  appOrigin: string,
+  message: string,
+  target: { vaultId?: string; connectionId?: string },
+) =>
+  connectPage(appOrigin, {
+    status: "error",
+    message,
+    ...(target.vaultId ? { vaultId: target.vaultId } : {}),
+    ...(target.connectionId ? { connectionId: target.connectionId } : {}),
   });
+
+export const registerRemoteMcpRoutes = (app: Hono<ApiEnv>) => {
+  const base = `/${REMOTE_MCP_PROVIDER}`;
 
   // ── GET authorize ── to the server's sign-in ──────────────────────────
   app.get(`${base}/authorize`, auth({ requireWorkspace: false }), async (c) => {
@@ -137,10 +127,13 @@ export const registerRemoteMcpRoutes = (
       const server = await mcpServerForSignIn({
         vaultId,
         apiOrigin: getApiCallbackOrigin(c.req.raw),
+        actor: { userId: authContext.userId, userEmail: authContext.userEmail },
         ...(connectionId ? { connectionId } : { serverId }),
       });
-      // Where the browser goes after, and for which server, is decided here
-      // (the authenticated end) and signed: the callback has no session.
+      // Where the browser goes after, for which server and as which client,
+      // is decided here (the authenticated end) and signed: the callback has
+      // no session. The client is the one this sign-in starts with, whatever
+      // the row names by the time it ends.
       const state = signOAuthState({
         workspaceId: vaultId,
         provider: REMOTE_MCP_PROVIDER,
@@ -148,9 +141,10 @@ export const registerRemoteMcpRoutes = (
         origin: appOrigin,
         redirectPath: MCP_CALLBACK_PATH,
         mcpServerId: server.id,
+        mcpClientId: server.clientId,
+        userId: authContext.userId,
         ...(connectionId ? { connectionId } : {}),
         ...(name ? { serviceName: name.data } : {}),
-        ...(authContext.userId ? { userId: authContext.userId } : {}),
       });
       const codeChallenge = await pkceChallenge(await pkceVerifier(state));
       setCookie(
@@ -165,13 +159,13 @@ export const registerRemoteMcpRoutes = (
         logger.error({ err }, "MCP server sign-in could not start");
       }
       return c.redirect(
-        connectPage(appOrigin, {
-          status: "error",
-          message:
-            err instanceof ServiceError
-              ? err.message
-              : "The sign-in could not start. Try again.",
-        }),
+        failurePage(
+          appOrigin,
+          err instanceof ServiceError
+            ? err.message
+            : "The sign-in could not start. Try again.",
+          { vaultId, connectionId },
+        ),
       );
     }
   });
@@ -192,31 +186,37 @@ const handleCallback = async (c: Context<ApiEnv>) => {
     state.provider === REMOTE_MCP_PROVIDER &&
     state.redirectPath === MCP_CALLBACK_PATH &&
     typeof state.workspaceId === "string" &&
-    typeof state.mcpServerId === "string";
+    typeof state.mcpServerId === "string" &&
+    typeof state.mcpClientId === "string";
   // Only a state this callback accepts chooses where the browser goes next.
   const appOrigin = getAppOrigin(c.req.raw, valid ? state.origin : undefined);
-  const fail = (message: string) =>
-    c.redirect(connectPage(appOrigin, { status: "error", message }));
 
   if (!valid || !stateParam) {
-    return fail("This sign-in link is not valid any more. Start again.");
+    return c.redirect(
+      failurePage(
+        appOrigin,
+        "This sign-in link is not valid any more. Start again.",
+        {},
+      ),
+    );
   }
   const vaultId = String(state.workspaceId);
   const serverId = String(state.mcpServerId);
+  const clientId = String(state.mcpClientId);
   const reconnectId =
     typeof state.connectionId === "string" ? state.connectionId : null;
+  // The state was signed for this vault and service, so a failure goes back
+  // to them.
+  const fail = (message: string) =>
+    c.redirect(
+      failurePage(appOrigin, message, {
+        vaultId,
+        connectionId: reconnectId ?? undefined,
+      }),
+    );
   // Who started it: the callback has no session, so the signed state says.
   const actorId = typeof state.userId === "string" ? state.userId : null;
   deleteCookie(c, OAUTH_STATE_COOKIE, { path: MCP_CALLBACK_PATH });
-
-  const refused = c.req.query("error");
-  if (refused) {
-    return fail(
-      SIGN_IN_ERRORS[refused] ?? "The server refused the sign-in. Try again.",
-    );
-  }
-  const code = c.req.query("code");
-  if (!code) return fail("The server sent no sign-in code. Try again.");
   // No change without its record, and a record needs its actor.
   if (!actorId) return fail("Sign in to OneCLI, then start again.");
 
@@ -228,11 +228,43 @@ const handleCallback = async (c: Context<ApiEnv>) => {
     if (!vault) return fail("Vault not found");
     // The state names the person by id only: it travels through the server
     // being signed in to, so it carries no email.
-    const actor = await db.user.findUnique({
+    const person = await db.user.findUnique({
       where: { id: actorId },
       select: { email: true },
     });
-    if (!actor) return fail("Sign in to OneCLI, then start again.");
+    if (!person) return fail("Sign in to OneCLI, then start again.");
+    const actor = { userId: actorId, userEmail: person.email };
+    // What the person could do when the sign-in started is not what counts:
+    // one who left the organization or lost the vault since stores nothing.
+    // Asked before the code is spent. The audit row below asks once more,
+    // in the transaction of the write.
+    try {
+      await assertVaultAccess(
+        {
+          userId: actorId,
+          organizationId: vault.organizationId,
+          scope: "session",
+        },
+        vaultId,
+      );
+    } catch (err) {
+      if (!(err instanceof ServiceError)) throw err;
+      return fail("You can no longer use this vault. Nothing was connected.");
+    }
+
+    const refused = c.req.query("error");
+    if (refused) {
+      // The server does not know the client any more: the next sign-in
+      // registers a new one.
+      if (CLIENT_REFUSALS.includes(refused)) {
+        await forgetMcpClient({ vaultId, serverId, clientId, actor });
+      }
+      return fail(
+        SIGN_IN_ERRORS[refused] ?? "The server refused the sign-in. Try again.",
+      );
+    }
+    const code = c.req.query("code");
+    if (!code) return fail("The server sent no sign-in code. Try again.");
 
     const stored = await db.mcpServer.findFirst({
       where: { id: serverId, workspaceId: vaultId },
@@ -265,29 +297,45 @@ const handleCallback = async (c: Context<ApiEnv>) => {
     const signIn = await completeMcpSignIn({
       vaultId,
       serverId,
+      clientId,
       code,
       codeVerifier: await pkceVerifier(stateParam),
+      actor,
     });
 
     const scope = { workspaceId: vaultId };
-    const connection = await withAudit(
-      async () => {
+    // Read before the transaction, like the other reads of a connect.
+    const appDefault = reconnectId
+      ? null
+      : await appDefaultFor(vaultId, REMOTE_MCP_PROVIDER);
+    if (!reconnectId) {
+      await getConnectionHooks().beforeCreate(vault.organizationId);
+    }
+    // The credential and its audit record are one transaction: the row's
+    // own check refuses an actor who is no member any more, and the
+    // credential is then not stored.
+    const connection = await withAuditTx(
+      async (tx) => {
         if (reconnectId) {
           const updated = await reconnectConnection(
             scope,
             reconnectId,
             signIn.credentials,
             { scopes: signIn.scopes, metadata: signIn.metadata },
+            tx,
           );
           return { id: updated.id, created: false };
         }
-        await getConnectionHooks().beforeCreate(vault.organizationId);
         // One server may be connected more than once (two accounts): each
         // sign-in is its own service, named apart.
-        const others = await listConnectionsByProvider(
-          scope,
-          REMOTE_MCP_PROVIDER,
-        );
+        const others = await tx.appConnection.findMany({
+          where: {
+            workspaceId: vaultId,
+            provider: REMOTE_MCP_PROVIDER,
+            deletedAt: null,
+          },
+          select: { label: true },
+        });
         // Named by the person, else after the server's host.
         const label = freeMcpServiceName(
           typeof state.serviceName === "string"
@@ -304,25 +352,26 @@ const handleCallback = async (c: Context<ApiEnv>) => {
             metadata: signIn.metadata,
             label,
             userId: actorId,
+            appDefault,
           },
+          tx,
         );
         return { id: fresh.id, created: true };
       },
       (result) => ({
         workspaceId: vaultId,
-        userId: actorId,
-        userEmail: actor.email,
+        ...actor,
         action: result.created ? AUDIT_ACTIONS.CREATE : AUDIT_ACTIONS.ROTATE,
         resource: AUDIT_RESOURCES.APP_CONNECTION,
         source: AUDIT_SOURCE.API,
+        // Ids and names only: no address goes into the audit log.
         metadata: {
           connectionId: result.id,
           provider: REMOTE_MCP_PROVIDER,
-          url: signIn.server.url,
+          mcpServerId: serverId,
         },
       }),
     );
-    flushGatewayCache({ workspaceId: vaultId });
 
     return c.redirect(
       connectPage(appOrigin, {

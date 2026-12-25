@@ -1645,6 +1645,33 @@ pub async fn find_app_connections_by_workspace(
     .context("querying app_connections by vault_id")
 }
 
+/// Whether `workspace_id` has a connected remote MCP server on `hostname`:
+/// its plain `metadata` names the server's URL (`https://host/path`, as the
+/// API stores it: lower case, no port). It only says whether the vault's
+/// connections are worth reading for a host no provider has. Which
+/// connection serves a request, and where a token goes, is decided after,
+/// from the sealed credential. No credential is read here.
+pub async fn vault_has_mcp_server_on_host(
+    pool: &PgPool,
+    workspace_id: &str,
+    hostname: &str,
+) -> Result<bool> {
+    let origin = format!("https://{}", hostname.to_ascii_lowercase());
+    sqlx::query_scalar::<_, bool>(
+        r#"SELECT EXISTS (
+             SELECT 1 FROM app_connections c
+             WHERE c.vault_id = $1 AND c.provider = 'remote-mcp'
+               AND c.status = 'connected' AND c.enabled AND c.deleted_at IS NULL
+               AND (lower(c.metadata->>'mcp_server_url') = $2
+                    OR starts_with(lower(c.metadata->>'mcp_server_url'), $2 || '/')))"#,
+    )
+    .bind(workspace_id)
+    .bind(origin)
+    .fetch_one(pool)
+    .await
+    .context("querying remote MCP servers by host")
+}
+
 /// The connected organization-level app connections of `organization_id`
 /// among `ids`: the services shared with a vault. An id of another
 /// organization, or of a vault's own row, finds nothing.

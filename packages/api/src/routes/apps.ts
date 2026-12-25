@@ -311,7 +311,7 @@ export const appRoutes = () => {
 
   // ── /apps/remote-mcp/… ── an MCP server connected from its URL ─────────
   // Before the /:provider routes: its sign-in is not the generic OAuth one.
-  registerRemoteMcpRoutes(app, authMiddleware);
+  registerRemoteMcpRoutes(app);
 
   // ── GET /apps/:provider ── single app detail ───────────────────────────
   app.get("/:provider", authMiddleware, async (c) => {

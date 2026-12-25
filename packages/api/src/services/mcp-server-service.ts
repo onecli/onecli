@@ -21,6 +21,12 @@ import {
 import { getApp } from "../apps/registry";
 import { firstFreeName } from "../lib/free-name";
 import { safeRequest, type SafeRequester } from "../lib/safe-fetch";
+import {
+  AUDIT_ACTIONS,
+  AUDIT_RESOURCES,
+  AUDIT_SOURCE,
+  withAuditTx,
+} from "./audit-service";
 import { ServiceError } from "./errors";
 
 /**
@@ -74,18 +80,31 @@ export const redirectUriFor = (apiOrigin: string): string =>
 const clientStillFits = (server: McpServerRow, apiOrigin: string): boolean =>
   server.redirectUri === redirectUriFor(apiOrigin);
 
+/** Who a change is recorded for. */
+export interface McpActor {
+  userId: string;
+  userEmail: string;
+}
+
 export interface PrepareMcpServer {
   vaultId: string;
   /** The URL as a person pasted it. */
   url: string;
   /** This install's API origin: where the server sends the browser back. */
   apiOrigin: string;
+  actor: McpActor;
 }
 
 /**
- * Make a server ready to sign in to: read its URL, discover its sign-in,
- * and find a client, registering one when none stored fits. The row is
- * created or brought up to date. `created` says which.
+ * Make a server ready to sign in to: read its URL, discover its sign-in and
+ * register a client there. The row is created or brought up to date, with
+ * its audit record in the same transaction. `created` says which.
+ *
+ * A client is registered each time, never taken from the row: the server
+ * may have dropped the one stored, which nothing here can see (it refuses
+ * on its own page). Entering the URL again is the way out of that. A
+ * sign-in in flight keeps the client it started with (in its signed
+ * state), so two set-ups of one URL at once both finish.
  */
 export const prepareMcpServer = async (
   input: PrepareMcpServer,
@@ -99,44 +118,93 @@ export const prepareMcpServer = async (
       `${getApp(builtIn)?.name ?? builtIn} is one of OneCLI's own apps. Connect it from the list of apps.`,
     );
   }
+  const redirectUri = redirectUriFor(input.apiOrigin);
+  // Every request to the server is made before the transaction opens.
+  let data: Omit<Prisma.McpServerUncheckedCreateInput, "workspaceId" | "url">;
   try {
     const discovery = await discoverMcpServer(parsed.url, mcpHttp.request);
-    const existing = await db.mcpServer.findUnique({
-      where: {
-        workspaceId_url: { workspaceId: input.vaultId, url: parsed.url },
-      },
-      select: SERVER_SELECT,
-    });
-    const reuse =
-      existing !== null &&
-      existing.issuer === discovery.issuer &&
-      clientStillFits(existing, input.apiOrigin);
-    const redirectUri = redirectUriFor(input.apiOrigin);
-    const clientId = reuse
-      ? existing.clientId
-      : await registerMcpClient(discovery, redirectUri, mcpHttp.request);
-    const found = {
+    data = {
       resource: discovery.resource,
       issuer: discovery.issuer,
       returnsIssuer: discovery.returnsIssuer,
       authorizationEndpoint: discovery.authorizationEndpoint,
       tokenEndpoint: discovery.tokenEndpoint,
       scopes: discovery.scopes,
+      clientId: await registerMcpClient(
+        discovery,
+        redirectUri,
+        mcpHttp.request,
+      ),
+      redirectUri,
     };
-    const data = { ...found, clientId, redirectUri };
-    // One statement, so the same URL sent twice at once makes one row.
-    const server = await db.mcpServer.upsert({
-      where: {
-        workspaceId_url: { workspaceId: input.vaultId, url: parsed.url },
-      },
-      create: { workspaceId: input.vaultId, url: parsed.url, ...data },
-      update: data,
-      select: SERVER_SELECT,
-    });
-    return { server, created: existing === null };
   } catch (error) {
     throw asServiceError(error);
   }
+  const where = {
+    workspaceId_url: { workspaceId: input.vaultId, url: parsed.url },
+  };
+  return withAuditTx(
+    async (tx) => {
+      const existing = await tx.mcpServer.findUnique({
+        where,
+        select: { id: true },
+      });
+      // One statement, so the same URL sent twice at once makes one row.
+      const server = await tx.mcpServer.upsert({
+        where,
+        create: { workspaceId: input.vaultId, url: parsed.url, ...data },
+        update: data,
+        select: SERVER_SELECT,
+      });
+      return { server, created: existing === null };
+    },
+    ({ server, created }) => ({
+      workspaceId: input.vaultId,
+      ...input.actor,
+      action: created ? AUDIT_ACTIONS.CREATE : AUDIT_ACTIONS.UPDATE,
+      resource: AUDIT_RESOURCES.APP_CONFIG,
+      source: AUDIT_SOURCE.API,
+      // Ids and names only: no address goes into the audit log.
+      metadata: { provider: REMOTE_MCP_PROVIDER, mcpServerId: server.id },
+    }),
+  );
+};
+
+/**
+ * Forget a server's registration when the server refused the client it
+ * names, so the next sign-in registers a new one. Only the row that still
+ * has that client: one registered since is kept.
+ */
+export const forgetMcpClient = async (input: {
+  vaultId: string;
+  serverId: string;
+  clientId: string;
+  actor: McpActor;
+}): Promise<void> => {
+  await withAuditTx(
+    (tx) =>
+      tx.mcpServer.deleteMany({
+        where: {
+          id: input.serverId,
+          workspaceId: input.vaultId,
+          clientId: input.clientId,
+        },
+      }),
+    ({ count }) =>
+      count === 0
+        ? null
+        : {
+            workspaceId: input.vaultId,
+            ...input.actor,
+            action: AUDIT_ACTIONS.DELETE,
+            resource: AUDIT_RESOURCES.APP_CONFIG,
+            source: AUDIT_SOURCE.API,
+            metadata: {
+              provider: REMOTE_MCP_PROVIDER,
+              mcpServerId: input.serverId,
+            },
+          },
+  );
 };
 
 const findServer = (vaultId: string, serverId: string) =>
@@ -149,11 +217,13 @@ const findServer = (vaultId: string, serverId: string) =>
  * The server a sign-in is for: one a person just prepared (`serverId`), or
  * the one a connection signed in to (`connectionId`, a reconnect). A
  * connection whose server row is gone (the service was moved from another
- * vault) or no longer fits this install is prepared again from its URL.
+ * vault, or the server refused the client the row named) or no longer fits
+ * this install is prepared again from its URL.
  */
 export const mcpServerForSignIn = async (input: {
   vaultId: string;
   apiOrigin: string;
+  actor: McpActor;
   serverId?: string;
   connectionId?: string;
 }): Promise<McpServerRow> => {
@@ -180,6 +250,7 @@ export const mcpServerForSignIn = async (input: {
       vaultId: input.vaultId,
       url,
       apiOrigin: input.apiOrigin,
+      actor: input.actor,
     });
     return server;
   }
@@ -222,6 +293,7 @@ export const mcpAuthorizeUrl = (
  */
 const mcpCredentials = (
   server: McpServerRow,
+  clientId: string,
   tokens: McpTokens,
 ): Record<string, unknown> => ({
   access_token: tokens.accessToken,
@@ -230,7 +302,7 @@ const mcpCredentials = (
   [MCP_SERVER_URL_KEY]: server.url,
   resource: server.resource,
   token_endpoint: server.tokenEndpoint,
-  client_id: server.clientId,
+  client_id: clientId,
 });
 
 export interface McpSignIn {
@@ -242,20 +314,24 @@ export interface McpSignIn {
 
 /**
  * Finish a sign-in: exchange the code for tokens and build what the
- * connection stores.
+ * connection stores. `clientId` is the client the sign-in started with (its
+ * signed state says), which the row may no longer name. A server that
+ * refuses that client has its registration forgotten.
  */
 export const completeMcpSignIn = async (input: {
   vaultId: string;
   serverId: string;
+  clientId: string;
   code: string;
   codeVerifier: string;
+  actor: McpActor;
 }): Promise<McpSignIn> => {
   const server = await findServer(input.vaultId, input.serverId);
   if (!server) throw new ServiceError("NOT_FOUND", "MCP server not found");
   let tokens: McpTokens;
   try {
     tokens = await exchangeMcpCode(
-      server,
+      { ...server, clientId: input.clientId },
       {
         code: input.code,
         codeVerifier: input.codeVerifier,
@@ -264,14 +340,13 @@ export const completeMcpSignIn = async (input: {
       mcpHttp.request,
     );
   } catch (error) {
-    if (error instanceof McpTokenError) {
-      throw new ServiceError("UNPROCESSABLE", error.message);
-    }
-    throw error;
+    if (!(error instanceof McpTokenError)) throw error;
+    if (error.issue === "client_refused") await forgetMcpClient(input);
+    throw new ServiceError("UNPROCESSABLE", error.message);
   }
   return {
     server,
-    credentials: mcpCredentials(server, tokens),
+    credentials: mcpCredentials(server, input.clientId, tokens),
     scopes: tokens.scopes ?? server.scopes,
     metadata: { [MCP_SERVER_URL_KEY]: server.url, issuer: server.issuer },
   };

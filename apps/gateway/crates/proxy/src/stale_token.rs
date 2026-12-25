@@ -9,6 +9,9 @@
 //! token.
 //!
 //! A provider opts in through its `RefreshConfig::stale_token_error_codes`.
+//! A remote MCP server is always in: its 401 is the protocol's answer to a
+//! token that is invalid or expired, and it may give a token no lifetime, so
+//! nothing else would ever renew it ([`refused_token`]).
 //! When a request the gateway injected a connection's token into is answered
 //! with a 401 carrying one of those codes:
 //!
@@ -72,7 +75,9 @@ pub fn applies(rules: &ResolvedRules, injection_count: usize) -> Option<Recovera
     let connection_id = rules.winning_connection_id.as_deref()?;
     let provider = rules.winning_provider.as_deref()?;
     let config = refresh_config(provider)?;
-    (!config.stale_token_error_codes.is_empty()).then_some(Recoverable {
+    let recovers =
+        !config.stale_token_error_codes.is_empty() || apps::remote_mcp::is_remote_mcp(provider);
+    recovers.then_some(Recoverable {
         connection_id,
         provider,
         config,
@@ -131,6 +136,49 @@ pub fn is_stale(
     head.complete
         && crate::body::decoded(headers, &head.bytes, BODY_LIMIT)
             .is_some_and(|body| config.is_stale_token_error(&body))
+}
+
+/// Whether a 401 says the provider refused the access token it was sent, so
+/// replacing the token may fix it.
+///
+/// A provider with `stale_token_error_codes` says so in its body
+/// ([`is_stale`]). A remote MCP server says so by the 401 itself: the
+/// protocol answers 401 to a token that is invalid or expired, and many
+/// servers give no lifetime with a token, so its stored expiry never passes.
+/// Its `WWW-Authenticate` may name an error (RFC 6750); one that is not
+/// `invalid_token` is another refusal, which no new token fixes.
+#[must_use]
+pub fn refused_token(
+    target: Recoverable<'_>,
+    headers: &hyper::HeaderMap,
+    head: &crate::body::Head,
+) -> bool {
+    if apps::remote_mcp::is_remote_mcp(target.provider) {
+        return bearer_error(headers).is_none_or(|error| error == "invalid_token");
+    }
+    is_stale(target.config, headers, head)
+}
+
+/// The `error` a `WWW-Authenticate` challenge names, lower-cased.
+fn bearer_error(headers: &hyper::HeaderMap) -> Option<String> {
+    headers
+        .get_all(hyper::header::WWW_AUTHENTICATE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(|challenge| {
+            let lower = challenge.to_ascii_lowercase();
+            // `error="..."`, never `error_description=` or `error_uri=`.
+            let at = lower.match_indices("error=").find_map(|(at, _)| {
+                let starts_a_parameter = lower[..at]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|before| before == ' ' || before == ',');
+                starts_a_parameter.then_some(at + "error=".len())
+            })?;
+            let value = lower[at..].trim_start_matches('"');
+            let end = value.find(['"', ',', ' ']).unwrap_or(value.len());
+            Some(value[..end].to_string())
+        })
 }
 
 /// What a stale-token refusal comes to.
@@ -298,6 +346,53 @@ mod tests {
         assert!(!is_stale(salesforce(), &hyper::HeaderMap::new(), &cut));
         assert!(is_stale(
             salesforce(),
+            &hyper::HeaderMap::new(),
+            &whole(JWT_REFUSAL)
+        ));
+    }
+
+    /// A remote MCP server's 401 is a refusal of the token, unless it names
+    /// another error. Every other provider is read by its body, as before.
+    #[test]
+    fn a_remote_mcp_401_is_a_refused_token() {
+        let config = apps::refresh_config(apps::remote_mcp::REMOTE_MCP_PROVIDER)
+            .expect("remote MCP refreshes");
+        let mcp = Recoverable {
+            connection_id: "c1",
+            provider: apps::remote_mcp::REMOTE_MCP_PROVIDER,
+            config,
+        };
+        let empty = whole(b"");
+        let with = |challenge: &str| {
+            let mut headers = hyper::HeaderMap::new();
+            headers.insert("www-authenticate", challenge.parse().expect("header"));
+            headers
+        };
+        assert!(refused_token(mcp, &hyper::HeaderMap::new(), &empty));
+        for refused in [
+            r#"Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource""#,
+            r#"Bearer error="invalid_token", error_description="The access token expired""#,
+            r#"Bearer realm="mcp", ERROR="Invalid_Token""#,
+            r#"Bearer error_description="error=insufficient_scope is not this""#,
+        ] {
+            assert!(refused_token(mcp, &with(refused), &empty), "{refused}");
+        }
+        for other in [
+            r#"Bearer error="insufficient_scope", scope="write""#,
+            r#"Bearer error="invalid_request""#,
+            "Bearer error=insufficient_scope",
+        ] {
+            assert!(!refused_token(mcp, &with(other), &empty), "{other}");
+        }
+        // Salesforce's own rule is untouched: its body decides.
+        let salesforce = Recoverable {
+            connection_id: "c2",
+            provider: "salesforce",
+            config: salesforce(),
+        };
+        assert!(!refused_token(salesforce, &hyper::HeaderMap::new(), &empty));
+        assert!(refused_token(
+            salesforce,
             &hyper::HeaderMap::new(),
             &whole(JWT_REFUSAL)
         ));

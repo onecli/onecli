@@ -338,6 +338,8 @@ static ATLASSIAN_REFRESH: RefreshConfig = RefreshConfig {
 /// Refresh config for remote MCP servers. It holds nothing about the server:
 /// its token endpoint and client are the connection's own
 /// (`TokenEndpoint::Connection`), so the env vars are never read.
+/// It lists no refusal codes: a remote MCP server's 401 is itself the
+/// refusal of the token (`proxy::stale_token::refused_token`).
 static REMOTE_MCP_REFRESH: RefreshConfig = RefreshConfig {
     endpoint: TokenEndpoint::Connection,
     requested_lifetimes: None,

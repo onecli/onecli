@@ -3006,9 +3006,20 @@ impl PolicyEngineExt for PolicyEngine {
         hostname: &str,
         selection: &db::InjectSelection,
     ) -> Result<Vec<db::AppConnectionRow>, ConnectError> {
-        // A remote MCP server's host is known only by its connection, so the
-        // connections are read even for a host no provider has.
+        // A remote MCP server's host is known only by its connection. For a
+        // host no provider has (most hosts an agent browses), one narrow read
+        // says whether the vault has a server there, before the vault's
+        // connections and their sealed credentials are read at all.
         let providers = apps::providers_for_host(hostname);
+        if providers.is_empty()
+            && !(selection.picks_connections()
+                && db::vault_has_mcp_server_on_host(&self.pool, &session.workspace_id, hostname)
+                    .await
+                    .map_err(db_err)?)
+        {
+            debug!(host = %hostname, "app_connections: no provider for host");
+            return Ok(vec![]);
+        }
         debug!(host = %hostname, providers = ?providers, "app_connections: matched providers");
 
         let matching: Vec<db::AppConnectionRow> =

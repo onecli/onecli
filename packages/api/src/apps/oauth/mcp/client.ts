@@ -112,15 +112,20 @@ export interface McpTokens {
 
 /** Why a code was not exchanged. */
 export class McpTokenError extends Error {
-  constructor(readonly issue: "refused" | "unreachable") {
+  constructor(readonly issue: "refused" | "unreachable" | "client_refused") {
     super(
       issue === "unreachable"
         ? "The server's sign-in did not answer. Try again."
-        : "The server's sign-in refused the request. Try again.",
+        : issue === "client_refused"
+          ? "The server no longer knows OneCLI. Start again: OneCLI registers itself anew."
+          : "The server's sign-in refused the request. Try again.",
     );
     this.name = "McpTokenError";
   }
 }
+
+/** The `error` of a refusal (RFC 6749 section 5.2), when it names one. */
+const refusalCode = z.object({ error: z.string() });
 
 /** Exchange an authorization code (with its PKCE verifier) for tokens. */
 export const exchangeMcpCode = async (
@@ -158,7 +163,13 @@ export const exchangeMcpCode = async (
     (parsed.data.token_type === undefined ||
       parsed.data.token_type.toLowerCase() === "bearer");
   if (answer.status !== 200 || !parsed.success || !bearer) {
-    throw new McpTokenError("refused");
+    // The client itself was refused: the server dropped the registration.
+    const code = refusalCode.safeParse(json);
+    throw new McpTokenError(
+      code.success && code.data.error === "invalid_client"
+        ? "client_refused"
+        : "refused",
+    );
   }
   return {
     accessToken: parsed.data.access_token,
