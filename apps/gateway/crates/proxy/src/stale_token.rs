@@ -55,6 +55,22 @@ pub const BODY_LIMIT: usize = 4 * 1024;
 /// refresh has replaced the token anyway.
 const RECOVERED_TOKEN_TTL_SECS: u64 = 10 * 60;
 
+/// The same, for a remote MCP server. Its 401 may be nothing more than the
+/// end of a token it gave no lifetime to, minutes after a recovery, and the
+/// refresh token is then still good. So only a refusal right after the
+/// renewal is read as "a refresh does not fix this": one a token's ordinary
+/// end cannot be, however short the server's tokens live.
+const RECOVERED_MCP_TOKEN_TTL_SECS: u64 = 60;
+
+/// How long a token a recovery obtained for `provider` is remembered.
+fn recovered_token_ttl(provider: &str) -> u64 {
+    if apps::remote_mcp::is_remote_mcp(provider) {
+        RECOVERED_MCP_TOKEN_TTL_SECS
+    } else {
+        RECOVERED_TOKEN_TTL_SECS
+    }
+}
+
 /// The connection whose token a request carries, for a provider that
 /// recovers from refusals.
 #[derive(Clone, Copy)]
@@ -264,7 +280,7 @@ pub async fn recover(
                 .set_raw(
                     &recovered_key(connection_id, &access_token),
                     "1",
-                    RECOVERED_TOKEN_TTL_SECS,
+                    recovered_token_ttl(provider),
                 )
                 .await;
             Recovery::Token(access_token)
@@ -396,6 +412,17 @@ mod tests {
             &hyper::HeaderMap::new(),
             &whole(JWT_REFUSAL)
         ));
+    }
+
+    /// A remote MCP token that ends minutes after a recovery is renewed
+    /// again: only a refusal right after the renewal stops the recovery.
+    #[test]
+    fn a_remote_mcp_recovery_is_remembered_briefly() {
+        assert_eq!(
+            recovered_token_ttl(apps::remote_mcp::REMOTE_MCP_PROVIDER),
+            60
+        );
+        assert_eq!(recovered_token_ttl("salesforce"), 600);
     }
 
     #[test]

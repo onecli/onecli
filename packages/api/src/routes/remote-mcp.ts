@@ -38,7 +38,10 @@ import {
   mcpAuthorizeUrl,
   mcpServerForSignIn,
 } from "../services/mcp-server-service";
-import { appDefaultFor } from "../services/permission-service";
+import {
+  VAULT_POLICY_TX_OPTIONS,
+  appDefaultFor,
+} from "../services/permission-service";
 import { assertVaultAccess } from "../services/vault-service";
 
 /**
@@ -371,6 +374,10 @@ const handleCallback = async (c: Context<ApiEnv>) => {
           mcpServerId: serverId,
         },
       }),
+      // A new service's default permission publishes the vault's policy,
+      // which waits for other edits of the vault and grows with it. The
+      // code is spent by now, so the write gets the vault's own limits.
+      VAULT_POLICY_TX_OPTIONS,
     );
 
     return c.redirect(

@@ -30,6 +30,10 @@ const LONG = {
   // key's permission and publishes the vault's draft, as it did before
   // its audit row joined the transaction.
   "packages/api/src/services/service-service.ts": 1,
+  // A remote MCP server's sign-in callback: a new service, with the same
+  // permission write and publish as a new key. Its OAuth code is already
+  // spent when the write runs, so a timeout there loses the sign-in.
+  "packages/api/src/routes/remote-mcp.ts": 1,
 };
 
 const sources = () =>
