@@ -2,7 +2,10 @@ import { generateCookie, setCookie } from "hono/cookie";
 import { parse as parseCookies } from "hono/utils/cookie";
 import type { Context } from "hono";
 import { resolveOrgAppCredentials } from "./resolve-org-credentials";
-import { saveAppConfigWithoutDisconnect } from "../services/app-config-service";
+import {
+  saveAppConfigWithoutDisconnect,
+  withUnchangedAppConfig,
+} from "../services/app-config-service";
 import { getApp } from "./registry";
 import {
   authorizeScopesFor,
@@ -36,7 +39,7 @@ import {
 } from "../lib/oauth-state";
 import { logger } from "../lib/logger";
 import { safeFetch } from "../lib/safe-fetch";
-import { db } from "@onecli/db";
+import { db, type Prisma } from "@onecli/db";
 import { roleAtLeast, roleOf } from "../providers/access-check";
 import type { AuthContext } from "../providers";
 import type { ConnectResponse } from "./connect-credentials";
@@ -359,21 +362,46 @@ export const tryHandleOrgCallback = async (
       return finish(`${appOrigin}/app-connect/${provider}?status=updated`);
     }
 
+    // The org's app config may have been saved, disabled or removed while
+    // the admin was at the provider. As on the vault's callback, the token
+    // is stored only while the row still holds the settings this sign-in
+    // used, and only a row of this organization's counts.
+    const target = reconnectId;
+    const storeMinted = <T>(
+      write: (tx?: Prisma.TransactionClient) => Promise<T>,
+    ): Promise<T> =>
+      resolved.appConfigId
+        ? withUnchangedAppConfig(
+            { organizationId },
+            resolved.appConfigId,
+            resolved.values,
+            app.configurable?.fields ?? [],
+            write,
+          )
+        : write();
+
     // The connection this consent landed on, created or re-authenticated.
     const connection = githubResult
       ? githubResult.connection
-      : reconnectId
-        ? await reconnectConnection(
-            { organizationId },
-            reconnectId,
-            credentials,
-            { scopes, metadata, appConfigId: resolved.appConfigId },
+      : target
+        ? await storeMinted((tx) =>
+            reconnectConnection(
+              { organizationId },
+              target,
+              credentials,
+              { scopes, metadata, appConfigId: resolved.appConfigId },
+              tx,
+            ),
           )
-        : await createConnection({ organizationId }, provider, credentials, {
-            scopes,
-            metadata,
-            appConfigId: resolved.appConfigId,
-          });
+        : await storeMinted((tx) =>
+            createConnection(
+              { organizationId },
+              provider,
+              credentials,
+              { scopes, metadata, appConfigId: resolved.appConfigId },
+              tx,
+            ),
+          );
     // Only a brand-new connection rides the success redirect, as on the
     // vault's callback: one that existed keeps everything it had.
     const created = githubResult

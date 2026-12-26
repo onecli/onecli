@@ -32,7 +32,8 @@ import { whileRefusingAuditRows } from "../testing/pg-refuse-audit-rows";
  * - save first: the callback waits, then finds the config gone or changed
  *   and stores nothing.
  *
- * Also: the callback's hold is fenced to its tenant, and a config change
+ * Also: the callback's hold is fenced to its tenant (another vault, or
+ * another organization's own config, is refused), and a config change
  * and its audit row are one transaction.
  *
  * Env-gated like the other proof suites (see `pg-proof.ts`).
@@ -48,6 +49,7 @@ const P = "acfg-race-";
 const ORG = `${P}org`;
 const WS = `${P}ws`;
 const OTHER_WS = `${P}other-ws`;
+const FOREIGN_ORG = `${P}foreign-org`;
 const USER = `${P}user`;
 const CONN = `${P}conn`;
 const LEGACY = `${P}legacy-gmail`;
@@ -89,6 +91,26 @@ const seed = async () => {
       ),
     },
   });
+};
+
+/** An organization-owned Gmail client of `org`, signed in with `signedInWith`. */
+const seedOrgConfig = async (org: string) => {
+  const id = `${P}${org}-gmail`;
+  await db.appConfig.create({
+    data: {
+      id,
+      scope: "organization",
+      organizationId: org,
+      provider: "gmail",
+      enabled: true,
+      settings: { clientId: signedInWith.clientId },
+      credentials: await crypto.encrypt(
+        JSON.stringify({ clientSecret: signedInWith.clientSecret }),
+        owner("appConfig", org, id),
+      ),
+    },
+  });
+  return id;
 };
 
 /** The new vendor client the save stores. */
@@ -133,7 +155,12 @@ const cleanup = async () => {
     where: { workspaceId: { in: [WS, OTHER_WS] } },
   });
   await db.appConfig.deleteMany({
-    where: { workspaceId: { in: [WS, OTHER_WS] } },
+    where: {
+      OR: [
+        { workspaceId: { in: [WS, OTHER_WS] } },
+        { organizationId: { in: [ORG, FOREIGN_ORG] } },
+      ],
+    },
   });
 };
 
@@ -154,7 +181,10 @@ beforeAll(async () => {
     .fields;
   await cleanup();
   await db.organization.createMany({
-    data: [{ id: ORG, name: ORG, slug: ORG }],
+    data: [
+      { id: ORG, name: ORG, slug: ORG },
+      { id: FOREIGN_ORG, name: FOREIGN_ORG, slug: FOREIGN_ORG },
+    ],
     skipDuplicates: true,
   });
   await db.workspace.createMany({
@@ -198,7 +228,9 @@ afterAll(async () => {
   await db.organizationMember.deleteMany({ where: { organizationId: ORG } });
   await db.user.deleteMany({ where: { id: USER } });
   await db.workspace.deleteMany({ where: { id: { in: [WS, OTHER_WS] } } });
-  await db.organization.deleteMany({ where: { id: ORG } });
+  await db.organization.deleteMany({
+    where: { id: { in: [ORG, FOREIGN_ORG] } },
+  });
   await release();
 }, PG_PROOF_HOOK_TIMEOUT_MS);
 
@@ -295,6 +327,34 @@ describe.skipIf(!url)("sign-in callback vs config change", () => {
       ),
     ).rejects.toMatchObject({ code: "CONFLICT" });
     expect(write).not.toHaveBeenCalled();
+  });
+
+  it("refuses another organization's config, from the org and from its vault", async () => {
+    const foreign = await seedOrgConfig(FOREIGN_ORG);
+    const write = vi.fn(async () => "stored");
+    for (const asTenant of [{ organizationId: ORG }, scope]) {
+      await expect(
+        service.withUnchangedAppConfig(
+          asTenant,
+          foreign,
+          signedInWith,
+          fields,
+          write,
+        ),
+      ).rejects.toMatchObject({ code: "CONFLICT" });
+    }
+    expect(write).not.toHaveBeenCalled();
+    // The control: the same settings on this organization's own row store.
+    const own = await seedOrgConfig(ORG);
+    await expect(
+      service.withUnchangedAppConfig(
+        { organizationId: ORG },
+        own,
+        signedInWith,
+        fields,
+        write,
+      ),
+    ).resolves.toBe("stored");
   });
 
   it("refuses a changed secret and stores with the unchanged one", async () => {
