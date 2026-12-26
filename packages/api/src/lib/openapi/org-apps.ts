@@ -17,7 +17,6 @@ import {
   AUDIT_ACTIONS,
   AUDIT_RESOURCES,
   AUDIT_SOURCE,
-  withAudit,
 } from "../../services/audit-service";
 import { ServiceError } from "../../services/errors";
 import { pageSchema } from "./cursor";
@@ -127,6 +126,9 @@ const orgAppFieldSchema = z
       description:
         "The id of the choice to start from, for a field with options.",
     }),
+    isOptional: z.boolean().openapi({
+      description: "Whether a save may leave this field empty.",
+    }),
   })
   .openapi("OrgAppField");
 
@@ -201,6 +203,7 @@ const toOrgAppSummary = (
           warning: option.warning ?? null,
         })) ?? null,
       defaultValue: field.defaultValue ?? null,
+      isOptional: field.optional === true,
     })),
     configured: state !== undefined,
     enabled: state?.enabled ?? false,
@@ -368,14 +371,11 @@ export const registerOrgAppRoutes = (app: OpenAPIHono<ApiEnv>) => {
     if (unknown.length > 0) {
       throw new ServiceError("UNPROCESSABLE", "This app has no such field.");
     }
-    await withAudit(
-      () =>
-        upsertAppConfig(
-          { organizationId: auth.organizationId },
-          provider,
-          body.fields,
-          fields,
-        ),
+    await upsertAppConfig(
+      { organizationId: auth.organizationId },
+      provider,
+      body.fields,
+      fields,
       (saved) => ({
         organizationId: auth.organizationId,
         userId: auth.userId,
@@ -400,8 +400,9 @@ export const registerOrgAppRoutes = (app: OpenAPIHono<ApiEnv>) => {
     const { provider } = c.req.valid("param");
     // No check that the app still takes settings: what was saved can
     // always be removed. Nothing saved is the service's own not found.
-    await withAudit(
-      () => deleteAppConfig({ organizationId: auth.organizationId }, provider),
+    await deleteAppConfig(
+      { organizationId: auth.organizationId },
+      provider,
       () => ({
         organizationId: auth.organizationId,
         userId: auth.userId,

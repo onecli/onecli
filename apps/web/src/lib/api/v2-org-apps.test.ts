@@ -25,6 +25,7 @@ const SUMMARY = {
       isSecret: false,
       options: null,
       defaultValue: null,
+      isOptional: false,
     },
   ],
   configured: false,

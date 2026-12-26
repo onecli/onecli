@@ -80,6 +80,7 @@ import { webflow } from "./webflow";
 import { tavily } from "./tavily";
 import { zendesk } from "./zendesk";
 import { contextDev } from "./context-dev";
+import { customOauth } from "./custom-oauth";
 
 const staticApps: AppDefinition[] = [
   salesforce,
@@ -160,6 +161,7 @@ const staticApps: AppDefinition[] = [
   tavily,
   zendesk,
   contextDev,
+  customOauth,
 ];
 
 export const getApps = (): AppDefinition[] => [...staticApps];

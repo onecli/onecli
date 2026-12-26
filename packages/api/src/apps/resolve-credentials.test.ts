@@ -126,6 +126,35 @@ describe("resolveAppCredentials — workspace → org → env", () => {
       });
     });
 
+    it("an optional field may be missing from a complete row and from env", async () => {
+      const withScopes: AppDefinition = {
+        ...app,
+        configurable: {
+          ...app.configurable!,
+          fields: [
+            ...app.configurable!.fields,
+            { name: "scopes", label: "Scopes", optional: true },
+          ],
+        },
+      };
+      store.workspaceRow = {
+        id: "proj-cfg",
+        settings: { clientId: "p-id", clientSecret: "p-secret" },
+        credentials: null,
+        enabled: true,
+      };
+      expect(
+        (await resolveAppCredentials(WORKSPACE, withScopes, ORG))?.values,
+      ).toEqual({ clientId: "p-id", clientSecret: "p-secret" });
+
+      store.workspaceRow = null;
+      process.env[ENV_VAR_ID] = "env-id";
+      process.env[ENV_VAR_SECRET] = "env-secret";
+      expect(
+        (await resolveAppCredentials(WORKSPACE, withScopes, ORG))?.source,
+      ).toBe("env");
+    });
+
     it("returns null when neither workspace row nor env exists", async () => {
       expect(await resolveAppCredentials(WORKSPACE, app, ORG)).toBeNull();
     });

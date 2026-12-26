@@ -26,6 +26,10 @@ const LIMITS = "VAULT_POLICY_TX_OPTIONS";
 const LONG = {
   // The click, on the vault's record.
   "packages/api/src/services/always-allow-service.ts": 1,
+  // An app config save, toggle or delete (`inConfigTx`): it disconnects the
+  // config's connections in the same transaction, under the limits it
+  // already had before its audit row joined it.
+  "packages/api/src/services/app-config-service.ts": 1,
   // A new key in a vault (`POST /v2/vaults/{id}/services`): it writes the
   // key's permission and publishes the vault's draft, as it did before
   // its audit row joined the transaction.

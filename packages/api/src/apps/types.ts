@@ -1,4 +1,5 @@
 import type { OAuthStatePayload } from "../lib/oauth-state";
+import type { safeFetch } from "../lib/safe-fetch";
 
 /**
  * Vendor OAuth client groups: apps from one vendor that authenticate through
@@ -37,6 +38,10 @@ export interface OAuthExchangeCodeParams {
    *  so a multi-leg flow can bind a later leg to the browser that ran the
    *  earlier one. */
   stateCookie?: string;
+  /** The guarded outbound fetch (`lib/safe-fetch`), passed in by the
+   *  callback routes: the registry is client-reachable, and safe-fetch
+   *  imports `node:dns`, which no client bundle can load. */
+  safeFetch?: typeof safeFetch;
 }
 
 /** One access level a provider offers on its consent screen. */
@@ -251,6 +256,9 @@ export interface OAuthConfigField {
   placeholder?: string;
   /** If true, stored encrypted in AppConfig.credentials. Otherwise in AppConfig.settings. */
   secret?: boolean;
+  /** If true, a config without this field is still complete (e.g. a custom
+   *  OAuth app's scopes, for a provider that takes none). */
+  optional?: boolean;
   /** Fixed choices rendered as a segmented control instead of a text input.
    *  The stored value is always one of these `value`s, so whatever consumes
    *  the setting can switch on them without a free-text fallback. */

@@ -1225,7 +1225,9 @@ fn preview_connection_injections(
     if reaches_nothing(conn) {
         return Ok(reaches_nothing_result(conn));
     }
-    if apps::credential_host_field(&conn.provider, hostname).is_some() {
+    if apps::credential_host_field(&conn.provider, hostname).is_some()
+        || apps::declares_hosts(&conn.provider)
+    {
         return Err(ConnectError::Internal(anyhow::anyhow!(
             "the host this connection serves is inside its credential"
         )));
@@ -1541,9 +1543,9 @@ fn reconnect_refusal(error: &anyhow::Error, from_scoper: bool) -> Option<&apps::
 }
 
 /// Every app connection the session's v2 allow rules select, regardless of
-/// host: the shared pool behind `resolve_app_connections` (which keeps the
-/// providers that inject on the host) and `resolve_alias_connections` (which
-/// keeps the provider owning a non-injecting alias host).
+/// host: the shared pool behind [`app_connections_for_host`] (the providers
+/// that inject on the host) and [`alias_connections_for_host`] (the provider
+/// owning a non-injecting alias host), loaded once per CONNECT.
 async fn selected_app_connections(
     engine: &PolicyEngine,
     session: &db::SessionRow,
@@ -1588,6 +1590,51 @@ async fn selected_app_connections(
     // Its default stamps none.
     stamp_access_limits(&mut merged, selection, context::hooks::request_scope());
     Ok(merged)
+}
+
+/// The connections of `pool` that inject on `hostname`: a provider the
+/// registry places there, or a declared-host connection picked by its
+/// non-secret metadata (its credentials, which hold the same hosts, gate the
+/// injection itself: `credential_host_gate`). Credentials are decrypted and
+/// injection rules built per request
+/// ([`PolicyEngineExt::resolve_app_injection_for_request`]).
+fn app_connections_for_host(
+    pool: Vec<db::AppConnectionRow>,
+    hostname: &str,
+) -> Vec<db::AppConnectionRow> {
+    let providers = apps::providers_for_host(hostname);
+    debug!(host = %hostname, providers = ?providers, "app_connections: matched providers");
+    let matching: Vec<db::AppConnectionRow> = pool
+        .into_iter()
+        .filter(|c| {
+            providers.contains(&c.provider.as_str())
+                || apps::declares_host(&c.provider, c.metadata.as_ref(), hostname)
+        })
+        .collect();
+    debug!(host = %hostname, count = matching.len(), "app_connections: deferred connections");
+    matching
+}
+
+/// For a non-injecting alias host (`apps::alias_host`, e.g.
+/// `login.salesforce.com`), the connections of `pool` of the owning
+/// provider, credentials stripped. Used only to tell the agent which host
+/// its connection is actually bound to.
+fn alias_connections_for_host(
+    pool: &[db::AppConnectionRow],
+    hostname: &str,
+) -> Vec<db::AppConnectionRow> {
+    let Some(alias) = apps::alias_host(hostname) else {
+        return Vec::new();
+    };
+    pool.iter()
+        .filter(|c| c.provider == alias.provider)
+        .map(|c| db::AppConnectionRow {
+            // Guidance only — never injected, so the credential has no
+            // business riding along in the cached response.
+            credentials: None,
+            ..c.clone()
+        })
+        .collect()
 }
 
 /// Stamp what each connection may reach: its own selected scope narrowed to
@@ -2288,17 +2335,6 @@ pub trait PolicyEngineExt {
         selection: &db::InjectSelection,
     ) -> Result<Vec<db::AppConnectionRow>, ConnectError>;
 
-    /// For a non-injecting alias host (`apps::alias_host`, e.g.
-    /// `login.salesforce.com`), the session's connections of the owning
-    /// provider, credentials stripped. Used only to tell the agent which host
-    /// its connection is actually bound to.
-    async fn resolve_alias_connections(
-        &self,
-        session: &db::SessionRow,
-        hostname: &str,
-        selection: &db::InjectSelection,
-    ) -> Result<Vec<db::AppConnectionRow>, ConnectError>;
-
     #[expect(clippy::too_many_arguments)]
     async fn resolve_app_injection_for_request(
         &self,
@@ -2627,12 +2663,10 @@ impl PolicyEngineExt for PolicyEngine {
         } = self
             .resolve_secret_injections(session, hostname, &inject_selection, named)
             .await?;
-        let app_connections = self
-            .resolve_app_connections(session, hostname, &inject_selection)
-            .await?;
-        let alias_connections = self
-            .resolve_alias_connections(session, hostname, &inject_selection)
-            .await?;
+        // One load of the session's connections serves both lookups.
+        let pool = selected_app_connections(self, session, &inject_selection).await?;
+        let alias_connections = alias_connections_for_host(&pool, hostname);
+        let app_connections = app_connections_for_host(pool, hostname);
         // Intercept when this host has a credential to inject. Enforcement does
         // NOT depend on this: `server/src/lib.rs` forces MITM for every authenticated
         // agent, so a block / rate-limit / approval rule on an uncredentialed host
@@ -2985,44 +3019,8 @@ impl PolicyEngineExt for PolicyEngine {
         hostname: &str,
         selection: &db::InjectSelection,
     ) -> Result<Vec<db::AppConnectionRow>, ConnectError> {
-        let providers = apps::providers_for_host(hostname);
-        if providers.is_empty() {
-            debug!(host = %hostname, "app_connections: no provider for host");
-            return Ok(vec![]);
-        }
-        debug!(host = %hostname, providers = ?providers, "app_connections: matched providers");
-
-        let matching: Vec<db::AppConnectionRow> =
-            selected_app_connections(self, session, selection)
-                .await?
-                .into_iter()
-                .filter(|c| providers.contains(&c.provider.as_str()))
-                .collect();
-
-        debug!(host = %hostname, count = matching.len(), "app_connections: deferred connections");
-        Ok(matching)
-    }
-
-    async fn resolve_alias_connections(
-        &self,
-        session: &db::SessionRow,
-        hostname: &str,
-        selection: &db::InjectSelection,
-    ) -> Result<Vec<db::AppConnectionRow>, ConnectError> {
-        let Some(alias) = apps::alias_host(hostname) else {
-            return Ok(Vec::new());
-        };
-        Ok(selected_app_connections(self, session, selection)
-            .await?
-            .into_iter()
-            .filter(|c| c.provider == alias.provider)
-            .map(|mut c| {
-                // Guidance only — never injected, so the credential has no
-                // business riding along in the cached response.
-                c.credentials = None;
-                c
-            })
-            .collect())
+        let pool = selected_app_connections(self, session, selection).await?;
+        Ok(app_connections_for_host(pool, hostname))
     }
 
     async fn resolve_app_injection_for_request(
@@ -3195,9 +3193,7 @@ impl PolicyEngineExt for PolicyEngine {
                 let matching_providers: Vec<&str> = by_provider
                     .keys()
                     .copied()
-                    .filter(|provider| {
-                        apps::provider_matches_host_and_path(provider, hostname, path)
-                    })
+                    .filter(|provider| serves_path(provider, hostname, path))
                     .collect();
 
                 if matching_providers.len() > 1 {
@@ -4454,7 +4450,7 @@ fn narrow_connections_by_path<'a>(
     }
     let narrowed: Vec<db::AppConnectionRow> = connections
         .iter()
-        .filter(|c| apps::provider_matches_host_and_path(&c.provider, hostname, path))
+        .filter(|c| serves_path(&c.provider, hostname, path))
         .cloned()
         .collect();
     if narrowed.is_empty() {
@@ -4471,8 +4467,16 @@ fn narrow_connections_by_path<'a>(
 /// request path is conservatively non-serving.
 fn provider_serves_request(provider: &str, hostname: &str, request_path: Option<&str>) -> bool {
     request_path
-        .map(|p| apps::provider_matches_host_and_path(provider, hostname, p))
+        .map(|p| serves_path(provider, hostname, p))
         .unwrap_or(false)
+}
+
+/// Whether `provider` serves `path` on `hostname`, for a connection already
+/// selected for that host. A declared-host provider serves every path of
+/// every host it was selected for: selection (`resolve_app_connections`)
+/// and the host gate decide its hosts, not the static registry.
+fn serves_path(provider: &str, hostname: &str, path: &str) -> bool {
+    apps::declares_hosts(provider) || apps::provider_matches_host_and_path(provider, hostname, path)
 }
 
 /// Test-only: seed the `app_injection:` cache entry exactly the way
@@ -4562,7 +4566,10 @@ fn vouched_bound_host(provider: &str, host: &str) -> bool {
 ///
 /// For rules with `credential_host_field` (e.g. JFrog's `*.jfrog.io`),
 /// injection is allowed ONLY when the request host equals the stored host.
-/// Rules without `credential_host_field` always pass (no check needed).
+/// A declared-host provider (a custom OAuth app) injects ONLY on a host its
+/// stored credentials declare; anything else, a missing declaration included,
+/// is a mismatch with no bound host to suggest.
+/// Other rules without `credential_host_field` always pass (no check needed).
 ///
 /// The comparison is on the FULL normalized host — never a single DNS label —
 /// so `mycompany.jfrog.io` does not match `evil.jfrog.io`. A missing or empty
@@ -4573,6 +4580,13 @@ fn credential_host_gate(
     creds: Option<&serde_json::Value>,
     hostname: &str,
 ) -> HostGate {
+    if apps::declares_hosts(provider) {
+        return if apps::declares_host(provider, creds, hostname) {
+            HostGate::Pass
+        } else {
+            HostGate::Mismatch { bound_host: None }
+        };
+    }
     let Some(field) = apps::credential_host_field(provider, hostname) else {
         return HostGate::Pass; // not a host-gated rule — injection always allowed
     };
@@ -6228,6 +6242,126 @@ mod tests {
         // cache under the wrong host.
         let key = injection_cache_key("o1", "p1", &c, "your-domain.my.salesforce.com");
         assert!(store.get_raw(&key).await.is_none(), "{key}");
+    }
+
+    /// A custom OAuth app injects only on a host its credentials declare;
+    /// nothing else, a missing declaration included, ever passes, and there
+    /// is no bound host to suggest.
+    #[test]
+    fn custom_oauth_gate_follows_the_declared_hosts() {
+        let creds = serde_json::json!({
+            "access_token": "t",
+            "api_hosts": ["api.box.com", "upload.box.com"],
+        });
+        let gate = |creds: Option<&serde_json::Value>, host| {
+            credential_host_gate(apps::CUSTOM_OAUTH_PROVIDER, creds, host)
+        };
+        assert_eq!(gate(Some(&creds), "api.box.com"), HostGate::Pass);
+        assert_eq!(gate(Some(&creds), "upload.box.com"), HostGate::Pass);
+        for host in ["account.box.com", "api.box.com.evil.test", "api.github.com"] {
+            assert_eq!(
+                gate(Some(&creds), host),
+                HostGate::Mismatch { bound_host: None },
+                "{host}"
+            );
+        }
+        let undeclared = serde_json::json!({ "access_token": "t" });
+        assert_eq!(
+            gate(Some(&undeclared), "api.box.com"),
+            HostGate::Mismatch { bound_host: None }
+        );
+        assert_eq!(
+            gate(None, "api.box.com"),
+            HostGate::Mismatch { bound_host: None }
+        );
+    }
+
+    /// A custom OAuth connection serves every path of a declared host with
+    /// `Authorization: Bearer`, and refuses an undeclared host before any
+    /// rule is built or cached.
+    #[tokio::test]
+    async fn custom_oauth_connection_injects_bearer_on_declared_hosts_only() {
+        let engine = PolicyEngine::test_stub();
+        let store = new_store().await;
+        let c = gated_conn(
+            &engine,
+            "box1",
+            apps::CUSTOM_OAUTH_PROVIDER,
+            serde_json::json!({
+                "access_token": "box-token",
+                "refresh_token": "box-refresh",
+                "token_type": "Bearer",
+                "expires_at": i64::MAX,
+                "token_url": "https://api.box.com/oauth2/token",
+                "api_hosts": ["api.box.com"],
+            }),
+        )
+        .await;
+        assert!(provider_serves_request(
+            &c.provider,
+            "api.box.com",
+            Some("/2.0/folders/0")
+        ));
+
+        let res = engine
+            .resolve_app_injection_for_request(
+                std::slice::from_ref(&c),
+                "api.box.com",
+                Some("/2.0/folders/0"),
+                None,
+                "o1",
+                "p1",
+                &*store,
+            )
+            .await
+            .unwrap();
+        match res {
+            AppConnectionResult::Rules {
+                rules,
+                connection_label,
+                connection_id,
+                provider,
+                ..
+            } => {
+                assert_eq!(provider, apps::CUSTOM_OAUTH_PROVIDER);
+                assert_eq!(connection_label.as_deref(), Some("box1-label"));
+                assert_eq!(connection_id.as_deref(), Some("box1"));
+                assert_eq!(rules.len(), 1);
+                assert_eq!(rules[0].path_pattern, "*");
+                assert!(matches!(
+                    rules[0].injections.as_slice(),
+                    [Injection::SetHeader { name, value }]
+                        if name == "authorization" && *value == "Bearer box-token"
+                ));
+            }
+            _ => panic!("expected Rules"),
+        }
+
+        let res = engine
+            .resolve_app_injection_for_request(
+                std::slice::from_ref(&c),
+                "upload.box.com",
+                Some("/api/2.0/files/content"),
+                None,
+                "o1",
+                "p1",
+                &*store,
+            )
+            .await
+            .unwrap();
+        match res {
+            AppConnectionResult::HostMismatch { connections } => {
+                assert_eq!(connections.len(), 1);
+                assert_eq!(connections[0].id, "box1");
+                assert_eq!(connections[0].host, None);
+            }
+            _ => panic!("expected HostMismatch"),
+        }
+        let key = injection_cache_key("o1", "p1", &c, "upload.box.com");
+        assert!(store.get_raw(&key).await.is_none(), "{key}");
+
+        // Its hosts are in its credential, so a preview cannot decide.
+        assert!(preview_connection_injections(&c, "api.box.com").is_err());
     }
 
     /// The explicit-id branch (the agent already pinned the account) reports

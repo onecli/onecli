@@ -223,6 +223,23 @@ pub(crate) async fn refresh_oauth_token(
     // the transaction, so the lock is held until the result is stored, and a
     // shutdown guard, so the drain waits for it rather than exiting between
     // the provider minting a pair and the database storing it.
+    // The token request dials through the egress guard's resolver (below).
+    // Behind an operator's environment proxy the proxy resolves the name
+    // instead, so it is judged here first, as the forward path does.
+    if crate::egress::env_proxy_configured() {
+        let host = refresh
+            .config
+            .endpoint_for_connection(&current)
+            .and_then(|url| reqwest::Url::parse(&url).ok())
+            .and_then(|url| url.host_str().map(str::to_owned));
+        if let Some(host) = host {
+            if let Err(refusal) = crate::egress::check_host_via_proxy(&host).await {
+                warn!(connection_id = %refresh.connection_id, ?refusal, "token refresh: token endpoint refused by the egress guard");
+                return RefreshOutcome::Unavailable;
+            }
+        }
+    }
+
     let crypto = Arc::clone(&engine.crypto);
     let connection_id = refresh.connection_id.to_string();
     let provider = refresh.provider.to_string();
@@ -242,6 +259,7 @@ pub(crate) async fn refresh_oauth_token(
             byoc_id,
             byoc_secret,
             &current,
+            Some(crate::egress::resolver() as Arc<dyn reqwest::dns::Resolve>),
         )
         .await
         {

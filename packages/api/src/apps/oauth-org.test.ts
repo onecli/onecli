@@ -56,6 +56,14 @@ const store = vi.hoisted(() => ({
   seq: 0,
   orgFlushes: [] as string[],
   audits: [] as Prisma.AuditLogCreateArgs["data"][],
+  // The org's config row as the callback re-reads it before storing: its id
+  // (null = a settings-only fixture that names no row), whether it is still
+  // there to hold, and a secret saved since the sign-in began.
+  config: {
+    id: null as string | null,
+    held: true,
+    secretNow: null as string | null,
+  },
 }));
 
 vi.mock("@onecli/db", async () => ({
@@ -67,7 +75,11 @@ vi.mock("@onecli/db", async () => ({
       const { db } = await import("@onecli/db");
       return run(db);
     },
-    $queryRaw: async () => [],
+    // Only the sign-in's hold of its config row answers rows.
+    $queryRaw: async (sql: TemplateStringsArray) =>
+      sql.join("").includes("FOR SHARE") && store.config.id && store.config.held
+        ? [{ id: store.config.id }]
+        : [],
     // Every workspace in these cases is org-1's (the ciphertext owner lookup).
     workspace: {
       findUnique: async () => ({ organizationId: "org-1" }),
@@ -173,14 +185,20 @@ vi.mock("@onecli/db", async () => ({
     appConfig: {
       // Org-level BYO credentials for the oauth fixture (settings-only, no
       // encrypted blob → no crypto in the credential-resolve path).
-      findUnique: async () => ({
+      findUnique: async (args: { select?: { workspaceId?: boolean } }) => ({
+        ...(store.config.id && { id: store.config.id }),
         settings: {
           clientId: "cid-1",
-          clientSecret: "csec-1",
+          // The re-read before storing (it selects the row's tenant) sees a
+          // secret saved meanwhile.
+          clientSecret:
+            (args.select?.workspaceId && store.config.secretNow) || "csec-1",
           appId: "byoc-7",
         },
         credentials: null,
         enabled: true,
+        organizationId: "org-1",
+        workspaceId: null,
       }),
     },
   },
@@ -393,6 +411,7 @@ beforeEach(() => {
   store.seq = 0;
   store.orgFlushes = [];
   store.audits = [];
+  store.config = { id: null, held: true, secretNow: null };
   initServiceLinkHooks(null);
   store.authUrlArgs = null;
   store.exchangeArgs = null;
@@ -933,6 +952,34 @@ describe("tryHandleOrgCallback (shared-callback interceptor)", () => {
       credentials: 'enc:{"access_token":"xchg-1"}',
     });
     expect(store.orgFlushes).toEqual(["org-1"]);
+  });
+
+  describe("the org's config changed while the admin was at the provider", () => {
+    const signIn = () =>
+      tryHandleOrgCallback(callbackRequest(orgState()), "oauthapp");
+    const refused = (res: Response | null) => {
+      const location = new URL(res?.headers.get("location") ?? "");
+      expect(location.searchParams.get("status")).toBe("error");
+      expect(store.connections).toHaveLength(0);
+    };
+
+    it("stores while the row still holds the settings it signed in with", async () => {
+      store.config.id = "org-cfg-1";
+      const res = await signIn();
+      expect(res?.headers.get("location")).toContain("status=success");
+      expect(store.connections).toHaveLength(1);
+      expect(store.connections[0]).toMatchObject({ appConfigId: "org-cfg-1" });
+    });
+
+    it("stores nothing once the row is gone (removed, or not this org's)", async () => {
+      store.config = { id: "org-cfg-1", held: false, secretNow: null };
+      refused(await signIn());
+    });
+
+    it("stores nothing once a new secret was saved", async () => {
+      store.config = { id: "org-cfg-1", held: true, secretNow: "csec-2" };
+      refused(await signIn());
+    });
   });
 
   it("a re-authentication names no new connection", async () => {

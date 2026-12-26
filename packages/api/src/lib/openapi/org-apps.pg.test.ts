@@ -534,6 +534,7 @@ describe.skipIf(!PROOF_URL)("/v2/org/apps/{provider} (real PostgreSQL)", () => {
         expect(Object.keys(field).sort()).toEqual([
           "defaultValue",
           "description",
+          "isOptional",
           "isSecret",
           "label",
           "name",
