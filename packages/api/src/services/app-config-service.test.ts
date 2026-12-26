@@ -31,6 +31,7 @@ const store = vi.hoisted(() => ({
     settings: Record<string, string>;
     credentials: string | null;
     enabled: boolean;
+    organizationId?: string;
   } | null,
   connections: [] as Conn[],
   calls: [] as string[],
@@ -94,12 +95,28 @@ vi.mock("@onecli/db", () => {
       findMany: async () => [] as { agent: { workspaceId: string } }[],
     },
   };
-  // A transaction is the same client here; its row locks need Postgres.
+  // A transaction is the same client here, and the row lock answers the
+  // seeded row. What the locks hold against is in the pg proof
+  // (app-config-sign-in-race.pg.test.ts).
   Object.assign(db, {
     $transaction: async (work: (tx: typeof db) => unknown) => work(db),
-    $queryRaw: async () => [],
+    $queryRaw: async () =>
+      store.appConfigRow ? [{ id: store.appConfigRow.id }] : [],
   });
   return { Prisma: {}, db };
+});
+
+// The secret check's constant-time comparison, watched.
+const timing = vi.hoisted(() => ({ calls: 0 }));
+vi.mock("node:crypto", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:crypto")>();
+  return {
+    ...real,
+    timingSafeEqual: (a: NodeJS.ArrayBufferView, b: NodeJS.ArrayBufferView) => {
+      timing.calls += 1;
+      return real.timingSafeEqual(a, b);
+    },
+  };
 });
 
 vi.mock("../providers", () => ({
@@ -379,37 +396,80 @@ describe("getAppConfigCredentials reshape", () => {
 });
 
 describe("withUnchangedAppConfig — a sign-in stores only under the settings it used", () => {
-  const fields = ["clientId"] as const;
+  const scope = { workspaceId: "ws-1", organizationId: "org-1" };
+  const fields = [
+    { name: "clientId", secret: false },
+    { name: "clientSecret", secret: true },
+  ];
+  const seedWithSecret = () => {
+    seedConfig();
+    // A sealed value opens for its row's organization.
+    store.appConfigRow!.organizationId = "org-1";
+    store.appConfigRow!.credentials = `enc:${JSON.stringify({ clientSecret: "s3" })}`;
+  };
 
   it("runs the write while the row still holds the signed-in values", async () => {
-    seedConfig();
+    seedWithSecret();
     const write = vi.fn(async () => "stored");
     await expect(
-      withUnchangedAppConfig("cfg-1", { clientId: "cid" }, fields, write),
+      withUnchangedAppConfig(
+        scope,
+        "cfg-1",
+        { clientId: "cid", clientSecret: "s3" },
+        fields,
+        write,
+      ),
     ).resolves.toBe("stored");
     expect(write).toHaveBeenCalledOnce();
   });
 
   it("refuses when a field changed during sign-in", async () => {
-    seedConfig();
+    seedWithSecret();
     const write = vi.fn(async () => "stored");
     await expect(
-      withUnchangedAppConfig("cfg-1", { clientId: "old" }, fields, write),
+      withUnchangedAppConfig(
+        scope,
+        "cfg-1",
+        { clientId: "old", clientSecret: "s3" },
+        fields,
+        write,
+      ),
     ).rejects.toMatchObject({ code: "CONFLICT" });
     expect(write).not.toHaveBeenCalled();
+  });
+
+  it("refuses when the secret changed during sign-in, comparing it in constant time", async () => {
+    seedWithSecret();
+    timing.calls = 0;
+    const write = vi.fn(async () => "stored");
+    await expect(
+      withUnchangedAppConfig(
+        scope,
+        "cfg-1",
+        { clientId: "cid", clientSecret: "s2" },
+        fields,
+        write,
+      ),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(write).not.toHaveBeenCalled();
+    expect(timing.calls).toBe(1);
   });
 
   it("refuses when the row was disabled or removed", async () => {
     seedConfig();
     store.appConfigRow!.enabled = false;
     const write = vi.fn(async () => "stored");
-    await expect(
-      withUnchangedAppConfig("cfg-1", { clientId: "cid" }, fields, write),
-    ).rejects.toMatchObject({ code: "CONFLICT" });
+    const signIn = () =>
+      withUnchangedAppConfig(
+        scope,
+        "cfg-1",
+        { clientId: "cid" },
+        fields,
+        write,
+      );
+    await expect(signIn()).rejects.toMatchObject({ code: "CONFLICT" });
     store.appConfigRow = null;
-    await expect(
-      withUnchangedAppConfig("cfg-1", { clientId: "cid" }, fields, write),
-    ).rejects.toMatchObject({ code: "CONFLICT" });
+    await expect(signIn()).rejects.toMatchObject({ code: "CONFLICT" });
     expect(write).not.toHaveBeenCalled();
   });
 });

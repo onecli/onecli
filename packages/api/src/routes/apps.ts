@@ -75,7 +75,6 @@ import {
 import { appDefaultFor } from "../services/permission-service";
 import { parseConfigBody } from "../validations/app-config";
 import {
-  withAudit,
   AUDIT_ACTIONS,
   AUDIT_RESOURCES,
   AUDIT_SOURCE,
@@ -704,16 +703,18 @@ export const appRoutes = () => {
       // user was at the provider. Its new settings (another token URL, API
       // hosts or client) must not end up beside a token minted with the old
       // ones, so the write happens only while the row still holds the ones
-      // this sign-in used.
-      const fieldNames = appDef.configurable?.fields.map((f) => f.name) ?? [];
+      // this sign-in used. The row is looked up only among the vault's and
+      // its organization's, the ones the sign-in could have used.
+      const fields = appDef.configurable?.fields ?? [];
       const storeMinted = <T>(
         write: (tx?: Prisma.TransactionClient) => Promise<T>,
       ): Promise<T> =>
         resolved.appConfigId
           ? withUnchangedAppConfig(
+              { workspaceId: state.workspaceId, organizationId: stateOrgId },
               resolved.appConfigId,
               resolved.values,
-              fieldNames,
+              fields,
               write,
             )
           : write();
@@ -1145,14 +1146,11 @@ export const appRoutes = () => {
     }
 
     const workspaceId = requireWorkspaceId(auth);
-    await withAudit(
-      () =>
-        upsertAppConfig(
-          { workspaceId },
-          provider,
-          values,
-          appDef.configurable!.fields,
-        ),
+    await upsertAppConfig(
+      { workspaceId },
+      provider,
+      values,
+      appDef.configurable.fields,
       () => ({
         workspaceId,
         userId: auth.userId,
@@ -1172,18 +1170,15 @@ export const appRoutes = () => {
     const auth = c.get("auth");
     const provider = c.req.param("provider")!;
     const workspaceId = requireWorkspaceId(auth);
-    await withAudit(
-      () => deleteAppConfig({ workspaceId }, provider),
-      () => ({
-        workspaceId,
-        userId: auth.userId,
-        userEmail: auth.userEmail,
-        action: AUDIT_ACTIONS.DELETE,
-        resource: AUDIT_RESOURCES.APP_CONFIG,
-        source: AUDIT_SOURCE.API,
-        metadata: { provider },
-      }),
-    );
+    await deleteAppConfig({ workspaceId }, provider, () => ({
+      workspaceId,
+      userId: auth.userId,
+      userEmail: auth.userEmail,
+      action: AUDIT_ACTIONS.DELETE,
+      resource: AUDIT_RESOURCES.APP_CONFIG,
+      source: AUDIT_SOURCE.API,
+      metadata: { provider },
+    }));
     return c.body(null, 204);
   });
 
@@ -1200,9 +1195,10 @@ export const appRoutes = () => {
       );
     }
     const workspaceId = requireWorkspaceId(auth);
-    await withAudit(
-      () =>
-        toggleAppConfigEnabled({ workspaceId }, provider, parsed.data.enabled),
+    await toggleAppConfigEnabled(
+      { workspaceId },
+      provider,
+      parsed.data.enabled,
       () => ({
         workspaceId,
         userId: auth.userId,

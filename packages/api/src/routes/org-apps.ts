@@ -28,7 +28,6 @@ import { parseConfigBody } from "../validations/app-config";
 import { ensureOrgAwsExternalId } from "../services/aws-external-id-service";
 import { flushGatewayCache } from "../lib/gateway-invalidate";
 import {
-  withAudit,
   AUDIT_ACTIONS,
   AUDIT_RESOURCES,
   AUDIT_SOURCE,
@@ -160,14 +159,11 @@ export const orgAppRoutes = () => {
       return c.json({ error: "Invalid request body" }, 400);
     }
 
-    await withAudit(
-      () =>
-        upsertAppConfig(
-          { organizationId: authCtx.organizationId },
-          provider,
-          values,
-          appDef.configurable!.fields,
-        ),
+    await upsertAppConfig(
+      { organizationId: authCtx.organizationId },
+      provider,
+      values,
+      appDef.configurable.fields,
       () => ({
         organizationId: authCtx.organizationId,
         userId: authCtx.userId,
@@ -187,9 +183,9 @@ export const orgAppRoutes = () => {
   app.delete("/:provider/config", admin, async (c) => {
     const authCtx = c.get("auth");
     const provider = c.req.param("provider");
-    await withAudit(
-      () =>
-        deleteAppConfig({ organizationId: authCtx.organizationId }, provider),
+    await deleteAppConfig(
+      { organizationId: authCtx.organizationId },
+      provider,
       () => ({
         organizationId: authCtx.organizationId,
         userId: authCtx.userId,
@@ -218,13 +214,10 @@ export const orgAppRoutes = () => {
       );
     }
 
-    await withAudit(
-      () =>
-        toggleAppConfigEnabled(
-          { organizationId: authCtx.organizationId },
-          provider,
-          parsed.data.enabled,
-        ),
+    await toggleAppConfigEnabled(
+      { organizationId: authCtx.organizationId },
+      provider,
+      parsed.data.enabled,
       () => ({
         organizationId: authCtx.organizationId,
         userId: authCtx.userId,

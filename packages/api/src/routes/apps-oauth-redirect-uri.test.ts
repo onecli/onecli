@@ -140,6 +140,7 @@ vi.mock("../services/app-config-service", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../services/app-config-service")>()),
   // The settings-changed check reads the row under a lock: the pg proof.
   withUnchangedAppConfig: async (
+    _scope: unknown,
     _id: string,
     _values: unknown,
     _fields: unknown,
