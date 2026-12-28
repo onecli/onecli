@@ -374,6 +374,23 @@ describe("github-app callback without the platform OAuth client", () => {
     expect(result.credentials).toMatchObject({ installation_id: "111" });
   });
 
+  it("bounds the token, installation and repository requests separately", async () => {
+    stubGitHub({});
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    try {
+      await method.exchangeCode(setupRedirect("111"));
+
+      const signals = vi
+        .mocked(fetch)
+        .mock.calls.map(([, init]) => init?.signal);
+      expect(signals).toHaveLength(3);
+      expect(timeout.mock.calls).toEqual([[5000], [5000], [5000]]);
+      expect(signals).toEqual(timeout.mock.results.map(({ value }) => value));
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
   it("cloud refuses the platform app at both legs, before any GitHub call", async () => {
     // Fail closed: cloud deploys should make this unreachable, but one key
     // mints for every customer, so an unproven installation_id is never

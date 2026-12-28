@@ -56,6 +56,8 @@ export const signGitHubAppJwt = (appId: string, privateKey: string): string => {
   return `${unsigned}.${signature}`;
 };
 
+const GITHUB_TIMEOUT_MS = 5000;
+
 const GITHUB_API_HEADERS = {
   Accept: "application/vnd.github+json",
   "X-GitHub-Api-Version": "2022-11-28",
@@ -107,6 +109,7 @@ export const mintGitHubInstallationToken = async (args: {
     `https://api.github.com/app/installations/${encodeURIComponent(args.installationId)}/access_tokens`,
     {
       method: "POST",
+      signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
       headers: {
         ...GITHUB_API_HEADERS,
         Authorization: `Bearer ${jwt}`,
@@ -146,7 +149,10 @@ export const listGitHubInstallationRepos = async (
   for (let page = 1; repos.length < MAX_INSTALLATION_REPOS; page++) {
     const res = await fetch(
       `https://api.github.com/installation/repositories?per_page=100&page=${page}`,
-      { headers: { ...GITHUB_API_HEADERS, Authorization: `token ${token}` } },
+      {
+        signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
+        headers: { ...GITHUB_API_HEADERS, Authorization: `token ${token}` },
+      },
     );
     if (!res.ok) {
       throw new Error(`GitHub App repositories fetch failed: ${res.status}`);
@@ -171,9 +177,6 @@ const INSTALLATION_ID = /^\d+$/;
 
 /** Pages of `GET /user/installations` read (100 each) before refusing. */
 const MAX_INSTALLATION_PAGES = 10;
-
-/** Per-call bound on the ownership proof's GitHub requests. */
-const GITHUB_TIMEOUT_MS = 5000;
 
 /** Signed-state key carrying the installation id between the two legs. */
 const PENDING_INSTALLATION = "githubInstallationId";
@@ -509,6 +512,7 @@ export const githubApp: AppDefinition = {
       const installRes = await fetch(
         `https://api.github.com/app/installations/${encodeURIComponent(installationId)}`,
         {
+          signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
           headers: {
             ...GITHUB_API_HEADERS,
             Authorization: `Bearer ${signGitHubAppJwt(appId, privateKey)}`,
