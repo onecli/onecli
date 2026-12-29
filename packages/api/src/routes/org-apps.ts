@@ -33,7 +33,7 @@ import {
   AUDIT_RESOURCES,
   AUDIT_SOURCE,
 } from "../services/audit-service";
-import { NativeRequest } from "../lib/native-fetch";
+import { requestClassOf } from "../lib/native-fetch";
 
 const toggleSchema = z.object({ enabled: z.boolean() });
 
@@ -318,7 +318,10 @@ export const orgAppRoutesLegacy = (root: Hono<ApiEnv>) => {
   const router = orgAppRoutes();
 
   const forward = (c: Context, path: string) =>
-    router.fetch(new NativeRequest(new URL(path, c.req.url), c.req.raw), c.env);
+    router.fetch(
+      new (requestClassOf(c.req.raw))(new URL(path, c.req.url), c.req.raw),
+      c.env,
+    );
 
   // /org/connections* is no longer aliased here — it's the canonical mount
   // of orgConnectionRoutes() (the free block in app.ts), which serves the

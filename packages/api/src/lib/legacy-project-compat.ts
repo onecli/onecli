@@ -2,7 +2,7 @@ import type { Context, Hono } from "hono";
 import { createMiddleware } from "hono/factory";
 import type { ApiEnv } from "../types";
 import { logger } from "./logger";
-import { NativeHeaders, NativeRequest } from "./native-fetch";
+import { NativeHeaders, requestClassOf } from "./native-fetch";
 
 /**
  * Legacy project→workspace wire compatibility.
@@ -94,7 +94,8 @@ const legacyScopeMiddleware = createMiddleware<ApiEnv>(async (c, next) => {
         headers.set("x-workspace-id", legacyValue);
         // Clone from the request itself (not just the URL) so the method and
         // body ride along — route handlers read the body through `c.req.raw`.
-        c.req.raw = new NativeRequest(c.req.raw, { headers });
+        const RequestClass = requestClassOf(c.req.raw);
+        c.req.raw = new RequestClass(c.req.raw, { headers });
         surface = legacyHeader ? "x-project-id" : "_project";
         warnLegacySurface(surface);
       } catch {
@@ -136,7 +137,10 @@ export const installLegacyProjectCompat = (app: Hono<ApiEnv>) => {
     if (rewritten === url.pathname) return c.notFound();
     url.pathname = rewritten;
     warnLegacySurface("/v1/projects");
-    const res = await app.fetch(new NativeRequest(url, c.req.raw), c.env);
+    const res = await app.fetch(
+      new (requestClassOf(c.req.raw))(url, c.req.raw),
+      c.env,
+    );
     setLegacyResponseHeaders(res);
     return res;
   };

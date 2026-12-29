@@ -1,5 +1,5 @@
 import type { Context, MiddlewareHandler } from "hono";
-import { NativeHeaders, NativeRequest } from "./native-fetch";
+import { NativeHeaders, requestClassOf } from "./native-fetch";
 
 /**
  * The address a caller connected from, handed to better-auth so its rate
@@ -44,7 +44,8 @@ export const withPeerAddress = (
   const headers = new NativeHeaders(request.headers);
   headers.delete(PEER_ADDRESS_HEADER);
   if (peerAddress) headers.set(PEER_ADDRESS_HEADER, peerAddress);
-  return new NativeRequest(request, { headers });
+  const RequestClass = requestClassOf(request);
+  return new RequestClass(request, { headers });
 };
 
 /**
