@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Hono } from "hono";
+import { Headers as UndiciHeaders, Request as UndiciRequest } from "undici";
 import { getIP } from "better-auth/api";
 import {
   CALLER_ADDRESS_HEADERS,
@@ -141,5 +142,23 @@ describe("the api-server's peer step, on every request", () => {
       headers: { [PEER_ADDRESS_HEADER]: "203.0.113.99" },
     });
     expect(await res.text()).toBe("none");
+  });
+});
+
+describe("while a 1Password call has undici's fetch classes pinned", () => {
+  it("still sets the peer address on an incoming request", () => {
+    const incoming = request({ [PEER_ADDRESS_HEADER]: "6.6.6.6" });
+    const saved = { Request: globalThis.Request, Headers: globalThis.Headers };
+    globalThis.Request = UndiciRequest as unknown as typeof Request;
+    globalThis.Headers = UndiciHeaders as unknown as typeof Headers;
+    try {
+      const copy = withPeerAddress(incoming, "203.0.113.9");
+      expect(copy.url).toBe("http://localhost:10256/auth/sign-in/email");
+      expect(copy.method).toBe("POST");
+      expect(copy.headers.get(PEER_ADDRESS_HEADER)).toBe("203.0.113.9");
+    } finally {
+      globalThis.Request = saved.Request;
+      globalThis.Headers = saved.Headers;
+    }
   });
 });
