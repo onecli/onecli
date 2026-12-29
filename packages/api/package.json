@@ -44,6 +44,7 @@
     "zod": "^4.6.6"
   },
   "devDependencies": {
+    "@hono/node-server": "^1.19.18",
     "@onecli/eslint-config": "workspace:*",
     "@onecli/typescript-config": "workspace:*",
     "@types/node": "^22.15.3",
