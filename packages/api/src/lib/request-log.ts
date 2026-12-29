@@ -1,6 +1,7 @@
 import type { Context, MiddlewareHandler } from "hono";
 import { createMiddleware } from "hono/factory";
 import { loggablePath } from "./loggable-path";
+import { NativeRequest } from "./native-fetch";
 
 /**
  * What the request log knows about a request beyond its path and status.
@@ -28,7 +29,7 @@ export const forwardToApi = async (
 ): Promise<Response> => {
   const url = new URL(c.req.url);
   url.pathname = `/v1${url.pathname.slice(4)}`;
-  const inner = new Request(url.toString(), c.req.raw);
+  const inner = new NativeRequest(url.toString(), c.req.raw);
   const res = await api.fetch(inner);
   const orgId = requestOrg(inner);
   if (orgId) recordRequestOrg(c.req.raw, orgId);

@@ -22,6 +22,7 @@ import type { Context } from "hono";
 import { parseCredential } from "../lib/credentials";
 import { authenticateAgentSession } from "../services/agent-session-auth";
 import { authenticateSession, resolveSessionUser } from "./auth/session";
+import { NativeHeaders, NativeRequest } from "../lib/native-fetch";
 
 export interface AuthOptions {
   requireWorkspace?: boolean;
@@ -159,7 +160,7 @@ export const auth = (options?: AuthOptions) => {
     const queryOrg = c.req.query("_org");
     if (queryToken || queryWorkspace || queryOrg) {
       try {
-        const headers = new Headers(request.headers);
+        const headers = new NativeHeaders(request.headers);
         if (queryToken && !headers.has("authorization")) {
           headers.set("authorization", `Bearer ${queryToken}`);
         }
@@ -171,7 +172,7 @@ export const auth = (options?: AuthOptions) => {
         }
         // Header-only clone for the auth resolvers; c.req (the route handler's
         // request, incl. its body) is left untouched.
-        request = new Request(c.req.url, { headers });
+        request = new NativeRequest(c.req.url, { headers });
       } catch {
         // A scope param that isn't a valid Latin-1 header value (e.g. a
         // non-Latin1 char) makes Headers.set throw; fall back to the original
