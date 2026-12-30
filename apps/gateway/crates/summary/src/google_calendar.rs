@@ -13,6 +13,7 @@ use super::{
     SummaryRequest,
 };
 
+pub(super) const PROVIDER: &str = "google-calendar";
 pub(super) struct GoogleCalendar;
 
 impl RequestSummarizer for GoogleCalendar {
@@ -55,6 +56,10 @@ impl RequestSummarizer for GoogleCalendar {
             return calendars(&m, base, req);
         }
         None
+    }
+
+    fn describe_deletion(&self, card: &mut ApprovalSummary, id: &str, current: &Value) {
+        describe_deleted_event(card, id, current);
     }
 }
 
@@ -213,12 +218,15 @@ fn event_read(base: &str) -> Option<ChangeHint> {
     }
     Some(ChangeHint {
         read_path: format!("{base}?fields=id,summary,start,end"),
-        shape: CurrentShape::CalendarEvent { id: id.to_string() },
+        shape: CurrentShape::Deletion {
+            provider: PROVIDER,
+            id: id.to_string(),
+        },
     })
 }
 
 /// Keep the path id and describe only the event the gateway asked for.
-pub(super) fn describe_deleted_event(s: &mut ApprovalSummary, id: &str, event: &Value) {
+fn describe_deleted_event(s: &mut ApprovalSummary, id: &str, event: &Value) {
     // A field can be absent, but a malformed one invalidates the whole read.
     let valid_time = |key: &str| {
         event

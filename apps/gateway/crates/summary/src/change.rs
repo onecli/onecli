@@ -58,15 +58,15 @@ pub(crate) enum CurrentShape {
     /// body's `Metadata` (a whole new version) compares with the one
     /// record's `Metadata`.
     SalesforceFlowQuery,
-    /// The event a Calendar delete names in its path, with no body to compare.
-    CalendarEvent { id: String },
+    /// A deletion has no body to compare. Its provider describes the target.
+    Deletion { provider: &'static str, id: String },
 }
 
 impl ChangeHint {
     /// Edits compare a body against the read. A deletion needs only the read.
     #[must_use]
     pub fn requires_body(&self) -> bool {
-        !matches!(self.shape, CurrentShape::CalendarEvent { .. })
+        !matches!(self.shape, CurrentShape::Deletion { .. })
     }
 
     /// `PATCH` / `PUT` of one resource whose own path answers a `GET` in the
@@ -114,8 +114,10 @@ impl ApprovalSummary {
         let Some(old) = super::parse_json(current) else {
             return;
         };
-        if let CurrentShape::CalendarEvent { id } = &hint.shape {
-            super::google_calendar::describe_deleted_event(self, id, &old);
+        if let CurrentShape::Deletion { provider, id } = &hint.shape {
+            if let Some(summarizer) = super::summarizer(provider) {
+                summarizer.describe_deletion(self, id, &old);
+            }
             return;
         }
         let Some(new) = super::parse_json(body) else {
@@ -584,6 +586,20 @@ mod tests {
     fn diff(new: Value, old: Value, partial: bool) -> Option<Vec<(String, String)>> {
         changed_rows(&new, &old, partial)
             .map(|r| r.into_iter().map(|d| (d.label, d.value)).collect())
+    }
+
+    #[test]
+    fn deletion_without_a_provider_handler_keeps_the_original_rows() {
+        for provider in ["unknown", "github"] {
+            let mut s = summary_with(CurrentShape::Deletion {
+                provider,
+                id: "1".into(),
+            });
+            let before = s.details.clone();
+            s.apply_current(&[], br#"{"id":"1","summary":"Unrelated"}"#);
+            assert_eq!(s.details, before);
+            assert!(s.change_hint().is_none());
+        }
     }
 
     #[test]
