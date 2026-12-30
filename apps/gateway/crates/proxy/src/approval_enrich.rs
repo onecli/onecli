@@ -118,31 +118,32 @@ pub async fn enrich(summary: &mut ApprovalSummary, app: Option<&str>, ctx: &Enri
     summary.finalize_title();
 }
 
-/// An edit of something that already exists: read it as it stands, so the
-/// card can lead with before → after. Same guards as the name read: only a
-/// read the agent's own rules plainly allow, only with the credential the
-/// winning connection injected, only on the held request's own host, a
-/// server-built path (the summarizer's [`summary::ChangeHint`]), one call
+/// Read the target of a deletion or the current values before an edit.
+/// The same guards as the name read apply: the agent's rules must plainly
+/// allow the read, on the held request's own host, with only the credential
+/// the winning connection injected. One call to a server-built path
+/// (the summarizer's [`summary::ChangeHint`])
 /// inside [`BULK_BUDGET`], at most [`MAX_READ_BYTES`]. Any failure keeps the
 /// card as summarized. Not cached: a stale "before" would misstate the
 /// change.
 async fn resolve_current(summary: &mut ApprovalSummary, ctx: &EnrichContext<'_>, origin: &str) {
-    let Some(hint) = summary.change_hint().cloned() else {
+    let Some(hint) = summary.change_hint() else {
         return;
     };
-    let Some(body) = ctx.body.filter(|b| !b.is_empty()) else {
+    let body = ctx.body.unwrap_or_default();
+    if body.is_empty() && hint.requires_body() {
         return;
-    };
+    }
     if ctx.connection_id.is_none() || !(ctx.may_get)(&hint.read_path) {
-        debug!("approval before/after skipped: the agent may not read it");
+        debug!("approval current state skipped: the agent may not read it");
         return;
     }
     // A provider's "as it stands" read can be slow (a Salesforce Tooling
     // query with Flow metadata takes seconds): the bulk read's budget.
     match tokio::time::timeout(BULK_BUDGET, fetch(ctx, origin, &hint.read_path)).await {
         Ok(Some(current)) => summary.apply_current(body, &current),
-        Ok(None) => debug!("approval before/after read failed; card keeps its rows"),
-        Err(_) => debug!("approval before/after read timed out; card keeps its rows"),
+        Ok(None) => debug!("approval current state read failed; card keeps its rows"),
+        Err(_) => debug!("approval current state read timed out; card keeps its rows"),
     }
 }
 
@@ -1450,7 +1451,53 @@ mod tests {
         );
     }
 
-    // ── Before → after ──────────────────────────────────────────────────
+    // ── Current state ───────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn calendar_delete_reads_the_event_without_a_request_body() {
+        let up = upstream_body(
+            r#"{"id":"evt123","summary":"Team sync","start":{"dateTime":"2026-06-20T15:00:00Z"},"end":{"dateTime":"2026-06-20T15:30:00Z"}}"#,
+        )
+        .await;
+        let fx = Fixture::new();
+        let path = "/calendar/v3/calendars/primary/events/evt123?sendUpdates=all";
+        let read = "/calendar/v3/calendars/primary/events/evt123?fields=id,summary,start,end";
+        let allow_event = |p: &str| p == read;
+        let ctx = EnrichContext {
+            host: "www.googleapis.com",
+            method: "DELETE",
+            path,
+            ..fx.ctx("https", Some("conn1"), &allow_event)
+        };
+        let card = || summary::summarize_request("google-calendar", "DELETE", path, None, None);
+        let mut s = card();
+        resolve_current(&mut s, &ctx, &up.origin).await;
+        assert_eq!(row(&s, "Event").value, "evt123");
+        assert_eq!(row(&s, "Title").value, "Team sync");
+        assert_eq!(row(&s, "Start").value, "2026-06-20T15:00:00Z");
+        assert_eq!(row(&s, "End").value, "2026-06-20T15:30:00Z");
+        assert!(up.last.lock().unwrap().starts_with(&format!("get {read} ")));
+
+        for blocked in [
+            EnrichContext {
+                may_get: DENY,
+                ..ctx
+            },
+            EnrichContext {
+                connection_id: None,
+                ..ctx
+            },
+            EnrichContext {
+                credential_headers: &[],
+                ..ctx
+            },
+        ] {
+            let mut s = card();
+            resolve_current(&mut s, &blocked, &up.origin).await;
+            assert_eq!(s.details, card().details);
+        }
+        assert_eq!(up.hits.load(Ordering::SeqCst), 1);
+    }
 
     const DEAL: &str = "/crm/v3/objects/deals/123456";
     const DEAL_BODY: &[u8] = br#"{"properties":{"amount":"5000","dealstage":"won"}}"#;

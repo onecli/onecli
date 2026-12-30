@@ -49,7 +49,7 @@ pub struct ChangeHint {
 }
 
 /// Where in the read's answer the thing as it stands sits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CurrentShape {
     /// The answer is the resource itself, in the request body's own shape,
     /// and the body sets only some of its fields (a `PATCH` / `PUT`).
@@ -58,9 +58,17 @@ pub(crate) enum CurrentShape {
     /// body's `Metadata` (a whole new version) compares with the one
     /// record's `Metadata`.
     SalesforceFlowQuery,
+    /// The event a Calendar delete names in its path, with no body to compare.
+    CalendarEvent { id: String },
 }
 
 impl ChangeHint {
+    /// Edits compare a body against the read. A deletion needs only the read.
+    #[must_use]
+    pub fn requires_body(&self) -> bool {
+        !matches!(self.shape, CurrentShape::CalendarEvent { .. })
+    }
+
     /// `PATCH` / `PUT` of one resource whose own path answers a `GET` in the
     /// body's shape. Only for a path with no query, dot segment or escape.
     pub(crate) fn same_path(method: &str, path: &str, body: &Value) -> Option<Self> {
@@ -76,7 +84,7 @@ impl ChangeHint {
 }
 
 /// A path the gateway may read back as is: plain segments only.
-fn safe_path(path: &str) -> bool {
+pub(super) fn safe_path(path: &str) -> bool {
     path.starts_with('/')
         && !path.contains("//")
         && path.split('/').all(|s| {
@@ -90,39 +98,42 @@ fn safe_path(path: &str) -> bool {
 }
 
 impl ApprovalSummary {
-    /// Where the card's before → after can be read, if anywhere.
+    /// Where the current state of the card's target can be read, if anywhere.
     #[must_use]
     pub fn change_hint(&self) -> Option<&ChangeHint> {
         self.change.as_ref()
     }
 
-    /// Compare `current` (the answer to [`ChangeHint::read_path`]) with the
-    /// request `body`, and lead the card with what changes. Does nothing on
+    /// Show the target of a deletion or compare `current` (the answer to
+    /// [`ChangeHint::read_path`]) with the request `body`. Does nothing on
     /// an answer it can't read whole, so the card keeps its plain rows.
     pub fn apply_current(&mut self, body: &[u8], current: &[u8]) {
         let Some(hint) = self.change.take() else {
             return;
         };
-        let (Ok(new), Ok(old)) = (
-            serde_json::from_slice::<Value>(body),
-            serde_json::from_slice::<Value>(current),
-        ) else {
+        let Some(old) = super::parse_json(current) else {
             return;
         };
-        let (new, old) = match hint.shape {
-            CurrentShape::Same => (new, old),
-            CurrentShape::SalesforceFlowQuery => {
-                // The query asks for one record; any other answer is not
-                // the version it names.
-                let records = old.get("records").and_then(Value::as_array);
-                let [record] = records.map(Vec::as_slice).unwrap_or_default() else {
-                    return;
-                };
-                let (Some(old), Some(new)) = (record.get("Metadata"), new.get("Metadata")) else {
-                    return;
-                };
-                (new.clone(), old.clone())
-            }
+        if let CurrentShape::CalendarEvent { id } = &hint.shape {
+            super::google_calendar::describe_deleted_event(self, id, &old);
+            return;
+        }
+        let Some(new) = super::parse_json(body) else {
+            return;
+        };
+        let (new, old) = if hint.shape == CurrentShape::SalesforceFlowQuery {
+            // The query asks for one record; any other answer is not
+            // the version it names.
+            let records = old.get("records").and_then(Value::as_array);
+            let [record] = records.map(Vec::as_slice).unwrap_or_default() else {
+                return;
+            };
+            let (Some(old), Some(new)) = (record.get("Metadata"), new.get("Metadata")) else {
+                return;
+            };
+            (new.clone(), old.clone())
+        } else {
+            (new, old)
         };
         let old = align(&new, old);
         if let Some(rows) = changed_rows(&new, &old, hint.shape == CurrentShape::Same) {

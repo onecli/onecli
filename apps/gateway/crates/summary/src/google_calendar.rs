@@ -7,6 +7,7 @@
 
 use serde_json::Value;
 
+use super::change::{safe_path, ChangeHint, CurrentShape};
 use super::{
     last_segment, parse_json, path_segment_before, ApprovalSummary, RequestSummarizer, SummaryKind,
     SummaryRequest,
@@ -60,6 +61,13 @@ impl RequestSummarizer for GoogleCalendar {
 // ── Resources ────────────────────────────────────────────────────────────────
 
 fn events(m: &str, base: &str, req: &SummaryRequest<'_>) -> Option<ApprovalSummary> {
+    // A DELETE names an event even when its id is also an action like "import".
+    if m == "DELETE" {
+        let mut s = id_summary("Delete calendar event", "Event", last_segment(base));
+        s.change = event_read(base);
+        return Some(s);
+    }
+
     // Action sub-paths win over the bare collection / item.
     if base.ends_with("/events/watch") {
         return Some(ApprovalSummary::new("Watch calendar events"));
@@ -102,11 +110,6 @@ fn events(m: &str, base: &str, req: &SummaryRequest<'_>) -> Option<ApprovalSumma
             }
             Some(s)
         }
-        "DELETE" => Some(id_summary(
-            "Delete calendar event",
-            "Event",
-            last_segment(base),
-        )),
         _ => None,
     }
 }
@@ -200,6 +203,44 @@ fn id_summary(action: &str, label: &str, id: Option<&str>) -> ApprovalSummary {
     s
 }
 
+/// Read just the fields a deletion needs. Never replay the delete's query.
+fn event_read(base: &str) -> Option<ChangeHint> {
+    let (calendar, id) = base
+        .strip_prefix("/calendar/v3/calendars/")?
+        .split_once("/events/")?;
+    if !safe_path(base) || calendar.contains('/') || id.is_empty() || id.contains('/') {
+        return None;
+    }
+    Some(ChangeHint {
+        read_path: format!("{base}?fields=id,summary,start,end"),
+        shape: CurrentShape::CalendarEvent { id: id.to_string() },
+    })
+}
+
+/// Keep the path id and describe only the event the gateway asked for.
+pub(super) fn describe_deleted_event(s: &mut ApprovalSummary, id: &str, event: &Value) {
+    // A field can be absent, but a malformed one invalidates the whole read.
+    let valid_time = |key: &str| {
+        event
+            .get(key)
+            .is_none_or(|time| match (time.get("date"), time.get("dateTime")) {
+                (Some(v), None) | (None, Some(v)) => {
+                    v.as_str().is_some_and(|s| !s.trim().is_empty())
+                }
+                _ => false,
+            })
+    };
+    if event.get("id").and_then(Value::as_str) != Some(id)
+        || event.get("summary").is_some_and(|v| !v.is_string())
+        || !valid_time("start")
+        || !valid_time("end")
+    {
+        return;
+    }
+    push_json_str(s, event, "summary", "Title");
+    event_times(s, event);
+}
+
 /// A summary whose details come from an event JSON body (create/import).
 fn event_with_body(action: &str, req: &SummaryRequest<'_>) -> ApprovalSummary {
     let mut s = ApprovalSummary::new(action).with_kind(SummaryKind::Event);
@@ -213,12 +254,7 @@ fn event_with_body(action: &str, req: &SummaryRequest<'_>) -> ApprovalSummary {
 fn extract_event_fields(s: &mut ApprovalSummary, v: &Value) {
     push_json_str(s, v, "summary", "Title");
     push_json_str(s, v, "location", "Location");
-    if let Some(start) = event_time(v, "start") {
-        s.push("Start", start);
-    }
-    if let Some(end) = event_time(v, "end") {
-        s.push("End", end);
-    }
+    event_times(s, v);
     if let Some(attendees) = v.get("attendees").and_then(|x| x.as_array()) {
         let emails: Vec<String> = attendees
             .iter()
@@ -256,6 +292,15 @@ fn push_json_str(s: &mut ApprovalSummary, v: &Value, key: &str, label: &str) {
 fn push_body_str(s: &mut ApprovalSummary, req: &SummaryRequest<'_>, key: &str, label: &str) {
     if let Some(v) = req.body.and_then(parse_json) {
         push_json_str(s, &v, key, label);
+    }
+}
+
+fn event_times(s: &mut ApprovalSummary, v: &Value) {
+    if let Some(start) = event_time(v, "start") {
+        s.push("Start", start);
+    }
+    if let Some(end) = event_time(v, "end") {
+        s.push("End", end);
     }
 }
 
@@ -319,6 +364,66 @@ mod tests {
         let s = summarize("DELETE", &format!("{EVENTS}/evt123"), None);
         assert_eq!(s.action, "Delete calendar event");
         assert_eq!(detail(&s, "Event"), Some("evt123"));
+    }
+
+    #[test]
+    fn delete_treats_action_names_as_event_ids() {
+        for id in ["import", "instances"] {
+            let s = summarize("DELETE", &format!("{EVENTS}/{id}"), None);
+            assert_eq!(s.action, "Delete calendar event");
+            assert_eq!(detail(&s, "Event"), Some(id));
+            assert!(s.change_hint().is_some());
+        }
+    }
+
+    #[test]
+    fn delete_event_shows_only_the_matching_events_title_and_dates() {
+        let mut s = summarize("DELETE", &format!("{EVENTS}/evt123"), None);
+        s.apply_current(
+            br#"{"summary":"From the request"}"#,
+            br#"{"id":"evt123","summary":"Team\nholiday","start":{"date":"2026-12-25"},
+                "end":{"date":"2026-12-26"},"location":"Private","attendees":[{"email":"x@y.com"}]}"#,
+        );
+        assert_eq!(detail(&s, "Title"), Some("Team holiday"));
+        assert_eq!(detail(&s, "Start"), Some("2026-12-25"));
+        assert_eq!(detail(&s, "End"), Some("2026-12-26"));
+        assert_eq!(s.details.len(), 4);
+    }
+
+    #[test]
+    fn delete_event_keeps_the_id_on_an_invalid_or_mismatched_answer() {
+        for answer in [
+            r#"{"id":"other","summary":"Wrong"}"#,
+            r#"{"summary":"Unknown"}"#,
+            r#"{"id":"evt123","summary":"Team sync","start":42}"#,
+            r#"{"id":"evt123","summary":"Team sync","start":{"date":"2026-12-25","dateTime":"conflicting"}}"#,
+            r#"{"id":"evt123","start":{"date":"2026-12-25"},"end":{"date":false}}"#,
+            r#"{"id":"evt123","summary":[],"start":{"date":"2026-12-25"}}"#,
+            "bad",
+        ] {
+            let mut s = summarize("DELETE", &format!("{EVENTS}/evt123"), None);
+            let before = s.details.clone();
+            s.apply_current(&[], answer.as_bytes());
+            assert_eq!(s.details, before);
+        }
+    }
+
+    #[test]
+    fn delete_event_reads_only_one_plain_event_path() {
+        for path in [
+            EVENTS,
+            &format!("{EVENTS}/"),
+            &format!("{EVENTS}/../other"),
+            &format!("{EVENTS}/evt%2F123"),
+            &format!("/prefix{EVENTS}/evt123"),
+            "/calendar/v3/calendars/../events/evt123",
+            "/calendar/v3/calendars//events/evt123",
+        ] {
+            assert!(
+                summarize("DELETE", path, None).change_hint().is_none(),
+                "{path}"
+            );
+        }
     }
 
     #[test]
