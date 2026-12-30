@@ -288,7 +288,7 @@ const LLM_PROVIDERS: [(&str, &str, bool); 2] = [
     ("openai", "OpenAI", false),
 ];
 
-/// Whether a secret `type` is one of the LLM provider types ([`LLM_PROVIDERS`]).
+/// Whether a secret `type` is one of the LLM provider types (`LLM_PROVIDERS`).
 #[must_use]
 pub fn is_llm_provider_type(secret_type: &str) -> bool {
     llm_provider_display_name(secret_type).is_some()
@@ -320,7 +320,7 @@ pub fn llm_provider_chains(secret_type: &str) -> bool {
 /// host, or `None` for a secret that is not an LLM key.
 ///
 /// Every LLM key of the session is built into a rule, tagged with its rank
-/// among its provider's keys ([`llm_rank`]). Rank 0 goes on a request that
+/// among its provider's keys (`llm_rank`). Rank 0 goes on a request that
 /// names no key of a provider whose keys do not chain; for one whose keys
 /// chain, the rank is the order a request moves along ([`crate::llm_choice`]).
 /// Several custom secrets on one host are a legitimate setup (different

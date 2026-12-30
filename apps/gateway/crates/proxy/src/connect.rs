@@ -358,7 +358,7 @@ pub(crate) static STOPPED_SESSIONS_IN_A_TEST: tokio::sync::Mutex<()> =
 /// cannot use the vault now). Such a connection can stay open for hours, so
 /// its watch does not ask on a short tick. It reads when it starts, at the
 /// session's end date, when the vault is flushed in this process
-/// ([`vault_flushed`]), and once a minute ([`open_watch`], which says what
+/// ([`vault_flushed`]), and once a minute (`open_watch`, which says what
 /// a failed read does). Every connection of one session shares one watch.
 pub async fn open_connection_stopped(
     pool: &sqlx::PgPool,
@@ -539,7 +539,7 @@ pub(crate) async fn open_call_check(
 /// vault now). A request must not wait for an approval its session can no
 /// longer use. A failed read is not an answer: it asks again.
 ///
-/// Every held request of one session shares one watch ([`held_watch`]), so
+/// Every held request of one session shares one watch (`held_watch`), so
 /// the database is asked once a tick for the session, however many of its
 /// requests are held.
 pub async fn session_stopped(
@@ -1001,7 +1001,7 @@ pub struct SecretInjections {
 
 /// A secret whose value came from a source, by reference: what a refused
 /// request drops so the next one reads the source again
-/// ([`crate::source_refresh`]). Never the value.
+/// (`crate::source_refresh`). Never the value.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SourceValue {
     pub secret_id: String,
@@ -1011,7 +1011,7 @@ pub struct SourceValue {
     /// The generation of the vault's connection to the source
     /// ([`db::ExternalSourceGeneration`]) as it stood just before the value
     /// was read, kept for a key that may be carried into an answer built
-    /// again ([`store_keeping_read_keys`]). The value is current while the
+    /// again (`store_keeping_read_keys`). The value is current while the
     /// row still has it: a disconnect deletes the row, a new connection
     /// writes it again. Read before the value, so a change during the read
     /// can only make the value look older than it is, never current when
@@ -4063,7 +4063,7 @@ pub async fn resolve(
 
 /// [`resolve`] for a request that names `named` (its pin): a cached answer
 /// that left that LLM key unread is resolved again with it read
-/// ([`named_hit`]), and cached in its place.
+/// (`named_hit`), and cached in its place.
 pub async fn resolve_naming(
     session_token: &str,
     hostname: &str,
@@ -4339,7 +4339,7 @@ pub async fn resolve_from_cache(
 /// [`resolve_from_cache`] for a request that names `named` (its pins, or
 /// the keys a call that waited went out with). A cached answer that left
 /// one of those LLM keys unread ([`inject::llm_choice::LlmKey::deferred`])
-/// is resolved again with it read ([`named_hit`]), and that answer is
+/// is resolved again with it read (`named_hit`), and that answer is
 /// cached in its place, so the next request that names it is a hit.
 pub async fn resolve_from_cache_naming(
     session: CachedSession<'_>,

@@ -77,10 +77,10 @@ pub fn smart_http<'a>(method: &str, path: &'a str) -> Option<SmartHttp<'a>> {
 /// Where Git LFS lives under a repository's path.
 const LFS: &str = "/info/lfs/";
 
-/// The Git LFS batch endpoint, under [`LFS`].
+/// The Git LFS batch endpoint, under `LFS`.
 pub const LFS_BATCH: &str = "objects/batch";
 
-/// The Git LFS lock check a push makes first, under [`LFS`]. It only reads.
+/// The Git LFS lock check a push makes first, under `LFS`. It only reads.
 pub const LFS_LOCK_CHECK: &str = "locks/verify";
 
 /// One Git LFS request.

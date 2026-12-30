@@ -125,8 +125,8 @@ impl dyn CacheStore + '_ {
         decode(key, &self.get_raw(key).await?)
     }
 
-    /// [`get`](Self::get), telling a miss (`Ok(None)`) from a store that
-    /// could not be read.
+    /// Like `get`, but distinguishes a cache miss
+    /// (`Ok(None)`) from a store that could not be read.
     pub async fn try_get<T: DeserializeOwned>(
         &self,
         key: &str,

@@ -126,7 +126,7 @@ impl HeldPush {
 }
 
 /// `resp`, the refusal of a held request whose unread rest is `body`. For a
-/// push ([`HeldPush`]), the rest of its pack is read first ([`drain`]), and
+/// push ([`HeldPush`]), the rest of its pack is read first (`drain`), and
 /// the push rides on the answer for [`readable`].
 pub async fn refuse_held<B>(
     push: Option<&HeldPush>,
@@ -141,7 +141,7 @@ pub async fn refuse_held<B>(
 
 /// `resp`, the answer of a request that stops the moment it comes in, whose
 /// unread rest is `body`: an upload, a push. The rest is read first
-/// ([`drain`]), whatever sent it. Its client is still sending, and one that
+/// (`drain`), whatever sent it. Its client is still sending, and one that
 /// reads its answer only after it sent everything would see the connection
 /// close and none of the answer. A push ([`HeldPush`]) rides on the answer
 /// for [`readable`].

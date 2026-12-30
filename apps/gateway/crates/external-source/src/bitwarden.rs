@@ -9,7 +9,7 @@
 //! item id, username and address, never the password.
 //!
 //! The relay client is opened lazily on first use, from the cached
-//! transport, and held in the vault's session ([`crate::session`]).
+//! transport, and held in the vault's session (`crate::session`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

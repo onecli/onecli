@@ -4,7 +4,7 @@
 //! `external_sources` row. A key with `value_source = "onepassword"` holds an
 //! `op://<vault>/<item>/[<section>/]<field>` reference that resolves through
 //! its vault's token. The SDK work runs in the API ([`onepassword_api`]); the
-//! gateway holds the token and the values it read ([`crate::session`]).
+//! gateway holds the token and the values it read (`crate::session`).
 //!
 //! Browsing goes vaults, then items, then fields, by id, so a key keeps
 //! working after a rename in 1Password.

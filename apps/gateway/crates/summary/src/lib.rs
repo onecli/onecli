@@ -266,7 +266,7 @@ impl ApprovalSummary {
     }
 
     /// Mask what is secret in every text the card shows
-    /// ([`redact::mask_text`]), whichever summarizer or read put it there.
+    /// (`redact::mask_text`), whichever summarizer or read put it there.
     /// Runs once the rows are final and before [`Self::finalize_title`],
     /// which reads them.
     pub fn mask_texts(&mut self) {
@@ -456,7 +456,7 @@ pub fn summarize_request(
 
 /// Truncate to at most `max` characters (not bytes), appending `…` when cut.
 /// What is secret in a text to cut is masked first
-/// ([`redact::mask_text`]): a URL cut in half no longer shows which part is
+/// (`redact::mask_text`): a URL cut in half no longer shows which part is
 /// a credential.
 pub fn clamp(s: &str, max: usize) -> String {
     if s.chars().count() <= max {

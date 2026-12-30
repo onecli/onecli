@@ -312,7 +312,7 @@ impl Call {
 
     /// What makes two calls of one session the same call: everything the
     /// call is, less what differs between two sends of it
-    /// ([`PER_ATTEMPT_HEADERS`]). Each part is fed with its length, so no
+    /// (`PER_ATTEMPT_HEADERS`). Each part is fed with its length, so no
     /// two different calls feed the same bytes.
     #[must_use]
     pub fn fingerprint(&self, session_id: &str) -> String {
@@ -967,7 +967,7 @@ fn pending<S>(card: &PendingApproval) -> Response<ForwardBody<S>> {
 /// approved for this run does not wait on: it ends unsent, and this is a
 /// new call ([`crate::command::end_if_approved`]). So is a read whose kept
 /// answer came with other services than `decided`, the ones this call
-/// carries ([`read_with_others`]).
+/// carries (`read_with_others`).
 pub async fn answer_as_kept<S>(
     store: &dyn ApprovalStore,
     crypto: &CryptoService,
@@ -1333,7 +1333,7 @@ async fn record(
 /// query string.
 ///
 /// The one judgment of it: an answered read is read again
-/// ([`read_again`]), and a command approved on a read may only read
+/// (`read_again`), and a command approved on a read may only read
 /// (`crate::command::reads`).
 #[must_use]
 pub fn is_read(host: &str, method: &str, path: &str) -> bool {
@@ -1364,7 +1364,7 @@ fn read_again(card: &PendingApproval, answer: &Answer) -> bool {
 /// service's, and the gateway's own refusal when it would not send the call
 /// after all (most are short, one that lists a session's services is as
 /// long as the list). With none left it is kept by its head alone
-/// ([`Answer::head_only`]).
+/// (`Answer::head_only`).
 pub async fn settle_answered(
     store: &dyn ApprovalStore,
     crypto: &CryptoService,
@@ -1763,7 +1763,7 @@ const CANCEL_RECORD_MAX: Duration = Duration::from_secs(5);
 ///
 /// The one place a kept call is cancelled, so the one place its cancel is
 /// recorded: an audit row, written while the call is claimed and before it
-/// reads as cancelled. With no row in time ([`CANCEL_RECORD_MAX`]) there is
+/// reads as cancelled. With no row in time (`CANCEL_RECORD_MAX`) there is
 /// no cancel, and the call waits on.
 ///
 /// Of an answered call that is read again, it drops the answer instead:
