@@ -689,6 +689,51 @@ Content-Type: text/plain\r\n\r\nreply body";
     }
 
     #[test]
+    fn draft_send_previews_a_replacement_cut_mid_attachment() {
+        let mail =
+            MULTIPART_EMAIL.replace("iVBORw0KGgoAAAANSUhEUg==", &"A".repeat(crate::BODY_PEEK));
+        let raw = b64url(mail.as_bytes());
+        let body = format!(r#"{{"id":"r-42","message":{{"threadId":"t1","raw":"{raw}"}}}}"#);
+        let peek = &body.as_bytes()[..crate::BODY_PEEK];
+        let s = summarize("POST", "/gmail/v1/users/me/drafts/send", Some(peek));
+        assert!(s.change_hint().is_none());
+        assert_eq!(s.action, "Send updated draft");
+        assert_eq!(s.kind, Some(SummaryKind::Email));
+        assert_eq!(detail(&s, "Draft"), Some("r-42"));
+        assert_eq!(detail(&s, "To"), Some("Lisa <lisa@example.com>"));
+        assert_eq!(detail(&s, "Subject"), Some("Q3 report"));
+        assert_eq!(detail(&s, "Attachments"), Some("screenshot.png"));
+        assert_eq!(detail(&s, "Thread"), Some("\"Q3 report\" (reply)"));
+    }
+
+    #[test]
+    fn draft_send_only_previews_message_raw_when_the_id_is_beyond_the_peek() {
+        let raw = b64url(format!("{DRAFT}{}", "x".repeat(crate::BODY_PEEK)).as_bytes());
+        let preview = |field: &str| {
+            let body = format!(r#"{{"{field}":{{"raw":"{raw}"}},"id":"r-42"}}"#);
+            let peek = &body.as_bytes()[..crate::BODY_PEEK];
+            summarize("POST", "/gmail/v1/users/me/drafts/send", Some(peek))
+        };
+        let s = preview("message");
+        assert_eq!(s.action, "Send updated draft");
+        assert_eq!(detail(&s, "To"), Some("lea@example.com"));
+        assert_eq!(detail(&s, "Draft"), None);
+        assert!(s.change_hint().is_none());
+        assert_eq!(detail(&preview("other"), "To"), None);
+    }
+
+    #[test]
+    fn draft_send_keeps_the_last_bytes_when_only_the_json_braces_are_cut() {
+        let raw = b64url(DRAFT.as_bytes());
+        let body = format!(r#"{{"id":"r-42","message":{{"raw":"{raw}"}}}}"#);
+        let padded = format!("{body:>width$}", width = crate::BODY_PEEK + 2);
+        let peek = &padded.as_bytes()[..crate::BODY_PEEK];
+        let s = summarize("POST", "/gmail/v1/users/me/drafts/send", Some(peek));
+        assert_eq!(detail(&s, "Body"), Some("Please review"));
+        assert!(s.change_hint().is_none());
+    }
+
+    #[test]
     fn draft_send_previews_the_replacement_without_reading_the_old_draft() {
         let raw = b64url(DRAFT.as_bytes());
         let path = "/gmail/v1/users/me/drafts/send";
