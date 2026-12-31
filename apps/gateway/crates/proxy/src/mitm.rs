@@ -138,6 +138,8 @@ where
 #[allow(clippy::too_many_arguments)]
 pub async fn mitm(
     upgraded: hyper::upgrade::Upgraded,
+    // Marked by the client's socket, for a WebSocket's idle limit.
+    activity: Arc<super::relay::Activity>,
     host: &str,
     ca: &CertificateAuthority,
     http_client: reqwest::Client,
@@ -199,6 +201,7 @@ pub async fn mitm(
                 let engine = Arc::clone(&policy_engine);
                 let proxy_user_pin = proxy_user_pin.clone();
                 let exec_run = exec_run.clone();
+                let activity = Arc::clone(&activity);
                 async move {
                     super::request_path::settle(&mut req);
                     let is_ws = super::websocket::is_websocket_upgrade(&req);
@@ -233,6 +236,7 @@ pub async fn mitm(
                                 &engine,
                                 &ctx,
                                 &ws_tls,
+                                &activity,
                             )
                             .await
                             {

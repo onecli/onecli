@@ -71,9 +71,10 @@ fn is_websocket_forwarded_header(name: &HeaderName) -> bool {
         || crate::forward::is_forwarded_request_header(name)
 }
 
-// 8/7: this leg needs the same request context `forward_request` does, plus the
-// upstream connector resolved at CONNECT. `expect` rather than `allow` so the
-// attribute is removed by CI the day a refactor drops the count back under.
+// 9/7: this leg needs the same request context `forward_request` does, plus the
+// upstream connector resolved at CONNECT and the client socket's clock.
+// `expect` rather than `allow` so the attribute is removed by CI the day a
+// refactor drops the count back under.
 #[expect(clippy::too_many_arguments)]
 pub async fn handle_websocket(
     mut req: Request<Incoming>,
@@ -89,6 +90,9 @@ pub async fn handle_websocket(
     // Resolved at CONNECT time against the operator's skip-verify configuration,
     // so this leg trusts exactly what the HTTP leg trusts.
     connector: &TlsConnector,
+    // Marked by the client's socket. The upstream's marks it too, so one clock
+    // covers the whole pipe under both ends' TLS.
+    activity: &Arc<relay::Activity>,
 ) -> Result<Response<Either<Full<Bytes>, http_body_util::StreamBody<hooks::BodyStream>>>> {
     let start = std::time::Instant::now();
     let cache: &dyn CacheStore = shared_cache.as_ref();
@@ -266,7 +270,7 @@ pub async fn handle_websocket(
         .and_then(|p| p.parse::<u16>().ok())
         .unwrap_or(443);
 
-    let upstream_io = match connect_upstream_tls(hostname, port, connector).await {
+    let upstream_io = match connect_upstream_tls(hostname, port, connector, activity).await {
         Ok(io) => io,
         Err(e) => {
             let Some(refusal) = super::egress::find_guard_refusal_anyhow(&e) else {
@@ -408,6 +412,7 @@ pub async fn handle_websocket(
         headers: headers.clone(),
     };
     let (check_engine, check_cache) = (Arc::clone(engine), Arc::clone(shared_cache));
+    let activity = Arc::clone(activity);
     let watched = match (
         &proxy_ctx.organization_id,
         &proxy_ctx.workspace_id,
@@ -448,7 +453,7 @@ pub async fn handle_websocket(
                     open_call,
                 );
                 let ended = tokio::select! {
-                    outcome = relay::relay(&mut client, &mut upstream, relay::IDLE_TIMEOUT, &meter) => Ok(outcome),
+                    outcome = relay::relay(&mut client, &mut upstream, relay::IDLE_TIMEOUT, &activity, &meter) => Ok(outcome),
                     why = stopped => Err(Closed::Session(why)),
                     () = no_longer_allowed => Err(Closed::NoLongerAllowed),
                 };
@@ -599,7 +604,8 @@ async fn connect_upstream_tls(
     hostname: &str,
     port: u16,
     connector: &TlsConnector,
-) -> Result<TokioIo<tokio_rustls::client::TlsStream<TcpStream>>> {
+    activity: &Arc<relay::Activity>,
+) -> Result<TokioIo<tokio_rustls::client::TlsStream<relay::Watched<TcpStream>>>> {
     // Guarded dial: resolves, drops non-public addresses, connects to a
     // checked one — never `TcpStream::connect((host, port))` directly.
     let tcp = super::egress::connect_tcp(hostname, port)
@@ -610,7 +616,7 @@ async fn connect_upstream_tls(
         .context("invalid server name")?;
 
     let tls_stream = connector
-        .connect(server_name, tcp)
+        .connect(server_name, relay::Watched::new(tcp, Arc::clone(activity)))
         .await
         .context("TLS handshake with upstream")?;
 
@@ -805,7 +811,8 @@ mod tests {
             let connector = connector.clone();
             async move {
                 let Err(error) =
-                    connect_upstream_tls("127.0.0.1", upstream.port(), &connector).await
+                    connect_upstream_tls("127.0.0.1", upstream.port(), &connector, &Arc::default())
+                        .await
                 else {
                     panic!("connected to an upstream that never finishes a handshake");
                 };
@@ -817,6 +824,57 @@ mod tests {
             assert!(peer_closed(upstream_closing_in_the_handshake(with_the_hello_unread)).await);
         }
         assert!(!peer_closed(closed_port()).await);
+    }
+
+    /// The upstream's bytes are seen under its TLS: the dial marks the clock
+    /// the relay will ask, from its handshake on.
+    #[tokio::test]
+    async fn the_upstream_dial_marks_the_clock_of_its_pipe() {
+        ca::install_crypto_provider();
+        let dir = std::env::temp_dir().join(format!("onecli-ws-{}", uuid::Uuid::new_v4()));
+        let authority = ca::CertificateAuthority::load_or_generate(&dir)
+            .await
+            .expect("CA");
+        std::fs::remove_dir_all(dir).expect("remove temp dir");
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(
+                rustls::pki_types::pem::PemObject::from_pem_slice(
+                    authority.ca_cert_pem().as_bytes(),
+                )
+                .expect("PEM"),
+            )
+            .expect("root");
+        let connector = TlsConnector::from(Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        ));
+        let acceptor = tokio_rustls::TlsAcceptor::from(
+            authority.server_config_for_host("localhost").expect("leaf"),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+
+        const QUIET: std::time::Duration = std::time::Duration::from_millis(20);
+        let made = tokio::time::Instant::now();
+        let activity = Arc::new(relay::Activity::default());
+        tokio::time::sleep(QUIET).await;
+        let (upstream, _peer) = tokio::join!(
+            connect_upstream_tls("localhost", port, &connector, &activity),
+            async {
+                let (tcp, _) = listener.accept().await.expect("accept");
+                acceptor.accept(tcp).await.expect("handshake")
+            }
+        );
+        let _upstream = upstream.expect("connected");
+        let idle_for = activity.idle_for();
+        assert!(
+            idle_for + QUIET <= made.elapsed(),
+            "never marked: {idle_for:?}"
+        );
     }
 
     /// Serve one upgrade through the real `handle_websocket`, addressed to
@@ -858,6 +916,7 @@ mod tests {
                     &engine,
                     &proxy_ctx,
                     &connector,
+                    &Arc::default(),
                 )
                 .await
             });
@@ -964,6 +1023,7 @@ mod tests {
                     &engine,
                     &proxy_ctx,
                     &connector,
+                    &Arc::default(),
                 )
                 .await
             });
