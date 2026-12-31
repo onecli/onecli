@@ -312,11 +312,12 @@ pub fn backend_key_data(process_id: i32, secret: &[u8]) -> Frame {
     Frame::new(b'K', &body)
 }
 
-/// `NegotiateProtocolVersion`: the newest minor version the gateway speaks
-/// (3.0) and the protocol options it did not recognize.
+/// `NegotiateProtocolVersion`: the newest protocol version the gateway speaks
+/// (`3.0`, packed as `(3 << 16) | 0`) and the protocol options it did not recognize.
 pub fn negotiate_protocol_version(unrecognized: &[String]) -> Frame {
+    const PROTOCOL_VERSION_3_0: i32 = 3 << 16;
     let mut body = BytesMut::new();
-    body.put_i32(0);
+    body.put_i32(PROTOCOL_VERSION_3_0);
     body.put_i32(i32::try_from(unrecognized.len()).unwrap_or(i32::MAX));
     for option in unrecognized {
         body.put_slice(option.as_bytes());
@@ -401,5 +402,15 @@ mod tests {
         assert!(reader.i32().is_err());
         let mut reader = Reader::new(Bytes::from_static(&[0xff, 0]));
         assert!(reader.cstr().is_err(), "not UTF-8");
+    }
+
+    #[test]
+    fn negotiate_protocol_version_encodes_packed_3_0() {
+        let frame = negotiate_protocol_version(&["_pq_.foo".to_string()]);
+        assert_eq!(frame.tag(), b'v');
+        let mut reader = Reader::new(frame.body());
+        assert_eq!(reader.i32().unwrap(), 3 << 16);
+        assert_eq!(reader.i32().unwrap(), 1);
+        assert_eq!(reader.cstr().unwrap(), "_pq_.foo");
     }
 }
