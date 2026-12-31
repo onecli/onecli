@@ -5,13 +5,14 @@ import { getAppPermissionDefinition } from "../apps/app-permissions";
 import { setAtProvider } from "../apps/missing-permissions";
 import {
   missingPermissionTools,
+  ungrantedAmong,
   ungrantedClasses,
-  ungrantedTools,
   unusableTools,
   type MissingPermissionTools,
 } from "../apps/tool-grants";
 import {
   TOOL_CLASSES,
+  sameRequestTools,
   toolClassesOf,
   type ToolClass,
 } from "../apps/tool-classes";
@@ -137,6 +138,13 @@ export interface ToolPermission {
    * agent is told. It is in no answer.
    */
   usable: boolean;
+  /**
+   * The level a call of this tool meets. Its `level`, unless a tool that is
+   * the same request has a level of its own: the gateway cannot tell the two
+   * apart, and the strictest one set decides them all. In no answer either:
+   * an agent is told it as the action's level.
+   */
+  meets: PermissionLevel | null;
   /** The level that decides the tool when it has none of its own. */
   fallsTo: ToolFallback;
 }
@@ -316,6 +324,20 @@ export const toolsWithOwnRow = (
     ),
   );
 
+/** The strictest level set on one of `tools`, or `otherwise` with none set. */
+const strictestSet = (
+  tools: readonly string[],
+  levels: ReadonlyMap<string, PermissionLevel | null>,
+  otherwise: PermissionLevel | null,
+): PermissionLevel | null => {
+  let strictest: PermissionLevel | null = null;
+  for (const tool of tools) {
+    const level = levels.get(tool);
+    if (level) strictest = strictest ? stricterLevel(strictest, level) : level;
+  }
+  return strictest ?? otherwise;
+};
+
 /**
  * One service's permissions from the vault's permission rules, given in
  * priority order (first match wins, as the gateway reads them).
@@ -373,8 +395,9 @@ export const servicePermissionsFrom = (
   // Tools come from the app's catalog. A rule on a tool the catalog no
   // longer lists has no class to show, so it is left out.
   const tools: ToolPermission[] = [];
-  const ungranted = ungrantedTools(service.provider, service.scopes);
   const unusable = unusableTools(service.provider, service.scopes);
+  const ungranted = ungrantedAmong(service.provider, unusable);
+  const same = sameRequestTools(service.provider);
   const labels = toolLabelsOf(service.provider);
   const fallbacks = toolFallbacksOf(service.provider);
   for (const [tool, cls] of toolClassesOf(service.provider)) {
@@ -395,6 +418,7 @@ export const servicePermissionsFrom = (
       level,
       granted: !ungranted.has(tool),
       usable: !unusable.has(tool),
+      meets: strictestSet([tool, ...(same.get(tool) ?? [])], toolLevels, level),
       fallsTo,
     });
   }

@@ -23,6 +23,7 @@ const levels = (
     level: tools?.[cls] ?? null,
     granted: true,
     usable: true,
+    meets: tools?.[cls] ?? null,
     fallsTo: cls === "read" ? "otherReads" : "otherWrites",
   })),
   notGranted: [],
@@ -96,6 +97,7 @@ describe("allowsOf", () => {
       tools: all.tools.map((tool) => ({
         ...tool,
         granted: held.includes(tool.class),
+        usable: held.includes(tool.class),
       })),
       ungranted: TOOL_CLASSES.filter((cls) => !held.includes(cls)),
     });
@@ -131,6 +133,7 @@ describe("allowsOf", () => {
     readOnly.tools = readOnly.tools.map((tool) => ({
       ...tool,
       granted: tool.class === "read",
+      usable: tool.class === "read",
     }));
     expect(allowsOf(readOnly, "google-calendar")).toEqual({
       allows: ["read"],
@@ -141,7 +144,11 @@ describe("allowsOf", () => {
       allowsOf(
         {
           ...readOnly,
-          tools: readOnly.tools.map((tool) => ({ ...tool, granted: false })),
+          tools: readOnly.tools.map((tool) => ({
+            ...tool,
+            granted: false,
+            usable: false,
+          })),
           ungranted: ["read", "write"],
         },
         "google-calendar",

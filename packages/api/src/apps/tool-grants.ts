@@ -111,8 +111,14 @@ export const unusableTools = (
 export const ungrantedTools = (
   provider: string,
   grantedScopes: readonly string[] | null | undefined,
-): Set<string> => {
-  const unusable = unusableTools(provider, grantedScopes);
+): ReadonlySet<string> =>
+  ungrantedAmong(provider, unusableTools(provider, grantedScopes));
+
+/** `ungrantedTools`, from the tools the connection cannot use. */
+export const ungrantedAmong = (
+  provider: string,
+  unusable: ReadonlySet<string>,
+): ReadonlySet<string> => {
   if (unusable.size === 0) return unusable;
   const same = sameRequestTools(provider);
   return new Set(

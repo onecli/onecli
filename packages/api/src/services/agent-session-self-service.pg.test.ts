@@ -574,6 +574,22 @@ describe.skipIf(!PROOF_URL)(
             level: "allow",
           },
         ]);
+
+        // A level set on a query it is not told of decides this one too.
+        await allow(
+          { table: "connection", id, provider: "monday" },
+          {
+            service: "allow",
+            tools: [{ tool: "query_users", level: "never" }],
+          },
+        );
+        const blocked = await self.getAgentSessionService(
+          await sessionWith([id]),
+          id,
+        );
+        expect(blocked.actions.map(({ tool, level }) => [tool, level])).toEqual(
+          [["query_boards", "never"]],
+        );
       });
 
       it("answers a key one level for everything, and no actions", async () => {

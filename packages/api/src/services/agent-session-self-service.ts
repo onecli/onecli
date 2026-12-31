@@ -138,7 +138,9 @@ export const allowsOf = (
         { class: "write", level: permissions.otherWrites },
       ];
   const usable = [
-    ...permissions.tools.filter((tool) => tool.granted),
+    ...permissions.tools
+      .filter((tool) => tool.usable)
+      .map((tool) => ({ class: tool.class, level: tool.meets })),
     ...others,
   ].filter(({ level }) => level === "allow" || level === "ask");
   const allows = TOOL_CLASSES.filter(
@@ -288,10 +290,11 @@ export const listAgentSessionAccounts = async (
 
 /** An action the session's connection can use. `granted` and `usable` would
  *  only ever be true here, and `fallsTo` is for whoever sets the levels: an
- *  agent is told none of them. */
+ *  agent is told none of them. Its `level` is the one a call meets
+ *  (`ToolPermission.meets`). */
 export type SessionAction = Omit<
   ToolPermission,
-  "granted" | "usable" | "fallsTo"
+  "granted" | "usable" | "meets" | "fallsTo"
 >;
 
 /** A service of the session's, with what it may do there action by action. */
@@ -340,12 +343,12 @@ export const getAgentSessionService = async (
     otherWrites: service.permissions.otherWrites,
     actions: service.permissions.tools
       .filter(({ usable }) => usable)
-      .map(({ tool, name, description, class: cls, level }) => ({
+      .map(({ tool, name, description, class: cls, meets }) => ({
         tool,
         name,
         description,
         class: cls,
-        level,
+        level: meets,
       })),
   };
 };

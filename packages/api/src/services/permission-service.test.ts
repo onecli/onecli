@@ -123,10 +123,51 @@ describe("servicePermissionsFrom", () => {
       level: "ask",
       granted: true,
       usable: true,
+      meets: "ask",
       fallsTo: "otherReads",
     });
     expect(byTool.get("create_pull")?.level).toBe("allow");
     expect(byTool.get("create_pull")?.class).toBe("write");
+  });
+
+  // monday's queries are one `POST /v2` to the gateway: a row on any of them
+  // decides them all, the strictest first, and before the service's own row.
+  it("says the level a call meets when tools share a request", () => {
+    const own = { kind: "connection", appConnectionId: "c1" };
+    const meets = (rules: PermissionRuleRow[]) => {
+      const { tools } = servicePermissionsFrom(
+        { ...GITHUB, provider: "monday" },
+        rules,
+      );
+      const of = (id: string) => tools.find(({ tool }) => tool === id);
+      return [of("query_boards"), of("mutate_boards")].map((tool) => [
+        tool?.level,
+        tool?.meets,
+      ]);
+    };
+    const users = { ...own, appTools: ["query_users"] };
+    const docs = { ...own, appTools: ["query_docs"] };
+    // A mutation is another request: it keeps the service's level.
+    expect(
+      meets([rule("block", false, users), rule("allow", false, own)]),
+    ).toEqual([
+      ["allow", "never"],
+      ["allow", "allow"],
+    ]);
+    expect(
+      meets([
+        rule("allow", true, docs),
+        rule("allow", false, users),
+        rule("block", false, own),
+      ]),
+    ).toEqual([
+      ["never", "ask"],
+      ["never", "never"],
+    ]);
+    expect(meets([rule("allow", false, own)])).toEqual([
+      ["allow", "allow"],
+      ["allow", "allow"],
+    ]);
   });
 
   // What a tool does is not how it is sent: a search or a clone reads, and is
@@ -432,6 +473,7 @@ describe("summarize", () => {
             level: "allow",
             granted: true,
             usable: true,
+            meets: "allow",
             fallsTo: "otherReads",
           },
           {
@@ -442,6 +484,7 @@ describe("summarize", () => {
             level: "ask",
             granted: true,
             usable: true,
+            meets: "ask",
             fallsTo: "otherWrites",
           },
           {
@@ -452,6 +495,7 @@ describe("summarize", () => {
             level: "ask",
             granted: true,
             usable: true,
+            meets: "ask",
             fallsTo: "otherWrites",
           },
           {
@@ -462,6 +506,7 @@ describe("summarize", () => {
             level: "never",
             granted: true,
             usable: true,
+            meets: "never",
             fallsTo: "otherWrites",
           },
           {
@@ -472,6 +517,7 @@ describe("summarize", () => {
             level: null,
             granted: true,
             usable: true,
+            meets: null,
             fallsTo: "otherReads",
           },
         ],

@@ -2,7 +2,11 @@
 // only), so the permission service and the grant check read one rule.
 
 import { getAppPermissionDefinition } from "./app-permissions";
-import { hostPatternsOf, methodsOf } from "./app-permissions/types";
+import {
+  hostPatternsOf,
+  methodsOf,
+  type AppPermissionDefinition,
+} from "./app-permissions/types";
 
 export const TOOL_CLASSES = ["read", "write"] as const;
 export type ToolClass = (typeof TOOL_CLASSES)[number];
@@ -22,6 +26,14 @@ export const toolClassesOf = (provider: string): Map<string, ToolClass> => {
   return classes;
 };
 
+const NONE_SHARED: ReadonlyMap<string, readonly string[]> = new Map();
+
+/** A catalog never changes while the server runs: each is read once. */
+const shared = new WeakMap<
+  AppPermissionDefinition,
+  ReadonlyMap<string, readonly string[]>
+>();
+
 /**
  * For each tool of an app, the other tools that are the same request to
  * the gateway: same host, method, path and body kind. The gateway cannot
@@ -29,9 +41,21 @@ export const toolClassesOf = (provider: string): Map<string, ToolClass> => {
  * them all (monday.com's five queries are one `POST /v2`). Only exact
  * matches: two patterns that overlap in part are not counted.
  */
-export const sameRequestTools = (provider: string): Map<string, string[]> => {
+export const sameRequestTools = (
+  provider: string,
+): ReadonlyMap<string, readonly string[]> => {
+  const definition = getAppPermissionDefinition(provider);
+  if (!definition) return NONE_SHARED;
+  const known = shared.get(definition) ?? groupByRequest(definition);
+  shared.set(definition, known);
+  return known;
+};
+
+const groupByRequest = (
+  definition: AppPermissionDefinition,
+): Map<string, string[]> => {
   const byRequest = new Map<string, Set<string>>();
-  for (const group of getAppPermissionDefinition(provider)?.groups ?? []) {
+  for (const group of definition.groups) {
     for (const tool of group.tools) {
       const methods = methodsOf(tool);
       for (const host of hostPatternsOf(tool)) {
