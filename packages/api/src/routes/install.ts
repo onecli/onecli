@@ -186,7 +186,9 @@ const buildScript = (
         'echo ""',
         `echo "  💡 Add a shortcut for ${aliasInfo.label}:"`,
         'echo ""',
-        `echo "    echo 'alias ${aliasInfo.alias}=\\"onecli run -- ${run}\\"' >> ~/$SHELL_RC_NAME"`,
+        // The bare echo first: a file that does not end in a newline would
+        // join the alias to its last line.
+        `echo "    { echo; echo 'alias ${aliasInfo.alias}=\\"onecli run -- ${run}\\"'; } >> ~/$SHELL_RC_NAME"`,
         'echo ""',
         'echo "  Then reload your shell:"',
         'echo ""',
