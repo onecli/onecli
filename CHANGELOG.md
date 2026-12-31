@@ -1,5 +1,17 @@
 # Changelog
 
+## [3.6.1](https://github.com/onecli/onecli/compare/v3.6.0...v3.6.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **api:** isolate pinned undici fetch from concurrent requests ([#695](https://github.com/onecli/onecli/issues/695)) ([a34883f](https://github.com/onecli/onecli/commit/a34883f634ec74f379867951c52550ac34e18b16))
+* **gateway:** count bytes moving under TLS as activity ([#724](https://github.com/onecli/onecli/issues/724)) ([6f8665c](https://github.com/onecli/onecli/commit/6f8665c0419393ab8472d20e9d766a9a8f5baa84))
+* **gateway:** flush relayed writes and close a pipe stuck on one ([#669](https://github.com/onecli/onecli/issues/669)) ([4f7bfca](https://github.com/onecli/onecli/commit/4f7bfca19d7191b027ba1f13254b031e5fccc708))
+* **gateway:** inject the Linear token for uploads.linear.app ([#701](https://github.com/onecli/onecli/issues/701)) ([e3e9d8b](https://github.com/onecli/onecli/commit/e3e9d8bd98d6f7d7b66d34f19625daad6936aa8d))
+* **install:** pull images before stopping a running stack ([#694](https://github.com/onecli/onecli/issues/694)) ([4672e52](https://github.com/onecli/onecli/commit/4672e529b50f29dea1b722e2d791fb1de1e6b4b7))
+* keep the last line when appending to a file with no trailing newline ([#704](https://github.com/onecli/onecli/issues/704)) ([42f88d1](https://github.com/onecli/onecli/commit/42f88d111b552e35d31b92d0fe8ca89c06e9e298))
+
 ## [3.6.0](https://github.com/onecli/onecli/compare/v3.5.1...v3.6.0) (2026-12-31)
 
 
