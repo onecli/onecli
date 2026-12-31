@@ -7017,6 +7017,18 @@
       "methods": [],
       "graphqlOps": "mutation"
     },
+    "download_file": {
+      "hosts": [
+        "uploads.linear.app"
+      ],
+      "paths": [
+        "/*"
+      ],
+      "methods": [
+        "GET",
+        "HEAD"
+      ]
+    },
     "get_issue": {
       "hosts": [
         "api.linear.app"

@@ -1945,6 +1945,41 @@ mod tests {
     }
 
     #[test]
+    fn linear_rules_cover_the_file_host() {
+        // Linear serves uploaded files from a host of their own, with the same
+        // token. The whole-app row must decide every call there, or one would
+        // carry the token with no rule over it.
+        let host = "uploads.linear.app";
+        for method in ["GET", "HEAD", "PUT"] {
+            assert!(matches("linear", &[], host, method, "/org/file/id"));
+        }
+        // The file tool names reads of a file alone.
+        let file = ["download_file"];
+        assert!(matches("linear", &file, host, "GET", "/org/file/id"));
+        assert!(matches("linear", &file, host, "HEAD", "/org/file/id"));
+        assert!(!matches("linear", &file, host, "PUT", "/org/file/id"));
+        assert!(!matches("linear", &file, "api.linear.app", "GET", "/x"));
+        // And no GraphQL tool reaches the file host.
+        let mutation = graphql_envelope("mutation { issueCreate(input: {}) { success } }");
+        assert!(!matches_with_body(
+            "linear",
+            &["create_issue"],
+            host,
+            "POST",
+            "/graphql",
+            &mutation
+        ));
+        // A host that only looks like it is not the app's.
+        assert!(!matches(
+            "linear",
+            &[],
+            "uploads.linear.app.example.com",
+            "GET",
+            "/x"
+        ));
+    }
+
+    #[test]
     fn stripe_write_gate_covers_both_api_namespaces() {
         // The "require approval for every write" toggle compiles to the
         // write_all wildcard. Stripe serves TWO namespaces and /v2 already

@@ -7989,6 +7989,19 @@ Some("https://test.salesforce.com/services/oauth2/token")
                 value: "Bearer lin_oauth_test".to_string().into(),
             }]
         );
+        // The token goes to that host alone, never to one that looks like it.
+        for host in [
+            "uploads.linear.app.example.com",
+            "evil-uploads.linear.app",
+            "x.uploads.linear.app",
+            "uploads.linear.com",
+        ] {
+            assert!(providers_for_host(host).is_empty(), "{host}");
+            assert!(
+                build_app_injections("linear", host, "lin_oauth_test").is_empty(),
+                "{host}"
+            );
+        }
     }
 
     #[test]
