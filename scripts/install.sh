@@ -146,13 +146,46 @@ provision_postgres_password() {
 
 # Pre-2.0 all-in-one images auto-generated the encryption key inside the
 # app-data volume; the split stack requires it as an env var. Carry it over so
-# an upgraded install keeps decrypting its existing secrets.
+# an upgraded install keeps decrypting its existing secrets. Prints nothing
+# when there is no volume or it holds no key (an empty file is none, as in
+# those images), and returns non-zero when that could not be found out. The
+# caller must then stop: a new key written over an unread one would leave
+# every stored secret unreadable, and later runs keep what the .env has.
 legacy_volume_secret() {
-  if ! docker volume inspect "${PROJECT_NAME}_app-data" >/dev/null 2>&1; then
-    return
+  _volumes=$(docker volume ls -q) || return 1
+  if ! printf '%s\n' "$_volumes" | grep -qxF "${PROJECT_NAME}_app-data"; then
+    return 0
   fi
-  docker run --rm -v "${PROJECT_NAME}_app-data:/data:ro" alpine:3.21 \
-    cat /data/secret-encryption-key 2>/dev/null | tr -d '\r\n'
+  # The name is looked up in a listing: a test like -s also says no when the
+  # file is there and cannot be read. The setup wizard runs the same command.
+  # shellcheck disable=SC2016 # expanded inside the container
+  _key=$(docker run --rm -v "${PROJECT_NAME}_app-data:/data:ro" alpine:3.21 \
+    sh -c 'names=$(ls -A /data) || exit 1; if echo "$names" | grep -qx secret-encryption-key; then cat /data/secret-encryption-key; fi') || return 1
+  printf '%s' "$_key" | tr -d '\r\n'
+}
+
+# Put the encryption key in $ENV_FILE: the one there stays, else the pre-2.0
+# volume's, else a new one. Returns non-zero, having said why and written
+# nothing, when the volume could not be read.
+provision_encryption_key() {
+  if [ -f "$ENV_FILE" ] && grep -q "^SECRET_ENCRYPTION_KEY=" "$ENV_FILE"; then
+    return 0
+  fi
+  if ! _legacy_key=$(legacy_volume_secret); then
+    echo "Error: Could not check the Docker volume ${PROJECT_NAME}_app-data for an earlier install's encryption key." >&2
+    echo "  Docker's message is above. Reading the volume needs the alpine:3.21 image, from Docker Hub." >&2
+    echo "  No new key was made: with one, the secrets you already stored could not be read." >&2
+    return 1
+  fi
+  ensure_env_secret SECRET_ENCRYPTION_KEY "$_legacy_key"
+}
+
+# After a step before the stop failed: what that means for a running install.
+# Prints nothing when none is running.
+say_still_running() {
+  if docker ps -q --filter "label=com.docker.compose.project=$PROJECT_NAME" 2>/dev/null | grep -q .; then
+    echo "  Your running OneCLI was not stopped. Run this installer again to retry." >&2
+  fi
 }
 
 # Download $1 to $2 with curl, or wget when there is no curl.
@@ -177,6 +210,8 @@ download_file() {
 # from the images it runs.
 VAULT_MOVE_VERSION="3.1.0"
 VAULT_MOVE_COMPOSE_URL="https://raw.githubusercontent.com/onecli/onecli/bd105989a1bb92aeccbc6cd914eaf9909fc59c40/docker/docker-compose.yml"
+VAULT_MOVE_COMPOSE_FILE="$INSTALL_DIR/docker-compose.vault-move.yml"
+VAULT_MOVE_FETCHED=""
 SERVICES_MIGRATION="20261207194257_services_agent_sessions"
 
 # Whether a version refuses an unmoved database: 3.2 and later, and "latest"
@@ -254,6 +289,33 @@ vault_move_compose() {
   ONECLI_VERSION="$VAULT_MOVE_VERSION" docker compose -p "$PROJECT_NAME" -f "$VAULT_MOVE_COMPOSE_FILE" "$@"
 }
 
+# Download the 3.1.0 compose file and pull the images its step runs. Returns
+# non-zero, having said why, when either fails.
+fetch_vault_move() {
+  if ! download_file "$VAULT_MOVE_COMPOSE_URL" "$VAULT_MOVE_COMPOSE_FILE"; then
+    echo "Error: Failed to download the $VAULT_MOVE_VERSION compose file from $VAULT_MOVE_COMPOSE_URL" >&2
+    rm -f "$VAULT_MOVE_COMPOSE_FILE"
+    return 1
+  fi
+  if ! vault_move_compose pull migrations api; then
+    echo "Error: Failed to pull the OneCLI $VAULT_MOVE_VERSION images. Check your network connection." >&2
+    rm -f "$VAULT_MOVE_COMPOSE_FILE"
+    return 1
+  fi
+  VAULT_MOVE_FETCHED=1
+}
+
+# Before the stop: ask the running database whether it needs the vault move,
+# and fetch 3.1.0 now when it does, so losing the network later cannot leave
+# the install stopped. A database that cannot be asked (not running, not
+# answering) is left to upgrade_database_if_needed, which starts it, asks
+# again and fetches then.
+prefetch_vault_move_if_needed() {
+  database_needs_vault_move 2>/dev/null || return 0
+  echo "  This database is from before OneCLI 3.2. Pulling $VAULT_MOVE_VERSION too, to move it to vaults..."
+  fetch_vault_move
+}
+
 # When the database needs the vault move, run it with 3.1.0 before the
 # requested version starts. Returns non-zero, having said why, when the
 # upgrade must stop.
@@ -267,7 +329,10 @@ upgrade_database_if_needed() {
   database_needs_vault_move
   case $? in
     0) ;;
-    1) return 0 ;;
+    1)
+      rm -f "$VAULT_MOVE_COMPOSE_FILE"
+      return 0
+      ;;
     *)
       echo "Error: Could not read the database to check whether its vaults moved." >&2
       echo "  Inspect it with: docker compose -p $PROJECT_NAME -f $COMPOSE_FILE logs postgres" >&2
@@ -276,16 +341,8 @@ upgrade_database_if_needed() {
   esac
 
   echo "  This database is from before OneCLI 3.2. Moving it to vaults with $VAULT_MOVE_VERSION first..."
-  VAULT_MOVE_COMPOSE_FILE="$INSTALL_DIR/docker-compose.vault-move.yml"
-  if ! download_file "$VAULT_MOVE_COMPOSE_URL" "$VAULT_MOVE_COMPOSE_FILE"; then
-    echo "Error: Failed to download the $VAULT_MOVE_VERSION compose file from $VAULT_MOVE_COMPOSE_URL" >&2
-    rm -f "$VAULT_MOVE_COMPOSE_FILE"
-    return 1
-  fi
-  if ! vault_move_compose pull migrations api; then
-    echo "Error: Failed to pull the OneCLI $VAULT_MOVE_VERSION images. Check your network connection." >&2
-    rm -f "$VAULT_MOVE_COMPOSE_FILE"
-    return 1
+  if [ -z "$VAULT_MOVE_FETCHED" ]; then
+    fetch_vault_move || return 1
   fi
   # Its migrations run first (the api waits for them), then the api, which
   # carries the move. The gateway and the dashboard are not needed.
@@ -634,10 +691,9 @@ main() {
   # interpolate without them. Existing values are never overwritten.
 
   if [ "$STACK" = "split" ]; then
-    if [ -f "$ENV_FILE" ] && grep -q "^SECRET_ENCRYPTION_KEY=" "$ENV_FILE"; then
-      : # already provisioned — don't probe the legacy volume
-    else
-      ensure_env_secret SECRET_ENCRYPTION_KEY "$(legacy_volume_secret)"
+    if ! provision_encryption_key; then
+      say_still_running
+      exit 1
     fi
     ensure_env_secret GATEWAY_INTERNAL_SECRET ""
     # Hashes stored keys. Its own secret, so rotating the one above never
@@ -652,6 +708,25 @@ main() {
     # The canonical public URL (validated, persisted, frozen, or hinted).
     provision_external_url || exit 1
     provision_agent_proxy_address || exit 1
+  fi
+
+  # ── Pull ──
+  # Before anything stops: a failed pull (registry outage, rate limit, a
+  # version tag that does not exist) must leave a running install serving.
+
+  echo "  Pulling latest images..."
+  if ! docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" pull; then
+    echo "Error: Failed to pull OneCLI images. Check your network connection." >&2
+    say_still_running
+    exit 1
+  fi
+
+  if [ "$STACK" = "split" ] && version_needs_moved_database "$ONECLI_VERSION" &&
+    docker volume inspect "${PROJECT_NAME}_pgdata" >/dev/null 2>&1; then
+    if ! prefetch_vault_move_if_needed; then
+      say_still_running
+      exit 1
+    fi
   fi
 
   # ── Stop existing services ──
@@ -698,13 +773,7 @@ main() {
     upgrade_database_if_needed || exit 1
   fi
 
-  # ── Pull and start ──
-
-  echo "  Pulling latest images..."
-  if ! docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" pull; then
-    echo "Error: Failed to pull OneCLI images. Check your network connection." >&2
-    exit 1
-  fi
+  # ── Start ──
 
   if [ "$STACK" = "split" ]; then
     fix_gateway_data_owner
@@ -780,6 +849,14 @@ if [ "$1" = "--provision-postgres-password" ]; then
   mkdir -p "$INSTALL_DIR"
   provision_postgres_password
   exit 0
+fi
+
+# Hidden verification hook: provision only the encryption key against
+# $HOME/.onecli/.env, so tests can assert it with a stub docker on PATH.
+if [ "$1" = "--provision-encryption-key" ]; then
+  mkdir -p "$INSTALL_DIR"
+  provision_encryption_key
+  exit $?
 fi
 
 # Hidden verification hook: print the addresses the stack would advertise.

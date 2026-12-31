@@ -9,6 +9,8 @@ import { existsSync } from "node:fs";
 import { platform } from "node:os";
 import { promisify } from "node:util";
 
+import { SetupError } from "./errors.mjs";
+
 const execFile = promisify(execFileCb);
 
 // The first two probes are ASYNC so the wizard can run them underneath the
@@ -85,17 +87,6 @@ export const projectConfigFiles = async () => {
   }
 };
 
-const dockerOut = (args) => {
-  try {
-    return execFileSync("docker", args, {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-  } catch {
-    return "";
-  }
-};
-
 /**
  * The bind host for published ports — the publish plane ONLY: it never
  * seeds a URL (ONECLI_EXTERNAL_URL owns the advertise plane). Never
@@ -144,26 +135,48 @@ export const databaseVolumeExists = (volume) => {
   }
 };
 
+// The name is looked up in a listing: a test like -s also says no when the file
+// is there and cannot be read. install.sh runs the same command.
+const READ_LEGACY_KEY =
+  'names=$(ls -A /data) || exit 1; if echo "$names" | grep -qx secret-encryption-key; then cat /data/secret-encryption-key; fi';
+
 /**
  * Pre-2.0 all-in-one images auto-generated the encryption key inside the
  * app-data volume; the split stack requires it as an env var. Carry it over
  * so an upgraded install keeps decrypting its existing secrets.
+ *
+ * Returns "" when there is no volume or it holds no key (an empty file is
+ * none, as in those images), and throws when that could not be found out: a
+ * new key made then would leave every stored secret unreadable. The key is
+ * never part of the error.
  */
 export const legacyVolumeSecret = () => {
-  try {
-    execFileSync("docker", ["volume", "inspect", "onecli_app-data"], {
-      stdio: "ignore",
+  const docker = (args) =>
+    execFileSync("docker", args, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "inherit"],
     });
+  try {
+    const volumes = docker(["volume", "ls", "-q"]).split(/\r?\n/);
+    if (!volumes.includes("onecli_app-data")) return "";
+    return docker([
+      "run",
+      "--rm",
+      "-v",
+      "onecli_app-data:/data:ro",
+      "alpine:3.21",
+      "sh",
+      "-c",
+      READ_LEGACY_KEY,
+    ]).replace(/[\r\n]/g, "");
   } catch {
-    return "";
+    throw new SetupError(
+      "Could not check the Docker volume onecli_app-data for an earlier install's encryption key.",
+      [
+        "Docker's message is above. Reading the volume needs the alpine:3.21 image, from Docker Hub",
+        "No new key was made: with one, the secrets you already stored could not be read",
+        "Re-run pnpm run setup once Docker can run that image",
+      ],
+    );
   }
-  return dockerOut([
-    "run",
-    "--rm",
-    "-v",
-    "onecli_app-data:/data:ro",
-    "alpine:3.21",
-    "cat",
-    "/data/secret-encryption-key",
-  ]).replace(/[\r\n]/g, "");
 };
