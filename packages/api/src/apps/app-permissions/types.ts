@@ -197,7 +197,8 @@ export interface AppPermissionDefinition {
    *
    * `hosts`: every host the gateway adds the app's credential on, its
    * tools' and the rest (AWS: two whole zones), as host patterns. A caller
-   * that promises to only read sends no GET there (`getMayChangeData`).
+   * that promises to only read sends none of the GETs that act there
+   * (`readThatActs`).
    * `get-can-write-hosts.test.ts` keeps them the gateway's own.
    */
   getCanWrite?: { hosts: readonly string[] };

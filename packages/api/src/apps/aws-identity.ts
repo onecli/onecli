@@ -17,6 +17,7 @@
 // registry is reachable from client code (see `ConnectionMethod`).
 
 import { cleanLabel } from "../lib/clean-label";
+import { IAM_USER_NAME } from "./aws-grant";
 
 export interface AwsSigningInput {
   method: "GET" | "POST";
@@ -148,6 +149,9 @@ export type AwsKeyIdentity =
       /** The IAM user's name, `root` for an account's root key. Null for
        *  any other kind of caller. */
       userName: string | null;
+      /** The caller's ARN when it is an IAM user. Null for the root and
+       *  any other kind of caller. */
+      userArn: string | null;
       /** What the key was called when it was created. Null: none was
        *  given, or the key may not read its user's tags. */
       description: string | null;
@@ -167,10 +171,14 @@ const xmlText = (value: string): string =>
     .replace(/&amp;/g, "&");
 
 /** The text of the first `<tag>` in an XML answer, or null. */
-const xmlField = (xml: string, tag: string): string | null => {
+export const xmlField = (xml: string, tag: string): string | null => {
   const match = new RegExp(`<${tag}>([^<]*)</${tag}>`).exec(xml);
   return match?.[1] === undefined ? null : xmlText(match[1]);
 };
+
+/** An IAM user's ARN, in any partition, with or without a path. */
+const IAM_USER_ARN =
+  /^arn:aws(-cn|-us-gov)?:iam::\d{12}:user\/[\w+=,.@/-]{1,576}$/;
 
 /** The user's name in an IAM user's ARN (`…:user/path/dana`), `root` for
  *  the account's own (`…:root`), and null for any other caller. */
@@ -179,7 +187,7 @@ export const iamUserOf = (arn: string): string | null => {
   if (resource === "root") return "root";
   if (!resource.startsWith("user/")) return null;
   const name = resource.split("/").pop() ?? "";
-  return /^[\w+=,.@-]{1,64}$/.test(name) ? name : null;
+  return IAM_USER_NAME.test(name) ? name : null;
 };
 
 /** The description tag of `accessKeyId` in a `ListUserTags` answer, as one
@@ -202,12 +210,17 @@ interface AwsKey {
   secretAccessKey: string;
 }
 
-/** One signed form POST to an AWS query API. Null: no answer in time. */
-const ask = async (
+/**
+ * One signed form POST to an AWS query API. Null: no answer in time.
+ * `timeoutMs` is how long this one call may take: a caller with a budget
+ * for several calls gives what is left of it.
+ */
+export const askAws = async (
   key: AwsKey,
   endpoint: AwsEndpoint,
   service: string,
   body: string,
+  timeoutMs: number = TIMEOUT_MS,
 ): Promise<Response | null> => {
   const signed = await signAwsRequest({
     method: "POST",
@@ -230,7 +243,7 @@ const ask = async (
     // AWS answers these in place. A redirect is no answer, and is never
     // followed with a signed request.
     redirect: "error",
-    signal: AbortSignal.timeout(TIMEOUT_MS),
+    signal: AbortSignal.timeout(timeoutMs),
   }).catch(() => null);
 };
 
@@ -244,7 +257,7 @@ export const identifyAwsKey = async (
   region: string,
 ): Promise<AwsKeyIdentity> => {
   const { sts, iam } = awsEndpoints(region);
-  const res = await ask(
+  const res = await askAws(
     key,
     sts,
     "sts",
@@ -265,7 +278,7 @@ export const identifyAwsKey = async (
   // Only an IAM user's key has a description, kept on that user.
   let description: string | null = null;
   if (userName !== null && userName !== "root") {
-    const tags = await ask(
+    const tags = await askAws(
       key,
       iam,
       "iam",
@@ -277,5 +290,11 @@ export const identifyAwsKey = async (
         key.accessKeyId,
       );
   }
-  return { status: "known", accountId, userName, description };
+  return {
+    status: "known",
+    accountId,
+    userName,
+    userArn: IAM_USER_ARN.test(arn) ? arn : null,
+    description,
+  };
 };

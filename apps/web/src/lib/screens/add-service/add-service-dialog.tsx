@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { Dialog, DialogContent } from "@onecli/ui/components/dialog";
+import { useSignedInAgain } from "@/hooks/use-services";
 import type { PickedVault } from "@/lib/screens/services/vault-picker";
 import { AddServiceBody } from "./add-service-body";
 import {
@@ -10,6 +11,7 @@ import {
 } from "./add-service-dialog-shell";
 import type { AddServiceStart } from "./add-service-words";
 import type { OwnAppLink } from "./own-app-links";
+import { useConnectAnswers } from "./use-connect-answers";
 
 export interface AddServiceDialogProps {
   /** The vault the dialog starts on: the one the person is looking at. */
@@ -41,6 +43,7 @@ export const AddServiceDialog = ({
   start,
 }: AddServiceDialogProps) => {
   const [busy, setBusy] = useState(false);
+  useConnectAnswers(open, useSignedInAgain());
   const change = (next: boolean) => {
     // A call that is running finishes first: its answer is shown here.
     if (!next && busy) return;

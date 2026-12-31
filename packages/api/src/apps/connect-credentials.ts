@@ -3,6 +3,9 @@ import {
   extractLabel,
 } from "../lib/connection-display";
 import { logger } from "../lib/logger";
+import type { ServiceConnectFailure } from "../providers/hooks/product-events";
+import { askGrant } from "./ask-grant";
+import { ConnectInputError } from "./connect-input-error";
 import { ensureOrgAwsExternalId } from "../services/aws-external-id-service";
 import { ClientCredentialsExchangeError } from "./oauth/client-credentials";
 import {
@@ -18,6 +21,9 @@ export interface ConnectRequestBody {
   connectionId?: string;
   label?: string;
   method?: string;
+  /** One more account of an app that is there already: a key with a taken
+   *  name, or with none, is kept beside the first instead of replacing it. */
+  another?: boolean;
 }
 
 /** Successful direct connect, with the resolved connection in either scope. */
@@ -52,6 +58,33 @@ export const describeExchangeFailure = (e: unknown): ExchangeFailureLog => {
   return { errorName: e instanceof Error ? e.name : typeof e };
 };
 
+/**
+ * Whether the provider never judged the credentials: it could not be reached,
+ * was too slow, or had an error of its own.
+ */
+const gaveNoAnswer = (e: unknown): boolean => {
+  for (let cur: unknown = e, depth = 0; cur && depth < 5; depth++) {
+    if (cur instanceof ClientCredentialsExchangeError) {
+      return cur.status >= 500 || cur.status === 429;
+    }
+    if (!(cur instanceof Error)) return false;
+    if (cur.name === "TimeoutError" || cur.name === "AbortError") return true;
+    // What `fetch` throws when no answer came.
+    if (cur instanceof TypeError && cur.message === "fetch failed") return true;
+    cur = cur.cause;
+  }
+  return false;
+};
+
+/** Undefined when the app's own check refused the form: nobody was asked. */
+const verifyFailure = (e: unknown): ServiceConnectFailure | undefined =>
+  e instanceof ConnectInputError
+    ? undefined
+    : {
+        stage: "verify",
+        code: gaveNoAnswer(e) ? "no_answer" : "credential_rejected",
+      };
+
 /** A connection method that accepts direct credentials (not OAuth). */
 export type DirectConnectionMethod = Extract<
   ConnectionMethod,
@@ -59,7 +92,13 @@ export type DirectConnectionMethod = Extract<
 >;
 
 export type ResolvedConnectCredentials =
-  | { ok: false; error: string }
+  | {
+      ok: false;
+      error: string;
+      /** Set when the provider was asked about the credentials. Left out for
+       *  a request that was refused before that. */
+      failure?: ServiceConnectFailure;
+    }
   | {
       ok: true;
       credentials: Record<string, unknown>;
@@ -215,6 +254,7 @@ export const resolveConnectCredentials = async (
           e instanceof Error
             ? e.message
             : "Could not validate the provided credentials",
+        failure: verifyFailure(e),
       };
     }
     credentials = result.credentials;
@@ -234,9 +274,16 @@ export const resolveConnectCredentials = async (
       ...fields,
     };
 
-    if (activeMethod.resolveMetadata) {
+    let grant: string[] | null = null;
+    if (activeMethod.resolveConnect || activeMethod.resolveMetadata) {
       try {
-        metadata = (await activeMethod.resolveMetadata(fields)) ?? undefined;
+        if (activeMethod.resolveConnect) {
+          const found = await activeMethod.resolveConnect(fields);
+          metadata = found.metadata ?? undefined;
+          grant = found.grant;
+        } else if (activeMethod.resolveMetadata) {
+          metadata = (await activeMethod.resolveMetadata(fields)) ?? undefined;
+        }
       } catch (e) {
         // Same shape and the same message-safety as the exchange branch above.
         logger.warn(
@@ -249,6 +296,7 @@ export const resolveConnectCredentials = async (
             e instanceof Error
               ? e.message
               : "Could not validate the provided credentials",
+          failure: verifyFailure(e),
         };
       }
     }
@@ -256,11 +304,21 @@ export const resolveConnectCredentials = async (
     // A key that names no account (the provider has no identity call, or
     // the key may not read it) is named after its app, so its service reads
     // "Cloudflare", not "API Key". The name is also its duplicate key: a
-    // second unnamed key of the app replaces the first, a labelled one
-    // stays apart.
+    // second unnamed key of the app replaces the first, unless the person
+    // adds one more (`another`). A labelled one stays apart.
     if (!extractLabel(metadata)) {
       metadata = { ...metadata, name: appDef.name };
     }
+
+    // Where the provider can be asked what the key may do, the answer is
+    // the connection's grant. No answer, or an app with no such question,
+    // is an empty grant, which says nothing: one kept from what this key
+    // replaces (another key, or a sign-in the form sits beside) would be
+    // of that, and could hide a tool this key can use.
+    // `resolveConnect` already gave the answer with whose key it is.
+    if (activeMethod.grant && !activeMethod.resolveConnect)
+      grant = await askGrant(activeMethod.grant.read, credentials);
+    scopes = grant ?? [];
   }
 
   // Which form made it: an app can offer one beside its sign-in, so the app

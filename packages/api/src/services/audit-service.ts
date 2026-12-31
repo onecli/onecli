@@ -45,7 +45,7 @@ export const AUDIT_RESOURCES = {
   AGENT_SESSION: "agent-session",
   SECRET: "secret",
   // A secret manager connected to a vault: connected, replaced,
-  // disconnected. Ids and the provider only: never its token or pairing code.
+  // disconnected. Ids and the provider only: never its token.
   SOURCE: "source",
   // The priority-ordered rule model (policy_rules). Old rows with the
   // retired `rule` resource still render: the log table maps the raw string.

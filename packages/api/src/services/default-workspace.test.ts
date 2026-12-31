@@ -43,7 +43,10 @@ vi.mock("../providers/access-check", () => ({
   },
 }));
 
-import { findUsableDefaultWorkspace } from "./default-workspace";
+import {
+  defaultWorkspaceForSignIn,
+  findUsableDefaultWorkspace,
+} from "./default-workspace";
 
 const OWN = { id: "ws-own", organizationId: "org-1" };
 const OTHER = { id: "ws-other", organizationId: "org-1" };
@@ -59,6 +62,24 @@ beforeEach(() => {
 });
 
 describe("findUsableDefaultWorkspace", () => {
+  it("distinguishes a shared vault from a person's own at sign-in", async () => {
+    state.firstOrganization = "org-1";
+    state.role = "member";
+    state.oldestVisible = OTHER;
+    state.usable.add(OTHER.id);
+    expect(await defaultWorkspaceForSignIn("u1")).toEqual({
+      workspace: OTHER,
+      own: false,
+    });
+    state.created = OWN;
+    state.usable.add(OWN.id);
+    expect(await defaultWorkspaceForSignIn("u1")).toEqual({
+      workspace: OWN,
+      own: true,
+    });
+    expect(state.checks).toEqual([OTHER.id, OWN.id]);
+  });
+
   it("answers the workspace the person created when they can use it, and looks no further", async () => {
     state.created = OWN;
     state.usable.add(OWN.id);

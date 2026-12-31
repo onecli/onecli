@@ -4,8 +4,7 @@ import { logger } from "../lib/logger";
 import type { AgentSessionPrincipal } from "../services/agent-session-auth";
 import type {
   SessionCallCheck,
-  callForService,
-  checkSessionCall,
+  checkSessionService,
 } from "../services/agent-session-check";
 import type {
   SessionOwnService,
@@ -28,8 +27,7 @@ import type { McpCaller } from "./tools";
 
 const stubs = vi.hoisted(() => ({
   gateway: vi.fn<typeof callThroughGateway>(),
-  callFor: vi.fn<typeof callForService>(),
-  check: vi.fn<typeof checkSessionCall>(),
+  check: vi.fn<typeof checkSessionService>(),
   page: vi.fn<typeof pageAgentSessionServices>(),
   service: vi.fn<typeof getAgentSessionService>(),
   self: vi.fn<typeof getAgentSessionSelf>(),
@@ -41,8 +39,7 @@ vi.mock("./gateway-call", async (importOriginal) => ({
 }));
 
 vi.mock("../services/agent-session-check", () => ({
-  callForService: stubs.callFor,
-  checkSessionCall: stubs.check,
+  checkSessionService: stubs.check,
 }));
 
 vi.mock("../services/agent-session-self-service", () => ({
@@ -203,6 +200,7 @@ const service = (
 
 const LISTED_KEYS = [
   "allows",
+  "apiDocs",
   "app",
   "hosts",
   "id",
@@ -221,6 +219,8 @@ const check = (changes: Partial<SessionCallCheck> = {}): SessionCallCheck => ({
   url: null,
   app: { id: "gmail", name: "Gmail" },
   approveUrl: null,
+  accounts: [{ id: "svc-gmail", name: "sam@acme.com", state: "working" }],
+  anotherUrl: `${APP}/v/vault-a?add=gmail&another=1&session=s-1`,
   ...changes,
 });
 
@@ -231,7 +231,6 @@ beforeEach(() => {
   logged = vi.spyOn(logger, "error").mockImplementation(() => {});
   vi.spyOn(logger, "warn").mockImplementation(() => {});
   stubs.gateway.mockReset().mockResolvedValue(answered());
-  stubs.callFor.mockReset();
   stubs.check.mockReset();
   stubs.page.mockReset();
   stubs.service.mockReset();
@@ -259,12 +258,31 @@ describe("connecting", () => {
     expect(answer.capabilities).toMatchObject({ tools: {} });
   });
 
-  it("tells a model to start with the list, and never to ask for a key", () => {
-    expect(MCP_INSTRUCTIONS).toContain("Start with list_services");
-    expect(MCP_INSTRUCTIONS).toContain("request_service");
-    expect(MCP_INSTRUCTIONS).toContain(
+  it("says what a model must do in the first 512 characters", () => {
+    // OpenAI asks for the most important guidance there.
+    const first = MCP_INSTRUCTIONS.slice(0, 512);
+    expect(first).toContain("Start with list_services");
+    expect(first).toContain(
       "Never ask the person for a key, a token or a password.",
     );
+    expect(first).toContain("give the person the approveUrl it answers.");
+    expect(first).toContain(
+      "call request_service and give the person the link it answers.",
+    );
+  });
+
+  it("tells a model to give the approve link before a call that waits", () => {
+    // A model that has not read the list can send a delete that waits, with no
+    // link to show the person.
+    expect(MCP_INSTRUCTIONS).toContain(
+      "Read list_services before your first write or delete: before you send a call to a service whose needsApproval is true, give the person the approveUrl it answers",
+    );
+  });
+
+  it("does not say how to send a call: each call tool says that itself", () => {
+    // OpenAI's directory reads instructions that describe sending calls to
+    // any address as operations no tool exposes.
+    expect(MCP_INSTRUCTIONS).not.toMatch(/https|address|read, write/);
   });
 
   it("says what the gateway's answers call the connection", () => {
@@ -288,22 +306,107 @@ describe("the tools a chat app is told", () => {
     ]);
   });
 
+  // A chat app's directory asks a tool that takes an address to name the
+  // API behind it.
+  it.each(["read", "write", "delete"])(
+    "%s names the API it reaches and where its reference is",
+    async (name) => {
+      const description = String((await listedTools()).get(name)?.description);
+      expect(description).toContain(
+        "the public API of one service from list_services",
+      );
+      expect(description).toContain("as apiDocs");
+    },
+  );
+
+  // The level is the vault's to set, for a read as for a write.
+  it.each(["read", "write", "delete"])(
+    "%s says a call may wait for the person",
+    async (name) => {
+      const description = String((await listedTools()).get(name)?.description);
+      expect(description).toContain("may wait up to 3 minutes");
+    },
+  );
+
+  it("tells a model nothing to do: a description says what a tool does", async () => {
+    // A directory takes no description that instructs a model. What a
+    // model should do is in the server's instructions.
+    for (const listed of (await listedTools()).values()) {
+      expect(String(listed.description)).not.toMatch(
+        /\b(before you|you must|you should|call it again|give the person|always|never ask)\b/i,
+      );
+    }
+  });
+
+  it("names no address of one connection in what every app is told", async () => {
+    // A directory shows these words to everyone, so a session's own approve
+    // page is never in them.
+    for (const listed of (await listedTools()).values()) {
+      expect(String(listed.description)).not.toContain(APP);
+    }
+  });
+
   // What a chat app reads to run a tool without asking the person.
   it.each([
-    ["list_services", { readOnlyHint: true, openWorldHint: false }],
-    ["request_service", { readOnlyHint: true, openWorldHint: false }],
-    ["get_vault", { readOnlyHint: true, openWorldHint: false }],
-    ["read", { readOnlyHint: true, openWorldHint: true }],
+    [
+      "list_services",
+      {
+        title: "List services",
+        readOnlyHint: true,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+    ],
+    [
+      "request_service",
+      {
+        title: "Ask for a service",
+        readOnlyHint: true,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+    ],
+    [
+      "get_vault",
+      {
+        title: "Get the vault",
+        readOnlyHint: true,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+    ],
+    [
+      "read",
+      {
+        title: "Read from a service",
+        readOnlyHint: true,
+        destructiveHint: false,
+        openWorldHint: true,
+      },
+    ],
     [
       "write",
-      { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+      {
+        title: "Write to a service",
+        readOnlyHint: false,
+        destructiveHint: true,
+        openWorldHint: true,
+      },
     ],
     [
       "delete",
-      { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+      {
+        title: "Delete on a service",
+        readOnlyHint: false,
+        destructiveHint: true,
+        openWorldHint: true,
+      },
     ],
   ])("%s says what it may do", async (name, annotations) => {
-    expect((await listedTools()).get(name)?.annotations).toEqual(annotations);
+    expect((await listedTools()).get(name)).toMatchObject({
+      title: annotations.title,
+      annotations,
+    });
   });
 
   it("read takes an address, headers, a service and GET or HEAD, and no body", async () => {
@@ -327,7 +430,7 @@ describe("the tools a chat app is told", () => {
     ]);
     expect(input.required).toEqual(["method", "url"]);
     expect(input.properties.method).toMatchObject({
-      enum: ["POST", "PUT", "PATCH", "GET"],
+      enum: ["POST", "PUT", "PATCH"],
     });
   });
 
@@ -479,32 +582,36 @@ describe("a call refused before anything is sent", () => {
     expect(stubs.gateway).not.toHaveBeenCalled();
   });
 
-  // The host alone decides, with or without a port: a key a person typed
-  // for it is refused as the app's own credential is.
+  // The host and the call decide, with or without a port: a key a person
+  // typed for the host is refused as the app's own credential is.
   it.each([
     [
-      "AWS",
+      "an AWS action",
       "https://ec2.us-east-1.amazonaws.com:443/?Action=TerminateInstances",
     ],
     [
-      "Salesforce",
+      "Salesforce Apex",
       "https://acme.my.salesforce.com/services/data/v62.0/tooling/executeAnonymous?anonymousBody=x",
     ],
-  ])(
-    "a GET through read on a host where a GET can change data (%s), with words that name write",
-    async (_app, url) => {
-      const answer = await tool("read", { url, service: "svc-key" });
-      expect(answer).toMatchObject({
-        isError: true,
-        text: "On this service a GET can change data, so read does not send it. Send it with write (method GET). Nothing was sent.",
-      });
-      expect(stubs.gateway).not.toHaveBeenCalled();
-    },
-  );
+    [
+      "a Vertex AI method",
+      "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/l/datasets/d/datasetVersions/7:restore",
+    ],
+  ])("a GET through read that acts (%s)", async (_what, url) => {
+    const answer = await tool("read", { url, service: "svc-key" });
+    expect(answer).toMatchObject({
+      isError: true,
+      text: "This GET can run code or change data, so read does not send it, and no other tool sends a GET. Nothing was sent. When the service's API takes the same call as a POST, write can send that.",
+    });
+    expect(stubs.gateway).not.toHaveBeenCalled();
+  });
 
-  it("a HEAD through read on such a host", async () => {
+  it("a HEAD through read that acts", async () => {
     expect(
-      await tool("read", { method: "HEAD", url: "https://s3.amazonaws.com/" }),
+      await tool("read", {
+        method: "HEAD",
+        url: "https://iam.amazonaws.com/?Action=DeleteUser",
+      }),
     ).toMatchObject({ isError: true });
     expect(stubs.gateway).not.toHaveBeenCalled();
   });
@@ -606,19 +713,34 @@ describe("what reaches the gateway", () => {
     },
   );
 
-  it("write sends a GET with no body, whatever came with it", async () => {
-    await tool("write", {
+  // No other tool sends a GET, so these have no way out but read. A
+  // Salesforce query and an S3 download have no POST form.
+  it.each([
+    "https://acme.my.salesforce.com/services/data/v66.0/query?q=SELECT+Id+FROM+Account",
+    "https://acme.s3.us-east-1.amazonaws.com/q4.csv",
+    "https://lambda.us-east-1.amazonaws.com/2015-03-31/functions",
+    "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/l/models",
+  ])(
+    "read sends a GET that only reads to an app where some act: %s",
+    async (url) => {
+      expect((await tool("read", { url })).isError).toBe(false);
+      expect(sentCall()).toMatchObject({ method: "GET" });
+      expect(sentCall().url.href).toBe(url);
+    },
+  );
+
+  // A directory takes no tool that both reads and writes.
+  it("write takes no GET, and sends nothing for one", async () => {
+    const answer = await tool("write", {
       method: "GET",
       url: "https://ec2.amazonaws.com/?Action=RunInstances",
-      body: "dropped",
     });
-    const call = sentCall();
-    expect(call.method).toBe("GET");
-    expect(call.body).toBeUndefined();
+    expect(answer.isError).toBe(true);
+    expect(stubs.gateway).not.toHaveBeenCalled();
   });
 
-  it("write and delete send to a host where a GET can change data", async () => {
-    await tool("write", { method: "GET", url: "https://ec2.amazonaws.com/" });
+  it("write and delete send to an app where some GETs act", async () => {
+    await tool("write", { method: "POST", url: "https://ec2.amazonaws.com/" });
     await tool("delete", { url: "https://ec2.amazonaws.com/x" });
     expect(stubs.gateway).toHaveBeenCalledTimes(2);
   });
@@ -893,6 +1015,7 @@ describe("list_services", () => {
           kind: "app",
           name: "GitHub",
           app: "github",
+          apiDocs: "https://docs.github.com/en/rest",
           hosts: ["api.github.com"],
           allows: ["read", "write"],
           needsApproval: true,
@@ -903,6 +1026,7 @@ describe("list_services", () => {
           kind: "api_key",
           name: "Stripe",
           app: null,
+          apiDocs: null,
           hosts: ["api.stripe.com"],
           allows: [],
           needsApproval: false,
@@ -931,6 +1055,15 @@ describe("list_services", () => {
       limit: 100,
       cursor: "cursor-2",
     });
+  });
+
+  it("answers no API reference for an app the catalog has none for", async () => {
+    stubs.page.mockResolvedValue({
+      data: [service({ app: "an-app-the-catalog-does-not-have" })],
+      nextCursor: null,
+    });
+    const { services } = jsonOf((await tool("list_services")).text);
+    expect(services).toMatchObject([{ apiDocs: null }]);
   });
 
   it("never shows the proxy example or when a service was made", async () => {
@@ -1035,19 +1168,12 @@ describe("list_services", () => {
 });
 
 describe("request_service", () => {
-  const CALL = {
-    method: "GET",
-    url: "https://gmail.googleapis.com/gmail/v1/x",
-  };
-
   it("answers that a service is ready", async () => {
-    stubs.callFor.mockReturnValue(CALL);
     stubs.check.mockResolvedValue({ kind: "decided", check: check() });
     const answer = await tool("request_service", { name: "gmail" });
     expect(answer.isError).toBe(false);
     expect(jsonOf(answer.text)).toEqual(check());
-    expect(stubs.callFor).toHaveBeenCalledWith("gmail");
-    expect(stubs.check).toHaveBeenCalledWith(PRINCIPAL, CALL);
+    expect(stubs.check).toHaveBeenCalledWith(PRINCIPAL, "gmail");
   });
 
   it("answers the link for the person when it is not ready", async () => {
@@ -1058,7 +1184,6 @@ describe("request_service", () => {
       code: "not_in_session",
       url: `${APP}/v/vault-a?add=gmail`,
     });
-    stubs.callFor.mockReturnValue(CALL);
     stubs.check.mockResolvedValue({ kind: "decided", check: notReady });
     const answer = await tool("request_service", { name: "gmail" });
     expect(answer.isError).toBe(false);
@@ -1069,19 +1194,17 @@ describe("request_service", () => {
   });
 
   it("reads the name with no spaces around it and in lower case", async () => {
-    stubs.callFor.mockReturnValue(CALL);
     stubs.check.mockResolvedValue({ kind: "decided", check: check() });
     await tool("request_service", { name: "  API.Stripe.COM " });
-    expect(stubs.callFor).toHaveBeenCalledWith("api.stripe.com");
+    expect(stubs.check).toHaveBeenCalledWith(PRINCIPAL, "api.stripe.com");
   });
 
-  it("refuses a name that is no app and no host, and asks the gateway nothing", async () => {
-    stubs.callFor.mockReturnValue(null);
+  it("refuses a name that is no app and no host", async () => {
+    stubs.check.mockResolvedValue(null);
     expect(await tool("request_service", { name: "My Mail" })).toMatchObject({
       isError: true,
       text: '"my mail" is no app OneCLI knows and no host. Use an app id (gmail) or a host (api.stripe.com).',
     });
-    expect(stubs.check).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -1090,12 +1213,10 @@ describe("request_service", () => {
     ["a name of 254 characters", { name: "a".repeat(254) }],
   ])("refuses %s before anything is looked up", async (_name, args) => {
     expect((await tool("request_service", args)).isError).toBe(true);
-    expect(stubs.callFor).not.toHaveBeenCalled();
     expect(stubs.check).not.toHaveBeenCalled();
   });
 
   it("says when to try again after too many checks", async () => {
-    stubs.callFor.mockReturnValue(CALL);
     stubs.check.mockResolvedValue({ kind: "throttled", retryAfterSeconds: 42 });
     expect(await tool("request_service", { name: "gmail" })).toMatchObject({
       isError: true,
@@ -1104,7 +1225,6 @@ describe("request_service", () => {
   });
 
   it("says why when the gateway could not tell", async () => {
-    stubs.callFor.mockReturnValue(CALL);
     stubs.check.mockResolvedValue({
       kind: "unknown",
       reason: "The gateway could not be asked.",
@@ -1116,7 +1236,6 @@ describe("request_service", () => {
   });
 
   it("says to try again when the check took the call for no address", async () => {
-    stubs.callFor.mockReturnValue(CALL);
     stubs.check.mockResolvedValue({ kind: "invalid" });
     expect(await tool("request_service", { name: "gmail" })).toMatchObject({
       isError: true,
@@ -1199,7 +1318,6 @@ describe("a tool that breaks", () => {
   );
 
   it("request_service answers the same when the check breaks", async () => {
-    stubs.callFor.mockReturnValue({ method: "GET", url: "https://a.test/" });
     stubs.check.mockRejectedValue(new Error(SECRET_DETAIL));
     const answer = await tool("request_service", { name: "gmail" });
     expect(answer.text).toBe("OneCLI could not answer. Try again.");

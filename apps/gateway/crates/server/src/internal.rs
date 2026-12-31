@@ -267,7 +267,7 @@ pub(crate) async fn check(
                     "reason": answer.reason,
                 });
                 if let Some(service) = answer.service {
-                    out["service"] = serde_json::json!(service);
+                    out["service"] = serde_json::json!({ "id": service.id, "kind": service.kind });
                 }
                 if let Some(rule) = answer.rule {
                     out["rule"] = serde_json::json!({ "id": rule.id, "name": rule.name });

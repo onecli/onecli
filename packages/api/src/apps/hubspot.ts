@@ -1,3 +1,4 @@
+import type { AnyOf } from "./tool-scopes";
 import type { AppDefinition } from "./types";
 
 const REQUIRED_SCOPES = [
@@ -9,16 +10,49 @@ const REQUIRED_SCOPES = [
   "tickets",
 ];
 
-const OPTIONAL_SCOPES = [
+/**
+ * The optional scopes a tool depends on: the person can untick each one on
+ * HubSpot's screen, and the tools that change those records then fail. No
+ * tool depends on another optional scope alone, so a grant without those
+ * lacks nothing a person would notice.
+ */
+const OPTIONAL_WRITE_SCOPES = [
   "crm.objects.contacts.write",
   "crm.objects.companies.write",
   "crm.objects.deals.write",
+];
+
+const OPTIONAL_SCOPES = [
+  ...OPTIONAL_WRITE_SCOPES,
   "crm.objects.line_items.read",
   "crm.objects.quotes.read",
   "crm.lists.read",
   "crm.schemas.contacts.read",
   "crm.schemas.companies.read",
   "crm.schemas.deals.read",
+];
+
+// HubSpot says of the companies permission that changes them that it views
+// them too. It says so of no other.
+const COMPANIES: AnyOf = [
+  "crm.objects.companies.read",
+  "crm.objects.companies.write",
+];
+/** Any permission that views a kind of record. */
+const VIEWS: AnyOf = [
+  "crm.objects.contacts.read",
+  ...COMPANIES,
+  "crm.objects.deals.read",
+  "tickets",
+  "crm.objects.tickets.read",
+  "crm.objects.line_items.read",
+  "crm.objects.quotes.read",
+];
+/** Any permission that changes a kind of record. */
+const CHANGES: AnyOf = [
+  ...OPTIONAL_WRITE_SCOPES,
+  "tickets",
+  "crm.objects.tickets.write",
 ];
 
 export const hubspot: AppDefinition = {
@@ -32,40 +66,41 @@ export const hubspot: AppDefinition = {
   connectionMethod: {
     type: "oauth",
     defaultScopes: REQUIRED_SCOPES,
+    expectedScopes: OPTIONAL_WRITE_SCOPES,
     permissions: [
       {
         scope: "crm.objects.contacts.read",
-        name: "Contacts",
+        name: "Read contacts",
         description: "View contact records and properties",
         access: "read",
       },
       {
         scope: "crm.objects.contacts.write",
-        name: "Contacts",
+        name: "Write contacts",
         description: "Create and update contact records",
         access: "write",
       },
       {
         scope: "crm.objects.companies.read",
-        name: "Companies",
+        name: "Read companies",
         description: "View company records and properties",
         access: "read",
       },
       {
         scope: "crm.objects.companies.write",
-        name: "Companies",
+        name: "Write companies",
         description: "Create and update company records",
         access: "write",
       },
       {
         scope: "crm.objects.deals.read",
-        name: "Deals",
+        name: "Read deals",
         description: "View deal records and pipeline stages",
         access: "read",
       },
       {
         scope: "crm.objects.deals.write",
-        name: "Deals",
+        name: "Write deals",
         description: "Create and update deal records",
         access: "write",
       },
@@ -124,6 +159,37 @@ export const hubspot: AppDefinition = {
         access: "read",
       },
     ],
+    // One permission per kind of record, to view it or to change it, and
+    // the three that change records are optional on HubSpot's screen.
+    // Tickets are one permission for both, under its old name or the two new
+    // ones. A search and an association are over any kind of record, and
+    // HubSpot's reference names no single permission for them: they stay
+    // while the connection can view, or change, any kind.
+    toolScopes: {
+      tools: {
+        list_contacts: ["crm.objects.contacts.read"],
+        get_contact: ["crm.objects.contacts.read"],
+        create_contact: ["crm.objects.contacts.write"],
+        update_contact: ["crm.objects.contacts.write"],
+        list_companies: COMPANIES,
+        get_company: COMPANIES,
+        create_company: ["crm.objects.companies.write"],
+        update_company: ["crm.objects.companies.write"],
+        list_deals: ["crm.objects.deals.read"],
+        get_deal: ["crm.objects.deals.read"],
+        create_deal: ["crm.objects.deals.write"],
+        update_deal: ["crm.objects.deals.write"],
+        list_tickets: ["tickets", "crm.objects.tickets.read"],
+        get_ticket: ["tickets", "crm.objects.tickets.read"],
+        create_ticket: ["tickets", "crm.objects.tickets.write"],
+        update_ticket: ["tickets", "crm.objects.tickets.write"],
+        list_owners: ["crm.objects.owners.read"],
+        search_crm: VIEWS,
+        list_associations: VIEWS,
+        create_association: CHANGES,
+        delete_association: CHANGES,
+      },
+    },
     buildAuthUrl: ({ appCredentials, redirectUri, scopes, state }) => {
       if (!appCredentials.clientId) {
         throw new Error("HubSpot OAuth client ID not configured");
@@ -228,7 +294,10 @@ export const hubspot: AppDefinition = {
             hub_id?: number;
           };
           if (info.user) metadata.username = info.user;
-          if (info.hub_domain) metadata.name = info.hub_domain;
+          if (info.hub_domain) {
+            metadata.name = info.hub_domain;
+            metadata.workspaceName = info.hub_domain;
+          }
         }
       } catch {
         // Token introspection failed — continue without metadata

@@ -216,6 +216,8 @@ describe.skipIf(!PROOF_URL)("/v2/org/mcp-apps (real PostgreSQL)", () => {
         { id: "claude", name: "Claude", allowed: true },
         { id: "claude-code", name: "Claude Code", allowed: true },
         { id: "codex", name: "Codex", allowed: true },
+        { id: "cursor", name: "Grok Bot and Cursor", allowed: true },
+        { id: "muse", name: "Muse", allowed: true },
         { id: "vscode", name: "VS Code", allowed: true },
         { id: "other", name: "Other apps", allowed: false },
       ],
@@ -319,7 +321,7 @@ describe.skipIf(!PROOF_URL)("/v2/org/mcp-apps (real PostgreSQL)", () => {
   });
 
   it.each([
-    ["an app OneCLI has no switch for", "cursor", { allowed: false }],
+    ["an app OneCLI has no switch for", "windsurf", { allowed: false }],
     ["an id in another case", "Claude", { allowed: false }],
     ["allowed that is not true or false", "claude", { allowed: "no" }],
     ["no allowed", "claude", {}],

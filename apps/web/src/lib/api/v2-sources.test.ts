@@ -15,7 +15,7 @@ const SOURCE = {
   provider: "bitwarden",
   name: "Team vault",
   status: "paired",
-  capabilities: { browse: false, search: true },
+  capabilities: { browse: true, search: false },
   usedBy: 2,
   sessionsCanList: false,
   lastConnectedAt: null,

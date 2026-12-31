@@ -614,9 +614,12 @@ describe("the skill page", () => {
   it("asks for an app with onecli request, and sends its line as it is", () => {
     for (const rule of [
       "Run `onecli request <app>`, such as `onecli request gmail`.",
-      "It prints `Gmail is ready.`, or the one line to send your person: `Tap to add Gmail: <link>`.",
+      "It prints `Gmail is ready: <account>`, or the one line to send your person: `Tap to add Gmail: <link>`.",
       "Send that line as it is, and nothing else: no steps in the dashboard.",
       "Then stop until they say it is done.",
+      // A second account of an app: how to ask for it, and how to use it.
+      "For one more account of an app, add `--another`.",
+      "With two, name one: `onecli exec --service-id <id> -- <command>`.",
       "A call refused because your session lacks an app carries a `url`: the same link.",
       "Only a person adds a service to your session or gives it more time.",
     ]) {

@@ -13,6 +13,7 @@ use std::time::Instant;
 use approval::hold::{self, HoldOutcome, Rejection};
 use approval::{ApprovalStore, OnDropped, PendingApproval, APPROVAL_TIMEOUT_SECS};
 use cache::CacheStore;
+use common::service_ref::ServiceRef;
 use policy::{MatchedRule, PolicyDecision};
 use proxy::connect::ConnectResponse;
 use telemetry::core::{RequestDecision, RequestMeta};
@@ -80,7 +81,7 @@ const SESSION_OVER: &str =
 /// What a held statement is told when it was approved and what it was held
 /// with no longer holds. The HTTP door's `approval_no_longer_valid`.
 const NO_LONGER_VALID: &str =
-    "This statement was approved, but while it waited the agent session lost the service it uses, or the vault's permissions changed to refuse it. Nothing was run. Do not send it again on your own: tell your person.";
+    "This statement was approved, but while it waited the agent session lost the service it uses, a person reconnected that service, or the vault's permissions changed to refuse it. Nothing was run. Do not send it again on your own: tell your person. After a reconnect, open a new database connection first: this one still has the sign-in from before.";
 
 /// What a held statement is told when its agent session is paused.
 const SESSION_PAUSED: &str = proxy::session_paused_text!("Nothing was run.");
@@ -428,6 +429,12 @@ impl Gate<'_> {
                         is_llm_host: false,
                         winning_connection_id: Some(&self.login.connection_id),
                         injected_secret_ids: &[],
+                        // The database connection is open as the sign-in it
+                        // was made with.
+                        approved_with: &[ServiceRef::app_connection(&self.login.connection_id)
+                            .at(self.login.account_version)],
+                        // No limit narrows a database login.
+                        limited: proxy::connect::HeldLimit::default(),
                     },
                 )
                 .await;

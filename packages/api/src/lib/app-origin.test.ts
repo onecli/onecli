@@ -122,10 +122,8 @@ describe("originFromHeaders", () => {
     expect(originFromHeaders(headers({}))).toBeUndefined();
   });
 
-  // These origins reach `Location` headers and, on the OAuth fragment-bridge
-  // path, the inside of a <script> block that escapes with JSON.stringify —
-  // which does not neutralize "</script>". Rejecting non-host characters here
-  // closes that sink for every consumer at once.
+  // These origins reach `Location` headers. Rejecting non-host characters here
+  // keeps markup and quotes out for every consumer at once.
   it("rejects hosts that aren't syntactically hosts", () => {
     for (const bad of [
       "evil</script><script>alert(1)</script>",

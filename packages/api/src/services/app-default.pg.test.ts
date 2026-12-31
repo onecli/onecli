@@ -468,9 +468,12 @@ describe.skipIf(!PROOF_URL)(
       const generation = await generationOf();
       const rows = await ruleCount(VAULT);
 
-      await connections.reconnectConnection({ workspaceId: VAULT }, first.id, {
-        access_token: "tok-reconnected",
-      });
+      await connections.reconnectConnection(
+        { workspaceId: VAULT },
+        first.id,
+        { access_token: "tok-reconnected" },
+        { appConfigId: undefined },
+      );
       expect(await generationOf()).toBe(generation);
       expect(await ruleCount(VAULT)).toBe(rows);
       expect(levelsByClass(await read(first))).toEqual({

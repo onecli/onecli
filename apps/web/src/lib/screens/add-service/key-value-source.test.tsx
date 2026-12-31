@@ -207,7 +207,6 @@ describe("Replace the value", () => {
             }}
             input={(value) => value}
             vaultId="v1"
-            host="api.openai.com"
             open
             onOpenChange={() => {}}
             onCloseAutoFocus={() => {}}

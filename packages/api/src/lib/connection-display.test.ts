@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  findSameAccount,
+  formAccountLabel,
+  newAccountLabel,
   DATABASE_TLS_TAGS,
   connectFieldValues,
   connectionTags,
@@ -13,10 +16,11 @@ import {
   extractKeyOwner,
   findConfirmedDuplicateConnection,
   findDuplicateConnection,
-  newKeyConnectionLabel,
   parseLegacyDatabaseName,
   reconnectLabel,
+  settleFormAccount,
   shortDatabaseServer,
+  withBoundHost,
 } from "./connection-display";
 
 describe("reconnectLabel", () => {
@@ -288,15 +292,9 @@ describe("a connection that records which key it holds", () => {
   it("gives a second key a name of its own", () => {
     const existing = [key("AWS", "AKIA...AAAA"), key("AWS 2", "AKIA...BBBB")];
     const another = { name: "AWS", keyId: "AKIA...CCCC" };
-    expect(newKeyConnectionLabel([], "AWS", another)).toBe("AWS");
-    expect(newKeyConnectionLabel(existing, "AWS", another)).toBe("AWS 3");
-    expect(newKeyConnectionLabel(existing, "production", another)).toBe(
-      "production",
-    );
-    // Any other connection's label is settled as before.
-    expect(newKeyConnectionLabel(existing, "AWS", { name: "AWS" })).toBe(
-      undefined,
-    );
+    expect(newAccountLabel([], another)).toBeUndefined();
+    expect(newAccountLabel(existing, another)).toBe("AWS 3");
+    expect(newAccountLabel(existing, another, "production")).toBeUndefined();
   });
 
   it("takes the app's name when an older row's key is entered again", () => {
@@ -479,5 +477,285 @@ describe("what a connect form starts from", () => {
     );
     expect(connectFieldValues(fields, null)).toEqual({});
     expect(connectFieldValues(fields, ["eu-west-2"])).toEqual({});
+  });
+});
+
+describe("the account a sign-in was made with", () => {
+  const work = {
+    id: "work",
+    label: "sam@acme.com",
+    metadata: { username: "sam@acme.com" } as unknown,
+  };
+
+  it("is the same account whatever its connection is called now", () => {
+    const renamed = { ...work, label: "Work mail" };
+    expect(findSameAccount([renamed], { email: "Sam@Acme.com" })).toBe(renamed);
+  });
+
+  it("is not another account a person named after it", () => {
+    const misnamed = { ...work, label: "sam@home.example" };
+    expect(
+      findSameAccount([misnamed], { username: "sam@home.example" }),
+    ).toBeUndefined();
+  });
+
+  it("goes by the label only where no account was recorded", () => {
+    const old = { id: "old", label: "sam@acme.com", metadata: null };
+    expect(findSameAccount([old], { email: "sam@acme.com" })).toBe(old);
+  });
+
+  it("never matches a sign-in that names no account", () => {
+    expect(findSameAccount([work], undefined)).toBeUndefined();
+    expect(findSameAccount([work], {})).toBeUndefined();
+  });
+
+  it("keeps one address in two workspaces, or on two hosts, apart", () => {
+    const at = (workspaceId: string) => ({
+      email: "sam@acme.com",
+      workspaceId,
+    });
+    const one = { label: "sam@acme.com", metadata: at("w1") };
+    expect(findSameAccount([one], at("w1"))).toBe(one);
+    expect(findSameAccount([one], at("w2"))).toBeUndefined();
+    const org = (organizationId: string) => ({ name: "Acme", organizationId });
+    const supabase = { label: "Acme", metadata: org("o1") };
+    expect(findSameAccount([supabase], org("o1"))).toBe(supabase);
+    expect(findSameAccount([supabase], org("o2"))).toBeUndefined();
+    const host = {
+      label: "sam@acme.com",
+      metadata: { email: "sam@acme.com", bound_host: "a.zendesk.com" },
+    };
+    const again = (host: string) =>
+      withBoundHost("zendesk", { instance_host: host }, { email: work.label });
+    expect(findSameAccount([host], again("a.zendesk.com"))).toBe(host);
+    expect(findSameAccount([host], again("b.zendesk.com"))).toBeUndefined();
+  });
+
+  it("never replaces a connection when only one side knows the place", () => {
+    const placed = { email: "sam@acme.com", workspaceId: "w1" };
+    expect(findSameAccount([work], placed)).toBeUndefined();
+    expect(
+      findSameAccount([{ label: "sam@acme.com", metadata: placed }], {
+        email: "sam@acme.com",
+      }),
+    ).toBeUndefined();
+  });
+
+  it("is the same sign-in only when it reaches every site it did", () => {
+    const at = (...siteIds: string[]) => ({ email: "sam@acme.com", siteIds });
+    const two = { label: "sam@acme.com", metadata: at("a", "b") };
+    expect(findSameAccount([two], at("b", "a"))).toBe(two);
+    expect(findSameAccount([two], at("a", "b", "c"))).toBe(two);
+    expect(findSameAccount([two], at("a"))).toBeUndefined();
+    expect(findSameAccount([two], at("c"))).toBeUndefined();
+    expect(findSameAccount([work], at("a"))).toBeUndefined();
+  });
+
+  it("names the second of one address by its place", () => {
+    const second = { email: "sam@acme.com", workspaceName: "Side project" };
+    expect(newAccountLabel([], second)).toBeUndefined();
+    expect(newAccountLabel([work], second)).toBe("sam@acme.com (Side project)");
+    expect(newAccountLabel([work], { email: "SAM@acme.com" })).toBe(
+      "SAM@acme.com 2",
+    );
+    // A person's own name says no place.
+    expect(
+      newAccountLabel([work], { email: "sam@acme.com", name: "Sam Lee" }),
+    ).toBe("sam@acme.com 2");
+    expect(
+      newAccountLabel([work], {
+        email: "sam@acme.com",
+        bound_host: "b.host.com",
+      }),
+    ).toBe("sam@acme.com (b.host.com)");
+  });
+
+  it("lets a name made for one account go when another signs in", () => {
+    const lab = {
+      email: "sam@acme.com",
+      workspaceId: "w2",
+      workspaceName: "Lab",
+    };
+    const kim = { email: "kim@other.example", workspaceName: "Studio" };
+    const made = { label: "sam@acme.com (Lab)", metadata: lab };
+    expect(reconnectLabel(made, lab)).toBe("sam@acme.com (Lab)");
+    expect(reconnectLabel(made, kim)).toBe("kim@other.example (Studio)");
+    expect(reconnectLabel({ ...made, label: "sam@acme.com 2" }, lab)).toBe(
+      "sam@acme.com 2",
+    );
+    // A name a person gave stays, even one that starts like the account's.
+    expect(reconnectLabel({ ...made, label: "sam@acme.com old" }, kim)).toBe(
+      "sam@acme.com old",
+    );
+  });
+});
+
+describe("formAccountLabel", () => {
+  const held = [{ label: "Cloudflare" }, { label: "Work" }];
+  const label = (over: {
+    typed?: string;
+    metadata?: Record<string, unknown>;
+    another?: boolean;
+  }) =>
+    formAccountLabel(held, {
+      typed: undefined,
+      metadata: { name: "Cloudflare" },
+      appName: "Cloudflare",
+      another: true,
+      ...over,
+    });
+
+  it("gives one more key a free name, typed or not", () => {
+    expect(label({})).toBe("Cloudflare 2");
+    expect(label({ metadata: undefined })).toBe("Cloudflare 2");
+    expect(label({ typed: "work" })).toBe("work 2");
+    expect(label({ typed: "Home" })).toBe("Home");
+  });
+
+  it("keeps the name the app gave: it is that account again", () => {
+    expect(label({ metadata: { email: "sam@acme.com" } })).toBe("sam@acme.com");
+  });
+
+  it("changes nothing when no more accounts were asked for", () => {
+    expect(label({ another: false })).toBe("Cloudflare");
+    expect(label({ another: false, typed: "work" })).toBe("work");
+    expect(label({ another: false, metadata: undefined })).toBeNull();
+  });
+});
+
+describe("settleFormAccount", () => {
+  const at = (workspaceId: string, workspaceName: string) => ({
+    email: "sam@acme.com",
+    workspaceId,
+    workspaceName,
+  });
+  const main = { label: "sam@acme.com", metadata: at("w1", "Main") as unknown };
+  const settle = (
+    existing: (typeof main)[],
+    over: {
+      metadata?: Record<string, unknown>;
+      typed?: string;
+      another?: boolean;
+    },
+  ) =>
+    settleFormAccount(existing, {
+      typed: undefined,
+      metadata: undefined,
+      appName: "Clay",
+      another: false,
+      holdsSameKey: async () => false,
+      ...over,
+    });
+
+  it.each([true, false])(
+    "keeps a key of a second workspace beside the first (another: %s)",
+    async (another) => {
+      expect(
+        await settle([main], { metadata: at("w2", "Lab"), another }),
+      ).toEqual({ duplicate: undefined, label: "sam@acme.com (Lab)" });
+    },
+  );
+
+  it.each([true, false])(
+    "updates the connection of the same workspace (another: %s)",
+    async (another) => {
+      const again = await settle([main], {
+        metadata: at("w1", "Main"),
+        another,
+      });
+      expect(again.duplicate).toBe(main);
+    },
+  );
+
+  it.each([true, false])(
+    "finds the second workspace's connection by the name it was given (another: %s)",
+    async (another) => {
+      const lab = { label: "sam@acme.com (Lab)", metadata: at("w2", "Lab") };
+      const again = { metadata: at("w2", "Renamed"), another };
+      expect((await settle([main, lab], again)).duplicate).toBe(lab);
+      // A third workspace, called the same as the second, got a number.
+      const third = {
+        label: "sam@acme.com (Lab) 2",
+        metadata: at("w3", "Lab"),
+      };
+      const thirdAgain = { metadata: at("w3", "Lab"), another };
+      expect((await settle([main, lab, third], thirdAgain)).duplicate).toBe(
+        third,
+      );
+      // A name the person gave is theirs: a key of that account is a new one.
+      const named = { ...lab, label: "Growth" };
+      expect((await settle([main, named], again)).duplicate).toBeUndefined();
+    },
+  );
+
+  it("keeps a typed name's connection when the key is of another workspace", async () => {
+    const work = { ...main, label: "Work" };
+    expect(
+      await settle([work], { typed: "Work", metadata: at("w2", "Lab") }),
+    ).toEqual({ duplicate: undefined, label: "Work (Lab)" });
+  });
+
+  it("goes by the name when only one side knows its workspace, unless one more was asked for", async () => {
+    const old = { label: "sam@acme.com", metadata: { email: "sam@acme.com" } };
+    const placed = { metadata: at("w2", "Lab") };
+    expect((await settle([old], placed)).duplicate).toBe(old);
+    expect(await settle([old], { ...placed, another: true })).toEqual({
+      duplicate: undefined,
+      label: "sam@acme.com (Lab)",
+    });
+    // The app did not answer, so the key names no account.
+    expect((await settle([main], { typed: "sam@acme.com" })).duplicate).toBe(
+      main,
+    );
+  });
+
+  it("never takes a numbered key for another when neither says its place", async () => {
+    const second = { label: "Clay 2", metadata: { name: "Clay" } };
+    expect(await settle([second], { metadata: { name: "Clay" } })).toEqual({
+      duplicate: undefined,
+      label: "Clay",
+    });
+  });
+
+  it("tells two AWS roles apart, whatever they are called", async () => {
+    const role = (accountId: string, name: string) => ({
+      username: name,
+      roleArn: `arn:aws:iam::${accountId}:role/${name}`,
+      accountId,
+      accountName: accountId,
+    });
+    const work = { label: "Work 2", metadata: role("111122223333", "Deploy") };
+    const fresh = async (typed: string, metadata: Record<string, unknown>) =>
+      settle([work], { typed, metadata });
+    // Another role of the account, under a free name and under a taken one.
+    const other = role("111122223333", "Audit");
+    expect(await fresh("Work", other)).toEqual({
+      duplicate: undefined,
+      label: "Work",
+    });
+    expect(await fresh("Work 2", other)).toEqual({
+      duplicate: undefined,
+      label: "Work 2 (111122223333)",
+    });
+    expect((await fresh("Work 2", work.metadata)).duplicate).toBe(work);
+    // Even the same role is a new connection under a free name.
+    expect((await fresh("Work", work.metadata)).duplicate).toBeUndefined();
+    // One role name in two accounts.
+    const agent = { label: "Agent", metadata: role("111122223333", "Agent") };
+    expect(
+      await settle([agent], { metadata: role("444455556666", "Agent") }),
+    ).toEqual({ duplicate: undefined, label: "Agent (444455556666)" });
+  });
+
+  it("tells two Stripe accounts of one person apart", async () => {
+    const stripe = (accountId: string, accountName: string) => ({
+      email: "sam@acme.com",
+      accountId,
+      accountName,
+    });
+    const shop = { label: "sam@acme.com", metadata: stripe("acct_1", "Shop") };
+    expect(
+      await settle([shop], { metadata: stripe("acct_2", "Studio") }),
+    ).toEqual({ duplicate: undefined, label: "sam@acme.com (Studio)" });
   });
 });

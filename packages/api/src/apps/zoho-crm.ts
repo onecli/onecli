@@ -1,4 +1,12 @@
+import { z } from "zod";
+import { idSchema, lookUpToken } from "./oauth/token-lookup";
 import type { AppDefinition } from "./types";
+
+const organizationSchema = z.object({
+  org: z.array(
+    z.object({ zgid: idSchema, company_name: z.string().nullish() }),
+  ),
+});
 
 const DEFAULT_SCOPES = [
   "ZohoCRM.modules.ALL",
@@ -212,6 +220,24 @@ export const zohoCrm: AppDefinition = {
         }
       } catch {
         // User info fetch failed — continue without metadata
+      }
+
+      // One address can be in several Zoho organizations, and a token is for
+      // one of them.
+      const answer = await lookUpToken(
+        "zoho-crm",
+        `${apiDomain}/crm/v8/org`,
+        organizationSchema,
+        {
+          headers: {
+            Authorization: `Zoho-oauthtoken ${tokenData.access_token}`,
+          },
+        },
+      );
+      const org = answer?.org[0];
+      if (org) {
+        metadata.workspaceId = org.zgid;
+        metadata.workspaceName = org.company_name;
       }
 
       return { credentials, scopes, metadata };

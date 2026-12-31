@@ -1,6 +1,7 @@
 import type { z } from "zod";
 import type { agentSessionSchema } from "@onecli/api/lib/openapi/agent-sessions";
 import { inOrganization } from "./in-organization";
+import { readInOrganization } from "./read-in-organization";
 import { v2Get } from "./v2-client";
 
 /**
@@ -17,24 +18,19 @@ export type ApproveSession = Pick<
   "id" | "vaultId" | "vault" | "name" | "kind" | "status" | "startedBy"
 >;
 
+const sessionUrl = (sessionId: string): string =>
+  `/agent-sessions/${encodeURIComponent(sessionId)}`;
+
 /** `GET /v2/agent-sessions/{id}` in one organization. */
 export const session = (
   sessionId: string,
   organizationId: string,
 ): Promise<ApproveSession> =>
-  v2Get<ApproveSession>(
-    `/agent-sessions/${encodeURIComponent(sessionId)}`,
-    inOrganization(organizationId),
-  );
+  v2Get<ApproveSession>(sessionUrl(sessionId), inOrganization(organizationId));
 
 /** The same read for the lookup: null when the API will not answer. */
-export const sessionOrNull = async (
+export const sessionOrNull = (
   sessionId: string,
   organizationId: string,
-): Promise<ApproveSession | null> => {
-  try {
-    return await session(sessionId, organizationId);
-  } catch {
-    return null;
-  }
-};
+): Promise<ApproveSession | null> =>
+  readInOrganization<ApproveSession>(sessionUrl(sessionId), organizationId);

@@ -63,7 +63,13 @@ describe("region dropdowns", () => {
 // ── PagerDuty ─────────────────────────────────────────────────────────
 
 describe("pagerduty", () => {
-  const resolve = resolverOf(pagerduty);
+  // Its one call answers the name and the permissions (`resolveConnect`).
+  const resolve = async (fields: Record<string, string>) => {
+    const method = pagerduty.connectionMethod;
+    if (method.type !== "api_key" || !method.resolveConnect)
+      throw new Error("pagerduty must expose resolveConnect");
+    return (await method.resolveConnect(fields)).metadata;
+  };
 
   it("normalizes the region", () => {
     expect(normalizePagerDutyRegion(" EU ")).toBe("eu");
@@ -83,6 +89,7 @@ describe("pagerduty", () => {
           Authorization: "Token token=k",
           Accept: "application/vnd.pagerduty+json;version=2",
         },
+        redirect: "error",
         signal: expect.any(AbortSignal),
       },
     );
@@ -234,6 +241,8 @@ describe("coralogix", () => {
     await expect(resolve({ apiKey: "k", region: "us2" })).resolves.toEqual({
       name: "acme",
       username: "acme",
+      organizationId: 1,
+      organizationName: "acme",
       url: "https://acme.app.cx498.coralogix.com",
       tags: ["US2"],
     });

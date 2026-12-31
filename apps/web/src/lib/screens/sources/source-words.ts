@@ -1,3 +1,4 @@
+import { isValidSourceRef } from "@onecli/api/validations/source-ref";
 import { V2ApiError } from "@/lib/api/v2-client";
 import type {
   ServiceSource,
@@ -6,7 +7,11 @@ import type {
   SourceProblem,
 } from "@/lib/api/v2-sources";
 import { dayOf } from "@/lib/screens/services/service-words";
-import { sourceName, type SourceProviderId } from "./source-providers";
+import {
+  isSourceProvider,
+  sourceName,
+  type SourceProviderId,
+} from "./source-providers";
 
 /** Every sentence about secret managers, in one place. */
 
@@ -16,25 +21,26 @@ export const SECRET_MANAGERS_TITLE = "Secret managers";
 export const SCOPE_WARNING =
   "Anyone who manages this vault can use what this account can read.";
 
-/** Help words: text, and a command shown as code. */
-export type HelpPart = string | { code: string };
-
 /** The field each secret manager is connected with. */
 export const CONNECT_FIELDS: Record<
   SourceProviderId,
-  { label: string; placeholder: string; help: readonly HelpPart[] }
+  { label: string; placeholder: string; help: string }
 > = {
   onepassword: {
     label: "Service account token",
     placeholder: "ops_…",
-    help: ["Give the service account only the vaults agents need."],
+    help: "Give the service account only the vaults agents need.",
   },
   bitwarden: {
-    label: "Pairing code",
-    placeholder: "a1b2c3d4…_e5f6a7b8…",
-    help: ["Run ", { code: "aac listen --psk" }, " and paste the code."],
+    label: "Access token",
+    placeholder: "0.…",
+    help: "A Secrets Manager machine account's token. Give the account only the projects agents need.",
   },
 };
+
+/** What Reconnect does to the keys that read from it. */
+export const RECONNECT_NOTE =
+  "Replaces the current connection. Keys stop working if the new token cannot read their values.";
 
 /** "Connected 4 Nov 2026". */
 export const connectedLine = (createdAt: string): string => {
@@ -68,15 +74,10 @@ export const STANDING_WORDS: Record<SourceStanding, string> = {
   unchecked: "Not checked",
   connected: "Connected",
   unavailable: "Not reachable",
-  listener_offline: "Listener offline",
   rejected: "Rejected",
 };
 
 const ASK_A_MANAGER = "Ask someone who manages this vault to reconnect.";
-
-/** The gateway never asks the listener just to check (a question can
- * prompt its person), so "Listener offline" clears only on a real answer. */
-const CLEARS_ON_ANSWER = "This clears once it answers a request.";
 
 /**
  * What to do about a problem the live answer names, or null. Only a
@@ -87,30 +88,14 @@ export const problemHint = (
   provider: SourceProviderId,
   standing: SourceStanding,
   canManage: boolean,
-): readonly HelpPart[] | null => {
+): string | null => {
   const reconnect = (how: string) => (canManage ? how : ASK_A_MANAGER);
-  switch (standing) {
-    case "listener_offline":
-      return canManage
-        ? [
-            "Check that ",
-            { code: "aac listen" },
-            ` is running and approve its requests, or reconnect with a new code. ${CLEARS_ON_ANSWER}`,
-          ]
-        : [
-            "Ask someone who manages this vault to check that ",
-            { code: "aac listen" },
-            ` is running. ${CLEARS_ON_ANSWER}`,
-          ];
-    case "rejected":
-      return provider === "bitwarden"
-        ? [`The pairing ended. ${reconnect("Reconnect with a new code.")}`]
-        : [
-            `The token no longer works. ${reconnect("Reconnect with a new one.")}`,
-          ];
-    default:
-      return null;
-  }
+  if (standing !== "rejected") return null;
+  // A Bitwarden connection from before access tokens reads as rejected
+  // too, so its hint names what to reconnect with.
+  return provider === "bitwarden"
+    ? `This connection no longer works. ${reconnect("Reconnect with an access token.")}`
+    : `The token no longer works. ${reconnect("Reconnect with a new one.")}`;
 };
 
 const issueOf = (error: unknown): string | undefined =>
@@ -132,9 +117,7 @@ export const connectProblem = (
 ): string => {
   const name = sourceName(provider);
   if (issueOf(error) === "connection_rejected") {
-    return provider === "bitwarden"
-      ? "Bitwarden did not accept this code."
-      : `${name} did not accept this token.`;
+    return `${name} did not accept this token.`;
   }
   switch (statusOf(error)) {
     case 403:
@@ -142,14 +125,12 @@ export const connectProblem = (
       return NOT_YOURS;
     case 422:
       return provider === "bitwarden"
-        ? "That is not a pairing code."
+        ? "That is not an access token."
         : "That is not a service account token.";
     case 429:
       return TOO_MANY;
     case 503:
-      return provider === "bitwarden"
-        ? "Bitwarden did not answer. Is the listener running?"
-        : `${name} did not answer. Try again.`;
+      return `${name} did not answer. Try again.`;
     default:
       return `Could not connect ${name}. Try again.`;
   }
@@ -208,6 +189,7 @@ export const CHECK_WORDS: Record<SourceCheckResult, string> = {
     "Found, but it has spaces or characters a request cannot send.",
   invalid_ref: "Not a valid reference.",
   not_connected: "Not connected anymore.",
+  rejected: "The secret manager no longer accepts the token. Reconnect it.",
   unavailable: "No answer. Try again.",
   rate_limited: TOO_MANY,
 };
@@ -215,6 +197,7 @@ export const CHECK_WORDS: Record<SourceCheckResult, string> = {
 /** A refused check as its result. Anything unknown reads as no answer. */
 export const checkResultOf = (error: unknown): SourceCheckResult => {
   const issue = issueOf(error);
+  if (issue === "connection_rejected") return "rejected";
   if (
     issue === "not_found" ||
     issue === "not_header_safe" ||
@@ -234,6 +217,9 @@ export const checkResultOf = (error: unknown): SourceCheckResult => {
 
 /** Why a picker could not list what a secret manager holds. */
 export const entriesProblem = (provider: string, error: unknown): string => {
+  if (issueOf(error) === "connection_rejected") {
+    return `${sourceName(provider)} no longer accepts this vault's token. Reconnect it in ${SECRET_MANAGERS_TITLE}.`;
+  }
   switch (statusOf(error)) {
     case 404:
       return "Not there anymore. Go back and pick again.";
@@ -255,3 +241,14 @@ export const sourceFact = (source: ServiceSource): string =>
       ? labelPath(source.label)
       : source.ref
   }`;
+
+/**
+ * What to do about a key whose reference its secret manager can no longer
+ * read, or null for one it can. Keys picked while Bitwarden was reached
+ * through a laptop name an item of the password manager.
+ */
+export const oldReferenceHint = (source: ServiceSource): string | null =>
+  isSourceProvider(source.provider) &&
+  !isValidSourceRef(source.provider, source.ref)
+    ? `This no longer works with ${sourceName(source.provider)}. Replace it and pick a secret again.`
+    : null;

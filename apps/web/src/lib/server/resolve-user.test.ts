@@ -65,6 +65,9 @@ vi.mock("@onecli/api/lib/identity-conflict", () => ({
 vi.mock("@private/server", () => ({
   apiHooks: {},
   joinSignInOrganization: async () => {},
+  recordSignup: () => {
+    throw new Error("an existing user is not a sign-up");
+  },
 }));
 
 vi.mock("@onecli/api/providers", async (importOriginal) => ({

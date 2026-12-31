@@ -331,6 +331,7 @@ impl World {
             body_transform: None,
             access_limit: None,
             winning_connection_id: Some(self.connection_id.clone()),
+            winning_account_version: 0,
             winning_provider: Some("salesforce".to_string()),
             github_org_access: None,
             host_mismatch: None,
@@ -680,6 +681,50 @@ async fn a_transformed_request_is_never_resent() {
         *h.seen.bearers.lock().expect("lock"),
         vec![DEAD.to_string()]
     );
+}
+
+/// A request refused while a person reconnected the service, perhaps to
+/// another account, is not sent again as that account: the 401 goes back,
+/// the new credential stays, and the next request resolves it.
+#[tokio::test]
+async fn a_refused_request_is_not_resent_as_the_account_connected_meanwhile() {
+    let Some(h) = harness().await else { return };
+    let new_account = json!({
+        "access_token": "new-account",
+        "refresh_token": "new-rt",
+        "expires_at": crate::refresh::now_secs() + 3600,
+        "instance_host": "acme.my.salesforce.com",
+    });
+    let sealed = h
+        .engine
+        .crypto
+        .encrypt(
+            &new_account.to_string(),
+            &crypto::owners::APP_CONNECTION_CREDENTIALS
+                .owner(&h.world.org_id, &h.world.connection_id),
+        )
+        .await
+        .expect("encrypt");
+    sqlx::query("UPDATE app_connections SET credentials = $1, account_version = 1 WHERE id = $2")
+        .bind(sealed)
+        .bind(&h.world.connection_id)
+        .execute(&h.world.pool)
+        .await
+        .expect("reconnect");
+    let gw = gateway(h.upstream, &h.world, h.world.rules(DEAD), &h).await;
+
+    let resp = reqwest::Client::new()
+        .get(format!("http://{gw}/services/data/v62.0/limits"))
+        .send()
+        .await
+        .expect("gateway answered");
+
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        *h.seen.bearers.lock().expect("lock"),
+        vec![DEAD.to_string()]
+    );
+    assert_eq!(h.world.stored(&h.engine).await, new_account);
 }
 
 /// Any other 401 (not one of the provider's dead-token codes) is forwarded

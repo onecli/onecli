@@ -187,6 +187,13 @@ export interface SessionStartedBy {
   mcpApp: McpAppLabel | null;
 }
 
+/** Who started a session, by name: the part of `SessionStartedBy` a row of
+ *  the request log shows. Never which key it was started with. */
+export type SessionStarterView = Pick<
+  SessionStartedBy,
+  "person" | "identity" | "mcpApp"
+>;
+
 export interface AgentSessionView {
   id: string;
   name: string;
@@ -304,6 +311,74 @@ const toStartingIdentity = (
   };
 };
 
+/** Who started this session. `identity` is the one its row names, read
+ *  inside the organization. */
+const toStarter = (
+  row: {
+    startedBy: { name: string | null; email: string } | null;
+    startedByMcpClient: string | null;
+  },
+  identity: StartingIdentityRow | undefined,
+): SessionStarterView => {
+  // A device's person is read from its row now, never copied.
+  const person = row.startedBy ?? identity?.user;
+  return {
+    person: person ? shownPerson(person) : null,
+    identity: toStartingIdentity(identity),
+    mcpApp: row.startedByMcpClient
+      ? mcpAppLabelOf(row.startedByMcpClient)
+      : null,
+  };
+};
+
+const readStartingIdentities = (
+  organizationId: string,
+  rows: readonly { startedByIdentityId: string | null }[],
+) =>
+  startingIdentitiesOf(organizationId, rows, (where) =>
+    db.identity.findMany({ where, select: startingIdentitySelect }),
+  );
+
+/**
+ * The names and starters of the sessions with these ids that are on these
+ * vaults: what a row of the request log shows of its session. One read of
+ * the sessions and one of the identities that started them, however many
+ * ids. A session deleted since, or one on another vault, is absent.
+ */
+export const sessionLabelsIn = async (
+  organizationId: string,
+  vaultIds: readonly string[],
+  sessionIds: readonly string[],
+): Promise<Map<string, { name: string; startedBy: SessionStarterView }>> => {
+  const ids = [...new Set(sessionIds)];
+  if (ids.length === 0) return new Map();
+  const rows = await db.agentSession.findMany({
+    where: { id: { in: ids }, organizationId, vaultId: { in: [...vaultIds] } },
+    select: {
+      id: true,
+      name: true,
+      startedByIdentityId: true,
+      startedByMcpClient: true,
+      startedBy: { select: { name: true, email: true } },
+    },
+  });
+  const identities = await readStartingIdentities(organizationId, rows);
+  return new Map(
+    rows.map((row) => [
+      row.id,
+      {
+        name: row.name,
+        startedBy: toStarter(
+          row,
+          row.startedByIdentityId
+            ? identities.get(row.startedByIdentityId)
+            : undefined,
+        ),
+      },
+    ]),
+  );
+};
+
 /** The keys that started these sessions, read inside the organization. */
 const keysOf = async (organizationId: string, rows: readonly SessionRow[]) => {
   const ids = [
@@ -388,11 +463,7 @@ const toSummaryViews = async (
 ): Promise<AgentSessionView[]> => {
   const { organizationId } = caller;
   // Read once: the answer names them, and the standing asks what they reach.
-  const startingIdentities = startingIdentitiesOf(
-    organizationId,
-    rows,
-    (where) => db.identity.findMany({ where, select: startingIdentitySelect }),
-  );
+  const startingIdentities = readStartingIdentities(organizationId, rows);
   const [services, requests, keys, identities, paused] = await Promise.all([
     sessionServicesOf(organizationId, rows),
     requestCountsOf(
@@ -412,8 +483,6 @@ const toSummaryViews = async (
     const identity = row.startedByIdentityId
       ? identities.get(row.startedByIdentityId)
       : undefined;
-    // A device's person is read from its row now, never copied.
-    const personOfRow = row.startedBy ?? identity?.user;
     return {
       id: row.id,
       name: row.name,
@@ -429,8 +498,8 @@ const toSummaryViews = async (
       runtime: row.runtime,
       status: paused.has(row.id) ? "paused" : sessionStatus(row, now),
       startedBy: {
+        ...toStarter(row, identity),
         via: isVia(row.startedVia) ? row.startedVia : "dashboard",
-        person: personOfRow ? shownPerson(personOfRow) : null,
         keyName: key?.name ?? null,
         // Another person's key id is never told, and an identity has none.
         yourKey:
@@ -443,10 +512,6 @@ const toSummaryViews = async (
                     key.expiresAt.getTime() > now.getTime()),
               }
             : null,
-        identity: toStartingIdentity(identity),
-        mcpApp: row.startedByMcpClient
-          ? mcpAppLabelOf(row.startedByMcpClient)
-          : null,
       },
       services: list,
       serviceCount: list.length,

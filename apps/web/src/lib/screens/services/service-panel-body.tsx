@@ -235,15 +235,19 @@ export const ServicePanelBody = ({
             app's tools in their groups, or a key's one level. Nothing is
             sent until Save, and a change not saved goes with the tab. */}
         <TabsContent value="permissions" className={cn(TAB, "flex flex-col")}>
-          <p className="text-muted-foreground px-4 pt-4 text-sm">
-            {permissionsNote(vaultName)}
-          </p>
           <ServicePermissions
             key={it.id}
             service={it}
+            appName={appName}
+            signsIn={signsIn}
             vaultName={vaultName}
             layout="sheet"
             onCancel={onClose}
+            lead={
+              <p className="text-muted-foreground px-4 pt-4 text-sm">
+                {permissionsNote(vaultName)}
+              </p>
+            }
           />
         </TabsContent>
       </Tabs>
@@ -256,7 +260,6 @@ export const ServicePanelBody = ({
           // Sent with the version the panel read.
           input={(value) => ({ id: it.id, value, version: it.version })}
           vaultId={it.vaultId}
-          host={it.hosts[0] ?? ""}
           open={replaceOpen}
           onOpenChange={setReplaceOpen}
           onCloseAutoFocus={(event) =>

@@ -2,12 +2,16 @@ import { describe, expect, it } from "vitest";
 import { V2ApiError } from "@/lib/api/v2-client";
 import { ruleWriteProblem } from "./rule-writes";
 
-const refusal = (status: number, message = "From the API.") =>
+const refusal = (
+  status: number,
+  message = "From the API.",
+  details: V2ApiError["details"] = [],
+) =>
   new V2ApiError({
     status,
     code: null,
     message,
-    details: [],
+    details,
     requestId: "req-1",
   });
 
@@ -19,6 +23,17 @@ describe("ruleWriteProblem", () => {
           "This rule is gone, or you can no longer change the organization's rules.",
         requestId: null,
       });
+  });
+
+  it("names the plan for a 403 that is the plan's", () => {
+    const byPlan = refusal(403, undefined, [
+      { field: "plan", issue: "plan_required", message: "a-plan" },
+    ]);
+    expect(ruleWriteProblem(byPlan, "create")).toEqual({
+      message:
+        "Not saved. This organization's plan does not include what this rule uses.",
+      requestId: null,
+    });
   });
 
   it("shows the API's reason on a stale write (409) and a refused rule (422)", () => {

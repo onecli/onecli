@@ -1,6 +1,11 @@
 import { Hono } from "hono";
 import type { ApiEnv } from "../types";
 import { auth } from "../middleware/auth";
+import {
+  keyConnecting,
+  SAVE_FAILED,
+  serviceConnectReport,
+} from "../services/service-connect-report";
 import { getResourceHooks } from "../providers";
 import {
   listSecrets,
@@ -52,11 +57,16 @@ export const orgSecretRoutes = () => {
 
     // An organization's key is in no vault, so a 1Password reference in it
     // is refused (`createSecret`): a source is connected to one vault.
+    const input = fromV1Secret(parsed.data);
+    const report = serviceConnectReport({
+      userId: authCtx.userId,
+      vaultId: null,
+      service: keyConnecting(input),
+    });
     const secret = await withAudit(
       () =>
-        createSecret(
-          { organizationId: authCtx.organizationId },
-          fromV1Secret(parsed.data),
+        report.during(SAVE_FAILED, () =>
+          createSecret({ organizationId: authCtx.organizationId }, input),
         ),
       (s) => ({
         organizationId: authCtx.organizationId,
@@ -72,6 +82,7 @@ export const orgSecretRoutes = () => {
         },
       }),
     );
+    report.connected();
     return c.json(secret, 201);
   });
 

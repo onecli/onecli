@@ -489,6 +489,38 @@ describe("postgres front door", () => {
     },
   );
 
+  scenario(
+    "a statement approved after its connection was reconnected does not run",
+    async (cx) => {
+      await cx.seed(writesAsk());
+      const gw = await cx.startGateway(GATEWAY);
+      const user = `${cx.ids.vault}-conn-0`;
+
+      const held = psql(gw.port, user, cx.ids.sessionToken, [
+        `INSERT INTO ${TARGET_TABLE} VALUES (7303)`,
+      ]);
+      const approval = await waitForApproval(gw, cx.ids.apiKey, 60_000);
+      // A person signs it in again, maybe as another database user. The
+      // open connection is still the one before.
+      await cx.db.prisma.appConnection.update({
+        where: { id: user },
+        data: { accountVersion: { increment: 1 } },
+      });
+      await decideApproval(gw, cx.ids.apiKey, approval.id, "approve");
+
+      const refused = await held;
+      expect(refused.stderr).toContain("a person reconnected that service");
+      expect(refused.stderr).toContain("Nothing was run.");
+
+      await flushVaultCache(gw.origin, cx.ids.apiKey);
+      const read = await psql(gw.port, user, cx.ids.sessionToken, [
+        `SELECT count(*) FROM ${TARGET_TABLE} WHERE id = 7303`,
+      ]);
+      expect(read.stderr).toBe("");
+      expect(read.stdout.trim()).toBe("0");
+    },
+  );
+
   /**
    * The planted negative controls. A connection is reached only by a session
    * of its vault that lists it: a session of another vault of the same

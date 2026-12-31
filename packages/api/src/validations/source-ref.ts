@@ -30,11 +30,9 @@ const OP_SEGMENT_MAX_CHARS = 256;
 // eslint-disable-next-line no-control-regex -- refusing them is the point
 const OP_FORBIDDEN = /[\u0000-\u001f\u007f?#]/u;
 
-/** An Agent Access item id. Bitwarden's are UUIDs, and the protocol keeps ids opaque. */
-const BW_ITEM_ID = /^[A-Za-z0-9._-]{1,128}$/;
-
-/** The fields of a Bitwarden item a key can read. */
-export const BITWARDEN_FIELDS = ["password", "username"] as const;
+/** A Bitwarden Secrets Manager secret id: a UUID, in lowercase. */
+const BW_SECRET_ID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 const isDotSegment = (segment: string): boolean =>
   segment === "." || segment === "..";
@@ -55,25 +53,16 @@ const isOnePasswordRef = (ref: string): boolean => {
   );
 };
 
-/** `bw://<item id>/<password | username>`. */
-const isBitwardenRef = (ref: string): boolean => {
-  if (!ref.startsWith("bw://")) return false;
-  const [item, field, ...rest] = ref.slice("bw://".length).split("/");
-  return (
-    rest.length === 0 &&
-    item !== undefined &&
-    BW_ITEM_ID.test(item) &&
-    !isDotSegment(item) &&
-    BITWARDEN_FIELDS.some((known) => known === field)
-  );
-};
+/** `bw://<secret id>`. */
+const isBitwardenRef = (ref: string): boolean =>
+  ref.startsWith("bw://") && BW_SECRET_ID.test(ref.slice("bw://".length));
 
 const REF_RULES: Record<
   SourceProvider,
   { valid: (ref: string) => boolean; example: string }
 > = {
   onepassword: { valid: isOnePasswordRef, example: "op://vault/item/field" },
-  bitwarden: { valid: isBitwardenRef, example: "bw://item-id/password" },
+  bitwarden: { valid: isBitwardenRef, example: "bw://secret-id" },
 };
 
 export const isSourceProvider = (value: string): value is SourceProvider =>

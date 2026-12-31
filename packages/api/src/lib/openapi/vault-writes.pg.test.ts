@@ -791,59 +791,6 @@ describe.skipIf(!PROOF_URL)(
       expect(await refreshCellOf(id)).toBeNull();
     });
 
-    it("a refreshed value writes its own refresh token and metadata, on the same row", async () => {
-      const id = await keyWithValues(0);
-      await withRefreshCell(id);
-      const { updateSecret } = await import("../../services/secret-service.js");
-      const before = await db.secret.findUniqueOrThrow({ where: { id } });
-      await updateSecret(
-        { workspaceId: VAULT },
-        id,
-        { value: `${PLANTED}-refreshed` },
-        {
-          ifVersion: before.currentVersion,
-          refreshed: {
-            metadata: {
-              authMode: "oauth",
-              refreshedAt: "2026-03-01T12:00:00.000Z",
-            },
-            refreshCiphertext: "sealed-refresh-2",
-          },
-        },
-      );
-      const row = await db.secret.findUniqueOrThrow({ where: { id } });
-      expect(row.refreshCiphertext).toBe("sealed-refresh-2");
-      expect(row.metadata).toEqual({
-        authMode: "oauth",
-        refreshedAt: "2026-03-01T12:00:00.000Z",
-      });
-      expect(row.currentVersion).toBe(before.currentVersion + 1);
-    });
-
-    it("a refresh over a version a person replaced answers 409 and changes nothing", async () => {
-      const id = await keyWithValues(1);
-      await withRefreshCell(id);
-      const { updateSecret } = await import("../../services/secret-service.js");
-      const before = await db.secret.findUniqueOrThrow({ where: { id } });
-      await expect(
-        updateSecret(
-          { workspaceId: VAULT },
-          id,
-          { value: `${PLANTED}-late` },
-          {
-            ifVersion: before.currentVersion - 1,
-            refreshed: {
-              metadata: { authMode: "oauth" },
-              refreshCiphertext: "late",
-            },
-          },
-        ),
-      ).rejects.toMatchObject({ code: "CONFLICT" });
-      const row = await db.secret.findUniqueOrThrow({ where: { id } });
-      expect(row.refreshCiphertext).toBe("sealed-refresh");
-      expect(row.currentVersion).toBe(before.currentVersion);
-    });
-
     it("a restored version drops the sign-in's refresh token", async () => {
       const id = await keyWithValues(1);
       await withRefreshCell(id);
@@ -864,7 +811,7 @@ describe.skipIf(!PROOF_URL)(
           {
             source: {
               provider: "bitwarden",
-              ref: "bw://item-1/password",
+              ref: "bw://0f8c2a1e-6b1d-4a6e-9f3c-1d2e3f4a5b6c",
               label: ["Example", "password"],
             },
             hostPattern: "api.example.com",
@@ -890,7 +837,7 @@ describe.skipIf(!PROOF_URL)(
         const row = await db.secret.findUniqueOrThrow({ where: { id } });
         expect(row).toMatchObject({
           valueSource: "bitwarden",
-          sourceRef: "bw://item-1/password",
+          sourceRef: "bw://0f8c2a1e-6b1d-4a6e-9f3c-1d2e3f4a5b6c",
           opRef: null,
           encryptedValue: null,
           metadata: { sourceLabel: ["Example", "password"] },

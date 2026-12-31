@@ -1,4 +1,5 @@
 import { V2ApiError } from "@/lib/api/v2-client";
+import { isPlanRefusal } from "@/lib/screens/refusals";
 
 export type RuleWrite = "create" | "save" | "switch" | "delete";
 
@@ -30,8 +31,9 @@ export const ruleWriteProblem = (
     case 403:
     case 404:
       return {
-        message:
-          "This rule is gone, or you can no longer change the organization's rules.",
+        message: isPlanRefusal(error)
+          ? "Not saved. This organization's plan does not include what this rule uses."
+          : "This rule is gone, or you can no longer change the organization's rules.",
         requestId: null,
       };
     case 409:

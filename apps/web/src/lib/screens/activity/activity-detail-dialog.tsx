@@ -19,6 +19,7 @@ import type { ActivityRow } from "@/lib/api/v2-activity";
 import { Fact } from "@/lib/components/fact";
 import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
 import { serviceLink, vaultPath } from "@/lib/navigation";
+import { StartedBy } from "@/lib/screens/sessions/started-by";
 import { nameOf } from "@/lib/screens/usage/count-list";
 import { ActivitySessionLink } from "./activity-session-link";
 import {
@@ -48,7 +49,8 @@ export interface ActivityDetailDialogProps {
    *  details name the request's vault, linked to it. Left out where the
    *  page is the vault's own. */
   showVault?: boolean;
-  /** False on a session's own page: no Session, as the table has none. */
+  /** False on a session's own page, which says both itself: no Session and
+   *  no Started by, as the table has none. */
   showSession: boolean;
   /** As the table's: the session's name opens its panel in place, and the
    *  details close first. */
@@ -58,10 +60,11 @@ export interface ActivityDetailDialogProps {
 /**
  * One request, opened from its row in the log: the request itself as the
  * title, then what the gateway did, who answered it when it was held for a
- * person, what the agent got back, the services it used, who sent it where,
- * and when to the second. Only what the activity route answers: never a
- * header value or a body. A fact the row does not have, or one the title
- * already says, is left out.
+ * person, what the agent got back, the services it used, the session that
+ * sent it with who started that (in words here: the log has only their
+ * picture, and a phone not even that), and when to the second. Only what
+ * the activity route answers: never a header value or a body. A fact the
+ * row does not have, or one the title already says, is left out.
  */
 export const ActivityDetailDialog = ({
   orgId,
@@ -199,6 +202,15 @@ export const ActivityDetailDialog = ({
                     row={row}
                     sessionHref={sessionHref}
                     onOpen={sessionHref ? () => onOpenChange(false) : undefined}
+                  />
+                </Fact>
+              ) : null}
+              {showSession && row.sessionStartedBy ? (
+                <Fact term="Started by" className="wrap-anywhere">
+                  <StartedBy
+                    orgId={orgId}
+                    vaultId={row.vaultId}
+                    startedBy={row.sessionStartedBy}
                   />
                 </Fact>
               ) : null}
