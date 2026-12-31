@@ -32,6 +32,15 @@ describe("openConnectPopup", () => {
     expect(opened().params.has("method")).toBe(false);
   });
 
+  it("says it is one more account only when told", () => {
+    vi.spyOn(window, "open").mockReturnValue(null);
+    openConnectPopup("resend", { vaultId: "v1", another: true });
+    expect(opened().params.get("another")).toBe("1");
+    vi.mocked(window.open).mockClear();
+    openConnectPopup("resend", { vaultId: "v1", connectionId: "c1" });
+    expect(opened().params.has("another")).toBe(false);
+  });
+
   it("gives only the GitHub App its desktop-sized window", () => {
     const open = vi.spyOn(window, "open").mockReturnValue(null);
     const features = () => String(open.mock.lastCall?.[2]);

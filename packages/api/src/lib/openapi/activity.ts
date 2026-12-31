@@ -9,6 +9,7 @@ import {
 } from "../../services/vault-activity-service";
 import type { ActivityView } from "../../services/vault-activity-service";
 import { pageArgs, pageQuerySchema, pageSchema, toPage } from "./cursor";
+import { sessionStartedBySchema } from "./agent-sessions";
 import { v2Route } from "./route";
 import { errorJson } from "./errors";
 import { VAULT_AUTH } from "./vaults";
@@ -19,6 +20,14 @@ import { VAULT_AUTH } from "./vaults";
  * it. Never a header value, a body or a credential.
  */
 
+/** Who started the session a request came from: the part of a session's own
+ *  `startedBy` that names them. Never which key it was started with. */
+const activityStartedBySchema = sessionStartedBySchema.pick({
+  person: true,
+  identity: true,
+  mcpApp: true,
+});
+
 export const activitySchema = z
   .object({
     id: z.string(),
@@ -27,6 +36,10 @@ export const activitySchema = z
     sessionId: z.string(),
     sessionName: z.string().nullable().openapi({
       description: "null: the session was deleted since.",
+    }),
+    sessionStartedBy: activityStartedBySchema.nullable().openapi({
+      description:
+        "Who started the session, as the session's own startedBy names them. null: the session was deleted since.",
     }),
     method: z.string(),
     host: z.string(),
@@ -102,6 +115,7 @@ const toWire = (row: ActivityView): z.infer<typeof activitySchema> => ({
   vaultId: row.vaultId,
   sessionId: row.sessionId,
   sessionName: row.sessionName,
+  sessionStartedBy: row.sessionStartedBy,
   method: row.method,
   host: row.host,
   path: row.path,

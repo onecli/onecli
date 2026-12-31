@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { App } from "@/lib/api/v2-apps";
 import type { Service } from "@/lib/api/v2-services";
 import { aService, aSummary } from "@/lib/screens/services/service-fixtures";
+import { SERVICE_NEVER_NOTE } from "@/lib/screens/services/service-words";
 import type { PickableService } from "@/lib/screens/sessions/session-service-words";
 import { aVault } from "@/lib/screens/vaults/vault-fixtures";
 import { linkConnectStep, type LinkConnectReads } from "./link-connect-step";
@@ -34,6 +35,7 @@ const sharedApp = (over: Partial<PickableService> = {}): PickableService => ({
 const reads = (over: Partial<LinkConnectReads> = {}): LinkConnectReads => ({
   vault,
   app: gmail,
+  another: false,
   services: [],
   shared: [],
   failed: false,
@@ -54,11 +56,88 @@ describe("a link's app connect", () => {
         reads({
           services: [
             svc({ id: "s0", app: "gmail", state: "reauth_required" }),
-            svc({ id: "s1", app: "gmail", state: "ready" }),
+            svc({
+              id: "s1",
+              app: "gmail",
+              state: "ready",
+              name: "ada@example.com",
+            }),
           ],
         }),
+      ),
+    ).toEqual({
+      kind: "already",
+      app: gmail,
+      vault,
+      services: [{ id: "s1", account: "ada@example.com", nothing: null }],
+    });
+  });
+
+  it("goes straight to the sign-in for one more account, whatever is there", () => {
+    for (const state of ["ready", "reauth_required"] as const)
+      expect(
+        linkConnectStep(
+          reads({ another: true, services: [svc({ app: "gmail", state })] }),
+        ),
+      ).toEqual({ kind: "connect", app: gmail, vault });
+    // Not past the organization's own limit.
+    expect(
+      linkConnectStep(
+        reads({ another: true, app: { ...gmail, available: false } }),
       ).kind,
-    ).toBe("already");
+    ).toBe("refused");
+  });
+
+  it("names every account that works, and none that does not", () => {
+    expect(
+      linkConnectStep(
+        reads({
+          services: [
+            svc({
+              id: "s1",
+              app: "gmail",
+              state: "ready",
+              name: "ada@example.com",
+            }),
+            svc({ id: "s2", app: "gmail", state: "ready", enabled: false }),
+            svc({ id: "s3", app: "slack", state: "ready" }),
+          ],
+          shared: [
+            sharedApp({ id: "sh1" }),
+            sharedApp({ id: "sh2", shared: { usable: false } }),
+          ],
+        }),
+      ),
+    ).toEqual({
+      kind: "already",
+      app: gmail,
+      vault,
+      // The shared one is named after its app, so it has no account to say.
+      services: [
+        { id: "s1", account: "ada@example.com", nothing: null },
+        { id: "sh1", account: null, nothing: null },
+      ],
+    });
+  });
+
+  it("says of an account at Never that a session gets nothing from it", () => {
+    expect(
+      linkConnectStep(
+        reads({
+          services: [
+            svc({
+              id: "s1",
+              app: "gmail",
+              state: "ready",
+              permissionSummary: aSummary({ service: "never" }),
+            }),
+          ],
+        }),
+      ),
+    ).toMatchObject({
+      kind: "already",
+      services: [{ id: "s1", nothing: SERVICE_NEVER_NOTE }],
+    });
   });
 
   it.each(["reauth_required", "disconnected"] as const)(

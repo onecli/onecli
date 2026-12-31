@@ -12,6 +12,8 @@ describe("mcpAppOf", () => {
     ["https://chatgpt.com/oauth/codex/PnCQK3aHbsO4/client.json", "codex"],
     [CLAUDE, "claude"],
     ["https://claude.ai/oauth/claude-code-client-metadata", "claude-code"],
+    ["https://cursor.com/oauth/mcp-client.json", "cursor"],
+    ["https://onecli.sh/oauth/muse-client.json", "muse"],
     ["https://vscode.dev/oauth/client-metadata.json", "vscode"],
   ])("%s is %s", (clientId, id) => {
     expect(mcpAppOf(clientId)).toBe(id);
@@ -50,6 +52,10 @@ describe("mcpAppOf", () => {
     ["ChatGPT's on another host", CHATGPT.replace(".com", ".com.example.com")],
     ["a query on ChatGPT's", `${CHATGPT}?x=1`],
     ["a line break after ChatGPT's", `${CHATGPT}\n`],
+    [
+      "Cursor's on its www host",
+      "https://www.cursor.com/oauth/mcp-client.json",
+    ],
     ["an id of ours", "claude"],
     ["nothing", ""],
   ])("a look-alike with %s is other", (_what, clientId) => {
@@ -64,6 +70,8 @@ describe("mcpAppName", () => {
       ["claude", "Claude"],
       ["claude-code", "Claude Code"],
       ["codex", "Codex"],
+      ["cursor", "Grok Bot and Cursor"],
+      ["muse", "Muse"],
       ["vscode", "VS Code"],
       ["other", "Other apps"],
     ]);

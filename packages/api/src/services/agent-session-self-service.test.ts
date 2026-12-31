@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { allowsOf } from "./agent-session-self-service";
+import { TOOL_CLASSES } from "./permission-service";
 import type { PermissionLevel, ServicePermissions } from "./permission-service";
 
 type Level = PermissionLevel | null;
@@ -20,7 +21,14 @@ const levels = (
     description: "",
     class: cls,
     level: tools?.[cls] ?? null,
+    granted: true,
+    usable: true,
+    meets: tools?.[cls] ?? null,
+    fallsTo: cls === "read" ? "otherReads" : "otherWrites",
   })),
+  notGranted: [],
+  ungranted: [],
+  grantSetAtApp: false,
 });
 
 describe("allowsOf", () => {
@@ -75,6 +83,77 @@ describe("allowsOf", () => {
     expect(
       allowsOf(levels(null, { reads: level, writes: level }), null),
     ).toEqual(expected);
+  });
+
+  // The connection holds no permission for the tool: the app refuses it
+  // whatever its level, so the agent is not told it works.
+  it("leaves out a tool the connection holds no permission for", () => {
+    const all = levels(
+      { read: "allow", write: "ask" },
+      { reads: "allow", writes: "never" },
+    );
+    const holding = (...held: string[]): ServicePermissions => ({
+      ...all,
+      tools: all.tools.map((tool) => ({
+        ...tool,
+        granted: held.includes(tool.class),
+        usable: held.includes(tool.class),
+      })),
+      ungranted: TOOL_CLASSES.filter((cls) => !held.includes(cls)),
+    });
+    expect(allowsOf(holding("read", "write"), "gmail")).toEqual({
+      allows: ["read", "write"],
+      needsApproval: true,
+    });
+    expect(allowsOf(holding("read"), "gmail")).toEqual({
+      allows: ["read"],
+      needsApproval: false,
+    });
+    // None of them: its other requests are not the agent's to make either.
+    expect(allowsOf(holding(), "gmail")).toEqual({
+      allows: [],
+      needsApproval: false,
+    });
+    // Nor are the other writes of one that was only given reads.
+    expect(
+      allowsOf({ ...holding("read"), otherWrites: "allow" }, "gmail"),
+    ).toEqual({ allows: ["read"], needsApproval: false });
+  });
+
+  // Calendar's free/busy lookup is a read sent as a POST, so a connection
+  // that only reads still waits where other writes ask.
+  it("says a call may wait when only the level of a side it was not given asks", () => {
+    const readOnly: ServicePermissions = {
+      ...levels(
+        { read: "allow", write: "allow" },
+        { reads: "allow", writes: "ask" },
+      ),
+      ungranted: ["write"],
+    };
+    readOnly.tools = readOnly.tools.map((tool) => ({
+      ...tool,
+      granted: tool.class === "read",
+      usable: tool.class === "read",
+    }));
+    expect(allowsOf(readOnly, "google-calendar")).toEqual({
+      allows: ["read"],
+      needsApproval: true,
+    });
+    // Given nothing at all, no call works, so none is worth a wait.
+    expect(
+      allowsOf(
+        {
+          ...readOnly,
+          tools: readOnly.tools.map((tool) => ({
+            ...tool,
+            granted: false,
+            usable: false,
+          })),
+          ungranted: ["read", "write"],
+        },
+        "google-calendar",
+      ),
+    ).toEqual({ allows: [], needsApproval: false });
   });
 
   // Every statement on a database is one of its tools, so the other levels

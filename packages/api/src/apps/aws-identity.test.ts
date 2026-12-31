@@ -168,6 +168,7 @@ describe("identifyAwsKey", () => {
       status: "known",
       accountId: "123456789012",
       userName: "dana",
+      userArn: "arn:aws:iam::123456789012:user/dana",
       description: "OneCLI production",
     });
     const [stsUrl, sts] = fetchMock.mock.calls[0] as [string, RequestInit];
@@ -207,6 +208,7 @@ describe("identifyAwsKey", () => {
       status: "known",
       accountId: "123456789012",
       userName: "dana",
+      userArn: "arn:aws:iam::123456789012:user/dana",
       description: null,
     });
   });
@@ -221,9 +223,35 @@ describe("identifyAwsKey", () => {
     expect(await identify()).toMatchObject({
       status: "known",
       userName: "root",
+      userArn: null,
       description: null,
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps an IAM user's ARN, path and partition included, and no other caller's", async () => {
+    const arnOf = async (arn: string) => {
+      vi.stubGlobal(
+        "fetch",
+        vi
+          .fn()
+          .mockResolvedValueOnce(xml(200, identityXml(arn)))
+          .mockResolvedValueOnce(xml(403, errorXml("AccessDenied"))),
+      );
+      return (await identify()) as { userArn?: string | null };
+    };
+    for (const arn of [
+      "arn:aws:iam::123456789012:user/ops/bots/dana",
+      "arn:aws-cn:iam::123456789012:user/dana",
+      "arn:aws-us-gov:iam::123456789012:user/dana",
+    ])
+      expect((await arnOf(arn)).userArn).toBe(arn);
+    for (const arn of [
+      "arn:aws:sts::123456789012:assumed-role/Admin/session",
+      "arn:aws:sts::123456789012:federated-user/dana",
+      "arn:aws:iam::123456789012:user/dana extra",
+    ])
+      expect((await arnOf(arn)).userArn).toBeNull();
   });
 
   it.each(["InvalidClientTokenId", "SignatureDoesNotMatch"])(

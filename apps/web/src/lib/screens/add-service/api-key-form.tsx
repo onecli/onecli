@@ -186,7 +186,6 @@ export const ApiKeyForm = ({
   const keyField = (
     <KeySourceField
       vaultId={vaultId}
-      host={fields.host.trim()}
       picked={source}
       onPickedChange={(next) => {
         setSource(next);

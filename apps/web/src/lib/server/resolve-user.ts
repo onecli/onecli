@@ -23,7 +23,7 @@ import {
   findWorkspaceInOrgs,
 } from "@onecli/api/services/web-session-user";
 import { syncSessionUserRow } from "@onecli/api/services/user-identity-service";
-import { joinSignInOrganization } from "@private/server";
+import { joinSignInOrganization, recordSignup } from "@private/server";
 
 export interface UserContext {
   userId: string;
@@ -47,6 +47,9 @@ const resolveAuthenticatedUser = async () => {
   if (!session) throw new Error("Not authenticated");
 
   let user = await findSessionUserByExternalId(session.id);
+  // Set when this request's write made the person's row: a sign-up, told
+  // below once the session passed the build's policy.
+  let signup: { at: Date; hasVault: boolean } | null = null;
 
   if (!user && session.email) {
     const synced = await syncSessionUserRow(
@@ -54,7 +57,7 @@ const resolveAuthenticatedUser = async () => {
       resolveIdentityConflict,
     );
     if (synced === "conflict") throw new Error(IDENTITY_CONFLICT_ERROR);
-    const { user: dbUser, firstSignIn } = synced;
+    const { user: dbUser, firstSignIn, madeRow } = synced;
 
     // Mirror the /v1/auth/session ordering: the sign-in organization's
     // membership is granted before the default-workspace check so a
@@ -62,12 +65,16 @@ const resolveAuthenticatedUser = async () => {
     // self-skips.
     await joinSignInOrganization(session, dbUser);
 
+    // A vault of their own: one they made, in another tab or just now.
+    // Someone who joined an organization has none.
+    let hasVault = false;
     if (firstSignIn) {
-      const defaultWorkspace = await findUserDefaultWorkspace(dbUser.id);
-      if (!defaultWorkspace) {
-        await ensureUserOrganization(dbUser.id, dbUser.email);
-      }
+      const defaultWorkspace =
+        (await findUserDefaultWorkspace(dbUser.id)) ??
+        (await ensureUserOrganization(dbUser.id, dbUser.email)).workspace;
+      hasVault = defaultWorkspace !== null;
     }
+    if (madeRow) signup = { at: dbUser.createdAt, hasVault };
 
     user = await findSessionUserById(dbUser.id);
   }
@@ -83,6 +90,17 @@ const resolveAuthenticatedUser = async () => {
     email: user.email,
   });
   if (denial) throw new Error(denial.error);
+
+  // What /v1/auth/session tells through `onUserCreated`: the request that
+  // made the row tells the sign-up, once, and only for a session the policy
+  // let in. That endpoint finds the row afterwards and tells nothing.
+  if (signup) {
+    recordSignup({
+      personId: session.id,
+      identityProviders: session.identityProviders ?? [],
+      ...signup,
+    });
+  }
 
   if (user.organizationMemberships.length === 0)
     throw new Error("No organization found");

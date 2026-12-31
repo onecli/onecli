@@ -37,11 +37,15 @@ vi.mock("@/app/(connect)/app-connect/_components/connect-flow", () => ({
     connectionId,
     vaultId,
     orgId,
+    sessionId,
+    another,
   }: {
     preContent?: ReactNode;
     connectionId?: string;
     vaultId?: string;
     orgId?: string;
+    sessionId?: string;
+    another?: boolean;
   }) => (
     <div>
       {/* The connect POST authenticates with these; without them the submit
@@ -51,6 +55,8 @@ vi.mock("@/app/(connect)/app-connect/_components/connect-flow", () => ({
       {/* Configure on a role already connected: without it the form starts
           from the default region and the save makes a second connection. */}
       <span data-testid="flow-connection">{connectionId ?? "-"}</span>
+      <span data-testid="flow-session">{sessionId ?? "-"}</span>
+      <span data-testid="flow-another">{another ? "yes" : "no"}</span>
       {preContent}
     </div>
   ),
@@ -125,6 +131,22 @@ describe("AwsRoleConnectPage", () => {
     expect(screen.getByTestId("flow-connection").textContent).toBe("c1");
   });
 
+  it.each([
+    ["1", "yes"],
+    [undefined, "no"],
+  ])("passes on that it is one more role (another=%s)", async (asked, told) => {
+    search.params = new URLSearchParams({
+      vaultId: "v1",
+      ...(asked ? { another: asked } : {}),
+    });
+    mocks.getExternalId.mockResolvedValue({ externalId: "onecli-abc-123" });
+
+    renderPage();
+
+    await screen.findByText("onecli-abc-123");
+    expect(screen.getByTestId("flow-another").textContent).toBe(told);
+  });
+
   it("names no connection for a new one", async () => {
     search.params = new URLSearchParams({ vaultId: "v1" });
     mocks.getExternalId.mockResolvedValue({ externalId: "onecli-abc-123" });
@@ -133,6 +155,17 @@ describe("AwsRoleConnectPage", () => {
 
     await screen.findByText("onecli-abc-123");
     expect(screen.getByTestId("flow-connection").textContent).toBe("-");
+    expect(screen.getByTestId("flow-session").textContent).toBe("-");
+  });
+
+  it("passes on the agent session whose link opened it", async () => {
+    search.params = new URLSearchParams({ vaultId: "v1", session: "s1" });
+    mocks.getExternalId.mockResolvedValue({ externalId: "onecli-abc-123" });
+
+    renderPage();
+
+    await screen.findByText("onecli-abc-123");
+    expect(screen.getByTestId("flow-session").textContent).toBe("s1");
   });
 
   it("says so when the external ID cannot be loaded", async () => {

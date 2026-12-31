@@ -24,14 +24,19 @@ fn query_value(value: &str) -> PercentEncode<'_> {
 
 /// Where a person adds what serves `hostname` + `path` to the vault: the
 /// connect flow of the app that owns it, else the new key form with the
-/// host filled in.
+/// host filled in. The agent session that asked rides along, so the page
+/// that ends the connect can offer to let it use what was added. The link
+/// itself gives the session nothing: a person does, on that page.
 #[must_use]
-pub fn add(hostname: &str, path: &str, vault_id: Option<&str>) -> String {
-    let query = match apps::guidance_provider_for(hostname, path) {
-        Some((provider, _)) => format!("?add={provider}"),
-        None => format!("?add={}", query_value(hostname)),
+pub fn add(hostname: &str, path: &str, vault_id: Option<&str>, session_id: Option<&str>) -> String {
+    let what = match apps::guidance_provider_for(hostname, path) {
+        Some((provider, _)) => provider.to_string(),
+        None => query_value(hostname).to_string(),
     };
-    vault_link(dashboard_url(), vault_id, &query)
+    let asked_by = session_id
+        .map(|id| format!("&session={}", query_value(id)))
+        .unwrap_or_default();
+    vault_link(dashboard_url(), vault_id, &format!("?add={what}{asked_by}"))
 }
 
 /// The session's page, where a person adds a service to it and reviews its
@@ -122,8 +127,12 @@ mod tests {
     fn links_encode_what_they_carry() {
         let base = dashboard_url();
         assert_eq!(
-            add("api.internal.example", "/", Some("v1")),
+            add("api.internal.example", "/", Some("v1"), None),
             format!("{base}/v/v1?add=api.internal.example")
+        );
+        assert_eq!(
+            add("api.internal.example", "/", Some("v1"), Some("s 1")),
+            format!("{base}/v/v1?add=api.internal.example&session=s%201")
         );
         assert_eq!(
             session(Some("s 1"), Some("v1")),
@@ -145,8 +154,13 @@ mod tests {
     #[test]
     fn add_opens_the_app_that_owns_the_host() {
         assert_eq!(
-            add("api.resend.com", "/emails", Some("v1")),
-            format!("{}/v/v1?add=resend", dashboard_url())
+            add("api.resend.com", "/emails", Some("v1"), Some("ses-1")),
+            format!("{}/v/v1?add=resend&session=ses-1", dashboard_url())
+        );
+        // Without a vault there is no page to name a session on.
+        assert_eq!(
+            add("api.resend.com", "/emails", None, Some("ses-1")),
+            dashboard_url()
         );
     }
 

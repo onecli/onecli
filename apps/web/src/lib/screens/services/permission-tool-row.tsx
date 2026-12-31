@@ -11,6 +11,8 @@ export interface PermissionToolRowProps {
   /** One line under the name: what the tool does. */
   description?: string;
   value: PermissionLevel | null;
+  /** The level in force, before any change not saved yet. */
+  saved: PermissionLevel | null;
   onValueChange: (value: PermissionLevel) => void;
   disabled?: boolean;
 }
@@ -21,6 +23,7 @@ export const PermissionToolRow = ({
   name,
   description,
   value,
+  saved,
   onValueChange,
   disabled = false,
 }: PermissionToolRowProps) => {
@@ -53,6 +56,7 @@ export const PermissionToolRow = ({
         <LevelControl
           label={name}
           value={value}
+          saved={saved}
           onValueChange={onValueChange}
           disabled={disabled}
         />

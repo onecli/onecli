@@ -8,6 +8,7 @@
 //! - It has no `Serialize`. A struct that holds one cannot be written to a
 //!   cache, a log or a response body by accident.
 //! - It wipes its heap buffer when dropped (`zeroize`).
+//! - `==` takes the same time wherever two values of one length differ.
 //!
 //! [`Secret::expose`] is the one way to read the value. Each call is a place
 //! where the value leaves the type, so the number of calls per crate is pinned
@@ -20,6 +21,7 @@
 
 use std::fmt;
 
+use aws_lc_rs::constant_time::verify_slices_are_equal;
 use serde::{Deserialize, Deserializer};
 use zeroize::Zeroizing;
 
@@ -27,7 +29,7 @@ use zeroize::Zeroizing;
 pub const REDACTED: &str = "Secret(***)";
 
 /// A plain credential value. See the crate docs.
-#[derive(Clone, PartialEq, Eq, Default)]
+#[derive(Clone, Eq, Default)]
 pub struct Secret(Zeroizing<String>);
 
 impl Secret {
@@ -62,16 +64,22 @@ impl From<&str> for Secret {
     }
 }
 
+impl PartialEq for Secret {
+    fn eq(&self, other: &Self) -> bool {
+        self == other.0.as_str()
+    }
+}
+
 /// Equality with a plain string, for checks and tests. It prints nothing.
 impl PartialEq<str> for Secret {
     fn eq(&self, other: &str) -> bool {
-        self.0.as_str() == other
+        verify_slices_are_equal(self.0.as_bytes(), other.as_bytes()).is_ok()
     }
 }
 
 impl PartialEq<&str> for Secret {
     fn eq(&self, other: &&str) -> bool {
-        self.0.as_str() == *other
+        self == *other
     }
 }
 
@@ -116,6 +124,22 @@ mod tests {
         assert!(secret == VALUE);
         assert!(!secret.is_empty());
         assert!(Secret::default().is_empty());
+    }
+
+    #[test]
+    fn equality_is_of_the_whole_value() {
+        let secret = Secret::new(VALUE);
+        assert!(secret == secret.clone());
+        for other in [
+            "",
+            "sk-live-do-not-prinT",
+            "sk-live",
+            "Sk-live-do-not-print",
+        ] {
+            assert!(secret != Secret::new(other));
+            assert!(secret != other);
+        }
+        assert!(Secret::default() == Secret::new(""));
     }
 
     #[test]

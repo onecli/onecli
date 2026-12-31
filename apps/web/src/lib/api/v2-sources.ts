@@ -81,7 +81,7 @@ export const disconnect = (id: string): Promise<void> =>
 export interface EntriesQuery {
   /** An entry id from a previous answer: list what is inside it. */
   parent?: string;
-  /** Names that contain it, or for a search provider, the website. */
+  /** Keep the names that contain it. */
   search?: string;
   cursor?: string;
 }

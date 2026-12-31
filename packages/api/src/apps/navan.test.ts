@@ -145,7 +145,9 @@ describe("navan exchangeCredentials", () => {
       token_url: US_TOKEN,
     });
     expect(result.credentials).not.toHaveProperty("ta_region");
+    // The checked mark first: Navan's token answer listed the scopes.
     expect(result.scopes).toEqual([
+      "navan:checked",
       "bookings:read",
       "liquid:read",
       "liquid:write",
@@ -231,6 +233,133 @@ describe("navan exchangeCredentials", () => {
       clientSecret: "s",
     });
     expect(result.metadata).toEqual({ name: "Navan (US)", tags: ["US"] });
+  });
+});
+
+describe("navan, asked what a credential may do", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const readGrant = (credentials: Record<string, unknown>) => {
+    if (!method.grant) throw new Error("navan must have a grant");
+    return method.grant.read(credentials);
+  };
+  // As `exchangeCredentials` stores them.
+  const STORED = {
+    type: "client_credentials",
+    access_token: "old-token",
+    expires_at: 1,
+    client_id: NAVAN_ID,
+    client_secret: NAVAN_KEY,
+    token_url: US_TOKEN,
+  };
+
+  it("is the app's checked mark", () => {
+    expect(method.grant?.checked).toBe("navan:checked");
+  });
+
+  it("asks the stored region's token host again and answers the scopes", async () => {
+    const fetchMock = stubFetch({
+      ...NAVAN_OK,
+      access_token: "fresh-token",
+      scope: "bookings:read liquid:read",
+    });
+    const grant = await readGrant(STORED);
+    expect(grant).toEqual(["navan:checked", "bookings:read", "liquid:read"]);
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe(US_TOKEN);
+    expect(init.method).toBe("POST");
+    expect(init.body).toBe("grant_type=client_credentials");
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    expect((init.headers as Record<string, string>).Authorization).toBe(
+      `Basic ${Buffer.from(`${NAVAN_ID}:${NAVAN_KEY}`).toString("base64")}`,
+    );
+    // Neither the secret nor either token is in what it answers.
+    const answered = JSON.stringify(grant);
+    for (const secret of [NAVAN_KEY, NAVAN_ID, "old-token", "fresh-token"])
+      expect(answered).not.toContain(secret);
+  });
+
+  it("answers Expense: Write when Navan lists it", async () => {
+    stubFetch();
+    expect(await readGrant({ ...STORED, token_url: EU_TOKEN })).toEqual([
+      "navan:checked",
+      "bookings:read",
+      "liquid:read",
+      "liquid:write",
+    ]);
+  });
+
+  it("asks the EU host for an EU credential", async () => {
+    const fetchMock = stubFetch();
+    await readGrant({ ...STORED, token_url: EU_TOKEN, ta_region: "EU" });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(EU_TOKEN);
+  });
+
+  // The stored address is compared with Navan's two, never called.
+  it.each([
+    "https://evil.example/ta-auth/oauth/token",
+    "https://app.navan.com.evil.example/ta-auth/oauth/token",
+    "https://cloud.mongodb.com/api/oauth/token",
+    undefined,
+    7,
+  ])("asks nothing of a token address that is not Navan's: %s", async (url) => {
+    const fetchMock = stubFetch();
+    expect(await readGrant({ ...STORED, token_url: url })).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("asks nothing without a client id and secret", async () => {
+    const fetchMock = stubFetch();
+    expect(await readGrant({ token_url: US_TOKEN })).toBeNull();
+    expect(await readGrant({ ...STORED, client_secret: 5 })).toBeNull();
+    expect(await readGrant({ ...STORED, client_id: undefined })).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([400, 401, 403, 429, 500, 503])(
+    "answers nothing on %s",
+    async (status) => {
+      stubFetch({ error: "invalid_client" }, status);
+      expect(await readGrant(STORED)).toBeNull();
+    },
+  );
+
+  it("answers nothing when Navan names no scope, or not as words", async () => {
+    for (const body of [
+      { ...NAVAN_OK, scope: "" },
+      { ...NAVAN_OK, scope: "   " },
+      { ...NAVAN_OK, scope: undefined },
+      { ...NAVAN_OK, scope: ["liquid:write"] },
+      { access_token: "tok" },
+      null,
+      "liquid:write",
+      [],
+    ]) {
+      stubFetch(body);
+      expect(await readGrant(STORED)).toBeNull();
+    }
+  });
+
+  it("answers nothing on a timeout, an unreachable Navan, or a body that is not JSON", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockRejectedValue(new DOMException("timed out", "TimeoutError")),
+    );
+    expect(await readGrant(STORED)).toBeNull();
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
+    expect(await readGrant(STORED)).toBeNull();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => {
+          throw new SyntaxError("Unexpected token <");
+        },
+      }),
+    );
+    expect(await readGrant(STORED)).toBeNull();
   });
 });
 

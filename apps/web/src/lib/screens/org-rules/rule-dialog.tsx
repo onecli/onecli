@@ -27,12 +27,14 @@ import {
 } from "@onecli/ui/components/toggle-group";
 import { useCreateOrgRule } from "@/hooks/use-v2-org-rules";
 import { useVaultNames } from "@/hooks/use-v2-activity";
-import { newIdempotencyKey } from "@/lib/api/idempotency-key";
 import type { OrgRule, OrgRuleUpdate } from "@/lib/api/v2-org-rules";
+import { FeatureLockNote } from "@/lib/components/feature-lock-note";
 import { RequestIdLine } from "@/lib/components/request-id-line";
 import { useFeatureGate } from "@/lib/feature-gate";
 import { AppSelect } from "@/lib/policy-editor/_components/app-select";
 import { AppToolsPicker } from "@/lib/policy-editor/_components/app-tools-picker";
+import { useAddAttempt } from "@/lib/screens/add-service/use-add-attempt";
+import { APPROVAL_FEATURE } from "@/lib/screens/approval-feature";
 import {
   DOES,
   DOES_LABEL,
@@ -44,6 +46,7 @@ import {
   appliesEditable,
   appliesTo,
   createBody,
+  doesOf,
   formOf,
   formProblems,
   targetEditable,
@@ -91,13 +94,15 @@ export const RuleDialog = ({
   // On a plan without limits a rule's limit can be kept or turned off, but
   // not set or changed: the server refuses any limit it is sent.
   const limitLocked = featureGate.isLocked(LIMIT_FEATURE);
+  // The same for an approval: a rule saved as Ask can stay one.
+  const approvalLocked = featureGate.isLocked(APPROVAL_FEATURE);
+  const savedAsks = rule !== null && doesOf(rule) === "ask";
+  const askLocked = approvalLocked && !savedAsks;
   const [form, setForm] = useState<RuleForm>(() =>
     rule ? formOf(rule) : EMPTY_FORM,
   );
   const [tried, setTried] = useState(false);
-  // One key per dialog: a second click or a retry makes one rule. A new
-  // key after a success, so the next rule is its own request.
-  const [idempotencyKey, setIdempotencyKey] = useState(newIdempotencyKey);
+  const send = useAddAttempt(() => undefined);
 
   const drawsTarget = rule === null || targetEditable(rule);
   const writesApplies = rule === null || appliesEditable(rule);
@@ -130,15 +135,15 @@ export const RuleDialog = ({
       onSave(rule, updateBody(form, checks, rule));
       return;
     }
-    createRule
-      .mutateAsync({ body: createBody(form), idempotencyKey })
-      .then(() => {
-        setIdempotencyKey(newIdempotencyKey());
-        createRule.reset();
-        onOpenChange(false);
-      })
+    const body = createBody(form);
+    void send(body, (idempotencyKey) =>
+      createRule.mutateAsync({ body, idempotencyKey }),
+    ).then((made) => {
       // The refusal is drawn from `createRule.error` below.
-      .catch(() => undefined);
+      if (!made) return;
+      createRule.reset();
+      onOpenChange(false);
+    });
   };
 
   return (
@@ -302,15 +307,26 @@ export const RuleDialog = ({
               aria-label="Does"
               onValueChange={(value: string) => {
                 const does = DOES.find((one) => one === value);
-                if (does) set({ does });
+                if (!does) return;
+                if (does === "ask" && askLocked)
+                  featureGate.guard(APPROVAL_FEATURE);
+                else set({ does });
               }}
             >
               {DOES.map((does) => {
                 const Icon = DOES_ICON[does];
+                const locked = does === "ask" && askLocked;
                 return (
-                  <ToggleGroupItem key={does} value={does}>
+                  <ToggleGroupItem
+                    key={does}
+                    value={does}
+                    aria-describedby={locked ? "rule-ask-lock" : undefined}
+                  >
                     <Icon aria-hidden="true" />
                     {DOES_LABEL[does]}
+                    {locked ? (
+                      <Lock className="size-3" aria-hidden="true" />
+                    ) : null}
                   </ToggleGroupItem>
                 );
               })}
@@ -318,6 +334,13 @@ export const RuleDialog = ({
             <p className="text-muted-foreground text-sm">
               {DOES_NOTE[form.does]}
             </p>
+            {approvalLocked ? (
+              <FeatureLockNote feature={APPROVAL_FEATURE} id="rule-ask-lock">
+                {savedAsks
+                  ? featureGate.words.approvalKept
+                  : featureGate.words.approvalLocked}
+              </FeatureLockNote>
+            ) : null}
           </fieldset>
 
           {limitShown(form.does) ? (
@@ -344,20 +367,11 @@ export const RuleDialog = ({
                 </Label>
               </div>
               {limitLocked ? (
-                <p className="text-muted-foreground text-sm">
-                  <span id="rule-limit-lock">
-                    {form.limitOn
-                      ? featureGate.words.limitKept
-                      : featureGate.words.limitLocked}
-                  </span>{" "}
-                  <button
-                    type="button"
-                    className="text-foreground focus-visible:ring-ring decoration-foreground/30 hover:decoration-foreground rounded-sm underline underline-offset-4 transition-colors outline-none focus-visible:ring-2"
-                    onClick={() => featureGate.guard(LIMIT_FEATURE)}
-                  >
-                    {featureGate.words.seeOptions}
-                  </button>
-                </p>
+                <FeatureLockNote feature={LIMIT_FEATURE} id="rule-limit-lock">
+                  {form.limitOn
+                    ? featureGate.words.limitKept
+                    : featureGate.words.limitLocked}
+                </FeatureLockNote>
               ) : null}
               {form.limitOn ? (
                 <>

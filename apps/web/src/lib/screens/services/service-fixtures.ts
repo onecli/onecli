@@ -22,6 +22,8 @@ export const aSummary = (
     ...noTools,
     read: noTools,
     write: noTools,
+    ungranted: [],
+    missingPermissions: false,
     ...over,
   };
 };
@@ -64,5 +66,6 @@ export const aService = (over: Partial<Service> = {}): Service => ({
   deletedAt: null,
   purgeAt: null,
   source: null,
+  keyPermissions: null,
   ...over,
 });

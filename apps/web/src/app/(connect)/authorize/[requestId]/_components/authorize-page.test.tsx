@@ -39,7 +39,7 @@ const leaveForApp = vi.hoisted(() => vi.fn<(address: string) => void>());
 vi.mock("@/lib/mcp/leave-for-app", () => ({ leaveForApp }));
 
 // The card's first second, with its buttons off, has its own test.
-vi.mock("@/app/(connect)/_components/use-read-first", () => ({
+vi.mock("@/hooks/use-read-first", () => ({
   useReadFirst: () => true,
 }));
 
@@ -202,6 +202,38 @@ describe("the page that answers a chat app's request", () => {
     expect(screen.queryByText(UNKNOWN_APP_CAUTION)).toBeNull();
     // Nothing is decided by opening the page.
     expect(decisions()).toEqual([]);
+  });
+
+  it("draws Cursor's own mark for Grok Bot and Cursor, and the plain mark for an app with none", async () => {
+    const marks = (card: HTMLElement) =>
+      [...card.querySelectorAll("img")].map((img) =>
+        decodeURIComponent(img.getAttribute("src") ?? ""),
+      );
+    world.request = () =>
+      json({
+        ...REQUEST,
+        app: { id: "cursor", name: "Grok Bot and Cursor" },
+        returnHost: "www.cursor.com",
+      });
+    world.mcpApps = [allowed("cursor", true), allowed("other", false)];
+    show();
+    await screen.findByRole("heading", {
+      name: "Connect Grok Bot and Cursor to OneCLI",
+    });
+    const card = screen.getByRole("region", { name: "The request" });
+    expect(marks(card).some((src) => src.includes("/icons/cursor.svg"))).toBe(
+      true,
+    );
+    cleanup();
+    world.request = () => json(REQUEST);
+    world.mcpApps = [allowed("chatgpt", true), allowed("other", false)];
+    show();
+    await screen.findByRole("heading", { name: "Connect ChatGPT to OneCLI" });
+    expect(
+      marks(screen.getByRole("region", { name: "The request" })).some((src) =>
+        src.includes("/icons/cursor.svg"),
+      ),
+    ).toBe(false);
   });
 
   it("shows an app OneCLI does not know by the address it proved, its name as its own claim", async () => {

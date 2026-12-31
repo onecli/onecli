@@ -75,8 +75,8 @@ pub enum Pass {
 /// `body` is the request's whole body, when the gateway read it whole.
 /// `origin` is the server the request goes to, as
 /// `crate::git_answer::remote_url` gives it (`https://github.com/`).
-/// `service` is the credential it goes out with, as [`crate::kept::service_of`]
-/// names it.
+/// `service` is the credential it goes out with, as
+/// [`crate::kept::Decided::credential`] names it.
 #[allow(clippy::too_many_arguments)]
 pub async fn pass(
     cache: &dyn CacheStore,
@@ -172,13 +172,13 @@ fn read_repo<'a>(method: &str, path: &'a str, body: Option<&[u8]>) -> Option<&'a
 }
 
 /// The grant's key: one session's reads of one repository on one server,
-/// with one service ([`crate::kept::service_of`]). The server is its scheme, host and
-/// port, so two servers on one host never share a grant, and it compares
-/// without case. The repository keeps its case: a server may hold `App`
-/// and `app` as two repositories, so one spelling's approval never reads
-/// the other. It has no `.git` (`common::git`): hosts serve `app` and
-/// `app.git` as one repository, and git-lfs adds `.git` to a remote that
-/// has none.
+/// with one credential ([`crate::kept::Decided::credential`]). The server is
+/// its scheme, host and port, so two servers on one host never share a
+/// grant, and it compares without case. The repository keeps its case: a
+/// server may hold `App` and `app` as two repositories, so one spelling's
+/// approval never reads the other. It has no `.git` (`common::git`): hosts
+/// serve `app` and `app.git` as one repository, and git-lfs adds `.git` to a
+/// remote that has none.
 fn grant_key(ctx: &ProxyContext, origin: &str, service: &str, repo: &str) -> Option<String> {
     let (Some(org), Some(vault), Some(session)) = (
         ctx.organization_id.as_deref(),
@@ -199,11 +199,12 @@ fn grant_key(ctx: &ProxyContext, origin: &str, service: &str, repo: &str) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kept::service_of;
+    use crate::kept::Decided;
+    use common::service_ref::ServiceRef;
 
     const HOST: &str = "https://github.com/";
     /// The service a test's requests go out with.
-    const SVC: &str = "connection=gh-personal/keys=";
+    const SVC: &str = "connection=gh-personal@0/keys=";
     const CLONE_REFS: &str = "/acme/app.git/info/refs?service=git-upload-pack";
     const CLONE_PACK: &str = "/acme/app.git/git-upload-pack";
     const PUSH_REFS: &str = "/acme/app.git/info/refs?service=git-receive-pack";
@@ -377,12 +378,17 @@ mod tests {
 
     /// A session that holds two GitHub services: approving a clone with one
     /// never lets the same repository be read with the other. Each asks
-    /// for its own approval, and the first one's grant still covers it.
+    /// for its own approval, and the first one's grant still covers it. The
+    /// same service reconnected, perhaps to another account, asks too.
     #[tokio::test]
     async fn a_grant_is_for_the_service_it_was_approved_with() {
         let cache = cache::in_memory();
         let me = ctx("s1");
-        let app = service_of(Some("gh-app"), &[]);
+        let with = |connection: Option<ServiceRef>, keys: &[&ServiceRef]| {
+            Decided::with(true, connection.as_ref(), keys).credential()
+        };
+        let gh_app = ServiceRef::app_connection("gh-app");
+        let app = with(Some(gh_app.clone()), &[]);
         grant_read(&*cache, &me, HOST, SVC, "GET", CLONE_REFS, None, &grant()).await;
         let read_with = |service: String| {
             let cache = &*cache;
@@ -390,11 +396,9 @@ mod tests {
             async move { said(pass(cache, me, HOST, &service, "POST", CLONE_PACK, None, held).await) }
         };
         assert_eq!(read_with(app.clone()).await, None);
-        assert_eq!(
-            read_with(service_of(None, &["key-1".to_string()])).await,
-            None
-        );
-        assert_eq!(read_with(service_of(None, &[])).await, None);
+        let a_key = with(None, &[&ServiceRef::secret("key-1")]);
+        assert_eq!(read_with(a_key).await, None);
+        assert_eq!(read_with(with(None, &[])).await, None);
         assert_eq!(
             read_with(SVC.to_string()).await.as_deref(),
             Some("granted ap-1")
@@ -404,6 +408,7 @@ mod tests {
         second.approval_id = "ap-2".into();
         grant_read(&*cache, &me, HOST, &app, "GET", CLONE_REFS, None, &second).await;
         assert_eq!(read_with(app).await.as_deref(), Some("granted ap-2"));
+        assert_eq!(read_with(with(Some(gh_app.at(1)), &[])).await, None);
         assert_eq!(
             read_with(SVC.to_string()).await.as_deref(),
             Some("granted ap-1")

@@ -12,3 +12,13 @@ export const joinSignInOrganization = async (
   void session;
   void user;
 };
+
+/** No product events in this build: a new account is told to nobody. */
+export const recordSignup = (signup: {
+  personId: string;
+  at: Date;
+  identityProviders: readonly string[];
+  hasVault: boolean;
+}): void => {
+  void signup;
+};

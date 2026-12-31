@@ -241,12 +241,15 @@ describe("an LLM key's body", () => {
       provider: "openai",
       value: keyValueOf("", {
         provider: "bitwarden",
-        ref: "bw://abc/password",
+        ref: "bw://0f8c2a1e-6b1d-4a6e-9f3c-1d2e3f4a5b6c",
       }),
     });
     expect(sourced).toEqual({
       kind: "llm_key",
-      source: { provider: "bitwarden", ref: "bw://abc/password" },
+      source: {
+        provider: "bitwarden",
+        ref: "bw://0f8c2a1e-6b1d-4a6e-9f3c-1d2e3f4a5b6c",
+      },
       provider: "openai",
     });
     expect(createServiceBodySchema.safeParse(sourced).success).toBe(true);
@@ -478,14 +481,20 @@ describe("connectProblem", () => {
     "elsewhere",
   ];
 
-  it("has its own sentence for each way a connect stops", () => {
+  it("has its own sentence for each way a connect stops, but a window the person closed", () => {
     const said = STOPS.map((stop) => connectProblem(stop, "Slack", "Ops"));
     expect(new Set(said).size).toBe(STOPS.length);
-    for (const sentence of said) expect(sentence).toMatch(/\.$/);
+    for (const [i, sentence] of said.entries()) {
+      if (STOPS[i] === "closed") expect(sentence).toBeNull();
+      else expect(sentence).toMatch(/\.$/);
+    }
+    // No button comes with the words any more, so none of them points at one.
+    for (const sentence of said)
+      expect(sentence ?? "").not.toMatch(/Try again/);
   });
 
   it("names the app, and the vault when nothing reached it", () => {
-    expect(connectProblem("closed", "Slack", "Ops")).toContain("Slack");
+    expect(connectProblem("needs_setup", "Slack", "Ops")).toContain("Slack");
     expect(connectProblem("failed", "Slack", "Ops")).toContain("Ops");
     expect(connectProblem("existing", "Slack", "Ops")).toContain("Ops");
     expect(connectProblem("elsewhere", "Slack", "Ops")).toContain("Ops");

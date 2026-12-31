@@ -1,6 +1,7 @@
 import { db, Prisma } from "@onecli/db";
 import { generateWorkspaceId, generateOrganizationId } from "../lib/ids";
 import { getNewOrgPolicySeeder } from "../providers";
+import { getProductEvents } from "../providers/hooks/product-events";
 import { createVaultInTx } from "./access-profile-service";
 import { logger } from "../lib/logger";
 import { ServiceError } from "./errors";
@@ -454,7 +455,14 @@ export const ensureUserOrganization = async (
     throw err;
   }
 
+  // `seed` marks the two arms that made a vault here. A sync that found one
+  // made by another says nothing.
   if (outcome.seed && outcome.workspace) {
+    getProductEvents().vaultCreated({
+      userId,
+      vaultId: outcome.workspace.id,
+      origin: "signup",
+    });
     await seedNewOrgPolicy(
       outcome.workspace.organizationId,
       outcome.workspace.id,

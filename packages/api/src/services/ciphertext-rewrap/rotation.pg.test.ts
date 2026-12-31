@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { z } from "zod";
 
 import { proofDatabaseUrl } from "../../testing/pg-proof.js";
 
@@ -82,7 +83,10 @@ describe.skipIf(!PROOF_URL)(
         where: { organizationId: ORG },
       });
       await db.secret.deleteMany({ where: { workspaceId: WS } });
-      await db.workspace.deleteMany({ where: { id: WS } });
+      await db.vaultConnection.deleteMany({
+        where: { workspace: { organizationId: ORG } },
+      });
+      await db.workspace.deleteMany({ where: { organizationId: ORG } });
       await db.organization.deleteMany({ where: { id: ORG } });
     };
 
@@ -227,6 +231,62 @@ describe.skipIf(!PROOF_URL)(
       expect(dry).toContain("old 3-part format left, over every table: 1");
       const real = run.summaryLines(await run.runRewrap(options()));
       expect(real).toContain("old 3-part format left, over every table: 0");
+    });
+
+    it("a secret manager's token opens under the new key alone, and the run exits 0", async () => {
+      const { SHARED_CELLS } = await import("./rows");
+      const newId = v2.localKeyId(newKey);
+      const tokens = [
+        { provider: "onepassword", cell: SHARED_CELLS.onepasswordToken },
+        { provider: "bitwarden", cell: SHARED_CELLS.bitwardenToken },
+        // What a vault paired before access tokens still holds.
+        { provider: "bitwarden", cell: SHARED_CELLS.bitwardenPairing },
+      ].map((token, n) => ({
+        ...token,
+        id: `krot-source-${n}`,
+        ws: `${WS}-${n}`,
+      }));
+      const ownerOf = ({ cell, id }: (typeof tokens)[number]) =>
+        owners.ciphertextOwner(cell.owner, ORG, id);
+      for (const token of tokens) {
+        await db.workspace.create({
+          data: { id: token.ws, name: token.ws, organizationId: ORG },
+        });
+        await db.vaultConnection.create({
+          data: {
+            id: token.id,
+            workspaceId: token.ws,
+            provider: token.provider,
+            status: "paired",
+            connectionData: {
+              [token.cell.jsonField]: v2.sealLocal(
+                oldKey,
+                v2.localKeyId(oldKey),
+                plain(token.id),
+                ownerOf(token),
+              ),
+            },
+          },
+        });
+      }
+
+      const summary = await run.runRewrap(
+        options({ cells: tokens.map(({ cell }) => cell) }),
+      );
+      expect(run.exitCodeOf(summary)).toBe(0);
+      for (const token of tokens) {
+        const row = await db.vaultConnection.findUniqueOrThrow({
+          where: { id: token.id },
+          select: { connectionData: true },
+        });
+        const data = z.record(z.string(), z.string()).parse(row.connectionData);
+        const value = v2.parseV2(data[token.cell.jsonField] ?? "");
+        expect(value.keyId).toBe(newId);
+        // The new key is all it is opened with.
+        expect(
+          v2.openSealed(newKey, value.keyId, value.body, ownerOf(token)),
+        ).toBe(plain(token.id));
+      }
     });
 
     it("the report holds no key, in base64 or hex, and no value", async () => {

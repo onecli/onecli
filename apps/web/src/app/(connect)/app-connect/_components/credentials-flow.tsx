@@ -69,6 +69,10 @@ const labelPlaceholder = (hint: string | undefined): string => {
   return /^"[^"]*"$/.test(example) ? example.slice(1, -1) : example;
 };
 
+/** The account the form saved: its id, and `connection` only when the save
+ *  made it (not a reconnect, nor a key the vault had already). */
+export type SavedAccount = Pick<ConnectResponse, "connectionId" | "connection">;
+
 export interface CredentialsFlowProps {
   app: {
     id: string;
@@ -84,8 +88,10 @@ export interface CredentialsFlowProps {
   fields: ConnectFormField[];
   fileImport?: ConnectFileImport;
   connectionId?: string;
+  /** One more account of an app the vault has: kept beside the first. */
+  another?: boolean;
   preContent?: ReactNode;
-  onSuccess: (connection?: { id: string; label: string | null }) => void;
+  onSuccess: (saved: SavedAccount) => void;
   vaultId?: string;
   orgId?: string;
   method?: string;
@@ -102,6 +108,7 @@ export const CredentialsFlow = ({
   fields,
   fileImport,
   connectionId,
+  another = false,
   preContent,
   onSuccess,
   vaultId,
@@ -295,6 +302,7 @@ export const CredentialsFlow = ({
               }),
             ),
             connectionId,
+            ...(another && !connectionId ? { another: true } : {}),
             ...(connectionLabel.trim()
               ? { label: connectionLabel.trim() }
               : {}),
@@ -306,7 +314,7 @@ export const CredentialsFlow = ({
         save.reset();
       }
       if (onSaved) await onSaved(response);
-      else onSuccess(response.connection);
+      else onSuccess(response);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to connect";
       setTestError(err instanceof ConnectionTestError ? err : null);

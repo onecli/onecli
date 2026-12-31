@@ -272,6 +272,66 @@ describe.skipIf(!PROOF_URL)(
       });
     });
 
+    describe("the accounts of one app", () => {
+      const account = (
+        id: string,
+        provider: string,
+        workspaceId: string,
+        minutesAgo: number,
+        over: { status?: string; deletedAt?: Date } = {},
+      ) =>
+        db.appConnection.create({
+          data: {
+            id: `${P}${id}`,
+            provider,
+            label: id,
+            credentials: STORED_VALUE,
+            status: "connected",
+            scope: "workspace",
+            workspaceId,
+            connectedAt: new Date(NOW.getTime() - minutesAgo * 60_000),
+            ...over,
+          },
+        });
+
+      it("are the session's own, newest first, and nothing else", async () => {
+        await account("work", "gmail", VAULT, 9);
+        await account("home", "gmail", VAULT, 8, { status: "expired" });
+        await account("drive", "google-drive", VAULT, 7);
+        // Gmail that is not this session's: a sibling vault's, another
+        // organization's, a removed one, and one it was not given.
+        await account("sibling", "gmail", VAULT_2, 6);
+        await account("foreign", "gmail", OTHER_VAULT, 5);
+        const principal = await sessionWith("all");
+        await account("late", "gmail", VAULT, 4);
+        expect(await self.listAgentSessionAccounts(principal, "gmail")).toEqual(
+          [
+            { id: `${P}home`, name: "home", state: "needs_reconnecting" },
+            { id: `${P}work`, name: "work", state: "working" },
+          ],
+        );
+        await db.appConnection.update({
+          where: { id: `${P}home` },
+          data: { deletedAt: NOW },
+        });
+        expect(
+          (await self.listAgentSessionAccounts(principal, "gmail")).map(
+            ({ id }) => id,
+          ),
+        ).toEqual([`${P}work`]);
+      });
+
+      it("are none for an app the session has no account of", async () => {
+        const principal = await sessionWith("all");
+        expect(await self.listAgentSessionAccounts(principal, "gmail")).toEqual(
+          [],
+        );
+        expect(
+          await self.listAgentSessionAccounts(await sessionWith([]), "attio"),
+        ).toEqual([]);
+      });
+    });
+
     describe("a page of the list", () => {
       it("pages to the end, newest first, each service once", async () => {
         const principal = await sessionWith("all");
@@ -478,6 +538,58 @@ describe.skipIf(!PROOF_URL)(
           needsApproval: true,
           otherWrites: "ask",
         });
+      });
+
+      // Every query is the same request to the gateway, so the vault's own
+      // page lists them all while one can be used. The agent is told only
+      // the one monday would answer.
+      it("tells an agent only the actions its connection can use, not the ones that share a request with them", async () => {
+        const id = `${P}monday`;
+        await db.appConnection.create({
+          data: {
+            id,
+            provider: "monday",
+            label: "monday.com",
+            credentials: STORED_VALUE,
+            status: "connected",
+            scope: "workspace",
+            workspaceId: VAULT,
+            scopes: ["boards:read"],
+          },
+        });
+        await allow(
+          { table: "connection", id, provider: "monday" },
+          { service: "allow", tools: [] },
+        );
+        const detail = await self.getAgentSessionService(
+          await sessionWith([id]),
+          id,
+        );
+        expect(detail.actions).toEqual([
+          {
+            tool: "query_boards",
+            name: expect.any(String),
+            description: expect.any(String),
+            class: "read",
+            level: "allow",
+          },
+        ]);
+
+        // A level set on a query it is not told of decides this one too.
+        await allow(
+          { table: "connection", id, provider: "monday" },
+          {
+            service: "allow",
+            tools: [{ tool: "query_users", level: "never" }],
+          },
+        );
+        const blocked = await self.getAgentSessionService(
+          await sessionWith([id]),
+          id,
+        );
+        expect(blocked.actions.map(({ tool, level }) => [tool, level])).toEqual(
+          [["query_boards", "never"]],
+        );
       });
 
       it("answers a key one level for everything, and no actions", async () => {

@@ -14,10 +14,10 @@ import { useAddSessionServices } from "@/hooks/use-agent-sessions";
 import { useApps } from "@/hooks/use-apps";
 import { useEveryVaultService } from "@/hooks/use-services";
 import type { AgentSession } from "@/lib/api/v2-agent-sessions";
-import { V2ApiError } from "@/lib/api/v2-client";
 import { RequestIdLine } from "@/lib/components/request-id-line";
 import { servicePermissionPath } from "@/lib/navigation";
 import { requestIdOf } from "@/lib/screens/refusals";
+import { addToSessionProblem } from "./session-service-words";
 import { SessionServicesField } from "./session-services-field";
 import { usePickableServices } from "./use-pickable-services";
 
@@ -29,14 +29,6 @@ export interface AddSessionServiceDialogProps {
 }
 
 const NONE: ReadonlySet<string> = new Set();
-
-const addProblem = (error: unknown): string => {
-  if (error instanceof V2ApiError && error.status === 409)
-    return "This session is over, so nothing can be added to it.";
-  if (error instanceof V2ApiError && error.status === 404)
-    return "That service is no longer in this vault, or the session is gone.";
-  return "Could not add the service. Try again.";
-};
 
 /**
  * "Add service" on a session's page: the vault's services that the
@@ -139,7 +131,7 @@ export const AddSessionServiceDialog = ({
           ) : null}
           {add.isError ? (
             <p role="alert" className="text-destructive text-sm">
-              {addProblem(add.error)}
+              {addToSessionProblem(add.error)}
               <RequestIdLine requestId={requestIdOf(add.error)} />
             </p>
           ) : null}

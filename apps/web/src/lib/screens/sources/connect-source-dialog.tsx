@@ -11,6 +11,7 @@ import {
 } from "@onecli/ui/components/dialog";
 import { SOURCE_PROVIDER_UI } from "./source-provider-ui";
 import { sourceName, type SourceProviderId } from "./source-providers";
+import { RECONNECT_NOTE } from "./source-words";
 
 export interface ConnectSourceDialogProps {
   vaultId: string;
@@ -56,9 +57,7 @@ export const ConnectSourceDialog = ({
             {reconnect ? `Reconnect ${name}` : `Connect ${name}`}
           </DialogTitle>
           {reconnect ? (
-            <DialogDescription>
-              Replaces the current connection. Keys keep their items.
-            </DialogDescription>
+            <DialogDescription>{RECONNECT_NOTE}</DialogDescription>
           ) : (
             <DialogDescription className="sr-only">
               Connect {name} to this vault.

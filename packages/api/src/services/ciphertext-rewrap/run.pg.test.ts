@@ -450,30 +450,36 @@ describe.skipIf(!PROOF_URL)("the re-encrypt pass, whole runs", () => {
     expect(run.exitCodeOf(summary)).toBe(1);
   });
 
-  it("counts the sealed JSON fields on their own line, and they hold the exit code", async () => {
-    const old = sealOld(key, "pairing data");
-    await db.vaultConnection.create({
-      data: {
-        id: "crn-source-a",
+  it("rewrites the sealed JSON fields, each on its own line", async () => {
+    await db.vaultConnection.createMany({
+      data: [
+        ["onepassword", { encrypted_service_account_token: "op token" }],
+        ["bitwarden", { encrypted_access_token: "bw token" }],
+      ].map(([provider, fields]) => ({
+        id: `crn-source-${String(provider)}`,
         workspaceId: WS_A,
-        provider: "bitwarden",
+        provider: String(provider),
         status: "paired",
-        connectionData: { encrypted: old },
-      },
+        connectionData: Object.fromEntries(
+          Object.entries(fields ?? {}).map(([name, text]) => [
+            name,
+            sealOld(key, String(text)),
+          ]),
+        ),
+      })),
     });
     const summary = await run.runRewrap(
       options({ include: new Set(["app_connections"]) }),
     );
-    const row = await db.vaultConnection.findUniqueOrThrow({
-      where: { id: "crn-source-a" },
-    });
-    expect(row.connectionData).toEqual({ encrypted: old });
     const lines = run.summaryLines(summary);
-    const at = lines.indexOf("vault_connections.connectionData.encrypted");
-    expect(lines[at + 1]).toBe(
-      "  counted only, not rewritten by this version: 1",
-    );
-    expect(run.exitCodeOf(summary)).toBe(1);
+    for (const field of [
+      "encrypted_service_account_token",
+      "encrypted_access_token",
+    ]) {
+      const at = lines.indexOf(`vault_connections.connectionData.${field}`);
+      expect(lines[at + 1]).toBe("  rewritten: 1");
+    }
+    expect(run.exitCodeOf(summary)).toBe(0);
   });
 
   it("a value that does not open is kept, counted as failed, and holds the exit code", async () => {

@@ -1,6 +1,9 @@
 import { db } from "@onecli/db";
 import type { Prisma } from "@onecli/db";
 import { getApp } from "../apps/registry";
+import { keyPermissionsOf } from "../apps/key-permissions";
+import type { KeyPermissions } from "../apps/key-permissions";
+import { extractKeyOwner } from "../lib/connection-display";
 import { hostPatternsOf } from "../apps/app-permissions";
 import { getAppPermissionDefinition } from "../apps/app-permissions";
 import { isLlmProviderId, LLM_PROVIDER_IDS } from "../llm/registry";
@@ -38,9 +41,20 @@ import {
   writeVersionInTx,
 } from "./service-version-service";
 import type { VersionView } from "./service-version-service";
-import { deleteConnection } from "./connection-service";
+import {
+  askConnectionGrant,
+  deleteConnection,
+  keepConnectionGrant,
+  type AskedGrant,
+} from "./connection-service";
 import { getConnectionHooks, getResourceHooks } from "../providers";
 import { destroyDeletedService } from "./service-retention-service";
+import {
+  CREDENTIAL_REJECTED,
+  keyConnecting,
+  SAVE_FAILED,
+  serviceConnectReport,
+} from "./service-connect-report";
 import { assertLlmKeyWorks } from "./llm-key-check";
 import type { DeletedServiceRef } from "./service-retention-service";
 import type { CreateSecretInput, SecretCreate } from "../validations/secret";
@@ -69,7 +83,9 @@ import type { VaultCaller, VaultReader } from "./vault-service";
  * `refreshCiphertext` or `injectionConfig`, so no value or ciphertext can
  * reach an answer, whatever a caller does with the view. A key read from a
  * secret manager shows where (`source`): the reference and the names it
- * was picked by. Only the gateway reads the value.
+ * was picked by. Only the gateway reads the value. Of an app's `metadata`
+ * only the name of its key's user is read, for the page `keyPermissions`
+ * links to.
  *
  * Only rows of a vault are services. An organization credential (`scope =
  * 'organization'`, no vault) is in no vault, so the reads for a person do
@@ -112,6 +128,9 @@ export interface ServiceView {
   deletedAt: Date | null;
   /** Where a key reads its value. Null: a pasted value, or an app. */
   source: KeySourceView | null;
+  /** Where what an app's key may do is set, and can be read again from.
+   *  Null: a key, an app signed in to, or one that cannot be asked. */
+  keyPermissions: KeyPermissions | null;
 }
 
 export const secretSelect = {
@@ -147,6 +166,10 @@ export const connectionSelect = {
   lastUsedAt: true,
   enabled: true,
   deletedAt: true,
+  // What it was granted: which tools the connection can use.
+  scopes: true,
+  // Whose key it is, for `keyPermissions`.
+  metadata: true,
 } satisfies Prisma.AppConnectionSelect;
 
 export type SecretServiceRow = Prisma.SecretGetPayload<{
@@ -224,6 +247,7 @@ export const connectionServiceOf = (
   table: "connection",
   id: row.id,
   provider: row.provider,
+  scopes: row.scopes,
 });
 
 export const secretToService = (
@@ -249,6 +273,7 @@ export const secretToService = (
   version: row.currentVersion,
   deletedAt: row.deletedAt,
   source: keySourceOf(row),
+  keyPermissions: null,
 });
 
 export const connectionToService = (
@@ -273,6 +298,10 @@ export const connectionToService = (
   version: 0,
   deletedAt: row.deletedAt,
   source: null,
+  keyPermissions: keyPermissionsOf(
+    row.provider,
+    extractKeyOwner(row.metadata).user,
+  ),
 });
 
 /** Where a page starts, decoded from the cursor by the route. */
@@ -946,24 +975,34 @@ export const createKeyService = async (
   if (input.source) {
     await assertMaySetSource(caller, vaultId, input.source.provider);
   }
+  const secretInput = toSecretInput(input);
+  const report = serviceConnectReport({
+    userId: caller.userId,
+    vaultId,
+    service: keyConnecting(secretInput),
+  });
   // The create hook `/v1` and a restore ask, so a limit put there holds on
   // every way to add a key. After the vault check: a caller who cannot use
   // the vault learns nothing of the plan.
-  await getResourceHooks().beforeCreateSecret(caller.organizationId);
+  await report.during(SAVE_FAILED, () =>
+    getResourceHooks().beforeCreateSecret(caller.organizationId),
+  );
   // Checked and encrypted before the transaction, by the same code `/v1`
   // uses. Nothing is written until the transaction.
-  const built = await buildSecretCreate(
-    { workspaceId: vaultId },
-    toSecretInput(input),
+  const built = await report.during(SAVE_FAILED, () =>
+    buildSecretCreate({ workspaceId: vaultId }, secretInput),
   );
   // Asked of the provider at once: whether a pasted LLM key works, and
   // what to call it when it came without a name. A sign-in's token
   // (`extras`) came from the provider just now, so it is not checked. A
   // source's value is read only by the gateway.
+  const { value } = input;
   const [picked] = await Promise.all([
     keyNameToPick(input),
-    input.kind === "llm_key" && input.value !== undefined && !extras
-      ? assertLlmKeyWorks(input.provider, input.value.trim())
+    input.kind === "llm_key" && value !== undefined && !extras
+      ? report.during(CREDENTIAL_REJECTED, () =>
+          assertLlmKeyWorks(input.provider, value.trim()),
+        )
       : undefined,
   ]);
   const key = {
@@ -971,7 +1010,9 @@ export const createKeyService = async (
     data: {
       ...built.data,
       ...(picked === null ? {} : { name: picked }),
-      ...(extras ? await extras(String(built.data.id)) : {}),
+      ...(extras
+        ? await report.during(SAVE_FAILED, () => extras(String(built.data.id)))
+        : {}),
     },
   };
   const insert = (tx: Prisma.TransactionClient) =>
@@ -992,9 +1033,12 @@ export const createKeyService = async (
     );
   // The insert publishes the vault's draft, so it keeps the vault policy
   // transaction's limits, with or without its audit row.
-  const made = audit
-    ? await withAuditTx(insert, audit, VAULT_POLICY_TX_OPTIONS)
-    : await db.$transaction(insert, VAULT_POLICY_TX_OPTIONS);
+  const made = await report.during(SAVE_FAILED, () =>
+    audit
+      ? withAuditTx(insert, audit, VAULT_POLICY_TX_OPTIONS)
+      : db.$transaction(insert, VAULT_POLICY_TX_OPTIONS),
+  );
+  report.connected();
   return getService(caller, made.id);
 };
 
@@ -1426,7 +1470,12 @@ export const putServicePermissions = async (
       ? secretServiceOf(found.row)
       : connectionServiceOf(found.row);
   assertPermissionWrite(service, write);
-  await assertLevelsAllowed(found.vaultId, write);
+  await assertLevelsAllowed(
+    caller.organizationId,
+    found.vaultId,
+    service,
+    write,
+  );
   await withVaultPolicyTx(found.vaultId, caller.userId, async (tx) => {
     await deleteServicePermissionsInTx(tx, found.vaultId, service);
     await writeServicePermissionsInTx(
@@ -1443,6 +1492,73 @@ export const putServicePermissions = async (
     vaultId: found.vaultId,
   };
 };
+
+/** What a service's app said its key may do, to keep (`keepAskedPermissions`). */
+export interface AskedPermissions {
+  serviceId: string;
+  vaultId: string;
+  asked: AskedGrant;
+}
+
+/**
+ * The services whose app is being asked right now, by this server. Each
+ * question is a call to the app with the customer's own key, so a second
+ * one for the same service waits its turn: it is refused, not queued.
+ * Per server: two servers can each ask once at the same time.
+ */
+const beingAsked = new Set<string>();
+
+/**
+ * Asks a service's app again what its key may do. For an app whose
+ * permissions are set at the app itself and read from it: a person changes
+ * them there, then asks here. Nothing is kept yet, and no level is changed.
+ */
+export const askServicePermissions = async (
+  caller: VaultCaller,
+  serviceId: string,
+): Promise<AskedPermissions> => {
+  const found = await findService(caller, serviceId);
+  if (beingAsked.has(serviceId)) {
+    throw new ServiceError(
+      "RATE_LIMITED",
+      "This key's permissions are being read. Try again in a moment.",
+    );
+  }
+  beingAsked.add(serviceId);
+  let asked: Awaited<ReturnType<typeof askConnectionGrant>>;
+  try {
+    asked =
+      found.table === "connection"
+        ? await askConnectionGrant({ workspaceId: found.vaultId }, serviceId)
+        : "unreadable";
+  } finally {
+    beingAsked.delete(serviceId);
+  }
+  if (asked === "unreadable") {
+    throw new ServiceError(
+      "UNPROCESSABLE",
+      "This service's permissions are not read from its app.",
+    );
+  }
+  if (asked === "no_answer") {
+    throw new ServiceError(
+      "UNAVAILABLE",
+      "The app did not say what this key may do. Nothing was changed.",
+    );
+  }
+  return { serviceId, vaultId: found.vaultId, asked };
+};
+
+/**
+ * Keeps what the app said, in the caller's transaction. False when the
+ * key was replaced or the service removed while the app was being asked:
+ * nothing is kept then.
+ */
+export const keepAskedPermissions = (
+  tx: Prisma.TransactionClient,
+  { serviceId, vaultId, asked }: AskedPermissions,
+): Promise<boolean> =>
+  keepConnectionGrant(tx, { workspaceId: vaultId }, serviceId, asked);
 
 /** A key the caller may edit, for its versions. An app has none (422). */
 const findKey = async (caller: VaultCaller, serviceId: string) => {

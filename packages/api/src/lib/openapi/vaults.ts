@@ -13,6 +13,10 @@ import {
 } from "../../services/vault-service";
 import { isCallingIdentity } from "../../services/vault-service";
 import type { VaultReader, VaultView } from "../../services/vault-service";
+import {
+  getProductEvents,
+  vaultOriginOf,
+} from "../../providers/hooks/product-events";
 import { manageableVaults } from "../../services/workspace-management-guard";
 import {
   clearRequestedServicesInTx,
@@ -350,6 +354,11 @@ export const registerVaultRoutes = (app: OpenAPIHono<ApiEnv>) => {
         metadata: { vaultId: made.id, name: made.name },
       }),
     );
+    getProductEvents().vaultCreated({
+      userId: auth.userId,
+      vaultId: vault.id,
+      origin: vaultOriginOf(auth),
+    });
     return c.json(toWire(vault, await managedAmong(auth, [vault])), 201);
   });
 

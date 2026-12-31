@@ -11,7 +11,6 @@ import { vaultPath } from "@/lib/navigation";
 import { AppIcon } from "@/lib/screens/add-service/app-icon";
 import { ConnectSourceDialog } from "./connect-source-dialog";
 import { DisconnectSourceDialog } from "./disconnect-source-dialog";
-import { HelpText } from "./help-text";
 import {
   SOURCE_PROVIDER_INFO,
   type SourceProviderId,
@@ -40,7 +39,6 @@ const BADGE: Record<SourceStanding, "outline" | "allow" | "never"> = {
   unchecked: "outline",
   connected: "allow",
   unavailable: "never",
-  listener_offline: "never",
   rejected: "never",
 };
 
@@ -121,11 +119,7 @@ export const SourceRow = ({
             "Not connected"
           )}
         </p>
-        {hint ? (
-          <p className="text-muted-foreground text-xs">
-            <HelpText parts={hint} />
-          </p>
-        ) : null}
+        {hint ? <p className="text-muted-foreground text-xs">{hint}</p> : null}
       </div>
       <div className="flex shrink-0 flex-wrap gap-2">
         {checkAgain ? (

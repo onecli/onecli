@@ -354,28 +354,29 @@ export type ConnectStop =
   | "elsewhere";
 
 /**
- * What to tell the person when the connect window did not put the app
- * where it was going (`destination`: a vault's name, or the organization).
- * Each one leaves the dialog where it was, with Try again.
+ * What to tell the person, in a toast over the services they are taken
+ * back to, when the connect window did not put the app where it was going
+ * (`destination`: a vault's name, or the organization). Null when there is
+ * nothing to say: the person closed the window themselves.
  */
 export const connectProblem = (
   stop: ConnectStop,
   appName: string,
   destination: string,
-): string => {
+): string | null => {
   switch (stop) {
     case "blocked":
       return "The browser blocked the connect window. Allow pop-ups for this site, then try again.";
     case "closed":
-      return `The window was closed before ${appName} was connected. Nothing was added.`;
+      return null;
     case "failed":
-      return `Could not connect ${appName}. Nothing was added to ${destination}. Try again.`;
+      return `Could not connect ${appName}. Nothing was added to ${destination}.`;
     case "existing":
-      return `This ${appName} account was already in ${destination}. It was updated, and nothing new was added.`;
+      return `This ${appName} account was already in ${destination}. It was updated.`;
     case "needs_setup":
       return `${appName} needs to be set up for this organization before it can connect.`;
     case "elsewhere":
-      return `${appName} was not added to ${destination}. Try again from here.`;
+      return `${appName} was not added to ${destination}.`;
   }
 };
 

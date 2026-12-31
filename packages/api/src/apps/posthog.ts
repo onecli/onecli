@@ -1,3 +1,4 @@
+import { ConnectInputError } from "./connect-input-error";
 import type { AppDefinition } from "./types";
 
 // PostHog Cloud runs two regions. The REST API is region-specific, so API
@@ -56,7 +57,7 @@ export const posthog: AppDefinition = {
     resolveMetadata: async (fields) => {
       const key = fields.apiKey?.trim() ?? "";
       if (!key.startsWith("phx_")) {
-        throw new Error(
+        throw new ConnectInputError(
           "That doesn't look like a PostHog personal API key (they start with \"phx_\"). Project API keys (phc_) can't read data.",
         );
       }

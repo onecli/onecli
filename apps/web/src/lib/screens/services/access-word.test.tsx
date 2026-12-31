@@ -21,15 +21,45 @@ describe("AccessWord", () => {
     expect(word.closest(`.${RED}`)).toBeNull();
   });
 
-  it("draws only the blocked end of a split side's bar in red", () => {
+  it("draws a side with no permission grey, since nobody blocked it", () => {
+    const { container } = render(
+      <AccessWord word="Write" side={{ access: "missing", mix: null }} />,
+    );
+
+    expect(container.querySelector("svg")).toHaveClass(GREY);
+    expect(container.querySelector(`.${RED}`)).toBeNull();
+    expect(screen.getByText("Write")).toHaveClass("line-through");
+  });
+
+  it.each([
+    [["allow", "ask"]],
+    [["allow", "never"]],
+    [["ask", "never"]],
+    [["allow", "ask", "never"]],
+  ] as const)("gives each level of a split side an equal part: %j", (mix) => {
+    const { container } = render(
+      <AccessWord word="Read" side={{ access: mix[0], mix }} />,
+    );
+
+    const parts = [...container.querySelectorAll("[data-level]")];
+    expect(parts.map((part) => part.getAttribute("data-level"))).toEqual(mix);
+    for (const part of parts) {
+      expect(part).toHaveClass("flex-1");
+      expect(part).not.toHaveAttribute("style");
+    }
+  });
+
+  it("draws only the blocked part of a split side's bar in red", () => {
     const { container } = render(
       <AccessWord
         word="Write"
-        side={{ access: "allow", mix: { allow: 2, ask: 0, never: 3 } }}
+        side={{ access: "allow", mix: ["allow", "never"] }}
       />,
     );
 
-    const red = [...container.querySelectorAll<HTMLElement>(`.${RED}`)];
-    expect(red.map((part) => part.style.flexGrow)).toEqual(["3"]);
+    const red = [...container.querySelectorAll(`.${RED}`)];
+    expect(red.map((part) => part.getAttribute("data-level"))).toEqual([
+      "never",
+    ]);
   });
 });

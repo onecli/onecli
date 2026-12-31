@@ -171,6 +171,10 @@ afterEach(() => {
   ownApi.list.mockReset();
 });
 
+/** Only what the connect step reads of a window: that it is still open. */
+const anOpenWindow = () =>
+  ({ closed: false, focus: vi.fn() }) as unknown as Window;
+
 describe("a vault: Add service and the settings of an app's OAuth app", () => {
   it("reads the organization's own apps only once Add service is open", async () => {
     ownApi.list.mockResolvedValue({ data: [], nextCursor: null });
@@ -192,10 +196,9 @@ describe("a vault: Add service and the settings of an app's OAuth app", () => {
       await dialog.findByRole("link", { name: /^GitHub, needs setup/i }),
     ).toHaveAttribute("href", "/o/o1/settings/apps/github");
 
-    // Connect opens the window at once. While it is open the line is kept
-    // back (a link would leave the window behind): here the browser holds
-    // the window, so the step stops, and the line shows.
-    const opened = vi.spyOn(window, "open").mockReturnValue(null);
+    // Connect opens the window at once, and the step that waits on it
+    // shows the line.
+    const opened = vi.spyOn(window, "open").mockReturnValue(anOpenWindow());
     await user.click(dialog.getByRole("button", { name: /^Slack/ }));
     await user.click(dialog.getByRole("button", { name: "Connect" }));
     expect(opened).toHaveBeenCalledTimes(1);
@@ -228,11 +231,11 @@ describe("a vault: Add service and the settings of an app's OAuth app", () => {
       expect(dialog.queryByText("Not for you.")).toBeNull();
       expect(dialog.queryByText(/req-7/)).toBeNull();
 
-      const opened = vi.spyOn(window, "open").mockReturnValue(null);
+      const opened = vi.spyOn(window, "open").mockReturnValue(anOpenWindow());
       await user.click(dialog.getByRole("button", { name: /^Slack/ }));
       await user.click(dialog.getByRole("button", { name: "Connect" }));
       expect(
-        dialog.getByRole("button", { name: "Try again" }),
+        dialog.getByRole("button", { name: "Show the window" }),
       ).toBeInTheDocument();
       expect(dialog.queryByText(/OAuth app\./)).toBeNull();
       expect(dialog.queryByRole("link", { name: "Use your own" })).toBeNull();

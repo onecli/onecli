@@ -1941,6 +1941,15 @@ describe.skipIf(!PROOF_URL)("/v2/signups (real PostgreSQL)", () => {
     it("gets a vault of its own, and a free name, when the person asks", async () => {
       const first = await startAgent({ name: "Muse" });
       const second = await startAgent({ name: "Muse" });
+      const told: unknown[] = [];
+      const { initProductEvents } =
+        await import("../../providers/hooks/product-events");
+      initProductEvents({
+        vaultCreated: (vault) => told.push(vault),
+        serviceConnected: () => {},
+        serviceReconnected: () => {},
+        serviceConnectFailed: () => {},
+      });
       const made = bodyOf(await claimAsMachine(first, { new: true }));
       const vault = await db.workspace.findUniqueOrThrow({
         where: { id: text(made, "vaultId") },
@@ -1966,6 +1975,16 @@ describe.skipIf(!PROOF_URL)("/v2/signups (real PostgreSQL)", () => {
         await claimAsMachine(third, { id: text(made, "vaultId") }),
       );
       expect(named.identity).toMatchObject({ name: "Muse (2)" });
+      initProductEvents(null);
+      // Told of the two vaults the claims made, for the person, and not of
+      // the unclaimed accounts' own or of a vault that was there.
+      expect(told).toEqual(
+        [made, again].map((claimed) => ({
+          userId: USER,
+          vaultId: text(claimed, "vaultId"),
+          origin: "claim",
+        })),
+      );
       // A member who claims into a new vault manages it: the machine there
       // is theirs to rename, pause and delete.
       const theirs = await startAgent({ name: "Rio" });

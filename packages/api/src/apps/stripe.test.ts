@@ -93,6 +93,7 @@ describe("stripe resolveMetadata account lookup", () => {
     const meta = await resolveMetadata({ apiKey: "rk_live_good" });
     expect(meta).toMatchObject({
       accountId: "acct_123",
+      accountName: "Acme Inc",
       name: "Acme Inc",
       username: "Acme Inc",
       livemode: true,

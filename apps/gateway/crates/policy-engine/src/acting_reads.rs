@@ -16,10 +16,14 @@
 //!   Every request of that API names its `Action` in the query, and no
 //!   other AWS API does (S3 and Lambda name what they do in the path). And
 //!   an API a customer built on API Gateway (an `execute-api` host) runs
-//!   whatever its own code does on a `GET`.
+//!   whatever its own code does on a `GET`. An S3 Object Lambda access point
+//!   runs a customer's function on one too. And AWS IoT turns a rule's
+//!   destination on with `GET /confirmdestination/{token}`.
 //! - Salesforce: the Tooling API's `executeAnonymous` runs the Apex in its
 //!   query string, and an Apex REST resource (`/services/apexrest/`) runs
-//!   whatever its class does on a `GET`.
+//!   whatever its class does on a `GET`. Up to API version 36 the Tooling
+//!   API's `runTestsAsynchronous` and `runTestsSynchronous` run Apex tests
+//!   on a `GET` too.
 //! - Vertex AI: `GET …/datasetVersions/{id}:restore` overwrites the
 //!   dataset. Every custom method (`:verb`) on a `GET` is taken as one.
 //!
@@ -41,13 +45,36 @@ pub fn read_that_acts(host: &str, path: &str) -> bool {
     };
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     match provider {
-        "aws" | "aws-role" => names_an_action(query) || is_a_customers_api(&host),
-        "salesforce" => segments(path).any(|s| {
-            s.eq_ignore_ascii_case("executeAnonymous") || s.eq_ignore_ascii_case("apexrest")
-        }),
+        "aws" | "aws-role" => aws_acts(&host, path, query),
+        "salesforce" => segments(path).any(|s| RUNS_APEX.iter().any(|r| s.eq_ignore_ascii_case(r))),
         "vertex-ai" => segments(path).last().is_some_and(|s| s.contains(':')),
         _ => false,
     }
+}
+
+/// The segments of a Salesforce path that run Apex.
+const RUNS_APEX: [&str; 4] = [
+    "executeAnonymous",
+    "apexrest",
+    "runTestsAsynchronous",
+    "runTestsSynchronous",
+];
+
+/// Whether a `GET` on an AWS host acts. `host` is lower case.
+fn aws_acts(host: &str, path: &str, query: &str) -> bool {
+    match aws_service(host) {
+        // Code a customer put behind the host.
+        Some("execute-api" | "s3-object-lambda") => true,
+        Some("iot") if confirms_a_destination(path) => true,
+        _ => names_an_action(query) || names_an_object_lambda(host, path),
+    }
+}
+
+/// Whether a path of AWS IoT is its `ConfirmTopicRuleDestination`.
+fn confirms_a_destination(path: &str) -> bool {
+    segments(path)
+        .next()
+        .is_some_and(|s| s.eq_ignore_ascii_case("confirmdestination"))
 }
 
 /// Whether a query string has an `Action` parameter, as every request of
@@ -61,35 +88,53 @@ fn names_an_action(query: &str) -> bool {
     })
 }
 
-/// Whether an AWS host is an API a customer built on API Gateway:
-/// `{api}.execute-api.{region}.amazonaws.com`, and through a VPC endpoint
-/// `{name}.execute-api.{region}.vpce.amazonaws.com`. `host` is lower case.
+/// Whether an S3 address names an Object Lambda access point by its alias,
+/// in a bucket's place. S3 keeps the ending `--ol-s3` for them, so no bucket
+/// has it, but an object can. `host` is lower case.
 ///
-/// AWS's endpoint rules also give the service a FIPS name
-/// (`execute-api-fips`) and its hosts a dual-stack ending (`api.aws`), so
-/// those read the same way. A host of AWS in China (`amazonaws.com.cn`) is
-/// none of them: the gateway knows no AWS host there, and such a host is
-/// any other host to it.
+/// The bucket is what stands before S3's own label in the host (`s3`,
+/// `s3-fips`, `s3-us-west-2`), and with nothing there it is first in the
+/// path. A VPC endpoint puts `bucket.vpce-{id}` between the two.
+fn names_an_object_lambda(host: &str, path: &str) -> bool {
+    let is_alias = |name: &str| name.to_ascii_lowercase().ends_with("--ol-s3");
+    let labels: Vec<&str> = host.split('.').collect();
+    let Some(s3) = labels
+        .iter()
+        .rposition(|label| *label == "s3" || label.starts_with("s3-"))
+    else {
+        return false;
+    };
+    let bucket = match &labels[..s3] {
+        [bucket @ .., "bucket", endpoint] if endpoint.starts_with("vpce-") => bucket,
+        bucket => bucket,
+    };
+    match bucket {
+        [] => segments(path).next().is_some_and(|s| is_alias(&s)),
+        [name] => is_alias(name),
+        // An alias has no dot in it.
+        _ => false,
+    }
+}
+
+/// The service an AWS host belongs to: the label right before its region, as
+/// in `{api}.execute-api.{region}.amazonaws.com`, also through a VPC endpoint
+/// (`vpce.amazonaws.com`) and on the dual-stack ending (`api.aws`). Its FIPS
+/// name (`execute-api-fips`) is the same service. `host` is lower case.
 ///
-/// The service of an AWS host is the label before its region, so that is
-/// where the service's name is looked for. Any other label a customer
-/// names: a bucket can be called `execute-api`, with dots around it, and
-/// its downloads are reads. S3 never puts a bucket's name right before the
-/// region.
-fn is_a_customers_api(host: &str) -> bool {
-    const SERVICE: [&str; 2] = ["execute-api", "execute-api-fips"];
-    const AFTER_THE_REGION: [&str; 3] = ["amazonaws.com", "api.aws", "vpce.amazonaws.com"];
-    // Each label after the first: the first is the API's own name.
-    host.match_indices('.').any(|(dot, _)| {
-        let mut labels = host[dot + 1..].splitn(3, '.');
-        matches!(
-            (labels.next(), labels.next(), labels.next()),
-            (Some(service), Some(region), Some(rest))
-                if SERVICE.contains(&service)
-                    && is_a_region(region)
-                    && AFTER_THE_REGION.contains(&rest)
-        )
-    })
+/// Any other label a customer names: a bucket can be called `execute-api`,
+/// with dots around it, and its downloads are reads. S3 never puts a bucket's
+/// name right before the region.
+///
+/// A host of AWS in China (`amazonaws.com.cn`) has none: the gateway knows no
+/// AWS host there, and such a host is any other host to it.
+fn aws_service(host: &str) -> Option<&str> {
+    // The longer ending first: the other one ends it.
+    let (before, region) = [".vpce.amazonaws.com", ".amazonaws.com", ".api.aws"]
+        .iter()
+        .find_map(|ending| host.strip_suffix(ending))?
+        .rsplit_once('.')?;
+    let service = before.rsplit('.').next()?;
+    is_a_region(region).then(|| service.strip_suffix("-fips").unwrap_or(service))
 }
 
 /// Whether a host's label has the shape of an AWS region: words, then a
@@ -119,142 +164,49 @@ fn segments(path: &str) -> impl Iterator<Item = String> + '_ {
 mod tests {
     use super::*;
 
+    /// The same cases the API's `readThatActs` answers
+    /// (`acting-reads.test.ts`): the MCP `read` tool must not send a `GET`
+    /// that acts, and this is the rule it copies.
     #[test]
-    fn an_aws_get_that_names_an_action_acts() {
-        for (host, path) in [
-            (
-                "ec2.us-east-1.amazonaws.com",
-                "/?Action=TerminateInstances&InstanceId.1=i-1&Version=2016-11-15",
-            ),
-            (
-                "iam.amazonaws.com",
-                "/?Version=2010-05-08&Action=DeleteUser&UserName=a",
-            ),
-            (
-                "sts.us-east-1.amazonaws.com:443",
-                "/?action=GetCallerIdentity",
-            ),
-            (
-                "sqs.eu-west-1.amazonaws.com",
-                "/123/queue?%41ction=DeleteQueue",
-            ),
-            ("EC2.us-east-1.amazonaws.com.", "/?Action=RunInstances"),
-        ] {
-            assert!(read_that_acts(host, path), "{host}{path}");
+    fn the_cases_shared_with_the_api_hold() {
+        const CASES: &str = include_str!(
+            "../../../../../packages/api/src/apps/app-permissions/acting-reads-cases.json"
+        );
+        #[derive(serde::Deserialize)]
+        struct Case {
+            host: String,
+            path: String,
+            acts: bool,
+            why: String,
+        }
+        let cases: Vec<Case> = serde_json::from_str(CASES).expect("parse the shared cases");
+        assert!(cases.iter().filter(|case| case.acts).count() > 10);
+        assert!(cases.iter().filter(|case| !case.acts).count() > 10);
+        for Case {
+            host,
+            path,
+            acts,
+            why,
+        } in cases
+        {
+            assert_eq!(read_that_acts(&host, &path), acts, "{why}: {host}{path}");
         }
     }
 
+    /// The gateway may be asked with a port. The API never has one.
     #[test]
-    fn a_get_to_a_customers_own_aws_api_acts() {
-        for host in [
-            "a1b2c3.execute-api.us-east-1.amazonaws.com",
-            "A1B2C3.Execute-API.eu-west-1.amazonaws.com:443",
-            "a1b2c3-vpce-0f1e.execute-api.us-east-1.vpce.amazonaws.com",
-            // The FIPS name and the dual-stack ending AWS's endpoint rules
-            // give the service.
-            "a1b2c3.execute-api-fips.us-gov-west-1.amazonaws.com",
-            "a1b2c3.execute-api.eu-west-1.api.aws",
-            "a1b2c3.execute-api-fips.us-east-2.api.aws",
-        ] {
-            assert!(read_that_acts(host, "/prod/orders/42"), "{host}");
-        }
-        // The service that manages those APIs only reads on a `GET`.
+    fn a_port_on_the_host_changes_nothing() {
+        assert!(read_that_acts(
+            "sts.us-east-1.amazonaws.com:443",
+            "/?Action=GetCallerIdentity"
+        ));
+        assert!(read_that_acts(
+            "a1b2c3.execute-api.eu-west-1.amazonaws.com:443",
+            "/prod/orders/42"
+        ));
         assert!(!read_that_acts(
-            "apigateway.us-east-1.amazonaws.com",
-            "/restapis/a1b2c3/stages"
+            "acme.s3.us-east-1.amazonaws.com:443",
+            "/q4.csv"
         ));
-    }
-
-    /// A bucket's name is its owner's choice, dots and all. Whatever it
-    /// says, its host is S3's, and a download from it reads.
-    #[test]
-    fn a_bucket_named_like_an_api_gateway_host_still_reads() {
-        for host in [
-            "execute-api.s3.us-east-1.amazonaws.com",
-            "acme.execute-api.s3.us-east-1.amazonaws.com",
-            "acme.execute-api.us-east-1.s3.us-east-1.amazonaws.com",
-            "acme.execute-api.us-east-1.s3.amazonaws.com",
-            "acme.execute-api.us-east-1.vpce.s3.us-east-1.amazonaws.com",
-            // S3's older hosts, with no region or with it in the service's
-            // own label.
-            "acme.execute-api.s3.amazonaws.com",
-            "acme.execute-api.s3-us-west-2.amazonaws.com",
-            "acme.execute-api.s3-accelerate.amazonaws.com",
-            // S3's dual-stack and FIPS hosts.
-            "acme.execute-api.us-east-1.s3.dualstack.us-east-1.amazonaws.com",
-            "acme.execute-api-fips.us-east-1.s3-fips.us-east-1.amazonaws.com",
-            // A bucket whose whole name is the service's.
-            "execute-api.us-east-1.s3.us-east-1.amazonaws.com",
-        ] {
-            assert!(!read_that_acts(host, "/q4.csv"), "{host}");
-        }
-    }
-
-    #[test]
-    fn an_aws_get_that_names_none_reads() {
-        for (host, path) in [
-            ("acme.s3.us-east-1.amazonaws.com", "/q4.csv"),
-            ("acme.s3.us-east-1.amazonaws.com", "/?list-type=2&prefix=a"),
-            ("s3.amazonaws.com", "/acme/q4.csv?versionId=3"),
-            ("lambda.us-east-1.amazonaws.com", "/2015-03-31/functions"),
-            // A parameter whose value, or whose name in part, says "Action".
-            ("acme.s3.us-east-1.amazonaws.com", "/a?prefix=Action"),
-            ("acme.s3.us-east-1.amazonaws.com", "/a?ActionLog=1"),
-        ] {
-            assert!(!read_that_acts(host, path), "{host}{path}");
-        }
-    }
-
-    #[test]
-    fn salesforce_apex_acts_and_its_records_read() {
-        const HOST: &str = "acme.my.salesforce.com";
-        for path in [
-            "/services/data/v66.0/tooling/executeAnonymous/?anonymousBody=System.debug(1)%3B",
-            "/services/data/v66.0/tooling/executeanonymous?anonymousBody=x",
-            "/services/data/v66.0/tooling/execute%41nonymous",
-            "/services/apexrest/Orders/42",
-        ] {
-            assert!(read_that_acts(HOST, path), "{path}");
-        }
-        for path in [
-            "/services/data/v66.0/sobjects/Account/describe",
-            "/services/data/v66.0/query?q=SELECT+Id+FROM+Account",
-            // The words in a query's text are not a path.
-            "/services/data/v66.0/query?q=executeAnonymous",
-        ] {
-            assert!(!read_that_acts(HOST, path), "{path}");
-        }
-    }
-
-    #[test]
-    fn a_vertex_ai_custom_method_acts_and_a_plain_get_reads() {
-        const HOST: &str = "us-central1-aiplatform.googleapis.com";
-        assert!(read_that_acts(
-            HOST,
-            "/v1/projects/p/locations/l/datasets/d/datasetVersions/7:restore"
-        ));
-        assert!(read_that_acts(
-            HOST,
-            "/v1/projects/p/locations/l/models/m%3Arestore"
-        ));
-        for path in [
-            "/v1/projects/p/locations/l/models",
-            "/v1/projects/p/locations/l/models/m?view=FULL",
-            // A colon in the query is not a method.
-            "/v1/projects/p/locations/l/models?filter=labels.a:b",
-        ] {
-            assert!(!read_that_acts(HOST, path), "{path}");
-        }
-    }
-
-    #[test]
-    fn a_get_anywhere_else_reads() {
-        for (host, path) in [
-            ("api.github.com", "/repos/acme/web?Action=DeleteRepo"),
-            ("api.example.com", "/tooling/executeAnonymous"),
-            ("httpbin.org", "/anything/a:restore"),
-        ] {
-            assert!(!read_that_acts(host, path), "{host}{path}");
-        }
     }
 }

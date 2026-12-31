@@ -31,10 +31,9 @@ pub fn needs_request_body(rules: &ResolvedRules, host: &str, method: &str, path:
 }
 
 /// Refuse a request whose access limit allows nothing, before any credential
-/// is materialized or served. An empty scope is the composition of an org
-/// boundary with a workspace selection that do not overlap — no request can ever
-/// be in scope, so this precedes the per-request checks and the credential
-/// mint itself.
+/// is materialized or served. An empty scope is limits that do not overlap, or
+/// a stored one this build cannot apply. No request can ever be in scope, so
+/// this precedes the per-request checks and the credential mint itself.
 pub fn refuse_empty_scope(
     rules: &ResolvedRules,
     proxy_ctx: &ProxyContext,

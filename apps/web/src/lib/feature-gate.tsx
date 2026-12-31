@@ -24,12 +24,16 @@ const UpgradeDialog = dynamic(
  * never locks, so its words never show.
  */
 export interface LockWords {
-  /** After a locked Settings tab's name, for screen readers. */
-  tab: string;
+  /** After the name of what is locked: a Settings tab, a choice. */
+  locked: string;
   /** Under a rule's limit switch, when no limit can be set. */
   limitLocked: string;
   /** Under a rule's limit switch, when the rule keeps a limit it cannot change. */
   limitKept: string;
+  /** By a choice of approval, when none can be added. */
+  approvalLocked: string;
+  /** The same, when what is saved holds an approval, which stays. */
+  approvalKept: string;
   /** The control that opens the upgrade dialog. */
   seeOptions: string;
 }

@@ -1,10 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { actionShell, runShell } from "./lib/action-shell.mjs";
 
 // Pins the free-disk action (.github/actions/free-disk). The stock runner
 // has about 14 GB free, a job that builds the gateway needs about as much,
@@ -12,22 +11,12 @@ import { fileURLToPath } from "node:url";
 // toolchains cheapest first and stops once the job's own need is met, so a
 // job waits only for the room it uses.
 
-const path = (rel) => fileURLToPath(new URL(`../${rel}`, import.meta.url));
-const read = (rel) => readFileSync(path(rel), "utf8");
-
-const ACTION = ".github/actions/free-disk/action.yml";
-
-/** The action's shell, unindented. */
-const actionScript = () => {
-  const block = /^ {6}run: \|\n((?: {8}.*\n|\s*\n)+)/m.exec(read(ACTION))?.[1];
-  assert.ok(block, `${ACTION}: no run block`);
-  return block.replace(/^ {8}/gm, "");
-};
-
 /** The directories the action may delete, in its order. */
 const actionDirs = () => {
-  const list = /^dirs=\(\n((?: {2}\/\S+\n)+)\)$/m.exec(actionScript())?.[1];
-  assert.ok(list, `${ACTION}: no dirs=( ... ) list`);
+  const list = /^dirs=\(\n((?: {2}\/\S+\n)+)\)$/m.exec(
+    actionShell("free-disk"),
+  )?.[1];
+  assert.ok(list, "free-disk: no dirs=( ... ) list");
   return list.trim().split(/\s+/);
 };
 
@@ -51,18 +40,13 @@ const runAction = ({ need, avail, freesEach = 3 }) => {
       echo $(( $(cat "${dir}/avail") + ${freesEach} )) > "${dir}/avail"
     }
   `;
-  // The shell GitHub runs a `shell: bash` step with.
-  const run = spawnSync(
-    "bash",
-    ["--noprofile", "--norc", "-eo", "pipefail", "-c", stubs + actionScript()],
-    { encoding: "utf8", env: { PATH: process.env.PATH, NEED_GB: need } },
-  );
+  const run = runShell(stubs + actionShell("free-disk"), { NEED_GB: need });
   const removedFile = join(dir, "removed");
   const removed = existsSync(removedFile)
     ? readFileSync(removedFile, "utf8").trim().split("\n")
     : [];
   rmSync(dir, { recursive: true });
-  return { status: run.status, removed, out: run.stdout + run.stderr };
+  return { ...run, removed };
 };
 
 test("the free-disk action deletes only until the job's need is met", () => {

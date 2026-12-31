@@ -976,6 +976,21 @@ pub(crate) async fn deliver_decision(
         decision = decision_str,
         "approval decision submitted"
     );
+    // The person's part ends here: what is left is the gateway's own work.
+    let waited =
+        std::time::Duration::from_secs(approval::unix_now().saturating_sub(card.created_at));
+    let decider = user_id.clone();
+    let taken = || {
+        telemetry::observer::observer().decision(telemetry::observer::Decision {
+            user_id: &decider,
+            workspace_id,
+            app: card.app.as_deref(),
+            host: &card.host,
+            approved: !matches!(decision, ApprovalDecision::Deny),
+            waited,
+        });
+        decision_taken()
+    };
     let choice = match decision {
         // Nothing of this call is stored, so approving it would send
         // nothing: its command is what a person approves.
@@ -994,7 +1009,7 @@ pub(crate) async fn deliver_decision(
         ApprovalDecision::ApproveCommand => {
             let approved = proxy::command::approve(&*state.approval_store, &card, &user_id).await;
             return match approved {
-                proxy::command::Approved::Stored => decision_taken(),
+                proxy::command::Approved::Stored => taken(),
                 proxy::command::Approved::TooLate => {
                     warn!(
                         approval_id = %approval_id,
@@ -1053,7 +1068,7 @@ pub(crate) async fn deliver_decision(
     };
 
     if delivered {
-        decision_taken()
+        taken()
     } else {
         // Found a moment ago, gone now: the held request was released
         // between the lookup and the delivery (timeout, or another
@@ -2194,6 +2209,10 @@ async fn serve_resolved<B: proxy::forward::RequestBody>(
         body_transform: resolved_body_transform,
         access_limit: resolved_access_limit,
         github_org_access: proxy::github_org_access::record_for(
+            &resolved.app_connections,
+            resolved_connection_id.as_deref(),
+        ),
+        winning_account_version: proxy::connect::account_version_of(
             &resolved.app_connections,
             resolved_connection_id.as_deref(),
         ),

@@ -2,11 +2,10 @@
 
 import { activityHref } from "@/lib/screens/activity/log-href";
 import Link from "next/link";
-import { Skeleton } from "@onecli/ui/components/skeleton";
-import { useDecideV2Approval, useV2Approvals } from "@/hooks/use-v2-approvals";
+import { useV2Approvals } from "@/hooks/use-v2-approvals";
 import { WaitingRequestList } from "@/lib/screens/activity/waiting-request-list";
+import { WaitingRequestSkeleton } from "@/lib/screens/activity/waiting-request-skeleton";
 import { useOpenVaultId } from "./use-open-vault";
-import { ScreensWaitingApproval } from "./screens-waiting-approval";
 import { waitingLabel } from "./screens-waiting-words";
 
 export interface ScreensWaitingListProps {
@@ -17,7 +16,6 @@ export interface ScreensWaitingListProps {
 export const ScreensWaitingList = ({ orgId }: ScreensWaitingListProps) => {
   const held = useV2Approvals(null);
   const vaultId = useOpenVaultId(orgId);
-  const decide = useDecideV2Approval();
   const rows = held.data?.data ?? [];
   const waiting = { isPending: held.isPending, isError: held.isError };
   const total = rows.length;
@@ -25,8 +23,8 @@ export const ScreensWaitingList = ({ orgId }: ScreensWaitingListProps) => {
   // cursor). When there are more, the title says so.
   const more = held.data?.truncated === true;
   return (
-    <div className="flex flex-col">
-      <div className="flex items-center justify-between border-b px-4 py-3">
+    <div className="flex min-h-0 flex-col">
+      <div className="flex items-center justify-between gap-2 border-b px-4 py-3 pointer-coarse:py-0">
         <h2 className="text-sm font-medium">
           {waiting.isPending
             ? "Requests waiting on you"
@@ -35,7 +33,7 @@ export const ScreensWaitingList = ({ orgId }: ScreensWaitingListProps) => {
         {/* The open vault's requests, or every vault's before one is known. */}
         <Link
           href={activityHref(orgId, { vault: vaultId })}
-          className="text-brand-ink touch-reach text-xs font-medium hover:underline"
+          className="text-brand-ink inline-flex shrink-0 items-center text-xs font-medium hover:underline pointer-coarse:min-h-11"
         >
           All activity
         </Link>
@@ -47,27 +45,8 @@ export const ScreensWaitingList = ({ orgId }: ScreensWaitingListProps) => {
       ) : waiting.isPending ? (
         <ul aria-busy="true" className="divide-border-soft divide-y">
           <li className="sr-only">Loading requests waiting on you</li>
-          {[0, 1].map((key) => (
-            <li
-              key={key}
-              aria-hidden="true"
-              className="flex flex-col gap-2 px-4 py-3"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div className="flex flex-col gap-1">
-                  <Skeleton className="h-4 w-28" />
-                  <Skeleton className="h-3 w-16" />
-                </div>
-                <Skeleton className="h-3 w-12" />
-              </div>
-              <Skeleton className="h-4 w-40" />
-              <Skeleton className="h-3 w-full" />
-              <div className="flex justify-end gap-2">
-                <Skeleton className="h-8 w-16" />
-                <Skeleton className="h-8 w-20" />
-              </div>
-            </li>
-          ))}
+          <WaitingRequestSkeleton />
+          <WaitingRequestSkeleton />
         </ul>
       ) : total === 0 ? (
         <p className="text-muted-foreground px-4 py-6 text-center text-sm">
@@ -78,17 +57,9 @@ export const ScreensWaitingList = ({ orgId }: ScreensWaitingListProps) => {
         <WaitingRequestList
           approvals={rows}
           list="every vault"
-          className="max-h-96 overflow-y-auto"
-        >
-          {(approval, over) => (
-            <ScreensWaitingApproval
-              key={approval.id}
-              approval={approval}
-              over={over}
-              decide={decide}
-            />
-          )}
-        </WaitingRequestList>
+          namesVault
+          className="min-h-0 overflow-y-auto overscroll-contain"
+        />
       )}
     </div>
   );

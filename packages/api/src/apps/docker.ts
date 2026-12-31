@@ -1,3 +1,4 @@
+import { ConnectInputError } from "./connect-input-error";
 import type { AppDefinition, OAuthExchangeResult } from "./types";
 
 /**
@@ -26,7 +27,9 @@ const exchangeCredentials = async (
   const { username, apiToken } = fields;
 
   if (!username || !apiToken) {
-    throw new Error("Username and Personal Access Token are required");
+    throw new ConnectInputError(
+      "Username and Personal Access Token are required",
+    );
   }
 
   const res = await fetch(DOCKER_HUB_TOKEN_URL, {

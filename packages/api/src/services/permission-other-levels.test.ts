@@ -8,9 +8,11 @@ import { permissionStack } from "../testing/permission-stack";
 import { ServiceError } from "./errors";
 import { evaluateNew } from "./policy-translation/evaluator";
 import {
+  addsAsk,
   assertPermissionWrite,
   otherSplitOf,
   permissionRowsOf,
+  readingOf,
   servicePermissionsFrom,
   toolClassesOf,
   writeAsks,
@@ -373,6 +375,9 @@ describe("the reader, on two levels", () => {
       otherWrites: "ask",
       otherSplit: false,
       tools: [],
+      notGranted: [],
+      ungranted: [],
+      grantSetAtApp: false,
     });
   });
 });
@@ -488,6 +493,109 @@ describe("writeAsks", () => {
     expect(writeAsks({ service: "never", otherWrites: "ask", tools: [] })).toBe(
       true,
     );
+  });
+});
+
+describe("addsAsk", () => {
+  const adds = (
+    service: PermissionService,
+    before: PermissionWrite,
+    after: PermissionWrite,
+  ) => addsAsk(readingOf(service, before), readingOf(service, after));
+  const ALLOW: PermissionWrite = { service: "allow", tools: [] };
+  const ASK: PermissionWrite = { service: "ask", tools: [] };
+  const toolAt = (tool: string, level: PermissionLevel): PermissionWrite => ({
+    service: "allow",
+    tools: [{ tool, level }],
+  });
+
+  it("finds a new one on a key, whatever it was at before", () => {
+    for (const service of ["allow", "never", null] as const)
+      expect(adds(KEY, { service, tools: [] }, ASK)).toBe(true);
+    expect(adds(KEY, ASK, ASK)).toBe(false);
+  });
+
+  it("finds a new one on a tool, and on each kind of other request", () => {
+    expect(adds(APP, ALLOW, toolAt("look", "ask"))).toBe(true);
+    expect(adds(APP, ALLOW, { ...ALLOW, otherReads: "ask" })).toBe(true);
+    expect(adds(APP, ALLOW, { ...ALLOW, otherWrites: "ask" })).toBe(true);
+  });
+
+  it("does not trade one approval for another", () => {
+    expect(adds(APP, toolAt("look", "ask"), toolAt("change", "ask"))).toBe(
+      true,
+    );
+    expect(
+      adds(
+        APP,
+        { ...ALLOW, otherReads: "ask" },
+        { ...ALLOW, otherWrites: "ask" },
+      ),
+    ).toBe(true);
+  });
+
+  it("takes what is already there, with any change that is not an approval", () => {
+    const before = toolAt("look", "ask");
+    for (const level of ["allow", "never"] as const)
+      expect(
+        adds(APP, before, {
+          ...before,
+          tools: [...before.tools, { tool: "change", level }],
+        }),
+      ).toBe(false);
+    expect(adds(APP, before, ALLOW)).toBe(false);
+    expect(adds(APP, before, { ...before, service: "never" })).toBe(false);
+  });
+
+  it("reads the same levels as the same, however a write says them", () => {
+    // Every tool named, or left at the service's level.
+    const named: PermissionWrite = {
+      service: "ask",
+      tools: [...toolClassesOf("split-probe").keys()].map((tool) => ({
+        tool,
+        level: "ask" as const,
+      })),
+    };
+    expect(adds(APP, ASK, named)).toBe(false);
+    expect(adds(APP, named, ASK)).toBe(false);
+  });
+
+  it("widening an approval from one tool to the service is a new one", () => {
+    expect(adds(APP, toolAt("look", "ask"), ASK)).toBe(true);
+  });
+
+  it("a service that takes one level is compared by that one", () => {
+    // Older rows: reads allowed, writes ask. It reads as ask, and the next
+    // save stores one level.
+    const before = servicePermissionsFrom(AWS, [
+      {
+        action: "allow",
+        requireApproval: false,
+        targets: [
+          {
+            kind: "connection",
+            secretId: null,
+            appConnectionId: AWS.id,
+            appTools: [],
+            method: "GET,HEAD",
+          },
+        ],
+      },
+      {
+        action: "allow",
+        requireApproval: true,
+        targets: [
+          {
+            kind: "connection",
+            secretId: null,
+            appConnectionId: AWS.id,
+            appTools: [],
+          },
+        ],
+      },
+    ]);
+    expect(before.service).toBe("ask");
+    expect(addsAsk(before, readingOf(AWS, writeOf(before)))).toBe(false);
   });
 });
 

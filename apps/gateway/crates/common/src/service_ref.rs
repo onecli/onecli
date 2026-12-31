@@ -15,11 +15,17 @@ pub enum ServiceKind {
     AppConnection,
 }
 
-/// Identity of an injected service. Ids only: safe in a log row and a cache.
+/// Identity of an injected service. Never its value: safe in a log row and a
+/// cache.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceRef {
     pub id: String,
     pub kind: ServiceKind,
+    /// Which of the service's credentials this is. A person who replaces the
+    /// credential moves the number and keeps the id: the same service may
+    /// then stand for another account. The reference on an injection rule
+    /// always carries it. One that only names a service has 0.
+    pub version: i32,
 }
 
 impl ServiceRef {
@@ -28,6 +34,7 @@ impl ServiceRef {
         Self {
             id: id.into(),
             kind: ServiceKind::Secret,
+            version: 0,
         }
     }
 
@@ -36,7 +43,14 @@ impl ServiceRef {
         Self {
             id: id.into(),
             kind: ServiceKind::AppConnection,
+            version: 0,
         }
+    }
+
+    /// This reference, at `version` of the service's credential.
+    #[must_use]
+    pub fn at(self, version: i32) -> Self {
+        Self { version, ..self }
     }
 }
 
@@ -53,10 +67,14 @@ mod tests {
 
     #[test]
     fn the_wire_shape_is_snake_case() {
-        let json = serde_json::to_string(&ServiceRef::app_connection("c1")).unwrap();
-        assert_eq!(json, r#"{"id":"c1","kind":"app_connection"}"#);
+        let service = ServiceRef::app_connection("c1").at(3);
+        let json = serde_json::to_string(&service).unwrap();
+        assert_eq!(json, r#"{"id":"c1","kind":"app_connection","version":3}"#);
         let back: ServiceRef = serde_json::from_str(&json).unwrap();
-        assert_eq!(back, ServiceRef::app_connection("c1"));
+        assert_eq!(back, service);
+        // Without the version it says nothing of the credential: no 0 is assumed.
+        let old = r#"{"id":"c1","kind":"app_connection"}"#;
+        assert!(serde_json::from_str::<ServiceRef>(old).is_err());
     }
 
     #[test]
