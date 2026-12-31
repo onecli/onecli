@@ -10,9 +10,11 @@
 
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use base64::Engine;
+use serde::de::IgnoredAny;
 use serde_json::Value;
 
 use super::change::{safe_path, CurrentShape};
+use super::json_prefix::{self, Cursor, Stop};
 use super::{
     last_segment, mime, parse_json, path_segment_before, ApprovalSummary, ChangeHint,
     RequestSummarizer, SummaryKind, SummaryRequest, MAX_SNIPPET_LEN,
@@ -171,38 +173,91 @@ fn read_draft_or_thread(req: &SummaryRequest<'_>) -> Option<ApprovalSummary> {
     Some(s)
 }
 
-fn send_draft(req: &SummaryRequest<'_>) -> ApprovalSummary {
-    #[derive(serde::Deserialize)]
-    #[serde(untagged, deny_unknown_fields)]
-    enum Draft {
-        Saved { id: String },
-        Updated { id: String, message: Message },
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Message {
-        raw: String,
-        thread_id: Option<String>,
+#[derive(Default)]
+struct Draft<'a> {
+    id: Option<String>,
+    raw: Option<DraftMail<'a>>,
+    has_thread_id: Option<bool>,
+}
+
+enum DraftMail<'a> {
+    Whole(String),
+    Prefix(&'a [u8]),
+}
+
+impl<'a> Draft<'a> {
+    fn read(&mut self, body: &'a [u8]) -> json_prefix::Read<()> {
+        let mut cur = Cursor::new(body);
+        let mut fields = cur.enter(b'{')?;
+        while cur.next(&mut fields)? {
+            match cur.key()?.as_str() {
+                "id" if self.id.is_none() => self.id = Some(cur.value()?),
+                "message" if self.raw.is_none() => self.read_message(&mut cur)?,
+                _ => return Err(Stop::Bad),
+            }
+        }
+        cur.finish()
     }
 
+    fn read_message(&mut self, cur: &mut Cursor<'a>) -> json_prefix::Read<()> {
+        let mut fields = cur.enter(b'{')?;
+        while cur.next(&mut fields)? {
+            match cur.key()?.as_str() {
+                "raw" if self.raw.is_none() => match cur.value() {
+                    Ok(raw) => self.raw = Some(DraftMail::Whole(raw)),
+                    Err(Stop::Cut) => {
+                        self.raw = cur.open_string().map(|(raw, _)| DraftMail::Prefix(raw));
+                        return Err(Stop::Cut);
+                    }
+                    Err(Stop::Bad) => return Err(Stop::Bad),
+                },
+                "threadId" if self.has_thread_id.is_none() => {
+                    self.has_thread_id = Some(cur.value::<Option<String>>()?.is_some());
+                }
+                "threadId" | "raw" => return Err(Stop::Bad),
+                _ => {
+                    cur.value::<IgnoredAny>()?;
+                }
+            }
+        }
+        if self.raw.is_none() {
+            return Err(Stop::Bad);
+        }
+        Ok(())
+    }
+}
+
+fn send_draft(req: &SummaryRequest<'_>) -> ApprovalSummary {
     let mut s = ApprovalSummary::new("Send existing draft");
     let body = req.body.unwrap_or_default();
-    match serde_json::from_slice::<Draft>(body) {
-        Ok(Draft::Saved { id }) => {
+    let mut draft = Draft::default();
+    let read = draft.read(body);
+    let cut = read == Err(Stop::Cut) && body.len() == super::BODY_PEEK;
+    match (draft.id, draft.raw) {
+        (Some(id), None) if read.is_ok() => {
             s.push("Draft", &id);
             if body.len() < super::BODY_PEEK {
                 s.change = stored_draft(req.base_path(), &id);
             }
+            return s;
         }
-        Ok(Draft::Updated { id, message }) => {
+        (id, Some(raw)) if cut || (read.is_ok() && id.is_some()) => {
             s.action = "Send updated draft".into();
-            s.push("Draft", id);
-            show_draft_message(&mut s, &message.raw, message.thread_id.is_some());
-            if s.kind.is_none() {
-                s.push("Note", "email contents not in preview");
+            if let Some(id) = id {
+                s.push("Draft", id);
+            }
+            let threaded = draft.has_thread_id.unwrap_or(false);
+            match raw {
+                DraftMail::Whole(raw) => show_draft_message(&mut s, &raw, threaded),
+                DraftMail::Prefix(raw) => {
+                    populate_from_mime(&mut s, &mime::decode_b64_prefix(raw), threaded)
+                }
             }
         }
-        Err(_) => s.push("Note", "email contents not in preview"),
+        _ => {}
+    }
+    if s.kind.is_none() {
+        s.push("Note", "email contents not in preview");
     }
     s
 }
@@ -239,17 +294,14 @@ fn show_draft_message(s: &mut ApprovalSummary, raw: &str, has_thread_id: bool) {
         .decode(raw)
         .or_else(|_| GeneralPurpose::new(&base64::alphabet::STANDARD, CONFIG).decode(raw));
     if let Ok(mail) = mail {
-        let before = s.details.len();
         populate_from_mime(s, &mail, has_thread_id);
-        if s.details.len() > before {
-            s.kind = Some(SummaryKind::Email);
-        }
     }
 }
 
 /// Map a parsed RFC822 message onto the summary's detail fields. `has_thread_id`
 /// is true when the send/draft request carried a Gmail `threadId`.
 fn populate_from_mime(s: &mut ApprovalSummary, decoded: &[u8], has_thread_id: bool) {
+    let before = s.details.len();
     let msg = mime::parse(decoded);
     // Thread context leads — it frames the recipients and body that follow. A
     // send is threaded when Gmail's `threadId` is set or the message carries a
@@ -285,6 +337,9 @@ fn populate_from_mime(s: &mut ApprovalSummary, decoded: &[u8], has_thread_id: bo
     }
     if let Some(body) = msg.body {
         s.push_clamped("Body", body, MAX_SNIPPET_LEN);
+    }
+    if s.details.len() > before {
+        s.kind = Some(SummaryKind::Email);
     }
 }
 
