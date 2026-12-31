@@ -246,13 +246,16 @@ describe("setPartialGrantParams", () => {
   });
 
   // `meeting:read` is Zoom's older name: the app does not describe it, and
-  // reading meetings works by it.
-  it.each([
-    ["monday", ["account:read"], "1"],
+  // reading meetings works by it. `account:read` and `workspaces:write` let
+  // monday requests through that no tool here is for.
+  it.each<[string, string[], string | null]>([
+    ["gmail", ["openid"], "1"],
     ["zoom", ["user:read", "meeting:read"], null],
     ["monday", ["boards:read"], null],
+    ["monday", ["account:read"], null],
+    ["monday", ["me:read", "workspaces:write"], null],
   ])(
-    "%s with %j: says so only when no tool works",
+    "%s with %j: says so only when nothing can work",
     (provider, granted, said) => {
       const p = new URLSearchParams();
       setPartialGrantParams(p, provider, granted, {

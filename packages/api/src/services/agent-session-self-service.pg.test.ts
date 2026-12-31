@@ -540,6 +540,42 @@ describe.skipIf(!PROOF_URL)(
         });
       });
 
+      // Every query is the same request to the gateway, so the vault's own
+      // page lists them all while one can be used. The agent is told only
+      // the one monday would answer.
+      it("tells an agent only the actions its connection can use, not the ones that share a request with them", async () => {
+        const id = `${P}monday`;
+        await db.appConnection.create({
+          data: {
+            id,
+            provider: "monday",
+            label: "monday.com",
+            credentials: STORED_VALUE,
+            status: "connected",
+            scope: "workspace",
+            workspaceId: VAULT,
+            scopes: ["boards:read"],
+          },
+        });
+        await allow(
+          { table: "connection", id, provider: "monday" },
+          { service: "allow", tools: [] },
+        );
+        const detail = await self.getAgentSessionService(
+          await sessionWith([id]),
+          id,
+        );
+        expect(detail.actions).toEqual([
+          {
+            tool: "query_boards",
+            name: expect.any(String),
+            description: expect.any(String),
+            class: "read",
+            level: "allow",
+          },
+        ]);
+      });
+
       it("answers a key one level for everything, and no actions", async () => {
         await allow(
           { table: "secret", id: KEY_A },

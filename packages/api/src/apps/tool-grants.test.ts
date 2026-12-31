@@ -51,6 +51,7 @@ describe("ungrantedClasses", () => {
     ["twilio", ["twilio:checked", "twilio:read_messages"]],
     ["cloudflare", ["cloudflare:checked", "cloudflare:dns_read"]],
     ["zoom", ["meeting:read:list_meetings"]],
+    ["monday", ["boards:read"]],
   ])(
     "%s: does not say it of a grant that may hold more",
     (provider, scopes) => {
@@ -63,6 +64,14 @@ describe("ungrantedClasses", () => {
       expect(ungrantedClasses(provider, scopes)).toEqual([]);
     },
   );
+
+  // monday makes a workspace with `workspaces:write`, and no tool here is
+  // for it: no tool can be used, and the connection still can.
+  it("does not say it of an app set up at its provider when no tool here can be used", () => {
+    const scopes = ["me:read", "workspaces:write"];
+    expect(usable("monday", scopes)).toEqual([]);
+    expect(ungrantedClasses("monday", scopes)).toEqual([]);
+  });
 });
 
 describe("ungrantedTools", () => {

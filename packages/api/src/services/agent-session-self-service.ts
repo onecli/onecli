@@ -286,10 +286,13 @@ export const listAgentSessionAccounts = async (
   }));
 };
 
-/** An action the session's connection can use. `granted` would only ever be
- *  true here, and `fallsTo` is for whoever sets the levels: an agent is told
- *  neither. */
-export type SessionAction = Omit<ToolPermission, "granted" | "fallsTo">;
+/** An action the session's connection can use. `granted` and `usable` would
+ *  only ever be true here, and `fallsTo` is for whoever sets the levels: an
+ *  agent is told none of them. */
+export type SessionAction = Omit<
+  ToolPermission,
+  "granted" | "usable" | "fallsTo"
+>;
 
 /** A service of the session's, with what it may do there action by action. */
 export interface SessionOwnServiceDetail extends SessionOwnService {
@@ -336,7 +339,7 @@ export const getAgentSessionService = async (
     otherReads: service.permissions.otherReads,
     otherWrites: service.permissions.otherWrites,
     actions: service.permissions.tools
-      .filter(({ granted }) => granted)
+      .filter(({ usable }) => usable)
       .map(({ tool, name, description, class: cls, level }) => ({
         tool,
         name,

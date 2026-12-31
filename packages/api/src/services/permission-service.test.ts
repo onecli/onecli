@@ -122,6 +122,7 @@ describe("servicePermissionsFrom", () => {
       class: "read",
       level: "ask",
       granted: true,
+      usable: true,
       fallsTo: "otherReads",
     });
     expect(byTool.get("create_pull")?.level).toBe("allow");
@@ -430,6 +431,7 @@ describe("summarize", () => {
             class: "read",
             level: "allow",
             granted: true,
+            usable: true,
             fallsTo: "otherReads",
           },
           {
@@ -439,6 +441,7 @@ describe("summarize", () => {
             class: "write",
             level: "ask",
             granted: true,
+            usable: true,
             fallsTo: "otherWrites",
           },
           {
@@ -448,6 +451,7 @@ describe("summarize", () => {
             class: "write",
             level: "ask",
             granted: true,
+            usable: true,
             fallsTo: "otherWrites",
           },
           {
@@ -457,6 +461,7 @@ describe("summarize", () => {
             class: "write",
             level: "never",
             granted: true,
+            usable: true,
             fallsTo: "otherWrites",
           },
           {
@@ -466,6 +471,7 @@ describe("summarize", () => {
             class: "read",
             level: null,
             granted: true,
+            usable: true,
             fallsTo: "otherReads",
           },
         ],

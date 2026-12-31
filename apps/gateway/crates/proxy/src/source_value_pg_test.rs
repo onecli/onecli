@@ -872,6 +872,7 @@ async fn source_value_pg_a_release_reads_the_second_key_the_call_carries() {
             is_llm_host: false,
             winning_connection_id: None,
             injected_secret_ids: &carried,
+            approved_with: &[],
             limited: crate::connect::HeldLimit::default(),
         };
         assert_eq!(

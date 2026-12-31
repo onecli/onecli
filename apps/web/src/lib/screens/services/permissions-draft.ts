@@ -272,9 +272,12 @@ export const notGrantedOf = (
 /**
  * Whether the connection can use nothing: the app has tools, and the person
  * gave it no permission that any of them works with. Its other requests are
- * then not an agent's to make either, so no level is shown for them.
+ * then not an agent's to make either, so no level is shown for them. Never
+ * for an app set up at its provider: a permission it holds can let a request
+ * through that none of the tools is for.
  */
 export const nothingUsable = (permissions: ServicePermissions): boolean =>
+  permissions.grantSetAtApp !== true &&
   permissions.tools.length > 0 &&
   permissions.tools.every((tool) => tool.granted === false);
 

@@ -26,6 +26,7 @@ use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 use cache::CacheStore;
+use common::service_ref::{ServiceKind, ServiceRef};
 use context::credentials::{self, Family, PepperMatch};
 use crypto::owners;
 use inject::secret_inject;
@@ -481,6 +482,7 @@ impl OpenCall {
             is_llm_host: self.is_llm_host,
             winning_connection_id: self.winning_connection_id.as_deref(),
             injected_secret_ids: &self.injected_secret_ids,
+            approved_with: &[],
             limited: HeldLimit {
                 limit: self.access_limit.as_ref(),
                 host: &self.host,
@@ -625,8 +627,9 @@ pub enum Release {
     SessionOver,
     /// Its session is paused: its starter cannot use the vault now.
     SessionPaused,
-    /// The session no longer lists a service the request carries, or the
-    /// vault's permissions no longer let the request out.
+    /// The session no longer lists a service the request carries, that
+    /// service was reconnected or its key replaced, or the vault's
+    /// permissions no longer let the request out.
     NoLongerAllowed,
     /// The question could not be answered. Nothing goes out.
     Unavailable,
@@ -668,6 +671,11 @@ pub struct HeldRequest<'a> {
     pub is_llm_host: bool,
     pub winning_connection_id: Option<&'a str>,
     pub injected_secret_ids: &'a [String],
+    /// The services the call carries, each at the version of the credential
+    /// it waited with ([`ServiceRef::version`]). Read at a release only: a
+    /// person approved the call for that credential, and it is the one that
+    /// goes out. Empty for an open WebSocket, which nobody approved.
+    pub approved_with: &'a [ServiceRef],
     pub limited: HeldLimit<'a>,
 }
 
@@ -690,8 +698,9 @@ pub struct HeldLimit<'a> {
 /// whether an approved request may still go out: an approval answers "may
 /// this call run", not "is this session still allowed to make it". The
 /// session must be live, every service the request carries must still be
-/// one the session may use, the rules must not refuse it now, and it must
-/// be inside what its connection may reach now.
+/// one the session may use and have the credential it had when the call
+/// began to wait, the rules must not refuse it now, and it must be inside
+/// what its connection may reach now.
 pub async fn release_check(engine: &PolicyEngine, held: &HeldRequest<'_>) -> Release {
     let (Some(organization_id), Some(session_id)) = (
         held.proxy_ctx.organization_id.as_deref(),
@@ -731,7 +740,10 @@ pub async fn release_check(engine: &PolicyEngine, held: &HeldRequest<'_>) -> Rel
     };
     // A request that still needs an approval goes, because the approval is
     // what it was held for.
-    if still_allowed(&now, held, Approved::Yes) && within_limit_now(&now, held).await {
+    if same_credentials(&now, held)
+        && still_allowed(&now, held, Approved::Yes)
+        && within_limit_now(&now, held).await
+    {
         Release::Go
     } else {
         Release::NoLongerAllowed
@@ -765,6 +777,23 @@ pub fn still_carried(
         .iter()
         .all(|id| secrets_now.contains(id) && !unread.contains(&id.as_str()))
         && winning_connection_id.is_none_or(|id| now.app_connections.iter().any(|c| c.id == id))
+}
+
+/// Whether every service an approved call carries still has the credential
+/// the call waited with. A person who reconnects an app or gives a key a new
+/// value keeps the service and its id, and may have put another account
+/// behind it: the call would go out as the account of before. A token
+/// refresh moves no version. The same rule as a kept call's
+/// (`kept::Decided`).
+fn same_credentials(now: &ConnectResponse, held: &HeldRequest<'_>) -> bool {
+    let secrets_now = inject::secrets_on_path(&now.injection_rules, held.path);
+    held.approved_with.iter().all(|service| match service.kind {
+        ServiceKind::Secret => secrets_now.contains(&service),
+        ServiceKind::AppConnection => now
+            .app_connections
+            .iter()
+            .any(|row| row.id == service.id && row.account_version == service.version),
+    })
 }
 
 /// Whether a person approved the call being decided again.
@@ -5131,6 +5160,7 @@ mod tests {
                 is_llm_host: false,
                 winning_connection_id: None,
                 injected_secret_ids: &[],
+                approved_with: &[],
                 limited: HeldLimit::default(),
             };
             assert!(matches!(
@@ -7376,6 +7406,7 @@ mod stamp_access_limits_tests {
                 is_llm_host: false,
                 winning_connection_id: Some("c"),
                 injected_secret_ids: &[],
+                approved_with: &[],
                 limited: HeldLimit {
                     limit: before,
                     ..HeldLimit::default()
@@ -7390,6 +7421,64 @@ mod stamp_access_limits_tests {
                 goes,
                 "{before:?} then {now:?}, each request: {each_request}, goes on: {goes_on}"
             );
+        }
+    }
+
+    #[test]
+    fn an_approved_call_goes_only_with_the_credential_it_waited_with() {
+        let ctx = context::ProxyContext {
+            workspace_id: None,
+            organization_id: None,
+            session_id: None,
+            session_name: None,
+            session_token: String::new(),
+            unclaimed_until_ms: None,
+        };
+        let key_rule = |path: &str, id: &str, version: i32| InjectionRule {
+            path_pattern: path.to_string(),
+            injections: Vec::new(),
+            secret: None,
+            llm: None,
+            service: Some(ServiceRef::secret(id).at(version)),
+            allow_plain_http: false,
+        };
+        let now = ConnectResponse {
+            app_connections: vec![db::AppConnectionRow {
+                account_version: 2,
+                ..conn("c")
+            }],
+            injection_rules: vec![key_rule("*", "k", 5), key_rule("/other/*", "off", 1)],
+            ..Default::default()
+        };
+        let app = |version| ServiceRef::app_connection("c").at(version);
+        let key = |version| ServiceRef::secret("k").at(version);
+        let cases: [(Vec<ServiceRef>, bool); 8] = [
+            (vec![], true),
+            (vec![app(2)], true),
+            (vec![app(1)], false),
+            (vec![key(5)], true),
+            (vec![key(4)], false),
+            (vec![app(2), key(5)], true),
+            // One of the two was replaced.
+            (vec![app(2), key(4)], false),
+            // A key of another path is not the one this call carries.
+            (vec![ServiceRef::secret("off").at(1)], false),
+        ];
+        for (approved_with, goes) in cases {
+            let held = HeldRequest {
+                proxy_ctx: &ctx,
+                policy_host: "api.example.com",
+                method: "POST",
+                path: "/a",
+                body: policy::ConditionBody::None,
+                has_injections: true,
+                is_llm_host: false,
+                winning_connection_id: None,
+                injected_secret_ids: &[],
+                approved_with: &approved_with,
+                limited: HeldLimit::default(),
+            };
+            assert_eq!(same_credentials(&now, &held), goes, "{approved_with:?}");
         }
     }
 

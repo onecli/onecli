@@ -7,6 +7,7 @@ import {
   missingPermissionTools,
   ungrantedClasses,
   ungrantedTools,
+  unusableTools,
   type MissingPermissionTools,
 } from "../apps/tool-grants";
 import {
@@ -129,6 +130,13 @@ export interface ToolPermission {
    * that request.
    */
   granted: boolean;
+  /**
+   * Whether the connection can use this very tool (`unusableTools`): false
+   * for every tool that is not `granted`, and for one that is only because
+   * it is the same request as another. For a list of what works, as an
+   * agent is told. It is in no answer.
+   */
+  usable: boolean;
   /** The level that decides the tool when it has none of its own. */
   fallsTo: ToolFallback;
 }
@@ -366,6 +374,7 @@ export const servicePermissionsFrom = (
   // longer lists has no class to show, so it is left out.
   const tools: ToolPermission[] = [];
   const ungranted = ungrantedTools(service.provider, service.scopes);
+  const unusable = unusableTools(service.provider, service.scopes);
   const labels = toolLabelsOf(service.provider);
   const fallbacks = toolFallbacksOf(service.provider);
   for (const [tool, cls] of toolClassesOf(service.provider)) {
@@ -385,6 +394,7 @@ export const servicePermissionsFrom = (
       class: cls,
       level,
       granted: !ungranted.has(tool),
+      usable: !unusable.has(tool),
       fallsTo,
     });
   }

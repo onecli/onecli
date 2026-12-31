@@ -22,6 +22,7 @@ const levels = (
     class: cls,
     level: tools?.[cls] ?? null,
     granted: true,
+    usable: true,
     fallsTo: cls === "read" ? "otherReads" : "otherWrites",
   })),
   notGranted: [],

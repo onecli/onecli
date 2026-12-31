@@ -18,6 +18,7 @@ use crate::connect::{unlisted_app_for, withheld_for, OutOfSession, PolicyEngineE
 use approval::hold::HoldOutcome;
 use approval::{ApprovalStore, PendingApproval, APPROVAL_TIMEOUT_SECS};
 use cache::CacheStore;
+use common::service_ref::ServiceRef;
 use inject::default_interceptions;
 use policy::PolicyDecision;
 
@@ -1792,6 +1793,11 @@ async fn forward_request_metered<B: RequestBody>(
                 } => {
                     // The approval says this call may run. Whether the
                     // session may still make it is asked again, now.
+                    let approved_with: Vec<ServiceRef> = rules
+                        .winning_connection()
+                        .into_iter()
+                        .chain(injected_secrets.iter().map(|&secret| secret.clone()))
+                        .collect();
                     let release = release
                         .release(
                             engine,
@@ -1807,6 +1813,7 @@ async fn forward_request_metered<B: RequestBody>(
                                 is_llm_host: policy::is_llm_host(host),
                                 winning_connection_id: rules.winning_connection_id.as_deref(),
                                 injected_secret_ids: &injected_secret_ids,
+                                approved_with: &approved_with,
                                 limited: crate::connect::HeldLimit {
                                     limit: rules.access_limit.as_ref(),
                                     host,

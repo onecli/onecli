@@ -1,5 +1,5 @@
 import { cryptoService } from "@onecli/api/lib/crypto";
-import { describe, expect } from "vitest";
+import { describe, expect, vi } from "vitest";
 
 import { flushVaultCache } from "../src/control.js";
 import type { WorldSpec } from "../src/fixtures.js";
@@ -21,7 +21,8 @@ import { scenario, type Cx } from "../src/scenario.js";
 
 /**
  * What a person approved, and the answers kept for a session, hold for the
- * credential they were for.
+ * credential they were for. So does an approval of a call that waits on its
+ * connection, which holds the credential it began with.
  *
  * A person who reconnects an app, or gives a key a new value, keeps the
  * service and its id, and may have put another account behind it. A call
@@ -44,6 +45,11 @@ const WRITE: AgentCall = {
   path: "/user/repos",
   headers: { "content-type": "application/json" },
   body: JSON.stringify({ name: "web" }),
+};
+/** The same, waiting on its connection, as a chat app's call does. */
+const HELD: AgentCall = {
+  ...WRITE,
+  headers: { ...WRITE.headers, "x-onecli-keep": "false" },
 };
 const READ: AgentCall = { method: "GET", path: "/user/repos?page=2" };
 
@@ -113,6 +119,8 @@ const KEY: Service = {
   },
 };
 
+type Answer = ReturnType<typeof send>;
+
 /** Run `scene` with a session whose every call to the provider asks. */
 const atProvider = async (
   cx: Cx,
@@ -123,6 +131,8 @@ const atProvider = async (
     run: (n: number) => Route;
     /** Send, and expect the call to wait for a person. */
     asks: (call: AgentCall, route?: Route) => Promise<string>;
+    /** Send, and expect the call to wait for a person on its connection. */
+    holds: (call: AgentCall) => Promise<{ id: string; answer: Answer }>;
     approve: (id: string, how?: "approve_command") => Promise<void>;
     /** Store another credential, then flush as the API does. */
     change: (token: string, by: By) => Promise<void>;
@@ -174,6 +184,21 @@ const atProvider = async (
       run: (n) => ({ ...route, user: runWords(runId(n), COMMAND) }),
       asks: async (call, by = route) =>
         expectPending(await send(by, call), of).approvalId,
+      holds: async (call) => {
+        const answer = send(route, call);
+        // Read by the scene: never an unhandled rejection before that.
+        answer.catch(() => undefined);
+        const [waiting] = await vi.waitFor(
+          async () => {
+            const rows = await waitingFor(gw.origin, actor);
+            expect(rows).toHaveLength(1);
+            return rows;
+          },
+          { timeout: 15_000, interval: 100 },
+        );
+        if (!waiting) throw new Error("no call waits");
+        return { id: waiting.id, answer };
+      },
       approve: async (id, how) => {
         const res = await decide(gw.origin, id, actor, how ?? "approve");
         expect(res.status, res.text).toBe(200);
@@ -219,6 +244,33 @@ for (const service of [APP, KEY]) {
           await at.approve(second);
           const answered = await send(at.route, WRITE);
           expect(answered.json()).toEqual({ account: `Bearer ${SECOND}` });
+          expect(at.seen()).toEqual([SECOND]);
+        }),
+    );
+
+    scenario(
+      "a call that waits on its connection is not sent once approved",
+      (cx) =>
+        atProvider(cx, service, async (at) => {
+          const { id, answer } = await at.holds(HELD);
+          await at.change(SECOND, "person");
+          await at.approve(id);
+
+          const refused = await answer;
+          expect(refused.status, refused.body).toBe(403);
+          expect(refused.json()).toMatchObject({
+            error: "approval_no_longer_valid",
+            approval_id: id,
+          });
+          expect(at.seen()).toEqual([]);
+
+          // Sent anew it asks again, and goes out as the second.
+          const again = await at.holds(HELD);
+          expect(again.id).not.toBe(id);
+          await at.approve(again.id);
+          expect((await again.answer).json()).toEqual({
+            account: `Bearer ${SECOND}`,
+          });
           expect(at.seen()).toEqual([SECOND]);
         }),
     );
@@ -270,6 +322,20 @@ for (const service of [APP, KEY]) {
           }
           expect(await waitingFor(at.origin, at.actor)).toEqual([]);
           expect(at.seen()).toEqual([REFRESHED]);
+        }),
+    );
+
+    scenario(
+      "a call that waits on its connection is sent once approved",
+      (cx) =>
+        atProvider(cx, service, async (at) => {
+          const { id, answer } = await at.holds(HELD);
+          await at.change(REFRESHED, "refresh");
+          await at.approve(id);
+
+          // It goes out with the token it began to wait with.
+          expect((await answer).json()).toEqual({ account: `Bearer ${FIRST}` });
+          expect(at.seen()).toEqual([FIRST]);
         }),
     );
 

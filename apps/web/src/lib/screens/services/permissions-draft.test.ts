@@ -561,6 +561,14 @@ describe("the groups of an app's tools", () => {
         tools: PARTIAL.tools.map((tool) => ({ ...tool, granted: false })),
       }),
     ).toBe(true);
+    // Set up at its provider: it may hold a permission no tool here is for.
+    expect(
+      nothingUsable({
+        ...PARTIAL,
+        tools: PARTIAL.tools.map((tool) => ({ ...tool, granted: false })),
+        grantSetAtApp: true,
+      }),
+    ).toBe(false);
     // A key has no tools, and an older API says nothing of them.
     expect(nothingUsable(KEY)).toBe(false);
     expect(nothingUsable(APP)).toBe(false);

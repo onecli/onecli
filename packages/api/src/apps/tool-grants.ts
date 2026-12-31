@@ -135,7 +135,9 @@ const permissionsAreAll = (provider: string): boolean =>
 
 /**
  * The classes a connection can do nothing of, its other requests included:
- * both when it can use no tool, and reads or writes alone when it can use
+ * both when it can use no tool (but never for an app set up at its provider:
+ * a permission it holds lets a request through, whether a tool here needs
+ * that permission or not), and reads or writes alone when it can use
  * none of the tools of that class and no permission could let another
  * request of it through. A class is what a request does, not its method: a
  * connection that cannot write can still read with a POST.
@@ -144,6 +146,7 @@ export const ungrantedClasses = (
   provider: string,
   grantedScopes: readonly string[] | null | undefined,
 ): ToolClass[] => {
+  if (setAtProvider(provider)) return [];
   const ungranted = ungrantedTools(provider, grantedScopes);
   if (ungranted.size === 0) return [];
   const tools = [...toolClassesOf(provider)];
