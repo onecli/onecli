@@ -20,7 +20,7 @@
 //! instance of a cloud deployment sees them, and a self-hosted gateway keeps
 //! them in its memory. A rest is a hint about the provider, never a
 //! credential: losing one only costs a refused try. A refused sign-in keeps
-//! a salted HMAC tag of the value that was refused ([`RefusedValue`]), which
+//! a salted HMAC tag of the value that was refused (`RefusedValue`), which
 //! tells a new value from it and gives nothing of it back.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -405,7 +405,7 @@ fn ttl_secs(wakes_ms: u64, now: SystemTime) -> u64 {
 
 /// Rest the key `sent` went with for `rest` from `now`: the requests that
 /// follow start past it until it wakes, while its value is the one that was
-/// sent ([`Rest::holds_for`]). A late answer for an older value never cuts a
+/// sent (`Rest::holds_for`). A late answer for an older value never cuts a
 /// newer value's running rest short: a refused sign-in of the old value is
 /// that value's alone, and a limit of the account replaces the newer rest
 /// only when it lasts longer. A refused sign-in at the same version (a key
@@ -490,7 +490,7 @@ pub struct KeyRest {
 /// The rests still running at `now` of `keys` (an id with the version of
 /// its value now) in one organization, in the order given. A key of another
 /// organization reads nothing, and a refused sign-in reads nothing once the
-/// value changed ([`Rest::holds_for`]). The reads run together. `Err` when
+/// value changed (`Rest::holds_for`). The reads run together. `Err` when
 /// the store could not be read: no rest is known, which is not the same as
 /// none.
 pub async fn rests_of(
@@ -548,7 +548,7 @@ fn passed_key(organization_id: &str, session_id: &str) -> String {
     format!("llm-pass:{organization_id}:{session_id}")
 }
 
-/// Start `session_id`'s next requests past `key_ids` for [`PASS_OVER`]: keys
+/// Start `session_id`'s next requests past `key_ids` for `PASS_OVER`: keys
 /// that refused a request of this session for a reason of the request's own
 /// (they rest nothing), when the key after them asks a person. The agent's
 /// retry then goes with that key and is held for its approval, where it
@@ -735,7 +735,7 @@ pub fn sent_key<'a>(rules: &'a [InjectionRule], path: &str) -> Option<&'a Inject
 
 /// The request body, kept whole to be sent again with another key, and
 /// the body to send first. `None` for a body longer than [`MAX_KEPT_BODY`],
-/// or not all come within [`KEEP_WITHIN`]: it is sent once, as a stream,
+/// or not all come within `KEEP_WITHIN`: it is sent once, as a stream,
 /// what was read of it first.
 pub async fn keep_body(
     body: reqwest::Body,

@@ -5,8 +5,8 @@
 //! `external_sources` row). A key whose value comes from a source holds one
 //! [`SourceRef`] into it, resolved at request time through the key's own
 //! vault. Each provider implements [`SourceProvider`] on the same two
-//! pieces: a per-vault session map ([`session`]) that re-checks the row on
-//! every use, and a value cache inside each session ([`value_cache`]).
+//! pieces: a per-vault session map (`session`) that re-checks the row on
+//! every use, and a value cache inside each session (`value_cache`).
 //! [`ExternalSourceService`] routes every operation to its provider.
 //!
 //! Adding a provider is one module here: its [`SourceProvider`], its
@@ -380,7 +380,7 @@ impl ExternalSourceService {
     }
 
     /// The value `raw` names in the vault's `provider` source. Never one a
-    /// header could not carry ([`header_safe`]), whatever the provider gives.
+    /// header could not carry (`header_safe`), whatever the provider gives.
     pub async fn resolve(
         &self,
         vault_id: &str,
@@ -421,7 +421,7 @@ impl ExternalSourceService {
 
     /// A destination refused the value `raw` gave: drop it, so the next
     /// request reads the provider again. At most once per key in
-    /// [`REFUSAL_WINDOW`], so a destination that refuses every value does
+    /// `REFUSAL_WINDOW`, so a destination that refuses every value does
     /// not turn each request into a provider read. Answers whether it
     /// dropped anything, so the caller drops what would replay it too.
     /// A drop is sent to the other gateway processes as well, one message

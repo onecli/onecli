@@ -26,7 +26,7 @@ pub struct Login {
     /// The connection the agent named; statements are judged as its traffic.
     pub connection_id: String,
     /// Which sign-in of that connection this login was made with
-    /// ([`db::AppConnectionRow::account_version`]).
+    /// (`db::AppConnectionRow::account_version`).
     pub account_version: i32,
     /// Its label in the dashboard, for logs and approval cards.
     pub connection_label: Option<String>,

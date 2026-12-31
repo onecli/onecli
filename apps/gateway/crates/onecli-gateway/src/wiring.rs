@@ -93,7 +93,7 @@ pub(crate) type StartupCheck = Box<dyn FnOnce(&Deployment<'_>) -> Result<()> + S
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Deployment<'a> {
     /// The shared store's URL, when one is configured (see
-    /// [`Hooks::shared_store_url`]). Never log it: it may carry a password.
+    /// `Hooks::shared_store_url`). Never log it: it may carry a password.
     pub shared_store: Option<&'a str>,
 }
 

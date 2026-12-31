@@ -268,7 +268,7 @@ impl PublicCert {
     }
 
     /// Read the files again every [`RELOAD_INTERVAL`], and report the days
-    /// left every [`REPORT_INTERVAL`], for as long as the process runs.
+    /// left every `REPORT_INTERVAL`, for as long as the process runs.
     pub fn watch(self: &Arc<Self>) {
         let this = Arc::clone(self);
         tokio::spawn(async move {

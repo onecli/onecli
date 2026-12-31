@@ -1095,7 +1095,7 @@ const INJECTION_ONLY_SOURCE: &str = "equipment";
 
 impl PolicyRuleV2Row {
     /// Whether this rule only selects a credential to inject
-    /// ([`INJECTION_ONLY_SOURCE`]). The block and allow engine must not see
+    /// (`INJECTION_ONLY_SOURCE`). The block and allow engine must not see
     /// such a rule: its secret target would permit the secret's host.
     #[must_use]
     pub fn is_injection_only(&self) -> bool {

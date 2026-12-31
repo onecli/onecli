@@ -3164,7 +3164,7 @@ fn auth_failure_guidance(
 /// for, as (stable error code, response). The agent named the host itself,
 /// so a request the gateway adds nothing to would make it an open relay:
 /// nothing is sent, and the answer says why in the words an upstream's
-/// refusal of the same request gets ([`auth_failure_guidance`]). A 403,
+/// refusal of the same request gets (`auth_failure_guidance`). A 403,
 /// or the 421 of a service bound to another host.
 pub fn no_credential_refusal(
     host: &str,

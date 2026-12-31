@@ -15,7 +15,7 @@
 //! the body whole (Salesforce, Zendesk), or its format is not documented.
 //!
 //! Every header stays, and so does the status, but for the services whose
-//! clients read an error's words only under another one ([`Shape::status`]).
+//! clients read an error's words only under another one (`Shape::status`).
 //! The upstream's answers pass as they are.
 
 use http_body_util::{BodyExt, Either, Full};
