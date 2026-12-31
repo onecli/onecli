@@ -58,6 +58,8 @@ pub(crate) enum CurrentShape {
     /// body's `Metadata` (a whole new version) compares with the one
     /// record's `Metadata`.
     SalesforceFlowQuery,
+    /// An ID-only Gmail send needs the saved message itself.
+    GmailDraft,
 }
 
 impl ChangeHint {
@@ -76,7 +78,7 @@ impl ChangeHint {
 }
 
 /// A path the gateway may read back as is: plain segments only.
-fn safe_path(path: &str) -> bool {
+pub(crate) fn safe_path(path: &str) -> bool {
     path.starts_with('/')
         && !path.contains("//")
         && path.split('/').all(|s| {
@@ -111,6 +113,10 @@ impl ApprovalSummary {
         };
         let (new, old) = match hint.shape {
             CurrentShape::Same => (new, old),
+            CurrentShape::GmailDraft => {
+                super::gmail::show_stored_draft(self, &new, &old);
+                return;
+            }
             CurrentShape::SalesforceFlowQuery => {
                 // The query asks for one record; any other answer is not
                 // the version it names.

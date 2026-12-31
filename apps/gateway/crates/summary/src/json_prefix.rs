@@ -113,9 +113,15 @@ impl<'a> Cursor<'a> {
     /// character it stands for, so a lower bound on the string's length.
     /// `None` when the cursor is not on an unclosed string.
     pub(crate) fn open_string_len(&self) -> Option<usize> {
+        self.open_string().map(|(_, len)| len)
+    }
+
+    /// The bytes of an unclosed string as written and their unescaped length.
+    pub(crate) fn open_string(&self) -> Option<(&'a [u8], usize)> {
         let rest = self.body.get(self.pos..)?;
         let start = rest.iter().position(|b| !is_json_space(*b))?;
-        let mut text = rest[start..].strip_prefix(b"\"")?;
+        let raw = rest[start..].strip_prefix(b"\"")?;
+        let mut text = raw;
         let mut len = 0;
         while let Some((&b, tail)) = text.split_first() {
             text = match b {
@@ -126,7 +132,7 @@ impl<'a> Cursor<'a> {
             };
             len += 1;
         }
-        Some(len)
+        Some((raw, len))
     }
 
     /// The next byte past whitespace, not consumed. `Cut` at the body's end.

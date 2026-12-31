@@ -8,9 +8,16 @@
 //!
 //! Registered as the `"gmail"` summarizer in [`super::summarizer`].
 
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+use base64::Engine;
+use serde::de::IgnoredAny;
+use serde_json::Value;
+
+use super::change::{safe_path, CurrentShape};
+use super::json_prefix::{self, Cursor, Stop};
 use super::{
-    last_segment, mime, parse_json, path_segment_before, ApprovalSummary, RequestSummarizer,
-    SummaryKind, SummaryRequest, MAX_SNIPPET_LEN,
+    last_segment, mime, parse_json, path_segment_before, ApprovalSummary, ChangeHint,
+    RequestSummarizer, SummaryKind, SummaryRequest, MAX_SNIPPET_LEN,
 };
 
 pub(super) struct Gmail;
@@ -46,7 +53,7 @@ impl RequestSummarizer for Gmail {
         }
 
         if m == "POST" && base.ends_with("/drafts/send") {
-            return Some(ApprovalSummary::new("Send existing draft"));
+            return Some(send_draft(req));
         }
 
         if m == "POST" && base.ends_with("/trash") {
@@ -166,9 +173,135 @@ fn read_draft_or_thread(req: &SummaryRequest<'_>) -> Option<ApprovalSummary> {
     Some(s)
 }
 
+#[derive(Default)]
+struct Draft<'a> {
+    id: Option<String>,
+    raw: Option<DraftMail<'a>>,
+    has_thread_id: Option<bool>,
+}
+
+enum DraftMail<'a> {
+    Whole(String),
+    Prefix(&'a [u8]),
+}
+
+impl<'a> Draft<'a> {
+    fn read(&mut self, body: &'a [u8]) -> json_prefix::Read<()> {
+        let mut cur = Cursor::new(body);
+        let mut fields = cur.enter(b'{')?;
+        while cur.next(&mut fields)? {
+            match cur.key()?.as_str() {
+                "id" if self.id.is_none() => self.id = Some(cur.value()?),
+                "message" if self.raw.is_none() => self.read_message(&mut cur)?,
+                _ => return Err(Stop::Bad),
+            }
+        }
+        cur.finish()
+    }
+
+    fn read_message(&mut self, cur: &mut Cursor<'a>) -> json_prefix::Read<()> {
+        let mut fields = cur.enter(b'{')?;
+        while cur.next(&mut fields)? {
+            match cur.key()?.as_str() {
+                "raw" if self.raw.is_none() => match cur.value() {
+                    Ok(raw) => self.raw = Some(DraftMail::Whole(raw)),
+                    Err(Stop::Cut) => {
+                        self.raw = cur.open_string().map(|(raw, _)| DraftMail::Prefix(raw));
+                        return Err(Stop::Cut);
+                    }
+                    Err(Stop::Bad) => return Err(Stop::Bad),
+                },
+                "threadId" if self.has_thread_id.is_none() => {
+                    self.has_thread_id = Some(cur.value::<Option<String>>()?.is_some());
+                }
+                "threadId" | "raw" => return Err(Stop::Bad),
+                _ => {
+                    cur.value::<IgnoredAny>()?;
+                }
+            }
+        }
+        if self.raw.is_none() {
+            return Err(Stop::Bad);
+        }
+        Ok(())
+    }
+}
+
+fn send_draft(req: &SummaryRequest<'_>) -> ApprovalSummary {
+    let mut s = ApprovalSummary::new("Send existing draft");
+    let body = req.body.unwrap_or_default();
+    let mut draft = Draft::default();
+    let read = draft.read(body);
+    let cut = read == Err(Stop::Cut) && body.len() == super::BODY_PEEK;
+    match (draft.id, draft.raw) {
+        (Some(id), None) if read.is_ok() => {
+            s.push("Draft", &id);
+            if body.len() < super::BODY_PEEK {
+                s.change = stored_draft(req.base_path(), &id);
+            }
+            return s;
+        }
+        (id, Some(raw)) if cut || (read.is_ok() && id.is_some()) => {
+            s.action = "Send updated draft".into();
+            if let Some(id) = id {
+                s.push("Draft", id);
+            }
+            let threaded = draft.has_thread_id.unwrap_or(false);
+            match raw {
+                DraftMail::Whole(raw) => show_draft_message(&mut s, &raw, threaded),
+                DraftMail::Prefix(raw) => {
+                    populate_from_mime(&mut s, &mime::decode_b64_prefix(raw), threaded)
+                }
+            }
+        }
+        _ => {}
+    }
+    if s.kind.is_none() {
+        s.push("Note", "email contents not in preview");
+    }
+    s
+}
+
+fn stored_draft(base: &str, id: &str) -> Option<ChangeHint> {
+    let user = base
+        .strip_prefix("/gmail/v1/users/")?
+        .strip_suffix("/drafts/send")?;
+    let path = format!("/gmail/v1/users/{user}/drafts/{id}");
+    let plain_id = !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    (plain_id && !user.contains('/') && safe_path(&path)).then(|| ChangeHint {
+        read_path: format!("{path}?format=raw"),
+        shape: CurrentShape::GmailDraft,
+    })
+}
+
+pub(super) fn show_stored_draft(s: &mut ApprovalSummary, body: &Value, current: &Value) {
+    if !body["id"].is_string() || body["id"] != current["id"] {
+        return;
+    }
+    if let Some(raw) = current["message"]["raw"].as_str() {
+        // Gmail assigns a threadId even to a new draft. Only reply headers indicate a reply.
+        show_draft_message(s, raw, false);
+    }
+}
+
+fn show_draft_message(s: &mut ApprovalSummary, raw: &str, has_thread_id: bool) {
+    const CONFIG: GeneralPurposeConfig =
+        GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent);
+    let mail = GeneralPurpose::new(&base64::alphabet::URL_SAFE, CONFIG)
+        .decode(raw)
+        .or_else(|_| GeneralPurpose::new(&base64::alphabet::STANDARD, CONFIG).decode(raw));
+    if let Ok(mail) = mail {
+        populate_from_mime(s, &mail, has_thread_id);
+    }
+}
+
 /// Map a parsed RFC822 message onto the summary's detail fields. `has_thread_id`
 /// is true when the send/draft request carried a Gmail `threadId`.
 fn populate_from_mime(s: &mut ApprovalSummary, decoded: &[u8], has_thread_id: bool) {
+    let before = s.details.len();
     let msg = mime::parse(decoded);
     // Thread context leads — it frames the recipients and body that follow. A
     // send is threaded when Gmail's `threadId` is set or the message carries a
@@ -204,6 +337,9 @@ fn populate_from_mime(s: &mut ApprovalSummary, decoded: &[u8], has_thread_id: bo
     }
     if let Some(body) = msg.body {
         s.push_clamped("Body", body, MAX_SNIPPET_LEN);
+    }
+    if s.details.len() > before {
+        s.kind = Some(SummaryKind::Email);
     }
 }
 
@@ -546,5 +682,131 @@ Content-Type: text/plain\r\n\r\nreply body";
             summarize("GET", "/gmail/v1/users/me/drafts", None).action,
             "List drafts"
         );
+    }
+
+    const DRAFT: &str = "To: lea@example.com\r\nSubject: Budget\r\n\r\nPlease review";
+
+    #[test]
+    fn draft_send_only_shows_a_matching_draft() {
+        let path = "/gmail/v1/users/me/drafts/send?prettyPrint=false";
+        let body = br#"{"id":"r-42"}"#;
+        let mut s = summarize("POST", path, Some(body));
+        assert_eq!(detail(&s, "Draft"), Some("r-42"));
+        assert_eq!(
+            s.change_hint().map(|h| h.read_path.as_str()),
+            Some("/gmail/v1/users/me/drafts/r-42?format=raw")
+        );
+        let answer = |id: &str| {
+            let raw = base64::engine::general_purpose::URL_SAFE.encode(DRAFT);
+            format!(r#"{{"id":"{id}","message":{{"threadId":"t1","raw":"{raw}"}}}}"#)
+        };
+        for invalid in [
+            answer("r-43"),
+            r#"{"id":"r-42","message":{"raw":"!"}}"#.into(),
+        ] {
+            let mut other = s.clone();
+            other.apply_current(body, invalid.as_bytes());
+            assert_eq!(other.details, s.details);
+            assert_eq!(other.kind, None);
+        }
+        s.apply_current(body, answer("r-42").as_bytes());
+        assert_eq!(s.kind, Some(SummaryKind::Email));
+        assert_eq!(detail(&s, "Body"), Some("Please review"));
+        assert_eq!(detail(&s, "Thread"), None);
+    }
+
+    #[test]
+    fn draft_send_skips_lookups_for_ambiguous_requests() {
+        let send = "/gmail/v1/users/me/drafts/send";
+        for (path, body) in [
+            (send, r#"{"id":"r-42","id":"r-43"}"#),
+            (send, r#"["r-42",null]"#),
+            (send, r#"{"id":"r-42","message":null}"#),
+            (send, r#"{"id":"r-42","message":{"threadId":"t1"}}"#),
+            (send, r#"{"id":"r-42""#),
+            (send, r#"{"id":"../r-42"}"#),
+            (send, r#"{"id":""}"#),
+            ("/gmail/v1/users/a/b/drafts/send", r#"{"id":"r-42"}"#),
+            ("/gmail/v1/users/%2e%2e/drafts/send", r#"{"id":"r-42"}"#),
+            ("/upload/gmail/v1/users/me/drafts/send", r#"{"id":"r-42"}"#),
+        ] {
+            let s = summarize("POST", path, Some(body.as_bytes()));
+            assert!(s.change_hint().is_none(), "{path} {body}");
+        }
+    }
+
+    #[test]
+    fn draft_send_skips_a_lookup_when_the_body_might_be_truncated() {
+        let mut peek = br#"{"id":"r-42"}"#.to_vec();
+        peek.resize(super::super::BODY_PEEK, b' ');
+        let s = summarize("POST", "/gmail/v1/users/me/drafts/send", Some(&peek));
+        assert!(s.change_hint().is_none());
+    }
+
+    #[test]
+    fn draft_send_previews_a_replacement_cut_mid_attachment() {
+        let mail =
+            MULTIPART_EMAIL.replace("iVBORw0KGgoAAAANSUhEUg==", &"A".repeat(crate::BODY_PEEK));
+        let raw = b64url(mail.as_bytes());
+        let body = format!(r#"{{"id":"r-42","message":{{"threadId":"t1","raw":"{raw}"}}}}"#);
+        let peek = &body.as_bytes()[..crate::BODY_PEEK];
+        let s = summarize("POST", "/gmail/v1/users/me/drafts/send", Some(peek));
+        assert!(s.change_hint().is_none());
+        assert_eq!(s.action, "Send updated draft");
+        assert_eq!(s.kind, Some(SummaryKind::Email));
+        assert_eq!(detail(&s, "Draft"), Some("r-42"));
+        assert_eq!(detail(&s, "To"), Some("Lisa <lisa@example.com>"));
+        assert_eq!(detail(&s, "Subject"), Some("Q3 report"));
+        assert_eq!(detail(&s, "Attachments"), Some("screenshot.png"));
+        assert_eq!(detail(&s, "Thread"), Some("\"Q3 report\" (reply)"));
+    }
+
+    #[test]
+    fn draft_send_only_previews_message_raw_when_the_id_is_beyond_the_peek() {
+        let raw = b64url(format!("{DRAFT}{}", "x".repeat(crate::BODY_PEEK)).as_bytes());
+        let preview = |field: &str| {
+            let body = format!(r#"{{"{field}":{{"raw":"{raw}"}},"id":"r-42"}}"#);
+            let peek = &body.as_bytes()[..crate::BODY_PEEK];
+            summarize("POST", "/gmail/v1/users/me/drafts/send", Some(peek))
+        };
+        let s = preview("message");
+        assert_eq!(s.action, "Send updated draft");
+        assert_eq!(detail(&s, "To"), Some("lea@example.com"));
+        assert_eq!(detail(&s, "Draft"), None);
+        assert!(s.change_hint().is_none());
+        assert_eq!(detail(&preview("other"), "To"), None);
+    }
+
+    #[test]
+    fn draft_send_keeps_the_last_bytes_when_only_the_json_braces_are_cut() {
+        let raw = b64url(DRAFT.as_bytes());
+        let body = format!(r#"{{"id":"r-42","message":{{"raw":"{raw}"}}}}"#);
+        let padded = format!("{body:>width$}", width = crate::BODY_PEEK + 2);
+        let peek = &padded.as_bytes()[..crate::BODY_PEEK];
+        let s = summarize("POST", "/gmail/v1/users/me/drafts/send", Some(peek));
+        assert_eq!(detail(&s, "Body"), Some("Please review"));
+        assert!(s.change_hint().is_none());
+    }
+
+    #[test]
+    fn draft_send_previews_the_replacement_without_reading_the_old_draft() {
+        let raw = b64url(DRAFT.as_bytes());
+        let path = "/gmail/v1/users/me/drafts/send";
+        let body = format!(r#"{{"id":"r-42","message":{{"raw":"{raw}"}}}}"#);
+        let s = summarize("POST", path, Some(body.as_bytes()));
+        assert!(s.change_hint().is_none());
+        assert_eq!(detail(&s, "To"), Some("lea@example.com"));
+        assert_eq!(detail(&s, "Body"), Some("Please review"));
+
+        let misplaced = format!(r#"{{"id":"r-42","raw":"{raw}"}}"#);
+        let s = summarize("POST", path, Some(misplaced.as_bytes()));
+        assert!(s.change_hint().is_none());
+        assert_eq!(detail(&s, "To"), None);
+
+        let unreadable = br#"{"id":"r-42","message":{"raw":"!"}}"#;
+        let s = summarize("POST", path, Some(unreadable));
+        assert!(s.change_hint().is_none());
+        assert_eq!(s.action, "Send updated draft");
+        assert_eq!(detail(&s, "Note"), Some("email contents not in preview"));
     }
 }
