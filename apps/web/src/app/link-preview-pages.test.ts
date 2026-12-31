@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { describe, expect, it, vi } from "vitest";
 import {
   APPROVE_PREVIEW,
+  AUTHORIZE_PREVIEW,
   CLAIM_PREVIEW,
   CLI_SIGN_IN_PREVIEW,
   FORGOT_PASSWORD_PREVIEW,
@@ -42,6 +43,11 @@ describe("the card of each page a person is sent", () => {
       "/approve/<vault>/<session>",
       () => import("./(connect)/approve/[vaultId]/[sessionId]/page"),
       APPROVE_PREVIEW,
+    ],
+    [
+      "/authorize/<request>",
+      () => import("./(connect)/authorize/[requestId]/page"),
+      AUTHORIZE_PREVIEW,
     ],
     ["/auth/cli", () => import("./auth/cli/page"), CLI_SIGN_IN_PREVIEW],
     ["/join", () => import("./join/page"), JOIN_PREVIEW],

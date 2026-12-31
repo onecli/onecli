@@ -181,10 +181,26 @@ export interface AppPermissionDefinition {
   /**
    * Marks a catalog whose tools are every request the app can make (a
    * database front door judges each statement as exactly one of them), so
-   * the service's own level never decides a request there. A mark only:
-   * nothing reads it to hide or refuse anything. `/v1` serves it.
+   * the service's own level never decides a request there. It refuses and
+   * hides nothing. Such an app takes one level for requests outside its
+   * tools (`otherSplitOf` in `permission-service.ts`). `/v1` serves it, and
+   * so does a service's permission summary in `/v2`.
    */
   exhaustive?: true;
+  /**
+   * Marks an app where a GET can change data or run code, so the method does
+   * not tell a read from a write: AWS runs any Action as a GET, Salesforce
+   * runs Apex (`executeAnonymous`) and Vertex AI restores a dataset version.
+   * Accepting a shared link (Microsoft Word) is neither, so it is not marked.
+   * Such an app takes one level for requests outside its tools
+   * (`otherSplitOf`): "other writes: Never" would promise what a GET breaks.
+   *
+   * `hosts`: every host the gateway adds the app's credential on, its
+   * tools' and the rest (AWS: two whole zones), as host patterns. A caller
+   * that promises to only read sends no GET there (`getMayChangeData`).
+   * `get-can-write-hosts.test.ts` keeps them the gateway's own.
+   */
+  getCanWrite?: { hosts: readonly string[] };
   /**
    * Marks a catalog whose provider API was checked against its docs and has
    * no GET, outside its read tools, that answers with a credential, runs

@@ -17,6 +17,9 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const SHARED_FILE = resolve(HERE, "../../../openapi/v2.json");
 
 const PERSON_ROUTES: string[] = [
+  // Shows a chat app's request to connect to the person it was sent to.
+  // The request names no organization: the person picks the vault after.
+  "GET /v2/mcp-authorizations/{id}",
   // Renames you: your own user row, no organization involved.
   "PATCH /v2/me",
   // Makes your first organization, so it cannot ask for one. Capped.

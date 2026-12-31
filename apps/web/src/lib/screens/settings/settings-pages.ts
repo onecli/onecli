@@ -22,6 +22,7 @@ export const SETTINGS_PAGES: readonly SettingsPageEntry[] = [
   },
   { page: "settings/apps", title: "App config", adminOnly: true },
   { page: "settings/rules", title: "Rules", adminOnly: true },
+  { page: "settings/mcp", title: "MCP", adminOnly: true },
   { page: "settings/api-keys", title: "API keys" },
   { page: "settings/sign-in", title: "Sign-in", adminOnly: true },
 ];

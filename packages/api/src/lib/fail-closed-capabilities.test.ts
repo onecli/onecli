@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { OLD_CA } from "../testing/gateway-ca-fixture";
 
 // Origin pinning and the CA source are security answers: with private code
 // loaded and nothing installed (a start path that skipped the install), the
@@ -60,7 +61,7 @@ describe("the CA source fails closed", () => {
     const home = mkdtempSync(join(tmpdir(), "ca-home-"));
     const dir = join(home, ".onecli", "gateway");
     process.getBuiltinModule("node:fs").mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "ca.pem"), "PEM-FROM-HOME");
+    writeFileSync(join(dir, "ca.pem"), OLD_CA);
     process.env.HOME = home;
     delete process.env.GATEWAY_CA_PEM_FILE;
     delete process.env.GATEWAY_CA_CERT;
@@ -71,8 +72,8 @@ describe("the CA source fails closed", () => {
     const done = withHomeCa();
     try {
       await load("public");
-      const { loadCaCertificate } = await import("./gateway-ca");
-      expect(loadCaCertificate()).toBe("PEM-FROM-HOME");
+      const { loadPublishedCa } = await import("./gateway-ca");
+      expect(loadPublishedCa()?.pem).toBe(OLD_CA);
     } finally {
       done();
     }
@@ -82,8 +83,8 @@ describe("the CA source fails closed", () => {
     const done = withHomeCa();
     try {
       await load("private-uninstalled");
-      const { loadCaCertificate } = await import("./gateway-ca");
-      expect(loadCaCertificate()).toBeNull();
+      const { loadPublishedCa } = await import("./gateway-ca");
+      expect(loadPublishedCa()).toBeNull();
     } finally {
       done();
     }

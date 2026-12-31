@@ -114,7 +114,10 @@ export const VaultServicesBody = ({
             />
             <Button
               variant="brand"
-              onClick={(event) => addService(event.currentTarget)}
+              // Opens where the list is: on API keys, the API key tab.
+              onClick={(event) =>
+                addService(event.currentTarget, serviceKindTab(kind).add.start)
+              }
             >
               <Plus aria-hidden="true" />
               Add service

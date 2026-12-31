@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use super::nested::{self, Leaf, Reading};
+use super::redact::mask_text;
 use super::{clamp, one_line, ApprovalDetail, ApprovalSummary, MAX_SNIPPET_LEN, MAX_VALUE_LEN};
 
 /// Most changed values a card leads with.
@@ -323,16 +324,23 @@ fn detail(label: impl Into<String>, value: String) -> ApprovalDetail {
 }
 
 /// One changed value: a secret only says it changes, a text with line
-/// breaks reads as a line diff, anything else as `old → new`.
+/// breaks reads as a line diff, anything else as `old → new`. What is secret
+/// in a text is masked before the two are cut to what differs, where the
+/// name that marks it may be left out.
 fn changed_value(old: &Leaf, new: &Leaf) -> String {
+    const HIDDEN: &str = "changes (value hidden)";
     if old.secret || new.secret {
-        return "changes (value hidden)".to_string();
+        return HIDDEN.to_string();
     }
-    let (o, n) = (full_text(old), full_text(new));
+    let (was, is) = (full_text(old), full_text(new));
+    let (o, n) = (mask_text(was), mask_text(is));
+    if o == n && was != is {
+        return HIDDEN.to_string();
+    }
     if o.contains('\n') || n.contains('\n') {
-        line_diff(o, n)
+        line_diff(&o, &n)
     } else {
-        arrow(o, n, MAX_VALUE_LEN / 2)
+        arrow(&o, &n, MAX_VALUE_LEN / 2)
     }
 }
 
@@ -608,6 +616,35 @@ mod tests {
             true
         )
         .is_none());
+    }
+
+    /// A long address is cut to where the two differ, past the name that
+    /// marks its credential: it is masked before the cut.
+    #[test]
+    fn a_changed_urls_credential_is_masked_before_it_is_cut() {
+        let url = |key: &str, page: u8| {
+            format!(
+                "https://x.test/{}?key={key}&page={page}",
+                "docs/".repeat(24)
+            )
+        };
+        let shown = |old: &str, new: &str| {
+            let mut s = summary_with(CurrentShape::Same);
+            s.apply_current(
+                json!({ "hook": new }).to_string().as_bytes(),
+                json!({ "hook": old }).to_string().as_bytes(),
+            );
+            let row = s.details.iter().find(|d| d.label == "Hook");
+            row.map(|d| d.value.clone()).unwrap()
+        };
+        assert_eq!(
+            shown(&url("OLD", 1), &url("LIVE", 1)),
+            "changes (value hidden)"
+        );
+        let both = shown(&url("OLD", 1), &url("LIVE", 2));
+        assert!(both.contains("key=***&page=1 →"), "{both}");
+        assert!(both.ends_with("key=***&page=2"), "{both}");
+        assert!(!both.contains("OLD") && !both.contains("LIVE"), "{both}");
     }
 
     #[test]

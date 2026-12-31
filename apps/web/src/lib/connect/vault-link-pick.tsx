@@ -1,17 +1,15 @@
 "use client";
 
-import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { Button } from "@onecli/ui/components/button";
-import { useCatalogApps, useVaultPick } from "@/hooks/use-vault-pick";
-import { useMe } from "@/hooks/use-me";
+import { useCatalogApps } from "@/hooks/use-vault-pick";
 import { refusalText } from "@/lib/api/v2-client";
 import { PickField } from "@/lib/components/pick-field";
 import { type ConnectAsk, vaultLinkQuery } from "@/lib/dashboard/vault-link";
 import { vaultConnectPath } from "@/lib/navigation";
 import { ScreenNotFound } from "@/lib/screens/screen-not-found";
 import { ConnectPending } from "./connect-pending";
-import { firstVaultPick } from "./vault-pick";
+import { useVaultChoice } from "./use-vault-choice";
 
 export interface VaultLinkPickProps {
   /** What the link adds. */
@@ -28,23 +26,21 @@ export interface VaultLinkPickProps {
  */
 export const VaultLinkPick = ({ ask }: VaultLinkPickProps) => {
   const router = useRouter();
-  const me = useMe();
-  const orgs = me.data?.organizations ?? [];
-  const [orgPick, setOrgPick] = useState<string | null>(null);
-  const orgId =
-    orgPick ?? me.data?.activeOrganizationId ?? orgs[0]?.id ?? undefined;
-  const vaults = useVaultPick(orgId);
+  const {
+    me,
+    organizations: orgs,
+    organizationId: orgId,
+    chooseOrganization,
+    vaults,
+    listed,
+    vaultId,
+    chooseVault,
+  } = useVaultChoice();
   const apps = useCatalogApps(ask.kind === "add_app" ? orgId : undefined);
-  const [vaultPick, setVaultPick] = useState<string | null>(null);
 
   if (me.isPending) return <ConnectPending label="Loading your vaults" />;
   if (orgs.length === 0 || orgId === undefined) return <ScreenNotFound />;
 
-  const listed = vaults.data?.vaults ?? [];
-  const vaultId =
-    vaultPick !== null && listed.some((vault) => vault.id === vaultPick)
-      ? vaultPick
-      : firstVaultPick(vaults.data?.firstPageVaults ?? []);
   const what =
     ask.kind === "add_host"
       ? `a key for ${ask.host}`
@@ -60,10 +56,7 @@ export const VaultLinkPick = ({ ask }: VaultLinkPickProps) => {
           label="Organization"
           choices={orgs.map((org) => ({ id: org.id, label: org.name }))}
           value={orgId}
-          onChange={(id) => {
-            setOrgPick(id);
-            setVaultPick(null);
-          }}
+          onChange={chooseOrganization}
         />
       ) : null}
       {vaults.isError ? (
@@ -81,7 +74,7 @@ export const VaultLinkPick = ({ ask }: VaultLinkPickProps) => {
           label="Vault"
           choices={listed.map((vault) => ({ id: vault.id, label: vault.name }))}
           value={vaultId}
-          onChange={setVaultPick}
+          onChange={chooseVault}
         />
       )}
       <Button

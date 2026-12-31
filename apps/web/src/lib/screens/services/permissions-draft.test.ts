@@ -14,31 +14,50 @@ import {
   withEdits,
   writeOf,
 } from "./permissions-draft";
+import { permissionsAt } from "./service-fixtures";
 
-const APP: ServicePermissions = {
-  service: "ask",
+const APP = permissionsAt("ask", {
   tools: [
     { tool: "list_charges", class: "read", level: "allow" },
     { tool: "create_refund", class: "write", level: "ask" },
     { tool: "get_customer", class: "read", level: "allow" },
     { tool: "delete_customer", class: "write", level: "never" },
   ],
+});
+
+const KEY: ServicePermissions = permissionsAt("allow");
+
+/** An app whose two levels differ. */
+const SPLIT: ServicePermissions = {
+  ...APP,
+  service: "ask",
+  otherReads: "ask",
+  otherWrites: "allow",
+  otherSplit: true,
 };
 
-const KEY: ServicePermissions = { service: "allow", tools: [] };
+/** An app that takes one level, holding two from before vaults. */
+const ONE_LEVEL: ServicePermissions = {
+  ...APP,
+  service: "ask",
+  otherReads: "allow",
+  otherWrites: "ask",
+  otherSplit: false,
+};
 
-const UNSET: ServicePermissions = {
-  service: null,
+const UNSET = permissionsAt(null, {
   tools: [
     { tool: "list_charges", class: "read", level: null },
     { tool: "create_refund", class: "write", level: null },
   ],
-};
+});
 
 describe("a service's permissions as a draft", () => {
   it("reads one level per tool and the service's own", () => {
     expect(draftOf(APP)).toEqual({
       service: "ask",
+      otherReads: "ask",
+      otherWrites: "ask",
       tools: {
         list_charges: "allow",
         create_refund: "ask",
@@ -77,6 +96,8 @@ describe("a service's permissions as a draft", () => {
     const draft = withEdits(UNSET, { service: "ask", tools: {} });
     expect(draft).toEqual({
       service: "ask",
+      otherReads: "ask",
+      otherWrites: "ask",
       tools: { list_charges: "ask", create_refund: "ask" },
     });
   });
@@ -136,16 +157,29 @@ describe("the service's switch", () => {
     expect(isOn(draftOf(APP))).toBe(true);
     expect(isOn(draftOf(KEY))).toBe(true);
     expect(isOn(draftOf(UNSET))).toBe(true);
-    expect(isOn({ service: "never", tools: {} })).toBe(false);
-    expect(isOn({ service: "never", tools: { a: "never", b: "never" } })).toBe(
-      false,
-    );
+    const never = {
+      service: "never",
+      otherReads: "never",
+      otherWrites: "never",
+    } as const;
+    expect(isOn({ ...never, tools: {} })).toBe(false);
+    expect(isOn({ ...never, tools: { a: "never", b: "never" } })).toBe(false);
     // One tool still allowed: agents can still use the service.
-    expect(isOn({ service: "never", tools: { a: "never", b: "allow" } })).toBe(
+    expect(isOn({ ...never, tools: { a: "never", b: "allow" } })).toBe(true);
+    // Every tool refused, other requests still asked about: not off.
+    expect(
+      isOn({
+        service: "ask",
+        otherReads: "ask",
+        otherWrites: "ask",
+        tools: { a: "never" },
+      }),
+    ).toBe(true);
+    // Other writes refused, other reads still allowed: not off, though the
+    // service's own level (the stricter) reads Never.
+    expect(isOn({ ...never, otherReads: "allow", tools: { a: "never" } })).toBe(
       true,
     );
-    // Every tool refused, other requests still asked about: not off.
-    expect(isOn({ service: "ask", tools: { a: "never" } })).toBe(true);
   });
 
   it("off refuses the service and every tool, and saves as the service alone", () => {
@@ -155,14 +189,15 @@ describe("the service's switch", () => {
   });
 
   it("on again gives an app the defaults: reads allowed, writes and the rest ask", () => {
-    const off: ServicePermissions = {
-      service: "never",
+    const off = permissionsAt("never", {
       tools: APP.tools.map((tool) => ({ ...tool, level: "never" })),
-    };
+    });
     const draft = withEdits(off, switchedOn("app", off));
     expect(isOn(draft)).toBe(true);
     expect(draft).toEqual({
       service: "ask",
+      otherReads: "ask",
+      otherWrites: "ask",
       tools: {
         list_charges: "allow",
         create_refund: "ask",
@@ -180,9 +215,106 @@ describe("the service's switch", () => {
   });
 
   it("on again gives a key Always allow", () => {
-    const off: ServicePermissions = { service: "never", tools: [] };
+    const off: ServicePermissions = permissionsAt("never");
     expect(withEdits(off, switchedOn("api_key", off)).service).toBe("allow");
     expect(withEdits(off, switchedOn("llm_key", off)).service).toBe("allow");
+  });
+});
+
+describe("other reads and other writes", () => {
+  it("reads the two levels, and the service's as the stricter", () => {
+    const draft = draftOf(SPLIT);
+    expect([draft.service, draft.otherReads, draft.otherWrites]).toEqual([
+      "ask",
+      "ask",
+      "allow",
+    ]);
+  });
+
+  it("sends a level only when it differs from the service's", () => {
+    expect(writeOf(draftOf(SPLIT))).toEqual({
+      service: "ask",
+      otherWrites: "allow",
+      tools: [
+        { tool: "list_charges", level: "allow" },
+        { tool: "get_customer", level: "allow" },
+        { tool: "delete_customer", level: "never" },
+      ],
+    });
+  });
+
+  it("an edit of one level leaves the other and every tool", () => {
+    const draft = withEdits(SPLIT, { otherWrites: "never", tools: {} });
+    expect([draft.service, draft.otherReads, draft.otherWrites]).toEqual([
+      "never",
+      "ask",
+      "never",
+    ]);
+    expect(draft.tools).toEqual(draftOf(SPLIT).tools);
+    expect(sameDraft(draft, draftOf(SPLIT))).toBe(false);
+    expect(writeOf(draft)).toEqual({
+      service: "never",
+      otherReads: "ask",
+      tools: [
+        { tool: "list_charges", level: "allow" },
+        { tool: "create_refund", level: "ask" },
+        { tool: "get_customer", level: "allow" },
+      ],
+    });
+  });
+
+  it("the two set alike save as the body from before they were two", () => {
+    const draft = withEdits(SPLIT, { otherWrites: "ask", tools: {} });
+    expect(writeOf(draft)).toEqual(writeOf(draftOf(APP)));
+  });
+
+  it("one with nothing set follows the other once that is picked", () => {
+    const unset: ServicePermissions = {
+      ...UNSET,
+      otherReads: null,
+      otherWrites: null,
+      otherSplit: true,
+    };
+    const draft = withEdits(unset, { otherReads: "ask", tools: {} });
+    expect(draft).toEqual({
+      service: "ask",
+      otherReads: "ask",
+      otherWrites: "ask",
+      tools: { list_charges: "ask", create_refund: "ask" },
+    });
+    expect(writeOf(draft)).toEqual({ service: "ask", tools: [] });
+  });
+
+  it("the switch sets both: off to Never, on again to the defaults", () => {
+    const off = withEdits(SPLIT, switchedOff(SPLIT));
+    expect(isOn(off)).toBe(false);
+    expect(writeOf(off)).toEqual({ service: "never", tools: [] });
+    const on = withEdits(SPLIT, switchedOn("app", SPLIT));
+    expect([on.otherReads, on.otherWrites]).toEqual(["ask", "ask"]);
+  });
+
+  it("an app that takes one level shows and saves one: the stricter", () => {
+    const draft = draftOf(ONE_LEVEL);
+    expect([draft.service, draft.otherReads, draft.otherWrites]).toEqual([
+      "ask",
+      "ask",
+      "ask",
+    ]);
+    // An edit of a level it does not have is dropped.
+    const edited = withEdits(ONE_LEVEL, { otherReads: "never", tools: {} });
+    expect(sameDraft(edited, draft)).toBe(true);
+    expect(writeOf(edited)).toEqual(writeOf(draftOf(APP)));
+  });
+
+  it("is a body the API's schema takes", () => {
+    for (const draft of [
+      draftOf(SPLIT),
+      withEdits(SPLIT, { otherWrites: "never", tools: {} }),
+      withEdits(SPLIT, switchedOff(SPLIT)),
+    ]) {
+      const parsed = putPermissionsBodySchema.safeParse(writeOf(draft));
+      expect(parsed.success, JSON.stringify(writeOf(draft))).toBe(true);
+    }
   });
 });
 
@@ -202,10 +334,11 @@ describe("the groups of an app's tools", () => {
     ]);
     expect(groupsOf(KEY)).toEqual([]);
     expect(
-      groupsOf({
-        service: "ask",
-        tools: [{ tool: "create_refund", class: "write", level: "ask" }],
-      }).map((g) => g.id),
+      groupsOf(
+        permissionsAt("ask", {
+          tools: [{ tool: "create_refund", class: "write", level: "ask" }],
+        }),
+      ).map((g) => g.id),
     ).toEqual(["write"]);
   });
 

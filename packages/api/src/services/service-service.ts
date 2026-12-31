@@ -53,7 +53,8 @@ import {
 } from "./key-source-service";
 import type { ManagementCaller } from "./workspace-management-guard";
 import { assertVaultAccess } from "./vault-service";
-import { firstFreeName, llmKeyName } from "./free-name";
+import { firstFreeName } from "../lib/free-name";
+import { llmKeyName } from "./free-name";
 import { llmKeyLabel } from "./llm-key-label";
 import { wakeAfterNewValue } from "./llm-key-rest-service";
 import type { VaultCaller, VaultReader } from "./vault-service";
@@ -262,7 +263,7 @@ export const connectionToService = (
   app: row.provider,
   hosts: appHosts(row.provider),
   state: connectionState(row),
-  permissionSummary: summarize(permissions),
+  permissionSummary: summarize(permissions, row.provider),
   allowPlainHttp: row.allowPlainHttp,
   // A connection's row has no createdAt: it is made when it connects.
   createdAt: row.connectedAt,

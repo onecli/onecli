@@ -127,43 +127,6 @@ export const starterMayUseVault = async (
 };
 
 /**
- * In whose name a session's own questions are asked of the gateway: the
- * person who started it, or the person of the device that did. `itself`
- * for a session a machine identity started: there is no person. `none`
- * when the row is gone or nobody answers for it.
- *
- * Built on `identityReach`, as `starterMayUseVault` is, so the two cannot
- * disagree on who a starter is. It says who, not whether they can use the
- * vault: the session's token was judged by `starterMayUseVault` to get
- * here, and the gateway checks the person again. The row is read fenced by
- * the token's organization and vault.
- */
-export const agentSessionPerson = async (
-  principal: Pick<
-    AgentSessionPrincipal,
-    "sessionId" | "organizationId" | "vaultId"
-  >,
-): Promise<
-  { by: "none" } | { by: "itself" } | { by: "person"; userId: string }
-> => {
-  const { sessionId, organizationId, vaultId } = principal;
-  const session = await db.agentSession.findFirst({
-    where: { id: sessionId, organizationId, vaultId },
-    select: { startedByUserId: true, startedByIdentityId: true },
-  });
-  if (!session) return { by: "none" };
-  if (session.startedByIdentityId) {
-    const identity = await db.identity.findFirst({
-      where: { id: session.startedByIdentityId, organizationId },
-      select: starterIdentitySelect,
-    });
-    return identityReach(identity ?? undefined, vaultId);
-  }
-  if (!session.startedByUserId) return { by: "none" };
-  return { by: "person", userId: session.startedByUserId };
-};
-
-/**
  * Whether a session still works at `now`: not ended, not run out, its
  * vault with its access record in its own organization, and its starter
  * still able to use that vault (`starterMayUseVault`). The one rule for it, asked of a token on

@@ -7,6 +7,7 @@ import {
 import { KeysScreenSkeleton } from "@/lib/screens/keys/keys-screen-skeleton";
 import { OrgAppSkeleton } from "@/lib/screens/org-apps/org-app-skeleton";
 import { OrgAppsSkeleton } from "@/lib/screens/org-apps/org-apps-skeleton";
+import { OrgMcpAppsSkeleton } from "@/lib/screens/org-mcp-apps/org-mcp-apps-skeleton";
 import { OrgGeneralSkeleton } from "@/lib/screens/org-general/org-general-skeleton";
 import { OrgRulesSkeleton } from "@/lib/screens/org-rules/org-rules-skeleton";
 import { SettingsSkeleton } from "@/lib/screens/settings/settings-skeleton";
@@ -66,6 +67,7 @@ const ROUTES: ReadonlyArray<readonly [string, Draw]> = [
   ["/o/[orgId]/settings/apps", settingsTab(<OrgAppsSkeleton />)],
   ["/o/[orgId]/settings/apps/[provider]", settingsTab(<OrgAppSkeleton />)],
   ["/o/[orgId]/settings/rules", settingsTab(<OrgRulesSkeleton />)],
+  ["/o/[orgId]/settings/mcp", settingsTab(<OrgMcpAppsSkeleton />)],
   ["/o/[orgId]/settings/api-keys", settingsTab(<KeysScreenSkeleton />)],
   ["/o/[orgId]/settings/sign-in", settingsTab(<SignInScreenSkeleton />)],
   ["/o/[orgId]/v/[vaultId]", () => <VaultOverviewSkeleton />],

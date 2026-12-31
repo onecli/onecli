@@ -16,7 +16,7 @@ import {
 import type { Service } from "@/lib/api/v2-services";
 import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
 import { sessionPath, vaultPath } from "@/lib/navigation";
-import { requestIdOf } from "@/lib/screens/refusals";
+import { failedToShow, requestIdOf } from "@/lib/screens/refusals";
 import { listedButNotGiven } from "@/lib/screens/services/service-words";
 import { SessionEndCell } from "@/lib/screens/sessions/session-end-cell";
 import { SessionName } from "@/lib/screens/sessions/session-name";
@@ -67,7 +67,7 @@ export const ServiceSessions = ({
       {notGiven ? (
         <p className="text-muted-foreground text-sm">{notGiven}</p>
       ) : null}
-      {sessions.isError ? (
+      {failedToShow(sessions) ? (
         <div
           role="alert"
           className="bg-card flex flex-wrap items-center justify-between gap-3 rounded-lg border p-4 text-sm"

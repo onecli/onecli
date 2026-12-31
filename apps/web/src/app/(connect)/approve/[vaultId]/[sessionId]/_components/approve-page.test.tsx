@@ -49,8 +49,12 @@ const {
   newRequestShowsHere,
   nothingWaitingWords,
 } = await import("./approve-words");
+const { COULD_NOT_REACH, SENDING_NOW } =
+  await import("@/lib/screens/activity/approval-standing");
 const { COULD_NOT_ANSWER } =
   await import("@/lib/screens/activity/approval-refusal");
+const { APPROVE_THE_COMMAND, COMMAND_LABEL, COULD_NOT_KEEP } =
+  await import("@/lib/screens/activity/command-words");
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status });
@@ -70,6 +74,7 @@ const SESSION: ApproveSession = {
     keyName: null,
     yourKey: null,
     identity: null,
+    mcpApp: null,
   },
 };
 
@@ -89,6 +94,9 @@ const held = (
   app: null,
   serviceId: null,
   tool: null,
+  command: null,
+  commandOnly: false,
+  commandReadsOnly: false,
   request: {
     method: "POST",
     host: "api.stripe.com",
@@ -98,6 +106,9 @@ const held = (
   },
   createdAt: inSeconds(-age),
   expiresAt: inSeconds(180 - age),
+  kept: true,
+  state: "waiting",
+  sendFailure: null,
   status: "pending",
   ...over,
 });
@@ -575,6 +586,61 @@ describe("the answer", () => {
       screen.queryByText("/v1/refunds/first", { exact: false }),
     ).toBeNull();
     expect(screen.queryByText(/more waiting/)).toBeNull();
+  });
+
+  it("a request that was approved and is being sent has no buttons, and says it is on its way", async () => {
+    world.waiting = [held("first", 30, { state: "sending" })];
+    renderPage();
+    const region = await card();
+    expect(region.textContent).toContain(SENDING_NOW);
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Deny" })).toBeNull();
+    expect(region.textContent).not.toContain(COULD_NOT_REACH);
+  });
+
+  it("a request whose last approval could not reach the service says so, and Approve tries again", async () => {
+    world.waiting = [held("first", 30, { sendFailure: "unreachable" })];
+    renderPage();
+    const region = await card();
+    expect(region.textContent).toContain(COULD_NOT_REACH);
+    await readable();
+    fireEvent.click(button("Approve"));
+    await waitFor(() =>
+      expect(made("PATCH", "/v2/approvals/first")).toHaveLength(1),
+    );
+  });
+
+  it("a request approved here that could not be sent comes back on the card, with nothing said of an approval", async () => {
+    world.waiting = [held("first", 30)];
+    // Approved, then on its way: the gateway still lists it.
+    world.decide = (id) => {
+      world.waiting = [held("first", 30, { state: "sending" })];
+      return json({ id, vaultId: "v1", status: "approved" });
+    };
+    renderPage();
+    await card();
+    await readable();
+    fireEvent.click(button("Approve"));
+    expect(
+      await screen.findByRole("heading", {
+        level: 1,
+        name: ANSWER_DONE.approved.title,
+      }),
+    ).toBeTruthy();
+    // While it is sent it stays off the card.
+    const reads = listReads();
+    lookAgain();
+    await waitFor(() => expect(listReads()).toBeGreaterThan(reads));
+    expect(screen.queryByRole("region", { name: "The request" })).toBeNull();
+    // The send found no service: the request waits again.
+    world.waiting = [held("first", 30, { sendFailure: "unreachable" })];
+    await act(() => vi.advanceTimersByTimeAsync(3_000));
+    const region = await card();
+    expect(region.textContent).toContain(COULD_NOT_REACH);
+    expect(screen.queryByText(ANSWERED_LINE.approved)).toBeNull();
+    expect(heading()).toBe(REQUEST_WAITING);
+    await readable();
   });
 
   it("while an answer is on its way both buttons are disabled, and the pressed one says so", async () => {
@@ -1318,5 +1384,487 @@ describe("the read of waiting requests failing", () => {
         name: ANSWER_DONE.approved.title,
       }),
     ).toBeTruthy();
+  });
+});
+
+describe("a request that came from a command", () => {
+  const COMMAND = "gh pr list --limit 5";
+  const WRITE_WORDS =
+    "Approve the command lets this agent run it once: its calls that use the same service as this request go through without asking, for 15 minutes at most. OneCLI cannot check what the command does.";
+  const READ_WORDS =
+    "Approve the command lets this agent run it once: its reads that use the same service as this request go through without asking, for 15 minutes at most. OneCLI cannot check what the command does.";
+
+  const reads = (row: V2Approval) => row.commandReadsOnly;
+
+  /** As the gateway does: a command approved ends the waiting requests of
+   *  that command its approval covers. Approved on a read, only the reads. */
+  const endsItsCommand = (id: string) => {
+    const answered = world.waiting.find((row) => row.id === id);
+    world.waiting = world.waiting.filter(
+      (row) =>
+        row.id !== id &&
+        (row.command !== answered?.command ||
+          (answered !== undefined && reads(answered) && !reads(row))),
+    );
+    return json({ id, vaultId: "v1", status: "approved" });
+  };
+
+  /** A request that only reads, as the API says of it. */
+  const READ = {
+    commandReadsOnly: true,
+    request: {
+      method: "GET",
+      host: "api.stripe.com",
+      path: "/v1/charges",
+      action: "List charges",
+      details: [],
+    },
+  };
+
+  it("a request with no command shows none, and offers no approval of one", async () => {
+    world.waiting = [held("plain", 5)];
+    renderPage();
+    await card();
+    await readable();
+    expect(screen.queryByText(COMMAND_LABEL)).toBeNull();
+    expect(screen.queryByRole("button", { name: /command/i })).toBeNull();
+    expect(screen.queryByText(/Approve the command lets/)).toBeNull();
+  });
+
+  it("shows the command under its name, and Approve the command as the lesser answer beside Approve", async () => {
+    world.waiting = [
+      held("cmd", 5, {
+        command: COMMAND,
+        request: {
+          method: "POST",
+          host: "api.stripe.com:443",
+          path: "/v1/refunds",
+          action: "Create refund",
+          details: [],
+        },
+      }),
+    ];
+    renderPage();
+    const request = within(await card());
+    // The command is the value of its own name.
+    expect(request.getByRole("term").textContent).toBe(COMMAND_LABEL);
+    const shown = request.getByRole("definition");
+    expect(shown.textContent).toBe(COMMAND);
+    expect(shown.getAttribute("translate")).toBe("no");
+    expect(shown.className).toContain("font-mono");
+    // What it lets through, for a call that changes something.
+    expect(request.getByText(WRITE_WORDS)).toBeTruthy();
+    expect(request.getByText(ONLY_WHAT_YOU_EXPECT)).toBeTruthy();
+    // Off for the card's first second, like the other answers.
+    expect(button(APPROVE_THE_COMMAND)).toBeDisabled();
+    await readable();
+    expect(button(APPROVE_THE_COMMAND)).toBeEnabled();
+    expect(button(APPROVE_THE_COMMAND).getAttribute("data-variant")).toBe(
+      "outline",
+    );
+    expect(button("Approve").getAttribute("data-variant")).toBe("default");
+    // Nothing took the keyboard.
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("a read says its reads, and names no host", async () => {
+    world.waiting = [
+      held("cmd", 5, {
+        command: COMMAND,
+        commandReadsOnly: true,
+        request: {
+          method: "GET",
+          host: "api.github.com:443",
+          path: "/repos/acme/site/pulls",
+          action: "List pull requests",
+          details: [],
+        },
+      }),
+    ];
+    renderPage();
+    expect(within(await card()).getByText(READ_WORDS)).toBeTruthy();
+    expect(READ_WORDS).not.toContain("github");
+  });
+
+  it("a very long command wraps inside the card, and is drawn as text whatever it holds", async () => {
+    const long = `curl ${"https://example.com/".padEnd(480, "a")}`;
+    const markup = '<a href="https://evil.example">click</a> <img src=x>';
+    world.waiting = [
+      held("long", 9, { command: long }),
+      held("markup", 5, { command: markup }),
+    ];
+    renderPage();
+    const first = within(await card()).getByRole("definition");
+    expect(first.textContent).toBe(long);
+    expect(first.className).toContain("wrap-anywhere");
+    expect(first.className).toContain("min-w-0");
+    expect(first.className).not.toContain("truncate");
+    expect(first.className).not.toContain("whitespace-nowrap");
+    expect(first.hasAttribute("title")).toBe(false);
+
+    await readable();
+    fireEvent.click(button("Deny"));
+    await screen.findByText(ANSWERED_LINE.denied);
+    const second = within(await card()).getByRole("definition");
+    expect(second.textContent).toBe(markup);
+    expect(second.children).toHaveLength(0);
+    expect(screen.queryByRole("link", { name: "click" })).toBeNull();
+    expect(document.querySelector('img[src="x"]')).toBeNull();
+  });
+
+  it("Approve the command sends approve_command for that request, then says the command is approved and nothing was sent", async () => {
+    world.waiting = [held("cmd", 5, { command: COMMAND })];
+    world.decide = endsItsCommand;
+    renderPage();
+    await card();
+    await readable();
+    fireEvent.click(button(APPROVE_THE_COMMAND));
+    const done = await screen.findByRole("heading", {
+      level: 1,
+      name: "Command approved",
+    });
+    expect(done).toBeTruthy();
+    expect(
+      screen.getByText("scout can run it once. Nothing was sent yet."),
+    ).toBeTruthy();
+    expect(screen.queryByText(ANSWER_DONE.approved.words)).toBeNull();
+    expect(made("PATCH", "/v2/approvals/cmd")).toEqual([
+      {
+        method: "PATCH",
+        path: "/v2/approvals/cmd",
+        organization: "o2",
+        body: { decision: "approve_command", vault: "v1" },
+      },
+    ]);
+    // The done state shows the command nowhere.
+    expect(screen.queryByText(COMMAND)).toBeNull();
+  });
+
+  it("the command's other requests leave with it, and none of them reads as gone", async () => {
+    world.waiting = [
+      held("cmd-1", 30, { command: COMMAND }),
+      held("cmd-2", 20, { command: COMMAND }),
+      held("other", 10, { command: "gh pr view 7" }),
+    ];
+    // The answer lands before the next read: until then the list the page
+    // holds still has the command's other request.
+    world.decide = endsItsCommand;
+    renderPage();
+    await card();
+    await readable();
+    fireEvent.click(button(APPROVE_THE_COMMAND));
+    expect(
+      await screen.findByText(ANSWERED_LINE.command_approved),
+    ).toBeTruthy();
+    await waitFor(() =>
+      expect(screen.getByRole("definition").textContent).toBe("gh pr view 7"),
+    );
+    expect(screen.queryByText(NO_LONGER_WAITING)).toBeNull();
+    expect(screen.getByText(ANSWERED_LINE.command_approved)).toBeTruthy();
+    expect(made("PATCH", "/v2/approvals/cmd-2")).toEqual([]);
+  });
+
+  it("approved on a read, the command's reads leave with it and its change stays to be answered", async () => {
+    world.waiting = [
+      held("read-1", 30, { command: COMMAND, ...READ }),
+      held("read-2", 20, { command: COMMAND, ...READ }),
+      held("write", 10, { command: COMMAND }),
+    ];
+    world.decide = endsItsCommand;
+    renderPage();
+    await card();
+    await readable();
+    fireEvent.click(button(APPROVE_THE_COMMAND));
+    expect(
+      await screen.findByText(ANSWERED_LINE.command_approved),
+    ).toBeTruthy();
+    // The change of the same command still waits, on its own card.
+    await waitFor(() =>
+      expect(
+        screen.getByText("/v1/refunds/write", { exact: false }),
+      ).toBeTruthy(),
+    );
+    expect(screen.queryByText(NO_LONGER_WAITING)).toBeNull();
+    await readable();
+    lookAgain();
+    await waitFor(() => expect(listReads()).toBeGreaterThan(2));
+    expect(
+      screen.getByText("/v1/refunds/write", { exact: false }),
+    ).toBeTruthy();
+    // And it can still be answered.
+    fireEvent.click(button("Approve"));
+    await screen.findByRole("heading", {
+      level: 1,
+      name: ANSWER_DONE.approved.title,
+    });
+    expect(made("PATCH", "/v2/approvals/read-2")).toEqual([]);
+    expect(made("PATCH", "/v2/approvals/write")[0]?.body).toEqual({
+      decision: "approve",
+      vault: "v1",
+    });
+  });
+
+  it("approved on a read, a change of the same command that leaves by itself reads as gone", async () => {
+    world.waiting = [
+      held("read", 30, { command: COMMAND, ...READ }),
+      held("write", 10, { command: COMMAND }),
+    ];
+    world.decide = endsItsCommand;
+    renderPage();
+    await card();
+    await readable();
+    fireEvent.click(button(APPROVE_THE_COMMAND));
+    await waitFor(() =>
+      expect(
+        screen.getByText("/v1/refunds/write", { exact: false }),
+      ).toBeTruthy(),
+    );
+    // It ran out: the approval of the read did not cover it.
+    world.waiting = [];
+    lookAgain();
+    expect(await screen.findByText(NO_LONGER_WAITING)).toBeTruthy();
+  });
+
+  it("the command of a request that waits on its connection: the done state says the request goes out", async () => {
+    world.waiting = [held("held", 5, { command: COMMAND, kept: false })];
+    world.decide = endsItsCommand;
+    renderPage();
+    await card();
+    await readable();
+    fireEvent.click(button(APPROVE_THE_COMMAND));
+    await screen.findByRole("heading", { level: 1, name: "Command approved" });
+    expect(
+      screen.getByText(
+        "scout can finish this run of it. This request goes out now.",
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText(/Nothing was sent/)).toBeNull();
+  });
+
+  it("a Git LFS download, a POST that only reads, says its reads", async () => {
+    world.waiting = [
+      held("lfs", 5, {
+        command: "git lfs pull",
+        commandReadsOnly: true,
+        request: {
+          method: "POST",
+          host: "github.com:443",
+          path: "/acme/site.git/info/lfs/objects/batch",
+          action: null,
+          details: [],
+        },
+      }),
+    ];
+    renderPage();
+    expect(within(await card()).getByText(READ_WORDS)).toBeTruthy();
+  });
+
+  it("a GET the gateway judged to act says its calls", async () => {
+    world.waiting = [
+      held("acts", 5, {
+        command: "aws s3 rm s3://bucket/key",
+        commandReadsOnly: false,
+        request: { ...READ.request },
+      }),
+    ];
+    renderPage();
+    expect(within(await card()).getByText(WRITE_WORDS)).toBeTruthy();
+  });
+
+  it("a request on its connection that the list lets go of before the approval's reply lands: the done state still says it goes out", async () => {
+    world.waiting = [held("held", 5, { command: COMMAND, kept: false })];
+    let reply = (): void => undefined;
+    world.decide = (id) =>
+      new Promise<Response>((resolve) => {
+        reply = () => resolve(json({ id, vaultId: "v1", status: "approved" }));
+      });
+    renderPage();
+    await card();
+    await readable();
+    fireEvent.click(button(APPROVE_THE_COMMAND));
+    await waitFor(() =>
+      expect(made("PATCH", "/v2/approvals/held")).toHaveLength(1),
+    );
+    // The gateway let the call go, and a read says so before the reply.
+    world.waiting = [];
+    lookAgain();
+    await waitFor(() =>
+      expect(screen.queryByRole("region", { name: "The request" })).toBeNull(),
+    );
+    expect(screen.queryByText(NO_LONGER_WAITING)).toBeNull();
+    await act(async () => {
+      reply();
+      await Promise.resolve();
+    });
+    await screen.findByRole("heading", { level: 1, name: "Command approved" });
+    expect(
+      screen.getByText(
+        "scout can finish this run of it. This request goes out now.",
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText(/Nothing was sent/)).toBeNull();
+  });
+
+  it("approved on a request that waits on its connection, a request of the same command that OneCLI kept stays, and reads as gone if it leaves by itself", async () => {
+    world.waiting = [
+      held("held", 30, { command: COMMAND, kept: false }),
+      held("kept", 10, { command: COMMAND }),
+    ];
+    world.decide = (id) => {
+      world.waiting = world.waiting.filter((row) => row.id !== id);
+      return json({ id, vaultId: "v1", status: "approved" });
+    };
+    renderPage();
+    await card();
+    await readable();
+    fireEvent.click(button(APPROVE_THE_COMMAND));
+    await waitFor(() =>
+      expect(
+        screen.getByText("/v1/refunds/kept", { exact: false }),
+      ).toBeTruthy(),
+    );
+    expect(screen.queryByText(NO_LONGER_WAITING)).toBeNull();
+    // It ran out: the approval did not cover it.
+    world.waiting = [];
+    lookAgain();
+    expect(await screen.findByText(NO_LONGER_WAITING)).toBeTruthy();
+  });
+
+  it("approved on a request OneCLI kept, a request of the same command that waits on its connection stays, and reads as gone if it leaves by itself", async () => {
+    world.waiting = [
+      held("kept", 30, { command: COMMAND }),
+      held("held", 10, { command: COMMAND, kept: false }),
+    ];
+    world.decide = (id) => {
+      world.waiting = world.waiting.filter((row) => row.id !== id);
+      return json({ id, vaultId: "v1", status: "approved" });
+    };
+    renderPage();
+    await card();
+    await readable();
+    fireEvent.click(button(APPROVE_THE_COMMAND));
+    await waitFor(() =>
+      expect(
+        screen.getByText("/v1/refunds/held", { exact: false }),
+      ).toBeTruthy(),
+    );
+    expect(screen.queryByText(NO_LONGER_WAITING)).toBeNull();
+    // Its connection closed: the approval was for the next run, not for it.
+    world.waiting = [];
+    lookAgain();
+    expect(await screen.findByText(NO_LONGER_WAITING)).toBeTruthy();
+  });
+
+  it("a request OneCLI kept says nothing of not keeping it", async () => {
+    world.waiting = [held("cmd", 5, { command: COMMAND })];
+    renderPage();
+    await card();
+    expect(screen.queryByText(COULD_NOT_KEEP)).toBeNull();
+  });
+
+  describe("that OneCLI could not keep", () => {
+    const only = (id: string, minutes: number) =>
+      held(id, minutes, { command: COMMAND, commandOnly: true });
+
+    /** The card's first second passes. It has no Approve to turn on. */
+    const read = async () => {
+      await act(() => vi.advanceTimersByTimeAsync(1_000));
+      expect(button(APPROVE_THE_COMMAND)).toBeEnabled();
+      expect(button("Deny")).toBeEnabled();
+    };
+
+    it("has no Approve: a line over the answers says why, and Approve the command is the main answer beside Deny", async () => {
+      world.waiting = [only("only", 5)];
+      renderPage();
+      const request = within(await card());
+      const why = request.getByText(COULD_NOT_KEEP);
+      const answers = request.getAllByRole("button");
+      expect(answers.map((answer) => answer.textContent)).toEqual([
+        "Deny",
+        APPROVE_THE_COMMAND,
+      ]);
+      expect(button(APPROVE_THE_COMMAND).getAttribute("data-variant")).toBe(
+        "default",
+      );
+      expect(button("Deny").getAttribute("data-variant")).toBe("outline");
+      // The line is over the answers, and the note of what the command
+      // lets through is under them, unchanged.
+      const note = request.getByText(WRITE_WORDS);
+      const following = Node.DOCUMENT_POSITION_FOLLOWING;
+      expect(why.compareDocumentPosition(button("Deny")) & following).toBe(
+        following,
+      );
+      expect(
+        button(APPROVE_THE_COMMAND).compareDocumentPosition(note) & following,
+      ).toBe(following);
+      expect(request.getByRole("definition").textContent).toBe(COMMAND);
+      // Off for the card's first second, like every answer.
+      expect(button(APPROVE_THE_COMMAND)).toBeDisabled();
+      await read();
+    });
+
+    it("Approve the command sends approve_command, then says the agent can run it once and nothing was sent", async () => {
+      world.waiting = [only("only", 5)];
+      world.decide = endsItsCommand;
+      renderPage();
+      await card();
+      await read();
+      fireEvent.click(button(APPROVE_THE_COMMAND));
+      await screen.findByRole("heading", {
+        level: 1,
+        name: "Command approved",
+      });
+      expect(
+        screen.getByText("scout can run it once. Nothing was sent yet."),
+      ).toBeTruthy();
+      expect(made("PATCH", "/v2/approvals/only")).toEqual([
+        {
+          method: "PATCH",
+          path: "/v2/approvals/only",
+          organization: "o2",
+          body: { decision: "approve_command", vault: "v1" },
+        },
+      ]);
+    });
+
+    it("Deny denies it", async () => {
+      world.waiting = [only("only", 5)];
+      renderPage();
+      await card();
+      await read();
+      fireEvent.click(button("Deny"));
+      await screen.findByRole("heading", {
+        level: 1,
+        name: ANSWER_DONE.denied.title,
+      });
+      expect(made("PATCH", "/v2/approvals/only")[0]?.body).toEqual({
+        decision: "deny",
+        vault: "v1",
+      });
+    });
+  });
+
+  it("while the approval of a command is on its way, its button says so and no second answer is sent", async () => {
+    world.waiting = [held("cmd", 5, { command: COMMAND })];
+    let land: (answer: Response) => void = () => undefined;
+    world.decide = () =>
+      new Promise<Response>((resolve) => {
+        land = resolve;
+      });
+    renderPage();
+    await card();
+    await readable();
+    fireEvent.click(button(APPROVE_THE_COMMAND));
+    const busy = await screen.findByRole("button", {
+      name: "Approving the command…",
+    });
+    expect(busy).toBeDisabled();
+    expect(button("Approve")).toBeDisabled();
+    expect(button("Deny")).toBeDisabled();
+    pressBoth();
+    expect(made("PATCH", "/v2/approvals/cmd")).toHaveLength(1);
+    world.waiting = [];
+    land(json({ id: "cmd", vaultId: "v1", status: "approved" }));
+    await screen.findByRole("heading", { level: 1, name: "Command approved" });
   });
 });

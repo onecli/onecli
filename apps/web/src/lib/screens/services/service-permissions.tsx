@@ -14,7 +14,7 @@ export interface ServicePermissionsProps extends Pick<
   ServicePermissionsEditorProps<unknown>,
   "vaultName" | "layout" | "onCancel"
 > {
-  service: Pick<Service, "id" | "kind" | "name">;
+  service: Pick<Service, "id" | "kind" | "name" | "permissionSummary">;
 }
 
 /** What agents may do with one of a vault's own services. */

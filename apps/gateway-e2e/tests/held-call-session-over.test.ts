@@ -10,6 +10,7 @@ import {
   waitForApproval,
 } from "../src/control.js";
 import {
+  UNKEEPABLE_BODY,
   connectThroughProxy,
   proxyAuthHeader,
   startHeldRequest,
@@ -20,6 +21,10 @@ import { endSession, unlistFrom } from "../src/session.js";
 /**
  * What a session that is over can no longer do with what it already has
  * waiting or open, through the real binary.
+ *
+ * The calls here wait on their own connection: they carry a body too large
+ * to be kept. What becomes of a kept call whose session is over, or lost
+ * its service, is in `kept-calls.test.ts`.
  *
  * - A call held for approval does not outlive its session. An approval says
  *   "this call may run", not "this session may still make it": at release
@@ -70,7 +75,8 @@ const holdOne = async (cx: Cx) => {
       method: "POST",
       url: upstream.url("/v1/send"),
       token: cx.ids.sessionToken,
-      body: "{}",
+      // Too large to be kept, so it waits on its connection.
+      body: UNKEEPABLE_BODY,
     },
     HOLD_MS,
   );

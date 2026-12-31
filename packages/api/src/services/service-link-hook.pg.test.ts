@@ -1,3 +1,4 @@
+import { oneLevel } from "../testing/one-level";
 import { randomBytes } from "node:crypto";
 import {
   afterAll,
@@ -489,7 +490,7 @@ describe.skipIf(!PROOF_URL)(
       const service = { table: "secret" as const, id: D_SECRET };
       expect((await read(service)).service).toBeNull();
       await writeDefault(service);
-      expect(await read(service)).toEqual({ service: "allow", tools: [] });
+      expect(await read(service)).toEqual(oneLevel("allow"));
     });
 
     it("an app starts with what a new connect writes on the vault's own app, every tool named and allowed", async () => {
@@ -558,7 +559,7 @@ describe.skipIf(!PROOF_URL)(
       };
       expect(perm.toolClassesOf(service.provider).size).toBe(0);
       await writeDefault(service);
-      expect(await read(service)).toEqual({ service: "allow", tools: [] });
+      expect(await read(service)).toEqual(oneLevel("allow"));
     });
 
     it("writing it again changes nothing, and it replaces what was set before", async () => {

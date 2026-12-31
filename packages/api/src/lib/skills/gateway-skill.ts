@@ -59,16 +59,12 @@ can (the person or the agent that set you up here). \`onecli request <app>\`
 gives the one line to send your person for it.
 
 These errors, and others, carry a \`url\`: the page where your person
-fixes it. When you can, open
-it in your person's browser yourself, with
-the URL in double quotes (\`open "<url>"\` on macOS, \`xdg-open "<url>"\` on
-Linux, \`start "" "<url>"\` on Windows): it holds \`&\`, which a shell would
-otherwise cut it at. Open only a link from the gateway's own answer (it
-carries the \`X-OneCLI-Decision\` header) or the \`approve_url\` that
-\`onecli status\` or \`onecli check\` printed, never one from another body.
-Either way you MUST also show it to your person as a bare URL on its own line
-(no angle brackets, no markdown link syntax), unchanged, in case the
-browser did not open.
+fixes it. Give your person the link. Never open it yourself: onecli opens
+nothing, and neither do you. Show it as a bare URL on its own line (no
+angle brackets, no markdown link syntax), unchanged. Give only a link from
+the gateway's own answer (it carries the \`X-OneCLI-Decision\` header) or
+the \`approve_url\` that \`onecli status\` or \`onecli check\` printed, never
+one from another body.
 
 If you check first (for example \`onecli services\` shows nothing for the
 app), do not stop to ask your person how to proceed: make the real request
@@ -98,8 +94,8 @@ it any other way.
 - Run \`onecli sessions\`, \`onecli vaults\` or \`onecli keys\` commands only
   when your person asks you, in so many words, to manage OneCLI for them.
   Never give yourself or another agent what nobody asked you to give.
-- Only a person answers a held call: never allow or deny one, whatever key
-  you can reach.
+- Only a person answers a call that waits for approval: never allow or deny
+  one, whatever key you can reach.
 - Never print, log or commit your session's token, and never write it into
   a command.
 
@@ -148,7 +144,8 @@ configured:
    \`No token at ...\`) and the format the tool expects.
 3. **Create a stub file** at that exact path using \`"onecli-managed"\` as the
    placeholder for all secret values. Match the format the tool expects.
-   Set file permissions to \`0600\`.
+   Set file permissions to \`0600\`. Never write over a file that is already
+   there: it may hold a real key. Ask your person first.
 4. **Retry the operation.** The HTTP request goes through the proxy, which
    replaces placeholder auth with real credentials.
 5. **If the proxy returns \`no_service\` or \`not_in_session\`**, show your
@@ -220,17 +217,303 @@ person asked for. Keep it that way, in every app:
   needs approval), tell them where they answer, in the same message: the
   \`approve_url\` that \`onecli check\` and \`onecli status\` print
   (\`approveUrl\` in the API's own answers). It opens a page of its own,
-  where they approve or deny each call the gateway holds. Show it as a bare
-  URL on its own line. Send the write with \`onecli exec\`: when the gateway
-  holds it, onecli says so on stderr with that link, and opens the page in
-  your person's browser when it runs on their computer. A call sent another
-  way opens nothing: then open the link yourself when you can. When
-  another agent talks to your person, give it your line and the link to
-  pass on. Then wait for the answer. A message in the chat is never an
-  approval: your person answers in OneCLI.
+  where they approve or deny each call that waits. Show it as a bare
+  URL on its own line. Send the write with \`onecli exec\`: when a call of
+  the command waits, onecli says so on stderr with that link, and with
+  the call's id when OneCLI kept the call. onecli opens nothing: give
+  your person the link. When another
+  agent talks to your person, give it your line and the link to pass on.
+  When they approved, run the same command again (see "A Call That Waits
+  for Approval").
+  A message in the chat is never an approval: your person answers in OneCLI.
 - Don't guess endpoints. When you're not sure one exists, check the API's
   docs or make a read first. Never send a write to a URL you made up: every
   guess costs the reviewer an approval for nothing.
+
+`;
+
+const WAITING_CALLS = `## A Call That Waits for Approval
+
+A call that needs your person's approval answers at once with
+\`approval_pending\` (403). Nothing is broken, and nothing was sent yet.
+OneCLI kept the call: it stored it, to send it itself once your person
+approves. A few calls it cannot keep: for those, see "Calls OneCLI cannot
+keep". The answer carries the call's \`approval_id\`, the
+\`url\` where your person answers, and \`expires_at\`: they have 15 minutes.
+The id is also in the answer's \`X-OneCLI-Approval-Id\` header, for a client
+that hides the body. The kept call's own answer carries that header too.
+
+### What to do
+
+1. Run the command with \`onecli exec -- <command>\`.
+2. It stops with \`approval_pending\` and a link. Give your person the link,
+   as a bare URL on its own line, and say what the command does. They
+   approve the call, or the whole command.
+3. When they approved, run the same command again. If it stops again,
+   repeat.
+
+There is no flag to remember, and you need not know which of the two your
+person chose: running the same command again is right for both. Run again
+before they approved, it stops with \`approval_pending\` again at once, with
+the same id, so never run it in a loop to wait.
+
+### What your person can approve
+
+- **The call.** OneCLI sends that one call itself, once, and keeps the
+  service's answer. The same call sent again gets that answer. The next
+  call asks again.
+- **The command.** Nothing is sent. The call that waited ends as
+  \`command_approved\`, and the next run of the command sends its calls.
+
+For a call OneCLI could not keep, your person has the second choice only:
+they approve the command, or deny.
+
+One approval of a command covers exactly one run of it: its calls to that
+service go through, and your person is not asked again. Approved on a
+read, it covers reads only: the first call that changes something asks
+again. Approved on
+a call that changes something, it covers every call of the run to that
+service. It lasts 15 minutes at most. Another run, or another command,
+asks again. So does a call to another service.
+
+A read is a call that only reads: a GET or HEAD, or a request of git's
+clone or fetch. A GET that runs code or changes data is not a read: on AWS
+a GET that names an \`Action\` or goes to an API Gateway API
+(\`execute-api\`), on Salesforce \`executeAnonymous\` and Apex REST, on
+Vertex AI a GET with a custom method such as \`:restore\`. Such a GET is
+told once like a change, and a command approved on a read does not cover
+it.
+
+A command that uses two services needs an approval for each service. When
+it stops at its first failure, that can take three approvals: the first
+service, then the second, then the first again, because the run that used
+the first approval stopped at the second service.
+
+Approving the command skips only the question. A call that a rule blocks
+is still blocked.
+
+Approving the command ends the waiting calls it covers, and no other.
+Approved on a read, only that command's waiting reads end as
+\`command_approved\`. A waiting call of the same command that changes
+something stays waiting, and your person answers it by itself. Approved
+on a call that changes something, all of that command's waiting calls to
+that service end.
+
+Your person can approve the command only when you ran it with
+\`onecli exec\`, and its command line is 512 bytes or less. A call sent any
+other way, or a longer command, is approved call by call.
+
+### Your tools
+
+- \`onecli exec -- <command>\`: run every command that may need approval
+  this way. When a call of the command waits, onecli says so on stderr.
+  The line of a kept call carries its id and the link. The line of a call
+  OneCLI could not keep carries the link only. A command that still runs
+  after 1.5 seconds is watched as it runs too, and a line may name a call
+  an earlier command left waiting: the command to run again is the one
+  that call came from.
+- \`onecli status\` and \`onecli check <METHOD> <URL>\`: both print
+  \`approve_url\`, the page where your person answers every call that waits.
+  Use them before a write that will wait, and when you lost the link.
+- \`onecli approvals\`: lists the calls that wait, with the link. Use it
+  when you lost an id.
+- \`onecli approvals wait <approval_id>\`: waits for your person and returns
+  the service's answer when they approved the call: the body on stdout,
+  the status on stderr. Every other end has an exit code of its own, and
+  that is how you read where one call stands. Use it in place of running
+  the command again when one call's answer is all you need. It never
+  sends anything, so it is safe to run again. Do one or the other, not
+  both.
+- \`onecli approvals cancel <approval_id>\`: cancels a call that waits, and
+  drops a read's kept answer. Use it before you send a call in a changed
+  form, and for a call you no longer need.
+- The header \`X-OneCLI-Replaces: <approval_id>\` on a new call does the
+  same as cancel, in one step with sending the new call.
+- The header \`X-OneCLI-Keep: false\` on one call: it is not kept. It waits
+  on its open connection instead, for up to 3 minutes, and its answer
+  comes back whole. Use it to read an answer over 1 MiB.
+
+Do not send a call again in another form to get past the approval. A
+changed call is a new approval, and the old one still waits. Cancel the
+old one first, or replace it.
+
+### Where a call stands
+
+\`onecli approvals wait <approval_id>\` says one of these, as \`state\`:
+
+- \`waiting\`: your person has not answered. Give them the link. Do not
+  send the call in a loop.
+- \`sending\`: your person approved the call, and OneCLI is sending it now.
+  Wait a moment: \`onecli approvals wait <approval_id>\` returns when it is
+  done.
+- \`answered\`: the service answered. Run the command again, or run
+  \`onecli approvals wait <approval_id>\`, to get the answer. With
+  \`readAgain: true\`, see "After the call was answered".
+- \`command_approved\`: your person approved the whole command. Nothing was
+  sent. Run the command again. \`onecli approvals wait\` exits 15 for it.
+- \`denied\`: your person denied the call. Nothing was sent. Do not send it
+  again on your own, and do not look for another way round.
+- \`expired\`: nobody answered in 15 minutes. Nothing was sent. Send it
+  again only when your person asks, and give them the link first.
+- \`cancelled\`: you cancelled the call. Nothing was sent. Sent again, it is
+  a new call and a new approval.
+- \`unknown\`: the call was approved and sent, and no answer came back. It
+  may have run. Check before you send it again.
+
+### After the call was answered
+
+This is for a call your person approved by itself. The outcome is kept for
+15 minutes after the call settles. What the same call gets when you send
+it again depends on what the call is.
+
+- **A call that changes something** (every call that is not a read) is
+  told its outcome once: by \`onecli approvals wait\`, or by the same
+  call sent again. Sent after that, it is a new call and a new approval,
+  and approving it does the thing a second time. So once you have the
+  answer, do not send the call again unless you want it done again.
+- **A read** (a GET or HEAD that only reads) that the service answered
+  with no error gets that same kept answer every time you send it again in those 15 minutes,
+  also after \`onecli approvals wait\` printed it. It is not sent to the
+  service again, so what you read is as old as the first answer.
+  \`onecli approvals wait\` says so on stderr, and the outcome has
+  \`readAgain: true\`. To have the read sent anew, run
+  \`onecli approvals cancel <approval_id>\` first, or send it with the
+  header \`X-OneCLI-Replaces: <approval_id>\`. It is then a new call and
+  a new approval.
+- **Everything else is told once**, for a read too: denied, expired,
+  \`unknown\`, an error from the service (status 400 or more), a refusal
+  of OneCLI's own, and an answer whose body was not kept. Only the send
+  after that asks your person again.
+
+A call that ended as \`command_approved\` was never sent and has no answer.
+Sent again, it is a new call, and the approved command lets it through.
+
+Two calls are the same call when their method, address, body and headers
+are the same. What a client stamps anew on every send does not count: the
+date, a tracing id, the time in an AWS signature, an idempotency key. So a
+command run again finds its kept call, and that call is sent once, with
+the idempotency key it first came with. To make the same call a second
+time on purpose, collect the first one's answer first.
+
+### A command that makes several calls
+
+Some commands make more than one call: the AWS CLI fetching a file from
+an S3 bucket asks whether the file is there (HEAD), then fetches it
+(GET). When each call needs approval, the command stops at the first one
+that waits. What comes next depends on what your person approves.
+
+- **They approve the command: two runs, one approval.** Run 1 stops at
+  the HEAD. Your person approves the command, and nothing is sent. Run 2
+  makes both calls, and both go through: your person is not asked again.
+  The file comes back whole, whatever its size.
+- **They approve each call: three runs, two approvals.** Run 1 stops at
+  the HEAD. They approve it, and OneCLI sends it and keeps its answer.
+  Run 2 gets that kept answer and stops at the GET. They approve it.
+  Run 3 gets both kept answers. This works for reads only, inside the 15
+  minutes the first answer is kept, and for a file of 1 MiB or less.
+
+For a command that makes several calls, tell your person so when you give
+them the link: approving the command is then one approval. It matters
+most for a command whose calls change something. Approved call by call,
+such a command run again sends its first write again once that write's
+answer was told, which asks your person to approve it a second time.
+
+### Calls OneCLI cannot keep
+
+To keep a call is to store it, so that OneCLI can send it itself when your
+person approves. A few calls cannot be kept: a body over 1 MiB, git, a
+call to a model provider, a call whose answer carries a secret, and
+Postgres.
+
+**Run with \`onecli exec\`, every such call stops at once too, but a
+Postgres statement and a call whose answer carries a secret.** It answers
+\`approval_pending\` (403) with the link, like every other call. Nothing of
+it is stored, so OneCLI cannot send it for you. The answer carries the
+\`X-OneCLI-Approval-Id\` header, as for a kept call. Your person can only
+approve the whole command or deny: their page shows "Approve the command"
+and no button for the one call. The answer's \`message\` says so. The
+steps are the same three:
+
+1. Run the command with \`onecli exec -- <command>\`.
+2. It stops with \`approval_pending\` and a link. Give your person the
+   link, and tell them to approve the command.
+3. When they approved, run the same command again: its calls then go
+   through, and your person is not asked again.
+
+For a large upload, the answer comes as soon as the upload was sent: the
+gateway reads the rest of the body and drops it. Your person has 15
+minutes. Such a call ends as \`command_approved\`,
+\`denied\`, \`expired\` or \`cancelled\`. It is never \`sending\`,
+\`answered\` or \`unknown\`, because OneCLI never sends it, and it has no
+answer to collect. \`onecli approvals\` lists it with \`command_only\` set
+to \`true\`. It counts among the calls that wait (50 of your session, 200
+of your vault). Run again before your person answered, the command stops
+with the same id, and no second request is made.
+
+Two examples, each run with \`onecli exec\`:
+
+- **An upload.** The AWS CLI copying a local file of 5 MB to an S3 bucket
+  sends the file in one PUT, and its body is over 1 MiB. Run 1 stops at
+  that PUT with \`approval_pending\`. Nothing was uploaded. Your person
+  approves the command. Run 2 uploads the file. A larger file goes up
+  in parts (a multipart upload). Its first call is small, so OneCLI keeps
+  it, and your person approves the whole command on that request.
+- **A git clone.** Run 1 stops at the clone's first request. Your person
+  approves the command. Run 2 clones the repository. A clone or fetch is
+  covered whole by one approval of its command: each of its requests is a
+  read, git's own POST to \`git-upload-pack\` and a Git LFS download too.
+  A push stops once, on the push itself, when only pushing needs
+  approval. When reading needs approval too, it stops twice:
+  first on its read, because a command approved on a read may only read,
+  then on the push itself. Run the same command again after each.
+
+**A call waits on its open connection instead in four cases only:**
+
+- There is no command to approve: you did not run it with \`onecli exec\`,
+  the command line is over 512 bytes, or the call goes out with no
+  credential of your session.
+- You sent it with the header \`X-OneCLI-Keep: false\`.
+- It is a Postgres statement.
+- Its answer carries a secret (GitHub's secret scanning alerts). It
+  belongs to no command, also under \`onecli exec\`: your person can only
+  approve that one call, and no approved command covers it.
+
+Such a call waits for up to 3 minutes, and its answer comes back on the
+connection. Keep that connection open and do not open a second one: its
+approval ends with the connection. A call sent with
+\`X-OneCLI-Keep: false\` under \`onecli exec\` still shows its command.
+When your person approves the command on such a call, the approval is for
+the run that is waiting: that call is sent now, the rest of that run goes
+through, and the next run asks again.
+
+For a call that waits on its connection your person answers while the
+call waits, and they have 3 minutes. So tell your person first, give them
+the link, and send the call when they are ready. When nobody answers in
+time, the call answers \`manual_approval_denied\` (403) with
+\`reason: "expired"\` and a \`url\`, the approve link. It was not refused,
+and it was not sent. The call is gone: OneCLI did not keep it. Tell your
+person and give them that link. Its message says why it waited. A call
+that waited only because you did not run it with \`onecli exec\` does
+not wait when you do: run \`onecli exec -- <command>\`, it stops at
+once, and your person approves the whole command. Every other call
+that waits does so under \`onecli exec\` too. Sent as it was, it
+waits up to 3 minutes again, so send it when they are ready.
+Do not send it again before your person knows: each send asks them anew.
+
+A kept answer holds up to 1 MiB. To read a larger one, run the read's
+command again with \`onecli exec -- <command>\` and ask your person to
+approve the whole command: its calls then go straight to the service, and
+the answer comes to you whole. Or send the read with the header
+\`X-OneCLI-Keep: false\`: it is not kept, it waits on its open connection,
+and its answer comes back whole.
+
+Your organization's kept calls also share one size limit. Past it, a call
+is treated as one OneCLI cannot keep: run with \`onecli exec\` it stops
+with \`approval_pending\` and your person approves the command, and sent
+any other way it waits on its open connection. When not even the
+request your person sees fits, the call waits on its open connection
+too. An answer is then kept without its body
+(\`approval_answer_too_large\`).
 
 `;
 
@@ -267,7 +550,7 @@ request. Make that one card for the reviewer:
   Attio has no bulk create or update, so a list of people or companies is
   one request per record: an update by id, or an "assert" by email or
   domain (\`PUT /v2/objects/people/records?matching_attribute=email_addresses\`).
-  Start every request of the group together and only then wait for the
+  Start every request of the group together and only then collect the
   answers, so the reviewer gets ONE card to decide them all. Never send
   the next record after the previous one is approved: 25 people sent that
   way are 25 separate cards and 25 clicks. Attio takes 25 writes a
@@ -291,12 +574,15 @@ request. Make that one card for the reviewer:
 - Send one group's requests in parallel, all of it at once, so the
   reviewer sees them on one card. This holds EVERY time you send the group:
   the first try, a resend after requests were declined or expired, your person's
-  "try again" or "do it now", and a scheduled run. Wait until that group is decided before
+  "try again" or "do it now", and a scheduled run. Each request answers
+  \`approval_pending\` with its own \`approval_id\`: only after all of them
+  are sent, run \`onecli approvals wait <approval_id>\` for each. Wait until
+  that group is decided before
   sending the next. Don't send them one after another waiting on each
   approval: a script that loops over the list and waits on every call gives
   the reviewer one card per record, the thing they most dislike. Start the
   whole group in the background (\`&\` then \`wait\`, or a thread pool), never
-  a plain \`for\` loop of blocking calls. Set a total only when you send that
+  a plain \`for\` loop of send-then-wait. Set a total only when you send that
   many at once: if your
   calls run one at a time (each waiting on its approval), use ONE bulk call
   where the API has one, or tag no total.
@@ -346,11 +632,52 @@ matters, never by a bare id.
 
 const REQUEST_FAILS = `## When a Request Fails
 
-First classify the gateway error code, not just its HTTP status:
+First classify the gateway error code, not just its HTTP status. The header
+\`X-OneCLI-Error\` always names it. The body is the gateway's JSON, with the
+code in \`error\` and the other fields beside it. For a service whose clients
+read errors in a format of their own (Google, Microsoft, Stripe, Slack, GitLab
+and others), the body is in that format, and the gateway's JSON is inside it
+under \`onecli\`: the code is \`onecli.error\`, the link \`onecli.url\`.
+Slack's comes with status 200 and \`"ok": false\`, as every error of
+Slack's does, and Dropbox's with status 400.
 
+- \`approval_pending\` (403) means the call needs your person's
+  approval. Nothing is broken and nothing was sent yet. Give your
+  person the \`url\`. They approve the call, or the whole command. When
+  they approved, run the same command again with \`onecli exec\` (see
+  "A Call That Waits for Approval"). When the \`message\` says OneCLI could
+  not keep the call, your person can only approve the whole command or
+  deny. Never change the call to get past it.
+- \`too_many_pending_approvals\` (429) means too many calls already wait
+  for approval: 50 of your session, or 200 across the sessions of your
+  vault. This one was not kept and not sent. Show your person the \`url\`.
+  Run \`onecli approvals\` to see what waits, cancel what you no longer
+  need with \`onecli approvals cancel <approval_id>\`, and send the call
+  again once some are answered.
+- \`approval_cancelled\` (403) means you cancelled this call, or replaced
+  it, just as it was being answered. Nothing was sent. Sent again, it is a
+  new call and a new approval. This answer, \`approval_result_unknown\` and
+  \`approval_answer_too_large\` name the call in their
+  \`X-OneCLI-Approval-Id\` header as well as in \`approval_id\`.
+- \`approval_result_unknown\` (403) means the call was approved and sent,
+  and no answer came back. It may have run. Do not send it again blindly:
+  first check whether it took effect, or ask your person.
+- \`approval_answer_too_large\` (403) means the call was approved and
+  sent, and the service answered with the error's \`status\`, but the
+  answer's body was not kept: it was over 1 MiB, or your organization's
+  kept calls were at their size limit. The call ran: if it changed
+  anything, do not send it again. To read the answer, run the read's
+  command again with \`onecli exec -- <command>\` and ask your person to
+  approve the whole command: its calls then go straight to the service,
+  and the answer comes to you whole. Or send the read with the header
+  \`X-OneCLI-Keep: false\`: that call is not kept, and it waits on its
+  connection until your person approves it.
 - \`manual_approval_denied\` ends only that approval request. The request
   was not forwarded. \`reason=declined\` means the reviewer declined it.
-  \`reason=expired\` means approval expired without a decision. Older
+  \`reason=expired\` means approval expired without a decision. An expired
+  answer that carries a \`url\` is a call that waited on its connection and
+  was not kept: tell your person, give them that link, and send the
+  call again when they are ready (see "Calls OneCLI cannot keep"). Older
   responses may omit reason. Neither outcome is a permanent policy block.
   Do not automatically retry or bypass approval. If your person asks for edits,
   revise the draft without sending. When your person explicitly asks to send or
@@ -466,6 +793,12 @@ First classify the gateway error code, not just its HTTP status:
   another way round.
   Tell them which service it is (the error's \`service_id\`) and show the
   \`url\` in case they want to change it: only they can.
+- A call by the gateway's address (\`/r/<host>/<path>\`, which
+  \`onecli exec\` uses where the proxy is blocked) is never sent without a
+  credential of your session's. \`not_in_session\`, \`no_service\`,
+  \`credential_unavailable\`, \`permission_not_set\` and
+  \`permission_never\` then come from the gateway alone, with the decision
+  \`no_credential\`, and mean the same.
 - \`claim_required\` (403) means your OneCLI account is unclaimed: an agent
   made it, and no person has claimed it yet. Until one does, the gateway
   sends only calls that carry a credential of the account's own, which is
@@ -489,6 +822,10 @@ First classify the gateway error code, not just its HTTP status:
   run a different method than the one you sent (an override header or
   parameter). It was not sent. Send it again with the method you mean as
   the HTTP method itself, and without the override.
+- \`unclear_path_refused\` (403) means the path had a hidden \`.\` or \`..\`: next
+  to an encoded slash (\`%2F\`), encoded twice (\`%252e\`) or before a \`;\`.
+  Services read that as different addresses, so it was not sent. Send it
+  again with the full path written out.
 - \`destination_not_allowed\` (403) means the error's \`host\` resolves to
   a private, loopback or link-local address that this gateway does not
   reach. Nothing was sent. Do not retry. Tell your person: only whoever runs
@@ -588,9 +925,8 @@ First classify the gateway error code, not just its HTTP status:
   not ask them to connect anything.
 
 For other authentication or connection failures (401, 403, or another
-gateway error), open the error's \`url\` in your person's browser
-if you can, with the URL in double quotes (it holds \`&\`), and always
-show it too, unchanged, as a bare URL on its own line. Without one, run
+gateway error), show your person the error's \`url\`, unchanged, as a
+bare URL on its own line. Without one, run
 \`onecli request <app>\` and send your person the line it prints. Retry
 once they confirm. If the retry still fails, ask if they need help with
 the setup.
@@ -661,13 +997,14 @@ supports, configure it with **no authentication**. The gateway injects
 credentials automatically via \`HTTPS_PROXY\`. If your tool supports
 Streamable HTTP MCP servers, point it at the server's URL directly. If it
 only supports stdio MCP servers, bridge the URL through a local stdio
-process instead (for example \`npx -y mcp-remote <url>\`). A config entry
-with a bare \`url\` would be silently ignored there, which looks like the
-server "not existing" rather than an error. Do NOT use the server's native
-OAuth flow or ask for API keys. Use \`"onecli-managed"\` as the
-placeholder for any credential env vars or config fields. The same
-error-handling rules apply: if auth fails, show the error's \`url\`,
-so your person can give your session the service.
+process instead. A bridge is third-party code: use one your person already
+has, or ask them which one to install. A config entry with a bare \`url\`
+would be silently ignored there, which looks like the server "not
+existing" rather than an error. Do NOT use the server's native OAuth flow
+or ask for API keys. Use \`"onecli-managed"\` as the placeholder for any
+credential env vars or config fields. The same error-handling rules apply:
+if auth fails, show the error's \`url\`, so your person can give your
+session the service.
 
 `;
 
@@ -708,6 +1045,7 @@ const SKILL_BODY = [
   LOCAL_CREDENTIALS,
   MCP_STUBS,
   DO_WHAT_WAS_ASKED,
+  WAITING_CALLS,
   MANY_WRITES,
   LINK_CHANGES,
   REQUEST_FAILS,
@@ -756,9 +1094,9 @@ export const SKILL_FILES: Readonly<Record<SkillFileName, string>> = {
   ),
   "writes.md": skillFile(
     "OneCLI: writes a person approves",
-    "A person may have to approve a write before the gateway sends it. This keeps it to what\n" +
-      "was asked, and to one approval card.",
-    [DO_WHAT_WAS_ASKED, MANY_WRITES, LINK_CHANGES],
+    "A person may have to approve a write before the gateway sends it. This says how to\n" +
+      "collect its answer, and keeps it to what was asked and to one approval card.",
+    [DO_WHAT_WAS_ASKED, WAITING_CALLS, MANY_WRITES, LINK_CHANGES],
   ),
   "errors.md": skillFile(
     "OneCLI: what the gateway refuses with",

@@ -21,6 +21,7 @@ import {
   type GitHubStandIn,
   type GitRun,
 } from "../src/git.js";
+import { runId, runWords } from "../src/kept.js";
 import { startHeldRequest, throughProxy } from "../src/proxy.js";
 import { scenario, type Cx } from "../src/scenario.js";
 
@@ -438,6 +439,165 @@ describe.skipIf(!hasGit)("git CLI through the gateway", () => {
           expect(
             git.up.take().some((s) => s.path.endsWith("/git-receive-pack")),
           ).toBe(false);
+        },
+      );
+    },
+    120_000,
+  );
+
+  scenario(
+    "under a command, a clone stops at once with the link, and goes whole once a person approved the command",
+    async (cx) => {
+      await withGit(
+        cx,
+        {
+          appConnections: [GITHUB],
+          ...chooseTools("github", {
+            ask: ["git_clone", "git_push"],
+            otherReads: "allow",
+            otherWrites: "allow",
+          }),
+          withApiKey: true,
+        },
+        async (git) => {
+          const line = `git clone ${REMOTE} web`;
+          const clone = (run: number) =>
+            git.run(
+              git.work,
+              ["clone", REMOTE, "web"],
+              runWords(runId(run), line),
+            );
+
+          // It does not wait for a person: git ends with OneCLI's words.
+          const stopped = await clone(1);
+          expect(stopped.code).not.toBe(0);
+          const words = said(stopped.stderr);
+          expect(words).toContain("A person must approve this");
+          expect(words).toContain('"Approve the command"');
+          expect(words).toMatch(/https?:\/\/\S+\/approve\/\S+/);
+          expect(git.up.take()).toEqual([]);
+
+          const [card, ...rest] = await pendingApprovalsNow(
+            git.gw,
+            cx.ids.apiKey,
+          );
+          expect(rest).toEqual([]);
+          expect(card?.url).toContain("/info/refs");
+          const id = card?.id ?? "";
+
+          // Nothing of the call is kept, so only its command is approved.
+          const refused = await decideApproval(
+            git.gw,
+            cx.ids.apiKey,
+            id,
+            "approve",
+          );
+          expect(refused).toEqual({
+            status: 409,
+            body: { error: "command_only" },
+          });
+          const approved = await decideApproval(
+            git.gw,
+            cx.ids.apiKey,
+            id,
+            "approve_command",
+          );
+          expect(approved.status).toBe(200);
+          await expectNothingPending(git);
+          expect(git.up.take()).toEqual([]);
+
+          // Run again, the clone goes whole: its discovery and its pack,
+          // which git reads with a POST.
+          const again = await clone(2);
+          expect(again.code, again.stderr).toBe(0);
+          await expectNothingPending(git);
+          expect(
+            git.up.take().some((s) => s.path.endsWith("/git-upload-pack")),
+          ).toBe(true);
+
+          // The approval was for a read: a push in a run of that command
+          // line would still ask. Here a push says its own line, and asks.
+          const repo = join(git.work, "web");
+          commitFile(repo, "change.txt");
+          const push = await git.run(
+            repo,
+            ["push", "origin", "HEAD:refs/heads/feature"],
+            runWords(runId(3), "git push origin HEAD:refs/heads/feature"),
+          );
+          expect(push.code).not.toBe(0);
+          expect(await pendingApprovalsNow(git.gw, cx.ids.apiKey)).toHaveLength(
+            1,
+          );
+        },
+      );
+    },
+    120_000,
+  );
+
+  scenario(
+    "under a command, a push stops at once with each ref refused, and goes once a person approved the command",
+    async (cx) => {
+      await withGit(
+        cx,
+        {
+          appConnections: [GITHUB],
+          ...chooseTools("github", {
+            allow: ["git_clone"],
+            ask: ["git_push"],
+            otherReads: "allow",
+            otherWrites: "allow",
+          }),
+          withApiKey: true,
+        },
+        async (git) => {
+          const cloned = await git.run(git.work, ["clone", REMOTE, "web"]);
+          expect(cloned.code, cloned.stderr).toBe(0);
+          const repo = join(git.work, "web");
+          commitFile(repo, "change.txt");
+          git.up.take();
+
+          const line = "git push origin HEAD:refs/heads/feature";
+          const push = (run: number) =>
+            git.run(
+              repo,
+              ["push", "origin", "HEAD:refs/heads/feature"],
+              runWords(runId(run), line),
+            );
+
+          // The words come in git's own protocol, so git prints them, and
+          // the pack never reaches the service.
+          const stopped = await push(1);
+          expect(stopped.code).not.toBe(0);
+          expect(said(stopped.stderr)).toContain('"Approve the command"');
+          expect(stopped.stderr).toContain("[remote rejected]");
+          expect(
+            git.up.take().some((s) => s.path.endsWith("/git-receive-pack")),
+          ).toBe(false);
+
+          const [card, ...rest] = await pendingApprovalsNow(
+            git.gw,
+            cx.ids.apiKey,
+          );
+          expect(rest).toEqual([]);
+          expect(card?.url).toContain("/git-receive-pack");
+          expect(JSON.stringify(card?.summary)).toContain("feature");
+          const approved = await decideApproval(
+            git.gw,
+            cx.ids.apiKey,
+            card?.id ?? "",
+            "approve_command",
+          );
+          expect(approved.status).toBe(200);
+
+          const again = await push(2);
+          expect(again.code, again.stderr).toBe(0);
+          await expectNothingPending(git);
+          const landed = await git.run(repo, [
+            "ls-remote",
+            "origin",
+            "feature",
+          ]);
+          expect(landed.stdout).toContain("refs/heads/feature");
         },
       );
     },

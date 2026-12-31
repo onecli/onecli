@@ -23,6 +23,15 @@ describe("openConnectPopup", () => {
     expect(name).toBe("connect-gmail-new");
   });
 
+  it("says a connection was made with a pasted key only when told", () => {
+    vi.spyOn(window, "open").mockReturnValue(null);
+    openConnectPopup("attio", { connectionId: "c1", method: "api_key" });
+    expect(opened().params.get("method")).toBe("api_key");
+    vi.mocked(window.open).mockClear();
+    openConnectPopup("attio", { connectionId: "c1" });
+    expect(opened().params.has("method")).toBe(false);
+  });
+
   it("gives only the GitHub App its desktop-sized window", () => {
     const open = vi.spyOn(window, "open").mockReturnValue(null);
     const features = () => String(open.mock.lastCall?.[2]);

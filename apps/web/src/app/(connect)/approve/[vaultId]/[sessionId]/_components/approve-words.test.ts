@@ -3,6 +3,7 @@ import {
   actionWords,
   ANSWER_DONE,
   ANSWERED_LINE,
+  answerDone,
   inVault,
   moreWaiting,
   newRequestShowsHere,
@@ -96,6 +97,7 @@ describe("the sentences built from a value", () => {
       keyName: null,
       yourKey: null,
       identity: null,
+      mcpApp: null,
     };
     const identity = { id: "i1", paused: false, deleted: false };
     expect(startedByWords({ ...by, person: "Ada Example" })).toBe(
@@ -145,6 +147,8 @@ describe("the fixed words", () => {
     expect(ANSWERED_LINE).toEqual({
       approved: "Previous request approved.",
       denied: "Previous request denied.",
+      command_approved: "Command approved.",
+      command_approved_sent: "Command approved.",
     });
     expect(ANSWER_DONE).toEqual({
       approved: {
@@ -155,6 +159,19 @@ describe("the fixed words", () => {
         title: "Request denied",
         words: "The call was not sent. You can close this tab.",
       },
+    });
+    expect(answerDone("approved", "scout")).toBe(ANSWER_DONE.approved);
+    expect(answerDone("denied", "scout")).toBe(ANSWER_DONE.denied);
+    // A command approved on a kept request sent nothing: the agent, by
+    // name, runs it again.
+    expect(answerDone("command_approved", "scout")).toEqual({
+      title: "Command approved",
+      words: "scout can run it once. Nothing was sent yet.",
+    });
+    // On a request that waits on its connection, that request goes out.
+    expect(answerDone("command_approved_sent", "scout")).toEqual({
+      title: "Command approved",
+      words: "scout can finish this run of it. This request goes out now.",
     });
   });
 

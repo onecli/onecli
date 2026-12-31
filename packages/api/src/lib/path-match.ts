@@ -27,6 +27,107 @@ export const pathMatches = (requestPath: string, pattern: string): boolean => {
   return path === pattern;
 };
 
+/**
+ * Port of `inject/src/lib.rs::path_matches_loosely`: `pathMatches`, also for the
+ * other spellings some services take as the same path (letter case, a repeated,
+ * trailing or encoded slash, an escape inside an escape, a space at the end, an
+ * extension, a parameter). For rules that restrict only.
+ */
+export const pathMatchesLoosely = (
+  requestPath: string,
+  pattern: string,
+): boolean => {
+  if (pathMatches(requestPath, pattern)) return true;
+  const path = readLeniently(requestPath.split("?")[0] ?? requestPath);
+  const read = readLeniently(pattern);
+  return (
+    matchesFolded(path, read) ||
+    matchesFolded(path.replaceAll("%2f", "/"), read.replaceAll("%2f", "/"))
+  );
+};
+
+const matchesFolded = (requestPath: string, rawPattern: string): boolean => {
+  const path = bareSegments(requestPath);
+  const folded = bareSegments(rawPattern);
+  // A pattern with a wildcard gives its trailing slash a meaning (it pins the
+  // depth), and matches without it already.
+  const pattern = folded.includes("*") ? folded : withoutTail(folded);
+  const whole = withoutTail(path);
+  const stem = withoutExtension(whole);
+  return (
+    pathMatches(path, pattern) ||
+    pathMatches(whole, pattern) ||
+    (stem !== null && pathMatches(stem, pattern))
+  );
+};
+
+/**
+ * Port of `inject/src/settled_path.rs::read_leniently`: every ASCII escape
+ * decoded however deep it is nested (control characters dropped), in lower
+ * case. An encoded slash or backslash becomes `%2f`; `%2a` and `%3f` stay.
+ */
+const readLeniently = (path: string): string => {
+  const read = decodeEscapes(path, (char) => !"/\\*?".includes(char));
+  return asciiLower(read).replaceAll("%5c", "%2f");
+};
+
+/**
+ * Port of `inject/src/settled_path.rs::settled`, for a stored path pattern: the
+ * gateway settles a pattern when it loads it, so what the API says of a rule
+ * must read the pattern the same way. One known difference: this parser writes
+ * `^` as `%5E` and the gateway's keeps it. No tool's path has one.
+ */
+export const settledPath = (path: string): string => {
+  if (!path.startsWith("/")) return path;
+  const at = path.indexOf("?");
+  const end = at === -1 ? path.length : at;
+  const plain = decodeEscapes(path.slice(0, end), (char) =>
+    /[A-Za-z0-9._~-]/.test(char),
+  );
+  // The host is a stand-in: only the path is read back.
+  return new URL(`http://h${plain}`).pathname + path.slice(end);
+};
+
+/**
+ * Decode the escapes of the ASCII characters `plain` takes, however deep they
+ * are nested, and drop the ones of control characters among them.
+ */
+const decodeEscapes = (
+  path: string,
+  plain: (char: string) => boolean,
+): string => {
+  let read = path;
+  for (let before = ""; before !== read; ) {
+    before = read;
+    read = read.replace(/%([0-7][0-9a-f])/gi, (escape, hex: string) => {
+      const code = parseInt(hex, 16);
+      const char = String.fromCharCode(code);
+      if (!plain(char)) return escape;
+      return code < 0x20 || code === 0x7f ? "" : char;
+    });
+  }
+  return read;
+};
+
+/** Every run of slashes as one, and no parameters (`;v=1`) on a segment. */
+const bareSegments = (path: string): string =>
+  path.replace(/;[^/]*/g, "").replace(/\/{2,}/g, "/");
+
+/** Without the slash or spaces at its end (`+` is a space to some). */
+const withoutTail = (path: string): string => {
+  let end = path.length;
+  // The first character is the slash every path starts with.
+  while (end > 1 && "/ +".includes(path.charAt(end - 1))) end -= 1;
+  return path.slice(0, end);
+};
+
+/** Without the extension of its last segment, or null when it has none. */
+const withoutExtension = (path: string): string | null => {
+  const dot = path.lastIndexOf(".");
+  const inLastSegment = dot > path.lastIndexOf("/") + 1;
+  return inLastSegment ? path.slice(0, dot) : null;
+};
+
 // `pattern[..len-1].contains('*')` — a `*` anywhere except the last char.
 const hasMidPathWildcard = (pattern: string): boolean =>
   pattern.length > 1 && pattern.slice(0, -1).includes("*");

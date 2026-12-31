@@ -11,9 +11,16 @@ export type PermittedService =
 
 export type Level = "allow" | "ask" | "never";
 
-/** A service's own level, and any tool whose level differs from it. */
+/**
+ * A service's own level, and any tool whose level differs from it. An app
+ * also has a level for a request that is none of its tools, one for reads
+ * (`GET`, `HEAD`) and one for every other method. Left out, each is
+ * `service`.
+ */
 export interface Permissions {
   readonly service: Level | null;
+  readonly otherReads?: Level;
+  readonly otherWrites?: Level;
   readonly tools: ReadonlyArray<{ tool: string; level: Level }>;
 }
 
@@ -41,7 +48,16 @@ export const savePermissions = async (
       cx.ids.org,
       vaultId,
       service,
-      { service: write.service, tools: [...write.tools] },
+      {
+        service: write.service,
+        ...(write.otherReads === undefined
+          ? {}
+          : { otherReads: write.otherReads }),
+        ...(write.otherWrites === undefined
+          ? {}
+          : { otherWrites: write.otherWrites }),
+        tools: [...write.tools],
+      },
       cx.ids.starter,
     );
     await policy.publishDraftInTx(tx, scope, cx.ids.starter);

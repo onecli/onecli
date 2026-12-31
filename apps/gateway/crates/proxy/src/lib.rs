@@ -16,9 +16,11 @@
 #[cfg(test)]
 mod allow_plain_http_pg_test;
 pub mod approval_enrich;
+pub mod aws_answer;
 pub mod body;
 #[cfg(test)]
 mod byoc_groups_pg_test;
+pub mod command;
 pub mod connect;
 pub mod egress;
 pub mod finalizers;
@@ -30,9 +32,10 @@ pub mod github_org_access;
 mod guidance_connections_pg_test;
 pub mod hints;
 pub mod hooks;
+pub mod kept;
 pub mod links;
 pub mod llm_chain;
-mod log_redact;
+pub mod log_redact;
 pub mod method_override;
 pub mod mitm;
 #[cfg(test)]
@@ -41,9 +44,11 @@ pub mod refresh;
 pub mod relay;
 #[cfg(test)]
 mod release_check_pg_test;
+pub mod request_path;
 pub mod response;
 #[cfg(test)]
 mod secret_versions_pg_test;
+pub mod service_answer;
 #[cfg(test)]
 mod service_deleted_pg_test;
 #[cfg(test)]

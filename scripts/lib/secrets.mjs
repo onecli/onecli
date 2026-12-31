@@ -55,6 +55,8 @@ export const SECRET_SPECS = [
   },
 ];
 
+export const SECRET_KEYS = SECRET_SPECS.map((spec) => spec.key);
+
 /**
  * Ensure every spec'd secret exists and is usable. Writes into `envFile` (no
  * save — the caller batches one atomic save). Returns what happened so the

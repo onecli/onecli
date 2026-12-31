@@ -9,6 +9,8 @@ import type { CiphertextOwner } from "../lib/crypto-types";
 import { scopeWhere, scopeCreate, scopeOwnership } from "./tenant-scope";
 import {
   BOUND_HOST_METADATA_KEY,
+  WHOLE_KEY_ID_METADATA_KEY,
+  asRecord,
   deriveBoundHost,
   extractLabel,
   reconnectLabel,
@@ -78,6 +80,44 @@ const withMissingPermissions = <
     connection.scopes,
   ),
 });
+
+/**
+ * Whether a connection of this scope holds the key with this public id (an
+ * AWS access key id), read from its stored credentials. For a connect that
+ * must know whether a new key is the one a connection already holds, when
+ * the connection's metadata keeps only a masked id (`connection-display`).
+ *
+ * Only the answer leaves: nothing of the credentials is returned or logged.
+ * A connection that cannot be read is not the same key, so a connect never
+ * replaces one it could not check.
+ */
+export const connectionHoldsKeyId = async (
+  scope: TenantScope,
+  connectionId: string,
+  wholeKeyId: string,
+): Promise<boolean> => {
+  const row = await db.appConnection.findFirst({
+    where: { ...scopeOwnership(scope, connectionId), deletedAt: null },
+    select: {
+      id: true,
+      credentials: true,
+      organizationId: true,
+      workspaceId: true,
+    },
+  });
+  if (!row?.credentials) return false;
+  try {
+    const owner = await scopedOwner("appConnection", row, row.id);
+    const stored: unknown = JSON.parse(
+      await getCrypto().decrypt(row.credentials, owner),
+    );
+    // An app that records a key id stores the key under the same field
+    // name in its credentials as in its metadata (its form's field name).
+    return asRecord(stored)?.[WHOLE_KEY_ID_METADATA_KEY] === wholeKeyId;
+  } catch {
+    return false;
+  }
+};
 
 export const listConnections = async (scope: TenantScope) => {
   const rows = await db.appConnection.findMany({

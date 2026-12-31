@@ -41,6 +41,7 @@ const row = (id: string, vaultId: string): ActivityRow => ({
   latencyMs: 12,
   result: "allowed",
   approval: null,
+  answeredBy: null,
   serviceIds: [],
   services: [],
 });

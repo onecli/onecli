@@ -72,6 +72,18 @@ pub fn policy(session_id: Option<&str>, vault_id: Option<&str>) -> String {
     session(session_id, vault_id)
 }
 
+/// The page where a person answers what an agent session waits on, the
+/// same address the API gives (`approvalPageUrl` in its `dashboard-url.ts`).
+#[must_use]
+pub fn approve(session_id: &str, vault_id: &str) -> String {
+    format!(
+        "{}/approve/{}/{}",
+        dashboard_url(),
+        query_value(vault_id),
+        query_value(session_id)
+    )
+}
+
 /// The GitHub app's page, naming the organization (`org_access=<org>`) so
 /// the account card can highlight it.
 #[must_use]
@@ -118,6 +130,7 @@ mod tests {
             format!("{base}/v/v1?session=s%201")
         );
         assert_eq!(session(None, Some("v1")), format!("{base}/v/v1"));
+        assert_eq!(approve("s 1", "v1"), format!("{base}/approve/v1/s%201"));
         assert_eq!(
             service("a&b", Some("v1")),
             format!("{base}/v/v1?service=a%26b")

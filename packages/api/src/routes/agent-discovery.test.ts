@@ -118,6 +118,48 @@ describe("GET /.well-known/oauth-protected-resource", () => {
   });
 });
 
+// Pages that named these calls live on in searches and caches. An assistant
+// read one, got a bare 404, and told its person our docs were ahead of our
+// deployment.
+describe("a call that is gone", () => {
+  it.each([
+    ["POST", "/v2/agent-session-requests"],
+    ["GET", "/v2/agent-session-requests"],
+    ["POST", "/v2/agent-session-requests/some-id/token"],
+    ["POST", "/v2/agent-signups"],
+    ["POST", "/v2/agent-signups/some-id/token"],
+  ])("%s %s answers 410 and names auth.md", async (method, path) => {
+    lookups.count = 0;
+    const res = await app.request(path, { method });
+    expect(res.status).toBe(410);
+    const { error } = errorBodySchema.parse(await res.json());
+    expect(error.code).toBe("gone");
+    expect(error.docUrl).toBe(`${API}/auth.md`);
+    expect(error.message).toBe(
+      `This call was removed, and the page that named it is old. Fetch ${API}/auth.md for how an agent gets a session now.`,
+    );
+    expect(lookups.count).toBe(0);
+  });
+
+  it("takes no path beside it", async () => {
+    for (const path of ["/v2/agent-signups-x", "/v2/agent-session"]) {
+      expect((await app.request(path)).status, path).toBe(404);
+    }
+    expect((await app.request("/v2/agent-sessions")).status).toBe(401);
+  });
+
+  it("is in no document of the API", async () => {
+    const { REMOVED_V2_PATHS } = await import("../lib/openapi/removed");
+    const { default: spec } = await import("../../openapi/v2.json");
+    for (const gone of REMOVED_V2_PATHS) {
+      const named = Object.keys(spec.paths).filter((path) =>
+        path.startsWith(`/v2${gone}`),
+      );
+      expect(named).toEqual([]);
+    }
+  });
+});
+
 describe("a 401", () => {
   it("on /v2 names the metadata and auth.md, in headers and body", async () => {
     const res = await app.request("/v2/vaults");
@@ -160,7 +202,8 @@ describe("a 401", () => {
     expect(missing.status).toBe(404);
     expect(missing.headers.get("www-authenticate")).toBeNull();
     const body = errorBodySchema.parse(await missing.json());
-    expect(body.error.docUrl).toBeUndefined();
+    // Not `auth.md`: a wrong path says nothing about the caller's sign-in.
+    expect(body.error.docUrl).toBe("https://onecli.sh/docs/llms.txt");
   });
 
   it("leaves a route's own WWW-Authenticate as it is", async () => {

@@ -4,8 +4,9 @@ import type { AppPermissionDefinition } from "./types";
 // is tagged `graphqlOps: "query"` and every write tool `"mutation"`, so the
 // fail-closed body classifier discriminates them: read rows match only
 // provably pure query documents; write rows govern everything else. Within a
-// kind the tools remain aliases of the same endpoint (allowing one read tool
-// allows all reads) - per-field detail is not modeled.
+// kind the tools remain aliases of the same endpoint, so the strictest level
+// set on one of them decides them all (`narrowestFirst`): per-field detail is
+// not modeled.
 export const linearPermissions: AppPermissionDefinition = {
   provider: "linear",
   unlistedReads: "allow",

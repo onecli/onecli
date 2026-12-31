@@ -2,7 +2,6 @@
 
 import { useState } from "react";
 import { Button } from "@onecli/ui/components/button";
-import { Skeleton } from "@onecli/ui/components/skeleton";
 import { useCatalogApps, useVaultPick } from "@/hooks/use-vault-pick";
 import { useMe } from "@/hooks/use-me";
 import { useClaimSignup } from "@/hooks/use-signup-claim";
@@ -15,13 +14,14 @@ import type {
   ClaimedSignup,
   SignupClaim,
 } from "@/lib/api/v2-signups";
+import { FieldRowSkeleton } from "@/lib/components/field-row-skeleton";
 import { PickField } from "@/lib/components/pick-field";
+import { VaultPickField } from "@/lib/connect/vault-pick-field";
 import { ClaimAdvanced } from "./claim-advanced";
 import { ClaimAsked } from "./claim-asked";
 import { ClaimManageSwitch } from "./claim-manage-switch";
 import { ClaimSignedInAs } from "./claim-signed-in-as";
 import { ClaimUses } from "./claim-uses";
-import { ClaimVaultField } from "./claim-vault-field";
 import {
   NEW_VAULT,
   claimVaultOf,
@@ -128,14 +128,7 @@ export const ClaimConfirm = ({
 
       <div className="flex min-w-0 flex-col gap-5 p-5">
         {me.isPending ? (
-          <div
-            aria-busy="true"
-            className="flex items-center justify-between gap-4"
-          >
-            <span className="sr-only">Loading your organizations</span>
-            <Skeleton className="h-4 w-12" />
-            <Skeleton className="h-9 w-56" />
-          </div>
+          <FieldRowSkeleton label="Loading your organizations" />
         ) : me.isError ? (
           <p role="alert" className="text-sm text-destructive">
             {refusalText(me.error)}
@@ -165,7 +158,7 @@ export const ClaimConfirm = ({
                 disabled={busy}
               />
             ) : null}
-            <ClaimVaultField
+            <VaultPickField
               vaults={vaults}
               offered={offered}
               value={pick}
@@ -173,7 +166,7 @@ export const ClaimConfirm = ({
                 setPickedVault(next);
                 claim.reset();
               }}
-              newLabel={newVaultLabel(signup)}
+              create={{ id: NEW_VAULT, label: newVaultLabel(signup) }}
               disabled={busy}
             />
             <ClaimUses

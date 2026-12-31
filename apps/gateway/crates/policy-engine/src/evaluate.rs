@@ -1095,6 +1095,89 @@ mod service_permission_tests {
         assert_eq!(decide(&reversed, &req), Decision::allow());
     }
 
+    /// A row for every request outside the app's tools, narrowed by the
+    /// stored `method` of its target (`None`: any method).
+    fn other(id: &str, priority: i32, name: &str, method: Option<&str>, level: Level) -> NewRule {
+        let mut rule = conn(id, priority, &[], level);
+        rule.id = name.to_string();
+        rule.targets = vec![Target::Connection {
+            id: id.to_string(),
+            provider: "attio".to_string(),
+            tools: Vec::new(),
+            methods: MethodFilter::parse(method),
+        }];
+        rule
+    }
+
+    /// Other reads and other writes at different levels, in the rows
+    /// `permissionRowsOf` writes: the tool rows, then the stricter side
+    /// narrowed to its methods, then the other side with no method.
+    #[test]
+    fn other_reads_and_other_writes_each_decide_their_own_methods() {
+        // No tool of the catalog describes this path.
+        let unlisted = |method: &str| {
+            let mut req = carrying(&[]);
+            req.host = "api.attio.com".to_string();
+            req.path = "/v2/meetings".to_string();
+            req.method = method.to_string();
+            req.winning_connection_id = Some("c1".to_string());
+            req.has_injections = true;
+            req
+        };
+        let tool = |method: &str, path: &str| {
+            let mut req = unlisted(method);
+            req.path = path.to_string();
+            req
+        };
+        let record = "/v2/objects/people/records/r1";
+        let records = "/v2/objects/people/records";
+
+        // Reads stricter: other reads ask, other writes allow.
+        let rules = vec![
+            conn("c1", 10, &["get_record"], Level::Allow),
+            conn("c1", 11, &["delete_record"], Level::Never),
+            other("c1", 12, "reads", Some("GET,HEAD"), Level::Ask),
+            other("c1", 13, "writes", None, Level::Allow),
+        ];
+        for read in ["GET", "HEAD"] {
+            let req = unlisted(read);
+            assert_eq!(decide(&rules, &req), Decision::allow_approval());
+            assert_eq!(winner(&rules, &req), Some("reads"));
+        }
+        assert_eq!(decide(&rules, &unlisted("POST")), Decision::allow());
+        assert_eq!(winner(&rules, &unlisted("POST")), Some("writes"));
+        // A tool with its own row: neither catch-all decides it. The read
+        // tool at allow is not held by other reads, and the write tool at
+        // never is not opened by other writes.
+        assert_eq!(decide(&rules, &tool("GET", record)), Decision::allow());
+        assert_eq!(decide(&rules, &tool("DELETE", record)), Decision::block());
+
+        // Writes stricter: other writes ask, other reads allow.
+        let rules = vec![
+            conn("c1", 10, &["get_record"], Level::Ask),
+            conn("c1", 11, &["create_record"], Level::Allow),
+            other("c1", 12, "writes", Some("!GET,HEAD"), Level::Ask),
+            other("c1", 13, "reads", None, Level::Allow),
+        ];
+        for read in ["GET", "HEAD"] {
+            let req = unlisted(read);
+            assert_eq!(decide(&rules, &req), Decision::allow());
+            assert_eq!(winner(&rules, &req), Some("reads"));
+        }
+        assert_eq!(
+            decide(&rules, &unlisted("POST")),
+            Decision::allow_approval()
+        );
+        assert_eq!(winner(&rules, &unlisted("POST")), Some("writes"));
+        // The write tool at allow is not held by other writes, and the read
+        // tool at ask is not released by other reads.
+        assert_eq!(decide(&rules, &tool("POST", records)), Decision::allow());
+        assert_eq!(
+            decide(&rules, &tool("GET", record)),
+            Decision::allow_approval()
+        );
+    }
+
     #[test]
     fn a_key_and_a_connection_on_one_host_take_the_stricter() {
         let mut req = carrying(&["s"]);

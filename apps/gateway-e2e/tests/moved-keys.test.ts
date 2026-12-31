@@ -1,7 +1,7 @@
 import { describe, expect, vi } from "vitest";
 
 import { decideApproval, waitForApproval } from "../src/control.js";
-import { startHeldRequest } from "../src/proxy.js";
+import { keepRequest } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
 
 /**
@@ -78,16 +78,12 @@ describe("old keys, stored as their hash", () => {
       });
 
       // It decides a held call, recorded in its person's name.
-      const held = await startHeldRequest(
-        gw.origin,
-        {
-          method: "POST",
-          url: upstream.url("/v1/send"),
-          token: cx.ids.sessionToken,
-          body: "{}",
-        },
-        300,
-      );
+      const kept = await keepRequest(gw.origin, {
+        method: "POST",
+        url: upstream.url("/v1/send"),
+        token: cx.ids.sessionToken,
+        body: "{}",
+      });
       const approval = await waitForApproval(gw, workspaceKey);
 
       // The workspace key reaches the workspace it reached before and no
@@ -117,7 +113,7 @@ describe("old keys, stored as their hash", () => {
         "approve",
       );
       expect(decided.status).toBe(200);
-      expect((await held.response).status).toBe(200);
+      expect((await kept.collect()).status).toBe(200);
       await vi.waitFor(
         async () => {
           const rows = await cx.db.prisma.requestLog.findMany({

@@ -5,6 +5,7 @@ import type {
   serviceSchema,
   permissionsSchema,
 } from "@onecli/api/lib/openapi/services";
+import { inOrganization } from "./in-organization";
 import {
   v2Delete,
   v2Get,
@@ -15,6 +16,7 @@ import {
   type V2Page,
 } from "./v2-client";
 import type { KeyValueInput } from "./v2-sources";
+import type { PermissionWrite } from "@onecli/api/lib/permission-levels";
 import type { SourceProvider } from "@onecli/api/services/source-providers";
 
 /**
@@ -30,7 +32,17 @@ export type Service = z.infer<typeof serviceSchema>;
  * missing for a moment.
  */
 export type ServiceDetails = Service &
-  Partial<Pick<z.infer<typeof serviceDetailsSchema>, "sentAs" | "addedBy">>;
+  Partial<
+    Pick<
+      z.infer<typeof serviceDetailsSchema>,
+      | "sentAs"
+      | "addedBy"
+      | "keyId"
+      | "keyAccount"
+      | "keyUser"
+      | "connectedWith"
+    >
+  >;
 type PermissionsWire = z.infer<typeof permissionsSchema>;
 
 /**
@@ -48,12 +60,8 @@ export type ServicePermissions = Omit<PermissionsWire, "tools"> & {
 /** allow: always allowed. ask: needs approval. never: refused. */
 export type PermissionLevel = NonNullable<ServicePermissions["service"]>;
 
-/** What `PUT /v2/services/{id}/permissions` takes: the service's own level, and
- *  a level for each tool that differs from it. */
-export interface PermissionsWrite {
-  service: PermissionLevel | null;
-  tools: { tool: string; level: PermissionLevel }[];
-}
+/** What `PUT /v2/services/{id}/permissions` takes. */
+export type PermissionsWrite = PermissionWrite;
 
 /**
  * A key to add: what `POST /v2/vaults/{id}/services` takes for an API key or
@@ -88,13 +96,21 @@ export const list = (
     source = null,
     limit = SERVICES_PAGE_SIZE,
   }: ServiceListFilter & { cursor?: string | null; limit?: number } = {},
+  /** The organization to read, where the URL names none. */
+  organizationId?: string,
 ): Promise<V2Page<Service>> =>
-  v2Page<Service>(`/vaults/${encodeURIComponent(vaultId)}/services`, {
-    cursor: cursor || undefined,
-    kind: kind ?? undefined,
-    source: source ?? undefined,
-    limit: String(limit),
-  });
+  v2Page<Service>(
+    `/vaults/${encodeURIComponent(vaultId)}/services`,
+    {
+      cursor: cursor || undefined,
+      kind: kind ?? undefined,
+      source: source ?? undefined,
+      limit: String(limit),
+    },
+    // Left out: the page's own organization. Named: that one, and an
+    // empty name is refused, never read as "the page's".
+    organizationId === undefined ? undefined : inOrganization(organizationId),
+  );
 
 export const get = (id: string): Promise<ServiceDetails> =>
   v2Get<ServiceDetails>(serviceUrl(id));

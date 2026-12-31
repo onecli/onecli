@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -12,7 +12,11 @@ import type {
   ServicePermissions,
   PermissionsWrite,
 } from "@/lib/api/v2-services";
-import { aService } from "@/lib/screens/services/service-fixtures";
+import {
+  aService,
+  aSummary,
+  permissionsAt,
+} from "@/lib/screens/services/service-fixtures";
 import type { Vault } from "@/lib/api/v2-vaults";
 import type { LlmKeyOrder } from "@/lib/api/v2-llm-key-order";
 import { tabsLineOf } from "@/test/tabs-line";
@@ -73,6 +77,11 @@ vi.mock("@/lib/api/v2-services", async (original) => ({
   ...(await original<typeof import("@/lib/api/v2-services")>()),
   ...servicesApi,
 }));
+
+const popup = vi.hoisted(() => ({
+  open: vi.fn<(app: string, scope: object) => Window | null>(),
+}));
+vi.mock("@/lib/connect-popup", () => ({ openConnectPopup: popup.open }));
 
 const appsApi = vi.hoisted(() => ({
   list: vi.fn<() => Promise<V2Page<App>>>(),
@@ -196,6 +205,7 @@ afterEach(() => {
   servicesApi.permissions.mockReset();
   servicesApi.putPermissions.mockReset();
   appsApi.list.mockReset();
+  popup.open.mockReset();
   orderApi.getLlmKeyOrder.mockReset();
   orderApi.getLlmKeyOrder.mockResolvedValue([]);
   restsApi.getLlmKeyRests.mockClear();
@@ -255,13 +265,20 @@ describe("a vault: reading", () => {
           kind: "app",
           app: "github",
           hosts: ["api.github.com", "github.com", "uploads.github.com"],
-          permissionSummary: { service: "ask", allow: 12, ask: 3, never: 2 },
+          permissionSummary: aSummary({
+            service: "ask",
+            allow: 12,
+            ask: 3,
+            never: 2,
+            read: { allow: 10, ask: 0, never: 0 },
+            write: { allow: 2, ask: 3, never: 2 },
+          }),
         }),
         service(3, {
           name: "Claude",
           kind: "llm_key",
           app: "anthropic",
-          permissionSummary: { service: "never", allow: 0, ask: 0, never: 0 },
+          permissionSummary: aSummary({ service: "never" }),
         }),
       ]),
     );
@@ -293,6 +310,47 @@ describe("a vault: reading", () => {
       "/o/o1/v/v1/services?open=svc1&panel=permissions",
     );
 
+    // Read and Write say what agents may do, as one link to the same place.
+    // Its name ends with the marks said in words.
+    const access = key.getByRole("link", {
+      name: "Read and write permissions of Stripe test key: Agents can read and write.",
+    });
+    expect(access).toHaveTextContent("ReadWrite");
+    expect(access).toHaveAttribute(
+      "href",
+      "/o/o1/v/v1/services?open=svc1&panel=permissions",
+    );
+    // An app's sides differ. The one that is not all at one level has the
+    // bar, and the keyboard opens the marks in words as the pointer does.
+    const words =
+      "Read tools are allowed. Write tools: 2 allowed, 3 need approval, 2 blocked. Other requests need approval.";
+    const waits = rowFor("GitHub").getByRole("link", {
+      name: `Read and write permissions of GitHub: ${words}`,
+    });
+    expect(
+      [...waits.querySelectorAll("[data-access]")].map((mark) => [
+        mark.getAttribute("data-access"),
+        mark.hasAttribute("data-mixed"),
+      ]),
+    ).toEqual([
+      ["allow", false],
+      ["ask", true],
+    ]);
+    act(() => waits.focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(words);
+    // The name has them already: not said a second time.
+    expect(waits).not.toHaveAttribute("aria-describedby");
+    act(() => waits.blur());
+    // Never on a key: nothing for agents, both words struck through.
+    const off = rowFor("Claude").getByRole("link", {
+      name: "Read and write permissions of Claude: Agents cannot use this service.",
+    });
+    expect(
+      [...off.querySelectorAll("[data-access]")].map((mark) =>
+        mark.getAttribute("data-access"),
+      ),
+    ).toEqual(["never", "never"]);
+
     const app = rowFor("GitHub");
     // The app's name and mark come from the catalogue, read once an app
     // row is on the page.
@@ -309,7 +367,6 @@ describe("a vault: reading", () => {
     expect(
       app.getByText("api.github.com, github.com and 1 more"),
     ).toBeInTheDocument();
-    expect(app.queryByText("12 allowed, 3 need approval, 2 never")).toBeNull();
 
     const llm = rowFor("Claude");
     expect(llm.getByText("LLM key")).toBeInTheDocument();
@@ -336,7 +393,7 @@ describe("a vault: reading", () => {
       );
     };
 
-    it("is the service's own, after Manage: Edit, Rename and Delete, and Reconnect for an app", async () => {
+    it("is the service's own, after Manage: Edit, Rename and Delete, for a key and for an app", async () => {
       keyAndApp();
       show();
       await screen.findByRole("link", { name: "Stripe test key" });
@@ -365,10 +422,11 @@ describe("a vault: reading", () => {
       await userEvent.keyboard("{Escape}");
       await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
 
+      // An app is signed in to again from its own panel, which Edit opens.
       const app = await openMenu("GitHub");
       expect(
         app.menu.getAllByRole("menuitem").map((item) => item.textContent),
-      ).toEqual(["Edit", "Rename", "Reconnect", "Delete"]);
+      ).toEqual(["Edit", "Rename", "Delete"]);
     });
 
     it("renames from the row, and gives the keyboard back to the row's button", async () => {
@@ -456,7 +514,7 @@ describe("a vault: reading", () => {
     const names = screen
       .getAllByRole("row")
       .slice(1)
-      // A row's first link is its name. Manage is its other one.
+      // A row's first link is its name. Read and Write and Manage follow.
       .map((row) => within(row).getAllByRole("link")[0]?.textContent);
     // Apps by app, LLM keys by provider then name, API keys by name.
     expect(names).toEqual([
@@ -581,10 +639,11 @@ describe("a vault: reading", () => {
       appsApi.list.mockResolvedValue({ data: [], nextCursor: null });
       servicesApi.list.mockResolvedValue(page([GITHUB]));
       servicesApi.get.mockResolvedValue(GITHUB);
-      servicesApi.permissions.mockResolvedValue({
-        service: "ask",
-        tools: [{ tool: "create_issue", class: "write", level: "ask" }],
-      });
+      servicesApi.permissions.mockResolvedValue(
+        permissionsAt("ask", {
+          tools: [{ tool: "create_issue", class: "write", level: "ask" }],
+        }),
+      );
     };
 
     it("Manage opens it on Permissions, in place, and the list stays under it", async () => {
@@ -767,6 +826,39 @@ describe("a vault: reading", () => {
     expect(rowFor("Linear").getByText("Disconnected")).toBeInTheDocument();
     expect(rowFor("Notion").queryByText("Sign in again")).toBeNull();
     expect(rowFor("Notion").queryByText("Disconnected")).toBeNull();
+  });
+
+  it("gives only the app that needs signing in again its own Reconnect, which opens its sign-in at once", async () => {
+    vaultsApi.get.mockResolvedValue(VAULT);
+    servicesApi.list.mockResolvedValue(
+      page([
+        service(1, {
+          name: "Slack",
+          kind: "app",
+          app: "slack",
+          state: "reauth_required",
+        }),
+        service(2, { name: "Linear", kind: "app", state: "disconnected" }),
+        service(3, { name: "Notion", kind: "app" }),
+      ]),
+    );
+    appsApi.list.mockResolvedValue({ data: [], nextCursor: null });
+    popup.open.mockReturnValue({ closed: false } as Window);
+    show();
+    await screen.findByRole("link", { name: "Slack" });
+    for (const other of ["Linear", "Notion"])
+      expect(
+        rowFor(other).queryByRole("button", { name: `Reconnect ${other}` }),
+      ).toBeNull();
+    await userEvent.click(
+      rowFor("Slack").getByRole("button", { name: "Reconnect Slack" }),
+    );
+    expect(popup.open.mock.calls).toEqual([
+      ["slack", { connectionId: service(1).id, vaultId: service(1).vaultId }],
+    ]);
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent(
+      /Finish in the window that opened/,
+    );
   });
 
   it("reads no rests while no row is an LLM key", async () => {
@@ -1118,6 +1210,27 @@ describe("a vault: pages of services", () => {
         );
       },
     );
+
+    it.each([
+      ["", "All services"],
+      ["?kind=app", "All services"],
+      ["?kind=api_key", "API key"],
+      ["?kind=llm_key", "LLM key"],
+    ])("on %s the page's Add service opens on %s", async (query, dialogTab) => {
+      vaultsApi.get.mockResolvedValue(VAULT);
+      servicesApi.list.mockResolvedValue(page([service(1)]));
+      appsApi.list.mockResolvedValue({ data: [], nextCursor: null });
+      show(query);
+      await screen.findByRole("link", { name: "Service 1" });
+      await userEvent.click(
+        screen.getByRole("button", { name: "Add service" }),
+      );
+      const dialog = within(await screen.findByRole("dialog"));
+      expect(dialog.getByRole("tab", { name: dialogTab })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+    });
 
     it.each([
       ["", "Works on"],

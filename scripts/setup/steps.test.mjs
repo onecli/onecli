@@ -13,6 +13,7 @@ import { EnvFile } from "../lib/env-file.mjs";
 import {
   externalUrlProblem,
   provisionEnv,
+  refuseOpenQuotes,
   resolveDisplayUrls,
 } from "./steps.mjs";
 import { pgVolumeName } from "./detect.mjs";
@@ -186,6 +187,62 @@ test("a set database password is never replaced", async () => {
     databaseExists: () => assert.fail("must not probe"),
   });
   assert.equal(env.get("POSTGRES_PASSWORD"), "seeded-postgres-password");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// The comments setup writes hold apostrophes, so one unclosed quote above them
+// used to swallow the secrets between: setup made new ones and printed the old.
+test("an unclosed quote above a file setup wrote hides none of its secrets", async () => {
+  const { dir, env } = bareEnv();
+  await provisionEnv(env, { bind: "127.0.0.1", databaseExists: () => false });
+  env.save();
+  const written = readFileSync(env.path, "utf8");
+  writeFileSync(
+    env.path,
+    `ONECLI_EXTERNAL_URL='http://10.0.0.5:10254\n${written}`,
+  );
+
+  const broken = new EnvFile(env.path);
+  for (const key of ["SECRET_ENCRYPTION_KEY", "POSTGRES_PASSWORD"])
+    assert.equal(broken.get(key), env.get(key));
+  assert.throws(() => refuseOpenQuotes(broken), {
+    name: "SetupError",
+    message: /line 1 \(ONECLI_EXTERNAL_URL\)/,
+  });
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("setup refuses a value that swallowed its settings, and prints no value", () => {
+  const { dir, env } = makeEnv([
+    "NOTE='x",
+    "ONECLI_SETUP_MODE=source",
+    "# for the admins'",
+    "ONECLI_EXTERNAL_URL='http://10.0.0.5:10254",
+    "OTHER_SECRET=fake-secret",
+    "# for the admins'",
+  ]);
+  assert.throws(
+    () => refuseOpenQuotes(env),
+    ({ message, hints }) => {
+      assert.match(message, /line 5 \(NOTE\), line 8 \(ONECLI_EXTERNAL_URL\)/);
+      assert.doesNotMatch(
+        [message, ...hints].join(),
+        /fake-secret|10\.0\.0\.5/,
+      );
+      return true;
+    },
+  );
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("setup accepts closed quotes and a multi-line value that is not its own", () => {
+  const { dir, env } = makeEnv([
+    "ONECLI_EXTERNAL_URL='http://10.0.0.5:10254' # the office's address",
+    'CERT="-----BEGIN',
+    "ab/c=",
+    '-----END"',
+  ]);
+  refuseOpenQuotes(env);
   rmSync(dir, { recursive: true, force: true });
 });
 

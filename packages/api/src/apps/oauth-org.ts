@@ -12,7 +12,8 @@ import {
 import { accessLevelFromState, resolveAccessLevel } from "./access-level";
 import {
   extractLabel,
-  findDuplicateConnection,
+  findConfirmedDuplicateConnection,
+  newKeyConnectionLabel,
 } from "../lib/connection-display";
 import { setPartialGrantParams } from "./missing-permissions";
 import {
@@ -20,6 +21,7 @@ import {
   reconnectConnection,
   linkConnectionToAppConfig,
   listConnectionsByProvider,
+  connectionHoldsKeyId,
 } from "../services/connection-service";
 import { connectGitHubInstallation } from "../services/github-installation-connect-service";
 import { getApiCallbackOrigin, getAppOrigin } from "../lib/request-origin";
@@ -454,10 +456,14 @@ export const orgConnect = async (
     );
     const effectiveLabel =
       options?.label || extractLabel(options?.metadata) || null;
-    const duplicate = findDuplicateConnection(
+    // A match on a masked key id alone is checked against what the
+    // connection holds, so another key never replaces it.
+    const duplicate = await findConfirmedDuplicateConnection(
       existing,
       effectiveLabel,
       options?.metadata,
+      (candidate, keyId) =>
+        connectionHoldsKeyId({ organizationId }, candidate.id, keyId),
     );
 
     if (duplicate) {
@@ -472,7 +478,17 @@ export const orgConnect = async (
         { organizationId },
         provider,
         credentials,
-        connectOpts,
+        {
+          ...connectOpts,
+          // A second key of the app is kept beside the first, under a name
+          // of its own.
+          label:
+            newKeyConnectionLabel(
+              existing,
+              effectiveLabel,
+              options?.metadata,
+            ) ?? connectOpts.label,
+        },
       );
       connection = fresh;
       created = { id: fresh.id, label: fresh.label };

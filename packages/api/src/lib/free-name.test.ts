@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { firstUntakenName } from "./free-name";
+import { firstFreeName, firstUntakenName } from "./free-name";
 
 const takenFrom = (names: string[]) => async (name: string) =>
   names.includes(name);
@@ -27,5 +27,37 @@ describe("a numbered name", () => {
 
   it("gives up after twenty tries", async () => {
     expect(await firstUntakenName("Muse", 64, async () => true)).toBeNull();
+  });
+});
+
+describe("firstFreeName", () => {
+  it("is the name itself when nothing holds it", () => {
+    expect(firstFreeName("Anthropic API key", new Set())).toBe(
+      "Anthropic API key",
+    );
+  });
+
+  it("counts on from 2, past every name already taken", () => {
+    expect(
+      firstFreeName(
+        "Anthropic API key",
+        new Set(["Anthropic API key", "Anthropic API key 2"]),
+      ),
+    ).toBe("Anthropic API key 3");
+  });
+
+  it("takes a gap left by a deleted name", () => {
+    expect(
+      firstFreeName(
+        "OpenAI API key",
+        new Set(["OpenAI API key", "OpenAI API key 3"]),
+      ),
+    ).toBe("OpenAI API key 2");
+  });
+
+  it("is not held by a longer name that only starts the same", () => {
+    expect(
+      firstFreeName("OpenAI API key", new Set(["OpenAI API key (old)"])),
+    ).toBe("OpenAI API key");
   });
 });
