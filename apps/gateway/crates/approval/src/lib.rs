@@ -30,6 +30,7 @@ use tracing::{debug, warn};
 pub mod command;
 pub mod hold;
 pub mod kept;
+pub mod webhook;
 
 pub use command::CommandPasses;
 pub use kept::KeptCalls;
@@ -369,6 +370,7 @@ pub struct ApprovalGuard {
     workspace_id: String,
     store: Arc<dyn ApprovalStore>,
     on_dropped: Option<OnDropped>,
+    stored: bool,
 }
 
 impl ApprovalGuard {
@@ -384,7 +386,14 @@ impl ApprovalGuard {
             workspace_id,
             store,
             on_dropped: None,
+            stored: false,
         }
+    }
+
+    /// Record that the approval was stored and visible, so an armed drop
+    /// emits a `cancelled` webhook notification.
+    pub fn mark_stored(&mut self) {
+        self.stored = true;
     }
 
     /// What to run when the guard is dropped while armed, once the approval
@@ -410,8 +419,16 @@ impl Drop for ApprovalGuard {
             let org_id = self.org_id.clone();
             let workspace_id = self.workspace_id.clone();
             let on_dropped = self.on_dropped.take();
+            let stored = self.stored;
             tokio::spawn(async move {
                 store.remove(&org_id, &workspace_id, &id).await;
+                if stored {
+                    crate::webhook::notify_resolved(
+                        &id,
+                        &workspace_id,
+                        crate::webhook::ResolvedOutcome::Cancelled,
+                    );
+                }
                 if let Some(run) = on_dropped {
                     run();
                 }
@@ -778,6 +795,7 @@ pub fn pending_approval_row(a: &PendingApproval) -> serde_json::Value {
         "headers": a.headers,
         "bodyPreview": a.body_preview,
         "summary": a.summary,
+        "displayDetails": a.summary.as_ref().map(summary::ApprovalSummary::display_details),
         "rawBody": a.raw_body,
         "app": a.app,
         "batch": a.batch,
@@ -991,6 +1009,20 @@ mod tests {
 
         a.command = Some(command(false));
         assert_eq!(pending_approval_row(&a)["commandReadsOnly"], false);
+    }
+
+    #[test]
+    fn a_row_includes_canonical_display_details_when_summarized() {
+        let mut a = make_approval("ap-display", "ws-1");
+        assert!(pending_approval_row(&a)["displayDetails"].is_null());
+
+        let mut s = summary::ApprovalSummary::new("Create issue");
+        s.push("Title", "Fix bug");
+        a.summary = Some(s);
+        assert_eq!(
+            pending_approval_row(&a)["displayDetails"],
+            serde_json::json!([{ "label": "Title", "text": "Fix bug" }])
+        );
     }
 
     use super::*;

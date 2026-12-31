@@ -85,8 +85,12 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "common",
  "dashmap",
+ "hex",
+ "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "shutdown",
@@ -94,6 +98,7 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

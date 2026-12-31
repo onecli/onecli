@@ -426,6 +426,27 @@ describe("with a door for the api at the gateway", () => {
     ]);
   });
 
+  it("reads canonical displayDetails from the gateway and ignores malformed values", async () => {
+    answer(200, {
+      requests: [
+        {
+          id: "with-display",
+          displayDetails: [{ label: "Amount", text: "100 → 900" }],
+        },
+        { id: "older-gateway" },
+        { id: "odd", displayDetails: [{ label: "Bad", value: "wrong-key" }] },
+      ],
+    });
+    const rows = await listPendingApprovalsAtGateway(actor());
+    expect(
+      rows.map(({ id, displayDetails }) => [id, displayDetails ?? null]),
+    ).toEqual([
+      ["with-display", [{ label: "Amount", text: "100 → 900" }]],
+      ["older-gateway", null],
+      ["odd", null],
+    ]);
+  });
+
   it("lists a session's calls by naming the vault and the session, and no person", async () => {
     answer(200, { requests: [{ id: "ap-1", kept: true }, { no: 1 }] });
     const rows = await listSessionApprovalsAtGateway(session());

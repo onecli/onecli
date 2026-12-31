@@ -18,7 +18,6 @@ import {
 } from "./gateway-approvals";
 import { assertVaultAccess, usableVaultsWhere } from "./vault-service";
 import { sessionNamesIn } from "./agent-session-live";
-import { approvalDetails } from "./approval-records";
 import { assertHeldCallsStand, heldCallStandings } from "./held-call-standing";
 
 /**
@@ -139,7 +138,7 @@ const toView = (
       host: row.host ?? "",
       path: row.path ?? "",
       action: row.summary?.action ?? null,
-      details: approvalDetails(row.summary),
+      details: row.displayDetails ?? [],
     },
     createdAt: row.createdAt ?? null,
     expiresAt: row.expiresAt ?? null,

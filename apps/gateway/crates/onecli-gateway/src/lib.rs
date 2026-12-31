@@ -276,6 +276,23 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
     );
     info!("crypto service initialized");
 
+    // Outbound approval webhook: validated fail-fast at startup so a typo or
+    // unreadable CA bundle never silently disables notifications.
+    if let Some(webhook_config) =
+        approval::webhook::WebhookConfig::from_env().map_err(anyhow::Error::msg)?
+    {
+        let webhook = approval::webhook::ApprovalWebhook::build(webhook_config)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        info!(
+            target = webhook.target_origin(),
+            signed = webhook.is_signed(),
+            timeout_secs = webhook.timeout_secs(),
+            "approval webhook configured"
+        );
+        approval::webhook::install(webhook);
+    }
+
     // The build's shared stores when a shared store is configured, else
     // in-memory.
     let (cache, approval_store, flush_signal) =

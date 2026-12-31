@@ -147,10 +147,6 @@ export const PENDING_STATES = ["waiting", "sending"] as const;
 /** Why the last approval of a kept call sent nothing. */
 export const SEND_FAILURES = ["unreachable"] as const;
 
-/** A value per column of a record row, aligned with its columns. Null: the
- *  row has none there. */
-const cells = z.array(z.string().nullable()).optional().catch(undefined);
-
 /** The fields of a held approval the control plane reads. Everything else
  * the gateway sends is ignored; a malformed row is dropped, never fatal. */
 const pendingRow = z.object({
@@ -200,35 +196,13 @@ const pendingRow = z.object({
   summary: z
     .object({
       action: z.string().optional(),
-      details: z
-        .array(z.object({ label: z.string(), value: z.string() }))
-        .optional()
-        .catch(undefined),
-      /** A change to records, record by record (`summary::bulk`). */
-      bulk: z
-        .object({
-          kind: z.enum(["update", "create", "delete"]).catch("update"),
-          objectLabel: z.string(),
-          fields: z.array(z.object({ label: z.string() })),
-          rows: z.array(
-            z.object({
-              id: z.string().catch(""),
-              name: z.string().optional().catch(undefined),
-              new: cells,
-              old: cells,
-              context: cells,
-            }),
-          ),
-          oldValuesRead: z.boolean().catch(false),
-          hiddenFields: z.array(z.string()).optional().catch(undefined),
-          context: z
-            .array(z.object({ label: z.string() }))
-            .optional()
-            .catch(undefined),
-        })
-        .nullish()
-        .catch(undefined),
     })
+    .nullish()
+    .catch(undefined),
+  /** Pre-rendered approver display rows (`summary::ApprovalSummary::display_details`),
+   *  shared with outbound approval webhooks so bulk and plain rows follow one source. */
+  displayDetails: z
+    .array(z.object({ label: z.string(), text: z.string() }))
     .nullish()
     .catch(undefined),
 });
