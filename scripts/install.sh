@@ -109,6 +109,7 @@ port_in_use() {
   fi
 }
 
+# End a file's last line, so the next append starts on a line of its own.
 ensure_trailing_newline() {
   if [ -n "$(tail -c 1 "$1" 2>/dev/null)" ]; then
     echo >> "$1"
