@@ -16,7 +16,7 @@ export const faviconRoutes = () => {
     const url = `https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=64`;
 
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
       if (!res.ok) return new Response(null, { status: 502 });
 
       const contentType = res.headers.get("content-type") ?? "image/png";
